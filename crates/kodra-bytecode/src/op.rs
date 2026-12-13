@@ -184,20 +184,50 @@ pub enum Constant {
     Func(u32),
 }
 
+pub const PIC_MAX: usize = 4;
+
+/// Single polymorphic inline cache entry (own slot, shape transition, or prototype lookup).
+#[derive(Debug, Clone, Copy)]
+pub struct PicEntry {
+    pub shape_id: u32,
+    pub target_shape_id: u32,
+    pub proto_obj: u32,
+    pub slot: u16,
+    /// `1` = own property, `2` = transition, `3` = prototype property
+    pub kind: u8,
+    pub _pad: u8,
+}
+
+impl PicEntry {
+    pub const EMPTY: Self = Self {
+        shape_id: u32::MAX,
+        target_shape_id: u32::MAX,
+        proto_obj: u32::MAX,
+        slot: 0,
+        kind: 0,
+        _pad: 0,
+    };
+}
+
 /// Inline cache descriptor for a `GetProp` / `SetProp` / `DefineProp` site.
+///
+/// States:
+/// - `0`: uninitialized
+/// - `1`: monomorphic own property (`shape_id`, `slot`)
+/// - `2`: monomorphic shape transition (`shape_id -> target_shape_id`, `slot`)
+/// - `3`: monomorphic prototype property (`shape_id`, `proto_obj`, `slot`)
+/// - `4`: polymorphic 2..=4 entries (`entries[0..pic_len]`)
+/// - `255`: megamorphic (> 4 shapes)
 #[derive(Debug, Clone, Copy)]
 pub struct PropIc {
     pub atom: Atom,
-    /// Cached `ShapeId` (`u32::MAX` = uninitialized / megamorphic sentinel `u32::MAX - 1`).
     pub shape_id: u32,
-    /// Cached target `ShapeId` for `SetProp` transitions (same as `shape_id` for overwrite).
     pub target_shape_id: u32,
-    /// Direct property slot index inside `JsObject`.
     pub slot: u16,
-    /// `0` = uninitialized, `1` = monomorphic own property, `2` = transition, `3` = prototype hit, `255` = megamorphic.
     pub state: u8,
-    /// Cached prototype object ID when `state == 3`.
+    pub pic_len: u8,
     pub proto_obj: u32,
+    pub entries: [PicEntry; PIC_MAX],
 }
 
 impl PropIc {
@@ -209,7 +239,9 @@ impl PropIc {
             target_shape_id: u32::MAX,
             slot: 0,
             state: 0,
+            pic_len: 0,
             proto_obj: u32::MAX,
+            entries: [PicEntry::EMPTY; PIC_MAX],
         }
     }
 }

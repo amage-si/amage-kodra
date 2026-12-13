@@ -6,7 +6,7 @@ use crate::heap::{
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
 use kodra_ast::{atoms, Atom, Interner};
-use kodra_bytecode::{CompiledProgram, Constant, Instr, Op, PropIc};
+use kodra_bytecode::{CompiledProgram, Constant, Instr, Op, PicEntry, PropIc, PIC_MAX};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -52,18 +52,22 @@ struct Microtask {
 
 /// Core Kodra JavaScript Virtual Machine.
 ///
-/// `#[repr(C)]` pins the first six fields at constant byte offsets (`0`, `8`, `16`, `24`, `32`, `40`)
-/// so Cranelift JIT code can perform inline-cached property loads, dense array indexing,
-/// and direct O(1) global slot reads safely.
+/// `#[repr(C)]` pins the first ten fields at constant byte offsets (`0`..`72`)
+/// so Cranelift JIT code can perform inline-cached property loads (both inline & overflow slots),
+/// dense array indexing, O(1) global slot reads, prototype epoch guards, and direct JIT dispatch.
 #[repr(C)]
 pub struct Vm {
-    // --- JIT-pinned fast header (offsets 0, 8, 16, 24, 32, 40) ---
+    // --- JIT-pinned fast header (offsets 0, 8, 16, 24, 32, 40, 48, 56, 64, 72) ---
     pub objects_ptr: *const JsObject,
     pub objects_len: usize,
     pub pending_exception_bits: u64,
     pub global_slots_ptr: *const Value,
     pub array_headers_ptr: *const ArrayHeader,
     pub global_slots_len: usize,
+    pub overflow_headers_ptr: *const ArrayHeader,
+    pub proto_epoch: u64,
+    pub jit_entries_ptr: *const Option<JitFn>,
+    pub jit_entries_len: usize,
 
     // --- Core VM state ---
     pub heap: Heap,
@@ -73,11 +77,11 @@ pub struct Vm {
     pub global_obj: u32,
 
     // Flat preallocated register stack (zero per-call allocation)
-    regs: Vec<Value>,
-    reg_top: usize,
-    open_upvalues: Vec<(usize, u32)>,
+    pub regs: Vec<Value>,
+    pub reg_top: usize,
+    pub open_upvalues: Vec<(usize, u32)>,
     handlers: Vec<ExceptionHandler>,
-    pending_finally_err: Option<Value>,
+    pub pending_finally_err: Option<Value>,
     microtasks: VecDeque<Microtask>,
 
     // Optional native JIT compiler and dispatch table
@@ -86,6 +90,8 @@ pub struct Vm {
     pub jit_entries: Vec<Option<JitFn>>,
     jit_attempted: Vec<bool>,
     jit: Option<Box<dyn JitBackend>>,
+    /// Active JIT frames on the native CPU stack (GC never collects while `jit_depth > 0`).
+    pub jit_depth: usize,
 
     // Console capture (if `capture_output = true`) and timing origin
     pub capture_output: bool,
@@ -103,6 +109,10 @@ const _: () = assert!(std::mem::offset_of!(Vm, pending_exception_bits) == 16);
 const _: () = assert!(std::mem::offset_of!(Vm, global_slots_ptr) == 24);
 const _: () = assert!(std::mem::offset_of!(Vm, array_headers_ptr) == 32);
 const _: () = assert!(std::mem::offset_of!(Vm, global_slots_len) == 40);
+const _: () = assert!(std::mem::offset_of!(Vm, overflow_headers_ptr) == 48);
+const _: () = assert!(std::mem::offset_of!(Vm, proto_epoch) == 56);
+const _: () = assert!(std::mem::offset_of!(Vm, jit_entries_ptr) == 64);
+const _: () = assert!(std::mem::offset_of!(Vm, jit_entries_len) == 72);
 
 impl Default for Vm {
     fn default() -> Self {
@@ -119,6 +129,10 @@ impl Vm {
             global_slots_ptr: std::ptr::null(),
             array_headers_ptr: std::ptr::null(),
             global_slots_len: 0,
+            overflow_headers_ptr: std::ptr::null(),
+            proto_epoch: 1,
+            jit_entries_ptr: std::ptr::null(),
+            jit_entries_len: 0,
             heap: Heap::new(),
             interner: Interner::new(),
             program: CompiledProgram { chunks: Vec::new() },
@@ -135,6 +149,7 @@ impl Vm {
             jit_entries: Vec::new(),
             jit_attempted: Vec::new(),
             jit: None,
+            jit_depth: 0,
             capture_output: false,
             output_lines: Vec::new(),
             start_instant: Instant::now(),
@@ -142,6 +157,21 @@ impl Vm {
             call_depth: 0,
         };
         builtins::install_builtins(&mut vm);
+        for p in [
+            vm.heap.object_proto,
+            vm.heap.array_proto,
+            vm.heap.function_proto,
+            vm.heap.string_proto,
+            vm.heap.number_proto,
+            vm.heap.map_proto,
+            vm.heap.set_proto,
+            vm.heap.date_proto,
+            vm.heap.regexp_proto,
+            vm.heap.error_proto,
+            vm.heap.promise_proto,
+        ] {
+            vm.heap.mark_as_proto(p);
+        }
         vm.sync_jit_ptrs();
         vm
     }
@@ -174,6 +204,16 @@ impl Vm {
         self.array_headers_ptr = self.heap.array_headers.as_ptr();
         self.global_slots_ptr = self.global_slots.as_ptr();
         self.global_slots_len = self.global_slots.len();
+        self.overflow_headers_ptr = self.heap.overflow_headers.as_ptr();
+        self.jit_entries_ptr = self.jit_entries.as_ptr();
+        self.jit_entries_len = self.jit_entries.len();
+    }
+
+    #[inline(always)]
+    pub fn note_proto_mutation(&mut self, oid: u32) {
+        if self.heap.is_proto(oid) {
+            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        }
     }
 
     #[inline]
@@ -576,6 +616,20 @@ impl Vm {
             if ic.state == 3 && ic.shape_id == obj_shape {
                 return Ok(self.heap.get_slot(ic.proto_obj, ic.slot));
             }
+            // 4-way Polymorphic IC HIT!
+            if ic.state == 4 {
+                let n = ic.pic_len as usize;
+                for i in 0..n {
+                    let e = ic.entries[i];
+                    if e.shape_id == obj_shape {
+                        return Ok(if e.kind == 1 {
+                            self.heap.get_slot(oid, e.slot)
+                        } else {
+                            self.heap.get_slot(e.proto_obj, e.slot)
+                        });
+                    }
+                }
+            }
             // Special dynamic properties (length on Array, size on Map/Set)
             if atom == atoms::LENGTH && self.heap.objects[oid as usize].kind == ObjKind::Array {
                 let extra = self.heap.objects[oid as usize].extra;
@@ -597,22 +651,61 @@ impl Vm {
                 }
                 return Ok(Value::UNDEFINED);
             }
-            // Full prototype chain lookup + IC populate
+            // Full prototype chain lookup + IC populate (mono -> 4-way PIC -> mega)
             if let Some((val, owner, slot)) = self.heap.get_prop_chain(oid, atom) {
+                let kind = if owner == oid { 1u8 } else { 3u8 };
+                if owner != oid {
+                    self.heap.mark_as_proto(owner);
+                }
                 let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
-                if ic_mut.state == 0 {
-                    if owner == oid {
+                match ic_mut.state {
+                    0 => {
                         ic_mut.shape_id = obj_shape;
                         ic_mut.slot = slot;
-                        ic_mut.state = 1;
-                    } else {
-                        ic_mut.shape_id = obj_shape;
-                        ic_mut.proto_obj = owner;
-                        ic_mut.slot = slot;
-                        ic_mut.state = 3;
+                        ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                        ic_mut.state = kind;
+                        ic_mut.pic_len = 1;
+                        ic_mut.entries[0] = PicEntry {
+                            shape_id: obj_shape,
+                            target_shape_id: obj_shape,
+                            proto_obj: ic_mut.proto_obj,
+                            slot,
+                            kind,
+                            _pad: 0,
+                        };
                     }
-                } else if ic_mut.shape_id != obj_shape {
-                    ic_mut.state = 255;
+                    1 | 3 if ic_mut.shape_id != obj_shape => {
+                        ic_mut.entries[1] = PicEntry {
+                            shape_id: obj_shape,
+                            target_shape_id: obj_shape,
+                            proto_obj: if kind == 3 { owner } else { u32::MAX },
+                            slot,
+                            kind,
+                            _pad: 0,
+                        };
+                        ic_mut.pic_len = 2;
+                        ic_mut.state = 4;
+                    }
+                    4 => {
+                        let len = ic_mut.pic_len as usize;
+                        let already = (0..len).any(|i| ic_mut.entries[i].shape_id == obj_shape);
+                        if !already {
+                            if len < PIC_MAX {
+                                ic_mut.entries[len] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: obj_shape,
+                                    proto_obj: if kind == 3 { owner } else { u32::MAX },
+                                    slot,
+                                    kind,
+                                    _pad: 0,
+                                };
+                                ic_mut.pic_len = (len + 1) as u8;
+                            } else {
+                                ic_mut.state = 255;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 return Ok(val);
             }
@@ -664,13 +757,30 @@ impl Vm {
         // Monomorphic overwrite IC HIT!
         if ic.state == 1 && ic.shape_id == obj_shape {
             self.heap.set_slot(oid, ic.slot, val);
+            self.note_proto_mutation(oid);
             return Ok(());
         }
         // Monomorphic shape-transition IC HIT!
         if ic.state == 2 && ic.shape_id == obj_shape {
             self.heap.objects[oid as usize].shape = ic.target_shape_id;
             self.heap.set_slot(oid, ic.slot, val);
+            self.note_proto_mutation(oid);
             return Ok(());
+        }
+        // 4-way Polymorphic SetProp IC HIT!
+        if ic.state == 4 {
+            let n = ic.pic_len as usize;
+            for i in 0..n {
+                let e = ic.entries[i];
+                if e.shape_id == obj_shape {
+                    if e.kind == 2 {
+                        self.heap.objects[oid as usize].shape = e.target_shape_id;
+                    }
+                    self.heap.set_slot(oid, e.slot, val);
+                    self.note_proto_mutation(oid);
+                    return Ok(());
+                }
+            }
         }
 
         let atom = ic.atom;
@@ -692,14 +802,57 @@ impl Vm {
         }
 
         let (old_shape, new_shape, slot) = self.heap.set_own_prop(oid, atom, val);
+        self.note_proto_mutation(oid);
+        let kind = if old_shape == new_shape { 1u8 } else { 2u8 };
         let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
-        if ic_mut.state == 0 {
-            ic_mut.shape_id = old_shape;
-            ic_mut.target_shape_id = new_shape;
-            ic_mut.slot = slot;
-            ic_mut.state = if old_shape == new_shape { 1 } else { 2 };
-        } else if ic_mut.shape_id != old_shape {
-            ic_mut.state = 255;
+        match ic_mut.state {
+            0 => {
+                ic_mut.shape_id = old_shape;
+                ic_mut.target_shape_id = new_shape;
+                ic_mut.slot = slot;
+                ic_mut.state = kind;
+                ic_mut.pic_len = 1;
+                ic_mut.entries[0] = PicEntry {
+                    shape_id: old_shape,
+                    target_shape_id: new_shape,
+                    proto_obj: u32::MAX,
+                    slot,
+                    kind,
+                    _pad: 0,
+                };
+            }
+            1 | 2 if ic_mut.shape_id != old_shape => {
+                ic_mut.entries[1] = PicEntry {
+                    shape_id: old_shape,
+                    target_shape_id: new_shape,
+                    proto_obj: u32::MAX,
+                    slot,
+                    kind,
+                    _pad: 0,
+                };
+                ic_mut.pic_len = 2;
+                ic_mut.state = 4;
+            }
+            4 => {
+                let len = ic_mut.pic_len as usize;
+                let already = (0..len).any(|i| ic_mut.entries[i].shape_id == old_shape);
+                if !already {
+                    if len < PIC_MAX {
+                        ic_mut.entries[len] = PicEntry {
+                            shape_id: old_shape,
+                            target_shape_id: new_shape,
+                            proto_obj: u32::MAX,
+                            slot,
+                            kind,
+                            _pad: 0,
+                        };
+                        ic_mut.pic_len = (len + 1) as u8;
+                    } else {
+                        ic_mut.state = 255;
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -810,6 +963,7 @@ impl Vm {
         }
         let atom = self.interner.intern(&key_str);
         self.heap.set_own_prop(oid, atom, val);
+        self.note_proto_mutation(oid);
         Ok(())
     }
 
@@ -854,6 +1008,7 @@ impl Vm {
                     .get_own_prop(oid, atoms::PROTOTYPE)
                     .and_then(Value::as_obj_id)
                     .unwrap_or(self.heap.object_proto);
+                self.heap.mark_as_proto(proto);
                 let shape = self.heap.shapes.root_for_proto(proto);
                 let instance = self.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
                 let inst_val = Value::from_obj_id(instance);
@@ -915,10 +1070,12 @@ impl Vm {
     #[inline]
     fn invoke_jit(&mut self, jit_fn: JitFn, this_val: Value, args: &[Value]) -> Result<Value, Value> {
         self.call_depth += 1;
+        self.jit_depth += 1;
         self.pending_exception_bits = 0;
         self.sync_jit_ptrs();
         let raw_args_ptr = args.as_ptr() as *const u64;
         let ret_bits = jit_fn(self as *mut Vm, this_val.bits(), raw_args_ptr, args.len() as u32);
+        self.jit_depth -= 1;
         self.call_depth -= 1;
         if ret_bits == JIT_EXCEPTION_BITS {
             let err = Value::from_bits(self.pending_exception_bits);
@@ -1531,6 +1688,7 @@ impl Vm {
                     let obj = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     let ok = if let Some(oid) = obj.as_obj_id() {
+                        self.note_proto_mutation(oid);
                         self.heap.delete_own_prop(oid, atom)
                     } else {
                         true
@@ -1592,6 +1750,7 @@ impl Vm {
                     // Give non-arrow functions a `.prototype` object for `new`
                     if !self.program.chunks[target_chunk].is_arrow {
                         let proto = self.heap.alloc_plain_obj();
+                        self.heap.mark_as_proto(proto);
                         self.heap.set_own_prop(proto, atoms::CONSTRUCTOR, Value::from_obj_id(obj_id));
                         self.heap.set_own_prop(obj_id, atoms::PROTOTYPE, Value::from_obj_id(proto));
                     }
@@ -1824,6 +1983,7 @@ impl Vm {
                     let func = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = target.as_obj_id() {
+                        self.note_proto_mutation(oid);
                         // Record home object on method closure so `super.method()` resolves `proto(home_proto)`!
                         if let Some(fn_oid) = func.as_obj_id() {
                             let fn_obj = self.heap.objects[fn_oid as usize];

@@ -6,6 +6,12 @@ use rustc_hash::FxHashMap;
 pub const INLINE_SLOTS: usize = 6;
 pub const NO_EXTRA: u32 = u32::MAX;
 pub const NO_OVERFLOW: u32 = u32::MAX;
+/// `JsObject.flags` bit 0: object is used as a prototype (mutations bump `Vm::proto_epoch`).
+pub const FLAG_IS_PROTO: u8 = 1 << 0;
+/// `JsObject.flags` bit 1: mark bit used by the arena mark-sweep GC.
+pub const FLAG_GC_MARK: u8 = 1 << 1;
+/// `JsObject.flags` bit 2: slot is currently on the GC free list.
+pub const FLAG_GC_FREE: u8 = 1 << 2;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +184,7 @@ const _: () = assert!(std::mem::size_of::<ArrayHeader>() == 16);
 pub struct Heap {
     pub objects: Vec<JsObject>,
     pub overflow_slots: Vec<Vec<Value>>,
+    pub overflow_headers: Vec<ArrayHeader>,
     pub strings: Vec<Box<str>>,
     pub str_intern: FxHashMap<Box<str>, u32>,
     pub arrays: Vec<Vec<Value>>,
@@ -233,6 +240,7 @@ impl Heap {
         let mut heap = Self {
             objects: Vec::with_capacity(4096),
             overflow_slots: Vec::with_capacity(256),
+            overflow_headers: Vec::with_capacity(256),
             strings: Vec::with_capacity(2048),
             str_intern: FxHashMap::with_capacity_and_hasher(2048, Default::default()),
             arrays: Vec::with_capacity(1024),
@@ -337,12 +345,37 @@ impl Heap {
         let inline_n = vals.len().min(INLINE_SLOTS);
         obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
         if vals.len() > INLINE_SLOTS {
+            let mut ov = vals[INLINE_SLOTS..].to_vec();
+            let hdr = ArrayHeader { ptr: ov.as_mut_ptr(), len: ov.len() };
             let ov_id = self.overflow_slots.len() as u32;
-            self.overflow_slots.push(vals[INLINE_SLOTS..].to_vec());
+            self.overflow_slots.push(ov);
+            self.overflow_headers.push(hdr);
             obj.overflow = ov_id;
         }
         self.objects.push(obj);
         id
+    }
+
+    #[inline]
+    pub fn sync_overflow_header(&mut self, ov_id: usize) {
+        let ov = &mut self.overflow_slots[ov_id];
+        self.overflow_headers[ov_id] = ArrayHeader {
+            ptr: ov.as_mut_ptr(),
+            len: ov.len(),
+        };
+    }
+
+    #[inline]
+    pub fn mark_as_proto(&mut self, obj_id: u32) {
+        if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
+            self.objects[obj_id as usize].flags |= FLAG_IS_PROTO;
+        }
+    }
+
+    #[inline]
+    pub fn is_proto(&self, obj_id: u32) -> bool {
+        (obj_id as usize) < self.objects.len()
+            && (self.objects[obj_id as usize].flags & FLAG_IS_PROTO) != 0
     }
 
     #[inline]
@@ -432,13 +465,20 @@ impl Heap {
             let ov_idx = idx - INLINE_SLOTS;
             let mut ov_id = self.objects[obj_id as usize].overflow;
             if ov_id == NO_OVERFLOW {
+                let mut v = Vec::with_capacity(8);
+                let hdr = ArrayHeader { ptr: v.as_mut_ptr(), len: 0 };
                 ov_id = self.overflow_slots.len() as u32;
-                self.overflow_slots.push(Vec::with_capacity(8));
+                self.overflow_slots.push(v);
+                self.overflow_headers.push(hdr);
                 self.objects[obj_id as usize].overflow = ov_id;
             }
             let ov = &mut self.overflow_slots[ov_id as usize];
             if ov_idx >= ov.len() {
                 ov.resize(ov_idx + 1, Value::UNDEFINED);
+                self.overflow_headers[ov_id as usize] = ArrayHeader {
+                    ptr: ov.as_mut_ptr(),
+                    len: ov.len(),
+                };
             }
             ov[ov_idx] = val;
             if slot + 1 > self.objects[obj_id as usize].slot_len {
@@ -489,9 +529,13 @@ impl Heap {
             let ov_id = self.objects[obj_id as usize].overflow;
             if ov_id != NO_OVERFLOW {
                 self.overflow_slots[ov_id as usize] = vals[INLINE_SLOTS..].to_vec();
+                self.sync_overflow_header(ov_id as usize);
             } else {
+                let mut v = vals[INLINE_SLOTS..].to_vec();
+                let hdr = ArrayHeader { ptr: v.as_mut_ptr(), len: v.len() };
                 let id = self.overflow_slots.len() as u32;
-                self.overflow_slots.push(vals[INLINE_SLOTS..].to_vec());
+                self.overflow_slots.push(v);
+                self.overflow_headers.push(hdr);
                 self.objects[obj_id as usize].overflow = id;
             }
         }
@@ -517,6 +561,7 @@ impl Heap {
 
     #[inline]
     pub fn set_proto(&mut self, obj_id: u32, new_proto: u32) {
+        self.mark_as_proto(new_proto);
         let old_shape = self.objects[obj_id as usize].shape;
         let new_shape = self.shapes.with_proto(old_shape, new_proto);
         self.objects[obj_id as usize].shape = new_shape;
