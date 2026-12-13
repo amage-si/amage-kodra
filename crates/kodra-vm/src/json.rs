@@ -1,0 +1,1453 @@
+use crate::heap::{Heap, ObjKind, INLINE_SLOTS};
+use crate::shape::ShapeId;
+use crate::value::Value;
+use kodra_ast::{Atom, Interner};
+
+const INVALID_ATOM: Atom = Atom(u32::MAX);
+const INVALID_STR: u32 = u32::MAX;
+const KEY_CACHE_SIZE: usize = 64;
+const STR_CACHE_SIZE: usize = 64;
+const TEMPLATE_MAX_PROPS: usize = 16;
+const TEMPLATE_MAX_DEPTH: usize = 4;
+const MAX_PARSE_DEPTH: usize = 512;
+const MAX_STRINGIFY_DEPTH: usize = 256;
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_CTRL: u64 = 0x2020_2020_2020_2020;
+const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+const SWAR_BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// Exact IEEE-754 powers of ten `10^0 ..= 10^22` (all representable with 0 rounding error in `f64`).
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Returns a non-zero mask with bit 7 set in the lowest byte of `w` (little-endian)
+/// that is `< 0x20` (control character), `b'"'`, or `b'\\'`. Returns `0` if all 8 bytes are clean.
+#[inline(always)]
+fn swar_special_mask(w: u64) -> u64 {
+    let q = w ^ SWAR_QUOTE;
+    let b = w ^ SWAR_BSLASH;
+    let has_q = q.wrapping_sub(SWAR_LO) & !q;
+    let has_b = b.wrapping_sub(SWAR_LO) & !b;
+    let has_c = w.wrapping_sub(SWAR_CTRL) & !w;
+    (has_q | has_b | has_c) & SWAR_HI
+}
+
+/// Find the index of the first byte in `bytes` that is `< 0x20`, `b'"'`, or `b'\\'`,
+/// or `bytes.len()` if the entire slice is clean. Uses 32-byte unrolled SWAR scanning.
+#[inline]
+fn find_first_special(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let w0 = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap());
+        if (swar_special_mask(w0)
+            | swar_special_mask(w1)
+            | swar_special_mask(w2)
+            | swar_special_mask(w3))
+            != 0
+        {
+            break;
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mask = swar_special_mask(w);
+        if mask != 0 {
+            return i + (mask.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Fast O(1) hash mapping a byte slice into `0..64`.
+#[inline(always)]
+fn hash_bytes_64(b: &[u8]) -> usize {
+    let len = b.len();
+    let mut h = (len as u64).wrapping_mul(0x517cc1b727220a95);
+    if len >= 8 {
+        let first = u64::from_ne_bytes(b[0..8].try_into().unwrap());
+        let mid_start = (len >> 1) - 4;
+        let mid = u64::from_ne_bytes(b[mid_start..mid_start + 8].try_into().unwrap());
+        let last = u64::from_ne_bytes(b[len - 8..len].try_into().unwrap());
+        h = (h ^ first).wrapping_mul(0x517cc1b727220a95);
+        h = (h ^ mid).wrapping_mul(0x517cc1b727220a95);
+        h ^= last;
+    } else if len >= 4 {
+        let first = u32::from_ne_bytes(b[0..4].try_into().unwrap()) as u64;
+        let last = u32::from_ne_bytes(b[len - 4..len].try_into().unwrap()) as u64;
+        h ^= first | (last << 32);
+    } else if len > 0 {
+        let v = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
+        h ^= v;
+    }
+    ((h ^ (h >> 32)).wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize
+}
+
+/// Cached shape + unescaped raw key sequence for speculative homogeneous object parsing.
+#[derive(Clone, Copy)]
+struct ObjTemplate<'a> {
+    len: usize,
+    keys: [&'a [u8]; TEMPLATE_MAX_PROPS],
+    shapes_after: [ShapeId; TEMPLATE_MAX_PROPS],
+}
+
+impl<'a> ObjTemplate<'a> {
+    const EMPTY: Self = Self {
+        len: 0,
+        keys: [&[]; TEMPLATE_MAX_PROPS],
+        shapes_after: [0; TEMPLATE_MAX_PROPS],
+    };
+}
+
+/// Fast direct byte-slice JSON.parse writing straight into Kodra's arena heap and Shape tree.
+pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result<Value, String> {
+    let mut p = JsonParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+        heap,
+        interner,
+        key_cache: [("", INVALID_ATOM); KEY_CACHE_SIZE],
+        str_cache: [("", INVALID_STR); STR_CACHE_SIZE],
+        templates: [ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH],
+    };
+    p.skip_ws();
+    let val = p.parse_value(0, 0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(format!("Unexpected token in JSON at position {}", p.pos));
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    heap: &'a mut Heap,
+    interner: &'a mut Interner,
+    key_cache: [(&'a str, Atom); KEY_CACHE_SIZE],
+    str_cache: [(&'a str, u32); STR_CACHE_SIZE],
+    templates: [ObjTemplate<'a>; TEMPLATE_MAX_DEPTH],
+}
+
+#[inline(always)]
+fn push_obj_val(
+    inline_vals: &mut [Value; TEMPLATE_MAX_PROPS],
+    overflow_vals: &mut Option<Vec<Value>>,
+    count: &mut usize,
+    val: Value,
+) {
+    if let Some(ov) = overflow_vals {
+        ov.push(val);
+    } else if *count < TEMPLATE_MAX_PROPS {
+        inline_vals[*count] = val;
+    } else {
+        let mut v = Vec::with_capacity(TEMPLATE_MAX_PROPS * 2);
+        v.extend_from_slice(inline_vals);
+        v.push(val);
+        *overflow_vals = Some(v);
+    }
+    *count += 1;
+}
+
+impl<'a> JsonParser<'a> {
+    #[inline(always)]
+    fn skip_ws(&mut self) {
+        if let Some(&b) = self.bytes.get(self.pos) {
+            if b > b' ' {
+                return;
+            }
+        }
+        self.skip_ws_slow();
+    }
+
+    #[cold]
+    fn skip_ws_slow(&mut self) {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        while self.pos < len {
+            match bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn intern_key_cached(&mut self, s: &'a str) -> Atom {
+        let slot = hash_bytes_64(s.as_bytes());
+        let entry = self.key_cache[slot];
+        if entry.1 != INVALID_ATOM && entry.0 == s {
+            return entry.1;
+        }
+        let atom = self.interner.intern(s);
+        self.key_cache[slot] = (s, atom);
+        atom
+    }
+
+    #[inline(always)]
+    fn alloc_borrowed_str(&mut self, s: &'a str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        let slot = hash_bytes_64(s.as_bytes());
+        let entry = self.str_cache[slot];
+        if entry.1 != INVALID_STR && entry.0 == s {
+            return entry.1;
+        }
+        let id = self.heap.alloc_str(s);
+        self.str_cache[slot] = (s, id);
+        id
+    }
+
+    fn parse_value(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err("Unexpected end of JSON input".into());
+        };
+        match b {
+            b'"' => {
+                let s = self.parse_string_raw()?;
+                let id = match s {
+                    StrSlice::Borrowed(slice) => self.alloc_borrowed_str(slice),
+                    StrSlice::Owned(string) => self.heap.alloc_string(string),
+                };
+                Ok(Value::from_str_id(id))
+            }
+            b'{' => self.parse_object(depth, obj_depth),
+            b'[' => self.parse_array(depth, obj_depth),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                    self.pos += 4;
+                    Ok(Value::TRUE)
+                } else {
+                    Err(format!("Invalid token at {}", self.pos))
+                }
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                    self.pos += 5;
+                    Ok(Value::FALSE)
+                } else {
+                    Err(format!("Invalid token at {}", self.pos))
+                }
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                    self.pos += 4;
+                    Ok(Value::NULL)
+                } else {
+                    Err(format!("Invalid token at {}", self.pos))
+                }
+            }
+            _ => Err(format!("Unexpected character '{}' at {}", b as char, self.pos)),
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(Value::from_obj_id(self.heap.alloc_array(Vec::new())));
+        }
+        let rem = self.bytes.len() - self.pos;
+        let init_cap = if depth <= 1 && rem > 1024 {
+            32
+        } else if rem > 64 {
+            8
+        } else {
+            4
+        };
+        let mut elems = Vec::with_capacity(init_cap);
+        loop {
+            let v = self.parse_value(depth + 1, obj_depth)?;
+            elems.push(v);
+            let delim = match self.bytes.get(self.pos) {
+                Some(&b) if b > b' ' => Some(b),
+                _ => {
+                    self.skip_ws();
+                    self.bytes.get(self.pos).copied()
+                }
+            };
+            match delim {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("Expected ',' or ']' in JSON array at {}", self.pos)),
+            }
+        }
+        Ok(Value::from_obj_id(self.heap.alloc_array(elems)))
+    }
+
+    fn parse_object(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(Value::from_obj_id(self.heap.alloc_plain_obj()));
+        }
+
+        let mut inline_vals = [Value::UNDEFINED; TEMPLATE_MAX_PROPS];
+        let mut overflow_vals: Option<Vec<Value>> = None;
+        let mut count = 0usize;
+        let mut cur_shape = self.heap.plain_root_shape;
+
+        // Speculative template fast path: for repeated homogeneous objects at this depth,
+        // compare raw key bytes directly against the cached template (skipping string scan,
+        // interner lookup, and shape transition lookups) and allocate in one shot.
+        if obj_depth < TEMPLATE_MAX_DEPTH {
+            let tpl_len = self.templates[obj_depth].len;
+            if tpl_len > 0 {
+                for idx in 0..tpl_len {
+                    self.skip_ws();
+                    let exp = self.templates[obj_depth].keys[idx];
+                    let p = self.pos;
+                    if self.bytes.len() - p < exp.len() + 2 {
+                        break;
+                    }
+                    let end_quote = p + 1 + exp.len();
+                    if self.bytes[p] != b'"'
+                        || self.bytes[end_quote] != b'"'
+                        || &self.bytes[p + 1..end_quote] != exp
+                    {
+                        break;
+                    }
+                    self.pos = end_quote + 1;
+                    if self.bytes.get(self.pos) == Some(&b':') {
+                        self.pos += 1;
+                    } else {
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return Err(format!("Expected ':' in JSON object at {}", self.pos));
+                        }
+                        self.pos += 1;
+                    }
+                    let val = self.parse_value(depth + 1, obj_depth + 1)?;
+                    inline_vals[idx] = val;
+                    cur_shape = self.templates[obj_depth].shapes_after[idx];
+                    count = idx + 1;
+
+                    let delim = match self.bytes.get(self.pos) {
+                        Some(&b) if b > b' ' => Some(b),
+                        _ => {
+                            self.skip_ws();
+                            self.bytes.get(self.pos).copied()
+                        }
+                    };
+                    match delim {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            let obj = self.heap.alloc_literal_obj(cur_shape, &inline_vals[..count]);
+                            return Ok(Value::from_obj_id(obj));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Expected ',' or '}}' in JSON object at {}",
+                                self.pos
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // General shape-guided object parse (used on first object, schema changes,
+        // escaped/duplicate keys, or > TEMPLATE_MAX_PROPS properties).
+        let mut can_template = obj_depth < TEMPLATE_MAX_DEPTH;
+        let mut new_tpl_keys: [&'a [u8]; TEMPLATE_MAX_PROPS] = [&[]; TEMPLATE_MAX_PROPS];
+        let mut new_tpl_shapes: [ShapeId; TEMPLATE_MAX_PROPS] = [0; TEMPLATE_MAX_PROPS];
+        if can_template && count > 0 {
+            new_tpl_keys[..count].copy_from_slice(&self.templates[obj_depth].keys[..count]);
+            new_tpl_shapes[..count]
+                .copy_from_slice(&self.templates[obj_depth].shapes_after[..count]);
+        }
+
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(format!("Expected string key in JSON object at {}", self.pos));
+            }
+            let key_raw = self.parse_string_raw()?;
+            let (atom, raw_key) = match key_raw {
+                StrSlice::Borrowed(s) => (self.intern_key_cached(s), Some(s.as_bytes())),
+                StrSlice::Owned(ref s) => (self.interner.intern(s), None),
+            };
+            if self.bytes.get(self.pos) == Some(&b':') {
+                self.pos += 1;
+            } else {
+                self.skip_ws();
+                if self.bytes.get(self.pos) != Some(&b':') {
+                    return Err(format!("Expected ':' in JSON object at {}", self.pos));
+                }
+                self.pos += 1;
+            }
+            let val = self.parse_value(depth + 1, obj_depth + 1)?;
+
+            let (next_shape, slot) = self.heap.shapes.transition_add(cur_shape, atom);
+            if next_shape == cur_shape {
+                // Duplicate key: overwrite existing slot, keep shape and property order.
+                can_template = false;
+                let s = slot as usize;
+                if let Some(ref mut ov) = overflow_vals {
+                    ov[s] = val;
+                } else {
+                    inline_vals[s] = val;
+                }
+            } else {
+                cur_shape = next_shape;
+                if can_template {
+                    if let (Some(kb), true) = (raw_key, count < TEMPLATE_MAX_PROPS) {
+                        new_tpl_keys[count] = kb;
+                        new_tpl_shapes[count] = cur_shape;
+                    } else {
+                        can_template = false;
+                    }
+                }
+                push_obj_val(&mut inline_vals, &mut overflow_vals, &mut count, val);
+            }
+
+            let delim = match self.bytes.get(self.pos) {
+                Some(&b) if b > b' ' => Some(b),
+                _ => {
+                    self.skip_ws();
+                    self.bytes.get(self.pos).copied()
+                }
+            };
+            match delim {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("Expected ',' or '}}' in JSON object at {}", self.pos)),
+            }
+        }
+
+        let obj = if let Some(ref ov) = overflow_vals {
+            self.heap.alloc_literal_obj(cur_shape, ov)
+        } else {
+            self.heap.alloc_literal_obj(cur_shape, &inline_vals[..count])
+        };
+
+        if can_template && count > 0 {
+            self.templates[obj_depth] = ObjTemplate {
+                len: count,
+                keys: new_tpl_keys,
+                shapes_after: new_tpl_shapes,
+            };
+        }
+
+        Ok(Value::from_obj_id(obj))
+    }
+
+    #[inline]
+    fn parse_string_raw(&mut self) -> Result<StrSlice<'a>, String> {
+        self.pos += 1; // opening '"'
+        let start = self.pos;
+        let rest = &self.bytes[start..];
+        let offset = find_first_special(rest);
+        if offset == rest.len() {
+            return Err("Unterminated JSON string".into());
+        }
+        let i = start + offset;
+        let b = self.bytes[i];
+        if b == b'"' {
+            let slice = &self.src[start..i];
+            self.pos = i + 1;
+            return Ok(StrSlice::Borrowed(slice));
+        }
+        if b == b'\\' {
+            self.pos = i;
+            return self.parse_string_escaped(start);
+        }
+        Err(format!("Unescaped control character in JSON string at {i}"))
+    }
+
+    #[cold]
+    fn parse_string_escaped(&mut self, start: usize) -> Result<StrSlice<'a>, String> {
+        let mut out = String::from(&self.src[start..self.pos]);
+        let bytes = self.bytes;
+        let len = bytes.len();
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(StrSlice::Owned(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(&e) = bytes.get(self.pos) else {
+                    return Err("Unterminated escape in JSON string".into());
+                };
+                self.pos += 1;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0C'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > len {
+                            return Err("Incomplete \\u escape in JSON".into());
+                        }
+                        let Some(code) = parse_hex4(&bytes[self.pos..self.pos + 4]) else {
+                            return Err(format!("Invalid \\u escape at {}", self.pos));
+                        };
+                        self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.pos + 6 <= len
+                            && bytes[self.pos] == b'\\'
+                            && bytes[self.pos + 1] == b'u'
+                        {
+                            if let Some(low) = parse_hex4(&bytes[self.pos + 2..self.pos + 6]) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    self.pos += 6;
+                                    let cp =
+                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                    _ => return Err(format!("Invalid escape '\\{}' in JSON", e as char)),
+                }
+            } else if b < 0x20 {
+                return Err(format!(
+                    "Unescaped control character in JSON string at {}",
+                    self.pos
+                ));
+            } else {
+                let span_len = find_first_special(&bytes[self.pos..]);
+                out.push_str(&self.src[self.pos..self.pos + span_len]);
+                self.pos += span_len;
+            }
+        }
+        Err("Unterminated JSON string".into())
+    }
+
+    #[inline]
+    fn parse_number(&mut self) -> Result<Value, String> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let neg = if bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let Some(&first_digit) = bytes.get(self.pos) else {
+            return Err(format!("Invalid number at {start}"));
+        };
+        if !first_digit.is_ascii_digit() {
+            return Err(format!("Invalid number at {start}"));
+        }
+        let mut mantissa: u64 = (first_digit - b'0') as u64;
+        self.pos += 1;
+        let mut overflow = false;
+        if first_digit == b'0' {
+            if self.pos < len && bytes[self.pos].is_ascii_digit() {
+                return Err(format!("Invalid number with leading zero at {start}"));
+            }
+        } else {
+            while self.pos < len {
+                let d = bytes[self.pos].wrapping_sub(b'0');
+                if d <= 9 {
+                    if !overflow {
+                        mantissa = mantissa * 10 + d as u64;
+                        if mantissa > (1u64 << 53) {
+                            overflow = true;
+                        }
+                    }
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let next = bytes.get(self.pos).copied();
+        if !matches!(next, Some(b'.' | b'e' | b'E')) {
+            if !overflow {
+                if !neg {
+                    if mantissa <= i32::MAX as u64 {
+                        return Ok(Value::from_int(mantissa as i32));
+                    }
+                    return Ok(Value::from_f64(mantissa as f64));
+                }
+                if mantissa == 0 {
+                    return Ok(Value::from_f64(-0.0));
+                }
+                if mantissa <= i32::MAX as u64 {
+                    return Ok(Value::from_int(-(mantissa as i32)));
+                }
+                if mantissa == (i32::MAX as u64) + 1 {
+                    return Ok(Value::from_int(i32::MIN));
+                }
+                return Ok(Value::from_f64(-(mantissa as f64)));
+            }
+            let s = &self.src[start..self.pos];
+            let f = s.parse::<f64>().map_err(|_| format!("Invalid number '{s}'"))?;
+            return Ok(Value::from_f64(f));
+        }
+
+        let mut frac_digits: usize = 0;
+        if next == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < len {
+                let d = bytes[self.pos].wrapping_sub(b'0');
+                if d <= 9 {
+                    if !overflow {
+                        mantissa = mantissa * 10 + d as u64;
+                        if mantissa > (1u64 << 53) {
+                            overflow = true;
+                        }
+                    }
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            frac_digits = self.pos - frac_start;
+            if frac_digits == 0 {
+                return Err(format!("Invalid number at {start}"));
+            }
+        }
+
+        let has_exp = matches!(bytes.get(self.pos), Some(b'e' | b'E'));
+        if has_exp {
+            self.pos += 1;
+            if matches!(bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("Invalid exponent in number at {start}"));
+            }
+        }
+
+        // Clinger's theorem: both `mantissa <= 2^53` and `10^frac_digits` (`<= 10^22`) are exact
+        // in IEEE-754 f64, so a single IEEE-754 division is guaranteed 100% bit-exact.
+        if !has_exp && !overflow && frac_digits <= 22 {
+            let mut f = (mantissa as f64) / POW10[frac_digits];
+            if neg {
+                f = -f;
+            }
+            return Ok(Value::from_f64(f));
+        }
+
+        let s = &self.src[start..self.pos];
+        let f = s.parse::<f64>().map_err(|_| format!("Invalid number '{s}'"))?;
+        Ok(Value::from_f64(f))
+    }
+}
+
+#[inline]
+fn parse_hex4(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &c in b {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'f' => (c - b'a' + 10) as u32,
+            b'A'..=b'F' => (c - b'A' + 10) as u32,
+            _ => return None,
+        };
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
+enum StrSlice<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+/// O(1) shallow size estimator (up to 3 levels) for pre-sizing the `JSON.stringify` output buffer.
+/// Handles `{ wrapper: [ { fields... }, ... ] }` without reallocations.
+#[inline]
+fn estimate_json_capacity(val: Value, heap: &Heap, interner: &Interner, depth: usize) -> usize {
+    if let Some(sid) = val.as_str_id() {
+        return heap.str_ref(sid).len() + 2;
+    }
+    if val.is_number() {
+        return 14;
+    }
+    if let Some(oid) = val.as_obj_id() {
+        let obj = &heap.objects[oid as usize];
+        match obj.kind {
+            ObjKind::Array => {
+                let arr = &heap.arrays[obj.extra as usize];
+                if arr.is_empty() {
+                    return 2;
+                }
+                let per_elem = if depth < 3 {
+                    let s0 = estimate_json_capacity(arr[0], heap, interner, depth + 1);
+                    let s = if arr.len() > 1 {
+                        s0.max(estimate_json_capacity(arr[1], heap, interner, depth + 1))
+                    } else {
+                        s0
+                    };
+                    s + 1
+                } else {
+                    16
+                };
+                return (arr.len().saturating_mul(per_elem) + 2).min(1 << 20);
+            }
+            ObjKind::Date => return 26,
+            ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => return 4,
+            _ => {
+                if depth >= 3 {
+                    return 32;
+                }
+                let prop_order = &heap.shapes.get(obj.shape).prop_order;
+                let n = prop_order.len();
+                if n > 32 {
+                    return (n.saturating_mul(32)).min(1 << 20);
+                }
+                let mut sum = 2usize;
+                let inline_n = n.min(INLINE_SLOTS);
+                for (idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+                    sum = sum.saturating_add(interner.resolve(atom).len() + 4);
+                    sum = sum.saturating_add(estimate_json_capacity(
+                        obj.inline_slots[idx],
+                        heap,
+                        interner,
+                        depth + 1,
+                    ));
+                }
+                if n > INLINE_SLOTS {
+                    let ov = &heap.overflow_slots[obj.overflow as usize];
+                    for (idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                        sum = sum.saturating_add(interner.resolve(atom).len() + 4);
+                        sum = sum.saturating_add(estimate_json_capacity(
+                            ov[idx],
+                            heap,
+                            interner,
+                            depth + 1,
+                        ));
+                    }
+                }
+                return sum.min(1 << 20);
+            }
+        }
+    }
+    6
+}
+
+/// Fast direct `JSON.stringify` into a single pre-sized `String` buffer.
+pub fn json_stringify(val: Value, heap: &Heap, interner: &Interner) -> Result<Option<String>, String> {
+    if val.is_undefined() || val.is_sym() {
+        return Ok(None);
+    }
+    if let Some(oid) = val.as_obj_id() {
+        if matches!(
+            heap.objects[oid as usize].kind,
+            ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+        ) {
+            return Ok(None);
+        }
+    }
+    let est = estimate_json_capacity(val, heap, interner, 0);
+    let cap = est.saturating_add(est >> 5).saturating_add(32).clamp(256, 1 << 20);
+    let mut out = Vec::with_capacity(cap);
+    write_json_value(val, heap, interner, &mut out, 0)?;
+    // SAFETY: every byte appended to `out` is either ASCII JSON syntax/numbers/escapes
+    // or copied verbatim from valid UTF-8 `&str` values.
+    Ok(Some(unsafe { String::from_utf8_unchecked(out) }))
+}
+
+#[inline]
+fn write_i32(out: &mut Vec<u8>, i: i32) {
+    if (0..10).contains(&i) {
+        out.push(b'0' + i as u8);
+        return;
+    }
+    let mut buf = [0u8; 12];
+    let mut pos = buf.len();
+    let neg = i < 0;
+    let mut v = i.unsigned_abs();
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn write_i64(out: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn write_js_f64(out: &mut Vec<u8>, f: f64) {
+    if !f.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    if f == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    // Fast zero-allocation exact integer formatting for all IEEE-754 safe integers (|f| < 2^53).
+    if f.abs() < 9007199254740992.0 && f.trunc() == f {
+        write_i64(out, f as i64);
+        return;
+    }
+    write_js_f64_ryu(out, f);
+}
+
+#[inline(never)]
+fn write_js_f64_ryu(out: &mut Vec<u8>, f: f64) {
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format_finite(f);
+    if let Some(stripped) = s.strip_suffix(".0") {
+        out.extend_from_slice(stripped.as_bytes());
+        return;
+    }
+    if let Some(e_pos) = s.find('e') {
+        let (mant, exp_str) = s.split_at(e_pos);
+        let exp = parse_small_i32(&exp_str.as_bytes()[1..]);
+        let mant_clean = mant.strip_suffix(".0").unwrap_or(mant);
+        if (-6..21).contains(&exp) {
+            write_expanded_decimal(out, mant_clean, exp);
+            return;
+        }
+        out.extend_from_slice(mant_clean.as_bytes());
+        if exp >= 0 {
+            out.extend_from_slice(b"e+");
+        } else {
+            out.push(b'e');
+        }
+        write_i32(out, exp);
+        return;
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[inline]
+fn parse_small_i32(bytes: &[u8]) -> i32 {
+    let (neg, rest) = match bytes.first() {
+        Some(&b'-') => (true, &bytes[1..]),
+        Some(&b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mut v = 0i32;
+    for &b in rest {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            v = v * 10 + d as i32;
+        }
+    }
+    if neg { -v } else { v }
+}
+
+fn write_expanded_decimal(out: &mut Vec<u8>, mant: &str, exp: i32) {
+    let bytes = mant.as_bytes();
+    let neg = bytes.first() == Some(&b'-');
+    let body = if neg { &bytes[1..] } else { bytes };
+    let mut digits = [0u8; 32];
+    let mut dlen = 0usize;
+    let mut frac_len = 0i32;
+    let mut seen_dot = false;
+    for &b in body {
+        if b == b'.' {
+            seen_dot = true;
+        } else {
+            digits[dlen] = b;
+            dlen += 1;
+            if seen_dot {
+                frac_len += 1;
+            }
+        }
+    }
+    let point = (dlen as i32) - frac_len + exp;
+    if neg {
+        out.push(b'-');
+    }
+    let dslice = &digits[..dlen];
+    if point <= 0 {
+        out.extend_from_slice(b"0.");
+        for _ in 0..(-point) {
+            out.push(b'0');
+        }
+        out.extend_from_slice(dslice);
+    } else if (point as usize) >= dlen {
+        out.extend_from_slice(dslice);
+        for _ in 0..((point as usize) - dlen) {
+            out.push(b'0');
+        }
+    } else {
+        let p = point as usize;
+        out.extend_from_slice(&dslice[..p]);
+        out.push(b'.');
+        out.extend_from_slice(&dslice[p..]);
+    }
+}
+
+/// Inline leaf dispatcher: strings, ints, floats, bools, and null serialize without recursive calls.
+#[inline(always)]
+fn write_json_value(
+    val: Value,
+    heap: &Heap,
+    interner: &Interner,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), String> {
+    if let Some(sid) = val.as_str_id() {
+        write_json_string(heap.str_ref(sid), out);
+        return Ok(());
+    }
+    if let Some(i) = val.as_int() {
+        write_i32(out, i);
+        return Ok(());
+    }
+    if let Some(f) = val.as_f64() {
+        write_js_f64(out, f);
+        return Ok(());
+    }
+    if let Some(oid) = val.as_obj_id() {
+        return write_json_obj(oid, heap, interner, out, depth);
+    }
+    if let Some(b) = val.as_bool() {
+        out.extend_from_slice(if b { b"true" } else { b"false" });
+        return Ok(());
+    }
+    out.extend_from_slice(b"null");
+    Ok(())
+}
+
+#[inline(always)]
+fn write_json_object_prop(
+    atom: Atom,
+    v: Value,
+    heap: &Heap,
+    interner: &Interner,
+    out: &mut Vec<u8>,
+    depth: usize,
+    first: &mut bool,
+) -> Result<(), String> {
+    if v.is_undefined() || v.is_sym() {
+        return Ok(());
+    }
+    if let Some(void) = v.as_obj_id() {
+        if matches!(
+            heap.objects[void as usize].kind,
+            ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+        ) {
+            return Ok(());
+        }
+    }
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    write_json_key_colon(interner.resolve(atom), out);
+    write_json_value(v, heap, interner, out, depth + 1)
+}
+
+fn write_json_obj(
+    oid: u32,
+    heap: &Heap,
+    interner: &Interner,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_STRINGIFY_DEPTH {
+        return Err("Converting circular structure to JSON".into());
+    }
+    let obj = &heap.objects[oid as usize];
+    match obj.kind {
+        ObjKind::Array => {
+            let arr = &heap.arrays[obj.extra as usize];
+            if arr.is_empty() {
+                out.extend_from_slice(b"[]");
+                return Ok(());
+            }
+            out.push(b'[');
+            write_json_value(arr[0], heap, interner, out, depth + 1)?;
+            for &elem in &arr[1..] {
+                out.push(b',');
+                write_json_value(elem, heap, interner, out, depth + 1)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        ObjKind::Date => {
+            let ms = heap.dates[obj.extra as usize];
+            if ms.is_finite() {
+                let iso = crate::builtins::format_iso_date(ms);
+                write_json_string(&iso, out);
+            } else {
+                out.extend_from_slice(b"null");
+            }
+            Ok(())
+        }
+        ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        _ => {
+            let prop_order = &heap.shapes.get(obj.shape).prop_order;
+            let n = prop_order.len();
+            if n == 0 {
+                out.extend_from_slice(b"{}");
+                return Ok(());
+            }
+            out.push(b'{');
+            let mut first = true;
+            let inline_n = n.min(INLINE_SLOTS);
+            for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+                let v = obj.inline_slots[slot_idx];
+                write_json_object_prop(atom, v, heap, interner, out, depth, &mut first)?;
+            }
+            if n > INLINE_SLOTS {
+                let ov = &heap.overflow_slots[obj.overflow as usize];
+                for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                    let v = ov[ov_idx];
+                    write_json_object_prop(atom, v, heap, interner, out, depth, &mut first)?;
+                }
+            }
+            out.push(b'}');
+            Ok(())
+        }
+    }
+}
+
+#[inline(always)]
+fn write_clean_quoted(out: &mut Vec<u8>, bytes: &[u8], with_colon: bool) {
+    let len = bytes.len();
+    let extra = if with_colon { 3 } else { 2 };
+    out.reserve(len + extra);
+    let cur = out.len();
+    // SAFETY: `out.reserve(len + extra)` guarantees sufficient spare capacity,
+    // `bytes` cannot alias `out`, and every byte in `cur..cur + len + extra` is initialized.
+    unsafe {
+        let dst = out.as_mut_ptr().add(cur);
+        *dst = b'"';
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(1), len);
+        *dst.add(1 + len) = b'"';
+        if with_colon {
+            *dst.add(2 + len) = b':';
+        }
+        out.set_len(cur + len + extra);
+    }
+}
+
+#[inline]
+fn write_json_string(s: &str, out: &mut Vec<u8>) {
+    let bytes = s.as_bytes();
+    let first = find_first_special(bytes);
+    if first == bytes.len() {
+        write_clean_quoted(out, bytes, false);
+    } else {
+        write_escaped_quoted(out, bytes, first, false);
+    }
+}
+
+#[inline]
+fn write_json_key_colon(s: &str, out: &mut Vec<u8>) {
+    let bytes = s.as_bytes();
+    let first = find_first_special(bytes);
+    if first == bytes.len() {
+        write_clean_quoted(out, bytes, true);
+    } else {
+        write_escaped_quoted(out, bytes, first, true);
+    }
+}
+
+#[cold]
+fn write_escaped_quoted(out: &mut Vec<u8>, bytes: &[u8], first: usize, with_colon: bool) {
+    out.reserve(bytes.len() + 8);
+    out.push(b'"');
+    if first > 0 {
+        out.extend_from_slice(&bytes[..first]);
+    }
+    write_json_escape(bytes[first], out);
+    let mut pos = first + 1;
+    while pos < bytes.len() {
+        let span = find_first_special(&bytes[pos..]);
+        if span > 0 {
+            out.extend_from_slice(&bytes[pos..pos + span]);
+            pos += span;
+        }
+        if pos < bytes.len() {
+            write_json_escape(bytes[pos], out);
+            pos += 1;
+        }
+    }
+    if with_colon {
+        out.extend_from_slice(b"\":");
+    } else {
+        out.push(b'"');
+    }
+}
+
+#[cold]
+fn write_json_escape(b: u8, out: &mut Vec<u8>) {
+    match b {
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x0C => out.extend_from_slice(b"\\f"),
+        _ => {
+            let esc = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX_LOWER[(b >> 4) as usize],
+                HEX_LOWER[(b & 0x0F) as usize],
+            ];
+            out.extend_from_slice(&esc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::format_js_number;
+
+    fn test_heap_interner() -> (Heap, Interner) {
+        let mut heap = Heap::new();
+        let obj_proto = heap.alloc_plain_obj();
+        heap.object_proto = obj_proto;
+        heap.plain_root_shape = heap.shapes.root_for_proto(obj_proto);
+        let arr_proto = heap.alloc_plain_obj();
+        heap.array_proto = arr_proto;
+        heap.array_root_shape = heap.shapes.root_for_proto(arr_proto);
+        let date_proto = heap.alloc_plain_obj();
+        heap.date_proto = date_proto;
+        heap.date_root_shape = heap.shapes.root_for_proto(date_proto);
+        let fn_proto = heap.alloc_plain_obj();
+        heap.function_proto = fn_proto;
+        heap.fn_root_shape = heap.shapes.root_for_proto(fn_proto);
+        (heap, Interner::new())
+    }
+
+    #[test]
+    fn swar_special_mask_exhaustive() {
+        for lane in 0..8usize {
+            for b in 0u8..=255u8 {
+                let mut buf = [b'a'; 8];
+                buf[lane] = b;
+                let mask = swar_special_mask(u64::from_le_bytes(buf));
+                let expected = b < 0x20 || b == b'"' || b == b'\\';
+                if expected {
+                    assert_ne!(mask, 0, "missed special byte 0x{b:02x} at lane {lane}");
+                    assert_eq!(
+                        (mask.trailing_zeros() >> 3) as usize,
+                        lane,
+                        "wrong lane for byte 0x{b:02x} at lane {lane}"
+                    );
+                } else {
+                    assert_eq!(mask, 0, "false positive for byte 0x{b:02x} at lane {lane}");
+                }
+            }
+        }
+        // Verify 32-byte unrolled scan at every offset 0..70
+        for pos in 0..70usize {
+            let mut buf = vec![b'x'; 70];
+            buf[pos] = b'"';
+            assert_eq!(find_first_special(&buf), pos);
+            buf[pos] = b'\\';
+            assert_eq!(find_first_special(&buf), pos);
+            buf[pos] = 0x1F;
+            assert_eq!(find_first_special(&buf), pos);
+        }
+        assert_eq!(find_first_special(&vec![b'z'; 100]), 100);
+    }
+
+    #[test]
+    fn integer_and_float_formatting_exact() {
+        for i in [0, 1, -1, 9, 10, -10, 99, 100, -999, 123456789, i32::MAX, i32::MIN] {
+            let mut out = Vec::new();
+            write_i32(&mut out, i);
+            assert_eq!(String::from_utf8(out).unwrap(), i.to_string());
+        }
+        for n in [
+            0i64,
+            1,
+            -1,
+            1700000000000,
+            -1700000000000,
+            9007199254740991,
+            -9007199254740991,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let mut out = Vec::new();
+            write_i64(&mut out, n);
+            assert_eq!(String::from_utf8(out).unwrap(), n.to_string());
+        }
+        for f in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            0.1,
+            0.2,
+            0.3,
+            -0.000001,
+            1e-6,
+            1e-7,
+            -1e-7,
+            1e20,
+            1e21,
+            -1e21,
+            1700000000000.0,
+            1700000000001.5,
+            9007199254740991.0,
+            9007199254740992.0,
+            -9007199254740992.0,
+            3.141592653589793,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            5e-324,
+        ] {
+            let mut out = Vec::new();
+            write_js_f64(&mut out, f);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format_js_number(f),
+                "mismatch for f={f:?}"
+            );
+        }
+        for non_fin in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut out = Vec::new();
+            write_js_f64(&mut out, non_fin);
+            assert_eq!(String::from_utf8(out).unwrap(), "null");
+        }
+    }
+
+    #[test]
+    fn parse_number_bit_exact() {
+        let cases = [
+            "0",
+            "-0",
+            "-0.0",
+            "1",
+            "-1",
+            "42",
+            "-2147483648",
+            "2147483647",
+            "2147483648",
+            "1700000000000",
+            "1700000000001.5",
+            "-1700000000001.5",
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740994",
+            "0.1",
+            "0.2",
+            "0.3",
+            "3.14159265358979",
+            "3.141592653589793",
+            "0.0000000000000000000001",
+            "0.00000000000000000000001",
+            "1.7976931348623157e308",
+            "5e-324",
+            "1e-7",
+            "1e+21",
+        ];
+        let (mut heap, mut interner) = test_heap_interner();
+        for s in cases {
+            let v = json_parse(s, &mut heap, &mut interner).unwrap();
+            let got = v.as_number().unwrap();
+            let expected: f64 = s.parse().unwrap();
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "bit mismatch for {s}: got {got:?} vs expected {expected:?}"
+            );
+        }
+        for bad in ["01", "-01", "1.", "1e", "1e+", "-", ".5"] {
+            assert!(
+                json_parse(bad, &mut heap, &mut interner).is_err(),
+                "expected error for invalid JSON number '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_and_stringify_semantics_and_templates() {
+        let (mut heap, mut interner) = test_heap_interner();
+
+        // 1. Homogeneous array exercising ObjTemplate hits, prefix, extension, mismatch, and nested objects
+        let src = r#"[
+            {"_id":"a1","_creationTime":1700000000000,"author":"cliente","body":"lorem ipsum dolor sit amet lorem ipsum dolor sit amet ","createdAt":1700000000000,"meta":{"ok":true,"n":1}},
+            {"_id":"a2","_creationTime":1700000000001.5,"author":"atendente","body":"lorem ipsum dolor sit amet lorem ipsum dolor sit amet ","createdAt":1700000000001,"meta":{"ok":false,"n":2}},
+            {"_id":"a3","_creationTime":1700000000003},
+            {"_id":"a4","_creationTime":1700000000004.5,"author":"cliente","body":"x","createdAt":1700000000003,"meta":{"ok":true,"n":3},"extra":"more"},
+            {"diff":1,"other":"two"},
+            {}
+        ]"#;
+        let val = json_parse(src, &mut heap, &mut interner).unwrap();
+        let out = json_stringify(val, &heap, &interner).unwrap().unwrap();
+        let val2 = json_parse(&out, &mut heap, &mut interner).unwrap();
+        let out2 = json_stringify(val2, &heap, &interner).unwrap().unwrap();
+        assert_eq!(out, out2);
+
+        // 2. Duplicate keys (both inline, after template match, and > 16 overflow keys)
+        let dup = r#"[{"a":1,"b":2},{"a":10,"b":20,"a":30}]"#;
+        let dv = json_parse(dup, &mut heap, &mut interner).unwrap();
+        assert_eq!(
+            json_stringify(dv, &heap, &interner).unwrap().unwrap(),
+            r#"[{"a":1,"b":2},{"a":30,"b":20}]"#
+        );
+
+        let mut big = String::from("{");
+        for i in 0..20 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("\"k{i}\":{i}"));
+        }
+        big.push_str(",\"k0\":999,\"k19\":888}");
+        let bv = json_parse(&big, &mut heap, &mut interner).unwrap();
+        let bs = json_stringify(bv, &heap, &interner).unwrap().unwrap();
+        assert!(bs.starts_with(r#"{"k0":999,"k1":1,"#));
+        assert!(bs.ends_with(r#","k19":888}"#));
+
+        // 3. String escapes, control chars, UTF-8, surrogate pairs, long escaped strings
+        let esc = r#"{"s":"hi \"world\" \\ \/\b\f\n\r\t\u0001\u001f\u0041\uD83D\uDE00 café 日本語","\"k\"":1}"#;
+        let ev = json_parse(esc, &mut heap, &mut interner).unwrap();
+        let es = json_stringify(ev, &heap, &interner).unwrap().unwrap();
+        assert_eq!(
+            es,
+            r#"{"s":"hi \"world\" \\ /\b\f\n\r\t\u0001\u001fA😀 café 日本語","\"k\"":1}"#
+        );
+
+        // Unescaped control char must fail (both before and after escapes)
+        assert!(json_parse("\"a\nb\"", &mut heap, &mut interner).is_err());
+        assert!(json_parse("\"a\\nb\x01c\"", &mut heap, &mut interner).is_err());
+
+        // 4. Special stringify rules: undefined/symbol/fn omitted in obj, null in array, None at top-level
+        assert_eq!(json_stringify(Value::UNDEFINED, &heap, &interner).unwrap(), None);
+        let sym = Value::from_sym_id(0);
+        assert_eq!(json_stringify(sym, &heap, &interner).unwrap(), None);
+        let obj = heap.alloc_plain_obj();
+        let a_atom = interner.intern("a");
+        let b_atom = interner.intern("b");
+        let c_atom = interner.intern("c");
+        heap.set_own_prop(obj, a_atom, Value::UNDEFINED);
+        heap.set_own_prop(obj, b_atom, sym);
+        heap.set_own_prop(obj, c_atom, Value::from_int(7));
+        assert_eq!(
+            json_stringify(Value::from_obj_id(obj), &heap, &interner)
+                .unwrap()
+                .unwrap(),
+            r#"{"c":7}"#
+        );
+        let arr = heap.alloc_array(vec![Value::UNDEFINED, sym, Value::from_int(1)]);
+        assert_eq!(
+            json_stringify(Value::from_obj_id(arr), &heap, &interner)
+                .unwrap()
+                .unwrap(),
+            "[null,null,1]"
+        );
+
+        // 5. Circular object detection
+        let cyc = heap.alloc_plain_obj();
+        let self_atom = interner.intern("self");
+        heap.set_own_prop(cyc, self_atom, Value::from_obj_id(cyc));
+        assert!(json_stringify(Value::from_obj_id(cyc), &heap, &interner).is_err());
+    }
+}

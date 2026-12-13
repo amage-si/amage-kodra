@@ -1,0 +1,4944 @@
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
+    Value as ClVal,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+use kodra_bytecode::{Chunk, Op};
+use kodra_vm::{
+    jit_helpers, JitBackend, JitFn, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_OBJ,
+    TAG_PRIM, TAG_STR,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Native x86-64 / ARM64 Cranelift JIT backend for Kodra register bytecode.
+///
+/// Compiles hot Kodra functions directly to native machine code:
+/// - Pure-`i32` unboxed fast kernel for integer loops & self-recursion (with zero-side-effect
+///   overflow bailout back to boxed execution).
+/// - Direct register-passing `fast_self` self-recursion (zero stack arg buffers, zero `argc` checks).
+/// - All JS registers live in Cranelift SSA variables (physical CPU registers).
+/// - Inline NaN-boxed `i32` + direct SSE/NEON `both_f64` fast paths (zero redundant unboxing).
+/// - Inline `Mod`, `Neg`, `Inc`, `Dec`, `AddIntImm`, `ToNumber`, `BitNot`, `StrictEq`, truthiness.
+/// - Direct inline-cached own-property (`state == 1`) & prototype-method (`state == 3`) loads/stores,
+///   with SSA shape-guard reuse (`verified_addr`), cached `objects_ptr`, and cached dense array
+///   `(data_ptr, len)` headers across loop iterations.
+pub struct CraneliftJit {
+    opt_module: JITModule,
+    opt_helpers: HelperIds,
+    fast_module: JITModule,
+    fast_helpers: HelperIds,
+    builder_ctx: FunctionBuilderContext,
+    ctx: cranelift_codegen::Context,
+    next_fn_id: usize,
+}
+
+#[derive(Clone, Copy)]
+struct HelperIds {
+    add: FuncId,
+    sub: FuncId,
+    mul: FuncId,
+    div: FuncId,
+    rem: FuncId,
+    lt: FuncId,
+    lte: FuncId,
+    strict_eq: FuncId,
+    abstract_eq: FuncId,
+    is_truthy: FuncId,
+    to_i32: FuncId,
+    to_f64: FuncId,
+    get_global: FuncId,
+    set_global: FuncId,
+    get_prop: FuncId,
+    set_prop: FuncId,
+    get_elem: FuncId,
+    set_elem: FuncId,
+    get_length: FuncId,
+    load_const: FuncId,
+    new_object: FuncId,
+    new_object_literal: FuncId,
+    new_array: FuncId,
+    call: FuncId,
+    construct: FuncId,
+    concat_str: FuncId,
+    js_typeof: FuncId,
+    create_closure: FuncId,
+    deopt_interp: FuncId,
+}
+
+#[derive(Clone, Copy)]
+struct HelperRefs {
+    add: FuncRef,
+    sub: FuncRef,
+    mul: FuncRef,
+    div: FuncRef,
+    rem: FuncRef,
+    lt: FuncRef,
+    lte: FuncRef,
+    strict_eq: FuncRef,
+    abstract_eq: FuncRef,
+    is_truthy: FuncRef,
+    to_i32: FuncRef,
+    to_f64: FuncRef,
+    get_global: FuncRef,
+    set_global: FuncRef,
+    get_prop: FuncRef,
+    set_prop: FuncRef,
+    get_elem: FuncRef,
+    set_elem: FuncRef,
+    get_length: FuncRef,
+    load_const: FuncRef,
+    new_object: FuncRef,
+    new_object_literal: FuncRef,
+    new_array: FuncRef,
+    call: FuncRef,
+    construct: FuncRef,
+    concat_str: FuncRef,
+    js_typeof: FuncRef,
+    create_closure: FuncRef,
+    #[allow(dead_code)]
+    deopt_interp: FuncRef,
+}
+
+impl HelperIds {
+    fn import_into(&self, module: &mut JITModule, func: &mut cranelift_codegen::ir::Function) -> HelperRefs {
+        HelperRefs {
+            add: module.declare_func_in_func(self.add, func),
+            sub: module.declare_func_in_func(self.sub, func),
+            mul: module.declare_func_in_func(self.mul, func),
+            div: module.declare_func_in_func(self.div, func),
+            rem: module.declare_func_in_func(self.rem, func),
+            lt: module.declare_func_in_func(self.lt, func),
+            lte: module.declare_func_in_func(self.lte, func),
+            strict_eq: module.declare_func_in_func(self.strict_eq, func),
+            abstract_eq: module.declare_func_in_func(self.abstract_eq, func),
+            is_truthy: module.declare_func_in_func(self.is_truthy, func),
+            to_i32: module.declare_func_in_func(self.to_i32, func),
+            to_f64: module.declare_func_in_func(self.to_f64, func),
+            get_global: module.declare_func_in_func(self.get_global, func),
+            set_global: module.declare_func_in_func(self.set_global, func),
+            get_prop: module.declare_func_in_func(self.get_prop, func),
+            set_prop: module.declare_func_in_func(self.set_prop, func),
+            get_elem: module.declare_func_in_func(self.get_elem, func),
+            set_elem: module.declare_func_in_func(self.set_elem, func),
+            get_length: module.declare_func_in_func(self.get_length, func),
+            load_const: module.declare_func_in_func(self.load_const, func),
+            new_object: module.declare_func_in_func(self.new_object, func),
+            new_object_literal: module.declare_func_in_func(self.new_object_literal, func),
+            new_array: module.declare_func_in_func(self.new_array, func),
+            call: module.declare_func_in_func(self.call, func),
+            construct: module.declare_func_in_func(self.construct, func),
+            concat_str: module.declare_func_in_func(self.concat_str, func),
+            js_typeof: module.declare_func_in_func(self.js_typeof, func),
+            create_closure: module.declare_func_in_func(self.create_closure, func),
+            deopt_interp: module.declare_func_in_func(self.deopt_interp, func),
+        }
+    }
+}
+
+/// Safe deoptimization trampoline for speculative side-effect-free kernels:
+/// temporarily bypasses the chunk's JIT entry and re-executes cleanly in the interpreter.
+extern "C" fn jit_deopt_interp(
+    vm: *mut Vm,
+    chunk_idx: u32,
+    this_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let saved = vm.jit_entries[chunk_idx as usize].take();
+    let closure = vm.heap.alloc_closure(chunk_idx, Vec::new());
+    let args = if argc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+    };
+    let res = vm.call_closure(closure, Value::from_bits(this_bits), args);
+    vm.jit_entries[chunk_idx as usize] = saved;
+    vm.sync_jit_ptrs();
+    match res {
+        Ok(v) => v.bits(),
+        Err(e) => {
+            vm.pending_exception_bits = e.bits();
+            JIT_EXCEPTION_BITS
+        }
+    }
+}
+
+fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", opt_level)
+        .map_err(|e| e.to_string())?;
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| e.to_string())?;
+    flag_builder.set("is_pic", "false").map_err(|e| e.to_string())?;
+
+    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| e.to_string())?;
+
+    let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    jb.symbol("kodra_jit_add", jit_helpers::jit_add as *const u8);
+    jb.symbol("kodra_jit_sub", jit_helpers::jit_sub as *const u8);
+    jb.symbol("kodra_jit_mul", jit_helpers::jit_mul as *const u8);
+    jb.symbol("kodra_jit_div", jit_helpers::jit_div as *const u8);
+    jb.symbol("kodra_jit_mod", jit_helpers::jit_mod as *const u8);
+    jb.symbol("kodra_jit_lt", jit_helpers::jit_lt as *const u8);
+    jb.symbol("kodra_jit_lte", jit_helpers::jit_lte as *const u8);
+    jb.symbol("kodra_jit_strict_eq", jit_helpers::jit_strict_eq as *const u8);
+    jb.symbol("kodra_jit_abstract_eq", jit_helpers::jit_abstract_eq as *const u8);
+    jb.symbol("kodra_jit_is_truthy", jit_helpers::jit_is_truthy as *const u8);
+    jb.symbol("kodra_jit_to_i32", jit_helpers::jit_to_i32 as *const u8);
+    jb.symbol("kodra_jit_to_f64", jit_helpers::jit_to_f64 as *const u8);
+    jb.symbol("kodra_jit_get_global", jit_helpers::jit_get_global as *const u8);
+    jb.symbol("kodra_jit_set_global", jit_helpers::jit_set_global as *const u8);
+    jb.symbol("kodra_jit_get_prop", jit_helpers::jit_get_prop as *const u8);
+    jb.symbol("kodra_jit_set_prop", jit_helpers::jit_set_prop as *const u8);
+    jb.symbol("kodra_jit_get_elem", jit_helpers::jit_get_elem as *const u8);
+    jb.symbol("kodra_jit_set_elem", jit_helpers::jit_set_elem as *const u8);
+    jb.symbol("kodra_jit_get_length", jit_helpers::jit_get_length as *const u8);
+    jb.symbol("kodra_jit_load_const", jit_helpers::jit_load_const as *const u8);
+    jb.symbol("kodra_jit_new_object", jit_helpers::jit_new_object as *const u8);
+    jb.symbol(
+        "kodra_jit_new_object_literal",
+        jit_helpers::jit_new_object_literal as *const u8,
+    );
+    jb.symbol("kodra_jit_new_array", jit_helpers::jit_new_array as *const u8);
+    jb.symbol("kodra_jit_call", jit_helpers::jit_call as *const u8);
+    jb.symbol("kodra_jit_construct", jit_helpers::jit_construct as *const u8);
+    jb.symbol("kodra_jit_concat_str", jit_helpers::jit_concat_str as *const u8);
+    jb.symbol("kodra_jit_typeof", jit_helpers::jit_typeof as *const u8);
+    jb.symbol(
+        "kodra_jit_create_closure",
+        jit_helpers::jit_create_closure as *const u8,
+    );
+    jb.symbol("kodra_jit_deopt_interp", jit_deopt_interp as *const u8);
+
+    let mut module = JITModule::new(jb);
+    let ptr_ty = module.target_config().pointer_type();
+
+    let decl = |m: &mut JITModule,
+                name: &str,
+                params: &[types::Type],
+                ret: Option<types::Type>|
+     -> Result<FuncId, String> {
+        let mut sig = m.make_signature();
+        for &p in params {
+            sig.params.push(AbiParam::new(p));
+        }
+        if let Some(r) = ret {
+            sig.returns.push(AbiParam::new(r));
+        }
+        m.declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| e.to_string())
+    };
+
+    let helpers = HelperIds {
+        add: decl(&mut module, "kodra_jit_add", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        sub: decl(&mut module, "kodra_jit_sub", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        mul: decl(&mut module, "kodra_jit_mul", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        div: decl(&mut module, "kodra_jit_div", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        rem: decl(&mut module, "kodra_jit_mod", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        lt: decl(&mut module, "kodra_jit_lt", &[ptr_ty, types::I64, types::I64], Some(types::I32))?,
+        lte: decl(&mut module, "kodra_jit_lte", &[ptr_ty, types::I64, types::I64], Some(types::I32))?,
+        strict_eq: decl(&mut module, "kodra_jit_strict_eq", &[ptr_ty, types::I64, types::I64], Some(types::I32))?,
+        abstract_eq: decl(&mut module, "kodra_jit_abstract_eq", &[ptr_ty, types::I64, types::I64], Some(types::I32))?,
+        is_truthy: decl(&mut module, "kodra_jit_is_truthy", &[ptr_ty, types::I64], Some(types::I32))?,
+        to_i32: decl(&mut module, "kodra_jit_to_i32", &[ptr_ty, types::I64], Some(types::I32))?,
+        to_f64: decl(&mut module, "kodra_jit_to_f64", &[ptr_ty, types::I64], Some(types::F64))?,
+        get_global: decl(&mut module, "kodra_jit_get_global", &[ptr_ty, types::I32], Some(types::I64))?,
+        set_global: decl(&mut module, "kodra_jit_set_global", &[ptr_ty, types::I32, types::I64], None)?,
+        get_prop: decl(&mut module, "kodra_jit_get_prop", &[ptr_ty, types::I64, types::I32, types::I32], Some(types::I64))?,
+        set_prop: decl(&mut module, "kodra_jit_set_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I32], Some(types::I64))?,
+        get_elem: decl(&mut module, "kodra_jit_get_elem", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
+        set_elem: decl(&mut module, "kodra_jit_set_elem", &[ptr_ty, types::I64, types::I64, types::I64], Some(types::I64))?,
+        get_length: decl(&mut module, "kodra_jit_get_length", &[ptr_ty, types::I64], Some(types::I64))?,
+        load_const: decl(&mut module, "kodra_jit_load_const", &[ptr_ty, types::I32, types::I32], Some(types::I64))?,
+        new_object: decl(&mut module, "kodra_jit_new_object", &[ptr_ty], Some(types::I64))?,
+        new_object_literal: decl(&mut module, "kodra_jit_new_object_literal", &[ptr_ty, types::I32, types::I32, ptr_ty, types::I32], Some(types::I64))?,
+        new_array: decl(&mut module, "kodra_jit_new_array", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
+        call: decl(&mut module, "kodra_jit_call", &[ptr_ty, types::I64, types::I64, ptr_ty, types::I32], Some(types::I64))?,
+        construct: decl(&mut module, "kodra_jit_construct", &[ptr_ty, types::I64, ptr_ty, types::I32], Some(types::I64))?,
+        concat_str: decl(&mut module, "kodra_jit_concat_str", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
+        js_typeof: decl(&mut module, "kodra_jit_typeof", &[ptr_ty, types::I64], Some(types::I64))?,
+        create_closure: decl(&mut module, "kodra_jit_create_closure", &[ptr_ty, types::I32], Some(types::I64))?,
+        deopt_interp: decl(
+            &mut module,
+            "kodra_jit_deopt_interp",
+            &[ptr_ty, types::I32, types::I64, ptr_ty, types::I32],
+            Some(types::I64),
+        )?,
+    };
+
+    Ok((module, helpers))
+}
+
+impl CraneliftJit {
+    pub fn new() -> Result<Self, String> {
+        let (opt_module, opt_helpers) = build_jit_module("speed")?;
+        let (fast_module, fast_helpers) = build_jit_module("none")?;
+        let ctx = opt_module.make_context();
+
+        Ok(Self {
+            opt_module,
+            opt_helpers,
+            fast_module,
+            fast_helpers,
+            builder_ctx: FunctionBuilderContext::new(),
+            ctx,
+            next_fn_id: 0,
+        })
+    }
+}
+
+fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
+    if chunk.has_rest_param || chunk.is_async || !chunk.upvalues.is_empty() || chunk.code.is_empty() {
+        return false;
+    }
+    for ins in &chunk.code {
+        match ins.op {
+            Op::CreateClosure => {
+                let target = ins.get_u32() as usize;
+                if !vm.program.chunks[target].upvalues.is_empty() {
+                    return false;
+                }
+            }
+            Op::Move
+            | Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadBool
+            | Op::LoadInt
+            | Op::LoadConst
+            | Op::LoadThis
+            | Op::GetGlobal
+            | Op::SetGlobal
+            | Op::DefineGlobal
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::AddIntImm
+            | Op::Inc
+            | Op::Dec
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr
+            | Op::Neg
+            | Op::ToNumber
+            | Op::Not
+            | Op::BitNot
+            | Op::Typeof
+            | Op::Eq
+            | Op::Neq
+            | Op::StrictEq
+            | Op::StrictNeq
+            | Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish
+            | Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse
+            | Op::NewObject
+            | Op::NewObjectLiteral
+            | Op::NewArray
+            | Op::GetProp
+            | Op::SetProp
+            | Op::DefineProp
+            | Op::GetElem
+            | Op::SetElem
+            | Op::GetLength
+            | Op::Call
+            | Op::CallThis
+            | Op::Construct
+            | Op::ConcatStr
+            | Op::Return
+            | Op::ReturnUndefined => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Identifies registers that are ONLY ever read by `ToInt32`-truncating bitwise ops
+/// (`BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `BitNot`).
+///
+/// For any `Add` / `Sub` / `AddIntImm` writing such a register with two `i32` inputs `a, b`,
+/// since `|a ± b| <= 2^32 < 2^53`, `ToInt32(f64(a) ± f64(b)) == a.wrapping_add/sub(b)`.
+fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
+    let n = chunk.max_regs as usize;
+    let mut read_bitwise = vec![false; n];
+    let mut read_other = vec![false; n];
+
+    let mark_other = |r: usize, read_other: &mut [bool]| {
+        if r < read_other.len() {
+            read_other[r] = true;
+        }
+    };
+    let mark_bw = |r: usize, read_bitwise: &mut [bool]| {
+        if r < read_bitwise.len() {
+            read_bitwise[r] = true;
+        }
+    };
+
+    for ins in &chunk.code {
+        match ins.op {
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
+                mark_bw(ins.a as usize, &mut read_bitwise);
+                mark_bw(ins.b as usize, &mut read_bitwise);
+            }
+            Op::BitNot => {
+                mark_bw(ins.a as usize, &mut read_bitwise);
+            }
+            Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadBool
+            | Op::LoadInt
+            | Op::LoadConst
+            | Op::LoadThis
+            | Op::GetGlobal
+            | Op::NewObject
+            | Op::CreateClosure
+            | Op::Jump
+            | Op::ReturnUndefined => {}
+            Op::Move
+            | Op::AddIntImm
+            | Op::Neg
+            | Op::ToNumber
+            | Op::Not
+            | Op::Typeof
+            | Op::GetLength
+            | Op::GetProp
+            | Op::Return => {
+                mark_other(ins.a as usize, &mut read_other);
+            }
+            Op::SetGlobal
+            | Op::DefineGlobal
+            | Op::Inc
+            | Op::Dec
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                mark_other(ins.dst as usize, &mut read_other);
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::Ushr
+            | Op::Eq
+            | Op::Neq
+            | Op::StrictEq
+            | Op::StrictNeq
+            | Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::GetElem => {
+                mark_other(ins.a as usize, &mut read_other);
+                mark_other(ins.b as usize, &mut read_other);
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse
+            | Op::SetProp
+            | Op::DefineProp => {
+                mark_other(ins.dst as usize, &mut read_other);
+                mark_other(ins.a as usize, &mut read_other);
+            }
+            Op::SetElem => {
+                mark_other(ins.dst as usize, &mut read_other);
+                mark_other(ins.a as usize, &mut read_other);
+                mark_other(ins.b as usize, &mut read_other);
+            }
+            Op::NewObjectLiteral => {
+                let base = ins.b as usize;
+                for i in 0..ins.flags as usize {
+                    mark_other(base + i, &mut read_other);
+                }
+            }
+            Op::NewArray | Op::ConcatStr => {
+                let base = ins.a as usize;
+                for i in 0..ins.b as usize {
+                    mark_other(base + i, &mut read_other);
+                }
+            }
+            Op::Call | Op::Construct => {
+                mark_other(ins.a as usize, &mut read_other);
+                let base = ins.b as usize;
+                for i in 0..ins.flags as usize {
+                    mark_other(base + i, &mut read_other);
+                }
+            }
+            Op::CallThis => {
+                mark_other(ins.a as usize, &mut read_other);
+                let base = ins.b as usize;
+                for i in 0..(1 + ins.flags as usize) {
+                    mark_other(base + i, &mut read_other);
+                }
+            }
+            _ => {
+                read_other.fill(true);
+            }
+        }
+    }
+
+    (0..n).map(|r| read_bitwise[r] && !read_other[r]).collect()
+}
+
+fn collect_block_leaders(chunk: &Chunk) -> FxHashSet<usize> {
+    let mut leaders = FxHashSet::default();
+    leaders.insert(0usize);
+    for (pc, ins) in chunk.code.iter().enumerate() {
+        match ins.op {
+            Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                leaders.insert(ins.get_u32() as usize);
+                if pc + 1 < chunk.code.len() {
+                    leaders.insert(pc + 1);
+                }
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                leaders.insert(ins.b as usize);
+                if pc + 1 < chunk.code.len() {
+                    leaders.insert(pc + 1);
+                }
+            }
+            Op::Return | Op::ReturnUndefined => {
+                if pc + 1 < chunk.code.len() {
+                    leaders.insert(pc + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    leaders
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum I32RegState {
+    Uninit,
+    Int,
+    SelfFn,
+}
+
+struct PureI32Plan {
+    entry_states: Vec<Option<Vec<I32RegState>>>,
+    uses_self_global: bool,
+}
+
+/// Statically proves whether `chunk` can execute in a side-effect-free unboxed `i32` kernel
+/// (returning `i64`: `0..=0xFFFF_FFFF` for a valid `i32` result, or `-1` on overflow/bailout).
+///
+/// Soundness guarantees:
+/// - Zero heap mutations, zero global writes, zero external calls, zero observable side effects.
+/// - Forward dataflow guarantees every read of an `i32` register is definitely initialized as `i32`,
+///   and every `Call` invokes only `self` loaded via `GetGlobal(self_atom)` (guarded once at entry).
+/// - Every `i32` overflow, `-0`, non-positive `Mod`, `Ushr >= 2^31`, or `ReturnUndefined` bails out
+///   with `-1`, causing the wrapper to cleanly re-run the general boxed JIT function from scratch.
+fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<PureI32Plan> {
+    if chunk.param_count > 4 || chunk.max_regs > 64 || chunk.code.is_empty() {
+        return None;
+    }
+
+    let mut has_loop_or_self_call = false;
+    for (pc, ins) in chunk.code.iter().enumerate() {
+        match ins.op {
+            Op::Jump if (ins.get_u32() as usize) <= pc => has_loop_or_self_call = true,
+            Op::Call => has_loop_or_self_call = true,
+            _ => {}
+        }
+    }
+    if !has_loop_or_self_call {
+        return None;
+    }
+
+    let max_regs = chunk.max_regs as usize;
+    let code_len = chunk.code.len();
+    let mut entry_states: Vec<Option<Vec<I32RegState>>> = vec![None; code_len];
+    let mut init = vec![I32RegState::Uninit; max_regs];
+    for slot in init.iter_mut().take(chunk.param_count as usize) {
+        *slot = I32RegState::Int;
+    }
+    entry_states[0] = Some(init);
+
+    let mut worklist = vec![0usize];
+    let mut in_worklist = vec![false; code_len];
+    in_worklist[0] = true;
+    let mut uses_self_global = false;
+
+    while let Some(pc) = worklist.pop() {
+        in_worklist[pc] = false;
+        let mut state = match &entry_states[pc] {
+            Some(s) => s.clone(),
+            None => continue,
+        };
+        let ins = chunk.code[pc];
+        let mut succs: [Option<usize>; 2] = [None, None];
+        let mut succ_n = 0usize;
+
+        let req_int = |s: &[I32RegState], r: u16| -> Option<()> {
+            if (r as usize) < s.len() && s[r as usize] == I32RegState::Int {
+                Some(())
+            } else {
+                None
+            }
+        };
+
+        match ins.op {
+            Op::LoadInt => {
+                state[ins.dst as usize] = I32RegState::Int;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Move => {
+                let src = state[ins.a as usize];
+                if src == I32RegState::Uninit {
+                    return None;
+                }
+                state[ins.dst as usize] = src;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Mod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr => {
+                req_int(&state, ins.a)?;
+                req_int(&state, ins.b)?;
+                state[ins.dst as usize] = I32RegState::Int;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::AddIntImm | Op::Neg | Op::BitNot => {
+                req_int(&state, ins.a)?;
+                state[ins.dst as usize] = I32RegState::Int;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Inc | Op::Dec => {
+                req_int(&state, ins.dst)?;
+                state[ins.dst as usize] = I32RegState::Int;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Jump => {
+                let tgt = ins.get_u32() as usize;
+                if tgt >= code_len {
+                    return None;
+                }
+                succs[0] = Some(tgt);
+                succ_n = 1;
+            }
+            Op::JumpIfFalse | Op::JumpIfTrue => {
+                req_int(&state, ins.dst)?;
+                let tgt = ins.get_u32() as usize;
+                if tgt >= code_len || pc + 1 >= code_len {
+                    return None;
+                }
+                succs[0] = Some(tgt);
+                succs[1] = Some(pc + 1);
+                succ_n = 2;
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                req_int(&state, ins.dst)?;
+                req_int(&state, ins.a)?;
+                let tgt = ins.b as usize;
+                if tgt >= code_len || pc + 1 >= code_len {
+                    return None;
+                }
+                succs[0] = Some(tgt);
+                succs[1] = Some(pc + 1);
+                succ_n = 2;
+            }
+            Op::GetGlobal => {
+                let (self_atom, _) = self_global?;
+                if ins.get_u32() != self_atom {
+                    return None;
+                }
+                uses_self_global = true;
+                state[ins.dst as usize] = I32RegState::SelfFn;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Call => {
+                self_global?;
+                if ins.flags as u16 != chunk.param_count {
+                    return None;
+                }
+                if state[ins.a as usize] != I32RegState::SelfFn {
+                    return None;
+                }
+                let arg_base = ins.b as usize;
+                for i in 0..ins.flags as usize {
+                    req_int(&state, (arg_base + i) as u16)?;
+                }
+                state[ins.dst as usize] = I32RegState::Int;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::Return => {
+                req_int(&state, ins.a)?;
+            }
+            Op::ReturnUndefined => {
+                // Allowed: if reached at runtime, kernel bails out with `-1`.
+            }
+            _ => return None,
+        }
+
+        for next_pc in succs.iter().take(succ_n).flatten().copied() {
+            let mut changed = false;
+            match &mut entry_states[next_pc] {
+                None => {
+                    entry_states[next_pc] = Some(state.clone());
+                    changed = true;
+                }
+                Some(existing) => {
+                    for r in 0..max_regs {
+                        let a = existing[r];
+                        let b = state[r];
+                        if a != b {
+                            let joined = match (a, b) {
+                                (I32RegState::Uninit, _) | (_, I32RegState::Uninit) => {
+                                    I32RegState::Uninit
+                                }
+                                // Conflicting Int vs SelfFn on join: drop to Uninit so any read rejects.
+                                _ => I32RegState::Uninit,
+                            };
+                            if joined != a {
+                                existing[r] = joined;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed && !in_worklist[next_pc] {
+                in_worklist[next_pc] = true;
+                worklist.push(next_pc);
+            }
+        }
+    }
+
+    Some(PureI32Plan {
+        entry_states,
+        uses_self_global,
+    })
+}
+
+fn compile_pure_i32_kernel(
+    module: &mut JITModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    ctx: &mut cranelift_codegen::Context,
+    func_id: FuncId,
+    chunk: &Chunk,
+    plan: &PureI32Plan,
+    bitwise_only_regs: &[bool],
+) -> Option<()> {
+    let target_config = module.target_config();
+    let param_count = chunk.param_count as usize;
+    let mut sig = module.make_signature();
+    for _ in 0..param_count {
+        sig.params.push(AbiParam::new(types::I32));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+
+    module.clear_context(ctx);
+    ctx.func.signature = sig;
+    let self_fref = module.declare_func_in_func(func_id, &mut ctx.func);
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let leaders = collect_block_leaders(chunk);
+
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+
+        let mut pc_blocks: FxHashMap<usize, Block> = FxHashMap::default();
+        for &pc in &leaders {
+            if pc < chunk.code.len() && plan.entry_states[pc].is_some() {
+                pc_blocks.insert(pc, b.create_block());
+            }
+        }
+        let bail_block = b.create_block();
+
+        b.switch_to_block(entry_block);
+        let zero_i32 = b.ins().iconst(types::I32, 0);
+        let mut i32_vars = Vec::with_capacity(chunk.max_regs as usize);
+        for _ in 0..chunk.max_regs {
+            let var = b.declare_var(types::I32);
+            b.def_var(var, zero_i32);
+            i32_vars.push(var);
+        }
+        for i in 0..param_count {
+            let p = b.block_params(entry_block)[i];
+            b.def_var(i32_vars[i], p);
+        }
+        b.ins().jump(pc_blocks[&0], &[]);
+
+        b.switch_to_block(bail_block);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        let mut terminated = true;
+        for (pc, &ins) in chunk.code.iter().enumerate() {
+            let Some(ref state) = plan.entry_states[pc] else {
+                continue;
+            };
+            if let Some(&blk) = pc_blocks.get(&pc) {
+                if !terminated {
+                    b.ins().jump(blk, &[]);
+                }
+                b.switch_to_block(blk);
+                terminated = false;
+            }
+            if terminated {
+                continue;
+            }
+
+            match ins.op {
+                Op::LoadInt => {
+                    let c = b.ins().iconst(types::I32, ins.get_i32() as i64);
+                    b.def_var(i32_vars[ins.dst as usize], c);
+                }
+                Op::Move => {
+                    if state[ins.a as usize] == I32RegState::Int {
+                        let v = b.use_var(i32_vars[ins.a as usize]);
+                        b.def_var(i32_vars[ins.dst as usize], v);
+                    }
+                }
+                Op::GetGlobal => {
+                    // Self global slot already verified once at wrapper entry; pure kernel cannot mutate globals.
+                }
+                Op::Add => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let sum = b.ins().iadd(lhs, rhs);
+                        b.def_var(i32_vars[ins.dst as usize], sum);
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(lhs, rhs);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        b.def_var(i32_vars[ins.dst as usize], sum);
+                    }
+                }
+                Op::Sub => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let diff = b.ins().isub(lhs, rhs);
+                        b.def_var(i32_vars[ins.dst as usize], diff);
+                    } else {
+                        let (diff, ovf) = b.ins().ssub_overflow(lhs, rhs);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        b.def_var(i32_vars[ins.dst as usize], diff);
+                    }
+                }
+                Op::AddIntImm => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let imm = ins.b as i16 as i32;
+                    let ri = b.ins().iconst(types::I32, imm as i64);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let sum = b.ins().iadd(lhs, ri);
+                        b.def_var(i32_vars[ins.dst as usize], sum);
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(lhs, ri);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        b.def_var(i32_vars[ins.dst as usize], sum);
+                    }
+                }
+                Op::Inc | Op::Dec => {
+                    let delta = if ins.op == Op::Inc { 1i64 } else { -1i64 };
+                    let cur = b.use_var(i32_vars[ins.dst as usize]);
+                    let dc = b.ins().iconst(types::I32, delta);
+                    let (next_i, ovf) = b.ins().sadd_overflow(cur, dc);
+                    let ok = b.create_block();
+                    b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                    b.switch_to_block(ok);
+                    b.def_var(i32_vars[ins.dst as usize], next_i);
+                }
+                Op::Mul => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let (prod, ovf) = b.ins().smul_overflow(lhs, rhs);
+                    let chk_nz = b.create_block();
+                    let ok = b.create_block();
+                    b.ins().brif(ovf, bail_block, &[], chk_nz, &[]);
+
+                    b.switch_to_block(chk_nz);
+                    let is_z = b.ins().icmp_imm_s(IntCC::Equal, prod, 0);
+                    let ored = b.ins().bor(lhs, rhs);
+                    let any_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ored, 0);
+                    let neg_zero = b.ins().band(is_z, any_neg);
+                    b.ins().brif(neg_zero, bail_block, &[], ok, &[]);
+
+                    b.switch_to_block(ok);
+                    b.def_var(i32_vars[ins.dst as usize], prod);
+                }
+                Op::Mod => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let l_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lhs, 0);
+                    let r_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, rhs, 0);
+                    let both_ok = b.ins().band(l_ok, r_ok);
+                    let ok = b.create_block();
+                    b.ins().brif(both_ok, ok, &[], bail_block, &[]);
+                    b.switch_to_block(ok);
+                    let rem = b.ins().srem(lhs, rhs);
+                    b.def_var(i32_vars[ins.dst as usize], rem);
+                }
+                Op::Neg => {
+                    let v = b.use_var(i32_vars[ins.a as usize]);
+                    let z = b.ins().iconst(types::I32, 0);
+                    let (nv, ovf) = b.ins().ssub_overflow(z, v);
+                    let is_z = b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                    let need_bail = b.ins().bor(ovf, is_z);
+                    let ok = b.create_block();
+                    b.ins().brif(need_bail, bail_block, &[], ok, &[]);
+                    b.switch_to_block(ok);
+                    b.def_var(i32_vars[ins.dst as usize], nv);
+                }
+                Op::BitAnd => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let v = b.ins().band(lhs, rhs);
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::BitOr => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let v = b.ins().bor(lhs, rhs);
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::BitXor => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let v = b.ins().bxor(lhs, rhs);
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::Shl => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let mask = b.ins().band_imm_u(rhs, 31);
+                    let v = b.ins().ishl(lhs, mask);
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::Shr => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let mask = b.ins().band_imm_u(rhs, 31);
+                    let v = b.ins().sshr(lhs, mask);
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::Ushr => {
+                    let lhs = b.use_var(i32_vars[ins.a as usize]);
+                    let rhs = b.use_var(i32_vars[ins.b as usize]);
+                    let mask = b.ins().band_imm_u(rhs, 31);
+                    let u = b.ins().ushr(lhs, mask);
+                    let non_neg = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, u, 0);
+                    let ok = b.create_block();
+                    b.ins().brif(non_neg, ok, &[], bail_block, &[]);
+                    b.switch_to_block(ok);
+                    b.def_var(i32_vars[ins.dst as usize], u);
+                }
+                Op::BitNot => {
+                    let v = b.use_var(i32_vars[ins.a as usize]);
+                    let nv = b.ins().bnot(v);
+                    b.def_var(i32_vars[ins.dst as usize], nv);
+                }
+                Op::Jump => {
+                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
+                    b.ins().jump(tgt, &[]);
+                    terminated = true;
+                }
+                Op::JumpIfFalse | Op::JumpIfTrue => {
+                    let v = b.use_var(i32_vars[ins.dst as usize]);
+                    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    if ins.op == Op::JumpIfFalse {
+                        b.ins().brif(nz, fall, &[], tgt, &[]);
+                    } else {
+                        b.ins().brif(nz, tgt, &[], fall, &[]);
+                    }
+                    terminated = true;
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    let lhs = b.use_var(i32_vars[ins.dst as usize]);
+                    let rhs = b.use_var(i32_vars[ins.a as usize]);
+                    let cc = match ins.op {
+                        Op::LtJumpFalse => IntCC::SignedLessThan,
+                        Op::LteJumpFalse => IntCC::SignedLessThanOrEqual,
+                        Op::GtJumpFalse => IntCC::SignedGreaterThan,
+                        Op::GteJumpFalse => IntCC::SignedGreaterThanOrEqual,
+                        Op::StrictEqJumpFalse => IntCC::Equal,
+                        Op::StrictNeqJumpFalse => IntCC::NotEqual,
+                        _ => unreachable!(),
+                    };
+                    let cond = b.ins().icmp(cc, lhs, rhs);
+                    let tgt = pc_blocks[&(ins.b as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    terminated = true;
+                }
+                Op::Call => {
+                    let arg_base = ins.b as usize;
+                    let mut args = Vec::with_capacity(param_count);
+                    for i in 0..param_count {
+                        args.push(b.use_var(i32_vars[arg_base + i]));
+                    }
+                    let call = b.ins().call(self_fref, &args);
+                    let res64 = b.inst_results(call)[0];
+                    let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, res64, 0);
+                    let ok = b.create_block();
+                    b.ins().brif(is_bail, bail_block, &[], ok, &[]);
+                    b.switch_to_block(ok);
+                    let res32 = b.ins().ireduce(types::I32, res64);
+                    b.def_var(i32_vars[ins.dst as usize], res32);
+                }
+                Op::Return => {
+                    let v = b.use_var(i32_vars[ins.a as usize]);
+                    let res64 = b.ins().uextend(types::I64, v);
+                    b.ins().return_(&[res64]);
+                    terminated = true;
+                }
+                Op::ReturnUndefined => {
+                    b.ins().jump(bail_block, &[]);
+                    terminated = true;
+                }
+                _ => return None,
+            }
+        }
+        if !terminated {
+            b.ins().jump(bail_block, &[]);
+        }
+
+        b.seal_all_blocks();
+        b.finalize(target_config);
+    }
+
+    module.define_function(func_id, ctx).ok()?;
+    module.clear_context(ctx);
+    Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecType {
+    Uninit,
+    Int,
+    Float,
+    Dyn,
+}
+
+impl SpecType {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::Uninit, _) | (_, Self::Uninit) => Self::Uninit,
+            (Self::Int, Self::Float) | (Self::Float, Self::Int) => Self::Float,
+            _ => Self::Dyn,
+        }
+    }
+}
+
+struct SpecLoopPlan {
+    entry_states: Vec<Option<Vec<SpecType>>>,
+    out_states: Vec<Option<Vec<SpecType>>>,
+    hot_arrs: Vec<u16>,
+    verified_arrs: Vec<u8>,
+    hot_shapes: Vec<(u16, u32)>,
+    verified_shapes: Vec<u8>,
+}
+
+/// Statically analyzes whether a read-only monomorphic aggregation loop (such as `resumoCobranca`)
+/// can be compiled as a tiny unboxed `i32`/`f64` speculative kernel with a single shared
+/// zero-side-effect bailout trampoline (`jit_deopt_interp`).
+///
+/// Guarantees:
+/// - Zero mutations, zero calls, zero allocations before any bailout point (`NewObjectLiteral`
+///   is only permitted when no bailout or backward jump is reachable after it).
+/// - Unboxed `i32` loop counters & integer accumulators, unboxed `f64` float accumulators in XMM
+///   registers, hoisted dense array `(data_ptr, len)`, and single-check monomorphic object shapes.
+fn analyze_spec_loop_kernel(chunk: &Chunk) -> Option<SpecLoopPlan> {
+    if chunk.max_regs > 64 || chunk.code.is_empty() {
+        return None;
+    }
+    let has_backedge = chunk
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, ins)| ins.op == Op::Jump && (ins.get_u32() as usize) <= pc);
+    if !has_backedge {
+        return None;
+    }
+
+    let max_regs = chunk.max_regs as usize;
+    let code_len = chunk.code.len();
+    let mut entry_states: Vec<Option<Vec<SpecType>>> = vec![None; code_len];
+    let mut out_states: Vec<Option<Vec<SpecType>>> = vec![None; code_len];
+    let mut alloc_state: Vec<Option<bool>> = vec![None; code_len];
+
+    let mut init = vec![SpecType::Uninit; max_regs];
+    for slot in init.iter_mut().take(chunk.param_count as usize) {
+        *slot = SpecType::Dyn;
+    }
+    entry_states[0] = Some(init);
+    alloc_state[0] = Some(false);
+
+    let mut worklist = vec![0usize];
+    let mut in_wl = vec![false; code_len];
+    in_wl[0] = true;
+
+    while let Some(pc) = worklist.pop() {
+        in_wl[pc] = false;
+        let Some(mut state) = entry_states[pc].clone() else {
+            continue;
+        };
+        let mut allocated = alloc_state[pc].unwrap_or(false);
+        let ins = chunk.code[pc];
+        let mut succs: [Option<usize>; 2] = [None, None];
+        let mut succ_n = 0usize;
+
+        let req_init = |s: &[SpecType], r: u16| -> Option<SpecType> {
+            let t = *s.get(r as usize)?;
+            if t == SpecType::Uninit {
+                None
+            } else {
+                Some(t)
+            }
+        };
+
+        if allocated {
+            match ins.op {
+                Op::Move => {
+                    let t = req_init(&state, ins.a)?;
+                    state[ins.dst as usize] = t;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Return => {
+                    req_init(&state, ins.a)?;
+                }
+                Op::ReturnUndefined => {}
+                _ => return None,
+            }
+        } else {
+            match ins.op {
+                Op::LoadInt => {
+                    state[ins.dst as usize] = SpecType::Int;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::LoadConst => {
+                    let ci = ins.get_u32() as usize;
+                    match chunk.consts.get(ci)? {
+                        kodra_bytecode::Constant::Float(_) => {
+                            state[ins.dst as usize] = SpecType::Float;
+                        }
+                        _ => return None,
+                    }
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::LoadUndefined | Op::LoadNull | Op::LoadBool => {
+                    state[ins.dst as usize] = SpecType::Dyn;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Move => {
+                    let t = req_init(&state, ins.a)?;
+                    state[ins.dst as usize] = t;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::GetLength => {
+                    if req_init(&state, ins.a)? != SpecType::Dyn {
+                        return None;
+                    }
+                    state[ins.dst as usize] = SpecType::Int;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::GetElem => {
+                    if req_init(&state, ins.a)? != SpecType::Dyn {
+                        return None;
+                    }
+                    let kt = req_init(&state, ins.b)?;
+                    if kt == SpecType::Float {
+                        return None;
+                    }
+                    state[ins.dst as usize] = SpecType::Dyn;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::GetProp => {
+                    if req_init(&state, ins.a)? != SpecType::Dyn {
+                        return None;
+                    }
+                    let ic = chunk.prop_ics[ins.b as usize];
+                    if ic.state != 1 || (ic.slot as usize) >= INLINE_SLOTS {
+                        return None;
+                    }
+                    state[ins.dst as usize] = SpecType::Dyn;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Add | Op::Sub | Op::Mul => {
+                    let ta = req_init(&state, ins.a)?;
+                    let tb = req_init(&state, ins.b)?;
+                    state[ins.dst as usize] = if ta == SpecType::Int && tb == SpecType::Int {
+                        SpecType::Int
+                    } else {
+                        SpecType::Float
+                    };
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Div => {
+                    req_init(&state, ins.a)?;
+                    req_init(&state, ins.b)?;
+                    state[ins.dst as usize] = SpecType::Float;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Mod => {
+                    if req_init(&state, ins.a)? != SpecType::Int
+                        || req_init(&state, ins.b)? != SpecType::Int
+                    {
+                        return None;
+                    }
+                    state[ins.dst as usize] = SpecType::Int;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::AddIntImm => {
+                    let ta = req_init(&state, ins.a)?;
+                    state[ins.dst as usize] = if ta == SpecType::Int {
+                        SpecType::Int
+                    } else {
+                        SpecType::Float
+                    };
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Inc | Op::Dec => {
+                    let td = req_init(&state, ins.dst)?;
+                    state[ins.dst as usize] = if td == SpecType::Int {
+                        SpecType::Int
+                    } else {
+                        SpecType::Float
+                    };
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Neg => {
+                    req_init(&state, ins.a)?;
+                    state[ins.dst as usize] = SpecType::Float;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
+                    if req_init(&state, ins.a)? != SpecType::Int
+                        || req_init(&state, ins.b)? != SpecType::Int
+                    {
+                        return None;
+                    }
+                    state[ins.dst as usize] = SpecType::Int;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Jump => {
+                    let tgt = ins.get_u32() as usize;
+                    if tgt >= code_len {
+                        return None;
+                    }
+                    succs[0] = Some(tgt);
+                    succ_n = 1;
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    req_init(&state, ins.dst)?;
+                    req_init(&state, ins.a)?;
+                    let tgt = ins.b as usize;
+                    if tgt >= code_len || pc + 1 >= code_len {
+                        return None;
+                    }
+                    succs[0] = Some(tgt);
+                    succs[1] = Some(pc + 1);
+                    succ_n = 2;
+                }
+                Op::NewObjectLiteral => {
+                    let base_r = ins.b as usize;
+                    for i in 0..ins.flags as usize {
+                        req_init(&state, (base_r + i) as u16)?;
+                    }
+                    state[ins.dst as usize] = SpecType::Dyn;
+                    allocated = true;
+                    if pc + 1 < code_len {
+                        succs[0] = Some(pc + 1);
+                        succ_n = 1;
+                    }
+                }
+                Op::Return => {
+                    req_init(&state, ins.a)?;
+                }
+                Op::ReturnUndefined => {}
+                _ => return None,
+            }
+        }
+
+        out_states[pc] = Some(state.clone());
+
+        for next_pc in succs.iter().take(succ_n).flatten().copied() {
+            let mut changed = false;
+            match &mut entry_states[next_pc] {
+                None => {
+                    entry_states[next_pc] = Some(state.clone());
+                    changed = true;
+                }
+                Some(existing) => {
+                    for r in 0..max_regs {
+                        let joined = existing[r].join(state[r]);
+                        if joined != existing[r] {
+                            existing[r] = joined;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            match alloc_state[next_pc] {
+                None => {
+                    alloc_state[next_pc] = Some(allocated);
+                    changed = true;
+                }
+                Some(old_a) => {
+                    let new_a = old_a || allocated;
+                    if new_a != old_a {
+                        alloc_state[next_pc] = Some(new_a);
+                        changed = true;
+                    }
+                }
+            }
+            if changed && !in_wl[next_pc] {
+                in_wl[next_pc] = true;
+                worklist.push(next_pc);
+            }
+        }
+    }
+
+    // Collect hot arrays & shapes for hoisting and guard elimination
+    let mut arr_counts: FxHashMap<u16, usize> = FxHashMap::default();
+    let mut shape_counts: FxHashMap<(u16, u32), usize> = FxHashMap::default();
+    for (pc, ins) in chunk.code.iter().enumerate() {
+        if entry_states[pc].is_none() {
+            continue;
+        }
+        match ins.op {
+            Op::GetElem => *arr_counts.entry(ins.a).or_insert(0) += 1,
+            Op::GetProp => {
+                let ic = chunk.prop_ics[ins.b as usize];
+                *shape_counts.entry((ins.a, ic.shape_id)).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut arr_vec: Vec<(u16, usize)> = arr_counts.into_iter().collect();
+    arr_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    arr_vec.truncate(4);
+    let hot_arrs: Vec<u16> = arr_vec.into_iter().map(|(r, _)| r).collect();
+
+    let mut shape_vec: Vec<((u16, u32), usize)> = shape_counts
+        .into_iter()
+        .filter(|&(_, c)| c >= 2)
+        .collect();
+    shape_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    shape_vec.truncate(8);
+    let hot_shapes: Vec<(u16, u32)> = shape_vec.into_iter().map(|(k, _)| k).collect();
+
+    // Forward dataflow for definitely-verified arrays and definitely-verified shapes
+    let mut arr_mask_in: Vec<Option<u8>> = vec![None; code_len];
+    let mut shape_mask_in: Vec<Option<u8>> = vec![None; code_len];
+    arr_mask_in[0] = Some(0);
+    shape_mask_in[0] = Some(0);
+    let mut wl2 = vec![0usize];
+    let mut in_wl2 = vec![false; code_len];
+    in_wl2[0] = true;
+
+    while let Some(pc) = wl2.pop() {
+        in_wl2[pc] = false;
+        let (Some(mut am), Some(mut sm)) = (arr_mask_in[pc], shape_mask_in[pc]) else {
+            continue;
+        };
+        let ins = chunk.code[pc];
+        let mut succs: [Option<usize>; 2] = [None, None];
+        let mut succ_n = 0usize;
+
+        match ins.op {
+            Op::Jump => {
+                succs[0] = Some(ins.get_u32() as usize);
+                succ_n = 1;
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                succs[0] = Some(ins.b as usize);
+                succs[1] = Some(pc + 1);
+                succ_n = 2;
+            }
+            Op::Return | Op::ReturnUndefined => {}
+            _ => {
+                match ins.op {
+                    Op::GetLength | Op::GetElem => {
+                        if let Some(idx) = hot_arrs.iter().position(|&r| r == ins.a) {
+                            am |= 1u8 << idx;
+                        }
+                    }
+                    Op::GetProp => {
+                        let ic = chunk.prop_ics[ins.b as usize];
+                        if let Some(idx) = hot_shapes
+                            .iter()
+                            .position(|&(r, sid)| r == ins.a && sid == ic.shape_id)
+                        {
+                            sm |= 1u8 << idx;
+                        }
+                    }
+                    _ => {}
+                }
+                // Clear masks for overwritten destination register
+                if let Some(idx) = hot_arrs.iter().position(|&r| r == ins.dst) {
+                    am &= !(1u8 << idx);
+                }
+                for (idx, &(r, _)) in hot_shapes.iter().enumerate() {
+                    if r == ins.dst {
+                        sm &= !(1u8 << idx);
+                    }
+                }
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+        }
+
+        for next_pc in succs.iter().take(succ_n).flatten().copied() {
+            if entry_states[next_pc].is_none() {
+                continue;
+            }
+            let mut changed = false;
+            match arr_mask_in[next_pc] {
+                None => {
+                    arr_mask_in[next_pc] = Some(am);
+                    changed = true;
+                }
+                Some(old) => {
+                    let j = old & am;
+                    if j != old {
+                        arr_mask_in[next_pc] = Some(j);
+                        changed = true;
+                    }
+                }
+            }
+            match shape_mask_in[next_pc] {
+                None => {
+                    shape_mask_in[next_pc] = Some(sm);
+                    changed = true;
+                }
+                Some(old) => {
+                    let j = old & sm;
+                    if j != old {
+                        shape_mask_in[next_pc] = Some(j);
+                        changed = true;
+                    }
+                }
+            }
+            if changed && !in_wl2[next_pc] {
+                in_wl2[next_pc] = true;
+                wl2.push(next_pc);
+            }
+        }
+    }
+
+    Some(SpecLoopPlan {
+        entry_states,
+        out_states,
+        hot_arrs,
+        verified_arrs: arr_mask_in.into_iter().map(|m| m.unwrap_or(0)).collect(),
+        hot_shapes,
+        verified_shapes: shape_mask_in.into_iter().map(|m| m.unwrap_or(0)).collect(),
+    })
+}
+
+fn needs_spec_coercion(from: &[SpecType], to: &[SpecType]) -> bool {
+    for r in 0..from.len() {
+        if to[r] != SpecType::Uninit && from[r] != to[r] {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_spec_coercions(
+    b: &mut FunctionBuilder,
+    from: &[SpecType],
+    to: &[SpecType],
+    i32_vars: &[Variable],
+    f64_vars: &[Variable],
+    dyn_vars: &[Variable],
+    mem_plain: MemFlagsData,
+) {
+    for r in 0..from.len() {
+        if to[r] == SpecType::Uninit || from[r] == to[r] {
+            continue;
+        }
+        match (from[r], to[r]) {
+            (SpecType::Int, SpecType::Float) => {
+                let iv = b.use_var(i32_vars[r]);
+                let fv = b.ins().fcvt_from_sint(types::F64, iv);
+                b.def_var(f64_vars[r], fv);
+            }
+            (SpecType::Int, SpecType::Dyn) => {
+                let iv = b.use_var(i32_vars[r]);
+                let ext = b.ins().uextend(types::I64, iv);
+                let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                let dv = b.ins().bor(ext, tag_c);
+                b.def_var(dyn_vars[r], dv);
+            }
+            (SpecType::Float, SpecType::Dyn) => {
+                let fv = b.use_var(f64_vars[r]);
+                let dv = b.ins().bitcast(types::I64, mem_plain, fv);
+                b.def_var(dyn_vars[r], dv);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_spec_loop_kernel(
+    module: &mut JITModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    ctx: &mut cranelift_codegen::Context,
+    helpers: HelperIds,
+    func_id: FuncId,
+    chunk: &Chunk,
+    chunk_idx: usize,
+    plan: &SpecLoopPlan,
+    bitwise_only_regs: &[bool],
+) -> Option<()> {
+    let target_config = module.target_config();
+    let ptr_ty = target_config.pointer_type();
+    let param_count = chunk.param_count as usize;
+    let mem_trusted = MemFlagsData::trusted();
+    let mem_plain = MemFlagsData::new();
+
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(types::I32));
+    sig.returns.push(AbiParam::new(types::I64));
+
+    module.clear_context(ctx);
+    ctx.func.signature = sig;
+
+    let f_deopt = module.declare_func_in_func(helpers.deopt_interp, &mut ctx.func);
+    let f_new_obj_lit = module.declare_func_in_func(helpers.new_object_literal, &mut ctx.func);
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let leaders = collect_block_leaders(chunk);
+
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+
+        let mut pc_blocks: FxHashMap<usize, Block> = FxHashMap::default();
+        for &pc in &leaders {
+            if pc < chunk.code.len() && plan.entry_states[pc].is_some() {
+                pc_blocks.insert(pc, b.create_block());
+            }
+        }
+        let bail_block = b.create_block();
+
+        let mut max_buf_vals = 1usize;
+        for ins in &chunk.code {
+            if ins.op == Op::NewObjectLiteral {
+                max_buf_vals = max_buf_vals.max(ins.flags as usize);
+            }
+        }
+        let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (max_buf_vals * 8) as u32,
+            3,
+        ));
+
+        // Entry block: unpack parameters & hoist `vm.objects_ptr` ONCE (never changes before bailout!)
+        b.switch_to_block(entry_block);
+        let vm_ptr = b.block_params(entry_block)[0];
+        let this_val = b.block_params(entry_block)[1];
+        let args_ptr = b.block_params(entry_block)[2];
+        let argc_val = b.block_params(entry_block)[3];
+
+        let undef_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+        let zero_i32 = b.ins().iconst(types::I32, 0);
+        let zero_f64 = b.ins().f64const(0.0);
+        let zero_ptr = b.ins().iconst(ptr_ty, 0);
+        let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+
+        let max_regs = chunk.max_regs as usize;
+        let mut i32_vars = Vec::with_capacity(max_regs);
+        let mut f64_vars = Vec::with_capacity(max_regs);
+        let mut dyn_vars = Vec::with_capacity(max_regs);
+        for _ in 0..max_regs {
+            let vi = b.declare_var(types::I32);
+            b.def_var(vi, zero_i32);
+            i32_vars.push(vi);
+
+            let vf = b.declare_var(types::F64);
+            b.def_var(vf, zero_f64);
+            f64_vars.push(vf);
+
+            let vd = b.declare_var(types::I64);
+            b.def_var(vd, undef_c);
+            dyn_vars.push(vd);
+        }
+
+        let mut arr_data_vars = Vec::with_capacity(plan.hot_arrs.len());
+        let mut arr_len_vars = Vec::with_capacity(plan.hot_arrs.len());
+        for _ in 0..plan.hot_arrs.len() {
+            let dv = b.declare_var(ptr_ty);
+            let lv = b.declare_var(ptr_ty);
+            b.def_var(dv, zero_ptr);
+            b.def_var(lv, zero_ptr);
+            arr_data_vars.push(dv);
+            arr_len_vars.push(lv);
+        }
+
+        let mut shape_addr_vars = Vec::with_capacity(plan.hot_shapes.len());
+        for _ in 0..plan.hot_shapes.len() {
+            let sv = b.declare_var(ptr_ty);
+            b.def_var(sv, zero_ptr);
+            shape_addr_vars.push(sv);
+        }
+
+        for i in 0..param_count {
+            let idx_c = b.ins().iconst(types::I32, i as i64);
+            let has_arg = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, argc_val);
+            let load_blk = b.create_block();
+            let next_blk = b.create_block();
+            b.append_block_param(next_blk, types::I64);
+            b.ins().brif(has_arg, load_blk, &[], next_blk, &[undef_c.into()]);
+            b.switch_to_block(load_blk);
+            let val = b.ins().load(types::I64, mem_trusted, args_ptr, (i * 8) as i32);
+            b.ins().jump(next_blk, &[val.into()]);
+            b.switch_to_block(next_blk);
+            let pval = b.block_params(next_blk)[0];
+            b.def_var(dyn_vars[i], pval);
+        }
+        b.ins().jump(pc_blocks[&0], &[]);
+
+        // Single shared zero-side-effect bailout block!
+        b.switch_to_block(bail_block);
+        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+        let dcall = b
+            .ins()
+            .call(f_deopt, &[vm_ptr, ch_c, this_val, args_ptr, argc_val]);
+        let dres = b.inst_results(dcall)[0];
+        b.ins().return_(&[dres]);
+
+        let emit_is_tag = |b: &mut FunctionBuilder, v: ClVal, tag: u64| -> ClVal {
+            let tag_c = b.ins().iconst(types::I64, tag as i64);
+            let xored = b.ins().bxor(v, tag_c);
+            let shifted = b.ins().ushr_imm_u(xored, 48);
+            b.ins().icmp_imm_s(IntCC::Equal, shifted, 0)
+        };
+
+        let emit_spec_as_f64 = |b: &mut FunctionBuilder, reg: usize, ty: SpecType| -> ClVal {
+            match ty {
+                SpecType::Int => {
+                    let iv = b.use_var(i32_vars[reg]);
+                    b.ins().fcvt_from_sint(types::F64, iv)
+                }
+                SpecType::Float => b.use_var(f64_vars[reg]),
+                SpecType::Dyn => {
+                    let v = b.use_var(dyn_vars[reg]);
+                    let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+                    let is_num = b.ins().icmp(IntCC::UnsignedLessThan, v, prim_c);
+                    let ok = b.create_block();
+                    b.ins().brif(is_num, ok, &[], bail_block, &[]);
+                    b.switch_to_block(ok);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let is_i = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, v, tag_c);
+                    let i32v = b.ins().ireduce(types::I32, v);
+                    let fi = b.ins().fcvt_from_sint(types::F64, i32v);
+                    let ff = b.ins().bitcast(types::F64, mem_plain, v);
+                    b.ins().select(is_i, fi, ff)
+                }
+                SpecType::Uninit => unreachable!(),
+            }
+        };
+
+        let emit_box_reg = |b: &mut FunctionBuilder, reg: usize, ty: SpecType| -> ClVal {
+            match ty {
+                SpecType::Int => {
+                    let iv = b.use_var(i32_vars[reg]);
+                    let ext = b.ins().uextend(types::I64, iv);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    b.ins().bor(ext, tag_c)
+                }
+                SpecType::Float => {
+                    let fv = b.use_var(f64_vars[reg]);
+                    b.ins().bitcast(types::I64, mem_plain, fv)
+                }
+                SpecType::Dyn => b.use_var(dyn_vars[reg]),
+                SpecType::Uninit => b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64),
+            }
+        };
+
+        let emit_branch_with_coercion =
+            |b: &mut FunctionBuilder,
+             cond: ClVal,
+             out_s: &[SpecType],
+             t_pc: usize,
+             f_pc: usize| {
+                let t_in = plan.entry_states[t_pc].as_ref().unwrap();
+                let f_in = plan.entry_states[f_pc].as_ref().unwrap();
+                let nt = needs_spec_coercion(out_s, t_in);
+                let nf = needs_spec_coercion(out_s, f_in);
+                let t_blk = if nt { b.create_block() } else { pc_blocks[&t_pc] };
+                let f_blk = if nf { b.create_block() } else { pc_blocks[&f_pc] };
+                b.ins().brif(cond, t_blk, &[], f_blk, &[]);
+                if nt {
+                    b.switch_to_block(t_blk);
+                    emit_spec_coercions(b, out_s, t_in, &i32_vars, &f64_vars, &dyn_vars, mem_plain);
+                    b.ins().jump(pc_blocks[&t_pc], &[]);
+                }
+                if nf {
+                    b.switch_to_block(f_blk);
+                    emit_spec_coercions(b, out_s, f_in, &i32_vars, &f64_vars, &dyn_vars, mem_plain);
+                    b.ins().jump(pc_blocks[&f_pc], &[]);
+                }
+            };
+
+        let mut terminated = true;
+        let mut prev_out_state: Option<&[SpecType]> = None;
+
+        for (pc, &ins) in chunk.code.iter().enumerate() {
+            let Some(ref in_s) = plan.entry_states[pc] else {
+                continue;
+            };
+            let out_s = plan.out_states[pc].as_ref().unwrap();
+            if let Some(&blk) = pc_blocks.get(&pc) {
+                if !terminated {
+                    if let Some(prev_s) = prev_out_state {
+                        emit_spec_coercions(
+                            &mut b, prev_s, in_s, &i32_vars, &f64_vars, &dyn_vars, mem_plain,
+                        );
+                    }
+                    b.ins().jump(blk, &[]);
+                }
+                b.switch_to_block(blk);
+                terminated = false;
+            }
+            if terminated {
+                continue;
+            }
+
+            match ins.op {
+                Op::LoadInt => {
+                    let c = b.ins().iconst(types::I32, ins.get_i32() as i64);
+                    b.def_var(i32_vars[ins.dst as usize], c);
+                }
+                Op::LoadConst => {
+                    let ci = ins.get_u32() as usize;
+                    if let kodra_bytecode::Constant::Float(f) = chunk.consts[ci] {
+                        let c = b.ins().f64const(f);
+                        b.def_var(f64_vars[ins.dst as usize], c);
+                    } else {
+                        return None;
+                    }
+                }
+                Op::LoadUndefined => {
+                    let c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                    b.def_var(dyn_vars[ins.dst as usize], c);
+                }
+                Op::LoadNull => {
+                    let c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                    b.def_var(dyn_vars[ins.dst as usize], c);
+                }
+                Op::LoadBool => {
+                    let c = b
+                        .ins()
+                        .iconst(types::I64, Value::from_bool(ins.flags != 0).bits() as i64);
+                    b.def_var(dyn_vars[ins.dst as usize], c);
+                }
+                Op::Move => {
+                    let src = ins.a as usize;
+                    let dst = ins.dst as usize;
+                    match in_s[src] {
+                        SpecType::Int => {
+                            let v = b.use_var(i32_vars[src]);
+                            b.def_var(i32_vars[dst], v);
+                        }
+                        SpecType::Float => {
+                            let v = b.use_var(f64_vars[src]);
+                            b.def_var(f64_vars[dst], v);
+                        }
+                        SpecType::Dyn => {
+                            let v = b.use_var(dyn_vars[src]);
+                            b.def_var(dyn_vars[dst], v);
+                        }
+                        SpecType::Uninit => return None,
+                    }
+                }
+                Op::GetLength => {
+                    let obj = b.use_var(dyn_vars[ins.a as usize]);
+                    let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                    let chk_arr = b.create_block();
+                    b.ins().brif(is_obj, chk_arr, &[], bail_block, &[]);
+
+                    b.switch_to_block(chk_arr);
+                    let obj_id32 = b.ins().ireduce(types::I32, obj);
+                    let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                    let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                    let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                    let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                    let is_arr =
+                        b.ins()
+                            .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
+                    let load_hdr = b.create_block();
+                    b.ins().brif(is_arr, load_hdr, &[], bail_block, &[]);
+
+                    b.switch_to_block(load_hdr);
+                    let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                    let extra = b.ins().uextend(ptr_ty, extra32);
+                    let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                    let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                    let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                    let data_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                    let arr_len_u = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                    let max_i32 = b.ins().iconst(ptr_ty, i32::MAX as i64);
+                    let fits_i32 = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, arr_len_u, max_i32);
+                    let ok = b.create_block();
+                    b.ins().brif(fits_i32, ok, &[], bail_block, &[]);
+
+                    b.switch_to_block(ok);
+                    if let Some(idx) = plan.hot_arrs.iter().position(|&r| r == ins.a) {
+                        b.def_var(arr_data_vars[idx], data_ptr);
+                        b.def_var(arr_len_vars[idx], arr_len_u);
+                    }
+                    let len32 = b.ins().ireduce(types::I32, arr_len_u);
+                    b.def_var(i32_vars[ins.dst as usize], len32);
+                }
+                Op::GetElem => {
+                    let (data_ptr, arr_len_u) = if let Some(idx) =
+                        plan.hot_arrs.iter().position(|&r| r == ins.a)
+                    {
+                        if (plan.verified_arrs[pc] & (1u8 << idx)) != 0 {
+                            (
+                                b.use_var(arr_data_vars[idx]),
+                                b.use_var(arr_len_vars[idx]),
+                            )
+                        } else {
+                            let obj = b.use_var(dyn_vars[ins.a as usize]);
+                            let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                            let chk_arr = b.create_block();
+                            b.ins().brif(is_obj, chk_arr, &[], bail_block, &[]);
+
+                            b.switch_to_block(chk_arr);
+                            let obj_id32 = b.ins().ireduce(types::I32, obj);
+                            let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                            let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                            let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                            let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                            let is_arr = b.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                kind,
+                                kodra_vm::ObjKind::Array as i64,
+                            );
+                            let load_hdr = b.create_block();
+                            b.ins().brif(is_arr, load_hdr, &[], bail_block, &[]);
+
+                            b.switch_to_block(load_hdr);
+                            let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                            let extra = b.ins().uextend(ptr_ty, extra32);
+                            let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                            let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                            let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                            let dp = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                            let al = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                            b.def_var(arr_data_vars[idx], dp);
+                            b.def_var(arr_len_vars[idx], al);
+                            (dp, al)
+                        }
+                    } else {
+                        let obj = b.use_var(dyn_vars[ins.a as usize]);
+                        let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                        let chk_arr = b.create_block();
+                        b.ins().brif(is_obj, chk_arr, &[], bail_block, &[]);
+
+                        b.switch_to_block(chk_arr);
+                        let obj_id32 = b.ins().ireduce(types::I32, obj);
+                        let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                        let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                        let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                        let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                        let is_arr = b.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            kind,
+                            kodra_vm::ObjKind::Array as i64,
+                        );
+                        let load_hdr = b.create_block();
+                        b.ins().brif(is_arr, load_hdr, &[], bail_block, &[]);
+
+                        b.switch_to_block(load_hdr);
+                        let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                        let extra = b.ins().uextend(ptr_ty, extra32);
+                        let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                        let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                        let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                        let dp = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                        let al = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                        (dp, al)
+                    };
+
+                    let idx32 = match in_s[ins.b as usize] {
+                        SpecType::Int => b.use_var(i32_vars[ins.b as usize]),
+                        SpecType::Dyn => {
+                            let kv = b.use_var(dyn_vars[ins.b as usize]);
+                            let is_i = emit_is_tag(&mut b, kv, TAG_INT);
+                            let ok = b.create_block();
+                            b.ins().brif(is_i, ok, &[], bail_block, &[]);
+                            b.switch_to_block(ok);
+                            b.ins().ireduce(types::I32, kv)
+                        }
+                        _ => return None,
+                    };
+                    let idx_u = b.ins().uextend(ptr_ty, idx32);
+                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_u, arr_len_u);
+                    let load_blk = b.create_block();
+                    b.ins().brif(in_bounds, load_blk, &[], bail_block, &[]);
+
+                    b.switch_to_block(load_blk);
+                    let elem_off = b.ins().ishl_imm_u(idx_u, 3);
+                    let elem_addr = b.ins().iadd(data_ptr, elem_off);
+                    let val = b.ins().load(types::I64, mem_trusted, elem_addr, 0);
+                    b.def_var(dyn_vars[ins.dst as usize], val);
+                }
+                Op::GetProp => {
+                    let ic = chunk.prop_ics[ins.b as usize];
+                    let slot_off = 16 + (ic.slot as i32) * 8;
+                    let shape_idx = plan
+                        .hot_shapes
+                        .iter()
+                        .position(|&(r, sid)| r == ins.a && sid == ic.shape_id);
+
+                    let obj_addr = if let Some(idx) = shape_idx {
+                        if (plan.verified_shapes[pc] & (1u8 << idx)) != 0 {
+                            // Already unconditionally verified on all incoming paths: ZERO checks!
+                            b.use_var(shape_addr_vars[idx])
+                        } else {
+                            let obj = b.use_var(dyn_vars[ins.a as usize]);
+                            let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                            let chk_shape = b.create_block();
+                            b.ins().brif(is_obj, chk_shape, &[], bail_block, &[]);
+
+                            b.switch_to_block(chk_shape);
+                            let obj_id32 = b.ins().ireduce(types::I32, obj);
+                            let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                            let offset = b.ins().ishl_imm_u(obj_id, 6);
+                            let addr = b.ins().iadd(objs_ptr, offset);
+                            let shape = b.ins().load(types::I32, mem_trusted, addr, 0);
+                            let ok_s =
+                                b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                            let load_blk = b.create_block();
+                            b.ins().brif(ok_s, load_blk, &[], bail_block, &[]);
+
+                            b.switch_to_block(load_blk);
+                            b.def_var(shape_addr_vars[idx], addr);
+                            addr
+                        }
+                    } else {
+                        let obj = b.use_var(dyn_vars[ins.a as usize]);
+                        let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                        let chk_shape = b.create_block();
+                        b.ins().brif(is_obj, chk_shape, &[], bail_block, &[]);
+
+                        b.switch_to_block(chk_shape);
+                        let obj_id32 = b.ins().ireduce(types::I32, obj);
+                        let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                        let offset = b.ins().ishl_imm_u(obj_id, 6);
+                        let addr = b.ins().iadd(objs_ptr, offset);
+                        let shape = b.ins().load(types::I32, mem_trusted, addr, 0);
+                        let ok_s = b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                        let load_blk = b.create_block();
+                        b.ins().brif(ok_s, load_blk, &[], bail_block, &[]);
+
+                        b.switch_to_block(load_blk);
+                        addr
+                    };
+
+                    let val = b.ins().load(types::I64, mem_trusted, obj_addr, slot_off);
+                    b.def_var(dyn_vars[ins.dst as usize], val);
+                }
+                Op::Add | Op::Sub | Op::Mul => {
+                    let ta = in_s[ins.a as usize];
+                    let tb = in_s[ins.b as usize];
+                    if ta == SpecType::Int && tb == SpecType::Int {
+                        let li = b.use_var(i32_vars[ins.a as usize]);
+                        let ri = b.use_var(i32_vars[ins.b as usize]);
+                        match ins.op {
+                            Op::Add => {
+                                if bitwise_only_regs[ins.dst as usize] {
+                                    let s = b.ins().iadd(li, ri);
+                                    b.def_var(i32_vars[ins.dst as usize], s);
+                                } else {
+                                    let (s, ovf) = b.ins().sadd_overflow(li, ri);
+                                    let ok = b.create_block();
+                                    b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                                    b.switch_to_block(ok);
+                                    b.def_var(i32_vars[ins.dst as usize], s);
+                                }
+                            }
+                            Op::Sub => {
+                                if bitwise_only_regs[ins.dst as usize] {
+                                    let d = b.ins().isub(li, ri);
+                                    b.def_var(i32_vars[ins.dst as usize], d);
+                                } else {
+                                    let (d, ovf) = b.ins().ssub_overflow(li, ri);
+                                    let ok = b.create_block();
+                                    b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                                    b.switch_to_block(ok);
+                                    b.def_var(i32_vars[ins.dst as usize], d);
+                                }
+                            }
+                            Op::Mul => {
+                                let (p, ovf) = b.ins().smul_overflow(li, ri);
+                                let is_z = b.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                                let ored = b.ins().bor(li, ri);
+                                let any_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ored, 0);
+                                let neg_z = b.ins().band(is_z, any_neg);
+                                let bad = b.ins().bor(ovf, neg_z);
+                                let ok = b.create_block();
+                                b.ins().brif(bad, bail_block, &[], ok, &[]);
+                                b.switch_to_block(ok);
+                                b.def_var(i32_vars[ins.dst as usize], p);
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let lf = emit_spec_as_f64(&mut b, ins.a as usize, ta);
+                        let rf = emit_spec_as_f64(&mut b, ins.b as usize, tb);
+                        let res = match ins.op {
+                            Op::Add => b.ins().fadd(lf, rf),
+                            Op::Sub => b.ins().fsub(lf, rf),
+                            Op::Mul => b.ins().fmul(lf, rf),
+                            _ => unreachable!(),
+                        };
+                        b.def_var(f64_vars[ins.dst as usize], res);
+                    }
+                }
+                Op::Div => {
+                    let lf = emit_spec_as_f64(&mut b, ins.a as usize, in_s[ins.a as usize]);
+                    let rf = emit_spec_as_f64(&mut b, ins.b as usize, in_s[ins.b as usize]);
+                    let qf = b.ins().fdiv(lf, rf);
+                    b.def_var(f64_vars[ins.dst as usize], qf);
+                }
+                Op::Mod => {
+                    let li = b.use_var(i32_vars[ins.a as usize]);
+                    let ri = b.use_var(i32_vars[ins.b as usize]);
+                    let l_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, li, 0);
+                    let r_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, ri, 0);
+                    let ok_both = b.ins().band(l_ok, r_ok);
+                    let ok = b.create_block();
+                    b.ins().brif(ok_both, ok, &[], bail_block, &[]);
+                    b.switch_to_block(ok);
+                    let rem = b.ins().srem(li, ri);
+                    b.def_var(i32_vars[ins.dst as usize], rem);
+                }
+                Op::AddIntImm => {
+                    let imm = ins.b as i16 as i32;
+                    if in_s[ins.a as usize] == SpecType::Int {
+                        let li = b.use_var(i32_vars[ins.a as usize]);
+                        let ri = b.ins().iconst(types::I32, imm as i64);
+                        if bitwise_only_regs[ins.dst as usize] {
+                            let s = b.ins().iadd(li, ri);
+                            b.def_var(i32_vars[ins.dst as usize], s);
+                        } else {
+                            let (s, ovf) = b.ins().sadd_overflow(li, ri);
+                            let ok = b.create_block();
+                            b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                            b.switch_to_block(ok);
+                            b.def_var(i32_vars[ins.dst as usize], s);
+                        }
+                    } else {
+                        let lf = emit_spec_as_f64(&mut b, ins.a as usize, in_s[ins.a as usize]);
+                        let rf = b.ins().f64const(imm as f64);
+                        let sf = b.ins().fadd(lf, rf);
+                        b.def_var(f64_vars[ins.dst as usize], sf);
+                    }
+                }
+                Op::Inc | Op::Dec => {
+                    let delta = if ins.op == Op::Inc { 1i64 } else { -1i64 };
+                    if in_s[ins.dst as usize] == SpecType::Int {
+                        let cur = b.use_var(i32_vars[ins.dst as usize]);
+                        let dc = b.ins().iconst(types::I32, delta);
+                        let (next_i, ovf) = b.ins().sadd_overflow(cur, dc);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, bail_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        b.def_var(i32_vars[ins.dst as usize], next_i);
+                    } else {
+                        let cf = emit_spec_as_f64(&mut b, ins.dst as usize, in_s[ins.dst as usize]);
+                        let df = b.ins().f64const(delta as f64);
+                        let nf = b.ins().fadd(cf, df);
+                        b.def_var(f64_vars[ins.dst as usize], nf);
+                    }
+                }
+                Op::Neg => {
+                    let fv = emit_spec_as_f64(&mut b, ins.a as usize, in_s[ins.a as usize]);
+                    let nf = b.ins().fneg(fv);
+                    b.def_var(f64_vars[ins.dst as usize], nf);
+                }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
+                    let li = b.use_var(i32_vars[ins.a as usize]);
+                    let ri = b.use_var(i32_vars[ins.b as usize]);
+                    let v = match ins.op {
+                        Op::BitAnd => b.ins().band(li, ri),
+                        Op::BitOr => b.ins().bor(li, ri),
+                        Op::BitXor => b.ins().bxor(li, ri),
+                        Op::Shl => {
+                            let mask = b.ins().band_imm_u(ri, 31);
+                            b.ins().ishl(li, mask)
+                        }
+                        Op::Shr => {
+                            let mask = b.ins().band_imm_u(ri, 31);
+                            b.ins().sshr(li, mask)
+                        }
+                        _ => unreachable!(),
+                    };
+                    b.def_var(i32_vars[ins.dst as usize], v);
+                }
+                Op::Jump => {
+                    let tgt = ins.get_u32() as usize;
+                    let tgt_in = plan.entry_states[tgt].as_ref().unwrap();
+                    emit_spec_coercions(
+                        &mut b, out_s, tgt_in, &i32_vars, &f64_vars, &dyn_vars, mem_plain,
+                    );
+                    b.ins().jump(pc_blocks[&tgt], &[]);
+                    terminated = true;
+                }
+                Op::LtJumpFalse | Op::LteJumpFalse | Op::GtJumpFalse | Op::GteJumpFalse => {
+                    let tl = in_s[ins.dst as usize];
+                    let tr = in_s[ins.a as usize];
+                    let cond = if tl == SpecType::Int && tr == SpecType::Int {
+                        let li = b.use_var(i32_vars[ins.dst as usize]);
+                        let ri = b.use_var(i32_vars[ins.a as usize]);
+                        let cc = match ins.op {
+                            Op::LtJumpFalse => IntCC::SignedLessThan,
+                            Op::LteJumpFalse => IntCC::SignedLessThanOrEqual,
+                            Op::GtJumpFalse => IntCC::SignedGreaterThan,
+                            Op::GteJumpFalse => IntCC::SignedGreaterThanOrEqual,
+                            _ => unreachable!(),
+                        };
+                        b.ins().icmp(cc, li, ri)
+                    } else {
+                        let lf = emit_spec_as_f64(&mut b, ins.dst as usize, tl);
+                        let rf = emit_spec_as_f64(&mut b, ins.a as usize, tr);
+                        let fcc = match ins.op {
+                            Op::LtJumpFalse => FloatCC::LessThan,
+                            Op::LteJumpFalse => FloatCC::LessThanOrEqual,
+                            Op::GtJumpFalse => FloatCC::GreaterThan,
+                            Op::GteJumpFalse => FloatCC::GreaterThanOrEqual,
+                            _ => unreachable!(),
+                        };
+                        b.ins().fcmp(fcc, lf, rf)
+                    };
+                    emit_branch_with_coercion(&mut b, cond, out_s, pc + 1, ins.b as usize);
+                    terminated = true;
+                }
+                Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse => {
+                    let tl = in_s[ins.dst as usize];
+                    let tr = in_s[ins.a as usize];
+                    let (eq_pc, neq_pc) = if ins.op == Op::StrictEqJumpFalse {
+                        (pc + 1, ins.b as usize)
+                    } else {
+                        (ins.b as usize, pc + 1)
+                    };
+                    match (tl, tr) {
+                        (SpecType::Int, SpecType::Int) => {
+                            let li = b.use_var(i32_vars[ins.dst as usize]);
+                            let ri = b.use_var(i32_vars[ins.a as usize]);
+                            let eq = b.ins().icmp(IntCC::Equal, li, ri);
+                            emit_branch_with_coercion(&mut b, eq, out_s, eq_pc, neq_pc);
+                        }
+                        (SpecType::Dyn, SpecType::Int) | (SpecType::Int, SpecType::Dyn) => {
+                            let (dyn_r, int_r) = if tl == SpecType::Dyn {
+                                (ins.dst as usize, ins.a as usize)
+                            } else {
+                                (ins.a as usize, ins.dst as usize)
+                            };
+                            let dv = b.use_var(dyn_vars[dyn_r]);
+                            let iv = b.use_var(i32_vars[int_r]);
+                            let ext = b.ins().uextend(types::I64, iv);
+                            let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                            let boxed_i = b.ins().bor(ext, tag_c);
+
+                            let eq_in = plan.entry_states[eq_pc].as_ref().unwrap();
+                            let neq_in = plan.entry_states[neq_pc].as_ref().unwrap();
+                            let eq_blk = if needs_spec_coercion(out_s, eq_in) {
+                                let tb = b.create_block();
+                                tb
+                            } else {
+                                pc_blocks[&eq_pc]
+                            };
+                            let neq_blk = if needs_spec_coercion(out_s, neq_in) {
+                                let tb = b.create_block();
+                                tb
+                            } else {
+                                pc_blocks[&neq_pc]
+                            };
+
+                            let is_eq = b.ins().icmp(IntCC::Equal, dv, boxed_i);
+                            let not_eq = b.create_block();
+                            b.ins().brif(is_eq, eq_blk, &[], not_eq, &[]);
+
+                            b.switch_to_block(not_eq);
+                            // Any tagged non-equal value (`>= TAG_INT`) can NEVER strictly equal an `i32`!
+                            let is_tagged =
+                                b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, dv, tag_c);
+                            let cmp_f = b.create_block();
+                            b.ins().brif(is_tagged, neq_blk, &[], cmp_f, &[]);
+
+                            b.switch_to_block(cmp_f);
+                            let df = b.ins().bitcast(types::F64, mem_plain, dv);
+                            let rf = b.ins().fcvt_from_sint(types::F64, iv);
+                            let feq = b.ins().fcmp(FloatCC::Equal, df, rf);
+                            b.ins().brif(feq, eq_blk, &[], neq_blk, &[]);
+
+                            if eq_blk != pc_blocks[&eq_pc] {
+                                b.switch_to_block(eq_blk);
+                                emit_spec_coercions(
+                                    &mut b, out_s, eq_in, &i32_vars, &f64_vars, &dyn_vars,
+                                    mem_plain,
+                                );
+                                b.ins().jump(pc_blocks[&eq_pc], &[]);
+                            }
+                            if neq_blk != pc_blocks[&neq_pc] {
+                                b.switch_to_block(neq_blk);
+                                emit_spec_coercions(
+                                    &mut b, out_s, neq_in, &i32_vars, &f64_vars, &dyn_vars,
+                                    mem_plain,
+                                );
+                                b.ins().jump(pc_blocks[&neq_pc], &[]);
+                            }
+                        }
+                        (SpecType::Float, _) | (_, SpecType::Float) => {
+                            let lf = emit_spec_as_f64(&mut b, ins.dst as usize, tl);
+                            let rf = emit_spec_as_f64(&mut b, ins.a as usize, tr);
+                            let feq = b.ins().fcmp(FloatCC::Equal, lf, rf);
+                            emit_branch_with_coercion(&mut b, feq, out_s, eq_pc, neq_pc);
+                        }
+                        (SpecType::Dyn, SpecType::Dyn) => {
+                            let lv = b.use_var(dyn_vars[ins.dst as usize]);
+                            let rv = b.use_var(dyn_vars[ins.a as usize]);
+                            let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                            let eq_b = b.ins().icmp(IntCC::Equal, lv, rv);
+                            let is_t = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, rv, tag_c);
+                            let same_t = b.ins().band(eq_b, is_t);
+                            let not_same = b.create_block();
+                            let eq_in = plan.entry_states[eq_pc].as_ref().unwrap();
+                            let neq_in = plan.entry_states[neq_pc].as_ref().unwrap();
+                            let eq_blk = if needs_spec_coercion(out_s, eq_in) {
+                                b.create_block()
+                            } else {
+                                pc_blocks[&eq_pc]
+                            };
+                            let neq_blk = if needs_spec_coercion(out_s, neq_in) {
+                                b.create_block()
+                            } else {
+                                pc_blocks[&neq_pc]
+                            };
+                            b.ins().brif(same_t, eq_blk, &[], not_same, &[]);
+
+                            b.switch_to_block(not_same);
+                            let xa = b.ins().bxor(lv, tag_c);
+                            let xc = b.ins().bxor(rv, tag_c);
+                            let ored = b.ins().bor(xa, xc);
+                            let sh = b.ins().ushr_imm_u(ored, 48);
+                            let both_i = b.ins().icmp_imm_s(IntCC::Equal, sh, 0);
+                            b.ins().brif(both_i, neq_blk, &[], bail_block, &[]);
+
+                            if eq_blk != pc_blocks[&eq_pc] {
+                                b.switch_to_block(eq_blk);
+                                emit_spec_coercions(
+                                    &mut b, out_s, eq_in, &i32_vars, &f64_vars, &dyn_vars,
+                                    mem_plain,
+                                );
+                                b.ins().jump(pc_blocks[&eq_pc], &[]);
+                            }
+                            if neq_blk != pc_blocks[&neq_pc] {
+                                b.switch_to_block(neq_blk);
+                                emit_spec_coercions(
+                                    &mut b, out_s, neq_in, &i32_vars, &f64_vars, &dyn_vars,
+                                    mem_plain,
+                                );
+                                b.ins().jump(pc_blocks[&neq_pc], &[]);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    terminated = true;
+                }
+                Op::NewObjectLiteral => {
+                    let count = ins.flags as usize;
+                    let base_r = ins.b as usize;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..count {
+                        let v = emit_box_reg(&mut b, base_r + i, in_s[base_r + i]);
+                        b.ins().store(mem_trusted, v, buf_ptr, (i * 8) as i32);
+                    }
+                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                    let site_c = b.ins().iconst(types::I32, ins.a as i64);
+                    let cnt_c = b.ins().iconst(types::I32, count as i64);
+                    let call = b
+                        .ins()
+                        .call(f_new_obj_lit, &[vm_ptr, ch_c, site_c, buf_ptr, cnt_c]);
+                    let res = b.inst_results(call)[0];
+                    b.def_var(dyn_vars[ins.dst as usize], res);
+                }
+                Op::Return => {
+                    let v = emit_box_reg(&mut b, ins.a as usize, in_s[ins.a as usize]);
+                    b.ins().return_(&[v]);
+                    terminated = true;
+                }
+                Op::ReturnUndefined => {
+                    let u = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                    b.ins().return_(&[u]);
+                    terminated = true;
+                }
+                _ => return None,
+            }
+
+            prev_out_state = Some(out_s);
+        }
+        if !terminated {
+            let u = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+            b.ins().return_(&[u]);
+        }
+
+        b.seal_all_blocks();
+        b.finalize(target_config);
+    }
+
+    module.define_function(func_id, ctx).ok()?;
+    module.clear_context(ctx);
+    Some(())
+}
+
+/// Entry convention for `compile_boxed_body`.
+enum BoxedEntryMode {
+    /// Internal `fast_self(vm, this, p0, ..., p_{k-1}) -> I64` with register-passed parameters.
+    FastSelf {
+        self_bits: u64,
+        fast_self_id: FuncId,
+    },
+    /// Directly exported `JitFn(vm, this, args_ptr, argc) -> I64`.
+    JitFnDirect {
+        self_global: Option<(u32, u64)>,
+        self_func_id: FuncId,
+        i32_kernel: Option<(FuncId, bool)>,
+    },
+}
+
+struct ShapeCacheEntry {
+    reg: u16,
+    shape_id: u32,
+    var: Variable,
+}
+
+struct ArrCacheEntry {
+    reg: u16,
+    data_var: Variable,
+    len_var: Variable,
+}
+
+/// Forward dataflow pass computing, for each `pc`, a bitmask of `hot_shapes` entries (`<= 8`)
+/// that are guaranteed to have already been checked on EVERY incoming control-flow path
+/// without an intervening write to `reg` or an unconditional heap-mutating instruction.
+fn compute_verified_shapes_at_pc(chunk: &Chunk, hot_shapes: &[((u16, u32), usize)]) -> Vec<u8> {
+    let code_len = chunk.code.len();
+    if hot_shapes.is_empty() || code_len == 0 {
+        return vec![0; code_len];
+    }
+    let mut entry_mask: Vec<Option<u8>> = vec![None; code_len];
+    entry_mask[0] = Some(0);
+    let mut worklist = vec![0usize];
+    let mut in_wl = vec![false; code_len];
+    in_wl[0] = true;
+
+    let clear_reg = |mut mask: u8, reg: u16| -> u8 {
+        for (idx, &((r, _), _)) in hot_shapes.iter().enumerate() {
+            if r == reg {
+                mask &= !(1u8 << idx);
+            }
+        }
+        mask
+    };
+
+    while let Some(pc) = worklist.pop() {
+        in_wl[pc] = false;
+        let Some(mut mask) = entry_mask[pc] else {
+            continue;
+        };
+        let ins = chunk.code[pc];
+        let mut succs: [Option<usize>; 2] = [None, None];
+        let mut succ_n = 0usize;
+
+        match ins.op {
+            Op::Jump => {
+                let tgt = ins.get_u32() as usize;
+                if tgt < code_len {
+                    succs[0] = Some(tgt);
+                    succ_n = 1;
+                }
+            }
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                let tgt = ins.get_u32() as usize;
+                if tgt < code_len {
+                    succs[succ_n] = Some(tgt);
+                    succ_n += 1;
+                }
+                if pc + 1 < code_len {
+                    succs[succ_n] = Some(pc + 1);
+                    succ_n += 1;
+                }
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                let tgt = ins.b as usize;
+                if tgt < code_len {
+                    succs[succ_n] = Some(tgt);
+                    succ_n += 1;
+                }
+                if pc + 1 < code_len {
+                    succs[succ_n] = Some(pc + 1);
+                    succ_n += 1;
+                }
+            }
+            Op::Return | Op::ReturnUndefined => {}
+            Op::GetProp => {
+                let ic = chunk.prop_ics[ins.b as usize];
+                if ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                    for (idx, &((r, sid), _)) in hot_shapes.iter().enumerate() {
+                        if r == ins.a && sid == ic.shape_id {
+                            mask |= 1u8 << idx;
+                        }
+                    }
+                } else if ic.state != 3 || (ic.slot as usize) >= INLINE_SLOTS {
+                    mask = 0;
+                }
+                mask = clear_reg(mask, ins.dst);
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::SetProp => {
+                let ic = chunk.prop_ics[ins.b as usize];
+                if ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                    for (idx, &((r, sid), _)) in hot_shapes.iter().enumerate() {
+                        if r == ins.dst && sid == ic.shape_id {
+                            mask |= 1u8 << idx;
+                        }
+                    }
+                } else {
+                    mask = 0;
+                }
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::DefineProp
+            | Op::Call
+            | Op::CallThis
+            | Op::Construct
+            | Op::NewObject
+            | Op::NewObjectLiteral
+            | Op::NewArray
+            | Op::CreateClosure
+            | Op::ConcatStr
+            | Op::Typeof => {
+                mask = 0;
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::LoadConst => {
+                let ci = ins.get_u32() as usize;
+                if !matches!(chunk.consts[ci], kodra_bytecode::Constant::Float(_)) {
+                    mask = 0;
+                } else {
+                    mask = clear_reg(mask, ins.dst);
+                }
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            Op::SetGlobal | Op::DefineGlobal | Op::SetElem => {
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+            _ => {
+                mask = clear_reg(mask, ins.dst);
+                if pc + 1 < code_len {
+                    succs[0] = Some(pc + 1);
+                    succ_n = 1;
+                }
+            }
+        }
+
+        for next_pc in succs.iter().take(succ_n).flatten().copied() {
+            let changed = match entry_mask[next_pc] {
+                None => {
+                    entry_mask[next_pc] = Some(mask);
+                    true
+                }
+                Some(old) => {
+                    let joined = old & mask;
+                    if joined != old {
+                        entry_mask[next_pc] = Some(joined);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed && !in_wl[next_pc] {
+                in_wl[next_pc] = true;
+                worklist.push(next_pc);
+            }
+        }
+    }
+
+    entry_mask.into_iter().map(|m| m.unwrap_or(0)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_boxed_body(
+    module: &mut JITModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    ctx: &mut cranelift_codegen::Context,
+    helpers: HelperIds,
+    target_func_id: FuncId,
+    chunk: &Chunk,
+    chunk_idx: usize,
+    bitwise_only_regs: &[bool],
+    entry_mode: BoxedEntryMode,
+) -> Option<()> {
+    let target_config = module.target_config();
+    let ptr_ty = target_config.pointer_type();
+    let param_count = chunk.param_count as usize;
+    let mem_trusted = MemFlagsData::trusted();
+    let mem_plain = MemFlagsData::new();
+
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty)); // vm: *mut Vm
+    sig.params.push(AbiParam::new(types::I64)); // this_bits: u64
+    match entry_mode {
+        BoxedEntryMode::FastSelf { .. } => {
+            for _ in 0..param_count {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+        }
+        BoxedEntryMode::JitFnDirect { .. } => {
+            sig.params.push(AbiParam::new(ptr_ty)); // args_ptr: *const u64
+            sig.params.push(AbiParam::new(types::I32)); // argc: u32
+        }
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+
+    module.clear_context(ctx);
+    ctx.func.signature = sig;
+
+    let h = helpers.import_into(module, &mut ctx.func);
+    let self_fref = match entry_mode {
+        BoxedEntryMode::FastSelf { fast_self_id, .. } => {
+            Some(module.declare_func_in_func(fast_self_id, &mut ctx.func))
+        }
+        BoxedEntryMode::JitFnDirect {
+            self_global,
+            self_func_id,
+            ..
+        } => self_global.map(|_| module.declare_func_in_func(self_func_id, &mut ctx.func)),
+    };
+    let i32_direct_fref = match entry_mode {
+        BoxedEntryMode::JitFnDirect {
+            i32_kernel: Some((kid, uses_self)),
+            ..
+        } => Some((module.declare_func_in_func(kid, &mut ctx.func), uses_self)),
+        _ => None,
+    };
+    let self_bits_opt = match entry_mode {
+        BoxedEntryMode::FastSelf { self_bits, .. } => Some(self_bits),
+        BoxedEntryMode::JitFnDirect { self_global, .. } => self_global.map(|(_, b)| b),
+    };
+    let is_fast_self_call = matches!(entry_mode, BoxedEntryMode::FastSelf { .. });
+
+    // Pre-scan hot repeated `(reg, shape_id)` pairs for shape-guard reuse (e.g. `resumoCobranca`)
+    let mut shape_counts: FxHashMap<(u16, u32), usize> = FxHashMap::default();
+    let mut arr_counts: FxHashMap<u16, usize> = FxHashMap::default();
+    for ins in &chunk.code {
+        match ins.op {
+            Op::GetProp => {
+                let ic = chunk.prop_ics[ins.b as usize];
+                if ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                    *shape_counts.entry((ins.a, ic.shape_id)).or_insert(0) += 1;
+                }
+            }
+            Op::SetProp => {
+                let ic = chunk.prop_ics[ins.b as usize];
+                if ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                    *shape_counts.entry((ins.dst, ic.shape_id)).or_insert(0) += 1;
+                }
+            }
+            Op::GetElem => {
+                *arr_counts.entry(ins.a).or_insert(0) += 1;
+            }
+            Op::SetElem => {
+                *arr_counts.entry(ins.dst).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut hot_shapes: Vec<((u16, u32), usize)> = shape_counts
+        .into_iter()
+        .filter(|&(_, cnt)| cnt >= 2)
+        .collect();
+    hot_shapes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hot_shapes.truncate(8);
+
+    let mut hot_arrs: Vec<(u16, usize)> = arr_counts.into_iter().collect();
+    hot_arrs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hot_arrs.truncate(4);
+
+    let verified_shapes_at_pc = compute_verified_shapes_at_pc(chunk, &hot_shapes);
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let leaders = collect_block_leaders(chunk);
+
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+        let mut pc_blocks: FxHashMap<usize, Block> = FxHashMap::default();
+        for &pc in &leaders {
+            if pc < chunk.code.len() {
+                pc_blocks.insert(pc, b.create_block());
+            }
+        }
+        let exc_block = b.create_block();
+
+        let mut max_buf_vals = 8usize;
+        for ins in &chunk.code {
+            match ins.op {
+                Op::Call | Op::CallThis | Op::Construct | Op::NewObjectLiteral => {
+                    max_buf_vals = max_buf_vals.max(ins.flags as usize);
+                }
+                Op::NewArray | Op::ConcatStr => {
+                    max_buf_vals = max_buf_vals.max(ins.b as usize);
+                }
+                _ => {}
+            }
+        }
+        let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (max_buf_vals * 8) as u32,
+            3,
+        ));
+
+        // Entry block
+        b.switch_to_block(entry_block);
+        let vm_ptr = b.block_params(entry_block)[0];
+        let this_val = b.block_params(entry_block)[1];
+
+        let undef_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+        let zero_ptr = b.ins().iconst(ptr_ty, 0);
+
+        let mut reg_vars = Vec::with_capacity(chunk.max_regs as usize);
+        for _ in 0..chunk.max_regs {
+            let var = b.declare_var(types::I64);
+            b.def_var(var, undef_c);
+            reg_vars.push(var);
+        }
+
+        // SSA verified object address cache for repeated monomorphic property reads/writes
+        let mut shape_cache: Vec<ShapeCacheEntry> = Vec::with_capacity(hot_shapes.len());
+        for &((reg, shape_id), _) in &hot_shapes {
+            let var = b.declare_var(ptr_ty);
+            b.def_var(var, zero_ptr);
+            shape_cache.push(ShapeCacheEntry { reg, shape_id, var });
+        }
+
+        // SSA dense array `(data_ptr, len)` cache for hot array indexing
+        let mut arr_cache: Vec<ArrCacheEntry> = Vec::with_capacity(hot_arrs.len());
+        for &(reg, _) in &hot_arrs {
+            let data_var = b.declare_var(ptr_ty);
+            let len_var = b.declare_var(ptr_ty);
+            b.def_var(data_var, zero_ptr);
+            b.def_var(len_var, zero_ptr);
+            arr_cache.push(ArrCacheEntry {
+                reg,
+                data_var,
+                len_var,
+            });
+        }
+
+        match entry_mode {
+            BoxedEntryMode::FastSelf { .. } => {
+                for i in 0..param_count {
+                    let p = b.block_params(entry_block)[2 + i];
+                    b.def_var(reg_vars[i], p);
+                }
+                b.ins().jump(pc_blocks[&0], &[]);
+            }
+            BoxedEntryMode::JitFnDirect { self_global, .. } => {
+                let args_ptr = b.block_params(entry_block)[2];
+                let argc_val = b.block_params(entry_block)[3];
+                let mut unpacked = Vec::with_capacity(param_count);
+                for i in 0..param_count {
+                    let idx_c = b.ins().iconst(types::I32, i as i64);
+                    let has_arg = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, argc_val);
+                    let load_blk = b.create_block();
+                    let next_blk = b.create_block();
+                    b.append_block_param(next_blk, types::I64);
+                    b.ins().brif(has_arg, load_blk, &[], next_blk, &[undef_c.into()]);
+                    b.switch_to_block(load_blk);
+                    let val = b.ins().load(types::I64, mem_trusted, args_ptr, (i * 8) as i32);
+                    b.ins().jump(next_blk, &[val.into()]);
+                    b.switch_to_block(next_blk);
+                    let pval = b.block_params(next_blk)[0];
+                    b.def_var(reg_vars[i], pval);
+                    unpacked.push(pval);
+                }
+
+                if let Some((k_fref, uses_self)) = i32_direct_fref {
+                    let fallback_blk = pc_blocks[&0];
+                    let run_k_blk = b.create_block();
+                    emit_i32_kernel_guard(
+                        &mut b,
+                        ptr_ty,
+                        mem_trusted,
+                        vm_ptr,
+                        &unpacked,
+                        if uses_self { self_global } else { None },
+                        run_k_blk,
+                        fallback_blk,
+                    );
+                    b.switch_to_block(run_k_blk);
+                    let mut i32_args = Vec::with_capacity(param_count);
+                    for &pv in &unpacked {
+                        i32_args.push(b.ins().ireduce(types::I32, pv));
+                    }
+                    let kcall = b.ins().call(k_fref, &i32_args);
+                    let kres = b.inst_results(kcall)[0];
+                    let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
+                    let ok_ret = b.create_block();
+                    b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                    b.switch_to_block(ok_ret);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let boxed = b.ins().bor(kres, tag_c);
+                    b.ins().return_(&[boxed]);
+                } else {
+                    b.ins().jump(pc_blocks[&0], &[]);
+                }
+            }
+        }
+
+        // Exception return block
+        b.switch_to_block(exc_block);
+        let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+        b.ins().return_(&[exc_ret]);
+
+        // Helper closures for cache invalidation & inline fast paths
+        let invalidate_reg = |b: &mut FunctionBuilder, reg: u16| {
+            let z = b.ins().iconst(ptr_ty, 0);
+            for sc in &shape_cache {
+                if sc.reg == reg {
+                    b.def_var(sc.var, z);
+                }
+            }
+            for ac in &arr_cache {
+                if ac.reg == reg {
+                    b.def_var(ac.data_var, z);
+                }
+            }
+        };
+
+        let on_vm_mutating_call = |b: &mut FunctionBuilder| {
+            if !shape_cache.is_empty() || !arr_cache.is_empty() {
+                let z = b.ins().iconst(ptr_ty, 0);
+                for sc in &shape_cache {
+                    b.def_var(sc.var, z);
+                }
+                for ac in &arr_cache {
+                    b.def_var(ac.data_var, z);
+                }
+            }
+        };
+
+        let emit_check_exc = |b: &mut FunctionBuilder, val: ClVal| {
+            let exc_c = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+            let is_exc = b.ins().icmp(IntCC::Equal, val, exc_c);
+            let ok_blk = b.create_block();
+            b.ins().brif(is_exc, exc_block, &[], ok_blk, &[]);
+            b.switch_to_block(ok_blk);
+        };
+
+        let emit_is_tag = |b: &mut FunctionBuilder, v: ClVal, tag: u64| -> ClVal {
+            let tag_c = b.ins().iconst(types::I64, tag as i64);
+            let xored = b.ins().bxor(v, tag_c);
+            let shifted = b.ins().ushr_imm_u(xored, 48);
+            b.ins().icmp_imm_s(IntCC::Equal, shifted, 0)
+        };
+
+        let emit_both_tag = |b: &mut FunctionBuilder, a: ClVal, c: ClVal, tag: u64| -> ClVal {
+            let tag_c = b.ins().iconst(types::I64, tag as i64);
+            let xa = b.ins().bxor(a, tag_c);
+            let xc = b.ins().bxor(c, tag_c);
+            let ored = b.ins().bor(xa, xc);
+            let shifted = b.ins().ushr_imm_u(ored, 48);
+            b.ins().icmp_imm_s(IntCC::Equal, shifted, 0)
+        };
+
+        let emit_both_int = |b: &mut FunctionBuilder, a: ClVal, c: ClVal| -> ClVal {
+            emit_both_tag(b, a, c, TAG_INT)
+        };
+
+        let emit_both_num = |b: &mut FunctionBuilder, a: ClVal, c: ClVal| -> ClVal {
+            let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+            let max_v = b.ins().umax(a, c);
+            b.ins().icmp(IntCC::UnsignedLessThan, max_v, prim_c)
+        };
+
+        let emit_box_int = |b: &mut FunctionBuilder, i: ClVal| -> ClVal {
+            let ext = b.ins().uextend(types::I64, i);
+            let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+            b.ins().bor(ext, tag_c)
+        };
+
+        let emit_unbox_num_to_f64 = |b: &mut FunctionBuilder, v: ClVal| -> ClVal {
+            // Branchless (0 basic blocks!): converts Int or raw f64 to F64 via SSE select.
+            let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+            let is_i = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, v, tag_c);
+            let i32v = b.ins().ireduce(types::I32, v);
+            let fi = b.ins().fcvt_from_sint(types::F64, i32v);
+            let ff = b.ins().bitcast(types::F64, mem_plain, v);
+            b.ins().select(is_i, fi, ff)
+        };
+
+        let emit_truthy_cond = |b: &mut FunctionBuilder, v: ClVal| -> ClVal {
+            // Fast inline truthiness for Int, Bool, Null, Undefined, Obj, f64!
+            let is_i = emit_is_tag(b, v, TAG_INT);
+            let int_blk = b.create_block();
+            let chk_prim = b.create_block();
+            let chk_f64 = b.create_block();
+            let chk_obj = b.create_block();
+            let slow_blk = b.create_block();
+            let merge_blk = b.create_block();
+            b.append_block_param(merge_blk, types::I8);
+            b.ins().brif(is_i, int_blk, &[], chk_prim, &[]);
+
+            b.switch_to_block(int_blk);
+            let i32v = b.ins().ireduce(types::I32, v);
+            let nz = b.ins().icmp_imm_s(IntCC::NotEqual, i32v, 0);
+            b.ins().jump(merge_blk, &[nz.into()]);
+
+            b.switch_to_block(chk_prim);
+            let true_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+            let is_true = b.ins().icmp(IntCC::Equal, v, true_c);
+            let one8 = b.ins().iconst(types::I8, 1);
+            let zero8 = b.ins().iconst(types::I8, 0);
+            let chk_falsy_prim = b.create_block();
+            b.ins()
+                .brif(is_true, merge_blk, &[one8.into()], chk_falsy_prim, &[]);
+
+            b.switch_to_block(chk_falsy_prim);
+            // FALSE = TAG_PRIM|2, NULL = TAG_PRIM|1, UNDEFINED = TAG_PRIM|0 -> all in TAG_PRIM..=TAG_PRIM|2
+            let prim_lo = b.ins().iconst(types::I64, TAG_PRIM as i64);
+            let false_hi = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+            let ge_lo = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, v, prim_lo);
+            let le_hi = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, v, false_hi);
+            let is_falsy_prim = b.ins().band(ge_lo, le_hi);
+            b.ins()
+                .brif(is_falsy_prim, merge_blk, &[zero8.into()], chk_f64, &[]);
+
+            b.switch_to_block(chk_f64);
+            let tag_int_c = b.ins().iconst(types::I64, TAG_INT as i64);
+            let is_f = b.ins().icmp(IntCC::UnsignedLessThan, v, tag_int_c);
+            let f64_blk = b.create_block();
+            b.ins().brif(is_f, f64_blk, &[], chk_obj, &[]);
+
+            b.switch_to_block(f64_blk);
+            let fv = b.ins().bitcast(types::F64, mem_plain, v);
+            let zf = b.ins().f64const(0.0);
+            let not_nan = b.ins().fcmp(FloatCC::Equal, fv, fv);
+            let not_zero = b.ins().fcmp(FloatCC::NotEqual, fv, zf);
+            let f_truthy = b.ins().band(not_nan, not_zero);
+            b.ins().jump(merge_blk, &[f_truthy.into()]);
+
+            b.switch_to_block(chk_obj);
+            let is_obj = emit_is_tag(b, v, TAG_OBJ);
+            b.ins()
+                .brif(is_obj, merge_blk, &[one8.into()], slow_blk, &[]);
+
+            b.switch_to_block(slow_blk);
+            let call = b.ins().call(h.is_truthy, &[vm_ptr, v]);
+            let res = b.inst_results(call)[0];
+            let flag = b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
+            b.ins().jump(merge_blk, &[flag.into()]);
+
+            b.switch_to_block(merge_blk);
+            b.block_params(merge_blk)[0]
+        };
+
+        // 2. Lower every bytecode instruction to Cranelift SSA IR
+        let mut terminated = true;
+        for (pc, &ins) in chunk.code.iter().enumerate() {
+            if let Some(&blk) = pc_blocks.get(&pc) {
+                if !terminated {
+                    b.ins().jump(blk, &[]);
+                }
+                b.switch_to_block(blk);
+                terminated = false;
+            }
+            if terminated {
+                continue;
+            }
+
+            match ins.op {
+                Op::Move => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    b.def_var(reg_vars[ins.dst as usize], v);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadUndefined => {
+                    let c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                    b.def_var(reg_vars[ins.dst as usize], c);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadNull => {
+                    let c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                    b.def_var(reg_vars[ins.dst as usize], c);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadBool => {
+                    let v = Value::from_bool(ins.flags != 0).bits();
+                    let c = b.ins().iconst(types::I64, v as i64);
+                    b.def_var(reg_vars[ins.dst as usize], c);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadInt => {
+                    let v = Value::from_int(ins.get_i32()).bits();
+                    let c = b.ins().iconst(types::I64, v as i64);
+                    b.def_var(reg_vars[ins.dst as usize], c);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadConst => {
+                    let ci = ins.get_u32();
+                    let val = match &chunk.consts[ci as usize] {
+                        kodra_bytecode::Constant::Float(f) => {
+                            b.ins().iconst(types::I64, Value::from_f64(*f).bits() as i64)
+                        }
+                        _ => {
+                            let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                            let ci_c = b.ins().iconst(types::I32, ci as i64);
+                            let call = b.ins().call(h.load_const, &[vm_ptr, ch_c, ci_c]);
+                            let r = b.inst_results(call)[0];
+                            on_vm_mutating_call(&mut b);
+                            r
+                        }
+                    };
+                    b.def_var(reg_vars[ins.dst as usize], val);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::LoadThis => {
+                    b.def_var(reg_vars[ins.dst as usize], this_val);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::GetGlobal => {
+                    // Direct O(1) global slot load (`global_slots_ptr` at offset 24, `global_slots_len` at offset 40)
+                    let atom_id = ins.get_u32();
+                    let g_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 40);
+                    let idx_c = b.ins().iconst(ptr_ty, atom_id as i64);
+                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, g_len);
+                    let load_slot = b.create_block();
+                    let slow_g = b.create_block();
+                    let done_g = b.create_block();
+                    b.append_block_param(done_g, types::I64);
+                    b.ins().brif(in_bounds, load_slot, &[], slow_g, &[]);
+
+                    b.switch_to_block(load_slot);
+                    let g_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 24);
+                    let g_val = b
+                        .ins()
+                        .load(types::I64, mem_trusted, g_ptr, (atom_id as i32) * 8);
+                    let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                    let is_empty = b.ins().icmp(IntCC::Equal, g_val, empty_c);
+                    b.ins().brif(is_empty, slow_g, &[], done_g, &[g_val.into()]);
+
+                    b.switch_to_block(slow_g);
+                    let atom = b.ins().iconst(types::I32, atom_id as i64);
+                    let call = b.ins().call(h.get_global, &[vm_ptr, atom]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done_g, &[sres.into()]);
+
+                    b.switch_to_block(done_g);
+                    let res = b.block_params(done_g)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::SetGlobal | Op::DefineGlobal => {
+                    let atom = b.ins().iconst(types::I32, ins.get_u32() as i64);
+                    let val = b.use_var(reg_vars[ins.dst as usize]);
+                    b.ins().call(h.set_global, &[vm_ptr, atom, val]);
+                }
+                Op::Add => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let fast_i = b.create_block();
+                    let chk_num = b.create_block();
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_i, fast_i, &[], chk_num, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().ireduce(types::I32, rhs);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let sum = b.ins().iadd(li, ri);
+                        let boxed = emit_box_int(&mut b, sum);
+                        b.ins().jump(done, &[boxed.into()]);
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(li, ri);
+                        let boxed = emit_box_int(&mut b, sum);
+                        b.ins().brif(ovf, fast_f, &[], done, &[boxed.into()]);
+                    }
+
+                    b.switch_to_block(chk_num);
+                    let both_n = emit_both_num(&mut b, lhs, rhs);
+                    b.ins().brif(both_n, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = emit_unbox_num_to_f64(&mut b, rhs);
+                    let sf = b.ins().fadd(lf, rf);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, sf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.add, &[vm_ptr, lhs, rhs]);
+                    let sres = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::AddIntImm => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let imm = ins.b as i16 as i32;
+                    let is_i = emit_is_tag(&mut b, lhs, TAG_INT);
+                    let fast_i = b.create_block();
+                    let chk_f = b.create_block();
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_i, fast_i, &[], chk_f, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().iconst(types::I32, imm as i64);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let sum = b.ins().iadd(li, ri);
+                        let boxed = emit_box_int(&mut b, sum);
+                        b.ins().jump(done, &[boxed.into()]);
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(li, ri);
+                        let boxed = emit_box_int(&mut b, sum);
+                        b.ins().brif(ovf, fast_f, &[], done, &[boxed.into()]);
+                    }
+
+                    b.switch_to_block(chk_f);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let is_f = b.ins().icmp(IntCC::UnsignedLessThan, lhs, tag_c);
+                    b.ins().brif(is_f, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = b.ins().f64const(imm as f64);
+                    let sf = b.ins().fadd(lf, rf);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, sf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let imm_val = b
+                        .ins()
+                        .iconst(types::I64, Value::from_int(imm).bits() as i64);
+                    let call = b.ins().call(h.add, &[vm_ptr, lhs, imm_val]);
+                    let sres = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Inc | Op::Dec => {
+                    let delta = if ins.op == Op::Inc { 1i64 } else { -1i64 };
+                    let cur = b.use_var(reg_vars[ins.dst as usize]);
+                    let is_i = emit_is_tag(&mut b, cur, TAG_INT);
+                    let fast_i = b.create_block();
+                    let chk_f = b.create_block();
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_i, fast_i, &[], chk_f, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let ci = b.ins().ireduce(types::I32, cur);
+                    let dc = b.ins().iconst(types::I32, delta);
+                    let (next_i, ovf) = b.ins().sadd_overflow(ci, dc);
+                    let boxed = emit_box_int(&mut b, next_i);
+                    b.ins().brif(ovf, fast_f, &[], done, &[boxed.into()]);
+
+                    b.switch_to_block(chk_f);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let is_f = b.ins().icmp(IntCC::UnsignedLessThan, cur, tag_c);
+                    b.ins().brif(is_f, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let cf = emit_unbox_num_to_f64(&mut b, cur);
+                    let df = b.ins().f64const(delta as f64);
+                    let nf = b.ins().fadd(cf, df);
+                    let nbits = b.ins().bitcast(types::I64, mem_plain, nf);
+                    b.ins().jump(done, &[nbits.into()]);
+
+                    b.switch_to_block(slow);
+                    let fcall = b.ins().call(h.to_f64, &[vm_ptr, cur]);
+                    let fv = b.inst_results(fcall)[0];
+                    let df = b.ins().f64const(delta as f64);
+                    let nf = b.ins().fadd(fv, df);
+                    let nbits = b.ins().bitcast(types::I64, mem_plain, nf);
+                    b.ins().jump(done, &[nbits.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Sub => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let fast_i = b.create_block();
+                    let chk_num = b.create_block();
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_i, fast_i, &[], chk_num, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().ireduce(types::I32, rhs);
+                    if bitwise_only_regs[ins.dst as usize] {
+                        let diff = b.ins().isub(li, ri);
+                        let boxed = emit_box_int(&mut b, diff);
+                        b.ins().jump(done, &[boxed.into()]);
+                    } else {
+                        let (diff, ovf) = b.ins().ssub_overflow(li, ri);
+                        let boxed = emit_box_int(&mut b, diff);
+                        b.ins().brif(ovf, fast_f, &[], done, &[boxed.into()]);
+                    }
+
+                    b.switch_to_block(chk_num);
+                    let both_n = emit_both_num(&mut b, lhs, rhs);
+                    b.ins().brif(both_n, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = emit_unbox_num_to_f64(&mut b, rhs);
+                    let df = b.ins().fsub(lf, rf);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, df);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.sub, &[vm_ptr, lhs, rhs]);
+                    let sres = b.inst_results(call)[0];
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Mul => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let fast_i = b.create_block();
+                    let chk_num = b.create_block();
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_i, fast_i, &[], chk_num, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().ireduce(types::I32, rhs);
+                    let (prod, ovf) = b.ins().smul_overflow(li, ri);
+                    let is_z = b.ins().icmp_imm_s(IntCC::Equal, prod, 0);
+                    let ored_i = b.ins().bor(li, ri);
+                    let any_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ored_i, 0);
+                    let neg_zero = b.ins().band(is_z, any_neg);
+                    let need_f = b.ins().bor(ovf, neg_zero);
+                    let boxed = emit_box_int(&mut b, prod);
+                    b.ins().brif(need_f, fast_f, &[], done, &[boxed.into()]);
+
+                    b.switch_to_block(chk_num);
+                    let both_n = emit_both_num(&mut b, lhs, rhs);
+                    b.ins().brif(both_n, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = emit_unbox_num_to_f64(&mut b, rhs);
+                    let pf = b.ins().fmul(lf, rf);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, pf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.mul, &[vm_ptr, lhs, rhs]);
+                    let sres = b.inst_results(call)[0];
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Div => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_n = emit_both_num(&mut b, lhs, rhs);
+                    let fast_f = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_n, fast_f, &[], slow, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = emit_unbox_num_to_f64(&mut b, rhs);
+                    let qf = b.ins().fdiv(lf, rf);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, qf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.div, &[vm_ptr, lhs, rhs]);
+                    let sres = b.inst_results(call)[0];
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Mod => {
+                    // Inline `srem` fast path for non-negative `i32` dividend & positive `i32` divisor!
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let chk_pos = b.create_block();
+                    let fast_mod = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_i, chk_pos, &[], slow, &[]);
+
+                    b.switch_to_block(chk_pos);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().ireduce(types::I32, rhs);
+                    let l_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, li, 0);
+                    let r_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, ri, 0);
+                    let ok = b.ins().band(l_ok, r_ok);
+                    b.ins().brif(ok, fast_mod, &[], slow, &[]);
+
+                    b.switch_to_block(fast_mod);
+                    let rem = b.ins().srem(li, ri);
+                    let boxed = emit_box_int(&mut b, rem);
+                    b.ins().jump(done, &[boxed.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.rem, &[vm_ptr, lhs, rhs]);
+                    let sres = b.inst_results(call)[0];
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let fast_i = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(both_i, fast_i, &[], slow, &[]);
+
+                    let emit_bitop = |b: &mut FunctionBuilder, li: ClVal, ri: ClVal| -> ClVal {
+                        let mask = b.ins().band_imm_u(ri, 31);
+                        match ins.op {
+                            Op::BitAnd => {
+                                let v = b.ins().band(li, ri);
+                                emit_box_int(b, v)
+                            }
+                            Op::BitOr => {
+                                let v = b.ins().bor(li, ri);
+                                emit_box_int(b, v)
+                            }
+                            Op::BitXor => {
+                                let v = b.ins().bxor(li, ri);
+                                emit_box_int(b, v)
+                            }
+                            Op::Shl => {
+                                let v = b.ins().ishl(li, mask);
+                                emit_box_int(b, v)
+                            }
+                            Op::Shr => {
+                                let v = b.ins().sshr(li, mask);
+                                emit_box_int(b, v)
+                            }
+                            Op::Ushr => {
+                                let u = b.ins().ushr(li, mask);
+                                let non_neg =
+                                    b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, u, 0);
+                                let ok = b.create_block();
+                                let fl = b.create_block();
+                                let m = b.create_block();
+                                b.append_block_param(m, types::I64);
+                                b.ins().brif(non_neg, ok, &[], fl, &[]);
+                                b.switch_to_block(ok);
+                                let bi = emit_box_int(b, u);
+                                b.ins().jump(m, &[bi.into()]);
+                                b.switch_to_block(fl);
+                                let fu = b.ins().fcvt_from_uint(types::F64, u);
+                                let bf = b.ins().bitcast(types::I64, mem_plain, fu);
+                                b.ins().jump(m, &[bf.into()]);
+                                b.switch_to_block(m);
+                                b.block_params(m)[0]
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+
+                    b.switch_to_block(fast_i);
+                    let li = b.ins().ireduce(types::I32, lhs);
+                    let ri = b.ins().ireduce(types::I32, rhs);
+                    let r_fast = emit_bitop(&mut b, li, ri);
+                    b.ins().jump(done, &[r_fast.into()]);
+
+                    b.switch_to_block(slow);
+                    let c1 = b.ins().call(h.to_i32, &[vm_ptr, lhs]);
+                    let li2 = b.inst_results(c1)[0];
+                    let c2 = b.ins().call(h.to_i32, &[vm_ptr, rhs]);
+                    let ri2 = b.inst_results(c2)[0];
+                    let r_slow = emit_bitop(&mut b, li2, ri2);
+                    b.ins().jump(done, &[r_slow.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Neg => {
+                    // Inline f64 & i32 negation (preserving `-0.0` and `-i32::MIN` as `f64`!)
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let is_f = b.ins().icmp(IntCC::UnsignedLessThan, v, tag_c);
+                    let fast_f = b.create_block();
+                    let chk_i = b.create_block();
+                    let fast_i = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_f, fast_f, &[], chk_i, &[]);
+
+                    b.switch_to_block(fast_f);
+                    let fv = b.ins().bitcast(types::F64, mem_plain, v);
+                    let nf = b.ins().fneg(fv);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, nf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(chk_i);
+                    let is_i = emit_is_tag(&mut b, v, TAG_INT);
+                    b.ins().brif(is_i, fast_i, &[], slow, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let vi = b.ins().ireduce(types::I32, v);
+                    let z = b.ins().iconst(types::I32, 0);
+                    let (ni, ovf) = b.ins().ssub_overflow(z, vi);
+                    let is_z = b.ins().icmp_imm_s(IntCC::Equal, vi, 0);
+                    let need_f = b.ins().bor(ovf, is_z);
+                    let boxed = emit_box_int(&mut b, ni);
+                    let int_to_f = b.create_block();
+                    b.ins().brif(need_f, int_to_f, &[], done, &[boxed.into()]);
+
+                    b.switch_to_block(int_to_f);
+                    let fv = b.ins().fcvt_from_sint(types::F64, vi);
+                    let nf = b.ins().fneg(fv);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, nf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.to_f64, &[vm_ptr, v]);
+                    let fv = b.inst_results(call)[0];
+                    let nf = b.ins().fneg(fv);
+                    let bits = b.ins().bitcast(types::I64, mem_plain, nf);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::ToNumber => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+                    let is_num = b.ins().icmp(IntCC::UnsignedLessThan, v, prim_c);
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_num, done, &[v.into()], slow, &[]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.to_f64, &[vm_ptr, v]);
+                    let fv = b.inst_results(call)[0];
+                    let bits = b.ins().bitcast(types::I64, mem_plain, fv);
+                    b.ins().jump(done, &[bits.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Not => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    let cond = emit_truthy_cond(&mut b, v);
+                    let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                    let t_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                    let res = b.ins().select(cond, f_c, t_c);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::BitNot => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    let is_i = emit_is_tag(&mut b, v, TAG_INT);
+                    let fast_i = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_i, fast_i, &[], slow, &[]);
+
+                    b.switch_to_block(fast_i);
+                    let i = b.ins().ireduce(types::I32, v);
+                    let ni = b.ins().bnot(i);
+                    let boxed = emit_box_int(&mut b, ni);
+                    b.ins().jump(done, &[boxed.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.to_i32, &[vm_ptr, v]);
+                    let i = b.inst_results(call)[0];
+                    let ni = b.ins().bnot(i);
+                    let boxed = emit_box_int(&mut b, ni);
+                    b.ins().jump(done, &[boxed.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Typeof => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    let call = b.ins().call(h.js_typeof, &[vm_ptr, v]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Eq | Op::Neq => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let call = b.ins().call(h.abstract_eq, &[vm_ptr, lhs, rhs]);
+                    let flag = b.inst_results(call)[0];
+                    let cond = if ins.op == Op::Neq {
+                        b.ins().icmp_imm_s(IntCC::Equal, flag, 0)
+                    } else {
+                        b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0)
+                    };
+                    let t_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                    let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                    let res = b.ins().select(cond, t_c, f_c);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::StrictEq | Op::StrictNeq => {
+                    let lhs = b.use_var(reg_vars[ins.a as usize]);
+                    let rhs = b.use_var(reg_vars[ins.b as usize]);
+                    let is_eq = emit_strict_eq_cond(
+                        &mut b,
+                        vm_ptr,
+                        lhs,
+                        rhs,
+                        h.strict_eq,
+                        &emit_both_int,
+                        &emit_both_num,
+                        &emit_both_tag,
+                        &emit_unbox_num_to_f64,
+                    );
+                    let t_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                    let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                    let res = if ins.op == Op::StrictEq {
+                        b.ins().select(is_eq, t_c, f_c)
+                    } else {
+                        b.ins().select(is_eq, f_c, t_c)
+                    };
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Lt | Op::Lte | Op::Gt | Op::Gte => {
+                    let (lhs, rhs) = match ins.op {
+                        Op::Gt | Op::Gte => (
+                            b.use_var(reg_vars[ins.b as usize]),
+                            b.use_var(reg_vars[ins.a as usize]),
+                        ),
+                        _ => (
+                            b.use_var(reg_vars[ins.a as usize]),
+                            b.use_var(reg_vars[ins.b as usize]),
+                        ),
+                    };
+                    let is_lte = matches!(ins.op, Op::Lte | Op::Gte);
+                    let cond = emit_cmp_cond(
+                        &mut b,
+                        vm_ptr,
+                        lhs,
+                        rhs,
+                        is_lte,
+                        h.lt,
+                        h.lte,
+                        &emit_both_int,
+                        &emit_both_num,
+                        &emit_unbox_num_to_f64,
+                    );
+                    let t_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                    let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                    let res = b.ins().select(cond, t_c, f_c);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Jump => {
+                    let target = pc_blocks[&(ins.get_u32() as usize)];
+                    b.ins().jump(target, &[]);
+                    terminated = true;
+                }
+                Op::JumpIfFalse | Op::JumpIfTrue => {
+                    let v = b.use_var(reg_vars[ins.dst as usize]);
+                    let cond = emit_truthy_cond(&mut b, v);
+                    let target = pc_blocks[&(ins.get_u32() as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    if ins.op == Op::JumpIfFalse {
+                        b.ins().brif(cond, fall, &[], target, &[]);
+                    } else {
+                        b.ins().brif(cond, target, &[], fall, &[]);
+                    }
+                    terminated = true;
+                }
+                Op::JumpIfNullish | Op::JumpIfNotNullish => {
+                    let v = b.use_var(reg_vars[ins.dst as usize]);
+                    let u_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                    let n_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                    let is_u = b.ins().icmp(IntCC::Equal, v, u_c);
+                    let is_n = b.ins().icmp(IntCC::Equal, v, n_c);
+                    let is_nullish = b.ins().bor(is_u, is_n);
+                    let target = pc_blocks[&(ins.get_u32() as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    if ins.op == Op::JumpIfNullish {
+                        b.ins().brif(is_nullish, target, &[], fall, &[]);
+                    } else {
+                        b.ins().brif(is_nullish, fall, &[], target, &[]);
+                    }
+                    terminated = true;
+                }
+                Op::LtJumpFalse | Op::LteJumpFalse | Op::GtJumpFalse | Op::GteJumpFalse => {
+                    let (lhs, rhs) = match ins.op {
+                        Op::GtJumpFalse | Op::GteJumpFalse => (
+                            b.use_var(reg_vars[ins.a as usize]),
+                            b.use_var(reg_vars[ins.dst as usize]),
+                        ),
+                        _ => (
+                            b.use_var(reg_vars[ins.dst as usize]),
+                            b.use_var(reg_vars[ins.a as usize]),
+                        ),
+                    };
+                    let is_lte = matches!(ins.op, Op::LteJumpFalse | Op::GteJumpFalse);
+                    let cond = emit_cmp_cond(
+                        &mut b,
+                        vm_ptr,
+                        lhs,
+                        rhs,
+                        is_lte,
+                        h.lt,
+                        h.lte,
+                        &emit_both_int,
+                        &emit_both_num,
+                        &emit_unbox_num_to_f64,
+                    );
+                    let target = pc_blocks[&(ins.b as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    b.ins().brif(cond, fall, &[], target, &[]);
+                    terminated = true;
+                }
+                Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse => {
+                    let lhs = b.use_var(reg_vars[ins.dst as usize]);
+                    let rhs = b.use_var(reg_vars[ins.a as usize]);
+                    let target = pc_blocks[&(ins.b as usize)];
+                    let fall = pc_blocks[&(pc + 1)];
+                    let (on_eq, on_neq) = if ins.op == Op::StrictEqJumpFalse {
+                        (fall, target)
+                    } else {
+                        (target, fall)
+                    };
+
+                    // Fast path: identical tagged non-float bits -> ALWAYS equal!
+                    // (When rhs is constant tagged value, Cranelift constant-folds `>= TAG_INT`!)
+                    let eq_bits = b.ins().icmp(IntCC::Equal, lhs, rhs);
+                    let tag_int_c = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let is_tagged = b
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, rhs, tag_int_c);
+                    let same_tagged = b.ins().band(eq_bits, is_tagged);
+                    let not_same_tagged = b.create_block();
+                    b.ins().brif(same_tagged, on_eq, &[], not_same_tagged, &[]);
+
+                    b.switch_to_block(not_same_tagged);
+                    let both_i = emit_both_int(&mut b, lhs, rhs);
+                    let chk_num = b.create_block();
+                    b.ins().brif(both_i, on_neq, &[], chk_num, &[]);
+
+                    b.switch_to_block(chk_num);
+                    let both_n = emit_both_num(&mut b, lhs, rhs);
+                    let num_blk = b.create_block();
+                    let chk_str = b.create_block();
+                    b.ins().brif(both_n, num_blk, &[], chk_str, &[]);
+
+                    b.switch_to_block(num_blk);
+                    let lf = emit_unbox_num_to_f64(&mut b, lhs);
+                    let rf = emit_unbox_num_to_f64(&mut b, rhs);
+                    let meq = b.ins().fcmp(FloatCC::Equal, lf, rf);
+                    b.ins().brif(meq, on_eq, &[], on_neq, &[]);
+
+                    b.switch_to_block(chk_str);
+                    let both_s = emit_both_tag(&mut b, lhs, rhs, TAG_STR);
+                    let slow_str = b.create_block();
+                    b.ins().brif(both_s, slow_str, &[], on_neq, &[]);
+
+                    b.switch_to_block(slow_str);
+                    let call = b.ins().call(h.strict_eq, &[vm_ptr, lhs, rhs]);
+                    let flag = b.inst_results(call)[0];
+                    let eq_s = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+                    b.ins().brif(eq_s, on_eq, &[], on_neq, &[]);
+
+                    terminated = true;
+                }
+                Op::NewObject => {
+                    let call = b.ins().call(h.new_object, &[vm_ptr]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::NewObjectLiteral => {
+                    let count = ins.flags as usize;
+                    let base_r = ins.b as usize;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..count {
+                        let v = b.use_var(reg_vars[base_r + i]);
+                        b.ins().store(mem_trusted, v, buf_ptr, (i * 8) as i32);
+                    }
+                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                    let site_c = b.ins().iconst(types::I32, ins.a as i64);
+                    let cnt_c = b.ins().iconst(types::I32, count as i64);
+                    let call = b
+                        .ins()
+                        .call(h.new_object_literal, &[vm_ptr, ch_c, site_c, buf_ptr, cnt_c]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::NewArray => {
+                    let len = ins.b as usize;
+                    let base_r = ins.a as usize;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..len {
+                        let v = b.use_var(reg_vars[base_r + i]);
+                        b.ins().store(mem_trusted, v, buf_ptr, (i * 8) as i32);
+                    }
+                    let len_c = b.ins().iconst(types::I32, len as i64);
+                    let call = b.ins().call(h.new_array, &[vm_ptr, buf_ptr, len_c]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::GetProp => {
+                    let obj = b.use_var(reg_vars[ins.a as usize]);
+                    let ic_idx = ins.b as usize;
+                    let ic = chunk.prop_ics[ic_idx];
+                    if ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                        let slot_off = 16 + (ic.slot as i32) * 8;
+                        let cached_entry = shape_cache
+                            .iter()
+                            .enumerate()
+                            .find(|(_, sc)| sc.reg == ins.a && sc.shape_id == ic.shape_id)
+                            .map(|(idx, sc)| (idx, sc.var));
+
+                        let fast_load = b.create_block();
+                        b.append_block_param(fast_load, ptr_ty);
+                        let slow = b.create_block();
+                        let done = b.create_block();
+                        b.append_block_param(done, types::I64);
+
+                        if let Some((idx, v)) = cached_entry {
+                            if (verified_shapes_at_pc[pc] & (1u8 << idx)) != 0 {
+                                // Already verified on all incoming paths: 1 test + 1 direct load!
+                                let v_addr = b.use_var(v);
+                                let has_v = b.ins().icmp_imm_s(IntCC::NotEqual, v_addr, 0);
+                                b.ins()
+                                    .brif(has_v, fast_load, &[v_addr.into()], slow, &[]);
+                            } else {
+                                // First verification on this path: populate `verified_addr` on hit.
+                                let check_shape = b.create_block();
+                                let cache_hit = b.create_block();
+                                let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                                b.ins().brif(is_obj, check_shape, &[], slow, &[]);
+
+                                b.switch_to_block(check_shape);
+                                let obj_id32 = b.ins().ireduce(types::I32, obj);
+                                let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                                let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                                let offset = b.ins().ishl_imm_u(obj_id, 6);
+                                let obj_addr = b.ins().iadd(objs_ptr, offset);
+                                let shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+                                let shape_match =
+                                    b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                                b.ins().brif(shape_match, cache_hit, &[], slow, &[]);
+
+                                b.switch_to_block(cache_hit);
+                                b.def_var(v, obj_addr);
+                                b.ins().jump(fast_load, &[obj_addr.into()]);
+                            }
+                        } else {
+                            let check_shape = b.create_block();
+                            let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                            b.ins().brif(is_obj, check_shape, &[], slow, &[]);
+
+                            b.switch_to_block(check_shape);
+                            let obj_id32 = b.ins().ireduce(types::I32, obj);
+                            let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                            let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                            let offset = b.ins().ishl_imm_u(obj_id, 6);
+                            let obj_addr = b.ins().iadd(objs_ptr, offset);
+                            let shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+                            let shape_match =
+                                b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                            b.ins()
+                                .brif(shape_match, fast_load, &[obj_addr.into()], slow, &[]);
+                        }
+
+                        b.switch_to_block(fast_load);
+                        let addr = b.block_params(fast_load)[0];
+                        let val = b.ins().load(types::I64, mem_trusted, addr, slot_off);
+                        b.ins().jump(done, &[val.into()]);
+
+                        b.switch_to_block(slow);
+                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let sres = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, sres);
+                        on_vm_mutating_call(&mut b);
+                        b.ins().jump(done, &[sres.into()]);
+
+                        b.switch_to_block(done);
+                        let res = b.block_params(done)[0];
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
+                    } else if ic.state == 3 && (ic.slot as usize) < INLINE_SLOTS {
+                        // Monomorphic prototype-method IC (`state == 3`): zero C calls!
+                        let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                        let check_shape = b.create_block();
+                        let fast_proto = b.create_block();
+                        let slow = b.create_block();
+                        let done = b.create_block();
+                        b.append_block_param(done, types::I64);
+                        b.ins().brif(is_obj, check_shape, &[], slow, &[]);
+
+                        b.switch_to_block(check_shape);
+                        let obj_id32 = b.ins().ireduce(types::I32, obj);
+                        let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                        let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                        let offset = b.ins().ishl_imm_u(obj_id, 6);
+                        let obj_addr = b.ins().iadd(objs_ptr, offset);
+                        let shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+                        let shape_match =
+                            b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                        b.ins().brif(shape_match, fast_proto, &[], slow, &[]);
+
+                        b.switch_to_block(fast_proto);
+                        let proto_off = b.ins().iconst(ptr_ty, (ic.proto_obj as i64) << 6);
+                        let proto_addr = b.ins().iadd(objs_ptr, proto_off);
+                        let slot_off = 16 + (ic.slot as i32) * 8;
+                        let val = b.ins().load(types::I64, mem_trusted, proto_addr, slot_off);
+                        b.ins().jump(done, &[val.into()]);
+
+                        b.switch_to_block(slow);
+                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let sres = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, sres);
+                        on_vm_mutating_call(&mut b);
+                        b.ins().jump(done, &[sres.into()]);
+
+                        b.switch_to_block(done);
+                        let res = b.block_params(done)[0];
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
+                    } else {
+                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let res = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, res);
+                        on_vm_mutating_call(&mut b);
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
+                    }
+                }
+                Op::SetProp | Op::DefineProp => {
+                    let obj = b.use_var(reg_vars[ins.dst as usize]);
+                    let val = b.use_var(reg_vars[ins.a as usize]);
+                    let ic_idx = ins.b as usize;
+                    let ic = chunk.prop_ics[ic_idx];
+                    if ins.op == Op::SetProp && ic.state == 1 && (ic.slot as usize) < INLINE_SLOTS {
+                        let slot_off = 16 + (ic.slot as i32) * 8;
+                        let cached_entry = shape_cache
+                            .iter()
+                            .enumerate()
+                            .find(|(_, sc)| sc.reg == ins.dst && sc.shape_id == ic.shape_id)
+                            .map(|(idx, sc)| (idx, sc.var));
+
+                        let fast_store = b.create_block();
+                        b.append_block_param(fast_store, ptr_ty);
+                        let slow = b.create_block();
+                        let done = b.create_block();
+
+                        if let Some((idx, v)) = cached_entry {
+                            if (verified_shapes_at_pc[pc] & (1u8 << idx)) != 0 {
+                                let v_addr = b.use_var(v);
+                                let has_v = b.ins().icmp_imm_s(IntCC::NotEqual, v_addr, 0);
+                                b.ins()
+                                    .brif(has_v, fast_store, &[v_addr.into()], slow, &[]);
+                            } else {
+                                let check_shape = b.create_block();
+                                let cache_hit = b.create_block();
+                                let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                                b.ins().brif(is_obj, check_shape, &[], slow, &[]);
+
+                                b.switch_to_block(check_shape);
+                                let obj_id32 = b.ins().ireduce(types::I32, obj);
+                                let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                                let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                                let offset = b.ins().ishl_imm_u(obj_id, 6);
+                                let obj_addr = b.ins().iadd(objs_ptr, offset);
+                                let shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+                                let shape_match =
+                                    b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                                b.ins().brif(shape_match, cache_hit, &[], slow, &[]);
+
+                                b.switch_to_block(cache_hit);
+                                b.def_var(v, obj_addr);
+                                b.ins().jump(fast_store, &[obj_addr.into()]);
+                            }
+                        } else {
+                            let check_shape = b.create_block();
+                            let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                            b.ins().brif(is_obj, check_shape, &[], slow, &[]);
+
+                            b.switch_to_block(check_shape);
+                            let obj_id32 = b.ins().ireduce(types::I32, obj);
+                            let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                            let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                            let offset = b.ins().ishl_imm_u(obj_id, 6);
+                            let obj_addr = b.ins().iadd(objs_ptr, offset);
+                            let shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+                            let shape_match =
+                                b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
+                            b.ins()
+                                .brif(shape_match, fast_store, &[obj_addr.into()], slow, &[]);
+                        }
+
+                        b.switch_to_block(fast_store);
+                        let addr = b.block_params(fast_store)[0];
+                        b.ins().store(mem_trusted, val, addr, slot_off);
+                        b.ins().jump(done, &[]);
+
+                        b.switch_to_block(slow);
+                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let status = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, status);
+                        on_vm_mutating_call(&mut b);
+                        b.ins().jump(done, &[]);
+
+                        b.switch_to_block(done);
+                    } else {
+                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let status = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, status);
+                        on_vm_mutating_call(&mut b);
+                    }
+                }
+                Op::GetElem => {
+                    let obj = b.use_var(reg_vars[ins.a as usize]);
+                    let key = b.use_var(reg_vars[ins.b as usize]);
+                    let cached_arr = arr_cache
+                        .iter()
+                        .find(|ac| ac.reg == ins.a)
+                        .map(|ac| (ac.data_var, ac.len_var));
+
+                    let cold_tags = b.create_block();
+                    let chk_arr = b.create_block();
+                    let chk_bounds = b.create_block();
+                    let fast_load = b.create_block();
+                    b.append_block_param(fast_load, ptr_ty);
+                    b.append_block_param(fast_load, ptr_ty);
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+
+                    if let Some((data_var, len_var)) = cached_arr {
+                        let dptr = b.use_var(data_var);
+                        let has_dptr = b.ins().icmp_imm_s(IntCC::NotEqual, dptr, 0);
+                        let cached_key = b.create_block();
+                        b.ins().brif(has_dptr, cached_key, &[], cold_tags, &[]);
+
+                        b.switch_to_block(cached_key);
+                        let key_is_int = emit_is_tag(&mut b, key, TAG_INT);
+                        let cached_bounds = b.create_block();
+                        b.ins().brif(key_is_int, cached_bounds, &[], slow, &[]);
+
+                        b.switch_to_block(cached_bounds);
+                        let idx32 = b.ins().ireduce(types::I32, key);
+                        let idx_u = b.ins().uextend(ptr_ty, idx32);
+                        let alen = b.use_var(len_var);
+                        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_u, alen);
+                        b.ins().brif(
+                            in_bounds,
+                            fast_load,
+                            &[dptr.into(), idx_u.into()],
+                            slow,
+                            &[],
+                        );
+                    } else {
+                        b.ins().jump(cold_tags, &[]);
+                    }
+
+                    b.switch_to_block(cold_tags);
+                    let obj_tag = b.ins().iconst(types::I64, TAG_OBJ as i64);
+                    let int_tag = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let x_obj = b.ins().bxor(obj, obj_tag);
+                    let x_key = b.ins().bxor(key, int_tag);
+                    let both_ok = b.ins().bor(x_obj, x_key);
+                    let shifted = b.ins().ushr_imm_u(both_ok, 48);
+                    let tags_ok = b.ins().icmp_imm_s(IntCC::Equal, shifted, 0);
+                    b.ins().brif(tags_ok, chk_arr, &[], slow, &[]);
+
+                    b.switch_to_block(chk_arr);
+                    let obj_id32 = b.ins().ireduce(types::I32, obj);
+                    let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                    let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                    let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                    let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                    let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                    let is_arr =
+                        b.ins()
+                            .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
+                    b.ins().brif(is_arr, chk_bounds, &[], slow, &[]);
+
+                    b.switch_to_block(chk_bounds);
+                    let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                    let extra = b.ins().uextend(ptr_ty, extra32);
+                    let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                    let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                    let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                    let data_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                    let arr_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                    if let Some((data_var, len_var)) = cached_arr {
+                        b.def_var(data_var, data_ptr);
+                        b.def_var(len_var, arr_len);
+                    }
+                    let idx32 = b.ins().ireduce(types::I32, key);
+                    let idx_u = b.ins().uextend(ptr_ty, idx32);
+                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_u, arr_len);
+                    b.ins().brif(
+                        in_bounds,
+                        fast_load,
+                        &[data_ptr.into(), idx_u.into()],
+                        slow,
+                        &[],
+                    );
+
+                    b.switch_to_block(fast_load);
+                    let dptr = b.block_params(fast_load)[0];
+                    let idx_u = b.block_params(fast_load)[1];
+                    let elem_off = b.ins().ishl_imm_u(idx_u, 3);
+                    let elem_addr = b.ins().iadd(dptr, elem_off);
+                    let val = b.ins().load(types::I64, mem_trusted, elem_addr, 0);
+                    b.ins().jump(done, &[val.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.get_elem, &[vm_ptr, obj, key]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::SetElem => {
+                    let obj = b.use_var(reg_vars[ins.dst as usize]);
+                    let key = b.use_var(reg_vars[ins.a as usize]);
+                    let val = b.use_var(reg_vars[ins.b as usize]);
+                    let cached_arr = arr_cache
+                        .iter()
+                        .find(|ac| ac.reg == ins.dst)
+                        .map(|ac| (ac.data_var, ac.len_var));
+
+                    let cold_tags = b.create_block();
+                    let chk_arr = b.create_block();
+                    let chk_bounds = b.create_block();
+                    let fast_store = b.create_block();
+                    b.append_block_param(fast_store, ptr_ty);
+                    b.append_block_param(fast_store, ptr_ty);
+                    let slow = b.create_block();
+                    let done = b.create_block();
+
+                    if let Some((data_var, len_var)) = cached_arr {
+                        let dptr = b.use_var(data_var);
+                        let has_dptr = b.ins().icmp_imm_s(IntCC::NotEqual, dptr, 0);
+                        let cached_key = b.create_block();
+                        b.ins().brif(has_dptr, cached_key, &[], cold_tags, &[]);
+
+                        b.switch_to_block(cached_key);
+                        let key_is_int = emit_is_tag(&mut b, key, TAG_INT);
+                        let cached_bounds = b.create_block();
+                        b.ins().brif(key_is_int, cached_bounds, &[], slow, &[]);
+
+                        b.switch_to_block(cached_bounds);
+                        let idx32 = b.ins().ireduce(types::I32, key);
+                        let idx_u = b.ins().uextend(ptr_ty, idx32);
+                        let alen = b.use_var(len_var);
+                        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_u, alen);
+                        b.ins().brif(
+                            in_bounds,
+                            fast_store,
+                            &[dptr.into(), idx_u.into()],
+                            slow,
+                            &[],
+                        );
+                    } else {
+                        b.ins().jump(cold_tags, &[]);
+                    }
+
+                    b.switch_to_block(cold_tags);
+                    let obj_tag = b.ins().iconst(types::I64, TAG_OBJ as i64);
+                    let int_tag = b.ins().iconst(types::I64, TAG_INT as i64);
+                    let x_obj = b.ins().bxor(obj, obj_tag);
+                    let x_key = b.ins().bxor(key, int_tag);
+                    let both_ok = b.ins().bor(x_obj, x_key);
+                    let shifted = b.ins().ushr_imm_u(both_ok, 48);
+                    let tags_ok = b.ins().icmp_imm_s(IntCC::Equal, shifted, 0);
+                    b.ins().brif(tags_ok, chk_arr, &[], slow, &[]);
+
+                    b.switch_to_block(chk_arr);
+                    let obj_id32 = b.ins().ireduce(types::I32, obj);
+                    let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                    let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                    let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                    let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                    let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                    let is_arr =
+                        b.ins()
+                            .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
+                    b.ins().brif(is_arr, chk_bounds, &[], slow, &[]);
+
+                    b.switch_to_block(chk_bounds);
+                    let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                    let extra = b.ins().uextend(ptr_ty, extra32);
+                    let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                    let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                    let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                    let data_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                    let arr_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                    if let Some((data_var, len_var)) = cached_arr {
+                        b.def_var(data_var, data_ptr);
+                        b.def_var(len_var, arr_len);
+                    }
+                    let idx32 = b.ins().ireduce(types::I32, key);
+                    let idx_u = b.ins().uextend(ptr_ty, idx32);
+                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_u, arr_len);
+                    b.ins().brif(
+                        in_bounds,
+                        fast_store,
+                        &[data_ptr.into(), idx_u.into()],
+                        slow,
+                        &[],
+                    );
+
+                    b.switch_to_block(fast_store);
+                    let dptr = b.block_params(fast_store)[0];
+                    let idx_u = b.block_params(fast_store)[1];
+                    let elem_off = b.ins().ishl_imm_u(idx_u, 3);
+                    let elem_addr = b.ins().iadd(dptr, elem_off);
+                    b.ins().store(mem_trusted, val, elem_addr, 0);
+                    b.ins().jump(done, &[]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.set_elem, &[vm_ptr, obj, key, val]);
+                    let status = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, status);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[]);
+
+                    b.switch_to_block(done);
+                }
+                Op::GetLength => {
+                    let obj = b.use_var(reg_vars[ins.a as usize]);
+                    let cached_arr = arr_cache
+                        .iter()
+                        .find(|ac| ac.reg == ins.a)
+                        .map(|ac| (ac.data_var, ac.len_var));
+                    let is_obj = emit_is_tag(&mut b, obj, TAG_OBJ);
+                    let chk_arr = b.create_block();
+                    let fast_len = b.create_block();
+                    let slow = b.create_block();
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+                    b.ins().brif(is_obj, chk_arr, &[], slow, &[]);
+
+                    b.switch_to_block(chk_arr);
+                    let obj_id32 = b.ins().ireduce(types::I32, obj);
+                    let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+                    let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                    let obj_off = b.ins().ishl_imm_u(obj_id, 6);
+                    let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                    let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                    let is_arr =
+                        b.ins()
+                            .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
+                    b.ins().brif(is_arr, fast_len, &[], slow, &[]);
+
+                    b.switch_to_block(fast_len);
+                    let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                    let extra = b.ins().uextend(ptr_ty, extra32);
+                    let hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 32);
+                    let hdr_off = b.ins().ishl_imm_u(extra, 4);
+                    let hdr_addr = b.ins().iadd(hdrs_ptr, hdr_off);
+                    let arr_len_u = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                    if let Some((data_var, len_var)) = cached_arr {
+                        let data_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                        b.def_var(data_var, data_ptr);
+                        b.def_var(len_var, arr_len_u);
+                    }
+                    let arr_len32 = b.ins().ireduce(types::I32, arr_len_u);
+                    let boxed = emit_box_int(&mut b, arr_len32);
+                    b.ins().jump(done, &[boxed.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(h.get_length, &[vm_ptr, obj]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::CreateClosure => {
+                    let target = b.ins().iconst(types::I32, ins.get_u32() as i64);
+                    let call = b.ins().call(h.create_closure, &[vm_ptr, target]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Call => {
+                    let callee = b.use_var(reg_vars[ins.a as usize]);
+                    let argc = ins.flags as usize;
+                    let arg_base = ins.b as usize;
+                    let undef_this = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+
+                    if let (Some(self_bits), Some(sfref)) = (self_bits_opt, self_fref) {
+                        let self_c = b.ins().iconst(types::I64, self_bits as i64);
+                        let is_self = b.ins().icmp(IntCC::Equal, callee, self_c);
+                        let direct_blk = b.create_block();
+                        let indirect_blk = b.create_block();
+                        let done_blk = b.create_block();
+                        b.append_block_param(done_blk, types::I64);
+                        b.ins().brif(is_self, direct_blk, &[], indirect_blk, &[]);
+
+                        b.switch_to_block(direct_blk);
+                        let dres = if is_fast_self_call {
+                            // Direct register-passing self-recursion (zero scratch stack stores!)
+                            let mut direct_args = Vec::with_capacity(2 + param_count);
+                            direct_args.push(vm_ptr);
+                            direct_args.push(undef_this);
+                            for i in 0..param_count {
+                                if i < argc {
+                                    direct_args.push(b.use_var(reg_vars[arg_base + i]));
+                                } else {
+                                    direct_args.push(undef_this);
+                                }
+                            }
+                            let dcall = b.ins().call(sfref, &direct_args);
+                            b.inst_results(dcall)[0]
+                        } else {
+                            let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                            for i in 0..argc {
+                                let av = b.use_var(reg_vars[arg_base + i]);
+                                b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                            }
+                            let argc_c = b.ins().iconst(types::I32, argc as i64);
+                            let dcall = b.ins().call(sfref, &[vm_ptr, undef_this, buf_ptr, argc_c]);
+                            b.inst_results(dcall)[0]
+                        };
+                        b.ins().jump(done_blk, &[dres.into()]);
+
+                        b.switch_to_block(indirect_blk);
+                        let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                        for i in 0..argc {
+                            let av = b.use_var(reg_vars[arg_base + i]);
+                            b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                        }
+                        let argc_c = b.ins().iconst(types::I32, argc as i64);
+                        let icall = b
+                            .ins()
+                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c]);
+                        let ires = b.inst_results(icall)[0];
+                        b.ins().jump(done_blk, &[ires.into()]);
+
+                        b.switch_to_block(done_blk);
+                        let res = b.block_params(done_blk)[0];
+                        emit_check_exc(&mut b, res);
+                        on_vm_mutating_call(&mut b);
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
+                    } else {
+                        let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                        for i in 0..argc {
+                            let av = b.use_var(reg_vars[arg_base + i]);
+                            b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                        }
+                        let argc_c = b.ins().iconst(types::I32, argc as i64);
+                        let call = b
+                            .ins()
+                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c]);
+                        let res = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, res);
+                        on_vm_mutating_call(&mut b);
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
+                    }
+                }
+                Op::CallThis => {
+                    let callee = b.use_var(reg_vars[ins.a as usize]);
+                    let argc = ins.flags as usize;
+                    let recv = b.use_var(reg_vars[ins.b as usize]);
+                    let arg_base = ins.b as usize + 1;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..argc {
+                        let av = b.use_var(reg_vars[arg_base + i]);
+                        b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                    }
+                    let argc_c = b.ins().iconst(types::I32, argc as i64);
+                    let call = b.ins().call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Construct => {
+                    let callee = b.use_var(reg_vars[ins.a as usize]);
+                    let argc = ins.flags as usize;
+                    let arg_base = ins.b as usize;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..argc {
+                        let av = b.use_var(reg_vars[arg_base + i]);
+                        b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                    }
+                    let argc_c = b.ins().iconst(types::I32, argc as i64);
+                    let call = b
+                        .ins()
+                        .call(h.construct, &[vm_ptr, callee, buf_ptr, argc_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::ConcatStr => {
+                    let base_r = ins.a as usize;
+                    let count = ins.b as usize;
+                    let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                    for i in 0..count {
+                        let v = b.use_var(reg_vars[base_r + i]);
+                        b.ins().store(mem_trusted, v, buf_ptr, (i * 8) as i32);
+                    }
+                    let cnt_c = b.ins().iconst(types::I32, count as i64);
+                    let call = b.ins().call(h.concat_str, &[vm_ptr, buf_ptr, cnt_c]);
+                    let res = b.inst_results(call)[0];
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Return => {
+                    let v = b.use_var(reg_vars[ins.a as usize]);
+                    b.ins().return_(&[v]);
+                    terminated = true;
+                }
+                Op::ReturnUndefined => {
+                    let u = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                    b.ins().return_(&[u]);
+                    terminated = true;
+                }
+                _ => return None,
+            }
+        }
+        if !terminated {
+            let u = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+            b.ins().return_(&[u]);
+        }
+
+        b.seal_all_blocks();
+        b.finalize(target_config);
+    }
+
+    module.define_function(target_func_id, ctx).ok()?;
+    module.clear_context(ctx);
+    Some(())
+}
+
+/// Emits the entry guard checking all unpacked parameters are `i32` (and if `self_global` is
+/// `Some`, that `vm.global_slots[self_atom] == self_bits`) before invoking `i32_kernel`.
+#[allow(clippy::too_many_arguments)]
+fn emit_i32_kernel_guard(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
+    params: &[ClVal],
+    self_global_guard: Option<(u32, u64)>,
+    pass_blk: Block,
+    fail_blk: Block,
+) {
+    if !params.is_empty() {
+        let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+        let mut acc = b.ins().bxor(params[0], tag_c);
+        for &p in &params[1..] {
+            let xp = b.ins().bxor(p, tag_c);
+            acc = b.ins().bor(acc, xp);
+        }
+        let shifted = b.ins().ushr_imm_u(acc, 48);
+        let all_int = b.ins().icmp_imm_s(IntCC::Equal, shifted, 0);
+        if self_global_guard.is_some() {
+            let chk_g = b.create_block();
+            b.ins().brif(all_int, chk_g, &[], fail_blk, &[]);
+            b.switch_to_block(chk_g);
+        } else {
+            b.ins().brif(all_int, pass_blk, &[], fail_blk, &[]);
+            return;
+        }
+    }
+
+    if let Some((self_atom, self_bits)) = self_global_guard {
+        let g_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 40);
+        let idx_c = b.ins().iconst(ptr_ty, self_atom as i64);
+        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, g_len);
+        let chk_val = b.create_block();
+        b.ins().brif(in_bounds, chk_val, &[], fail_blk, &[]);
+
+        b.switch_to_block(chk_val);
+        let g_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 24);
+        let g_val = b
+            .ins()
+            .load(types::I64, mem_trusted, g_ptr, (self_atom as i32) * 8);
+        let self_c = b.ins().iconst(types::I64, self_bits as i64);
+        let matches = b.ins().icmp(IntCC::Equal, g_val, self_c);
+        b.ins().brif(matches, pass_blk, &[], fail_blk, &[]);
+    } else {
+        b.ins().jump(pass_blk, &[]);
+    }
+}
+
+/// Compiles the exported `JitFn` wrapper when `fast_self` (and optionally `i32_kernel`) is used.
+#[allow(clippy::too_many_arguments)]
+fn compile_fast_self_wrapper(
+    module: &mut JITModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    ctx: &mut cranelift_codegen::Context,
+    wrapper_id: FuncId,
+    fast_self_id: FuncId,
+    i32_kernel: Option<(FuncId, bool)>,
+    self_global: (u32, u64),
+    param_count: usize,
+) -> Option<()> {
+    let target_config = module.target_config();
+    let ptr_ty = target_config.pointer_type();
+    let mem_trusted = MemFlagsData::trusted();
+
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(types::I32));
+    sig.returns.push(AbiParam::new(types::I64));
+
+    module.clear_context(ctx);
+    ctx.func.signature = sig;
+
+    let fast_self_fref = module.declare_func_in_func(fast_self_id, &mut ctx.func);
+    let i32_fref = i32_kernel.map(|(kid, uses_self)| {
+        (module.declare_func_in_func(kid, &mut ctx.func), uses_self)
+    });
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+
+        let vm_ptr = b.block_params(entry)[0];
+        let this_val = b.block_params(entry)[1];
+        let args_ptr = b.block_params(entry)[2];
+        let argc_val = b.block_params(entry)[3];
+        let undef_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+
+        let mut unpacked = Vec::with_capacity(param_count);
+        for i in 0..param_count {
+            let idx_c = b.ins().iconst(types::I32, i as i64);
+            let has_arg = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, argc_val);
+            let load_blk = b.create_block();
+            let next_blk = b.create_block();
+            b.append_block_param(next_blk, types::I64);
+            b.ins().brif(has_arg, load_blk, &[], next_blk, &[undef_c.into()]);
+            b.switch_to_block(load_blk);
+            let val = b.ins().load(types::I64, mem_trusted, args_ptr, (i * 8) as i32);
+            b.ins().jump(next_blk, &[val.into()]);
+            b.switch_to_block(next_blk);
+            unpacked.push(b.block_params(next_blk)[0]);
+        }
+
+        let fallback_blk = b.create_block();
+        if let Some((k_fref, uses_self)) = i32_fref {
+            let run_k_blk = b.create_block();
+            emit_i32_kernel_guard(
+                &mut b,
+                ptr_ty,
+                mem_trusted,
+                vm_ptr,
+                &unpacked,
+                if uses_self { Some(self_global) } else { None },
+                run_k_blk,
+                fallback_blk,
+            );
+            b.switch_to_block(run_k_blk);
+            let mut i32_args = Vec::with_capacity(param_count);
+            for &pv in &unpacked {
+                i32_args.push(b.ins().ireduce(types::I32, pv));
+            }
+            let kcall = b.ins().call(k_fref, &i32_args);
+            let kres = b.inst_results(kcall)[0];
+            let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
+            let ok_ret = b.create_block();
+            b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+            b.switch_to_block(ok_ret);
+            let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
+            let boxed = b.ins().bor(kres, tag_c);
+            b.ins().return_(&[boxed]);
+        } else {
+            b.ins().jump(fallback_blk, &[]);
+        }
+
+        b.switch_to_block(fallback_blk);
+        let mut call_args = Vec::with_capacity(2 + param_count);
+        call_args.push(vm_ptr);
+        call_args.push(this_val);
+        call_args.extend_from_slice(&unpacked);
+        let call = b.ins().call(fast_self_fref, &call_args);
+        let res = b.inst_results(call)[0];
+        b.ins().return_(&[res]);
+
+        b.seal_all_blocks();
+        b.finalize(target_config);
+    }
+
+    module.define_function(wrapper_id, ctx).ok()?;
+    module.clear_context(ctx);
+    Some(())
+}
+
+impl JitBackend for CraneliftJit {
+    fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
+        let chunk = &vm.program.chunks[chunk_idx];
+        if !is_chunk_jittable(vm, chunk) {
+            return None;
+        }
+        let param_count = chunk.param_count as usize;
+
+        // Check if chunk has a known global self-closure for direct native self-recursion!
+        let self_global: Option<(u32, u64)> = chunk.name.and_then(|name| {
+            let v = vm.get_global(name)?;
+            let oid = v.as_obj_id()?;
+            let obj = vm.heap.objects[oid as usize];
+            if obj.kind == kodra_vm::ObjKind::Closure
+                && vm.heap.closures[obj.extra as usize].chunk_idx as usize == chunk_idx
+            {
+                Some((name.0, v.bits()))
+            } else {
+                None
+            }
+        });
+
+        let bitwise_only_regs = compute_bitwise_only_regs(chunk);
+        let pure_i32_plan = analyze_pure_i32(chunk, self_global);
+
+        // Fast-path speculative unboxed `i32`/`f64` kernel for pure monomorphic object/array loops
+        // (e.g. `resumoCobranca`): ~20 basic blocks, compiles in ~0.2ms at `speed`, runs unboxed in XMM/GPRs!
+        if pure_i32_plan.is_none() {
+            if let Some(spec_plan) = analyze_spec_loop_kernel(chunk) {
+                let base_id = self.next_fn_id;
+                self.next_fn_id += 1;
+                let ptr_ty = self.opt_module.target_config().pointer_type();
+                let mut sig = self.opt_module.make_signature();
+                sig.params.push(AbiParam::new(ptr_ty));
+                sig.params.push(AbiParam::new(types::I64));
+                sig.params.push(AbiParam::new(ptr_ty));
+                sig.params.push(AbiParam::new(types::I32));
+                sig.returns.push(AbiParam::new(types::I64));
+                let fn_name = format!("kodra_spec_{chunk_idx}_{base_id}");
+                let func_id = self
+                    .opt_module
+                    .declare_function(&fn_name, Linkage::Local, &sig)
+                    .ok()?;
+                compile_spec_loop_kernel(
+                    &mut self.opt_module,
+                    &mut self.builder_ctx,
+                    &mut self.ctx,
+                    self.opt_helpers,
+                    func_id,
+                    chunk,
+                    chunk_idx,
+                    &spec_plan,
+                    &bitwise_only_regs,
+                )?;
+                self.opt_module.finalize_definitions().ok()?;
+                let ptr = self.opt_module.get_finalized_function(func_id);
+                let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
+                return Some(jit_fn);
+            }
+        }
+
+        // Use full `speed` optimizer for pure-`i32` kernels & IC-free numeric loops;
+        // use low-latency `none` tier for larger IC-heavy functions to minimize first-compile latency!
+        let use_opt = pure_i32_plan.is_some() || chunk.prop_ics.is_empty();
+        let (module, helpers) = if use_opt {
+            (&mut self.opt_module, self.opt_helpers)
+        } else {
+            (&mut self.fast_module, self.fast_helpers)
+        };
+        let ptr_ty = module.target_config().pointer_type();
+
+        let base_id = self.next_fn_id;
+        self.next_fn_id += 1;
+
+        // 1. Optional unboxed `i32` kernel `(i32, ...) -> i64`
+        let i32_kernel_info: Option<(FuncId, bool)> = if let Some(ref plan) = pure_i32_plan {
+            let mut ksig = module.make_signature();
+            for _ in 0..param_count {
+                ksig.params.push(AbiParam::new(types::I32));
+            }
+            ksig.returns.push(AbiParam::new(types::I64));
+            let kname = format!("kodra_i32_{chunk_idx}_{base_id}");
+            let kid = module
+                .declare_function(&kname, Linkage::Local, &ksig)
+                .ok()?;
+            compile_pure_i32_kernel(
+                module,
+                &mut self.builder_ctx,
+                &mut self.ctx,
+                kid,
+                chunk,
+                plan,
+                &bitwise_only_regs,
+            )?;
+            Some((kid, plan.uses_self_global))
+        } else {
+            None
+        };
+
+        // 2. Declare exported `JitFn(vm, this, args_ptr, argc) -> i64`
+        let mut wrapper_sig = module.make_signature();
+        wrapper_sig.params.push(AbiParam::new(ptr_ty));
+        wrapper_sig.params.push(AbiParam::new(types::I64));
+        wrapper_sig.params.push(AbiParam::new(ptr_ty));
+        wrapper_sig.params.push(AbiParam::new(types::I32));
+        wrapper_sig.returns.push(AbiParam::new(types::I64));
+        let fn_name = format!("kodra_fn_{chunk_idx}_{base_id}");
+        let func_id = module
+            .declare_function(&fn_name, Linkage::Local, &wrapper_sig)
+            .ok()?;
+
+        // 3. When `self_global` is known, the chunk actually contains `Op::Call`, and `param_count <= 4`,
+        // compile the boxed body as register-passing `fast_self` + thin `JitFn` wrapper.
+        let has_call = chunk.code.iter().any(|ins| ins.op == Op::Call);
+        if let (Some(sg), true) = (self_global, has_call && param_count <= 4) {
+            let mut fast_sig = module.make_signature();
+            fast_sig.params.push(AbiParam::new(ptr_ty));
+            fast_sig.params.push(AbiParam::new(types::I64));
+            for _ in 0..param_count {
+                fast_sig.params.push(AbiParam::new(types::I64));
+            }
+            fast_sig.returns.push(AbiParam::new(types::I64));
+            let fast_name = format!("kodra_fast_{chunk_idx}_{base_id}");
+            let fast_self_id = module
+                .declare_function(&fast_name, Linkage::Local, &fast_sig)
+                .ok()?;
+
+            compile_boxed_body(
+                module,
+                &mut self.builder_ctx,
+                &mut self.ctx,
+                helpers,
+                fast_self_id,
+                chunk,
+                chunk_idx,
+                &bitwise_only_regs,
+                BoxedEntryMode::FastSelf {
+                    self_bits: sg.1,
+                    fast_self_id,
+                },
+            )?;
+            compile_fast_self_wrapper(
+                module,
+                &mut self.builder_ctx,
+                &mut self.ctx,
+                func_id,
+                fast_self_id,
+                i32_kernel_info,
+                sg,
+                param_count,
+            )?;
+        } else {
+            compile_boxed_body(
+                module,
+                &mut self.builder_ctx,
+                &mut self.ctx,
+                helpers,
+                func_id,
+                chunk,
+                chunk_idx,
+                &bitwise_only_regs,
+                BoxedEntryMode::JitFnDirect {
+                    self_global,
+                    self_func_id: func_id,
+                    i32_kernel: i32_kernel_info,
+                },
+            )?;
+        }
+
+        module.finalize_definitions().ok()?;
+        let ptr = module.get_finalized_function(func_id);
+        let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
+        Some(jit_fn)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_strict_eq_cond(
+    b: &mut FunctionBuilder,
+    vm_ptr: ClVal,
+    lhs: ClVal,
+    rhs: ClVal,
+    f_strict_eq: FuncRef,
+    emit_both_int: &impl Fn(&mut FunctionBuilder, ClVal, ClVal) -> ClVal,
+    emit_both_num: &impl Fn(&mut FunctionBuilder, ClVal, ClVal) -> ClVal,
+    emit_both_tag: &impl Fn(&mut FunctionBuilder, ClVal, ClVal, u64) -> ClVal,
+    emit_unbox_num_to_f64: &impl Fn(&mut FunctionBuilder, ClVal) -> ClVal,
+) -> ClVal {
+    let done = b.create_block();
+    b.append_block_param(done, types::I8);
+    let one8 = b.ins().iconst(types::I8, 1);
+    let zero8 = b.ins().iconst(types::I8, 0);
+
+    let eq_bits = b.ins().icmp(IntCC::Equal, lhs, rhs);
+    let tag_int_c = b.ins().iconst(types::I64, TAG_INT as i64);
+    let is_tagged = b
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, rhs, tag_int_c);
+    let same_tagged = b.ins().band(eq_bits, is_tagged);
+    let not_same_tagged = b.create_block();
+    b.ins()
+        .brif(same_tagged, done, &[one8.into()], not_same_tagged, &[]);
+
+    b.switch_to_block(not_same_tagged);
+    let both_i = emit_both_int(b, lhs, rhs);
+    let chk_num = b.create_block();
+    b.ins()
+        .brif(both_i, done, &[zero8.into()], chk_num, &[]);
+
+    b.switch_to_block(chk_num);
+    let both_n = emit_both_num(b, lhs, rhs);
+    let num_blk = b.create_block();
+    let chk_str = b.create_block();
+    b.ins().brif(both_n, num_blk, &[], chk_str, &[]);
+
+    b.switch_to_block(num_blk);
+    let lf = emit_unbox_num_to_f64(b, lhs);
+    let rf = emit_unbox_num_to_f64(b, rhs);
+    let meq = b.ins().fcmp(FloatCC::Equal, lf, rf);
+    b.ins().jump(done, &[meq.into()]);
+
+    b.switch_to_block(chk_str);
+    let both_s = emit_both_tag(b, lhs, rhs, TAG_STR);
+    let slow_str = b.create_block();
+    b.ins()
+        .brif(both_s, slow_str, &[], done, &[zero8.into()]);
+
+    b.switch_to_block(slow_str);
+    let call = b.ins().call(f_strict_eq, &[vm_ptr, lhs, rhs]);
+    let flag = b.inst_results(call)[0];
+    let eq_s = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+    b.ins().jump(done, &[eq_s.into()]);
+
+    b.switch_to_block(done);
+    b.block_params(done)[0]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cmp_cond(
+    b: &mut FunctionBuilder,
+    vm_ptr: ClVal,
+    lhs: ClVal,
+    rhs: ClVal,
+    is_lte: bool,
+    f_lt: FuncRef,
+    f_lte: FuncRef,
+    emit_both_int: &impl Fn(&mut FunctionBuilder, ClVal, ClVal) -> ClVal,
+    emit_both_num: &impl Fn(&mut FunctionBuilder, ClVal, ClVal) -> ClVal,
+    emit_unbox_num_to_f64: &impl Fn(&mut FunctionBuilder, ClVal) -> ClVal,
+) -> ClVal {
+    let both_i = emit_both_int(b, lhs, rhs);
+    let fast_i = b.create_block();
+    let chk_num = b.create_block();
+    let fast_f = b.create_block();
+    let slow = b.create_block();
+    let done = b.create_block();
+    b.append_block_param(done, types::I8);
+    b.ins().brif(both_i, fast_i, &[], chk_num, &[]);
+
+    b.switch_to_block(fast_i);
+    let li = b.ins().ireduce(types::I32, lhs);
+    let ri = b.ins().ireduce(types::I32, rhs);
+    let cc = if is_lte {
+        IntCC::SignedLessThanOrEqual
+    } else {
+        IntCC::SignedLessThan
+    };
+    let ci = b.ins().icmp(cc, li, ri);
+    b.ins().jump(done, &[ci.into()]);
+
+    b.switch_to_block(chk_num);
+    let both_n = emit_both_num(b, lhs, rhs);
+    b.ins().brif(both_n, fast_f, &[], slow, &[]);
+
+    b.switch_to_block(fast_f);
+    let lf = emit_unbox_num_to_f64(b, lhs);
+    let rf = emit_unbox_num_to_f64(b, rhs);
+    let fcc = if is_lte {
+        FloatCC::LessThanOrEqual
+    } else {
+        FloatCC::LessThan
+    };
+    let cf = b.ins().fcmp(fcc, lf, rf);
+    b.ins().jump(done, &[cf.into()]);
+
+    b.switch_to_block(slow);
+    let call = b.ins().call(if is_lte { f_lte } else { f_lt }, &[vm_ptr, lhs, rhs]);
+    let sflag = b.inst_results(call)[0];
+    let cs = b.ins().icmp_imm_s(IntCC::NotEqual, sflag, 0);
+    b.ins().jump(done, &[cs.into()]);
+
+    b.switch_to_block(done);
+    b.block_params(done)[0]
+}

@@ -1,0 +1,9 @@
+[package]
+name = "kodra-bytecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kodra-ast.workspace = true
+rustc-hash.workspace = true

@@ -1,0 +1,272 @@
+use kodra_ast::Atom;
+
+/// Fixed-width 8-byte register bytecode instruction.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Instr {
+    pub op: Op,
+    pub flags: u8,
+    pub dst: u16,
+    pub a: u16,
+    pub b: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<Instr>() == 8);
+
+impl Instr {
+    #[inline]
+    pub const fn new(op: Op, dst: u16, a: u16, b: u16) -> Self {
+        Self { op, flags: 0, dst, a, b }
+    }
+
+    #[inline]
+    pub const fn with_flags(op: Op, flags: u8, dst: u16, a: u16, b: u16) -> Self {
+        Self { op, flags, dst, a, b }
+    }
+
+    #[inline]
+    pub const fn imm_u32(op: Op, dst: u16, imm: u32) -> Self {
+        Self {
+            op,
+            flags: 0,
+            dst,
+            a: (imm & 0xFFFF) as u16,
+            b: (imm >> 16) as u16,
+        }
+    }
+
+    #[inline]
+    pub const fn imm_i32(op: Op, dst: u16, imm: i32) -> Self {
+        Self::imm_u32(op, dst, imm as u32)
+    }
+
+    #[inline]
+    pub const fn get_u32(self) -> u32 {
+        (self.a as u32) | ((self.b as u32) << 16)
+    }
+
+    #[inline]
+    pub const fn get_i32(self) -> i32 {
+        self.get_u32() as i32
+    }
+
+    #[inline]
+    pub fn set_u32(&mut self, imm: u32) {
+        self.a = (imm & 0xFFFF) as u16;
+        self.b = (imm >> 16) as u16;
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    // Loads & Moves
+    Move = 0,
+    LoadUndefined,
+    LoadNull,
+    LoadBool,      // flags: 0 = false, 1 = true
+    LoadInt,       // dst, imm_i32
+    LoadConst,     // dst, imm_u32 (index in chunk.consts)
+    LoadThis,      // dst
+    LoadSuperCtor, // dst (resolves current class constructor's superclass)
+    LoadSuperProto,// dst (resolves proto(home_proto) for super.method())
+
+    // Globals & Upvalues
+    GetGlobal,     // dst, imm_u32 (atom)
+    SetGlobal,     // dst = value reg, imm_u32 (atom)
+    DefineGlobal,  // dst = value reg, imm_u32 (atom)
+    TypeofGlobal,  // dst, imm_u32 (atom)
+    GetUpvalue,    // dst, a = upvalue idx
+    SetUpvalue,    // dst = upvalue idx, a = value reg
+    CloseUpvalues, // a = from_reg
+
+    // Arithmetic & Bitwise
+    Add,           // dst = a + b
+    Sub,           // dst = a - b
+    Mul,           // dst = a * b
+    Div,           // dst = a / b
+    Mod,           // dst = a % b
+    Pow,           // dst = a ** b
+    AddIntImm,     // dst = a + (b as i16)
+    Inc,           // dst = dst + 1
+    Dec,           // dst = dst - 1
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    Neg,           // dst = -a
+    ToNumber,      // dst = +a
+    Not,           // dst = !a
+    BitNot,        // dst = ~a
+    Typeof,        // dst = typeof a
+
+    // Comparisons
+    Eq,
+    Neq,
+    StrictEq,
+    StrictNeq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    In,
+    Instanceof,
+
+    // Control Flow
+    Jump,              // imm_u32 = target pc
+    JumpIfFalse,       // dst = cond reg, imm_u32 = target pc
+    JumpIfTrue,        // dst = cond reg, imm_u32 = target pc
+    JumpIfNullish,     // dst = val reg, imm_u32 = target pc
+    JumpIfNotNullish,  // dst = val reg, imm_u32 = target pc
+
+    // Fused Compare-and-Jump (hot loops: 1 instruction instead of 2)
+    LtJumpFalse,       // dst = lhs, a = rhs, b = target pc (u16)
+    LteJumpFalse,      // dst = lhs, a = rhs, b = target pc (u16)
+    GtJumpFalse,       // dst = lhs, a = rhs, b = target pc (u16)
+    GteJumpFalse,      // dst = lhs, a = rhs, b = target pc (u16)
+    StrictEqJumpFalse, // dst = lhs, a = rhs, b = target pc (u16)
+    StrictNeqJumpFalse,// dst = lhs, a = rhs, b = target pc (u16)
+
+    // Objects, Arrays & Inline Caches
+    NewObject,          // dst
+    NewObjectLiteral,   // dst, a = site_idx (literal shape cache), b = base reg of props, flags = count
+    NewArray,           // dst, a = base reg, b = len
+    ArrayPush,          // dst = arr, a = val
+    ArraySpread,        // dst = arr, a = iterable
+    ObjectSpread,       // dst = obj, a = src
+    GetProp,            // dst, a = obj, b = ic_idx
+    SetProp,            // dst = obj, a = val, b = ic_idx
+    DefineProp,         // dst = obj, a = val, b = ic_idx
+    DeleteProp,         // dst = result, a = obj, b = ic_idx
+    GetElem,            // dst, a = obj, b = key
+    SetElem,            // dst = obj, a = key, b = val
+    DeleteElem,         // dst = result, a = obj, b = key
+    GetLength,          // dst, a = obj
+
+    // Calls, Closures & Classes
+    CreateClosure,      // dst, imm_u32 = func_idx
+    Call,               // dst, a = callee, b = arg_base, flags = argc (this = undefined)
+    CallThis,           // dst, a = callee, b = this_reg (args at b+1..b+1+flags), flags = argc
+    CallSpread,         // dst, a = callee, b = args_arr (this in dst before call if flags=1 else undefined)
+    Construct,          // dst, a = callee, b = arg_base, flags = argc
+    ConstructSpread,    // dst, a = callee, b = args_arr
+    Return,             // a = val reg
+    ReturnUndefined,
+
+    // Exceptions
+    PushHandler,        // dst = err_reg, a = catch_pc (0xFFFF = none), b = finally_pc (0xFFFF = none)
+    PopHandler,
+    Throw,              // a = err_reg
+    EndFinally,
+
+    // Iteration & Strings
+    ForInKeys,          // dst = keys array, a = obj
+    IterInit,           // dst = iter obj, a = iterable
+    IterNext,           // dst = value, a = iter obj, b = done_reg
+    ConcatStr,          // dst, a = base reg, b = count
+
+    // Async / Classes
+    Await,              // dst, a = promise/val
+    WrapPromise,        // dst, a = val
+    CreateClass,        // dst, a = ctor closure, b = super_cls (0xFFFF if none)
+    DefineMethod,       // dst = target (proto or class), a = fn, b = ic_idx (flags: 0=method, 1=get, 2=set)
+    DefineComputedProp, // dst = obj, a = key, b = val
+}
+
+/// Constant pool entry inside a compiled `Chunk`.
+#[derive(Debug, Clone)]
+pub enum Constant {
+    Float(f64),
+    Str(Box<str>),
+    RegExp(Box<str>, Box<str>),
+    Func(u32),
+}
+
+/// Inline cache descriptor for a `GetProp` / `SetProp` / `DefineProp` site.
+#[derive(Debug, Clone, Copy)]
+pub struct PropIc {
+    pub atom: Atom,
+    /// Cached `ShapeId` (`u32::MAX` = uninitialized / megamorphic sentinel `u32::MAX - 1`).
+    pub shape_id: u32,
+    /// Cached target `ShapeId` for `SetProp` transitions (same as `shape_id` for overwrite).
+    pub target_shape_id: u32,
+    /// Direct property slot index inside `JsObject`.
+    pub slot: u16,
+    /// `0` = uninitialized, `1` = monomorphic own property, `2` = transition, `3` = prototype hit, `255` = megamorphic.
+    pub state: u8,
+    /// Cached prototype object ID when `state == 3`.
+    pub proto_obj: u32,
+}
+
+impl PropIc {
+    #[inline]
+    pub const fn new(atom: Atom) -> Self {
+        Self {
+            atom,
+            shape_id: u32::MAX,
+            target_shape_id: u32::MAX,
+            slot: 0,
+            state: 0,
+            proto_obj: u32::MAX,
+        }
+    }
+}
+
+/// Site cache for object literals `{ k0: v0, k1: v1, ... }` with static keys.
+#[derive(Debug, Clone)]
+pub struct ObjectLiteralSite {
+    pub keys: Vec<Atom>,
+    /// Cached final `ShapeId` once built on first execution (`u32::MAX` = uninitialized).
+    pub cached_shape_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpvalueDesc {
+    pub is_local: bool,
+    pub index: u16,
+}
+
+/// A compiled function or top-level script chunk.
+#[derive(Debug, Clone)]
+pub struct Chunk {
+    pub name: Option<Atom>,
+    pub param_count: u16,
+    pub max_regs: u16,
+    pub is_async: bool,
+    pub is_arrow: bool,
+    pub has_rest_param: bool,
+    pub code: Vec<Instr>,
+    pub consts: Vec<Constant>,
+    pub prop_ics: Vec<PropIc>,
+    pub obj_sites: Vec<ObjectLiteralSite>,
+    pub upvalues: Vec<UpvalueDesc>,
+    /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
+    pub hot_count: u32,
+}
+
+impl Chunk {
+    pub fn new(name: Option<Atom>) -> Self {
+        Self {
+            name,
+            param_count: 0,
+            max_regs: 0,
+            is_async: false,
+            is_arrow: false,
+            has_rest_param: false,
+            code: Vec::new(),
+            consts: Vec::new(),
+            prop_ics: Vec::new(),
+            obj_sites: Vec::new(),
+            upvalues: Vec::new(),
+            hot_count: 0,
+        }
+    }
+}
+
+/// Complete compiled program (chunk 0 is top-level script; 1..N are nested functions).
+#[derive(Debug, Clone)]
+pub struct CompiledProgram {
+    pub chunks: Vec<Chunk>,
+}

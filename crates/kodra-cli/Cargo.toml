@@ -1,0 +1,17 @@
+[package]
+name = "kodra-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kodra"
+path = "src/main.rs"
+
+[dependencies]
+kodra-ast.workspace = true
+kodra-lexer.workspace = true
+kodra-parser.workspace = true
+kodra-bytecode.workspace = true
+kodra-vm.workspace = true
+kodra-jit.workspace = true
