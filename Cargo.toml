@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kodra-ast",
+    "crates/kodra-diag",
     "crates/kodra-lexer",
     "crates/kodra-parser",
     "crates/kodra-bytecode",
@@ -21,6 +22,7 @@ repository = "https://github.com/amage-si/amage-kodra"
 
 [workspace.dependencies]
 kodra-ast = { path = "crates/kodra-ast" }
+kodra-diag = { path = "crates/kodra-diag" }
 kodra-lexer = { path = "crates/kodra-lexer" }
 kodra-parser = { path = "crates/kodra-parser" }
 kodra-bytecode = { path = "crates/kodra-bytecode" }

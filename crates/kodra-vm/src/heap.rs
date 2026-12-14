@@ -143,10 +143,45 @@ pub struct RegExpData {
     pub last_index: usize,
 }
 
-#[derive(Debug, Clone)]
+pub const RAW_FRAME_JIT: u8 = 1 << 0;
+pub const RAW_FRAME_CONSTRUCT: u8 = 1 << 1;
+pub const RAW_FRAME_NATIVE: u8 = 1 << 2;
+pub const RAW_FRAME_MODULE: u8 = 1 << 3;
+pub const RAW_FRAME_ASYNC: u8 = 1 << 4;
+
+/// Compact scalar-only stack frame captured at error creation time (16 bytes, zero heap roots!).
+///
+/// Never stores closures or `this` object references so retained `Error` objects can never
+/// keep arbitrary JS object graphs alive across GC cycles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawStackFrame {
+    pub chunk_idx: u32,
+    pub pc: u32,
+    pub native_name: Atom,
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ErrorData {
     pub name: Box<str>,
     pub message: Box<str>,
+    pub frames: Vec<RawStackFrame>,
+    pub frames_truncated: bool,
+    pub omitted_frames: u32,
+    pub code: Option<&'static str>,
+    pub hint: Option<Box<str>>,
+    pub suggestion_replacement: Option<Box<str>>,
+    pub explicit_span: Option<kodra_diag::SourceSpan>,
+}
+
+impl ErrorData {
+    pub fn simple(name: &str, message: String) -> Self {
+        Self {
+            name: name.into(),
+            message: message.into_boxed_str(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,21 +1214,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_error(&mut self, name: &str, message: String) -> u32 {
-        let msg_box = message.into_boxed_str();
-        let msg_for_prop = msg_box.clone();
-        let data = ErrorData {
-            name: name.into(),
-            message: msg_box,
-        };
-        let eid = if let Some(id) = self.free_errors.pop() {
-            self.errors[id as usize] = data;
-            id
-        } else {
-            let id = self.errors.len() as u32;
-            self.errors.push(data);
-            id
-        };
-        let shape = match name {
+        let data = ErrorData::simple(name, message);
+        self.alloc_error_with_data(data, true)
+    }
+
+    #[inline]
+    pub fn alloc_error_with_data(&mut self, data: ErrorData, define_own_name_msg: bool) -> u32 {
+        let name_copy: Box<str> = data.name.clone();
+        let msg_copy: Box<str> = data.message.clone();
+        let shape = match &*name_copy {
             "TypeError" if self.type_error_proto != INVALID_OBJ => self.type_error_root_shape,
             "ReferenceError" if self.reference_error_proto != INVALID_OBJ => {
                 self.reference_error_root_shape
@@ -1204,11 +1233,21 @@ impl Heap {
             "EvalError" if self.eval_error_proto != INVALID_OBJ => self.eval_error_root_shape,
             _ => self.error_root_shape,
         };
+        let eid = if let Some(id) = self.free_errors.pop() {
+            self.errors[id as usize] = data;
+            id
+        } else {
+            let id = self.errors.len() as u32;
+            self.errors.push(data);
+            id
+        };
         let obj = self.alloc_obj(shape, ObjKind::Error, eid);
-        let name_val = Value::from_str_id(self.alloc_str(name));
-        let msg_val = Value::from_str_id(self.alloc_str(&msg_for_prop));
-        self.set_own_prop(obj, kodra_ast::atoms::NAME, name_val);
-        self.set_own_prop(obj, kodra_ast::atoms::MESSAGE, msg_val);
+        if define_own_name_msg {
+            let name_val = Value::from_str_id(self.alloc_str(&name_copy));
+            let msg_val = Value::from_str_id(self.alloc_str(&msg_copy));
+            self.set_own_prop(obj, kodra_ast::atoms::NAME, name_val);
+            self.set_own_prop(obj, kodra_ast::atoms::MESSAGE, msg_val);
+        }
         obj
     }
 

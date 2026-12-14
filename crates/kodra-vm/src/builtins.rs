@@ -295,9 +295,19 @@ fn alloc_error_typed(vm: &mut Vm, name: &str, msg: Option<String>) -> u32 {
         "Error" if vm.heap.error_proto != INVALID_OBJ => (vm.heap.error_root_shape, true),
         _ => (vm.heap.error_root_shape, false),
     };
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let msg_str = msg.as_deref().unwrap_or("");
+    let code = Some(crate::diag::default_runtime_code(name, msg_str));
     let data = ErrorData {
         name: name.into(),
-        message: msg.as_deref().unwrap_or("").into(),
+        message: msg_str.into(),
+        frames,
+        frames_truncated,
+        omitted_frames,
+        code,
+        hint: None,
+        suggestion_replacement: None,
+        explicit_span: None,
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
@@ -1828,8 +1838,10 @@ pub fn install_builtins(vm: &mut Vm) {
     // 16. console & performance
     let console_obj = vm.heap.alloc_plain_obj();
     def_fn(vm, console_obj, atoms::LOG, console_log);
-    def_fn(vm, console_obj, atoms::WARN, console_log);
-    def_fn(vm, console_obj, atoms::ERROR_FN, console_log);
+    def_fn(vm, console_obj, atoms::WARN, console_err);
+    def_fn(vm, console_obj, atoms::ERROR_FN, console_err);
+    def_fn_named_len(vm, console_obj, "info", 0, console_log);
+    def_fn_named_len(vm, console_obj, "debug", 0, console_log);
     vm.set_global(atoms::CONSOLE, Value::from_obj_id(console_obj));
     vm.heap.set_own_prop(global_obj, atoms::CONSOLE, Value::from_obj_id(console_obj));
     set_prop_attrs(vm, global_obj, atoms::CONSOLE, true, false, true);
@@ -2191,11 +2203,17 @@ fn console_log(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         parts.push(vm.val_to_rust_string(a));
     }
     let line = parts.join(" ");
-    if vm.capture_output {
-        vm.output_lines.push(line);
-    } else {
-        println!("{line}");
+    vm.record_console_output(kodra_diag::OutputStream::Stdout, line);
+    Ok(Value::UNDEFINED)
+}
+
+fn console_err(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let mut parts = Vec::with_capacity(args.len());
+    for &a in args {
+        parts.push(vm.val_to_rust_string(a));
     }
+    let line = parts.join(" ");
+    vm.record_console_output(kodra_diag::OutputStream::Stderr, line);
     Ok(Value::UNDEFINED)
 }
 
@@ -12784,9 +12802,17 @@ fn alloc_aggregate_error_with_vec(vm: &mut Vm, errors: Vec<Value>, msg: Option<S
         .and_then(Value::as_obj_id)
         .unwrap_or(vm.heap.error_proto);
     let shape = vm.heap.shapes.root_for_proto(agg_proto);
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
     let data = ErrorData {
         name: "AggregateError".into(),
         message: msg.as_deref().unwrap_or("").into(),
+        frames,
+        frames_truncated,
+        omitted_frames,
+        code: Some(kodra_diag::codes::E3007_UNCAUGHT_ERROR),
+        hint: None,
+        suggestion_replacement: None,
+        explicit_span: None,
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
@@ -13628,20 +13654,21 @@ fn error_stack_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value
             "Error.prototype.stack getter requires that 'this' be an Object",
         ));
     };
-    let a_stack = vm.interner.intern("stack");
-    if let Some(own) = vm.heap.get_own_prop(oid, a_stack) {
-        return Ok(own);
-    }
     let obj = vm.heap.objects[oid as usize];
     if obj.kind != ObjKind::Error {
         return Ok(Value::UNDEFINED);
     }
-    let ed = &vm.heap.errors[obj.extra as usize];
-    let stack = if ed.message.is_empty() {
-        format!("{}\n    at <anonymous>", ed.name)
-    } else {
-        format!("{}: {}\n    at <anonymous>", ed.name, ed.message)
+    let (name, message, frames, truncated, omitted) = {
+        let ed = &vm.heap.errors[obj.extra as usize];
+        (
+            ed.name.clone(),
+            ed.message.clone(),
+            ed.frames.clone(),
+            ed.frames_truncated,
+            ed.omitted_frames,
+        )
     };
+    let stack = vm.format_v8_stack(&name, &message, &frames, truncated, omitted);
     Ok(Value::from_str_id(vm.heap.alloc_string(stack)))
 }
 
@@ -17034,7 +17061,7 @@ fn structured_clone_inner(
         }
         ObjKind::Error => {
             let e = vm.heap.errors[obj.extra as usize].clone();
-            let new_oid = vm.heap.alloc_error(&e.name, e.message.into_string());
+            let new_oid = vm.heap.alloc_error_with_data(e, true);
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);
             Ok(new_val)

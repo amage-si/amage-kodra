@@ -11,9 +11,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use kodra_bytecode::{Chunk, Op};
+use kodra_diag::JitTier;
 use kodra_vm::{
-    jit_helpers, JitBackend, JitFn, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_BIGINT,
-    TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR,
+    jit_helpers, JitBackend, JitCompileOutcome, JitFn, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS,
+    TAG_BIGINT, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -175,7 +176,7 @@ fn max_jit_depth_for_boxed_chunk(chunk: &Chunk) -> usize {
             _ => {}
         }
     }
-    let est_frame_bytes = 96 + (chunk.max_regs as usize) * 8 + max_buf_vals * 8;
+    let est_frame_bytes = 128 + (chunk.max_regs as usize) * 8 + max_buf_vals * 8;
     max_jit_depth_for_frame(est_frame_bytes)
 }
 
@@ -212,7 +213,8 @@ extern "C" fn jit_define_prop(
 }
 
 /// Safe deoptimization trampoline for speculative side-effect-free kernels:
-/// temporarily bypasses the chunk's JIT entry and re-executes cleanly in the interpreter.
+/// temporarily bypasses the chunk's JIT entry and re-executes cleanly in the interpreter
+/// without producing duplicate stack frames.
 extern "C" fn jit_deopt_interp(
     vm: *mut Vm,
     chunk_idx: u32,
@@ -228,7 +230,13 @@ extern "C" fn jit_deopt_interp(
     } else {
         unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
     };
-    let res = vm.call_closure(closure, Value::from_bits(this_bits), args);
+    let res = vm.deopt_run_closure(
+        closure,
+        chunk_idx as usize,
+        Value::from_bits(this_bits),
+        args,
+        "speculative_guard",
+    );
     vm.jit_entries[chunk_idx as usize] = saved;
     vm.sync_jit_ptrs();
     match res {
@@ -281,10 +289,10 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
     jb.symbol("kodra_jit_is_truthy", jit_helpers::jit_is_truthy as *const u8);
     jb.symbol("kodra_jit_to_i32", jit_helpers::jit_to_i32 as *const u8);
     jb.symbol("kodra_jit_to_f64", jit_helpers::jit_to_f64 as *const u8);
-    jb.symbol("kodra_jit_get_global", jit_helpers::jit_get_global as *const u8);
+    jb.symbol("kodra_jit_get_global", jit_helpers::jit_get_global_at as *const u8);
     jb.symbol("kodra_jit_set_global", jit_helpers::jit_set_global as *const u8);
-    jb.symbol("kodra_jit_get_prop", jit_helpers::jit_get_prop as *const u8);
-    jb.symbol("kodra_jit_set_prop", jit_helpers::jit_set_prop as *const u8);
+    jb.symbol("kodra_jit_get_prop", jit_helpers::jit_get_prop_at as *const u8);
+    jb.symbol("kodra_jit_set_prop", jit_helpers::jit_set_prop_at as *const u8);
     jb.symbol("kodra_jit_define_prop", jit_define_prop as *const u8);
     jb.symbol("kodra_jit_get_elem", jit_helpers::jit_get_elem as *const u8);
     jb.symbol("kodra_jit_set_elem", jit_helpers::jit_set_elem as *const u8);
@@ -296,8 +304,8 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
         jit_helpers::jit_new_object_literal as *const u8,
     );
     jb.symbol("kodra_jit_new_array", jit_helpers::jit_new_array as *const u8);
-    jb.symbol("kodra_jit_call", jit_helpers::jit_call as *const u8);
-    jb.symbol("kodra_jit_construct", jit_helpers::jit_construct as *const u8);
+    jb.symbol("kodra_jit_call", jit_helpers::jit_call_at as *const u8);
+    jb.symbol("kodra_jit_construct", jit_helpers::jit_construct_at as *const u8);
     jb.symbol("kodra_jit_concat_str", jit_helpers::jit_concat_str as *const u8);
     jb.symbol("kodra_jit_typeof", jit_helpers::jit_typeof as *const u8);
     jb.symbol(
@@ -342,10 +350,10 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
         is_truthy: decl(&mut module, "kodra_jit_is_truthy", &[ptr_ty, types::I64], Some(types::I32))?,
         to_i32: decl(&mut module, "kodra_jit_to_i32", &[ptr_ty, types::I64], Some(types::I32))?,
         to_f64: decl(&mut module, "kodra_jit_to_f64", &[ptr_ty, types::I64], Some(types::F64))?,
-        get_global: decl(&mut module, "kodra_jit_get_global", &[ptr_ty, types::I32], Some(types::I64))?,
+        get_global: decl(&mut module, "kodra_jit_get_global", &[ptr_ty, types::I32, types::I64], Some(types::I64))?,
         set_global: decl(&mut module, "kodra_jit_set_global", &[ptr_ty, types::I32, types::I64], None)?,
-        get_prop: decl(&mut module, "kodra_jit_get_prop", &[ptr_ty, types::I64, types::I32, types::I32], Some(types::I64))?,
-        set_prop: decl(&mut module, "kodra_jit_set_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I32], Some(types::I64))?,
+        get_prop: decl(&mut module, "kodra_jit_get_prop", &[ptr_ty, types::I64, types::I32, types::I64], Some(types::I64))?,
+        set_prop: decl(&mut module, "kodra_jit_set_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I64], Some(types::I64))?,
         define_prop: decl(&mut module, "kodra_jit_define_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I32], None)?,
         get_elem: decl(&mut module, "kodra_jit_get_elem", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
         set_elem: decl(&mut module, "kodra_jit_set_elem", &[ptr_ty, types::I64, types::I64, types::I64], Some(types::I64))?,
@@ -354,8 +362,8 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
         new_object: decl(&mut module, "kodra_jit_new_object", &[ptr_ty], Some(types::I64))?,
         new_object_literal: decl(&mut module, "kodra_jit_new_object_literal", &[ptr_ty, types::I32, types::I32, ptr_ty, types::I32], Some(types::I64))?,
         new_array: decl(&mut module, "kodra_jit_new_array", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
-        call: decl(&mut module, "kodra_jit_call", &[ptr_ty, types::I64, types::I64, ptr_ty, types::I32], Some(types::I64))?,
-        construct: decl(&mut module, "kodra_jit_construct", &[ptr_ty, types::I64, ptr_ty, types::I32], Some(types::I64))?,
+        call: decl(&mut module, "kodra_jit_call", &[ptr_ty, types::I64, types::I64, ptr_ty, types::I32, types::I64], Some(types::I64))?,
+        construct: decl(&mut module, "kodra_jit_construct", &[ptr_ty, types::I64, ptr_ty, types::I32, types::I64], Some(types::I64))?,
         concat_str: decl(&mut module, "kodra_jit_concat_str", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
         js_typeof: decl(&mut module, "kodra_jit_typeof", &[ptr_ty, types::I64], Some(types::I64))?,
         create_closure: decl(&mut module, "kodra_jit_create_closure", &[ptr_ty, types::I32], Some(types::I64))?,
@@ -394,29 +402,39 @@ impl CraneliftJit {
     }
 }
 
-fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
-    if chunk.has_rest_param
-        || chunk.is_async
-        || chunk.is_generator
-        || chunk.uses_arguments
-        || !chunk.upvalues.is_empty()
-        || chunk.code.is_empty()
-    {
-        return false;
+fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
+    if chunk.has_rest_param {
+        return Err("rest_param");
+    }
+    if chunk.is_async {
+        return Err("async_function");
+    }
+    if chunk.is_generator {
+        return Err("generator");
+    }
+    if chunk.uses_arguments {
+        return Err("uses_arguments");
+    }
+    if !chunk.upvalues.is_empty() {
+        return Err("has_upvalues");
+    }
+    if chunk.code.is_empty() {
+        return Err("empty_chunk");
     }
     for ins in &chunk.code {
         match ins.op {
-            Op::LoadArguments | Op::DynamicImport | Op::LoadImportMeta => return false,
+            Op::LoadArguments => return Err("uses_arguments"),
+            Op::DynamicImport | Op::LoadImportMeta => return Err("module_op"),
             Op::LoadConst => {
                 let ci = ins.get_u32() as usize;
                 if matches!(chunk.consts.get(ci), Some(kodra_bytecode::Constant::BigInt(_))) {
-                    return false;
+                    return Err("bigint_const");
                 }
             }
             Op::CreateClosure => {
                 let target = ins.get_u32() as usize;
                 if !vm.program.chunks[target].upvalues.is_empty() {
-                    return false;
+                    return Err("nested_closure_upvalues");
                 }
             }
             Op::Move
@@ -481,10 +499,10 @@ fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
             | Op::ConcatStr
             | Op::Return
             | Op::ReturnUndefined => {}
-            _ => return false,
+            _ => return Err("unsupported_opcode"),
         }
     }
-    true
+    Ok(())
 }
 
 /// Identifies registers that are ONLY ever read by `ToInt32`-truncating bitwise ops
@@ -5292,7 +5310,8 @@ fn compile_boxed_body(
 
                     b.switch_to_block(slow_g);
                     let atom = b.ins().iconst(types::I32, atom_id as i64);
-                    let call = b.ins().call(h.get_global, &[vm_ptr, atom]);
+                    let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                    let call = b.ins().call(h.get_global, &[vm_ptr, atom, site_c]);
                     let sres = b.inst_results(call)[0];
                     emit_check_exc(&mut b, sres);
                     on_vm_mutating_call(&mut b);
@@ -5347,6 +5366,7 @@ fn compile_boxed_body(
                     b.switch_to_block(slow);
                     let call = b.ins().call(h.add, &[vm_ptr, lhs, rhs]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
                     on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
@@ -5398,6 +5418,7 @@ fn compile_boxed_body(
                         .iconst(types::I64, Value::from_int(imm).bits() as i64);
                     let call = b.ins().call(h.add, &[vm_ptr, lhs, imm_val]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
                     on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
@@ -5489,6 +5510,8 @@ fn compile_boxed_body(
                     b.switch_to_block(slow);
                     let call = b.ins().call(h.sub, &[vm_ptr, lhs, rhs]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
@@ -5534,6 +5557,8 @@ fn compile_boxed_body(
                     b.switch_to_block(slow);
                     let call = b.ins().call(h.mul, &[vm_ptr, lhs, rhs]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
@@ -5561,6 +5586,8 @@ fn compile_boxed_body(
                     b.switch_to_block(slow);
                     let call = b.ins().call(h.div, &[vm_ptr, lhs, rhs]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
@@ -5596,6 +5623,8 @@ fn compile_boxed_body(
                     b.switch_to_block(slow);
                     let call = b.ins().call(h.rem, &[vm_ptr, lhs, rhs]);
                     let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
                     b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
@@ -6086,9 +6115,9 @@ fn compile_boxed_body(
                         b.ins().jump(done, &[val.into()]);
 
                         b.switch_to_block(slow);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ic_c, site_c]);
                         let sres = b.inst_results(call)[0];
                         emit_check_exc(&mut b, sres);
                         on_vm_mutating_call(&mut b);
@@ -6157,9 +6186,9 @@ fn compile_boxed_body(
                         b.ins().jump(done, &[val.into()]);
 
                         b.switch_to_block(slow);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ic_c, site_c]);
                         let sres = b.inst_results(call)[0];
                         emit_check_exc(&mut b, sres);
                         on_vm_mutating_call(&mut b);
@@ -6170,9 +6199,9 @@ fn compile_boxed_body(
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     } else {
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ic_c, site_c]);
                         let res = b.inst_results(call)[0];
                         emit_check_exc(&mut b, res);
                         on_vm_mutating_call(&mut b);
@@ -6252,9 +6281,9 @@ fn compile_boxed_body(
                         b.ins().jump(done, &[]);
 
                         b.switch_to_block(slow);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
                         let status = b.inst_results(call)[0];
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
@@ -6295,9 +6324,9 @@ fn compile_boxed_body(
                         b.ins().jump(done, &[]);
 
                         b.switch_to_block(slow);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
                         let status = b.inst_results(call)[0];
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
@@ -6384,9 +6413,9 @@ fn compile_boxed_body(
                         }
 
                         b.switch_to_block(slow);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
                         let status = b.inst_results(call)[0];
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
@@ -6394,9 +6423,9 @@ fn compile_boxed_body(
 
                         b.switch_to_block(done);
                     } else {
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
                         let status = b.inst_results(call)[0];
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
@@ -6748,9 +6777,10 @@ fn compile_boxed_body(
                             b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
                         let icall = b
                             .ins()
-                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c]);
+                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c, site_c]);
                         let ires = b.inst_results(icall)[0];
                         b.ins().jump(done_blk, &[ires.into()]);
 
@@ -6767,9 +6797,10 @@ fn compile_boxed_body(
                             b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
                         let call = b
                             .ins()
-                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c]);
+                            .call(h.call, &[vm_ptr, callee, undef_this, buf_ptr, argc_c, site_c]);
                         let res = b.inst_results(call)[0];
                         emit_check_exc(&mut b, res);
                         on_vm_mutating_call(&mut b);
@@ -6939,9 +6970,9 @@ fn compile_boxed_body(
                         }
 
                         b.switch_to_block(slow_call);
-                        let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
                         let ic_c = b.ins().iconst(types::I32, fused_plan.ic_idx as i64);
-                        let gp = b.ins().call(h.get_prop, &[vm_ptr, recv, ch_c, ic_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let gp = b.ins().call(h.get_prop, &[vm_ptr, recv, ic_c, site_c]);
                         let fn_val = b.inst_results(gp)[0];
                         emit_check_exc(&mut b, fn_val);
                         let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
@@ -6951,7 +6982,7 @@ fn compile_boxed_body(
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
                         let call = b
                             .ins()
-                            .call(h.call, &[vm_ptr, fn_val, recv, buf_ptr, argc_c]);
+                            .call(h.call, &[vm_ptr, fn_val, recv, buf_ptr, argc_c, site_c]);
                         let sres = b.inst_results(call)[0];
                         emit_check_exc(&mut b, sres);
                         on_vm_mutating_call(&mut b);
@@ -6969,7 +7000,10 @@ fn compile_boxed_body(
                             b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
-                        let call = b.ins().call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c]);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let call = b
+                            .ins()
+                            .call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c, site_c]);
                         let res = b.inst_results(call)[0];
                         emit_check_exc(&mut b, res);
                         on_vm_mutating_call(&mut b);
@@ -6987,9 +7021,10 @@ fn compile_boxed_body(
                         b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                     }
                     let argc_c = b.ins().iconst(types::I32, argc as i64);
+                    let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
                     let call = b
                         .ins()
-                        .call(h.construct, &[vm_ptr, callee, buf_ptr, argc_c]);
+                        .call(h.construct, &[vm_ptr, callee, buf_ptr, argc_c, site_c]);
                     let res = b.inst_results(call)[0];
                     emit_check_exc(&mut b, res);
                     on_vm_mutating_call(&mut b);
@@ -7244,12 +7279,72 @@ fn compile_fast_self_wrapper(
     Some(())
 }
 
+/// Lazy wrapper around [`CraneliftJit`] that defers Cranelift module initialization until the
+/// very first hot chunk requests compilation — eliminating JIT startup overhead for short scripts!
+#[derive(Default)]
+pub struct LazyCraneliftJit {
+    inner: Option<CraneliftJit>,
+    failed: Option<String>,
+}
+
+impl LazyCraneliftJit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_init(&mut self) -> Result<&mut CraneliftJit, String> {
+        if let Some(ref msg) = self.failed {
+            return Err(msg.clone());
+        }
+        if self.inner.is_none() {
+            match CraneliftJit::new() {
+                Ok(jit) => self.inner = Some(jit),
+                Err(e) => {
+                    self.failed = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self.inner.as_mut().unwrap())
+    }
+}
+
+impl JitBackend for LazyCraneliftJit {
+    fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
+        self.ensure_init().ok()?.compile_chunk(vm, chunk_idx)
+    }
+
+    fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        match self.ensure_init() {
+            Ok(jit) => jit.compile_chunk_detailed(vm, chunk_idx),
+            Err(e) => JitCompileOutcome::Failed(e),
+        }
+    }
+}
+
 impl JitBackend for CraneliftJit {
     fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
-        let chunk = &vm.program.chunks[chunk_idx];
-        if !is_chunk_jittable(vm, chunk) {
-            return None;
+        match self.compile_chunk_detailed(vm, chunk_idx) {
+            JitCompileOutcome::Compiled { func, .. } => Some(func),
+            _ => None,
         }
+    }
+
+    fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        let chunk = &vm.program.chunks[chunk_idx];
+        if let Err(reason) = jittable_reason(vm, chunk) {
+            return JitCompileOutcome::Ineligible(reason);
+        }
+        match self.compile_chunk_inner(vm, chunk_idx) {
+            Some((func, tier)) => JitCompileOutcome::Compiled { func, tier },
+            None => JitCompileOutcome::Failed("cranelift_compile_failed".to_owned()),
+        }
+    }
+}
+
+impl CraneliftJit {
+    fn compile_chunk_inner(&mut self, vm: &Vm, chunk_idx: usize) -> Option<(JitFn, JitTier)> {
+        let chunk = &vm.program.chunks[chunk_idx];
         let param_count = chunk.param_count as usize;
 
         // Check if chunk has a known global self-closure for direct native self-recursion!
@@ -7309,7 +7404,7 @@ impl JitBackend for CraneliftJit {
                 spec_mod.finalize_definitions().ok()?;
                 let ptr = spec_mod.get_finalized_function(func_id);
                 let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
-                return Some(jit_fn);
+                return Some((jit_fn, JitTier::SpecLoop));
             }
         }
 
@@ -7371,6 +7466,7 @@ impl JitBackend for CraneliftJit {
             .declare_function(&fn_name, Linkage::Local, &wrapper_sig)
             .ok()?;
 
+        let has_i32_kernel = i32_kernel_info.is_some();
         // 3. When `self_global` is known, the chunk actually contains `Op::Call`, and `param_count <= 4`,
         // compile the boxed body as register-passing `fast_self` + thin `JitFn` wrapper.
         let has_call = chunk.code.iter().any(|ins| ins.op == Op::Call);
@@ -7435,7 +7531,14 @@ impl JitBackend for CraneliftJit {
         module.finalize_definitions().ok()?;
         let ptr = module.get_finalized_function(func_id);
         let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
-        Some(jit_fn)
+        let tier = if has_i32_kernel {
+            JitTier::PureI32
+        } else if use_opt {
+            JitTier::BoxedOpt
+        } else {
+            JitTier::BoxedFast
+        };
+        Some((jit_fn, tier))
     }
 }
 

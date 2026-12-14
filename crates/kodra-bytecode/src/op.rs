@@ -1,4 +1,4 @@
-use kodra_ast::Atom;
+use kodra_ast::{Atom, SourceId, Span};
 
 /// Fixed-width 8-byte register bytecode instruction.
 #[repr(C)]
@@ -270,6 +270,32 @@ pub struct UpvalueDesc {
     pub index: u16,
 }
 
+/// Semantic kind of a compiled chunk (used to filter internal module wrappers from user stacks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkKind {
+    #[default]
+    Script,
+    Function,
+    ModuleBody,
+    ModuleFactory,
+    InternalHelper,
+}
+
+/// Compact run-length-encoded `pc -> Span` entry (stored out-of-line so `Instr` stays 8 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcSpanEntry {
+    pub pc: u32,
+    pub span: Span,
+}
+
+/// Sparse compile-time metadata for `obj.prop(...)` call sites (zero runtime cost on happy path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallSiteInfo {
+    pub call_pc: u32,
+    pub prop: Atom,
+    pub prop_span: Span,
+}
+
 /// A compiled function or top-level script chunk.
 #[derive(Debug, Clone)]
 pub struct Chunk {
@@ -283,11 +309,20 @@ pub struct Chunk {
     pub is_method: bool,
     pub has_rest_param: bool,
     pub uses_arguments: bool,
+    pub kind: ChunkKind,
+    pub source_id: SourceId,
+    pub span: Span,
     pub code: Vec<Instr>,
     pub consts: Vec<Constant>,
     pub prop_ics: Vec<PropIc>,
     pub obj_sites: Vec<ObjectLiteralSite>,
     pub upvalues: Vec<UpvalueDesc>,
+    /// Compact RLE bytecode PC -> source `Span` table (sorted ascending by `pc`).
+    pub spans: Vec<PcSpanEntry>,
+    /// Deduplicated local variable & parameter names (used for cold `ReferenceError` suggestions).
+    pub local_names: Vec<Atom>,
+    /// Sparse `obj.prop(...)` call-site metadata (sorted ascending by `call_pc`).
+    pub call_sites: Vec<CallSiteInfo>,
     /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
     pub hot_count: u32,
 }
@@ -305,13 +340,50 @@ impl Chunk {
             is_method: false,
             has_rest_param: false,
             uses_arguments: false,
+            kind: ChunkKind::Function,
+            source_id: SourceId::NONE,
+            span: Span::NONE,
             code: Vec::new(),
             consts: Vec::new(),
             prop_ics: Vec::new(),
             obj_sites: Vec::new(),
             upvalues: Vec::new(),
+            spans: Vec::new(),
+            local_names: Vec::new(),
+            call_sites: Vec::new(),
             hot_count: 0,
         }
+    }
+
+    /// Look up the source `Span` for bytecode instruction index `pc` (O(log N), cold path only).
+    #[inline]
+    pub fn span_at_pc(&self, pc: usize) -> Span {
+        if self.spans.is_empty() {
+            return self.span;
+        }
+        let pc_u32 = pc as u32;
+        let idx = self.spans.partition_point(|e| e.pc <= pc_u32);
+        if idx > 0 {
+            self.spans[idx - 1].span
+        } else {
+            self.span
+        }
+    }
+
+    /// Look up compile-time property metadata for an `Op::CallThis` / `Op::CallSpread` site.
+    #[inline]
+    pub fn call_site_at_pc(&self, pc: usize) -> Option<&CallSiteInfo> {
+        let pc_u32 = pc as u32;
+        self.call_sites
+            .binary_search_by_key(&pc_u32, |c| c.call_pc)
+            .ok()
+            .map(|idx| &self.call_sites[idx])
+    }
+
+    #[inline]
+    pub fn span_table_bytes(&self) -> usize {
+        self.spans.len() * std::mem::size_of::<PcSpanEntry>()
+            + self.call_sites.len() * std::mem::size_of::<CallSiteInfo>()
     }
 }
 
@@ -319,4 +391,12 @@ impl Chunk {
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     pub chunks: Vec<Chunk>,
+}
+
+impl CompiledProgram {
+    pub fn set_source_id(&mut self, source_id: SourceId) {
+        for ch in &mut self.chunks {
+            ch.source_id = source_id;
+        }
+    }
 }

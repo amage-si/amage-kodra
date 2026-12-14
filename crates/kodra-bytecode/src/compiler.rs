@@ -1,10 +1,34 @@
 use crate::op::*;
 use kodra_ast::*;
+use kodra_diag::codes;
 
 #[derive(Debug, Clone)]
 pub struct CompileError {
     pub message: String,
     pub span: Span,
+    pub code: &'static str,
+    pub hint: Option<String>,
+}
+
+impl CompileError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        Self {
+            message: message.into(),
+            span,
+            code: codes::E5001_COMPILE_ERROR,
+            hint: None,
+        }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = code;
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
 }
 
 impl std::fmt::Display for CompileError {
@@ -51,12 +75,20 @@ struct FnCompiler {
     loops: Vec<LoopCtx>,
     finally_stack: Vec<FinallyCtx>,
     is_script: bool,
+    current_span: Span,
+    prop_ic_overflow: bool,
 }
 
 impl FnCompiler {
     fn new(name: Option<Atom>, is_script: bool) -> Self {
+        let mut chunk = Chunk::new(name);
+        chunk.kind = if is_script {
+            ChunkKind::Script
+        } else {
+            ChunkKind::Function
+        };
         Self {
-            chunk: Chunk::new(name),
+            chunk,
             locals: Vec::new(),
             scope_depth: 0,
             next_reg: 0,
@@ -64,6 +96,8 @@ impl FnCompiler {
             loops: Vec::new(),
             finally_stack: Vec::new(),
             is_script,
+            current_span: Span::NONE,
+            prop_ic_overflow: false,
         }
     }
 
@@ -91,6 +125,19 @@ impl FnCompiler {
     fn emit(&mut self, instr: Instr) -> usize {
         let idx = self.chunk.code.len();
         self.chunk.code.push(instr);
+        if self.current_span.is_valid() {
+            let need_push = self
+                .chunk
+                .spans
+                .last()
+                .is_none_or(|last| last.span != self.current_span);
+            if need_push {
+                self.chunk.spans.push(PcSpanEntry {
+                    pc: idx as u32,
+                    span: self.current_span,
+                });
+            }
+        }
         idx
     }
 
@@ -113,12 +160,27 @@ impl FnCompiler {
 
     #[inline]
     fn add_prop_ic(&mut self, atom: Atom) -> u16 {
-        let idx = self.chunk.prop_ics.len() as u16;
+        let len = self.chunk.prop_ics.len();
+        if len >= u16::MAX as usize {
+            self.prop_ic_overflow = true;
+            return u16::MAX;
+        }
+        let idx = len as u16;
         self.chunk.prop_ics.push(PropIc::new(atom));
         idx
     }
 
+    fn record_local_name(&mut self, name: Atom) {
+        if name != atoms::EMPTY
+            && self.chunk.local_names.len() < 256
+            && !self.chunk.local_names.contains(&name)
+        {
+            self.chunk.local_names.push(name);
+        }
+    }
+
     fn declare_local(&mut self, name: Atom, is_const: bool) -> u16 {
+        self.record_local_name(name);
         // Check if already declared at same scope depth (for `var` re-declarations)
         if self.scope_depth == 0 {
             if let Some(loc) = self.locals.iter().rev().find(|l| l.depth == 0 && l.name == name) {
@@ -219,6 +281,14 @@ pub fn compile(program: &Program, interner: &mut Interner) -> Result<CompiledPro
     };
     compiler.compile_script(&program.body)?;
     let main_fn = compiler.stack.pop().unwrap();
+    if main_fn.prop_ic_overflow {
+        return Err(CompileError::new(
+            "Top-level script exceeded 65,535 property inline caches",
+            main_fn.chunk.span,
+        )
+        .with_code(codes::E5002_BYTECODE_LIMIT)
+        .with_hint("Split large top-level code into smaller helper functions."));
+    }
     compiler.chunks[0] = main_fn.chunk;
     Ok(CompiledProgram {
         chunks: compiler.chunks,
@@ -242,13 +312,15 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        Err(CompileError {
-            message: format!(
+        Err(CompileError::new(
+            format!(
                 "Private field '{}' must be declared in an enclosing class",
                 self.interner.resolve(raw)
             ),
             span,
-        })
+        )
+        .with_code(codes::E5003_UNDECLARED_PRIVATE)
+        .with_hint("Declare the private field inside the enclosing class body."))
     }
     #[inline]
     fn cur(&self) -> &FnCompiler {
@@ -278,6 +350,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_script(&mut self, stmts: &[Stmt]) -> Result<(), CompileError> {
+        if let (Some(first), Some(last)) = (stmts.first(), stmts.last()) {
+            self.cur_mut().chunk.span = first.span.merge(last.span);
+        }
         // Hoist top-level function declarations so mutual recursion works cleanly.
         self.hoist_functions(stmts, true)?;
 
@@ -472,6 +547,8 @@ impl<'a> Compiler<'a> {
         self.chunks.push(Chunk::new(effective_name));
 
         let mut fc = FnCompiler::new(effective_name, false);
+        fc.chunk.span = func.span;
+        fc.current_span = func.span;
         fc.chunk.is_async = func.is_async;
         fc.chunk.is_generator = func.is_generator;
         fc.chunk.is_arrow = func.is_arrow;
@@ -572,11 +649,29 @@ impl<'a> Compiler<'a> {
         }
 
         let finished = self.stack.pop().unwrap();
+        if finished.prop_ic_overflow {
+            return Err(CompileError::new(
+                "Function exceeded 65,535 property inline caches",
+                func.span,
+            )
+            .with_code(codes::E5002_BYTECODE_LIMIT)
+            .with_hint("Split this function into smaller helper functions."));
+        }
         self.chunks[chunk_idx as usize] = finished.chunk;
         Ok(chunk_idx)
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt, script_result: Option<u16>) -> Result<(), CompileError> {
+        let prev_span = self.cur().current_span;
+        if stmt.span.is_valid() {
+            self.cur_mut().current_span = stmt.span;
+        }
+        let res = self.compile_stmt_inner(stmt, script_result);
+        self.cur_mut().current_span = prev_span;
+        res
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: &Stmt, script_result: Option<u16>) -> Result<(), CompileError> {
         let saved = self.cur().next_reg;
         match &stmt.kind {
             StmtKind::Empty
@@ -636,13 +731,13 @@ impl<'a> Compiler<'a> {
                 if let Some(alt) = alternate {
                     let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                     let else_pc = self.cur().current_pc();
-                    self.patch_cond_jump(jump_false, else_pc);
+                    self.patch_cond_jump(jump_false, else_pc)?;
                     self.compile_stmt(alt, None)?;
                     let end_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(jump_end, end_pc);
                 } else {
                     let end_pc = self.cur().current_pc();
-                    self.patch_cond_jump(jump_false, end_pc);
+                    self.patch_cond_jump(jump_false, end_pc)?;
                 }
             }
             StmtKind::While { test, body } => {
@@ -660,7 +755,7 @@ impl<'a> Compiler<'a> {
                 self.compile_stmt(body, None)?;
                 self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_start as u32));
                 let exit_pc = self.cur().current_pc();
-                self.patch_cond_jump(jump_exit, exit_pc);
+                self.patch_cond_jump(jump_exit, exit_pc)?;
                 let lctx = self.cur_mut().loops.pop().unwrap();
                 for bp in lctx.break_patches {
                     self.cur_mut().patch_jump(bp, exit_pc);
@@ -752,7 +847,7 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
                 let exit_pc = self.cur().current_pc();
                 if let Some(je) = jump_exit {
-                    self.patch_cond_jump(je, exit_pc);
+                    self.patch_cond_jump(je, exit_pc)?;
                 }
                 let lctx = self.cur_mut().loops.pop().unwrap();
                 for cp in lctx.continue_patches {
@@ -817,18 +912,16 @@ impl<'a> Compiler<'a> {
                 }
             }
             StmtKind::Break(label) => {
-                let target_idx = self.find_loop(*label, true).ok_or_else(|| CompileError {
-                    message: "Illegal break statement".into(),
-                    span: stmt.span,
-                })?;
+                let target_idx = self
+                    .find_loop(*label, true)
+                    .ok_or_else(|| CompileError::new("Illegal break statement", stmt.span))?;
                 let jump = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                 self.cur_mut().loops[target_idx].break_patches.push(jump);
             }
             StmtKind::Continue(label) => {
-                let target_idx = self.find_loop(*label, false).ok_or_else(|| CompileError {
-                    message: "Illegal continue statement".into(),
-                    span: stmt.span,
-                })?;
+                let target_idx = self
+                    .find_loop(*label, false)
+                    .ok_or_else(|| CompileError::new("Illegal continue statement", stmt.span))?;
                 if let Some(pc) = self.cur().loops[target_idx].continue_target {
                     self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, pc as u32));
                 } else {
@@ -962,7 +1055,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
                 let exit_pc = self.cur().current_pc();
-                if let Some(je) = je { self.patch_cond_jump(je, exit_pc); }
+                if let Some(je) = je { self.patch_cond_jump(je, exit_pc)?; }
                 let lctx = self.cur_mut().loops.pop().unwrap();
                 for cp in lctx.continue_patches { self.cur_mut().patch_jump(cp, upd_pc); }
                 for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
@@ -984,7 +1077,7 @@ impl<'a> Compiler<'a> {
                 self.compile_stmt(inner, None)?;
                 self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_start as u32));
                 let exit_pc = self.cur().current_pc();
-                self.patch_cond_jump(je, exit_pc);
+                self.patch_cond_jump(je, exit_pc)?;
                 let lctx = self.cur_mut().loops.pop().unwrap();
                 for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
                 Ok(())
@@ -1196,7 +1289,16 @@ impl<'a> Compiler<'a> {
 
         let mut catch_pc = 0xFFFFu16;
         if let Some(c) = catch {
-            catch_pc = self.cur().current_pc() as u16;
+            let cur_pc = self.cur().current_pc();
+            if cur_pc >= 0xFFFF {
+                return Err(CompileError::new(
+                    "Exception handler catch offset exceeded 16-bit bytecode limit",
+                    self.cur().current_span,
+                )
+                .with_code(codes::E5002_BYTECODE_LIMIT)
+                .with_hint("Split this function into smaller helper functions."));
+            }
+            catch_pc = cur_pc as u16;
             self.cur_mut().begin_scope();
             if let Some(pat) = &c.param {
                 self.compile_bind_pattern(pat, err_reg, false, false)?;
@@ -1242,6 +1344,14 @@ impl<'a> Compiler<'a> {
             }
             let after_ret = self.cur().current_pc();
             self.cur_mut().patch_jump(skip_ret, after_ret);
+            if finally_pc_usize >= 0xFFFF {
+                return Err(CompileError::new(
+                    "Exception handler finally offset exceeded 16-bit bytecode limit",
+                    self.cur().current_span,
+                )
+                .with_code(codes::E5002_BYTECODE_LIMIT)
+                .with_hint("Split this function into smaller helper functions."));
+            }
             finally_pc_usize as u16
         } else {
             0xFFFFu16
@@ -1417,10 +1527,10 @@ impl<'a> Compiler<'a> {
                             self.cur_mut().emit(Instr::new(Op::GetElem, prop_reg, src_reg, k));
                         }
                         PropKey::Private(_) => {
-                            return Err(CompileError {
-                                message: "Private identifier cannot be used in destructuring pattern".into(),
-                                span: Span::default(),
-                            });
+                            return Err(CompileError::new(
+                                "Private identifier cannot be used in destructuring pattern",
+                                self.cur().current_span,
+                            ));
                         }
                     }
                     if let Some(def) = &p.default {
@@ -1468,22 +1578,25 @@ impl<'a> Compiler<'a> {
     /// Fused conditional jump-if-false for hot loops (`i < n`, `a === b`, etc.).
     fn compile_cond_jump_false(&mut self, expr: &Expr) -> Result<(usize, bool), CompileError> {
         let saved = self.cur().next_reg;
-        if let ExprKind::Binary { op, lhs, rhs } = &expr.kind {
-            let fused = match op {
-                BinaryOp::Lt => Some(Op::LtJumpFalse),
-                BinaryOp::Lte => Some(Op::LteJumpFalse),
-                BinaryOp::Gt => Some(Op::GtJumpFalse),
-                BinaryOp::Gte => Some(Op::GteJumpFalse),
-                BinaryOp::StrictEq => Some(Op::StrictEqJumpFalse),
-                BinaryOp::StrictNeq => Some(Op::StrictNeqJumpFalse),
-                _ => None,
-            };
-            if let Some(fused_op) = fused {
-                let l_reg = self.compile_expr_ref(lhs)?;
-                let r_reg = self.compile_expr_ref(rhs)?;
-                let idx = self.cur_mut().emit(Instr::new(fused_op, l_reg, r_reg, 0));
-                self.cur_mut().free_temps_to(saved);
-                return Ok((idx, true));
+        // Avoid 16-bit fused compare-and-jump targets once a function approaches 65,535 instructions.
+        if self.cur().current_pc() < 60_000 {
+            if let ExprKind::Binary { op, lhs, rhs } = &expr.kind {
+                let fused = match op {
+                    BinaryOp::Lt => Some(Op::LtJumpFalse),
+                    BinaryOp::Lte => Some(Op::LteJumpFalse),
+                    BinaryOp::Gt => Some(Op::GtJumpFalse),
+                    BinaryOp::Gte => Some(Op::GteJumpFalse),
+                    BinaryOp::StrictEq => Some(Op::StrictEqJumpFalse),
+                    BinaryOp::StrictNeq => Some(Op::StrictNeqJumpFalse),
+                    _ => None,
+                };
+                if let Some(fused_op) = fused {
+                    let l_reg = self.compile_expr_ref(lhs)?;
+                    let r_reg = self.compile_expr_ref(rhs)?;
+                    let idx = self.cur_mut().emit(Instr::new(fused_op, l_reg, r_reg, 0));
+                    self.cur_mut().free_temps_to(saved);
+                    return Ok((idx, true));
+                }
             }
         }
         let cond_reg = self.compile_expr_ref(expr)?;
@@ -1492,13 +1605,21 @@ impl<'a> Compiler<'a> {
         Ok((idx, false))
     }
 
-    fn patch_cond_jump(&mut self, (idx, is_fused): (usize, bool), target: usize) {
+    fn patch_cond_jump(&mut self, (idx, is_fused): (usize, bool), target: usize) -> Result<(), CompileError> {
         if is_fused {
-            debug_assert!(target <= u16::MAX as usize, "chunk exceeded 65535 instructions");
+            if target > u16::MAX as usize {
+                return Err(CompileError::new(
+                    "Branch target exceeded 16-bit fused jump limit",
+                    self.cur().current_span,
+                )
+                .with_code(codes::E5002_BYTECODE_LIMIT)
+                .with_hint("Split this large function into smaller helper functions."));
+            }
             self.cur_mut().chunk.code[idx].b = target as u16;
         } else {
             self.cur_mut().patch_jump(idx, target);
         }
+        Ok(())
     }
 
     /// Compile an expression returning its register without copying if it's already a local!
@@ -1540,6 +1661,16 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr_into(&mut self, expr: &Expr, dst: u16) -> Result<(), CompileError> {
+        let prev_span = self.cur().current_span;
+        if expr.span.is_valid() {
+            self.cur_mut().current_span = expr.span;
+        }
+        let res = self.compile_expr_into_inner(expr, dst);
+        self.cur_mut().current_span = prev_span;
+        res
+    }
+
+    fn compile_expr_into_inner(&mut self, expr: &Expr, dst: u16) -> Result<(), CompileError> {
         let saved = self.cur().next_reg;
         match &expr.kind {
             ExprKind::Null => {
@@ -1650,10 +1781,10 @@ impl<'a> Compiler<'a> {
                 for p in props {
                     match p {
                         ObjProp::CoverInit { span, .. } => {
-                            return Err(CompileError {
-                                message: "Invalid shorthand property initializer".into(),
-                                span: *span,
-                            });
+                            return Err(CompileError::new(
+                                "Invalid shorthand property initializer",
+                                *span,
+                            ));
                         }
                         ObjProp::KeyValue { key, shorthand, .. } if !*shorthand => {
                             let is_proto = match key {
@@ -1664,10 +1795,10 @@ impl<'a> Compiler<'a> {
                             if is_proto {
                                 proto_kv_count += 1;
                                 if proto_kv_count > 1 {
-                                    return Err(CompileError {
-                                        message: "Duplicate __proto__ fields are not allowed in object literals".into(),
-                                        span: expr.span,
-                                    });
+                                    return Err(CompileError::new(
+                                        "Duplicate __proto__ fields are not allowed in object literals",
+                                        expr.span,
+                                    ));
                                 }
                             }
                         }
@@ -1733,10 +1864,10 @@ impl<'a> Compiler<'a> {
                                 self.emit_define_prop(dst, key, v)?;
                             }
                             ObjProp::CoverInit { span, .. } => {
-                                return Err(CompileError {
-                                    message: "Invalid shorthand property initializer".into(),
-                                    span: *span,
-                                });
+                                return Err(CompileError::new(
+                                    "Invalid shorthand property initializer",
+                                    *span,
+                                ));
                             }
                             ObjProp::Method { key, func, kind } => {
                                 let ci = self.compile_function_ex(func, !func.is_generator)?;
@@ -1810,10 +1941,10 @@ impl<'a> Compiler<'a> {
                 }
                 UnaryOp::Delete => match &arg.kind {
                     ExprKind::PrivateMember { .. } => {
-                        return Err(CompileError {
-                            message: "Private fields can not be deleted".into(),
-                            span: expr.span,
-                        });
+                        return Err(CompileError::new(
+                            "Private fields can not be deleted",
+                            expr.span,
+                        ));
                     }
                     ExprKind::Member { object, prop, .. } => {
                         let o = self.compile_expr_ref(object)?;
@@ -1917,7 +2048,7 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_into(consequent, dst)?;
                 let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                 let alt_pc = self.cur().current_pc();
-                self.patch_cond_jump(jump_false, alt_pc);
+                self.patch_cond_jump(jump_false, alt_pc)?;
                 self.compile_expr_into(alternate, dst)?;
                 let end_pc = self.cur().current_pc();
                 self.cur_mut().patch_jump(jump_end, end_pc);
@@ -2195,10 +2326,10 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Invalid left-hand side expression in update".into(),
-                span: arg.span,
-            }),
+            _ => Err(CompileError::new(
+                "Invalid left-hand side expression in update",
+                arg.span,
+            )),
         }
     }
 
@@ -2353,10 +2484,10 @@ impl<'a> Compiler<'a> {
                 }
             }
             _ => {
-                return Err(CompileError {
-                    message: "Invalid left-hand side in assignment".into(),
-                    span: lhs.span,
-                });
+                return Err(CompileError::new(
+                    "Invalid left-hand side in assignment",
+                    lhs.span,
+                ));
             }
         }
         Ok(())
@@ -2400,10 +2531,7 @@ impl<'a> Compiler<'a> {
                 Ok(PreparedTarget::Index { obj_reg, idx_reg })
             }
             ExprKind::Array(_) | ExprKind::Object(_) => Ok(PreparedTarget::Nested(target)),
-            _ => Err(CompileError {
-                message: "Invalid assignment target".into(),
-                span: target.span,
-            }),
+            _ => Err(CompileError::new("Invalid assignment target", target.span)),
         }
     }
 
@@ -2607,10 +2735,10 @@ impl<'a> Compiler<'a> {
                                     Some(k)
                                 }
                                 PropKey::Private(_) => {
-                                    return Err(CompileError {
-                                        message: "Private identifier cannot be used in destructuring".into(),
-                                        span: lhs.span,
-                                    });
+                                    return Err(CompileError::new(
+                                        "Private identifier cannot be used in destructuring",
+                                        lhs.span,
+                                    ));
                                 }
                             };
                             let elem_saved = self.cur().next_reg;
@@ -2676,19 +2804,13 @@ impl<'a> Compiler<'a> {
                             self.cur_mut().free_temps_to(elem_saved);
                         }
                         ObjProp::Method { .. } => {
-                            return Err(CompileError {
-                                message: "Invalid assignment target".into(),
-                                span: lhs.span,
-                            });
+                            return Err(CompileError::new("Invalid assignment target", lhs.span));
                         }
                     }
                 }
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Invalid assignment target".into(),
-                span: lhs.span,
-            }),
+            _ => Err(CompileError::new("Invalid assignment target", lhs.span)),
         }
     }
 
@@ -2742,13 +2864,20 @@ impl<'a> Compiler<'a> {
                         self.compile_expr_into(e, base + 1 + i as u16)?;
                     }
                 }
-                self.cur_mut().emit(Instr::with_flags(
+                let call_pc = self.cur_mut().emit(Instr::with_flags(
                     Op::CallThis,
                     args.len() as u8,
                     dst,
                     callee_reg,
                     base,
                 ));
+                if let ExprKind::Member { prop, .. } = &callee.kind {
+                    self.cur_mut().chunk.call_sites.push(CallSiteInfo {
+                        call_pc: call_pc as u32,
+                        prop: *prop,
+                        prop_span: callee.span,
+                    });
+                }
                 if !null_jumps.is_empty() {
                     let j_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                     let null_pc = self.cur().current_pc();
@@ -2772,7 +2901,20 @@ impl<'a> Compiler<'a> {
                 }
                 let args_arr = self.compile_spread_args(args)?;
                 self.cur_mut().emit(Instr::new(Op::Move, dst, recv, 0));
-                self.cur_mut().emit(Instr::with_flags(Op::CallSpread, 1, dst, callee_reg, args_arr));
+                let call_pc = self.cur_mut().emit(Instr::with_flags(
+                    Op::CallSpread,
+                    1,
+                    dst,
+                    callee_reg,
+                    args_arr,
+                ));
+                if let ExprKind::Member { prop, .. } = &callee.kind {
+                    self.cur_mut().chunk.call_sites.push(CallSiteInfo {
+                        call_pc: call_pc as u32,
+                        prop: *prop,
+                        prop_span: callee.span,
+                    });
+                }
             }
             return Ok(());
         }

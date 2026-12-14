@@ -1,14 +1,20 @@
 use crate::builtins;
 use crate::gc::INITIAL_GC_THRESHOLD;
 use crate::heap::{
-    map_key_hash, ArrayHeader, GeneratorData, GeneratorState, Heap, IterKind, JsObject,
-    NativeFnPtr, ObjKind, PromiseData, PromiseState, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN,
-    FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, MAX_DENSE_ARRAY_LEN, NO_EXTRA,
+    map_key_hash, ArrayHeader, ErrorData, GeneratorData, GeneratorState, Heap, IterKind, JsObject,
+    NativeFnPtr, ObjKind, PromiseData, PromiseState, RawStackFrame, UpvalueState, FLAG_ARGUMENTS,
+    FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, MAX_DENSE_ARRAY_LEN,
+    NO_EXTRA,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
 use kodra_ast::{atoms, Atom, Interner};
 use kodra_bytecode::{CompiledProgram, Constant, Instr, Op, PicEntry, PropIc, PIC_MAX};
+use kodra_diag::codes;
+use kodra_diag::{
+    JitStats, JitTier, JitTraceOutcome, OffsetMap, OutputEvent, Phase, SourceKind, SourceSpan,
+    SourceTable, TraceBuffer,
+};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -17,15 +23,104 @@ use std::time::Instant;
 /// Arguments: `(vm_ptr, this_bits, args_ptr, argc) -> result_bits` (or `JIT_EXCEPTION_BITS`).
 pub type JitFn = extern "C" fn(*mut Vm, u64, *const u64, u32) -> u64;
 
+/// Detailed result returned by a JIT compiler backend for observability (`VmStats` / `--trace-jit`).
+#[derive(Debug, Clone)]
+pub enum JitCompileOutcome {
+    Compiled { func: JitFn, tier: JitTier },
+    Ineligible(&'static str),
+    Failed(String),
+}
+
 /// Pluggable JIT compiler backend (implemented by `kodra-jit`).
 pub trait JitBackend {
     fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn>;
+
+    fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        match self.compile_chunk(vm, chunk_idx) {
+            Some(func) => JitCompileOutcome::Compiled {
+                func,
+                tier: JitTier::BoxedFast,
+            },
+            None => JitCompileOutcome::Ineligible("ineligible"),
+        }
+    }
+}
+
+/// Sentinel PC indicating that a frame's exact bytecode PC was not recorded (e.g. optimized JIT).
+pub const PC_UNKNOWN: u32 = u32::MAX;
+pub const FRAME_JIT: u32 = 1 << 0;
+pub const FRAME_CONSTRUCT: u32 = 1 << 1;
+pub const FRAME_NATIVE: u32 = 1 << 2;
+
+/// Compact 24-byte active call frame (GC roots `closure_obj` & `this_val`, tracks `chunk_idx` & `pc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CallFrame {
+    pub this_val: Value,
+    pub closure_obj: u32,
+    pub chunk_idx: u32,
+    pub pc: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CallFrame>() == 24);
+
+/// Named source descriptor passed to [`Vm::eval_with_source`].
+#[derive(Debug, Clone)]
+pub struct EvalSource<'a> {
+    pub filename: &'a str,
+    pub executable: &'a str,
+    /// Original source text shown in diagnostic snippets (if `None`, uses `executable`).
+    pub original: Option<&'a str>,
+    pub kind: SourceKind,
+    pub offset_map: Option<OffsetMap>,
+}
+
+impl<'a> EvalSource<'a> {
+    pub fn js(filename: &'a str, src: &'a str) -> Self {
+        Self {
+            filename,
+            executable: src,
+            original: None,
+            kind: SourceKind::Js,
+            offset_map: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RuntimeError {
     pub message: String,
     pub thrown: Value,
+    pub kind: String,
+    pub phase: Phase,
+    pub code: Option<&'static str>,
+    pub primary: Option<SourceSpan>,
+    pub secondary_labels: Vec<(SourceSpan, String)>,
+    pub hint: Option<String>,
+    pub suggestion_replacement: Option<String>,
+    pub frames: Vec<RawStackFrame>,
+    pub frames_truncated: bool,
+    pub omitted_frames: u32,
+}
+
+impl RuntimeError {
+    pub fn simple(message: String, thrown: Value) -> Self {
+        Self {
+            message,
+            thrown,
+            kind: "Error".to_owned(),
+            phase: Phase::Runtime,
+            code: None,
+            primary: None,
+            secondary_labels: Vec::new(),
+            hint: None,
+            suggestion_replacement: None,
+            frames: Vec::new(),
+            frames_truncated: false,
+            omitted_frames: 0,
+        }
+    }
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -126,7 +221,7 @@ pub struct Vm {
 
     // Arena GC threshold & exact root stacks for active Rust frames
     pub gc_threshold: usize,
-    pub(crate) active_frames: Vec<(u32, Value)>,
+    pub(crate) active_frames: Vec<CallFrame>,
     pub(crate) temp_roots: Vec<Value>,
     pub(crate) active_microtask_promises: Vec<u32>,
     pub(crate) native_depth: usize,
@@ -144,6 +239,29 @@ pub struct Vm {
 
     // ES Module graph state (loader, cache, import.meta, active module stack)
     pub module_state: crate::modules::ModuleState,
+
+    // Diagnostics, source registry, observability, and output routing (Pillar 1 v0.4)
+    pub sources: SourceTable,
+    pub max_stack_frames: usize,
+    pub separate_stderr: bool,
+    pub stderr_lines: Vec<String>,
+    pub record_output_events: bool,
+    pub max_output_bytes: usize,
+    pub output_events: Vec<OutputEvent>,
+    pub output_bytes_recorded: usize,
+    pub output_truncated: bool,
+    pub fail_on_pending_await: bool,
+    pub unsettled_awaits: usize,
+    pub jit_stats: JitStats,
+    pub trace_jit: bool,
+    pub trace_jit_stderr: bool,
+    pub jit_trace: TraceBuffer,
+    pub gc_total_pause_us: u64,
+    pub gc_max_pause_us: u64,
+    pub microtasks_drained: u64,
+    pub(crate) last_throw_frames: Vec<RawStackFrame>,
+    pub(crate) last_throw_truncated: bool,
+    pub(crate) last_throw_omitted: u32,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -216,6 +334,27 @@ impl Vm {
             orig_set_iter: None,
             orig_iter_proto_iter: None,
             module_state: crate::modules::ModuleState::default(),
+            sources: SourceTable::new(),
+            max_stack_frames: 64,
+            separate_stderr: false,
+            stderr_lines: Vec::new(),
+            record_output_events: false,
+            max_output_bytes: 16 * 1024 * 1024,
+            output_events: Vec::new(),
+            output_bytes_recorded: 0,
+            output_truncated: false,
+            fail_on_pending_await: false,
+            unsettled_awaits: 0,
+            jit_stats: JitStats::default(),
+            trace_jit: false,
+            trace_jit_stderr: false,
+            jit_trace: TraceBuffer::default(),
+            gc_total_pause_us: 0,
+            gc_max_pause_us: 0,
+            microtasks_drained: 0,
+            last_throw_frames: Vec::new(),
+            last_throw_truncated: false,
+            last_throw_omitted: 0,
         };
         builtins::install_builtins(&mut vm);
         vm.hydrate_builtin_protos();
@@ -625,24 +764,103 @@ impl Vm {
         ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
-    /// Parse, compile, and execute a JavaScript source string.
+    /// Parse, compile, and execute a JavaScript source string (registered as `<eval>`).
     pub fn eval(&mut self, src: &str) -> Result<Value, RuntimeError> {
-        let ast = match kodra_parser::parse(src, &mut self.interner) {
+        self.eval_with_source(EvalSource {
+            filename: "<eval>",
+            executable: src,
+            original: None,
+            kind: SourceKind::Eval,
+            offset_map: None,
+        })
+    }
+
+    /// Parse, compile, and execute a named script (supporting original `.ts` source & optional `OffsetMap`).
+    pub fn eval_with_source(&mut self, src: EvalSource<'_>) -> Result<Value, RuntimeError> {
+        let orig_str = src.original.unwrap_or(src.executable);
+        let source_id = self.sources.register(
+            src.filename.to_owned(),
+            orig_str.to_owned(),
+            src.kind,
+            src.offset_map,
+        );
+        let ast = match kodra_parser::parse(src.executable, &mut self.interner) {
             Ok(ast) => ast,
             Err(e) => {
-                let msg = e.to_string();
-                let thrown = self.throw_syntax_error(msg.clone());
-                return Err(RuntimeError { message: msg, thrown });
+                let primary = if e.span.is_valid() {
+                    Some(SourceSpan::new(source_id, e.span))
+                } else {
+                    None
+                };
+                let mut secondary = Vec::new();
+                if let Some((sp, lbl)) = e.secondary_span {
+                    if sp.is_valid() {
+                        secondary.push((SourceSpan::new(source_id, sp), lbl));
+                    }
+                }
+                let msg = e.message.clone();
+                let thrown = self.alloc_rich_error(
+                    "SyntaxError",
+                    msg.clone(),
+                    Some(e.code),
+                    e.hint.clone(),
+                    None,
+                    primary,
+                );
+                return Err(RuntimeError {
+                    message: format!("SyntaxError: {msg}"),
+                    thrown,
+                    kind: "SyntaxError".to_owned(),
+                    phase: if e.code == codes::E1000_LEX_ERROR {
+                        Phase::Lexer
+                    } else {
+                        Phase::Parser
+                    },
+                    code: Some(e.code),
+                    primary,
+                    secondary_labels: secondary,
+                    hint: e.hint,
+                    suggestion_replacement: None,
+                    frames: Vec::new(),
+                    frames_truncated: false,
+                    omitted_frames: 0,
+                });
             }
         };
-        let compiled = match kodra_bytecode::compile(&ast, &mut self.interner) {
+        let mut compiled = match kodra_bytecode::compile(&ast, &mut self.interner) {
             Ok(c) => c,
             Err(e) => {
-                let msg = e.to_string();
-                let thrown = self.throw_syntax_error(msg.clone());
-                return Err(RuntimeError { message: msg, thrown });
+                let primary = if e.span.is_valid() {
+                    Some(SourceSpan::new(source_id, e.span))
+                } else {
+                    None
+                };
+                let msg = e.message.clone();
+                let thrown = self.alloc_rich_error(
+                    "SyntaxError",
+                    msg.clone(),
+                    Some(e.code),
+                    e.hint.clone(),
+                    None,
+                    primary,
+                );
+                return Err(RuntimeError {
+                    message: format!("SyntaxError: {msg}"),
+                    thrown,
+                    kind: "SyntaxError".to_owned(),
+                    phase: Phase::Compile,
+                    code: Some(e.code),
+                    primary,
+                    secondary_labels: Vec::new(),
+                    hint: e.hint,
+                    suggestion_replacement: None,
+                    frames: Vec::new(),
+                    frames_truncated: false,
+                    omitted_frames: 0,
+                });
             }
         };
+        compiled.set_source_id(source_id);
         self.run_program(compiled)
     }
 
@@ -666,6 +884,9 @@ impl Vm {
         self.jit_attempted.resize(self.program.chunks.len(), false);
 
         let _ = added;
+        self.last_throw_frames.clear();
+        self.last_throw_truncated = false;
+        self.last_throw_omitted = 0;
         let script_closure = self.heap.alloc_closure(base_chunk as u32, Vec::new());
         let this_val = Value::from_obj_id(self.global_obj);
         let res = self.call_closure(script_closure, this_val, &[]);
@@ -676,14 +897,109 @@ impl Vm {
         self.temp_roots.push(res_val);
         self.drain_microtasks();
         self.temp_roots.pop();
-        res.map_err(|thrown| {
-            let msg = self.format_exception(thrown);
-            RuntimeError { message: msg, thrown }
-        })
+        res.map_err(|thrown| self.runtime_error_from_thrown(thrown, Phase::Runtime))
+    }
+
+    /// Build a rich [`RuntimeError`] from any thrown JS `Value` (preserving immutable ErrorData
+    /// stack/code/hint/span when `thrown` is an `Error`, or using `last_throw_frames` for primitives).
+    pub fn runtime_error_from_thrown(&mut self, thrown: Value, default_phase: Phase) -> RuntimeError {
+        let formatted = self.format_exception(thrown);
+        if let Some(oid) = thrown.as_obj_id() {
+            let obj = self.heap.objects[oid as usize];
+            if obj.kind == ObjKind::Error {
+                let ed = self.heap.errors[obj.extra as usize].clone();
+                let kind = if ed.name.is_empty() {
+                    "Error".to_owned()
+                } else {
+                    ed.name.to_string()
+                };
+                let phase = match ed.code {
+                    Some(c) if c.starts_with("KODRA_E1") => Phase::Parser,
+                    Some(c) if c.starts_with("KODRA_E2") => Phase::TypeScript,
+                    Some(c) if c.starts_with("KODRA_E4") => Phase::Module,
+                    Some(c) if c.starts_with("KODRA_E5") => Phase::Compile,
+                    _ => default_phase,
+                };
+                return RuntimeError {
+                    message: formatted,
+                    thrown,
+                    kind,
+                    phase,
+                    code: ed.code,
+                    primary: ed.explicit_span,
+                    secondary_labels: Vec::new(),
+                    hint: ed.hint.map(|h| h.into_string()),
+                    suggestion_replacement: ed.suggestion_replacement.map(|s| s.into_string()),
+                    frames: ed.frames,
+                    frames_truncated: ed.frames_truncated,
+                    omitted_frames: ed.omitted_frames,
+                };
+            }
+        }
+        RuntimeError {
+            message: formatted,
+            thrown,
+            kind: "Error".to_owned(),
+            phase: default_phase,
+            code: Some(codes::E3007_UNCAUGHT_ERROR),
+            primary: None,
+            secondary_labels: Vec::new(),
+            hint: None,
+            suggestion_replacement: None,
+            frames: self.last_throw_frames.clone(),
+            frames_truncated: self.last_throw_truncated,
+            omitted_frames: self.last_throw_omitted,
+        }
+    }
+
+    /// Centralized error allocator attaching an immutable creation stack & rich metadata.
+    pub fn alloc_rich_error(
+        &mut self,
+        name: &str,
+        message: String,
+        code: Option<&'static str>,
+        hint: Option<String>,
+        suggestion_replacement: Option<String>,
+        explicit_span: Option<SourceSpan>,
+    ) -> Value {
+        let (frames, frames_truncated, omitted_frames) = self.capture_raw_stack();
+        let resolved_code = code.or_else(|| Some(crate::diag::default_runtime_code(name, &message)));
+        let data = ErrorData {
+            name: name.into(),
+            message: message.into_boxed_str(),
+            frames,
+            frames_truncated,
+            omitted_frames,
+            code: resolved_code,
+            hint: hint.map(String::into_boxed_str),
+            suggestion_replacement: suggestion_replacement.map(String::into_boxed_str),
+            explicit_span,
+        };
+        let id = self.heap.alloc_error_with_data(data, true);
+        Value::from_obj_id(id)
     }
 
     pub fn format_exception(&mut self, thrown: Value) -> String {
         if let Some(oid) = thrown.as_obj_id() {
+            if self.heap.objects[oid as usize].kind == ObjKind::Error {
+                let ed = &self.heap.errors[self.heap.objects[oid as usize].extra as usize];
+                let name = self
+                    .heap
+                    .get_prop_chain(oid, atoms::NAME)
+                    .and_then(|(v, _, _)| v.as_str_id())
+                    .map(|sid| self.heap.str_ref(sid).to_owned())
+                    .unwrap_or_else(|| ed.name.to_string());
+                let msg = self
+                    .heap
+                    .get_prop_chain(oid, atoms::MESSAGE)
+                    .and_then(|(v, _, _)| v.as_str_id())
+                    .map(|sid| self.heap.str_ref(sid).to_owned())
+                    .unwrap_or_else(|| ed.message.to_string());
+                if msg.is_empty() {
+                    return name;
+                }
+                return format!("{name}: {msg}");
+            }
             let name = self
                 .heap
                 .get_prop_chain(oid, atoms::NAME)
@@ -704,38 +1020,50 @@ impl Vm {
 
     #[inline]
     pub fn throw_type_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("TypeError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        self.alloc_rich_error("TypeError", m, Some(codes::E3002_TYPE_ERROR), None, None, None)
     }
 
     #[inline]
     pub fn throw_reference_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("ReferenceError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        self.alloc_rich_error(
+            "ReferenceError",
+            m,
+            Some(codes::E3001_REFERENCE_ERROR),
+            None,
+            None,
+            None,
+        )
     }
 
     #[inline]
     pub fn throw_range_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("RangeError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        let code = if m.contains("Maximum call stack") {
+            codes::E3008_STACK_OVERFLOW
+        } else {
+            codes::E3003_RANGE_ERROR
+        };
+        self.alloc_rich_error("RangeError", m, Some(code), None, None, None)
     }
 
     #[inline]
     pub fn throw_syntax_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("SyntaxError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        self.alloc_rich_error("SyntaxError", m, Some(codes::E3004_SYNTAX_ERROR), None, None, None)
     }
 
     #[inline]
     pub fn throw_uri_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("URIError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        self.alloc_rich_error("URIError", m, Some(codes::E3005_URI_ERROR), None, None, None)
     }
 
     #[inline]
     pub fn throw_eval_error(&mut self, msg: impl Into<String>) -> Value {
-        let id = self.heap.alloc_error("EvalError", msg.into());
-        Value::from_obj_id(id)
+        let m = msg.into();
+        self.alloc_rich_error("EvalError", m, Some(codes::E3006_EVAL_ERROR), None, None, None)
     }
 
     /// Canonical internal property key atom for a JS `Symbol` (`"\x01sym:{sym_id}"`).
@@ -1226,21 +1554,44 @@ impl Vm {
     }
 
     /// Resolve a property read with inline cache update.
+    #[inline]
+    pub fn set_top_frame_pc(&mut self, op_pc: u32) {
+        if let Some(frame) = self.active_frames.last_mut() {
+            frame.pc = op_pc;
+        }
+    }
+
     pub fn get_prop_ic(&mut self, obj_val: Value, chunk_idx: usize, ic_idx: usize) -> Result<Value, Value> {
+        self.get_prop_ic_at(obj_val, chunk_idx, ic_idx, PC_UNKNOWN)
+    }
+
+    pub(crate) fn get_prop_ic_at(
+        &mut self,
+        obj_val: Value,
+        chunk_idx: usize,
+        ic_idx: usize,
+        op_pc: u32,
+    ) -> Result<Value, Value> {
         let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
         if let Some(oid) = obj_val.as_obj_id() {
             let obj_kind = self.heap.objects[oid as usize].kind;
             if obj_kind == ObjKind::Proxy {
+                if op_pc != PC_UNKNOWN {
+                    self.set_top_frame_pc(op_pc);
+                }
                 let ks = self.interner.resolve(atom).to_owned();
                 let key_val = Value::from_str_id(self.heap.alloc_str(&ks));
                 return crate::proxy_reflect::proxy_get(self, oid, key_val, obj_val);
             }
             if obj_kind == ObjKind::ModuleNamespace {
+                if op_pc != PC_UNKNOWN {
+                    self.set_top_frame_pc(op_pc);
+                }
                 return crate::modules::module_ns_get(self, oid, atom);
             }
             let ic = self.program.chunks[chunk_idx].prop_ics[ic_idx];
             let obj_shape = self.heap.objects[oid as usize].shape;
-            // Monomorphic own-property IC HIT!
+            // Monomorphic own-property IC HIT! (ZERO touch to active_frames!)
             if ic.state == 1 && ic.shape_id == obj_shape {
                 return Ok(self.heap.get_slot(oid, ic.slot));
             }
@@ -1281,9 +1632,12 @@ impl Vm {
                     return Ok(Value::from_int(self.heap.sets[obj.extra as usize].live_count as i32));
                 }
             }
-            // Check getter accessor
+            // Check getter accessor (slow path -> set exact op_pc before invoking JS!)
             if let Some(acc) = self.find_accessor(oid, atom) {
                 if let Some(getter) = acc.getter {
+                    if op_pc != PC_UNKNOWN {
+                        self.set_top_frame_pc(op_pc);
+                    }
                     return self.call_value(getter, obj_val, &[]);
                 }
                 return Ok(Value::UNDEFINED);
@@ -1356,6 +1710,9 @@ impl Vm {
             return Ok(Value::UNDEFINED);
         }
         // Primitive property lookup (String.prototype, Number.prototype, etc.)
+        if op_pc != PC_UNKNOWN && obj_val.is_nullish() {
+            self.set_top_frame_pc(op_pc);
+        }
         self.get_prim_prop(obj_val, atom)
     }
 
@@ -1480,11 +1837,39 @@ impl Vm {
     }
 
     pub fn set_prop_ic(&mut self, obj_val: Value, val: Value, chunk_idx: usize, ic_idx: usize) -> Result<(), Value> {
+        self.set_prop_ic_at(obj_val, val, chunk_idx, ic_idx, PC_UNKNOWN)
+    }
+
+    pub(crate) fn set_prop_ic_at(
+        &mut self,
+        obj_val: Value,
+        val: Value,
+        chunk_idx: usize,
+        ic_idx: usize,
+        op_pc: u32,
+    ) -> Result<(), Value> {
         let Some(oid) = obj_val.as_obj_id() else {
-            return Err(self.throw_type_error("Cannot set property on non-object"));
+            if op_pc != PC_UNKNOWN {
+                self.set_top_frame_pc(op_pc);
+            }
+            let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
+            let prop_name = self.interner.resolve(atom).to_owned();
+            let target_desc = if obj_val.is_null() {
+                "null"
+            } else if obj_val.is_undefined() {
+                "undefined"
+            } else {
+                "non-object"
+            };
+            return Err(self.throw_type_error(format!(
+                "Cannot set properties of {target_desc} (setting '{prop_name}')"
+            )));
         };
         let obj_kind = self.heap.objects[oid as usize].kind;
         if obj_kind == ObjKind::Proxy {
+            if op_pc != PC_UNKNOWN {
+                self.set_top_frame_pc(op_pc);
+            }
             let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
             let ks = self.interner.resolve(atom).to_owned();
             let key_val = Value::from_str_id(self.heap.alloc_str(&ks));
@@ -1492,6 +1877,9 @@ impl Vm {
             return Ok(());
         }
         if obj_kind == ObjKind::ModuleNamespace {
+            if op_pc != PC_UNKNOWN {
+                self.set_top_frame_pc(op_pc);
+            }
             return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
         }
         let obj_flags = self.heap.objects[oid as usize].flags;
@@ -1501,7 +1889,7 @@ impl Vm {
         let obj_shape = self.heap.objects[oid as usize].shape;
 
         if !is_restricted {
-            // Monomorphic overwrite IC HIT!
+            // Monomorphic overwrite IC HIT! (ZERO touch to active_frames!)
             if ic.state == 1 && ic.shape_id == obj_shape {
                 self.heap.set_slot(oid, ic.slot, val);
                 self.note_proto_mutation(oid);
@@ -1535,6 +1923,9 @@ impl Vm {
         // Check setter accessor
         if let Some(acc) = self.find_accessor(oid, atom) {
             if let Some(setter) = acc.setter {
+                if op_pc != PC_UNKNOWN {
+                    self.set_top_frame_pc(op_pc);
+                }
                 self.call_value(setter, obj_val, &[val])?;
                 return Ok(());
             }
@@ -2125,7 +2516,7 @@ impl Vm {
                 let shape = self.heap.shapes.root_for_proto(proto);
                 let instance = self.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
                 let inst_val = Value::from_obj_id(instance);
-                let ret = self.call_closure(oid, inst_val, args)?;
+                let ret = self.call_closure_with_flags(oid, inst_val, args, FRAME_CONSTRUCT)?;
                 if ret.is_obj() {
                     Ok(ret)
                 } else {
@@ -2137,8 +2528,50 @@ impl Vm {
         }
     }
 
+    /// Deoptimization trampoline entry called by `kodra-jit`: temporarily replaces the top
+    /// `FRAME_JIT` frame for `chunk_idx` so interpreter fallback never produces duplicate frames,
+    /// records `jit_deopts` stats & optional trace events, and runs the closure cleanly.
+    pub fn deopt_run_closure(
+        &mut self,
+        closure_obj: u32,
+        chunk_idx: usize,
+        this_val: Value,
+        args: &[Value],
+        reason: &'static str,
+    ) -> Result<Value, Value> {
+        self.jit_stats.jit_deopts += 1;
+        if self.trace_jit || self.trace_jit_stderr {
+            let ev = self.make_jit_trace_event(chunk_idx, 0, JitTraceOutcome::Deopt(reason));
+            self.record_jit_trace(ev);
+        }
+        let popped = if self
+            .active_frames
+            .last()
+            .is_some_and(|f| (f.flags & FRAME_JIT) != 0 && f.chunk_idx as usize == chunk_idx)
+        {
+            self.active_frames.pop()
+        } else {
+            None
+        };
+        let res = self.call_closure(closure_obj, this_val, args);
+        if let Some(frame) = popped {
+            self.active_frames.push(frame);
+        }
+        res
+    }
+
     /// Invoke a JS closure, automatically using Cranelift JIT if hot & eligible!
     pub fn call_closure(&mut self, closure_obj: u32, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+        self.call_closure_with_flags(closure_obj, this_val, args, 0)
+    }
+
+    fn call_closure_with_flags(
+        &mut self,
+        closure_obj: u32,
+        this_val: Value,
+        args: &[Value],
+        frame_flags: u32,
+    ) -> Result<Value, Value> {
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
@@ -2148,7 +2581,7 @@ impl Vm {
         // Fast Cranelift JIT dispatch (for closure-free functions)
         if self.jit_enabled && self.heap.closures[cid].upvalues.is_empty() {
             if let Some(jit_fn) = self.jit_entries[chunk_idx] {
-                return self.invoke_jit(jit_fn, this_val, args);
+                return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
             }
             let hc = {
                 let ch = &mut self.program.chunks[chunk_idx];
@@ -2166,29 +2599,101 @@ impl Vm {
                 self.jit_threshold
             };
             if hc >= effective_threshold && !self.jit_attempted[chunk_idx] {
-                self.jit_attempted[chunk_idx] = true;
-                if let Some(mut backend) = self.jit.take() {
-                    let compiled = backend.compile_chunk(self, chunk_idx);
-                    self.jit = Some(backend);
-                    if let Some(jit_fn) = compiled {
-                        self.jit_entries[chunk_idx] = Some(jit_fn);
-                        return self.invoke_jit(jit_fn, this_val, args);
-                    }
+                if let Some(jit_fn) = self.try_compile_jit_cold(chunk_idx) {
+                    return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
                 }
             }
         }
 
-        self.run_interpreter(closure_obj, chunk_idx, this_val, args)
+        self.run_interpreter(closure_obj, chunk_idx, this_val, args, frame_flags)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_compile_jit_cold(&mut self, chunk_idx: usize) -> Option<JitFn> {
+        self.jit_attempted[chunk_idx] = true;
+        let mut backend = self.jit.take()?;
+        self.jit_stats.compile_attempts += 1;
+        let t0 = Instant::now();
+        let outcome = backend.compile_chunk_detailed(self, chunk_idx);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.jit_stats.compile_time_us += elapsed_us;
+        self.jit = Some(backend);
+        match outcome {
+            JitCompileOutcome::Compiled { func: jit_fn, tier } => {
+                self.jit_stats.compiled_chunks += 1;
+                match tier {
+                    JitTier::PureI32 => self.jit_stats.pure_i32_chunks += 1,
+                    JitTier::SpecLoop => self.jit_stats.spec_loop_chunks += 1,
+                    JitTier::BoxedOpt => self.jit_stats.boxed_opt_chunks += 1,
+                    JitTier::BoxedFast => self.jit_stats.boxed_fast_chunks += 1,
+                }
+                if self.trace_jit || self.trace_jit_stderr {
+                    let ev = self.make_jit_trace_event(
+                        chunk_idx,
+                        elapsed_us,
+                        JitTraceOutcome::Compiled(tier),
+                    );
+                    self.record_jit_trace(ev);
+                }
+                self.jit_entries[chunk_idx] = Some(jit_fn);
+                Some(jit_fn)
+            }
+            JitCompileOutcome::Ineligible(reason) => {
+                self.jit_stats.rejected_chunks += 1;
+                if self.trace_jit || self.trace_jit_stderr {
+                    let ev = self.make_jit_trace_event(
+                        chunk_idx,
+                        elapsed_us,
+                        JitTraceOutcome::Ineligible(reason),
+                    );
+                    self.record_jit_trace(ev);
+                }
+                None
+            }
+            JitCompileOutcome::Failed(msg) => {
+                self.jit_stats.compilation_failures += 1;
+                if self.trace_jit || self.trace_jit_stderr {
+                    let ev = self.make_jit_trace_event(
+                        chunk_idx,
+                        elapsed_us,
+                        JitTraceOutcome::Failed(msg),
+                    );
+                    self.record_jit_trace(ev);
+                }
+                None
+            }
+        }
     }
 
     #[inline]
-    fn invoke_jit(&mut self, jit_fn: JitFn, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    fn invoke_jit(
+        &mut self,
+        jit_fn: JitFn,
+        closure_obj: u32,
+        chunk_idx: usize,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        const MAX_REENTRANT_JIT_DEPTH: usize = 1536;
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+            return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
         self.call_depth += 1;
         self.jit_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: PC_UNKNOWN,
+            flags: FRAME_JIT,
+        });
         self.pending_exception_bits = 0;
         self.sync_jit_ptrs();
         let raw_args_ptr = args.as_ptr() as *const u64;
         let ret_bits = jit_fn(self as *mut Vm, this_val.bits(), raw_args_ptr, args.len() as u32);
+        self.active_frames.pop();
         self.jit_depth -= 1;
         self.call_depth -= 1;
         if ret_bits == JIT_EXCEPTION_BITS {
@@ -2229,6 +2734,7 @@ impl Vm {
         chunk_idx: usize,
         this_val: Value,
         args: &[Value],
+        frame_flags: u32,
     ) -> Result<Value, Value> {
         self.call_depth += 1;
         let base = self.reg_top;
@@ -2261,17 +2767,29 @@ impl Vm {
             self.regs[base + param_count] = Value::from_obj_id(rest_arr);
         }
 
-        self.active_frames.push((closure_obj, this_val));
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: 0,
+            flags: frame_flags,
+        });
         let root_mark = self.temp_roots.len();
         if args.len() > param_count {
             self.temp_roots.extend_from_slice(&args[param_count..]);
         }
+        // Root saved pending finally error/return across nested calls (prevents GC sweep during finally!).
+        let prev_p_err = self.pending_finally_err.take();
+        let prev_p_ret = self.pending_finally_ret.take();
+        if let Some(v) = prev_p_err {
+            self.temp_roots.push(v);
+        }
+        if let Some(v) = prev_p_ret {
+            self.temp_roots.push(v);
+        }
         if self.heap.alloc_since_gc >= self.gc_threshold {
             self.maybe_collect_garbage_cold();
         }
-
-        let prev_p_err = self.pending_finally_err.take();
-        let prev_p_ret = self.pending_finally_ret.take();
         let handler_mark = self.handlers.len();
         let res = self.exec_loop(
             closure_obj,
@@ -2352,6 +2870,7 @@ impl Vm {
         initial_arguments: Option<u32>,
     ) -> Result<ExecOutcome, Value> {
         let mut pc: usize = start_pc;
+        let frame_idx = self.active_frames.len() - 1;
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let mut cached_arguments: Option<u32> = initial_arguments;
 
@@ -2466,8 +2985,20 @@ impl Vm {
                     } else if let Some((v, _, _)) = self.heap.get_prop_chain(self.global_obj, atom) {
                         self.regs[base + ins.dst as usize] = v;
                     } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         let name = self.interner.resolve(atom).to_owned();
-                        let err = self.throw_reference_error(format!("{name} is not defined"));
+                        let (hint, rep) = match self.suggest_reference_error(&name) {
+                            Some((h, r)) => (Some(h), Some(r)),
+                            None => (None, None),
+                        };
+                        let err = self.alloc_rich_error(
+                            "ReferenceError",
+                            format!("{name} is not defined"),
+                            Some(codes::E3001_REFERENCE_ERROR),
+                            hint,
+                            rep,
+                            None,
+                        );
                         try_or_throw!(Err(err));
                     }
                 }
@@ -2508,38 +3039,109 @@ impl Vm {
                 Op::Add => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = try_or_throw!(self.try_add_values(a, b));
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        self.regs[base + ins.dst as usize] = match ai.checked_add(bi) {
+                            Some(sum) => Value::from_int(sum),
+                            None => Value::from_f64((ai as f64) + (bi as f64)),
+                        };
+                    } else if a.is_number() && b.is_number() {
+                        self.regs[base + ins.dst as usize] =
+                            Value::from_f64(a.as_number().unwrap() + b.as_number().unwrap());
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        self.regs[base + ins.dst as usize] = try_or_throw!(self.try_add_values(a, b));
+                    }
                 }
                 Op::Sub => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = try_or_throw!(self.try_sub_values(a, b));
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        self.regs[base + ins.dst as usize] = match ai.checked_sub(bi) {
+                            Some(d) => Value::from_int(d),
+                            None => Value::from_f64((ai as f64) - (bi as f64)),
+                        };
+                    } else if a.is_number() && b.is_number() {
+                        self.regs[base + ins.dst as usize] =
+                            Value::from_f64(a.as_number().unwrap() - b.as_number().unwrap());
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        self.regs[base + ins.dst as usize] = try_or_throw!(self.try_sub_values(a, b));
+                    }
                 }
                 Op::Mul => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = try_or_throw!(self.try_mul_values(a, b));
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        self.regs[base + ins.dst as usize] =
+                            if !(ai == 0 && bi < 0) && !(bi == 0 && ai < 0) {
+                                match ai.checked_mul(bi) {
+                                    Some(p) => Value::from_int(p),
+                                    None => Value::from_f64((ai as f64) * (bi as f64)),
+                                }
+                            } else {
+                                Value::from_f64((ai as f64) * (bi as f64))
+                            };
+                    } else if a.is_number() && b.is_number() {
+                        self.regs[base + ins.dst as usize] =
+                            Value::from_f64(a.as_number().unwrap() * b.as_number().unwrap());
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        self.regs[base + ins.dst as usize] = try_or_throw!(self.try_mul_values(a, b));
+                    }
                 }
                 Op::Div => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = try_or_throw!(self.try_div_values(a, b));
+                    if a.is_number() && b.is_number() {
+                        self.regs[base + ins.dst as usize] =
+                            Value::from_f64(a.as_number().unwrap() / b.as_number().unwrap());
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        self.regs[base + ins.dst as usize] = try_or_throw!(self.try_div_values(a, b));
+                    }
                 }
                 Op::Mod => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = try_or_throw!(self.try_mod_values(a, b));
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        self.regs[base + ins.dst as usize] =
+                            if bi != 0 && !(ai == i32::MIN && bi == -1) && !(ai < 0 && ai % bi == 0) {
+                                Value::from_int(ai % bi)
+                            } else {
+                                Value::from_f64((ai as f64) % (bi as f64))
+                            };
+                    } else if a.is_number() && b.is_number() {
+                        self.regs[base + ins.dst as usize] =
+                            Value::from_f64(a.as_number().unwrap() % b.as_number().unwrap());
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        self.regs[base + ins.dst as usize] = try_or_throw!(self.try_mod_values(a, b));
+                    }
                 }
                 Op::Pow => {
                     let av = self.regs[base + ins.a as usize];
                     let bv = self.regs[base + ins.b as usize];
-                    if av.is_bigint() || bv.is_bigint() {
+                    if av.is_number() && bv.is_number() {
                         self.regs[base + ins.dst as usize] =
-                            try_or_throw!(crate::bigint::bigint_pow(self, av, bv));
+                            Value::from_f64(av.as_number().unwrap().powf(bv.as_number().unwrap()));
                     } else {
-                        let a = try_or_throw!(self.try_to_number(av));
-                        let b = try_or_throw!(self.try_to_number(bv));
-                        self.regs[base + ins.dst as usize] = Value::from_f64(a.powf(b));
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        if av.is_bigint() || bv.is_bigint() {
+                            self.regs[base + ins.dst as usize] =
+                                try_or_throw!(crate::bigint::bigint_pow(self, av, bv));
+                        } else {
+                            let a = try_or_throw!(self.try_to_number(av));
+                            let b = try_or_throw!(self.try_to_number(bv));
+                            self.regs[base + ins.dst as usize] = Value::from_f64(a.powf(b));
+                        }
                     }
                 }
                 Op::AddIntImm => {
@@ -2552,6 +3154,7 @@ impl Vm {
                         };
                         self.regs[base + ins.dst as usize] = res;
                     } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         self.regs[base + ins.dst as usize] =
                             try_or_throw!(self.try_add_values(a, Value::from_int(imm)));
                     }
@@ -2566,8 +3169,12 @@ impl Vm {
                             None => Value::from_f64((i as f64) + 1.0),
                         };
                     } else if v.is_bigint() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         self.regs[r] = try_or_throw!(crate::bigint::bigint_inc(self, v));
                     } else {
+                        if !v.is_number() {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        }
                         let n = try_or_throw!(self.try_to_number(v));
                         self.regs[r] = Value::from_f64(n + 1.0);
                     }
@@ -2582,8 +3189,12 @@ impl Vm {
                             None => Value::from_f64((i as f64) - 1.0),
                         };
                     } else if v.is_bigint() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         self.regs[r] = try_or_throw!(crate::bigint::bigint_dec(self, v));
                     } else {
+                        if !v.is_number() {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        }
                         let n = try_or_throw!(self.try_to_number(v));
                         self.regs[r] = Value::from_f64(n - 1.0);
                     }
@@ -2686,6 +3297,9 @@ impl Vm {
                 }
                 Op::ToNumber => {
                     let v = self.regs[base + ins.a as usize];
+                    if !v.is_number() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                    }
                     let n = try_or_throw!(self.try_to_number(v));
                     self.regs[base + ins.dst as usize] = Value::from_number(n);
                 }
@@ -2755,6 +3369,7 @@ impl Vm {
                     let key_val = self.regs[base + ins.a as usize];
                     let obj_val = self.regs[base + ins.b as usize];
                     let Some(oid) = obj_val.as_obj_id() else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         let err = self.throw_type_error("Cannot use 'in' operator on non-object");
                         if let Some(next_pc) = self.unwind_local(err) {
                             pc = next_pc;
@@ -2763,6 +3378,7 @@ impl Vm {
                         return Err(err);
                     };
                     let found = if self.heap.objects[oid as usize].kind == ObjKind::Proxy {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         try_or_throw!(crate::proxy_reflect::proxy_has(self, oid, key_val))
                     } else if let Some(sym_id) = key_val.as_sym_id() {
                         let atom = self.symbol_key_atom(sym_id);
@@ -2792,6 +3408,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_bool(found);
                 }
                 Op::Instanceof => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let lhs = self.regs[base + ins.a as usize];
                     let rhs = self.regs[base + ins.b as usize];
                     let res = try_or_throw!(self.eval_instanceof(lhs, rhs));
@@ -2912,6 +3529,7 @@ impl Vm {
                     }
                 }
                 Op::ArraySpread => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let arr_val = self.regs[base + ins.dst as usize];
                     let src = self.regs[base + ins.a as usize];
                     let items = try_or_throw!(self.collect_strict_iterable(src));
@@ -2922,6 +3540,7 @@ impl Vm {
                     }
                 }
                 Op::ObjectSpread => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let dst_val = self.regs[base + ins.dst as usize];
                     let src_val = self.regs[base + ins.a as usize];
                     if let (Some(doid), Some(soid)) = (dst_val.as_obj_id(), src_val.as_obj_id()) {
@@ -2987,13 +3606,24 @@ impl Vm {
                 }
                 Op::GetProp => {
                     let obj = self.regs[base + ins.a as usize];
-                    let val = try_or_throw!(self.get_prop_ic(obj, chunk_idx, ins.b as usize));
+                    let val = try_or_throw!(self.get_prop_ic_at(
+                        obj,
+                        chunk_idx,
+                        ins.b as usize,
+                        (pc - 1) as u32
+                    ));
                     self.regs[base + ins.dst as usize] = val;
                 }
                 Op::SetProp => {
                     let obj = self.regs[base + ins.dst as usize];
                     let val = self.regs[base + ins.a as usize];
-                    try_or_throw!(self.set_prop_ic(obj, val, chunk_idx, ins.b as usize));
+                    try_or_throw!(self.set_prop_ic_at(
+                        obj,
+                        val,
+                        chunk_idx,
+                        ins.b as usize,
+                        (pc - 1) as u32
+                    ));
                 }
                 Op::DefineProp => {
                     let obj = self.regs[base + ins.dst as usize];
@@ -3010,6 +3640,7 @@ impl Vm {
                     }
                 }
                 Op::DefineComputedProp => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let obj = self.regs[base + ins.dst as usize];
                     let key = self.regs[base + ins.a as usize];
                     let val = self.regs[base + ins.b as usize];
@@ -3025,6 +3656,7 @@ impl Vm {
                     let ok = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
                         if o.kind == ObjKind::Proxy {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
                             let ks = self.interner.resolve(atom).to_owned();
                             let kv = Value::from_str_id(self.heap.alloc_str(&ks));
                             try_or_throw!(crate::proxy_reflect::proxy_delete(self, oid, kv))
@@ -3050,14 +3682,52 @@ impl Vm {
                 Op::GetElem => {
                     let obj = self.regs[base + ins.a as usize];
                     let key = self.regs[base + ins.b as usize];
-                    let val = try_or_throw!(self.get_elem(obj, key));
-                    self.regs[base + ins.dst as usize] = val;
+                    // Fast path for dense array integer indexing (zero touch to active_frames!)
+                    let mut fast_done = false;
+                    if let (Some(oid), Some(idx)) = (obj.as_obj_id(), key.as_int()) {
+                        if idx >= 0 {
+                            let o = self.heap.objects[oid as usize];
+                            if o.kind == ObjKind::Array {
+                                let arr = &self.heap.arrays[o.extra as usize];
+                                if (idx as usize) < arr.len() {
+                                    let v = arr[idx as usize];
+                                    if v != Value::EMPTY {
+                                        self.regs[base + ins.dst as usize] = v;
+                                        fast_done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !fast_done {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let val = try_or_throw!(self.get_elem(obj, key));
+                        self.regs[base + ins.dst as usize] = val;
+                    }
                 }
                 Op::SetElem => {
                     let obj = self.regs[base + ins.dst as usize];
                     let key = self.regs[base + ins.a as usize];
                     let val = self.regs[base + ins.b as usize];
-                    try_or_throw!(self.set_elem(obj, key, val));
+                    let mut fast_done = false;
+                    if let (Some(oid), Some(idx)) = (obj.as_obj_id(), key.as_int()) {
+                        if idx >= 0 {
+                            let o = self.heap.objects[oid as usize];
+                            if o.kind == ObjKind::Array
+                                && (o.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META)) == 0
+                            {
+                                let aid = o.extra as usize;
+                                if (idx as usize) < self.heap.arrays[aid].len() {
+                                    self.heap.arrays[aid][idx as usize] = val;
+                                    fast_done = true;
+                                }
+                            }
+                        }
+                    }
+                    if !fast_done {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        try_or_throw!(self.set_elem(obj, key, val));
+                    }
                 }
                 Op::DeleteElem => {
                     let obj = self.regs[base + ins.a as usize];
@@ -3065,6 +3735,7 @@ impl Vm {
                     let ok = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
                         if o.kind == ObjKind::Proxy {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
                             try_or_throw!(crate::proxy_reflect::proxy_delete(self, oid, key))
                         } else {
                         let sealed = (o.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
@@ -3129,6 +3800,7 @@ impl Vm {
                     let val = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
                         if o.kind == ObjKind::Proxy {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
                             let kv = Value::from_str_id(self.heap.alloc_str("length"));
                             try_or_throw!(crate::proxy_reflect::proxy_get(self, oid, kv, obj))
                         } else if o.kind == ObjKind::TypedArray {
@@ -3137,6 +3809,7 @@ impl Vm {
                             self.heap.array_len_value(o.extra as usize)
                         } else if let Some(acc) = self.find_accessor(oid, atoms::LENGTH) {
                             if let Some(getter) = acc.getter {
+                                self.active_frames[frame_idx].pc = (pc - 1) as u32;
                                 try_or_throw!(self.call_value(getter, obj, &[]))
                             } else {
                                 Value::UNDEFINED
@@ -3152,6 +3825,9 @@ impl Vm {
                     } else if let Some(sid) = obj.as_str_id() {
                         Value::from_int(self.heap.str_ref(sid).encode_utf16().count() as i32)
                     } else {
+                        if obj.is_nullish() {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        }
                         try_or_throw!(self.get_prim_prop(obj, atoms::LENGTH))
                     };
                     self.regs[base + ins.dst as usize] = val;
@@ -3172,6 +3848,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(obj_id);
                 }
                 Op::Call => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let argc = ins.flags as usize;
                     let arg_start = base + ins.b as usize;
@@ -3186,9 +3863,31 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::CallThis => {
+                    let op_pc = pc - 1;
+                    self.active_frames[frame_idx].pc = op_pc as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let argc = ins.flags as usize;
                     let this_arg = self.regs[base + ins.b as usize];
+                    if !builtins::is_callable(self, callee) {
+                        let err = if let Some((msg, hint, rep, sp)) =
+                            self.diagnose_call_this_error(chunk_idx, op_pc, this_arg, callee)
+                        {
+                            self.alloc_rich_error(
+                                "TypeError",
+                                msg,
+                                Some(codes::E3002_TYPE_ERROR),
+                                hint,
+                                rep,
+                                sp,
+                            )
+                        } else {
+                            self.throw_type_error(format!(
+                                "{} is not a function",
+                                self.val_to_rust_string(callee)
+                            ))
+                        };
+                        try_or_throw!(Err(err));
+                    }
                     let arg_start = base + ins.b as usize + 1;
                     let mut small_args = [Value::UNDEFINED; 8];
                     let res = if argc <= 8 {
@@ -3201,6 +3900,8 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::CallSpread => {
+                    let op_pc = pc - 1;
+                    self.active_frames[frame_idx].pc = op_pc as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let recv = if ins.flags != 0 {
                         self.regs[base + ins.dst as usize]
@@ -3209,6 +3910,21 @@ impl Vm {
                     };
                     let args_val = self.regs[base + ins.b as usize];
                     let args = try_or_throw!(self.collect_strict_iterable(args_val));
+                    if ins.flags != 0 && !builtins::is_callable(self, callee) {
+                        if let Some((msg, hint, rep, sp)) =
+                            self.diagnose_call_this_error(chunk_idx, op_pc, recv, callee)
+                        {
+                            let err = self.alloc_rich_error(
+                                "TypeError",
+                                msg,
+                                Some(codes::E3002_TYPE_ERROR),
+                                hint,
+                                rep,
+                                sp,
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                    }
                     let root_mark = self.temp_roots.len();
                     self.temp_roots.extend_from_slice(&args);
                     let res = self.call_value(callee, recv, &args);
@@ -3216,6 +3932,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Construct => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let argc = ins.flags as usize;
                     let arg_start = base + ins.b as usize;
@@ -3230,6 +3947,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::ConstructSpread => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let args_val = self.regs[base + ins.b as usize];
                     let args = try_or_throw!(self.collect_strict_iterable(args_val));
@@ -3262,7 +3980,17 @@ impl Vm {
                     self.handlers.pop();
                 }
                 Op::Throw => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let err_val = self.regs[base + ins.a as usize];
+                    let is_err_obj = err_val
+                        .as_obj_id()
+                        .is_some_and(|oid| self.heap.objects[oid as usize].kind == ObjKind::Error);
+                    if !is_err_obj {
+                        let (frames, trunc, omitted) = self.capture_raw_stack();
+                        self.last_throw_frames = frames;
+                        self.last_throw_truncated = trunc;
+                        self.last_throw_omitted = omitted;
+                    }
                     try_or_throw!(Err(err_val));
                 }
                 Op::EndFinally => {
@@ -3280,6 +4008,7 @@ impl Vm {
                     }
                 }
                 Op::ForInKeys => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let obj = self.regs[base + ins.a as usize];
                     let mut keys = Vec::new();
                     if let Some(oid) = obj.as_obj_id() {
@@ -3386,6 +4115,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(arr);
                 }
                 Op::IterInit => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let iterable = self.regs[base + ins.a as usize];
                     let iter = if ins.flags != 0 {
                         try_or_throw!(self.async_iter_init(iterable)).0
@@ -3395,6 +4125,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = iter;
                 }
                 Op::IterNext => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let iter_val = self.regs[base + ins.a as usize];
                     // Mark done=true before stepping so abrupt next() does not trigger IteratorClose
                     self.regs[base + ins.b as usize] = Value::TRUE;
@@ -3410,6 +4141,7 @@ impl Vm {
                     let iter_val = self.regs[base + ins.a as usize];
                     let done_val = self.regs[base + ins.b as usize];
                     if !self.is_truthy(done_val) {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         self.regs[base + ins.b as usize] = Value::TRUE;
                         let is_abrupt = (ins.flags & 1) != 0;
                         let is_async = (ins.flags & 2) != 0;
@@ -3423,6 +4155,7 @@ impl Vm {
                 Op::RequireObjectCoercible => {
                     let v = self.regs[base + ins.a as usize];
                     if v.is_nullish() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         let err = self.throw_type_error(
                             "Cannot destructure property of 'undefined' or 'null'",
                         );
@@ -3430,6 +4163,7 @@ impl Vm {
                     }
                 }
                 Op::ConcatStr => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let start = base + ins.a as usize;
                     let count = ins.b as usize;
                     let mut out = String::new();
@@ -3447,11 +4181,13 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = p;
                 }
                 Op::Await => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let val = self.regs[base + ins.a as usize];
                     let awaited = try_or_throw!(self.await_value(val));
                     self.regs[base + ins.dst as usize] = awaited;
                 }
                 Op::Yield => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let is_async = self.program.chunks[chunk_idx].is_async;
                     if ins.flags == 1 {
                         // Initial generator start suspend (right after FunctionDeclarationInstantiation)
@@ -3520,6 +4256,7 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = yielded;
                 }
                 Op::YieldStar => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let is_async = self.program.chunks[chunk_idx].is_async;
                     let iterable = self.regs[base + ins.a as usize];
                     if is_async {
@@ -3657,6 +4394,7 @@ impl Vm {
                                 super_kind,
                                 ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
                             ) {
+                                self.active_frames[frame_idx].pc = (pc - 1) as u32;
                                 let err = self.throw_type_error(
                                     "Class extends value is not a constructor or null",
                                 );
@@ -3680,6 +4418,7 @@ impl Vm {
                             }
                             self.heap.set_proto(ctor_oid, super_oid);
                         } else {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
                             let err = self.throw_type_error(
                                 "Class extends value is not a constructor or null",
                             );
@@ -3697,6 +4436,7 @@ impl Vm {
                     }
                 }
                 Op::DynamicImport => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let spec = self.regs[base + ins.a as usize];
                     let prom = try_or_throw!(crate::modules::dynamic_import(self, spec));
                     self.regs[base + ins.dst as usize] = prom;
@@ -3811,7 +4551,21 @@ impl Vm {
             return match pd.state {
                 PromiseState::Fulfilled => Ok(pd.result),
                 PromiseState::Rejected => Err(pd.result),
-                PromiseState::Pending => Ok(Value::UNDEFINED),
+                PromiseState::Pending => {
+                    self.unsettled_awaits += 1;
+                    if self.fail_on_pending_await {
+                        Err(self.alloc_rich_error(
+                            "Error",
+                            "Awaited Promise never settled".to_owned(),
+                            Some(codes::E3009_UNSETTLED_AWAIT),
+                            Some("Ensure the Promise calls resolve() or reject() on every path.".to_owned()),
+                            None,
+                            None,
+                        ))
+                    } else {
+                        Ok(Value::UNDEFINED)
+                    }
+                }
             };
         }
         // Check custom thenable (`val.then`)
@@ -3870,7 +4624,21 @@ impl Vm {
                 Ok(pd.result)
             }
             PromiseState::Rejected => Err(pd.result),
-            PromiseState::Pending => Ok(Value::UNDEFINED),
+            PromiseState::Pending => {
+                self.unsettled_awaits += 1;
+                if self.fail_on_pending_await {
+                    Err(self.alloc_rich_error(
+                        "Error",
+                        "Awaited Promise never settled".to_owned(),
+                        Some(codes::E3009_UNSETTLED_AWAIT),
+                        Some("Ensure the Promise calls resolve() or reject() on every path.".to_owned()),
+                        None,
+                        None,
+                    ))
+                } else {
+                    Ok(Value::UNDEFINED)
+                }
+            }
         }
     }
 
@@ -4342,8 +5110,20 @@ impl Vm {
             });
         }
 
-        self.active_frames.push((closure_obj, this_val));
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: start_pc as u32,
+            flags: 0,
+        });
         let root_mark = self.temp_roots.len();
+        if let Some(v) = prev_p_err {
+            self.temp_roots.push(v);
+        }
+        if let Some(v) = prev_p_ret {
+            self.temp_roots.push(v);
+        }
         self.temp_roots.push(this_gen);
         if let Some(aoid) = args_obj {
             self.temp_roots.push(Value::from_obj_id(aoid));
@@ -5355,6 +6135,7 @@ impl Vm {
 
     pub fn drain_microtasks(&mut self) {
         while let Some(task) = self.microtasks.pop_front() {
+            self.microtasks_drained += 1;
             self.active_microtask_promises.push(task.target_promise);
             let root_mark = self.temp_roots.len();
             self.temp_roots.push(task.callback);
@@ -5411,29 +6192,72 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_add(vm: *mut Vm, a: u64, b: u64) -> u64 {
         let vm = unsafe { &mut *vm };
-        let res = vm.add_values(Value::from_bits(a), Value::from_bits(b));
-        vm.sync_jit_ptrs();
-        res.bits()
+        match vm.try_add_values(Value::from_bits(a), Value::from_bits(b)) {
+            Ok(res) => {
+                vm.sync_jit_ptrs();
+                res.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 
     pub extern "C" fn jit_sub(vm: *mut Vm, a: u64, b: u64) -> u64 {
-        let vm = unsafe { &*vm };
-        vm.sub_values(Value::from_bits(a), Value::from_bits(b)).bits()
+        let vm = unsafe { &mut *vm };
+        match vm.try_sub_values(Value::from_bits(a), Value::from_bits(b)) {
+            Ok(res) => {
+                vm.sync_jit_ptrs();
+                res.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 
     pub extern "C" fn jit_mul(vm: *mut Vm, a: u64, b: u64) -> u64 {
-        let vm = unsafe { &*vm };
-        vm.mul_values(Value::from_bits(a), Value::from_bits(b)).bits()
+        let vm = unsafe { &mut *vm };
+        match vm.try_mul_values(Value::from_bits(a), Value::from_bits(b)) {
+            Ok(res) => {
+                vm.sync_jit_ptrs();
+                res.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 
     pub extern "C" fn jit_div(vm: *mut Vm, a: u64, b: u64) -> u64 {
-        let vm = unsafe { &*vm };
-        vm.div_values(Value::from_bits(a), Value::from_bits(b)).bits()
+        let vm = unsafe { &mut *vm };
+        match vm.try_div_values(Value::from_bits(a), Value::from_bits(b)) {
+            Ok(res) => {
+                vm.sync_jit_ptrs();
+                res.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 
     pub extern "C" fn jit_mod(vm: *mut Vm, a: u64, b: u64) -> u64 {
-        let vm = unsafe { &*vm };
-        vm.mod_values(Value::from_bits(a), Value::from_bits(b)).bits()
+        let vm = unsafe { &mut *vm };
+        match vm.try_mod_values(Value::from_bits(a), Value::from_bits(b)) {
+            Ok(res) => {
+                vm.sync_jit_ptrs();
+                res.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 
     pub extern "C" fn jit_lt(vm: *mut Vm, a: u64, b: u64) -> u32 {
@@ -5481,7 +6305,18 @@ pub mod jit_helpers {
             return v.bits();
         }
         let name = vm.interner.resolve(atom).to_owned();
-        let err = vm.throw_reference_error(format!("{name} is not defined"));
+        let (hint, rep) = match vm.suggest_reference_error(&name) {
+            Some((h, r)) => (Some(h), Some(r)),
+            None => (None, None),
+        };
+        let err = vm.alloc_rich_error(
+            "ReferenceError",
+            format!("{name} is not defined"),
+            Some(codes::E3001_REFERENCE_ERROR),
+            hint,
+            rep,
+            None,
+        );
         vm.sync_jit_ptrs();
         fail(vm, err)
     }
@@ -5711,6 +6546,187 @@ pub mod jit_helpers {
         vm.init_closure_proto(oid, target_chunk as usize);
         vm.sync_jit_ptrs();
         Value::from_obj_id(oid).bits()
+    }
+
+    /// Guarded logical site helper for JIT slow calls: updates top frame's `pc` ONLY if the top
+    /// frame belongs to `chunk_idx`; otherwise pushes a temporary logical frame (preventing
+    /// `DirectJit` or inlined callees from ever blaming the caller chunk!).
+    #[inline]
+    fn enter_jit_logical_site(vm: &mut Vm, chunk_idx: u32, op_pc: u32) -> Option<u32> {
+        if let Some(top) = vm.active_frames.last_mut() {
+            if top.chunk_idx == chunk_idx {
+                let prev = top.pc;
+                top.pc = op_pc;
+                return Some(prev);
+            }
+        }
+        vm.active_frames.push(CallFrame {
+            this_val: Value::UNDEFINED,
+            closure_obj: INVALID_OBJ,
+            chunk_idx,
+            pc: op_pc,
+            flags: FRAME_JIT,
+        });
+        None
+    }
+
+    #[inline]
+    fn leave_jit_logical_site(vm: &mut Vm, saved: Option<u32>) {
+        match saved {
+            Some(prev_pc) => {
+                if let Some(top) = vm.active_frames.last_mut() {
+                    top.pc = prev_pc;
+                }
+            }
+            None => {
+                vm.active_frames.pop();
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn unpack_site(site: u64) -> (u32, u32) {
+        ((site >> 32) as u32, site as u32)
+    }
+
+    pub extern "C" fn jit_call_at(
+        vm: *mut Vm,
+        callee: u64,
+        this_val: u64,
+        args_ptr: *const u64,
+        argc: u32,
+        site: u64,
+    ) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let args = if argc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+        };
+        let res = vm.call_value(Value::from_bits(callee), Value::from_bits(this_val), args);
+        leave_jit_logical_site(vm, saved);
+        match res {
+            Ok(v) => {
+                vm.sync_jit_ptrs();
+                v.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
+    }
+
+    pub extern "C" fn jit_construct_at(
+        vm: *mut Vm,
+        callee: u64,
+        args_ptr: *const u64,
+        argc: u32,
+        site: u64,
+    ) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let args = if argc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+        };
+        let res = vm.construct_value(Value::from_bits(callee), args);
+        leave_jit_logical_site(vm, saved);
+        match res {
+            Ok(v) => {
+                vm.sync_jit_ptrs();
+                v.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
+    }
+
+    pub extern "C" fn jit_get_global_at(vm: *mut Vm, atom: u32, site: u64) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let atom = Atom(atom);
+        if let Some(v) = vm.get_global(atom) {
+            return v.bits();
+        }
+        if let Some((v, _, _)) = vm.heap.get_prop_chain(vm.global_obj, atom) {
+            return v.bits();
+        }
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let name = vm.interner.resolve(atom).to_owned();
+        let (hint, rep) = match vm.suggest_reference_error(&name) {
+            Some((h, r)) => (Some(h), Some(r)),
+            None => (None, None),
+        };
+        let err = vm.alloc_rich_error(
+            "ReferenceError",
+            format!("{name} is not defined"),
+            Some(codes::E3001_REFERENCE_ERROR),
+            hint,
+            rep,
+            None,
+        );
+        leave_jit_logical_site(vm, saved);
+        vm.sync_jit_ptrs();
+        fail(vm, err)
+    }
+
+    pub extern "C" fn jit_get_prop_at(
+        vm: *mut Vm,
+        obj: u64,
+        ic_idx: u32,
+        site: u64,
+    ) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let res = vm.get_prop_ic(Value::from_bits(obj), chunk_idx as usize, ic_idx as usize);
+        leave_jit_logical_site(vm, saved);
+        match res {
+            Ok(v) => {
+                vm.sync_jit_ptrs();
+                v.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
+    }
+
+    pub extern "C" fn jit_set_prop_at(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+    ) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let res = vm.set_prop_ic(
+            Value::from_bits(obj),
+            Value::from_bits(val),
+            chunk_idx as usize,
+            ic_idx as usize,
+        );
+        leave_jit_logical_site(vm, saved);
+        match res {
+            Ok(()) => {
+                vm.sync_jit_ptrs();
+                0
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
     }
 }
 
