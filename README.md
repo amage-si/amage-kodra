@@ -1,4 +1,8 @@
-# amage-kodra
+<p align="center">
+  <img src="assets/logo.svg" alt="amage-kodra logo" width="128" height="128" />
+</p>
+
+<h1 align="center">amage-kodra</h1>
 
 **A from-scratch JavaScript engine written in Rust: 64-bit NaN-boxed arena runtime, ephemeron mark-sweep GC, hidden classes, 4-way polymorphic inline caches, guarded method-inlining Cranelift JIT, ES2025/2026 standard library (`TypedArray`/`DataView`, arbitrary-precision `BigInt`, `Proxy`/`Reflect`/`Weak*`, ES Modules, resumable sync/async generators, backtracking `RegExp`), and direct JS-to-WebAssembly AOT compilation with a dynamic Wasmtime 51 host ABI.**
 
