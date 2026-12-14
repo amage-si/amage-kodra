@@ -8,6 +8,7 @@ members = [
     "crates/kodra-vm",
     "crates/kodra-jit",
     "crates/kodra-wasm-aot",
+    "crates/kodra-ts",
     "crates/kodra-cli",
     "crates/kodra-test262",
 ]
@@ -26,6 +27,7 @@ kodra-bytecode = { path = "crates/kodra-bytecode" }
 kodra-vm = { path = "crates/kodra-vm" }
 kodra-jit = { path = "crates/kodra-jit" }
 kodra-wasm-aot = { path = "crates/kodra-wasm-aot" }
+kodra-ts = { path = "crates/kodra-ts" }
 rustc-hash = "2.1.4"
 ryu = "1.0.23"
 

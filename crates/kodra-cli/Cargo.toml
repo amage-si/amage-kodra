@@ -15,3 +15,5 @@ kodra-parser.workspace = true
 kodra-bytecode.workspace = true
 kodra-vm.workspace = true
 kodra-jit.workspace = true
+kodra-ts.workspace = true
+kodra-wasm-aot = { workspace = true, default-features = false }

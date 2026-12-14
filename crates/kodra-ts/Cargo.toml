@@ -1,0 +1,13 @@
+[package]
+name = "kodra-ts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, sub-millisecond native TypeScript stripper and light lowering engine for amage-kodra"
+
+[dependencies]
+
+[dev-dependencies]
+kodra-ast.workspace = true
+kodra-parser.workspace = true
+kodra-vm.workspace = true
