@@ -1,0 +1,1074 @@
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{types, Block, InstBuilder, MemFlagsData, Value as ClVal};
+use cranelift_frontend::FunctionBuilder;
+use kodra_ast::Atom;
+use kodra_bytecode::{Chunk, Op, PropIc};
+use kodra_vm::{
+    JitFn, ObjKind, Value, Vm, FLAG_GC_FREE, FLAG_IS_PROTO, INLINE_SLOTS, TAG_INT, TAG_OBJ,
+    TAG_PRIM,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+const _: () = assert!(std::mem::size_of::<Option<JitFn>>() == std::mem::size_of::<usize>());
+
+/// Describes a fused `GetProp` + `CallThis` method call site (`obj.method(args...)`).
+#[derive(Debug, Clone, Copy)]
+pub struct FusedCallInfo {
+    pub get_pc: usize,
+    pub ic_idx: usize,
+    pub recv_reg: u16,
+}
+
+pub struct FusedCallMap {
+    /// Maps `get_pc` -> `FusedCallInfo`
+    pub by_get: FxHashMap<usize, FusedCallInfo>,
+    /// Maps `call_pc` -> `FusedCallInfo`
+    pub by_call: FxHashMap<usize, FusedCallInfo>,
+}
+
+/// Resolved compile-time prototype method target for a specific instance `shape_id`.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMethodTarget {
+    pub shape_id: u32,
+    pub callee_chunk_idx: usize,
+}
+
+/// Fast 2-instruction NaN-box tag check (`(v >> 48) == (tag >> 48)`), avoiding 64-bit `movabs`.
+#[inline]
+pub fn emit_is_tag(b: &mut FunctionBuilder, v: ClVal, tag: u64) -> ClVal {
+    let hi = b.ins().ushr_imm_u(v, 48);
+    b.ins().icmp_imm_s(IntCC::Equal, hi, (tag >> 48) as i64)
+}
+
+/// Negated tag check (`(v >> 48) != (tag >> 48)`), for deferred-bailout flag accumulation.
+#[inline]
+pub fn emit_is_not_tag(b: &mut FunctionBuilder, v: ClVal, tag: u64) -> ClVal {
+    let hi = b.ins().ushr_imm_u(v, 48);
+    b.ins().icmp_imm_s(IntCC::NotEqual, hi, (tag >> 48) as i64)
+}
+
+/// Negated `Value::is_f64` check (`(v >> 48) >= (TAG_INT >> 48)`), for deferred-bailout accumulation.
+#[inline]
+pub fn emit_is_not_f64(b: &mut FunctionBuilder, v: ClVal) -> ClVal {
+    let hi = b.ins().ushr_imm_u(v, 48);
+    b.ins()
+        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, hi, (TAG_INT >> 48) as i64)
+}
+
+/// Negated `Value::is_number` check (`(v >> 48) >= (TAG_PRIM >> 48)`), for deferred-bailout accumulation.
+#[inline]
+pub fn emit_is_not_num(b: &mut FunctionBuilder, v: ClVal) -> ClVal {
+    let hi = b.ins().ushr_imm_u(v, 48);
+    b.ins()
+        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, hi, (TAG_PRIM >> 48) as i64)
+}
+
+/// Accumulates a pure failure flag (`1 = bail`) into `deferred_bail` without creating a basic block.
+#[inline]
+pub fn record_deferred_bail(b: &mut FunctionBuilder, deferred: &mut Option<ClVal>, bad: ClVal) {
+    *deferred = Some(match *deferred {
+        None => bad,
+        Some(prev) => b.ins().bor(prev, bad),
+    });
+}
+
+/// Flushes any accumulated `deferred_bail` flag with a single `brif(..., bail_block, cont)`.
+#[inline]
+pub fn flush_deferred_bail(
+    b: &mut FunctionBuilder,
+    deferred: &mut Option<ClVal>,
+    bail_block: Block,
+) {
+    if let Some(bad) = deferred.take() {
+        let cont = b.create_block();
+        b.ins().brif(bad, bail_block, &[], cont, &[]);
+        b.switch_to_block(cont);
+    }
+}
+
+/// Checks whether any prototype along `shape_id`'s prototype chain has an accessor for `atom`.
+pub fn has_accessor_on_shape_chain(vm: &Vm, shape_id: u32, atom: Atom) -> bool {
+    if vm.heap.accessors.is_empty() {
+        return false;
+    }
+    let mut cur = vm.heap.shapes.get(shape_id).proto;
+    let mut depth = 0;
+    while cur != u32::MAX && depth < 64 {
+        if vm.heap.accessors.contains_key(&(cur, atom)) {
+            return true;
+        }
+        cur = vm.heap.get_proto(cur);
+        depth += 1;
+    }
+    false
+}
+
+/// Statically resolves a prototype property `atom` for instances of `shape_id`,
+/// verifying:
+/// - `shape_id` does NOT have an own property `atom`
+/// - every prototype along the chain up to and including the owner has `FLAG_IS_PROTO` set
+/// - no accessor exists for `atom` along the chain.
+///
+/// If valid at compile time, guarded by `vm.proto_epoch == snapshot_proto_epoch` at runtime.
+pub fn resolve_proto_prop_for_shape(
+    vm: &Vm,
+    shape_id: u32,
+    atom: Atom,
+) -> Option<(u32, u16, Value)> {
+    let sh = vm.heap.shapes.get(shape_id);
+    if sh.lookup(atom).is_some() {
+        return None;
+    }
+    let mut cur = sh.proto;
+    let mut depth = 0;
+    while cur != u32::MAX && depth < 64 {
+        if !vm.heap.is_proto(cur) {
+            return None;
+        }
+        if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(cur, atom)) {
+            return None;
+        }
+        let cur_shape = vm.heap.objects[cur as usize].shape;
+        if let Some(slot) = vm.heap.shapes.get(cur_shape).lookup(atom) {
+            let val = vm.heap.get_slot(cur, slot);
+            return Some((cur, slot, val));
+        }
+        cur = vm.heap.shapes.get(cur_shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+/// Resolves a `GetProp` `PropIc` (`state == 3` mono proto OR `state == 4` poly where all entries
+/// have `kind == 3`) into compile-time closure targets.
+pub fn resolve_ic_proto_methods(vm: &Vm, ic: PropIc) -> Option<Vec<ResolvedMethodTarget>> {
+    let mut out = Vec::new();
+    match ic.state {
+        3 => {
+            let (proto_obj, slot, val) = resolve_proto_prop_for_shape(vm, ic.shape_id, ic.atom)?;
+            if proto_obj != ic.proto_obj || slot != ic.slot {
+                return None;
+            }
+            let callee_chunk_idx = extract_upvalue_free_closure_chunk(vm, val)?;
+            out.push(ResolvedMethodTarget {
+                shape_id: ic.shape_id,
+                callee_chunk_idx,
+            });
+            Some(out)
+        }
+        4 => {
+            let n = ic.pic_len as usize;
+            if n == 0 || n > ic.entries.len() {
+                return None;
+            }
+            for i in 0..n {
+                let e = ic.entries[i];
+                if e.kind != 3 {
+                    return None;
+                }
+                let (proto_obj, slot, val) =
+                    resolve_proto_prop_for_shape(vm, e.shape_id, ic.atom)?;
+                if proto_obj != e.proto_obj || slot != e.slot {
+                    return None;
+                }
+                let callee_chunk_idx = extract_upvalue_free_closure_chunk(vm, val)?;
+                out.push(ResolvedMethodTarget {
+                    shape_id: e.shape_id,
+                    callee_chunk_idx,
+                });
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub fn extract_upvalue_free_closure_chunk(vm: &Vm, val: Value) -> Option<usize> {
+    let fn_oid = val.as_obj_id()?;
+    let fn_obj = vm.heap.objects.get(fn_oid as usize)?;
+    if fn_obj.kind != ObjKind::Closure {
+        return None;
+    }
+    let cd = vm.heap.closures.get(fn_obj.extra as usize)?;
+    if !cd.upvalues.is_empty() {
+        return None;
+    }
+    let cidx = cd.chunk_idx as usize;
+    let ch = vm.program.chunks.get(cidx)?;
+    if ch.has_rest_param || ch.is_async || !ch.upvalues.is_empty() || ch.code.is_empty() {
+        return None;
+    }
+    Some(cidx)
+}
+
+/// Validates that all prototype entries in `ic` (for non-call `GetProp`) have `FLAG_IS_PROTO`
+/// on their chain and no accessors. Returns `Some(uses_proto_guard)` if `ic` can be lowered inline.
+pub fn validate_get_prop_ic_for_inline(vm: &Vm, ic: PropIc) -> Option<bool> {
+    match ic.state {
+        1 => {
+            if has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom) {
+                return None;
+            }
+            Some(false)
+        }
+        3 => {
+            let (proto_obj, slot, _) = resolve_proto_prop_for_shape(vm, ic.shape_id, ic.atom)?;
+            if proto_obj != ic.proto_obj || slot != ic.slot {
+                return None;
+            }
+            Some(true)
+        }
+        4 => {
+            let n = ic.pic_len as usize;
+            if n == 0 || n > ic.entries.len() {
+                return None;
+            }
+            let mut uses_proto = false;
+            for i in 0..n {
+                let e = ic.entries[i];
+                match e.kind {
+                    1 => {
+                        if has_accessor_on_shape_chain(vm, e.shape_id, ic.atom) {
+                            return None;
+                        }
+                    }
+                    3 => {
+                        let (proto_obj, slot, _) =
+                            resolve_proto_prop_for_shape(vm, e.shape_id, ic.atom)?;
+                        if proto_obj != e.proto_obj || slot != e.slot {
+                            return None;
+                        }
+                        uses_proto = true;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(uses_proto)
+        }
+        _ => None,
+    }
+}
+
+/// Checks if register `reg` is read by instruction `ins`.
+pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
+    match ins.op {
+        Op::LoadUndefined
+        | Op::LoadNull
+        | Op::LoadBool
+        | Op::LoadInt
+        | Op::LoadConst
+        | Op::LoadThis
+        | Op::LoadSuperCtor
+        | Op::LoadSuperProto
+        | Op::GetGlobal
+        | Op::TypeofGlobal
+        | Op::GetUpvalue
+        | Op::CloseUpvalues
+        | Op::NewObject
+        | Op::CreateClosure
+        | Op::Jump
+        | Op::ReturnUndefined
+        | Op::PopHandler
+        | Op::EndFinally
+        | Op::PushHandler => false,
+
+        Op::Move
+        | Op::AddIntImm
+        | Op::Neg
+        | Op::ToNumber
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::GetLength
+        | Op::GetProp
+        | Op::DeleteProp
+        | Op::Return
+        | Op::Throw
+        | Op::ForInKeys
+        | Op::IterInit
+        | Op::IterNext
+        | Op::Await
+        | Op::WrapPromise
+        | Op::SetUpvalue => ins.a == reg,
+
+        Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::Inc
+        | Op::Dec
+        | Op::JumpIfFalse
+        | Op::JumpIfTrue
+        | Op::JumpIfNullish
+        | Op::JumpIfNotNullish => ins.dst == reg,
+
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Ushr
+        | Op::Eq
+        | Op::Neq
+        | Op::StrictEq
+        | Op::StrictNeq
+        | Op::Lt
+        | Op::Lte
+        | Op::Gt
+        | Op::Gte
+        | Op::In
+        | Op::Instanceof
+        | Op::GetElem
+        | Op::DeleteElem => ins.a == reg || ins.b == reg,
+
+        Op::LtJumpFalse
+        | Op::LteJumpFalse
+        | Op::GtJumpFalse
+        | Op::GteJumpFalse
+        | Op::StrictEqJumpFalse
+        | Op::StrictNeqJumpFalse
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::DefineMethod => ins.dst == reg || ins.a == reg,
+
+        Op::SetElem | Op::DefineComputedProp => ins.dst == reg || ins.a == reg || ins.b == reg,
+
+        Op::NewObjectLiteral => {
+            let base = ins.b;
+            let end = base.saturating_add(ins.flags as u16);
+            reg >= base && reg < end
+        }
+        Op::NewArray | Op::ConcatStr => {
+            let base = ins.a;
+            let end = base.saturating_add(ins.b);
+            reg >= base && reg < end
+        }
+        Op::Call | Op::Construct => {
+            if ins.a == reg {
+                return true;
+            }
+            let base = ins.b;
+            let end = base.saturating_add(ins.flags as u16);
+            reg >= base && reg < end
+        }
+        Op::CallThis => {
+            if ins.a == reg {
+                return true;
+            }
+            let base = ins.b;
+            let end = base.saturating_add(1 + ins.flags as u16);
+            reg >= base && reg < end
+        }
+        Op::CallSpread => {
+            ins.a == reg || ins.b == reg || (ins.flags != 0 && ins.dst == reg)
+        }
+        Op::ConstructSpread => ins.a == reg || ins.b == reg,
+        Op::CreateClass => ins.a == reg || (ins.b != 0xFFFF && ins.b == reg),
+    }
+}
+
+/// Returns the register unconditionally overwritten by `ins`, if any.
+pub fn instr_writes_reg(ins: kodra_bytecode::Instr) -> Option<u16> {
+    match ins.op {
+        Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::SetUpvalue
+        | Op::CloseUpvalues
+        | Op::Jump
+        | Op::JumpIfFalse
+        | Op::JumpIfTrue
+        | Op::JumpIfNullish
+        | Op::JumpIfNotNullish
+        | Op::LtJumpFalse
+        | Op::LteJumpFalse
+        | Op::GtJumpFalse
+        | Op::GteJumpFalse
+        | Op::StrictEqJumpFalse
+        | Op::StrictNeqJumpFalse
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::DefineComputedProp
+        | Op::SetElem
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::Return
+        | Op::ReturnUndefined
+        | Op::PushHandler
+        | Op::PopHandler
+        | Op::Throw
+        | Op::EndFinally
+        | Op::DefineMethod => None,
+        Op::IterNext => None, // writes both dst and b; treat conservatively
+        _ => Some(ins.dst),
+    }
+}
+
+/// Conservative exact liveness check: returns `true` iff `reg` is NEVER read after `call_pc`
+/// along any control-flow path before being overwritten.
+pub fn is_reg_dead_after(chunk: &Chunk, call_pc: usize, reg: u16) -> bool {
+    let code_len = chunk.code.len();
+    if call_pc + 1 >= code_len {
+        return true;
+    }
+    let mut visited = vec![false; code_len];
+    let mut stack = vec![call_pc + 1];
+    visited[call_pc + 1] = true;
+
+    while let Some(pc) = stack.pop() {
+        let ins = chunk.code[pc];
+        if instr_reads_reg(ins, reg) {
+            return false;
+        }
+        if instr_writes_reg(ins) == Some(reg) {
+            continue;
+        }
+        let mut push_next = |next_pc: usize| {
+            if next_pc < code_len && !visited[next_pc] {
+                visited[next_pc] = true;
+                stack.push(next_pc);
+            }
+        };
+        match ins.op {
+            Op::Jump => push_next(ins.get_u32() as usize),
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                push_next(ins.get_u32() as usize);
+                push_next(pc + 1);
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                push_next(ins.b as usize);
+                push_next(pc + 1);
+            }
+            Op::Return | Op::ReturnUndefined | Op::Throw => {}
+            _ => push_next(pc + 1),
+        }
+    }
+    true
+}
+
+fn is_pure_non_throwing_between_get_and_call(chunk: &Chunk, ins: kodra_bytecode::Instr) -> bool {
+    match ins.op {
+        Op::Move
+        | Op::LoadUndefined
+        | Op::LoadNull
+        | Op::LoadBool
+        | Op::LoadInt
+        | Op::LoadThis
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::AddIntImm
+        | Op::Inc
+        | Op::Dec
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Ushr
+        | Op::Neg
+        | Op::ToNumber
+        | Op::Not
+        | Op::BitNot
+        | Op::StrictEq
+        | Op::StrictNeq
+        | Op::Lt
+        | Op::Lte
+        | Op::Gt
+        | Op::Gte => true,
+        Op::LoadConst => matches!(
+            chunk.consts.get(ins.get_u32() as usize),
+            Some(kodra_bytecode::Constant::Float(_))
+        ),
+        _ => false,
+    }
+}
+
+/// Scans `chunk` for `GetProp fn_reg, recv_reg, ic` paired with a matching
+/// `CallThis dst, fn=fn_reg, base=recv_reg, argc` in the same basic block,
+/// with only pure non-throwing argument-prep instructions in between.
+pub fn find_fused_method_calls(chunk: &Chunk, leaders: &FxHashSet<usize>) -> FusedCallMap {
+    let mut by_get = FxHashMap::default();
+    let mut by_call = FxHashMap::default();
+    let code_len = chunk.code.len();
+
+    for pc in 0..code_len {
+        let ins = chunk.code[pc];
+        if ins.op != Op::GetProp {
+            continue;
+        }
+        let fn_reg = ins.dst;
+        let recv_reg = ins.a;
+        let ic_idx = ins.b as usize;
+        if fn_reg == recv_reg {
+            continue;
+        }
+
+        let limit = (pc + 20).min(code_len);
+        for k in (pc + 1)..limit {
+            if leaders.contains(&k) {
+                break;
+            }
+            let kins = chunk.code[k];
+            if kins.op == Op::CallThis && kins.a == fn_reg && kins.b == recv_reg {
+                if fn_reg == kins.dst || is_reg_dead_after(chunk, k, fn_reg) {
+                    let info = FusedCallInfo {
+                        get_pc: pc,
+                        ic_idx,
+                        recv_reg,
+                    };
+                    by_get.insert(pc, info);
+                    by_call.insert(k, info);
+                }
+                break;
+            }
+            if !is_pure_non_throwing_between_get_and_call(chunk, kins) {
+                break;
+            }
+            if instr_reads_reg(kins, fn_reg) {
+                break;
+            }
+            if let Some(w) = instr_writes_reg(kins) {
+                if w == fn_reg || w == recv_reg {
+                    break;
+                }
+            }
+        }
+    }
+
+    FusedCallMap { by_get, by_call }
+}
+
+/// Loads `Value` from `obj_addr`'s property `slot` (either inline `< 6` or overflow `>= 6`).
+/// Jumps to `fail_blk` if an overflow slot is missing or out of bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_load_slot(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_addr: ClVal,
+    ov_hdrs_ptr: ClVal,
+    slot: u16,
+    fail_blk: Block,
+) -> ClVal {
+    let idx = slot as usize;
+    if idx < INLINE_SLOTS {
+        let off = 16 + (idx as i32) * 8;
+        b.ins().load(types::I64, mem_trusted, obj_addr, off)
+    } else {
+        let ov_idx = idx - INLINE_SLOTS;
+        let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+        let no_ov_c = b.ins().iconst(types::I32, -1);
+        let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+        let chk_len = b.create_block();
+        b.ins().brif(is_no_ov, fail_blk, &[], chk_len, &[]);
+
+        b.switch_to_block(chk_len);
+        let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+        let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+        let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+        let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+        let ov_idx_c = b.ins().iconst(ptr_ty, ov_idx as i64);
+        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx_c, ov_len);
+        let do_load = b.create_block();
+        b.ins().brif(in_bounds, do_load, &[], fail_blk, &[]);
+
+        b.switch_to_block(do_load);
+        let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+        b.ins()
+            .load(types::I64, mem_trusted, ov_ptr, (ov_idx * 8) as i32)
+    }
+}
+
+/// Stores `val` into `obj_addr`'s property `slot` (inline `< 6` or overflow `>= 6`),
+/// checking `(obj.flags & FLAG_IS_PROTO) == 0` first so prototype mutations ALWAYS go through
+/// the slow path and bump `vm.proto_epoch`.
+///
+/// When `target_shape_opt` is `Some(target_shape)`, performs an inline shape transition
+/// (only valid for `slot < INLINE_SLOTS`), updating `shape` and `slot_len`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_store_slot_guarded(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_addr: ClVal,
+    ov_hdrs_ptr: ClVal,
+    slot: u16,
+    val: ClVal,
+    target_shape_opt: Option<u32>,
+    fail_blk: Block,
+) {
+    // Guard: never mutate a prototype object inline (must bump vm.proto_epoch via slow helper).
+    let flags8 = b.ins().load(types::I8, mem_trusted, obj_addr, 5);
+    let flags32 = b.ins().uextend(types::I32, flags8);
+    let proto_bit = b.ins().band_imm_u(flags32, FLAG_IS_PROTO as i64);
+    let is_proto = b.ins().icmp_imm_s(IntCC::NotEqual, proto_bit, 0);
+    let not_proto = b.create_block();
+    b.ins().brif(is_proto, fail_blk, &[], not_proto, &[]);
+    b.switch_to_block(not_proto);
+
+    let idx = slot as usize;
+    if idx < INLINE_SLOTS {
+        if let Some(target_shape) = target_shape_opt {
+            let ts = b.ins().iconst(types::I32, target_shape as i64);
+            b.ins().store(mem_trusted, ts, obj_addr, 0);
+            let new_len = b.ins().iconst(types::I16, (slot + 1) as i64);
+            b.ins().store(mem_trusted, new_len, obj_addr, 6);
+        }
+        let off = 16 + (idx as i32) * 8;
+        b.ins().store(mem_trusted, val, obj_addr, off);
+    } else {
+        debug_assert!(target_shape_opt.is_none());
+        let ov_idx = idx - INLINE_SLOTS;
+        let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+        let no_ov_c = b.ins().iconst(types::I32, -1);
+        let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+        let chk_len = b.create_block();
+        b.ins().brif(is_no_ov, fail_blk, &[], chk_len, &[]);
+
+        b.switch_to_block(chk_len);
+        let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+        let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+        let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+        let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+        let ov_idx_c = b.ins().iconst(ptr_ty, ov_idx as i64);
+        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx_c, ov_len);
+        let do_store = b.create_block();
+        b.ins().brif(in_bounds, do_store, &[], fail_blk, &[]);
+
+        b.switch_to_block(do_store);
+        let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+        b.ins()
+            .store(mem_trusted, val, ov_ptr, (ov_idx * 8) as i32);
+    }
+}
+
+/// Loads and validates `ov_ptr` for `obj_addr` up to `max_ov_idx` (inclusive) ONCE,
+/// jumping to `fail_blk` if `obj.overflow == NO_OVERFLOW` or `ov_len <= max_ov_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_load_ov_ptr_guarded(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_addr: ClVal,
+    ov_hdrs_ptr: ClVal,
+    max_ov_idx: usize,
+    fail_blk: Block,
+) -> ClVal {
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+    let no_ov_c = b.ins().iconst(types::I32, -1);
+    let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+    let chk_len = b.create_block();
+    b.ins().brif(is_no_ov, fail_blk, &[], chk_len, &[]);
+
+    b.switch_to_block(chk_len);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let idx_c = b.ins().iconst(ptr_ty, max_ov_idx as i64);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, ov_len);
+    let ok = b.create_block();
+    b.ins().brif(in_bounds, ok, &[], fail_blk, &[]);
+
+    b.switch_to_block(ok);
+    b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0)
+}
+
+/// Emits an inline-cached `GetProp` load given an ALREADY-VERIFIED `(obj_addr, obj_shape)`.
+///
+/// Uses branchless `select` (`cmov`) for homogeneous own-inline or own-overflow 2..=4-way PICs
+/// (zero mispredicted branches, single block, ideal for Cranelift GVN!), and a compact shape
+/// cascade for mixed or prototype PICs.
+///
+/// When `skip_shape_guard` is `true`, the caller has ALREADY proven `obj_shape` is in `ic`'s
+/// shape set, eliminating the `any` check and bailout branch completely!
+///
+/// Caller MUST have already checked `proto_epoch` if any entry has `kind == 3` (or `state == 3`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_load_ic_given_obj(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_addr: ClVal,
+    obj_shape: ClVal,
+    objs_ptr: ClVal,
+    ov_hdrs_ptr: ClVal,
+    ic: PropIc,
+    skip_shape_guard: bool,
+    fail_blk: Block,
+) -> ClVal {
+    match ic.state {
+        1 => {
+            if !skip_shape_guard {
+                let ok_s = b.ins().icmp_imm_s(IntCC::Equal, obj_shape, ic.shape_id as i64);
+                let hit = b.create_block();
+                b.ins().brif(ok_s, hit, &[], fail_blk, &[]);
+                b.switch_to_block(hit);
+            }
+            emit_load_slot(b, ptr_ty, mem_trusted, obj_addr, ov_hdrs_ptr, ic.slot, fail_blk)
+        }
+        3 => {
+            if !skip_shape_guard {
+                let ok_s = b.ins().icmp_imm_s(IntCC::Equal, obj_shape, ic.shape_id as i64);
+                let hit = b.create_block();
+                b.ins().brif(ok_s, hit, &[], fail_blk, &[]);
+                b.switch_to_block(hit);
+            }
+            let proto_off = b.ins().iconst(ptr_ty, (ic.proto_obj as i64) << 6);
+            let proto_addr = b.ins().iadd(objs_ptr, proto_off);
+            emit_load_slot(b, ptr_ty, mem_trusted, proto_addr, ov_hdrs_ptr, ic.slot, fail_blk)
+        }
+        4 => {
+            let n = ic.pic_len as usize;
+            let entries = &ic.entries[..n];
+            let all_own = entries.iter().all(|e| e.kind == 1);
+            let all_inline = entries.iter().all(|e| (e.slot as usize) < INLINE_SLOTS);
+            let all_overflow = entries.iter().all(|e| (e.slot as usize) >= INLINE_SLOTS);
+
+            if all_own && all_inline {
+                // Branchless cmov offset selection: 0 mispredicted branches!
+                let mut off = b
+                    .ins()
+                    .iconst(ptr_ty, 16 + (entries[0].slot as i64) * 8);
+                if skip_shape_guard {
+                    for e in &entries[1..] {
+                        let m = b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                        let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
+                        off = b.ins().select(m, eo, off);
+                    }
+                } else {
+                    let mut any = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
+                    for e in &entries[1..] {
+                        let m = b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                        any = b.ins().bor(any, m);
+                        let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
+                        off = b.ins().select(m, eo, off);
+                    }
+                    let hit = b.create_block();
+                    b.ins().brif(any, hit, &[], fail_blk, &[]);
+                    b.switch_to_block(hit);
+                }
+                let slot_addr = b.ins().iadd(obj_addr, off);
+                b.ins().load(types::I64, mem_trusted, slot_addr, 0)
+            } else if all_own && all_overflow {
+                // Branchless cmov overflow-index selection: 1 ov_id load, 1 bounds check!
+                let mut ov_idx = b
+                    .ins()
+                    .iconst(ptr_ty, (entries[0].slot as usize - INLINE_SLOTS) as i64);
+                if skip_shape_guard {
+                    for e in &entries[1..] {
+                        let m = b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                        let ei = b
+                            .ins()
+                            .iconst(ptr_ty, (e.slot as usize - INLINE_SLOTS) as i64);
+                        ov_idx = b.ins().select(m, ei, ov_idx);
+                    }
+                } else {
+                    let mut any = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
+                    for e in &entries[1..] {
+                        let m = b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                        any = b.ins().bor(any, m);
+                        let ei = b
+                            .ins()
+                            .iconst(ptr_ty, (e.slot as usize - INLINE_SLOTS) as i64);
+                        ov_idx = b.ins().select(m, ei, ov_idx);
+                    }
+                    let chk_ov = b.create_block();
+                    b.ins().brif(any, chk_ov, &[], fail_blk, &[]);
+                    b.switch_to_block(chk_ov);
+                }
+
+                let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+                let no_ov_c = b.ins().iconst(types::I32, -1);
+                let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+                let chk_len = b.create_block();
+                b.ins().brif(is_no_ov, fail_blk, &[], chk_len, &[]);
+
+                b.switch_to_block(chk_len);
+                let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+                let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+                let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+                let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+                let do_load = b.create_block();
+                b.ins().brif(in_bounds, do_load, &[], fail_blk, &[]);
+
+                b.switch_to_block(do_load);
+                let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+                let byte_off = b.ins().ishl_imm_u(ov_idx, 3);
+                let slot_addr = b.ins().iadd(ov_ptr, byte_off);
+                b.ins().load(types::I64, mem_trusted, slot_addr, 0)
+            } else {
+                // Mixed inline/overflow or own/proto shape cascade
+                let done = b.create_block();
+                b.append_block_param(done, types::I64);
+                for (i, e) in entries.iter().enumerate() {
+                    let is_last = i + 1 == entries.len();
+                    let m = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                    let hit = b.create_block();
+                    let next = if is_last { fail_blk } else { b.create_block() };
+                    b.ins().brif(m, hit, &[], next, &[]);
+
+                    b.switch_to_block(hit);
+                    let target_addr = if e.kind == 1 {
+                        obj_addr
+                    } else {
+                        let proto_off = b.ins().iconst(ptr_ty, (e.proto_obj as i64) << 6);
+                        b.ins().iadd(objs_ptr, proto_off)
+                    };
+                    let v = emit_load_slot(
+                        b,
+                        ptr_ty,
+                        mem_trusted,
+                        target_addr,
+                        ov_hdrs_ptr,
+                        e.slot,
+                        fail_blk,
+                    );
+                    b.ins().jump(done, &[v.into()]);
+
+                    if !is_last {
+                        b.switch_to_block(next);
+                    }
+                }
+                b.switch_to_block(done);
+                b.block_params(done)[0]
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Heap-sampled runtime representation of a property slot on a specific shape,
+/// used for speculative unboxing (guarded at runtime with bailout to interpreter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotSpecKind {
+    Any,
+    AlwaysInt,
+    AlwaysF64,
+    AlwaysObjShape(u32),
+}
+
+/// Samples up to ~48 live objects across the start, middle, and end of `vm.heap.objects`
+/// matching `shape_id` to observe whether `slot` consistently holds `Int`, `F64`, or a
+/// single child `Obj(child_shape)`.
+pub fn sample_shape_slot_kind(vm: &Vm, shape_id: u32, slot: u16) -> SlotSpecKind {
+    let objs = &vm.heap.objects;
+    let len = objs.len();
+    if len == 0 {
+        return SlotSpecKind::Any;
+    }
+
+    let mut sampled = 0usize;
+    let mut all_int = true;
+    let mut all_f64 = true;
+    let mut all_obj = true;
+    let mut obj_shape: Option<u32> = None;
+
+    let mut visit = |oid: usize| -> bool {
+        let o = objs[oid];
+        if o.shape != shape_id || (o.flags & FLAG_GC_FREE) != 0 {
+            return true;
+        }
+        if (slot as usize) >= INLINE_SLOTS {
+            if o.overflow == u32::MAX {
+                return true;
+            }
+            let ov_idx = (slot as usize) - INLINE_SLOTS;
+            let Some(ov) = vm.heap.overflow_slots.get(o.overflow as usize) else {
+                return true;
+            };
+            if ov_idx >= ov.len() {
+                return true;
+            }
+        }
+        let v = vm.heap.get_slot(oid as u32, slot);
+        sampled += 1;
+        if !v.is_int() {
+            all_int = false;
+        }
+        if !v.is_f64() {
+            all_f64 = false;
+        }
+        if all_obj {
+            if let Some(child_oid) = v.as_obj_id() {
+                let cs = objs[child_oid as usize].shape;
+                match obj_shape {
+                    None => obj_shape = Some(cs),
+                    Some(prev) if prev != cs => all_obj = false,
+                    _ => {}
+                }
+            } else {
+                all_obj = false;
+            }
+        }
+        all_int || all_f64 || all_obj
+    };
+
+    if len <= 96 {
+        for oid in 0..len {
+            if !visit(oid) {
+                return SlotSpecKind::Any;
+            }
+        }
+    } else {
+        // Sample start, middle, and end windows + stride across the entire arena
+        for oid in 0..32 {
+            if !visit(oid) {
+                return SlotSpecKind::Any;
+            }
+        }
+        let mid = len / 2;
+        for oid in mid.saturating_sub(16)..(mid + 16).min(len) {
+            if !visit(oid) {
+                return SlotSpecKind::Any;
+            }
+        }
+        for oid in (len - 32)..len {
+            if !visit(oid) {
+                return SlotSpecKind::Any;
+            }
+        }
+        let step = (len / 16).max(1);
+        let mut oid = 0;
+        while oid < len {
+            if !visit(oid) {
+                return SlotSpecKind::Any;
+            }
+            oid += step;
+        }
+    }
+
+    if sampled == 0 {
+        SlotSpecKind::Any
+    } else if all_int {
+        SlotSpecKind::AlwaysInt
+    } else if all_f64 {
+        SlotSpecKind::AlwaysF64
+    } else if all_obj {
+        match obj_shape {
+            Some(cs) => SlotSpecKind::AlwaysObjShape(cs),
+            None => SlotSpecKind::Any,
+        }
+    } else {
+        SlotSpecKind::Any
+    }
+}
+
+/// Samples a `GetProp` `PropIc` to see if all entries consistently hold `Int` or `F64`.
+pub fn sample_ic_num_kind(vm: &Vm, ic: PropIc) -> SlotSpecKind {
+    match ic.state {
+        1 => match sample_shape_slot_kind(vm, ic.shape_id, ic.slot) {
+            SlotSpecKind::AlwaysInt => SlotSpecKind::AlwaysInt,
+            SlotSpecKind::AlwaysF64 => SlotSpecKind::AlwaysF64,
+            _ => SlotSpecKind::Any,
+        },
+        4 => {
+            let n = ic.pic_len as usize;
+            if n == 0 || n > ic.entries.len() {
+                return SlotSpecKind::Any;
+            }
+            let mut merged: Option<SlotSpecKind> = None;
+            for i in 0..n {
+                let e = ic.entries[i];
+                if e.kind != 1 {
+                    return SlotSpecKind::Any;
+                }
+                let k = sample_shape_slot_kind(vm, e.shape_id, e.slot);
+                let k_num = match k {
+                    SlotSpecKind::AlwaysInt | SlotSpecKind::AlwaysF64 => k,
+                    _ => return SlotSpecKind::Any,
+                };
+                match merged {
+                    None => merged = Some(k_num),
+                    Some(prev) if prev != k_num => return SlotSpecKind::Any,
+                    _ => {}
+                }
+            }
+            merged.unwrap_or(SlotSpecKind::Any)
+        }
+        _ => SlotSpecKind::Any,
+    }
+}
+
+/// Exact fast modulo `li % d` for non-negative `li: I32` (`0 <= li <= i32::MAX`) and
+/// compile-time positive constant `d >= 1`, avoiding slow x86-64 `idiv` even at `opt_level = "none"`.
+pub fn emit_fast_pos_mod_const(b: &mut FunctionBuilder, li: ClVal, d: i32) -> ClVal {
+    if d <= 1 {
+        return b.ins().iconst(types::I32, 0);
+    }
+    let du = d as u32;
+    if du.is_power_of_two() {
+        return b.ins().band_imm_u(li, (du - 1) as i64);
+    }
+    if du <= (1u32 << 30) {
+        let p = 32 - (du - 1).leading_zeros();
+        let k = 31 + p;
+        let m = ((1u64 << k) + (du as u64) - 1) / (du as u64);
+        let x64 = b.ins().uextend(types::I64, li);
+        let mc = b.ins().iconst(types::I64, m as i64);
+        let prod = b.ins().imul(x64, mc);
+        let q64 = b.ins().ushr_imm_u(prod, k as i64);
+        let q32 = b.ins().ireduce(types::I32, q64);
+        let dc = b.ins().iconst(types::I32, d as i64);
+        let qd = b.ins().imul(q32, dc);
+        b.ins().isub(li, qd)
+    } else {
+        let dc = b.ins().iconst(types::I32, d as i64);
+        b.ins().srem(li, dc)
+    }
+}
+
+/// Checks `v` is `TAG_OBJ` (branching to `fail_blk` otherwise), then computes `obj_addr` and loads `obj_shape`.
+#[inline]
+pub fn emit_unbox_obj_addr_and_shape(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_val: ClVal,
+    objs_ptr: ClVal,
+    fail_blk: Block,
+) -> (ClVal, ClVal) {
+    let is_obj = emit_is_tag(b, obj_val, TAG_OBJ);
+    let ok = b.create_block();
+    b.ins().brif(is_obj, ok, &[], fail_blk, &[]);
+    b.switch_to_block(ok);
+    let obj_id32 = b.ins().ireduce(types::I32, obj_val);
+    let obj_id = b.ins().uextend(ptr_ty, obj_id32);
+    let offset = b.ins().ishl_imm_u(obj_id, 6);
+    let obj_addr = b.ins().iadd(objs_ptr, offset);
+    let obj_shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+    (obj_addr, obj_shape)
+}
