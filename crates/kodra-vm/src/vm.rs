@@ -3084,7 +3084,7 @@ impl Vm {
             if o.kind == ObjKind::Iterator {
                 return Ok(iterable);
             }
-            if (o.flags & FLAG_ARGUMENTS) != 0 {
+            if o.kind == ObjKind::Plain && (o.flags & FLAG_ARGUMENTS) != 0 {
                 return arguments_values_iter(self, iterable, &[]);
             }
         }

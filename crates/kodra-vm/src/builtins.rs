@@ -132,7 +132,7 @@ fn parse_sym_key(s: &str) -> Option<u32> {
     s.strip_prefix("\x01sym:").and_then(|n| n.parse::<u32>().ok())
 }
 
-fn set_prop_attrs(
+pub(crate) fn set_prop_attrs(
     vm: &mut Vm,
     oid: u32,
     key: Atom,
@@ -172,7 +172,7 @@ fn set_prop_attrs(
 }
 
 #[inline]
-fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool, bool)> {
+pub(crate) fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool, bool)> {
     if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
         return None;
     }
@@ -1837,7 +1837,9 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
         ));
     };
     // 1. Check our hidden-store builtin iterators (Array/Map/Set/String)
-    if (vm.heap.objects[oid as usize].flags & FLAG_IS_ITERATOR) != 0 {
+    if vm.heap.objects[oid as usize].kind == ObjKind::Array
+        && (vm.heap.objects[oid as usize].flags & FLAG_IS_ITERATOR) != 0
+    {
         if let Some(state_oid) = internal_map_get_u32(vm, STORE_ITER, oid).and_then(Value::as_obj_id) {
             let state_aid = vm.heap.objects[state_oid as usize].extra as usize;
             let (target, mode, idx, done) = {
