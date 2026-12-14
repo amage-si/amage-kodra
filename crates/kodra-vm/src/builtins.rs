@@ -15407,19 +15407,6 @@ impl RegExpVmCache {
     }
 }
 
-#[inline(always)]
-fn alloc_raw_str_slot(heap: &mut crate::heap::Heap, boxed: Box<str>) -> u32 {
-    heap.alloc_since_gc += 1;
-    if let Some(id) = heap.free_strings.pop() {
-        heap.strings[id as usize] = boxed;
-        id
-    } else {
-        let id = heap.strings.len() as u32;
-        heap.strings.push(boxed);
-        id
-    }
-}
-
 thread_local! {
     static REGEXP_VM_CACHE: std::cell::RefCell<RegExpVmCache> =
         std::cell::RefCell::new(RegExpVmCache::new());
@@ -15457,20 +15444,20 @@ fn fast_short_str_slot(bytes: &[u8]) -> usize {
 }
 
 #[inline(always)]
-fn lookup_str_l1_2way(
+fn lookup_str_l1_2way<S: AsRef<str>>(
     str_l1: &[[u32; 2]; REGEXP_STR_L1_MASK + 1],
-    strings: &[Box<str>],
+    strings: &[S],
     strings_len: usize,
     slot: usize,
     sb: &[u8],
 ) -> Option<u32> {
     let pair = str_l1[slot];
     let c0 = pair[0];
-    if (c0 as usize) < strings_len && strings[c0 as usize].as_bytes() == sb {
+    if (c0 as usize) < strings_len && strings[c0 as usize].as_ref().as_bytes() == sb {
         return Some(c0);
     }
     let c1 = pair[1];
-    if (c1 as usize) < strings_len && strings[c1 as usize].as_bytes() == sb {
+    if (c1 as usize) < strings_len && strings[c1 as usize].as_ref().as_bytes() == sb {
         return Some(c1);
     }
     None
@@ -15547,13 +15534,11 @@ fn alloc_str_slice_from_sid_l1(
         {
             return Value::from_str_id(id);
         }
-        let boxed: Box<str> = heap.strings[input_sid as usize][cs..ce].into();
-        let id = alloc_raw_str_slot(heap, boxed);
+        let id = heap.alloc_str_slice_uninterned(input_sid, cs, ce);
         insert_str_l1_2way(str_l1, slot, id);
         return Value::from_str_id(id);
     }
-    let boxed: Box<str> = heap.strings[input_sid as usize][cs..ce].into();
-    Value::from_str_id(alloc_raw_str_slot(heap, boxed))
+    Value::from_str_id(heap.alloc_str_slice_uninterned(input_sid, cs, ce))
 }
 
 #[inline(always)]
@@ -15862,8 +15847,7 @@ fn build_regexp_match_array_ascii_fast(
 
             if miss_mask != 0 {
                 if (miss_mask & 1) != 0 {
-                    let boxed: Box<str> = vm.heap.strings[input_sid as usize][m.start..m.end].into();
-                    let id = alloc_raw_str_slot(&mut vm.heap, boxed);
+                    let id = vm.heap.alloc_str_slice_uninterned(input_sid, m.start, m.end);
                     if miss_slots[0] != u16::MAX {
                         insert_str_l1_2way(str_l1, miss_slots[0] as usize, id);
                     }
@@ -15874,9 +15858,9 @@ fn build_regexp_match_array_ascii_fast(
                 while rem != 0 {
                     if (rem & 1) != 0 {
                         let (cs, ce) = m.inline_caps[i];
-                        let boxed: Box<str> =
-                            vm.heap.strings[input_sid as usize][cs as usize..ce as usize].into();
-                        let id = alloc_raw_str_slot(&mut vm.heap, boxed);
+                        let id = vm
+                            .heap
+                            .alloc_str_slice_uninterned(input_sid, cs as usize, ce as usize);
                         let ms = miss_slots[1 + i];
                         if ms != u16::MAX {
                             insert_str_l1_2way(str_l1, ms as usize, id);

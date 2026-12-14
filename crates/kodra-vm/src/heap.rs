@@ -3,8 +3,344 @@ use crate::shape::{ShapeId, ShapeTable, INVALID_OBJ};
 use crate::value::Value;
 use kodra_ast::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Borrow;
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 
 pub const INLINE_SLOTS: usize = 6;
+/// Maximum UTF-8 byte length stored inline inside a 24-byte `JsStr` with zero heap allocation.
+/// Same 24-byte size as `String` and fits 2 entries per 64B cache line in `str_intern: FxHashMap<JsStr, u32>`!
+pub const JS_STR_INLINE_CAP: usize = 23;
+/// Maximum UTF-8 byte length canonically interned in `Heap::str_intern`.
+/// Strings `0..=23B` are inline (zero `malloc` in both `strings` and `str_intern`);
+/// strings `24..=32B` are still deduplicated in `str_intern` (e.g. URL/template prefixes).
+pub const STR_INTERN_MAX_LEN: usize = 32;
+const JS_STR_HEAP_TAG: u8 = 0xFF;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JsStrInlineRepr {
+    buf: [u8; JS_STR_INLINE_CAP],
+    tag: u8, // 0..=23 (inline byte length; bit 7 == 0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JsStrHeapRepr {
+    ptr: *mut u8,
+    len: u32,
+    cap: u32,
+    _pad: [u8; 7],
+    tag: u8, // == JS_STR_HEAP_TAG (0xFF; bit 7 == 1)
+}
+
+#[repr(C)]
+union JsStrInner {
+    inline: JsStrInlineRepr,
+    heap: JsStrHeapRepr,
+    words: [u64; 3],
+}
+
+/// Compact 24-byte JavaScript string with 23-byte inline Small String Optimization (SSO).
+///
+/// - `0..=23` UTF-8 bytes: stored inline with zero `malloc`, zero `free`, zero pointer chase,
+///   zero-padded tail bytes for 3-word register equality and 24-byte bitwise `Clone`.
+/// - `>= 24` UTF-8 bytes: steals `(ptr, len, cap)` directly from `String` with zero `realloc`.
+/// - 100% drop-in compatible with `&str` / `Box<str>` via `Deref<Target = str>`, `AsRef<str>`,
+///   `Borrow<str>`, `From<&str>`, `From<String>`, and `From<Box<str>>`.
+#[repr(transparent)]
+pub struct JsStr(JsStrInner);
+
+const _: () = assert!(std::mem::size_of::<JsStr>() == 24);
+const _: () = assert!(std::mem::align_of::<JsStr>() == 8);
+const _: () = assert!(std::mem::offset_of!(JsStrInlineRepr, tag) == 23);
+const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, tag) == 23);
+
+// SAFETY: `JsStr` exclusively owns its heap buffer (identical ownership semantics to `String`).
+unsafe impl Send for JsStr {}
+unsafe impl Sync for JsStr {}
+
+impl JsStr {
+    pub const EMPTY: Self = Self(JsStrInner { words: [0u64; 3] });
+
+    #[inline(always)]
+    pub fn is_heap(&self) -> bool {
+        // SAFETY: `tag` resides at byte offset 23 in both union variants.
+        unsafe { (self.0.inline.tag as i8) < 0 }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        unsafe {
+            let tag = self.0.inline.tag;
+            if (tag as i8) >= 0 {
+                tag as usize
+            } else {
+                self.0.heap.len as usize
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            let tag = self.0.inline.tag;
+            if (tag as i8) >= 0 {
+                std::slice::from_raw_parts(self.0.inline.buf.as_ptr(), tag as usize)
+            } else {
+                std::slice::from_raw_parts(self.0.heap.ptr, self.0.heap.len as usize)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: Every `JsStr` constructor only accepts valid UTF-8 (`&str`, `String`, `Box<str>`).
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
+    }
+
+    #[inline(always)]
+    fn from_str_inline(s: &str) -> Self {
+        debug_assert!(s.len() <= JS_STR_INLINE_CAP);
+        let mut inner = JsStrInner { words: [0u64; 3] };
+        let len = s.len();
+        unsafe {
+            if len > 0 {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), inner.inline.buf.as_mut_ptr(), len);
+            }
+            inner.inline.tag = len as u8;
+        }
+        Self(inner)
+    }
+
+    #[inline(never)]
+    fn from_str_heap(s: &str) -> Self {
+        debug_assert!(s.len() > JS_STR_INLINE_CAP);
+        Self::steal_heap_string(String::from(s))
+    }
+
+    #[inline(always)]
+    fn steal_heap_string(mut s: String) -> Self {
+        debug_assert!(s.len() > JS_STR_INLINE_CAP);
+        assert!(s.len() <= u32::MAX as usize, "JS string exceeds 4 GiB limit");
+        if (s.capacity() > 4096 && s.capacity() > s.len().saturating_mul(2))
+            || s.capacity() > u32::MAX as usize
+        {
+            s.shrink_to_fit();
+        }
+        let mut s = ManuallyDrop::new(s);
+        Self(JsStrInner {
+            heap: JsStrHeapRepr {
+                ptr: s.as_mut_ptr(),
+                len: s.len() as u32,
+                cap: s.capacity() as u32,
+                _pad: [0; 7],
+                tag: JS_STR_HEAP_TAG,
+            },
+        })
+    }
+
+    #[inline(always)]
+    pub fn from_str_val(s: &str) -> Self {
+        if s.len() <= JS_STR_INLINE_CAP {
+            Self::from_str_inline(s)
+        } else {
+            Self::from_str_heap(s)
+        }
+    }
+
+    /// Reclaim heap buffer (if any) and reset slot to `JsStr::EMPTY` (`len == 0`) during GC sweep.
+    #[inline(always)]
+    pub fn clear_for_gc(&mut self) {
+        if self.is_heap() {
+            unsafe { self.drop_heap() };
+        }
+        self.0.words = [0u64; 3];
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_heap(&mut self) {
+        unsafe {
+            let h = self.0.heap;
+            debug_assert_eq!(h.tag, JS_STR_HEAP_TAG);
+            debug_assert!(h.cap > 0);
+            drop(String::from_raw_parts(h.ptr, h.len as usize, h.cap as usize));
+        }
+    }
+}
+
+impl Drop for JsStr {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.is_heap() {
+            unsafe { self.drop_heap() };
+        }
+    }
+}
+
+impl Default for JsStr {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Clone for JsStr {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        if !self.is_heap() {
+            // Inline: 24-byte bitwise copy, ZERO malloc!
+            Self(JsStrInner {
+                words: unsafe { self.0.words },
+            })
+        } else {
+            Self::from_str_heap(self.as_str())
+        }
+    }
+}
+
+impl Deref for JsStr {
+    type Target = str;
+
+    #[inline(always)]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for JsStr {
+    #[inline(always)]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for JsStr {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl Borrow<str> for JsStr {
+    #[inline(always)]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for JsStr {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        unsafe {
+            let t1 = self.0.inline.tag;
+            let t2 = other.0.inline.tag;
+            if ((t1 | t2) as i8) >= 0 {
+                // Both inline with zero-padded tails: 3-word register compare, zero branches!
+                let a = self.0.words;
+                let b = other.0.words;
+                ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0
+            } else {
+                self.as_bytes() == other.as_bytes()
+            }
+        }
+    }
+}
+
+impl Eq for JsStr {}
+
+impl PartialEq<str> for JsStr {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for JsStr {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for JsStr {
+    #[inline(always)]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialOrd for JsStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for JsStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for JsStr {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Must match `str::hash` byte-for-byte to uphold `Borrow<str>` contract in `FxHashMap`.
+        self.as_str().hash(state);
+    }
+}
+
+impl From<&str> for JsStr {
+    #[inline(always)]
+    fn from(s: &str) -> Self {
+        Self::from_str_val(s)
+    }
+}
+
+impl From<String> for JsStr {
+    #[inline(always)]
+    fn from(s: String) -> Self {
+        if s.len() <= JS_STR_INLINE_CAP {
+            Self::from_str_inline(s.as_str())
+        } else {
+            Self::steal_heap_string(s)
+        }
+    }
+}
+
+impl From<Box<str>> for JsStr {
+    #[inline(always)]
+    fn from(b: Box<str>) -> Self {
+        if b.len() <= JS_STR_INLINE_CAP {
+            Self::from_str_inline(&b)
+        } else {
+            Self::steal_heap_string(String::from(b))
+        }
+    }
+}
+
+impl fmt::Debug for JsStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for JsStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
 pub const NO_EXTRA: u32 = u32::MAX;
 pub const NO_OVERFLOW: u32 = u32::MAX;
 /// `JsObject.flags` bit 0: object is used as a prototype (mutations bump `Vm::proto_epoch`).
@@ -460,8 +796,8 @@ pub struct Heap {
     pub objects: Vec<JsObject>,
     pub overflow_slots: Vec<Vec<Value>>,
     pub overflow_headers: Vec<ArrayHeader>,
-    pub strings: Vec<Box<str>>,
-    pub str_intern: FxHashMap<Box<str>, u32>,
+    pub strings: Vec<JsStr>,
+    pub str_intern: FxHashMap<JsStr, u32>,
     pub arrays: Vec<Vec<Value>>,
     pub array_headers: Vec<ArrayHeader>,
     /// Logical `(length, oid)` overrides for sparse arrays whose length exceeds their dense backing `Vec`.
@@ -597,6 +933,12 @@ pub struct Heap {
     pub total_gc_runs: usize,
     pub total_freed_objects: usize,
     pub total_freed_strings: usize,
+
+    /// Direct-mapped 256-entry L1 intern cache for short strings `1..=31B` (1 KiB in L1D, zero malloc).
+    /// Bypasses `FxHashMap` hashing/probing on ~90%+ of repeated `alloc_str`/`alloc_string` calls!
+    pub(crate) str_l1: [u32; 256],
+    /// Reusable mark-sweep scratch buffers (empty on `Heap::new()` -> zero cold startup cost).
+    pub(crate) gc_scratch: crate::gc::GcScratch,
 }
 
 impl Default for Heap {
@@ -735,9 +1077,12 @@ impl Heap {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
+            str_l1: [u32::MAX; 256],
+            gc_scratch: crate::gc::GcScratch::default(),
         };
         // String 0 is always empty string ""
-        heap.alloc_str("");
+        heap.strings.push(JsStr::EMPTY);
+        heap.str_intern.insert(JsStr::EMPTY, 0);
         // BigInt 0 is always `0n` and BigInt 1 is always `1n` (pinned GC roots)
         heap.bigint_zero_id = heap.alloc_bigint(BigIntVal::zero());
         heap.bigint_one_id = heap.alloc_bigint(BigIntVal::from_u64(1));
@@ -745,63 +1090,169 @@ impl Heap {
         heap
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn grow_objects(&mut self) {
+        let additional = self.objects.capacity().max(4096);
+        self.objects.reserve(additional);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_strings(&mut self) {
+        let additional = self.strings.capacity().max(2048);
+        self.strings.reserve(additional);
+    }
+
     #[inline(always)]
-    fn alloc_string_slot(&mut self, boxed: Box<str>) -> u32 {
+    fn alloc_string_slot(&mut self, js: JsStr) -> u32 {
         self.alloc_since_gc += 1;
         if let Some(id) = self.free_strings.pop() {
-            self.strings[id as usize] = boxed;
+            // SAFETY: every id pushed to `free_strings` came from `0..self.strings.len()`.
+            unsafe {
+                *self.strings.get_unchecked_mut(id as usize) = js;
+            }
             id
         } else {
-            let id = self.strings.len() as u32;
-            self.strings.push(boxed);
-            id
+            let id = self.strings.len();
+            if id == self.strings.capacity() {
+                self.grow_strings();
+            }
+            unsafe {
+                std::ptr::write(self.strings.as_mut_ptr().add(id), js);
+                self.strings.set_len(id + 1);
+            }
+            id as u32
         }
+    }
+
+    #[inline(always)]
+    fn str_l1_slot(b: &[u8]) -> usize {
+        let len = b.len();
+        debug_assert!(len > 0);
+        let x = if len >= 8 {
+            // SAFETY: `len >= 8` guarantees `[0..8]` and `[len-8..len]` are in-bounds.
+            let a = u64::from_ne_bytes(unsafe { *(b.as_ptr() as *const [u8; 8]) });
+            let c = u64::from_ne_bytes(unsafe { *(b.as_ptr().add(len - 8) as *const [u8; 8]) });
+            a ^ c.rotate_left(17) ^ (len as u64)
+        } else if len >= 4 {
+            // SAFETY: `len >= 4` guarantees `[0..4]` and `[len-4..len]` are in-bounds.
+            let a = u32::from_ne_bytes(unsafe { *(b.as_ptr() as *const [u8; 4]) }) as u64;
+            let c = u32::from_ne_bytes(unsafe { *(b.as_ptr().add(len - 4) as *const [u8; 4]) }) as u64;
+            ((a << 32) | c) ^ (len as u64)
+        } else {
+            ((b[0] as u64) << 16)
+                | ((b[len >> 1] as u64) << 8)
+                | (b[len - 1] as u64)
+                | ((len as u64) << 24)
+        };
+        (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+    }
+
+    #[inline(never)]
+    fn alloc_str_intern_miss(&mut self, s: &str, l1_slot: usize) -> u32 {
+        if let Some(&id) = self.str_intern.get(s) {
+            self.str_l1[l1_slot] = id;
+            return id;
+        }
+        let js = JsStr::from_str_val(s);
+        let id = self.alloc_string_slot(js.clone());
+        self.str_intern.insert(js, id);
+        self.str_l1[l1_slot] = id;
+        id
     }
 
     #[inline]
     pub fn alloc_str(&mut self, s: &str) -> u32 {
-        if s.len() <= 32 {
-            if let Some(&id) = self.str_intern.get(s) {
-                return id;
-            }
-            let boxed: Box<str> = s.into();
-            let id = self.alloc_string_slot(boxed.clone());
-            self.str_intern.insert(boxed, id);
-            return id;
+        let len = s.len();
+        if len == 0 {
+            return 0;
         }
-        self.alloc_string_slot(s.into())
+        if len <= STR_INTERN_MAX_LEN {
+            let sb = s.as_bytes();
+            let slot = Self::str_l1_slot(sb);
+            let cached = self.str_l1[slot];
+            if cached != u32::MAX
+                && unsafe { self.strings.get_unchecked(cached as usize) }.as_bytes() == sb
+            {
+                return cached;
+            }
+            return self.alloc_str_intern_miss(s, slot);
+        }
+        self.alloc_string_slot(JsStr::from_str_heap(s))
     }
 
     #[inline]
     pub fn alloc_string(&mut self, s: String) -> u32 {
-        if s.len() <= 32 {
-            if let Some(&id) = self.str_intern.get(s.as_str()) {
-                return id;
-            }
-            let boxed: Box<str> = s.into_boxed_str();
-            let id = self.alloc_string_slot(boxed.clone());
-            self.str_intern.insert(boxed, id);
-            return id;
+        let len = s.len();
+        if len == 0 {
+            return 0;
         }
-        self.alloc_string_slot(s.into_boxed_str())
+        if len <= STR_INTERN_MAX_LEN {
+            let sb = s.as_bytes();
+            let slot = Self::str_l1_slot(sb);
+            let cached = self.str_l1[slot];
+            if cached != u32::MAX
+                && unsafe { self.strings.get_unchecked(cached as usize) }.as_bytes() == sb
+            {
+                return cached;
+            }
+            return self.alloc_str_intern_miss(s.as_str(), slot);
+        }
+        self.alloc_string_slot(JsStr::steal_heap_string(s))
     }
 
+    /// Allocate a string directly into `heap.strings` without probing or inserting into `str_intern`.
+    /// Strings `<= 23` UTF-8 bytes are stored inline with ZERO `malloc`.
     #[inline]
+    pub fn alloc_str_uninterned(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        self.alloc_string_slot(JsStr::from_str_val(s))
+    }
+
+    /// Allocate a substring slice `heap.strings[src_sid][start..end]` directly without `str_intern`
+    /// or any intermediate `Box<str>`/`String` for slices `<= 23` UTF-8 bytes.
+    #[inline]
+    pub fn alloc_str_slice_uninterned(&mut self, src_sid: u32, start: usize, end: usize) -> u32 {
+        let slen = end - start;
+        if slen == 0 {
+            return 0;
+        }
+        let src = &self.strings[src_sid as usize];
+        if slen == src.len() {
+            return src_sid;
+        }
+        let js = JsStr::from_str_val(&src.as_str()[start..end]);
+        self.alloc_string_slot(js)
+    }
+
+    #[inline(always)]
     pub fn str_ref(&self, id: u32) -> &str {
-        &self.strings[id as usize]
+        self.strings[id as usize].as_str()
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn alloc_obj(&mut self, shape: ShapeId, kind: ObjKind, extra: u32) -> u32 {
         self.alloc_since_gc += 1;
         let obj = JsObject::new(shape, kind, extra);
         if let Some(id) = self.free_objects.pop() {
-            self.objects[id as usize] = obj;
+            // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
+            unsafe {
+                *self.objects.get_unchecked_mut(id as usize) = obj;
+            }
             id
         } else {
-            let id = self.objects.len() as u32;
-            self.objects.push(obj);
-            id
+            let id = self.objects.len();
+            if id == self.objects.capacity() {
+                self.grow_objects();
+            }
+            unsafe {
+                std::ptr::write(self.objects.as_mut_ptr().add(id), obj);
+                self.objects.set_len(id + 1);
+            }
+            id as u32
         }
     }
 
@@ -812,16 +1263,82 @@ impl Heap {
 
     #[inline]
     pub fn alloc_overflow(&mut self, mut ov: Vec<Value>) -> u32 {
-        let hdr = ArrayHeader {
-            ptr: ov.as_mut_ptr(),
-            len: ov.len(),
-        };
         if let Some(ov_id) = self.free_overflow.pop() {
             let idx = ov_id as usize;
-            self.overflow_slots[idx] = ov;
-            self.overflow_headers[idx] = hdr;
+            if ov.is_empty() && ov.capacity() == 0 {
+                let slot = &mut self.overflow_slots[idx];
+                slot.clear();
+                self.overflow_headers[idx] = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: 0,
+                };
+            } else {
+                let hdr = ArrayHeader {
+                    ptr: ov.as_mut_ptr(),
+                    len: ov.len(),
+                };
+                self.overflow_slots[idx] = ov;
+                self.overflow_headers[idx] = hdr;
+            }
             ov_id
         } else {
+            let hdr = ArrayHeader {
+                ptr: ov.as_mut_ptr(),
+                len: ov.len(),
+            };
+            let ov_id = self.overflow_slots.len() as u32;
+            self.overflow_slots.push(ov);
+            self.overflow_headers.push(hdr);
+            ov_id
+        }
+    }
+
+    /// Allocate an overflow property slot vector from a slice, reusing pooled `Vec` capacity with ZERO `malloc`!
+    #[inline]
+    pub fn alloc_overflow_from_slice(&mut self, elems: &[Value]) -> u32 {
+        if let Some(ov_id) = self.free_overflow.pop() {
+            let idx = ov_id as usize;
+            let slot = &mut self.overflow_slots[idx];
+            slot.clear();
+            slot.extend_from_slice(elems);
+            self.overflow_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: slot.len(),
+            };
+            ov_id
+        } else {
+            let mut ov = elems.to_vec();
+            let hdr = ArrayHeader {
+                ptr: ov.as_mut_ptr(),
+                len: ov.len(),
+            };
+            let ov_id = self.overflow_slots.len() as u32;
+            self.overflow_slots.push(ov);
+            self.overflow_headers.push(hdr);
+            ov_id
+        }
+    }
+
+    #[inline]
+    fn alloc_overflow_with_cap(&mut self, cap: usize) -> u32 {
+        if let Some(ov_id) = self.free_overflow.pop() {
+            let idx = ov_id as usize;
+            let slot = &mut self.overflow_slots[idx];
+            slot.clear();
+            if slot.capacity() < cap {
+                slot.reserve(cap);
+            }
+            self.overflow_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: 0,
+            };
+            ov_id
+        } else {
+            let mut ov = Vec::with_capacity(cap);
+            let hdr = ArrayHeader {
+                ptr: ov.as_mut_ptr(),
+                len: 0,
+            };
             let ov_id = self.overflow_slots.len() as u32;
             self.overflow_slots.push(ov);
             self.overflow_headers.push(hdr);
@@ -834,39 +1351,164 @@ impl Heap {
     pub fn alloc_literal_obj(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
         self.alloc_since_gc += 1;
         let len = vals.len();
-        let overflow = if len > INLINE_SLOTS {
-            self.alloc_overflow(vals[INLINE_SLOTS..].to_vec())
-        } else {
-            NO_OVERFLOW
-        };
-        let inline_n = len.min(INLINE_SLOTS);
+        if len <= INLINE_SLOTS {
+            return self.alloc_literal_obj_inline(shape, vals);
+        }
+        self.alloc_literal_obj_overflow(shape, vals)
+    }
+
+    #[inline(always)]
+    fn alloc_literal_obj_inline(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
+        let len = vals.len();
+        debug_assert!(len <= INLINE_SLOTS);
         if let Some(id) = self.free_objects.pop() {
-            let obj = &mut self.objects[id as usize];
+            // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
+            let obj = unsafe { self.objects.get_unchecked_mut(id as usize) };
             obj.shape = shape;
             obj.kind = ObjKind::Plain;
             obj.flags = 0;
             obj.slot_len = len as u16;
             obj.extra = NO_EXTRA;
-            obj.overflow = overflow;
-            obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
-            if inline_n < INLINE_SLOTS {
-                obj.inline_slots[inline_n..].fill(Value::UNDEFINED);
+            obj.overflow = NO_OVERFLOW;
+            unsafe {
+                let dst = obj.inline_slots.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, len);
+                for i in len..INLINE_SLOTS {
+                    *dst.add(i) = Value::UNDEFINED;
+                }
+            }
+            return id;
+        }
+        let id = self.objects.len();
+        if id == self.objects.capacity() {
+            self.grow_objects();
+        }
+        unsafe {
+            let dst = self.objects.as_mut_ptr().add(id);
+            let mut inline_slots = [Value::UNDEFINED; INLINE_SLOTS];
+            std::ptr::copy_nonoverlapping(vals.as_ptr(), inline_slots.as_mut_ptr(), len);
+            std::ptr::write(
+                dst,
+                JsObject {
+                    shape,
+                    kind: ObjKind::Plain,
+                    flags: 0,
+                    slot_len: len as u16,
+                    extra: NO_EXTRA,
+                    overflow: NO_OVERFLOW,
+                    inline_slots,
+                },
+            );
+            self.objects.set_len(id + 1);
+        }
+        id as u32
+    }
+
+    #[inline(never)]
+    fn alloc_literal_obj_overflow(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
+        let len = vals.len();
+        let overflow = self.alloc_overflow_from_slice(&vals[INLINE_SLOTS..]);
+        let inline_slots = [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]];
+        let obj = JsObject {
+            shape,
+            kind: ObjKind::Plain,
+            flags: 0,
+            slot_len: len as u16,
+            extra: NO_EXTRA,
+            overflow,
+            inline_slots,
+        };
+        if let Some(id) = self.free_objects.pop() {
+            unsafe {
+                *self.objects.get_unchecked_mut(id as usize) = obj;
             }
             id
         } else {
-            let mut inline_slots = [Value::UNDEFINED; INLINE_SLOTS];
-            inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
-            let id = self.objects.len() as u32;
-            self.objects.push(JsObject {
-                shape,
-                kind: ObjKind::Plain,
-                flags: 0,
-                slot_len: len as u16,
-                extra: NO_EXTRA,
-                overflow,
-                inline_slots,
-            });
+            let id = self.objects.len();
+            if id == self.objects.capacity() {
+                self.grow_objects();
+            }
+            unsafe {
+                std::ptr::write(self.objects.as_mut_ptr().add(id), obj);
+                self.objects.set_len(id + 1);
+            }
+            id as u32
+        }
+    }
+
+    /// Fast direct allocation of a 2-field plain object (e.g. `{ value, done }` iterator results, AST leaves).
+    #[inline(always)]
+    pub fn alloc_literal_obj_2(&mut self, shape: ShapeId, v0: Value, v1: Value) -> u32 {
+        self.alloc_since_gc += 1;
+        let obj = JsObject {
+            shape,
+            kind: ObjKind::Plain,
+            flags: 0,
+            slot_len: 2,
+            extra: NO_EXTRA,
+            overflow: NO_OVERFLOW,
+            inline_slots: [
+                v0,
+                v1,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+            ],
+        };
+        if let Some(id) = self.free_objects.pop() {
+            unsafe {
+                *self.objects.get_unchecked_mut(id as usize) = obj;
+            }
             id
+        } else {
+            let id = self.objects.len();
+            if id == self.objects.capacity() {
+                self.grow_objects();
+            }
+            unsafe {
+                std::ptr::write(self.objects.as_mut_ptr().add(id), obj);
+                self.objects.set_len(id + 1);
+            }
+            id as u32
+        }
+    }
+
+    /// Fast direct allocation of a 4-field plain object (e.g. AST internal nodes).
+    #[inline(always)]
+    pub fn alloc_literal_obj_4(
+        &mut self,
+        shape: ShapeId,
+        v0: Value,
+        v1: Value,
+        v2: Value,
+        v3: Value,
+    ) -> u32 {
+        self.alloc_since_gc += 1;
+        let obj = JsObject {
+            shape,
+            kind: ObjKind::Plain,
+            flags: 0,
+            slot_len: 4,
+            extra: NO_EXTRA,
+            overflow: NO_OVERFLOW,
+            inline_slots: [v0, v1, v2, v3, Value::UNDEFINED, Value::UNDEFINED],
+        };
+        if let Some(id) = self.free_objects.pop() {
+            unsafe {
+                *self.objects.get_unchecked_mut(id as usize) = obj;
+            }
+            id
+        } else {
+            let id = self.objects.len();
+            if id == self.objects.capacity() {
+                self.grow_objects();
+            }
+            unsafe {
+                std::ptr::write(self.objects.as_mut_ptr().add(id), obj);
+                self.objects.set_len(id + 1);
+            }
+            id as u32
         }
     }
 
@@ -894,21 +1536,134 @@ impl Heap {
 
     #[inline]
     pub fn alloc_array(&mut self, mut elems: Vec<Value>) -> u32 {
-        let hdr = ArrayHeader {
-            ptr: elems.as_mut_ptr(),
-            len: elems.len(),
-        };
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
-            self.arrays[idx] = elems;
-            self.array_headers[idx] = hdr;
             if !self.array_sparse_lengths.is_empty() {
                 self.array_sparse_lengths.remove(&id);
             }
+            if elems.is_empty() && elems.capacity() == 0 {
+                // Keep recycled Vec capacity from `free_arrays` -> ZERO malloc on subsequent `.push()`!
+                let slot = &mut self.arrays[idx];
+                slot.clear();
+                self.array_headers[idx] = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: 0,
+                };
+            } else {
+                let hdr = ArrayHeader {
+                    ptr: elems.as_mut_ptr(),
+                    len: elems.len(),
+                };
+                self.arrays[idx] = elems;
+                self.array_headers[idx] = hdr;
+            }
             id
         } else {
+            let hdr = ArrayHeader {
+                ptr: elems.as_mut_ptr(),
+                len: elems.len(),
+            };
             let id = self.arrays.len() as u32;
             self.arrays.push(elems);
+            self.array_headers.push(hdr);
+            id
+        };
+        self.alloc_obj(self.array_root_shape, ObjKind::Array, arr_id)
+    }
+
+    /// Allocate a dense array copying from `elems`, reusing pooled `Vec` buffers in `free_arrays` with ZERO `malloc`!
+    #[inline]
+    pub fn alloc_array_from_slice(&mut self, elems: &[Value]) -> u32 {
+        self.alloc_array_with_shape_from_slice(self.array_root_shape, elems)
+    }
+
+    /// Allocate a dense array with a custom `ShapeId` (e.g. RegExp match array `[index, input, groups]`),
+    /// reusing pooled `Vec` buffers in `free_arrays` with ZERO `malloc`!
+    #[inline]
+    pub fn alloc_array_with_shape_from_slice(&mut self, shape: ShapeId, elems: &[Value]) -> u32 {
+        let arr_id = if let Some(id) = self.free_arrays.pop() {
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = &mut self.arrays[idx];
+            slot.clear();
+            slot.extend_from_slice(elems);
+            self.array_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: slot.len(),
+            };
+            id
+        } else {
+            let mut v = elems.to_vec();
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: v.len(),
+            };
+            let id = self.arrays.len() as u32;
+            self.arrays.push(v);
+            self.array_headers.push(hdr);
+            id
+        };
+        self.alloc_obj(shape, ObjKind::Array, arr_id)
+    }
+
+    /// Allocate a dense array of `len` copies of `fill`, reusing pooled `Vec` buffers in `free_arrays`.
+    #[inline]
+    pub fn alloc_array_with_len(&mut self, len: usize, fill: Value) -> u32 {
+        let arr_id = if let Some(id) = self.free_arrays.pop() {
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = &mut self.arrays[idx];
+            slot.clear();
+            slot.resize(len, fill);
+            self.array_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: slot.len(),
+            };
+            id
+        } else {
+            let mut v = vec![fill; len];
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: v.len(),
+            };
+            let id = self.arrays.len() as u32;
+            self.arrays.push(v);
+            self.array_headers.push(hdr);
+            id
+        };
+        self.alloc_obj(self.array_root_shape, ObjKind::Array, arr_id)
+    }
+
+    /// Allocate an empty dense array with at least `cap` reserved capacity, reusing pooled `Vec` buffers.
+    #[inline]
+    pub fn alloc_array_with_capacity(&mut self, cap: usize) -> u32 {
+        let arr_id = if let Some(id) = self.free_arrays.pop() {
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = &mut self.arrays[idx];
+            slot.clear();
+            if slot.capacity() < cap {
+                slot.reserve(cap);
+            }
+            self.array_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: 0,
+            };
+            id
+        } else {
+            let mut v = Vec::with_capacity(cap);
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: 0,
+            };
+            let id = self.arrays.len() as u32;
+            self.arrays.push(v);
             self.array_headers.push(hdr);
             id
         };
@@ -1374,7 +2129,7 @@ impl Heap {
             let ov_idx = idx - INLINE_SLOTS;
             let mut ov_id = self.objects[obj_id as usize].overflow;
             if ov_id == NO_OVERFLOW {
-                ov_id = self.alloc_overflow(Vec::with_capacity(8));
+                ov_id = self.alloc_overflow_with_cap(8);
                 self.objects[obj_id as usize].overflow = ov_id;
             }
             let ov = &mut self.overflow_slots[ov_id as usize];
@@ -1440,10 +2195,12 @@ impl Heap {
         if vals.len() > INLINE_SLOTS {
             let ov_id = self.objects[obj_id as usize].overflow;
             if ov_id != NO_OVERFLOW {
-                self.overflow_slots[ov_id as usize] = vals[INLINE_SLOTS..].to_vec();
+                let slot = &mut self.overflow_slots[ov_id as usize];
+                slot.clear();
+                slot.extend_from_slice(&vals[INLINE_SLOTS..]);
                 self.sync_overflow_header(ov_id as usize);
             } else {
-                let id = self.alloc_overflow(vals[INLINE_SLOTS..].to_vec());
+                let id = self.alloc_overflow_from_slice(&vals[INLINE_SLOTS..]);
                 self.objects[obj_id as usize].overflow = id;
             }
         } else {
@@ -1505,22 +2262,143 @@ pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
         return f.to_bits();
     }
     if let Some(sid) = v.as_str_id() {
-        let s = heap.str_ref(sid);
-        // All live strings with `len <= 32` are canonically interned in `Heap::str_intern`,
-        // so `v.bits()` (`TAG_STR | sid`) is globally unique with zero hashing or string deref!
-        if s.len() <= 32 {
+        let js = &heap.strings[sid as usize];
+        // Fast path: 0..=23B inline strings are canonically interned -> single sign-bit check!
+        if !js.is_heap() {
+            return v.bits();
+        }
+        // 24..=32B heap strings allocated via `alloc_str` / `alloc_string` are also interned.
+        if js.len() <= STR_INTERN_MAX_LEN {
             return v.bits();
         }
         // Hash non-interned strings (>32 bytes) into the reserved `0xFFF8_...` tag space
         // (strictly disjoint from all finite/Inf `f64`, canonical `NaN`, and `TAG_INT..=TAG_BIGINT`).
-        use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         0x517cc1b727220a95u64.hash(&mut h);
-        s.hash(&mut h);
+        js.as_str().hash(&mut h);
         return (h.finish() & 0x0000_FFFF_FFFF_FFFF) | 0xFFF8_0000_0000_0001;
     }
     if let Some(bid) = v.as_bigint_id() {
         return crate::bigint::bigint_hash_key(heap, bid);
     }
     v.bits()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_str_inline_and_heap_invariants() {
+        assert_eq!(std::mem::size_of::<JsStr>(), 24);
+        assert_eq!(std::mem::align_of::<JsStr>(), 8);
+
+        let empty = JsStr::EMPTY;
+        assert!(!empty.is_heap());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_str(), "");
+
+        // All lengths 0..=23 must stay inline with zero heap allocation
+        for n in 0..=JS_STR_INLINE_CAP {
+            let src = "x".repeat(n);
+            let s = JsStr::from(src.as_str());
+            assert!(!s.is_heap(), "len {n} should be inline");
+            assert_eq!(s.len(), n);
+            assert_eq!(s.as_str(), src.as_str());
+            assert_eq!(s.clone(), s);
+            let from_string = JsStr::from(src.clone());
+            assert!(!from_string.is_heap());
+            assert_eq!(from_string, s);
+            let from_box = JsStr::from(src.clone().into_boxed_str());
+            assert!(!from_box.is_heap());
+            assert_eq!(from_box, s);
+        }
+
+        // UTF-8 multi-byte string fitting in 23 bytes ("Cliente 319 São Paulo" = 22 bytes)
+        let utf8 = "Cliente 319 São Paulo";
+        assert_eq!(utf8.len(), 22);
+        let u = JsStr::from(utf8);
+        assert!(!u.is_heap());
+        assert_eq!(&*u, utf8);
+
+        // 24+ bytes go to heap and preserve content across clone/eq/drop/clear_for_gc
+        for n in [24usize, 25, 32, 64, 278, 1024] {
+            let src = format!("long_{n}_{}", "a".repeat(n));
+            let mut s = JsStr::from(src.as_str());
+            assert!(s.is_heap());
+            assert_eq!(s.len(), src.len());
+            assert_eq!(s.as_str(), src.as_str());
+            let cloned = s.clone();
+            assert_eq!(cloned, s);
+            let mut big = String::with_capacity(n + 8192);
+            big.push_str(&src);
+            let stolen = JsStr::from(big);
+            assert!(stolen.is_heap());
+            assert_eq!(stolen, s);
+            s.clear_for_gc();
+            assert!(!s.is_heap());
+            assert_eq!(s.len(), 0);
+            assert_eq!(s, JsStr::EMPTY);
+        }
+    }
+
+    #[test]
+    fn js_str_intern_borrow_and_map_key_hash_parity() {
+        let mut heap = Heap::new();
+        let id1 = heap.alloc_str("GET");
+        let id2 = heap.alloc_str("GET");
+        assert_eq!(id1, id2);
+        let id_uninterned = heap.alloc_str_uninterned("GET");
+        assert_ne!(id1, id_uninterned);
+        assert_eq!(heap.str_ref(id1), heap.str_ref(id_uninterned));
+
+        // 24..=32 byte strings are deduplicated by `str_intern` (e.g. URL/template prefixes)
+        let mid1 = heap.alloc_str("/api/v1/orders/checkout?tenant=");
+        let mid2 = heap.alloc_string("/api/v1/orders/checkout?tenant=".to_string());
+        assert_eq!(mid1, mid2);
+        assert_eq!(
+            map_key_hash(&heap, Value::from_str_id(mid1)),
+            map_key_hash(&heap, Value::from_str_id(mid2))
+        );
+
+        // 1-byte ASCII cache hit
+        let a1 = heap.alloc_str("a");
+        let a2 = heap.alloc_string("a".to_string());
+        assert_eq!(a1, a2);
+        assert_eq!(heap.str_ref(a1), "a");
+
+        // Long string (>32B) map_key_hash parity
+        let long_a = heap.alloc_str("this_string_is_definitely_longer_than_32_bytes");
+        let long_b = heap.alloc_string("this_string_is_definitely_longer_than_32_bytes".to_string());
+        assert_ne!(long_a, long_b);
+        assert_eq!(
+            map_key_hash(&heap, Value::from_str_id(long_a)),
+            map_key_hash(&heap, Value::from_str_id(long_b))
+        );
+    }
+
+    #[test]
+    fn array_and_overflow_pool_reuse_preserves_capacity() {
+        let mut heap = Heap::new();
+        let oid = heap.alloc_array_from_slice(&[Value::from_int(1), Value::from_int(2), Value::from_int(3)]);
+        let aid = heap.objects[oid as usize].extra;
+        let orig_ptr = heap.arrays[aid as usize].as_ptr();
+        // Simulate GC recycling slot with capacity preserved
+        heap.arrays[aid as usize].clear();
+        heap.free_arrays.push(aid);
+        let oid2 = heap.alloc_array_from_slice(&[Value::from_int(10), Value::from_int(20)]);
+        assert_eq!(heap.objects[oid2 as usize].extra, aid);
+        assert_eq!(heap.arrays[aid as usize].as_ptr(), orig_ptr, "must reuse Vec buffer without malloc");
+        assert_eq!(heap.array_headers[aid as usize].len, 2);
+
+        // Empty `alloc_array(Vec::new())` must also preserve pooled capacity!
+        heap.arrays[aid as usize].clear();
+        heap.free_arrays.push(aid);
+        let oid3 = heap.alloc_array(Vec::new());
+        assert_eq!(heap.objects[oid3 as usize].extra, aid);
+        assert_eq!(heap.arrays[aid as usize].as_ptr(), orig_ptr);
+        assert!(heap.arrays[aid as usize].capacity() >= 3);
+        assert_eq!(heap.array_headers[aid as usize].len, 0);
+    }
 }

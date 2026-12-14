@@ -20,7 +20,7 @@ pub struct Shape {
     pub transitions: FxHashMap<Atom, ShapeId>,
     pub proto_transitions: FxHashMap<u32, ShapeId>,
     fast_transitions: [(Atom, ShapeId); 4],
-    fast_next: u8,
+    fast_len: u8,
 }
 
 impl Shape {
@@ -32,15 +32,19 @@ impl Shape {
             transitions: FxHashMap::default(),
             proto_transitions: FxHashMap::default(),
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            fast_next: 0,
+            fast_len: 0,
         }
     }
 
     #[inline(always)]
-    fn record_fast_transition(&mut self, key: Atom, next: ShapeId) {
-        let idx = (self.fast_next & 3) as usize;
-        self.fast_transitions[idx] = (key, next);
-        self.fast_next = self.fast_next.wrapping_add(1);
+    fn record_transition(&mut self, key: Atom, next: ShapeId) {
+        let len = self.fast_len as usize;
+        if len < 4 {
+            self.fast_transitions[len] = (key, next);
+            self.fast_len = (len + 1) as u8;
+        } else {
+            self.transitions.insert(key, next);
+        }
     }
 
     #[inline(always)]
@@ -78,8 +82,9 @@ impl Default for ShapeTable {
 impl ShapeTable {
     pub fn new() -> Self {
         let mut table = Self {
-            shapes: Vec::with_capacity(128),
-            root_by_proto: FxHashMap::default(),
+            // Startup registers ~1,155 built-in prototype shapes; 1,280 avoids 4 Vec reallocs on cold start.
+            shapes: Vec::with_capacity(1280),
+            root_by_proto: FxHashMap::with_capacity_and_hasher(64, Default::default()),
         };
         // Shape 0: empty object with null prototype (patched/replaced once Object.prototype exists)
         table.root_for_proto(INVALID_OBJ);
@@ -106,9 +111,11 @@ impl ShapeTable {
     #[inline]
     pub fn transition_add(&mut self, from: ShapeId, key: Atom) -> (ShapeId, u16) {
         let parent = &self.shapes[from as usize];
-        // Fast path 1: 4-entry inline polymorphic transition cache (zero hashing, zero lookup)
-        for &(fk, fnext) in &parent.fast_transitions {
-            if fnext != u32::MAX && fk == key {
+        // Fast path 1: 4-entry inline polymorphic transition array (zero hashing, zero FxHashMap alloc!)
+        let fast_len = parent.fast_len as usize;
+        for i in 0..fast_len {
+            let (fk, fnext) = parent.fast_transitions[i];
+            if fk == key {
                 return (fnext, parent.prop_order.len() as u16);
             }
         }
@@ -116,11 +123,11 @@ impl ShapeTable {
         if let Some(slot) = parent.lookup(key) {
             return (from, slot);
         }
-        // Fast path 3: cached outgoing transition in map
-        if let Some(&next) = parent.transitions.get(&key) {
-            let slot = parent.prop_order.len() as u16;
-            self.shapes[from as usize].record_fast_transition(key, next);
-            return (next, slot);
+        // Fast path 3: cached outgoing transition in spill map (only allocated if > 4 children)
+        if fast_len == 4 && !parent.transitions.is_empty() {
+            if let Some(&next) = parent.transitions.get(&key) {
+                return (next, parent.prop_order.len() as u16);
+            }
         }
         // Cold path: create a new child Shape
         let parent_len = parent.prop_order.len();
@@ -151,11 +158,9 @@ impl ShapeTable {
             transitions: FxHashMap::default(),
             proto_transitions: FxHashMap::default(),
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            fast_next: 0,
+            fast_len: 0,
         });
-        let from_shape = &mut self.shapes[from as usize];
-        from_shape.transitions.insert(key, next_id);
-        from_shape.record_fast_transition(key, next_id);
+        self.shapes[from as usize].record_transition(key, next_id);
         (next_id, slot)
     }
 
@@ -260,5 +265,16 @@ mod tests {
         let re_proto = table.with_proto(small, 99);
         assert_eq!(table.get(re_proto).proto, 99);
         assert_eq!(table.get(re_proto).prop_order, vec![Atom(1), Atom(2), Atom(3)]);
+
+        // Polymorphic fan-out > 4 children from the same root shape (inline 4 + map spill)
+        let mut children = Vec::new();
+        for k in 0..8u32 {
+            let (cid, cslot) = table.transition_add(root, Atom(700 + k));
+            assert_eq!(cslot, 0);
+            children.push(cid);
+        }
+        for (k, &cid) in children.iter().enumerate() {
+            assert_eq!(table.transition_add(root, Atom(700 + k as u32)), (cid, 0));
+        }
     }
 }
