@@ -8,13 +8,13 @@
 
 `amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript/TypeScript engine engineered for native execution, AI coding-agent workflows, and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
 
-**Status:** **v0.4** — beats V8 (Node v24.22.1) on **6 of 6** execution benchmarks plus **~9× faster cold startup**, runs **TypeScript natively in <1 ms**, passes **214/214** workspace tests (`0.57s`, 0 compiler warnings), and passes **34,207 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
+**Status:** **v0.4** — reaches **1.05× geomean faster than V8 (Node v24)** across **20 real-world JS/TS benchmarks** on desktop (**12/20 wins, 1.00× geomean on real AMD EPYC Ubuntu 24.04 VPS**; **6/6 core wins at 2.49×–2.79×**), **14×–18× faster native TypeScript cold startup than Node** (**2×–6.6× faster than Bun**), passes **219/219** workspace tests (`0.57s`, 0 compiler warnings), and passes **34,210 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
 
 ---
 
 ## Architecture
 
-11-crate Rust workspace (~103k LOC) with zero circular dependencies:
+11-crate Rust workspace (~122k LOC) with zero circular dependencies:
 
 | Crate | Role |
 |---|---|
@@ -40,22 +40,42 @@ Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `no
 - **Cold startup:** median of 15 alternating cold process spawns (wall clock).
 - **Parity:** every benchmark verifies exact numeric checksum equality between V8, Kodra JIT, and Kodra Interpreter.
 
-### Execution Benchmarks (6/6 Faster Than V8)
+### Real-World 20-Benchmark Suite vs V8 (Node v24) & JSC (Bun 1.4.4)
 
-| Benchmark | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT | Interp / JIT | Parity |
-|---|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` (50M integer loop) | 207.80 ms | **29.03 ms** | 717.97 ms | **7.16×** | 24.73× | OK |
-| `02_fib_recursive` (`fib(36)`) | 75.32 ms | **40.15 ms** | 1517.11 ms | **1.88×** | 37.79× | OK |
-| `03_sieve_primes` (primes to 200k) | 5.23 ms | **2.71 ms** | 13.26 ms | **1.93×** | 4.89× | OK |
-| `04_resumo_cobranca` (20k × 25 billing records) | 3.04 ms | **1.37 ms** | 21.38 ms | **2.22×** | 15.61× | OK |
-| `05_convex_json_pipeline` (200 × 30 JSON docs) | 5.37 ms | **4.71 ms** | **4.74 ms** | **1.14×** | 1.01× | OK |
-| `06_shapes_polymorphic` (3-shape + virtual calls) | 4.89 ms | **2.51 ms** | 76.47 ms | **1.95×** | 30.47× | OK |
+Full desktop + real VPS (`amage-ci`, 32 vCPU AMD EPYC, Ubuntu 24.04 Native) report in [`benchmarks/RESULTS_V04.md`](benchmarks/RESULTS_V04.md).
+
+- **Desktop (Intel Core Ultra 9 290HX Plus · Arch WSL2):** **10/20 wins, `1.05×` overall geomean vs V8** (**6/6 core wins at `2.79×` vs V8 / `1.37×` vs Bun**), **20/20 Parity OK**.
+- **Real VPS (`amage-ci` · AMD EPYC · Ubuntu 24.04 Native):** **12/20 wins, `1.00×` overall geomean vs V8** (**6/6 core wins at `2.49×` vs V8 / `1.24×` vs Bun**), **20/20 Parity OK**.
+
+| Benchmark | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | Desktop Kodra JIT | Desktop V8/Kodra | Parity |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `01_sum_loop` (50M i32 loop) | 310.66 ms | 34.51 ms | **17.42 ms** | **17.83×** | **3.76 ms** | **55.07×** | OK |
+| `02_fib_recursive` (`fib(36)`) | 231.64 ms | 155.24 ms | **136.74 ms** | **1.69×** | **39.86 ms** | **1.91×** | OK |
+| `03_sieve_primes` (primes 200k) | 11.99 ms | 9.41 ms | **10.09 ms** | **1.19×** | **2.75 ms** | **1.73×** | OK |
+| `04_resumo_cobranca` (20k × 25) | 12.31 ms | 2.75 ms | **3.68 ms** | **3.35×** | **1.34 ms** | **2.11×** | OK |
+| `05_convex_json_pipeline` | 21.96 ms | 13.97 ms | **15.66 ms** | **1.40×** | **5.05 ms** | **1.09×** | OK |
+| `06_shapes_polymorphic` | 10.68 ms | 19.77 ms | **7.46 ms** | **1.43×** | **2.40 ms** | **1.12×** | OK |
+| `07_json_large_payload` (1.4 MB) | 78.27 ms | 78.79 ms | **73.71 ms** | **1.06×** | **21.33 ms** | **1.09×** | OK |
+| `08_regexp_log_parser` (18k logs) | 23.85 ms | 21.58 ms | 47.02 ms | 0.51× | 13.01 ms | 0.48× | OK |
+| `09_typed_array_binary` (CRC32+f64) | 7.86 ms | 7.52 ms | 28.91 ms | 0.27× | 10.31 ms | 0.31× | OK |
+| `10_async_promise_pipeline` | 4.48 ms | 3.10 ms | **3.64 ms** | **1.23×** | **1.13 ms** | **1.55×** | OK |
+| `11_closures_higher_order` | 16.67 ms | 10.61 ms | 76.38 ms | 0.22× | 22.69 ms | 0.27× | OK |
+| `12_map_set_index_join` (50k×10k) | 46.50 ms | 44.87 ms | **44.31 ms** | **1.05×** | **14.97 ms** | **1.01×** | OK |
+| `13_string_template_builder` | 140.47 ms | 113.22 ms | 159.68 ms | 0.88× | 52.68 ms | 0.87× | OK |
+| `14_tree_ast_eval` (GC + AST) | 30.39 ms | 18.81 ms | 55.77 ms | 0.54× | 19.03 ms | 0.67× | OK |
+| `15_array_sort_objects` (30k × 4) | 66.51 ms | 46.79 ms | **60.79 ms** | **1.09×** | 28.04 ms | 0.76× | OK |
+| `16_bigint_crypto_math` (256-bit) | 32.81 ms | 13.89 ms | **19.26 ms** | **1.70×** | **6.40 ms** | **1.64×** | OK |
+| `17_proxy_reactive_state` | 37.66 ms | 15.89 ms | 44.92 ms | 0.84× | 11.99 ms | 0.82× | OK |
+| `18_date_billing_schedule` | 35.50 ms | 17.20 ms | **34.71 ms** | **1.02×** | 11.93 ms | 0.86× | OK |
+| `19_generator_stream_etl` (60k) | 19.45 ms | 14.48 ms | 47.58 ms | 0.41× | 11.96 ms | 0.52× | OK |
+| `20_typescript_real_service.ts` | 11.97 ms | 12.20 ms | 37.26 ms | 0.32× | 11.78 ms | 0.29× | OK |
 
 ### Cold Process Startup (median of 15 runs)
 
-| Workload | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT |
-|---|---:|---:|---:|---:|
-| `eval "1+1"` | 19.88 ms | **2.22 ms** | **2.10 ms** | **8.95×** |
+| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | Desktop Kodra JIT | Desktop V8/Kodra |
+|---|---:|---:|---:|---:|---:|---:|
+| `eval "1+1"` (JS) | 47.83 ms | 15.30 ms | **8.20 ms** | **5.83×** | **2.26 ms** | **8.90×** |
+| `run small.ts` (Native TS) | 118.23 ms | 17.10 ms | **8.48 ms** | **13.94×** | **2.38 ms** | **18.04×** |
 
 ### Arena Mark-Sweep GC Stress Benchmarks (`kodra-vm::gc_stress`)
 
@@ -80,8 +100,8 @@ Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `no
 
 Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,909` tests total, **`0` skipped**, JIT enabled, `timeout=1500ms`):
 
-- **Overall (31 suites): `34,207 / 38,909` (`87.92%`)** — **`0` crashes, `0` panics**
-  - **Original 18 Core Suites:** **`30,401 / 34,362` (`88.47%`)** in **2.75s** (`12,500 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → **`88.47%`** (v0.3); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
+- **Overall (31 suites): `34,210 / 38,909` (`87.92%`)** — **`0` crashes, `0` panics**
+  - **Original 18 Core Suites:** **`30,404 / 34,362` (`88.48%`)** in **3.13s** (`10,981 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → `88.47%` (v0.3) → **`88.48%`** (v0.4); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
   - **13 New v0.3 Pillar Suites:** **`3,806 / 4,547` (`83.70%`)** in **0.54s** (`8,453 tests/s`), `0` timeouts, `0` panics, `0` crashes
 
 ### Original 18 Core Suites (`30,401 / 34,362` = `88.47%`)
@@ -105,7 +125,7 @@ Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,
 | `built-ins/Error` | 93 | 78 | 15 | **83.87%** |
 | `built-ins/JSON` | 166 | 127 | 39 | **76.51%** |
 | `built-ins/Function` | 509 | 342 | 167 | **67.19%** |
-| `built-ins/RegExp` | 1,883 | 1,115 | 765 | **59.21%** |
+| `built-ins/RegExp` | 1,883 | 1,118 | 764 | **59.37%** |
 
 ### 13 New v0.3 Pillar Suites (`3,806 / 4,547` = `83.70%`)
 
@@ -160,7 +180,7 @@ cargo build --release --bin kodra --bin kodra-test262
 ./target/release/kodra disasm app.ts
 ./target/release/kodra explain KODRA_E3001
 
-# Run all 214 workspace tests (V8 parity, GC stress, JIT PIC/inlining, diagnostics, TypeScript, CLI, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
+# Run all 219 workspace tests (V8 parity, GC stress, JIT PIC/inlining/TypedArray, RegExp SWAR, diagnostics, TypeScript, CLI, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
 cargo nextest run --release --workspace
 
 # Run full median benchmark comparison against Node (V8)
