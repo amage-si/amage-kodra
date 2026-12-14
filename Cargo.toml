@@ -9,6 +9,7 @@ members = [
     "crates/kodra-jit",
     "crates/kodra-wasm-aot",
     "crates/kodra-cli",
+    "crates/kodra-test262",
 ]
 
 [workspace.package]
