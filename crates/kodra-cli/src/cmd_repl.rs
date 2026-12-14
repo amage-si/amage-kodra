@@ -264,8 +264,9 @@ fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64
         (raw.to_owned(), None, false)
     };
 
-    // Rewrite top-level `let`/`const` declarations to `var` so bindings persist cleanly across REPL turns
-    let (prepared, rewrote_decls) = rewrite_repl_top_level_decls(&stripped);
+    // Rewrite top-level `let`/`const` declarations to `var` (exact same byte length: `const` -> `var  `)
+    // so bindings persist across REPL turns while preserving 1:1 byte offsets for original `.ts` snippets!
+    let prepared = rewrite_repl_top_level_decls(&stripped);
     let trimmed = prepared.trim();
 
     // If the input looks like an object literal `{ a: 1 }`, try evaluating as `({ a: 1 })` first
@@ -275,10 +276,10 @@ fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64
         if kodra_parser::parse(&wrapped, &mut probe_interner).is_ok() {
             (wrapped, false)
         } else {
-            (prepared, transformed && !rewrote_decls)
+            (prepared, true)
         }
     } else {
-        (prepared, transformed && !rewrote_decls)
+        (prepared, true)
     };
 
     let res = vm.eval_with_source(EvalSource {
@@ -286,7 +287,11 @@ fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64
         executable: &final_exec,
         original: if use_original { Some(raw) } else { None },
         kind: SourceKind::Repl,
-        offset_map: if use_original { offset_map } else { None },
+        offset_map: if use_original && transformed {
+            offset_map
+        } else {
+            None
+        },
     });
 
     match res {
@@ -347,17 +352,17 @@ fn is_input_incomplete(src: &str, ts_mode: bool) -> bool {
     matches!(classify_input(&check_src), InputCompleteness::Incomplete)
 }
 
-/// Rewrite top-level `let` / `const` keywords (at brace/paren/bracket depth 0) to `var`
-/// so REPL bindings persist across evaluations and can be interactively redefined.
-fn rewrite_repl_top_level_decls(src: &str) -> (String, bool) {
+/// Rewrite top-level `let` / `const` keywords (at brace/paren/bracket depth 0) to `var` / `var  `
+/// (preserving exact byte length 1:1!) so REPL bindings persist across evaluations without shifting spans.
+fn rewrite_repl_top_level_decls(src: &str) -> String {
     let mut lex = Lexer::new(src);
-    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut edits: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut depth = 0u32;
     let mut prev_boundary = true;
 
     loop {
         let Ok(tok) = lex.next_token() else {
-            return (src.to_owned(), false);
+            return src.to_owned();
         };
         match tok.kind {
             TokKind::Eof => break,
@@ -372,8 +377,12 @@ fn rewrite_repl_top_level_decls(src: &str) -> (String, bool) {
             TokKind::Semi => {
                 prev_boundary = true;
             }
-            TokKind::Let | TokKind::Const if depth == 0 && (prev_boundary || tok.line_before) => {
-                edits.push((tok.span.start as usize, tok.span.end as usize));
+            TokKind::Let if depth == 0 && (prev_boundary || tok.line_before) => {
+                edits.push((tok.span.start as usize, tok.span.end as usize, "var"));
+                prev_boundary = false;
+            }
+            TokKind::Const if depth == 0 && (prev_boundary || tok.line_before) => {
+                edits.push((tok.span.start as usize, tok.span.end as usize, "var  "));
                 prev_boundary = false;
             }
             _ => {
@@ -383,15 +392,15 @@ fn rewrite_repl_top_level_decls(src: &str) -> (String, bool) {
     }
 
     if edits.is_empty() {
-        return (src.to_owned(), false);
+        return src.to_owned();
     }
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0usize;
-    for (s, e) in edits {
+    for (s, e, rep) in edits {
         out.push_str(&src[cursor..s]);
-        out.push_str("var");
+        out.push_str(rep);
         cursor = e;
     }
     out.push_str(&src[cursor..]);
-    (out, true)
+    out
 }

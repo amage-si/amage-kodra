@@ -661,14 +661,19 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
         let dur_us = t0.elapsed().as_micros() as u64;
 
         let mut captured_stdout = vm.output_lines.join("\n");
-        if captured_stdout.len() > MAX_OUTPUT_BYTES_PER_TEST {
-            captured_stdout.truncate(MAX_OUTPUT_BYTES_PER_TEST);
-            captured_stdout.push_str("\n...[output truncated]");
-        }
+        let stdout_trunc = truncate_utf8_with_notice(&mut captured_stdout, MAX_OUTPUT_BYTES_PER_TEST);
         let mut captured_stderr = vm.stderr_lines.join("\n");
-        if captured_stderr.len() > MAX_OUTPUT_BYTES_PER_TEST {
-            captured_stderr.truncate(MAX_OUTPUT_BYTES_PER_TEST);
-            captured_stderr.push_str("\n...[output truncated]");
+        let stderr_trunc = truncate_utf8_with_notice(&mut captured_stderr, MAX_OUTPUT_BYTES_PER_TEST);
+        if vm.output_truncated && !stdout_trunc && !stderr_trunc {
+            let target = if !captured_stdout.is_empty() || captured_stderr.is_empty() {
+                &mut captured_stdout
+            } else {
+                &mut captured_stderr
+            };
+            if !target.is_empty() {
+                target.push('\n');
+            }
+            target.push_str("...[output truncated]");
         }
 
         match run_res {
@@ -772,6 +777,20 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
         EXIT_CODE_ERROR
     } else {
         EXIT_OK
+    }
+}
+
+fn truncate_utf8_with_notice(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("\n...[output truncated]");
+        true
+    } else {
+        false
     }
 }
 

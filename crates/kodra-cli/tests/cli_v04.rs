@@ -613,3 +613,52 @@ fn p1_p2_integrated_jit_trace_chronological_streams_and_module_export_check() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review_fixes_utf8_test_truncation_and_repl_const_ts_snippet() {
+    let dir = make_tmp_dir("review_fixes");
+
+    // 1. Multibyte UTF-8 output > 64 KiB where byte 65536 lands mid-codepoint MUST truncate cleanly without panic.
+    let utf8_test = dir.join("utf8_trunc.test.ts");
+    fs::write(
+        &utf8_test,
+        "test(\"single huge utf8 line mid-codepoint truncation\", () => {\n\
+           const huge: string = \"a\" + \"😀\".repeat(17000);\n\
+           console.log(huge);\n\
+           expect(huge.length).toBeGreaterThan(10000);\n\
+         });\n\
+         test(\"multi-line combined stdout+stderr budget truncation\", () => {\n\
+           const chunk: string = \"x\" + \"😀ação-\".repeat(200);\n\
+           for (let i: number = 0; i < 45; i++) {\n\
+             console.log(chunk);\n\
+             console.error(chunk);\n\
+           }\n\
+           expect(chunk.length).toBeGreaterThan(100);\n\
+         });\n",
+    )
+    .unwrap();
+    let tout = run_kodra(&["test", utf8_test.to_str().unwrap(), "--json"]);
+    assert_eq!(tout.status.code(), Some(0), "stderr: {}", stderr_str(&tout));
+    let ts = stdout_str(&tout);
+    assert!(ts.contains("\"passed\":2"), "got: {ts}");
+    assert!(ts.contains("...[output truncated]"), "expected truncation notice in: {ts}");
+
+    // 2. REPL `const x: number = missingVar;` preserves 1:1 byte offsets and shows original `.ts` snippet.
+    let rout = run_kodra_stdin(
+        &["repl", "--ts", "--no-color"],
+        "const totalAmount: number = 10\nconst broken: number = totalAmunt + 1\n.exit\n",
+    );
+    assert_eq!(rout.status.code(), Some(0));
+    let rerr = stderr_str(&rout);
+    assert!(rerr.contains("KODRA_E3001"), "expected E3001 in:\n{rerr}");
+    assert!(
+        rerr.contains("const broken: number = totalAmunt + 1"),
+        "expected original `.ts` `const` snippet in:\n{rerr}"
+    );
+    assert!(
+        rerr.contains("totalAmount"),
+        "expected Did-you-mean suggestion in:\n{rerr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
