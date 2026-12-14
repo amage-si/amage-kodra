@@ -57,6 +57,7 @@ struct HelperIds {
     set_global: FuncId,
     get_prop: FuncId,
     set_prop: FuncId,
+    define_prop: FuncId,
     get_elem: FuncId,
     set_elem: FuncId,
     get_length: FuncId,
@@ -70,6 +71,7 @@ struct HelperIds {
     js_typeof: FuncId,
     create_closure: FuncId,
     deopt_interp: FuncId,
+    throw_stack_overflow: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +92,7 @@ struct HelperRefs {
     set_global: FuncRef,
     get_prop: FuncRef,
     set_prop: FuncRef,
+    define_prop: FuncRef,
     get_elem: FuncRef,
     set_elem: FuncRef,
     get_length: FuncRef,
@@ -104,6 +107,7 @@ struct HelperRefs {
     create_closure: FuncRef,
     #[allow(dead_code)]
     deopt_interp: FuncRef,
+    throw_stack_overflow: FuncRef,
 }
 
 impl HelperIds {
@@ -125,6 +129,7 @@ impl HelperIds {
             set_global: module.declare_func_in_func(self.set_global, func),
             get_prop: module.declare_func_in_func(self.get_prop, func),
             set_prop: module.declare_func_in_func(self.set_prop, func),
+            define_prop: module.declare_func_in_func(self.define_prop, func),
             get_elem: module.declare_func_in_func(self.get_elem, func),
             set_elem: module.declare_func_in_func(self.set_elem, func),
             get_length: module.declare_func_in_func(self.get_length, func),
@@ -138,7 +143,71 @@ impl HelperIds {
             js_typeof: module.declare_func_in_func(self.js_typeof, func),
             create_closure: module.declare_func_in_func(self.create_closure, func),
             deopt_interp: module.declare_func_in_func(self.deopt_interp, func),
+            throw_stack_overflow: module.declare_func_in_func(self.throw_stack_overflow, func),
         }
+    }
+}
+
+/// Hard upper bound on direct JIT recursion depth (matching interpreter `MAX_CALL_DEPTH`).
+const MAX_JIT_CALL_DEPTH: usize = 4096;
+
+/// Native stack budget for recursive JIT frames so deep recursion cleanly throws `RangeError`
+/// even on 2 MiB Rust worker/test threads without ever hitting the OS stack guard page.
+const JIT_STACK_BUDGET_BYTES: usize = 768 * 1024;
+
+/// Compile-time exact byte offset of `Vm::jit_depth` (`#[repr(C)]` `pub jit_depth: usize`).
+const VM_JIT_DEPTH_OFFSET: i32 = std::mem::offset_of!(Vm, jit_depth) as i32;
+
+fn max_jit_depth_for_frame(est_frame_bytes: usize) -> usize {
+    (JIT_STACK_BUDGET_BYTES / est_frame_bytes.max(64)).clamp(128, MAX_JIT_CALL_DEPTH)
+}
+
+fn max_jit_depth_for_boxed_chunk(chunk: &Chunk) -> usize {
+    let mut max_buf_vals = 8usize;
+    for ins in &chunk.code {
+        match ins.op {
+            Op::Call | Op::CallThis | Op::Construct | Op::NewObjectLiteral => {
+                max_buf_vals = max_buf_vals.max(ins.flags as usize);
+            }
+            Op::NewArray | Op::ConcatStr => {
+                max_buf_vals = max_buf_vals.max(ins.b as usize);
+            }
+            _ => {}
+        }
+    }
+    let est_frame_bytes = 96 + (chunk.max_regs as usize) * 8 + max_buf_vals * 8;
+    max_jit_depth_for_frame(est_frame_bytes)
+}
+
+fn max_jit_depth_for_i32_chunk(chunk: &Chunk) -> usize {
+    let est_frame_bytes = 64 + (chunk.max_regs as usize) * 4;
+    max_jit_depth_for_frame(est_frame_bytes)
+}
+
+/// Throws `RangeError: Maximum call stack size exceeded` cleanly from JIT code when direct
+/// native recursion reaches the safe depth limit.
+extern "C" fn jit_throw_stack_overflow(vm: *mut Vm) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let err = vm.throw_range_error("Maximum call stack size exceeded");
+    vm.sync_jit_ptrs();
+    vm.pending_exception_bits = err.bits();
+    JIT_EXCEPTION_BITS
+}
+
+/// Exact `Op::DefineProp` semantics: defines an own property directly without invoking setters.
+extern "C" fn jit_define_prop(
+    vm: *mut Vm,
+    obj: u64,
+    val: u64,
+    chunk_idx: u32,
+    ic_idx: u32,
+) {
+    let vm = unsafe { &mut *vm };
+    let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+    if let Some(oid) = Value::from_bits(obj).as_obj_id() {
+        vm.heap.set_own_prop(oid, atom, Value::from_bits(val));
+        vm.note_proto_mutation(oid);
+        vm.sync_jit_ptrs();
     }
 }
 
@@ -216,6 +285,7 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
     jb.symbol("kodra_jit_set_global", jit_helpers::jit_set_global as *const u8);
     jb.symbol("kodra_jit_get_prop", jit_helpers::jit_get_prop as *const u8);
     jb.symbol("kodra_jit_set_prop", jit_helpers::jit_set_prop as *const u8);
+    jb.symbol("kodra_jit_define_prop", jit_define_prop as *const u8);
     jb.symbol("kodra_jit_get_elem", jit_helpers::jit_get_elem as *const u8);
     jb.symbol("kodra_jit_set_elem", jit_helpers::jit_set_elem as *const u8);
     jb.symbol("kodra_jit_get_length", jit_helpers::jit_get_length as *const u8);
@@ -235,6 +305,10 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
         jit_helpers::jit_create_closure as *const u8,
     );
     jb.symbol("kodra_jit_deopt_interp", jit_deopt_interp as *const u8);
+    jb.symbol(
+        "kodra_jit_throw_stack_overflow",
+        jit_throw_stack_overflow as *const u8,
+    );
 
     let mut module = JITModule::new(jb);
     let ptr_ty = module.target_config().pointer_type();
@@ -272,6 +346,7 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
         set_global: decl(&mut module, "kodra_jit_set_global", &[ptr_ty, types::I32, types::I64], None)?,
         get_prop: decl(&mut module, "kodra_jit_get_prop", &[ptr_ty, types::I64, types::I32, types::I32], Some(types::I64))?,
         set_prop: decl(&mut module, "kodra_jit_set_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I32], Some(types::I64))?,
+        define_prop: decl(&mut module, "kodra_jit_define_prop", &[ptr_ty, types::I64, types::I64, types::I32, types::I32], None)?,
         get_elem: decl(&mut module, "kodra_jit_get_elem", &[ptr_ty, types::I64, types::I64], Some(types::I64))?,
         set_elem: decl(&mut module, "kodra_jit_set_elem", &[ptr_ty, types::I64, types::I64, types::I64], Some(types::I64))?,
         get_length: decl(&mut module, "kodra_jit_get_length", &[ptr_ty, types::I64], Some(types::I64))?,
@@ -288,6 +363,12 @@ fn build_jit_module(opt_level: &str) -> Result<(JITModule, HelperIds), String> {
             &mut module,
             "kodra_jit_deopt_interp",
             &[ptr_ty, types::I32, types::I64, ptr_ty, types::I32],
+            Some(types::I64),
+        )?,
+        throw_stack_overflow: decl(
+            &mut module,
+            "kodra_jit_throw_stack_overflow",
+            &[ptr_ty],
             Some(types::I64),
         )?,
     };
@@ -314,11 +395,17 @@ impl CraneliftJit {
 }
 
 fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
-    if chunk.has_rest_param || chunk.is_async || !chunk.upvalues.is_empty() || chunk.code.is_empty() {
+    if chunk.has_rest_param
+        || chunk.is_async
+        || chunk.uses_arguments
+        || !chunk.upvalues.is_empty()
+        || chunk.code.is_empty()
+    {
         return false;
     }
     for ins in &chunk.code {
         match ins.op {
+            Op::LoadArguments => return false,
             Op::CreateClosure => {
                 let target = ins.get_u32() as usize;
                 if !vm.program.chunks[target].upvalues.is_empty() {
@@ -430,6 +517,7 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::LoadInt
             | Op::LoadConst
             | Op::LoadThis
+            | Op::LoadArguments
             | Op::GetGlobal
             | Op::NewObject
             | Op::CreateClosure
@@ -572,10 +660,20 @@ enum I32RegState {
 struct PureI32Plan {
     entry_states: Vec<Option<Vec<I32RegState>>>,
     uses_self_global: bool,
+    is_recursive: bool,
+}
+
+#[derive(Clone, Copy)]
+struct I32KernelInfo {
+    func_id: FuncId,
+    uses_self_global: bool,
+    is_recursive: bool,
+    max_depth: usize,
 }
 
 /// Statically proves whether `chunk` can execute in a side-effect-free unboxed `i32` kernel
-/// (returning `i64`: `0..=0xFFFF_FFFF` for a valid `i32` result, or `-1` on overflow/bailout).
+/// (returning `i64`: `0..=0xFFFF_FFFF` for a valid `i32` result, `-1` on arithmetic/speculative
+/// bailout, or `-2` on stack-depth overflow).
 ///
 /// Soundness guarantees:
 /// - Zero heap mutations, zero global writes, zero external calls, zero observable side effects.
@@ -583,8 +681,11 @@ struct PureI32Plan {
 ///   and every `Call` invokes only `self` loaded via `GetGlobal(self_atom)` (guarded once at entry).
 /// - Every `i32` overflow, `-0`, non-positive `Mod`, `Ushr >= 2^31`, or `ReturnUndefined` bails out
 ///   with `-1`, causing the wrapper to cleanly re-run the general boxed JIT function from scratch.
+/// - Recursive calls decrement an unboxed `rem_depth: i32` register counter and return `-2` when
+///   exhausted, causing the wrapper to throw `RangeError: Maximum call stack size exceeded`.
 fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<PureI32Plan> {
-    if chunk.param_count > 4 || chunk.max_regs > 64 || chunk.code.is_empty() {
+    if chunk.uses_arguments || chunk.param_count > 4 || chunk.max_regs > 64 || chunk.code.is_empty()
+    {
         return None;
     }
 
@@ -613,6 +714,7 @@ fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<Pu
     let mut in_worklist = vec![false; code_len];
     in_worklist[0] = true;
     let mut uses_self_global = false;
+    let mut is_recursive = false;
 
     while let Some(pc) = worklist.pop() {
         in_worklist[pc] = false;
@@ -743,6 +845,7 @@ fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<Pu
                 for i in 0..ins.flags as usize {
                     req_int(&state, (arg_base + i) as u16)?;
                 }
+                is_recursive = true;
                 state[ins.dst as usize] = I32RegState::Int;
                 if pc + 1 < code_len {
                     succs[0] = Some(pc + 1);
@@ -795,6 +898,7 @@ fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<Pu
     Some(PureI32Plan {
         entry_states,
         uses_self_global,
+        is_recursive,
     })
 }
 
@@ -812,6 +916,9 @@ fn compile_pure_i32_kernel(
     let mut sig = module.make_signature();
     for _ in 0..param_count {
         sig.params.push(AbiParam::new(types::I32));
+    }
+    if plan.is_recursive {
+        sig.params.push(AbiParam::new(types::I64)); // rem_depth (0..=MAX_JIT_CALL_DEPTH)
     }
     sig.returns.push(AbiParam::new(types::I64));
 
@@ -833,8 +940,28 @@ fn compile_pure_i32_kernel(
             }
         }
         let bail_block = b.create_block();
+        let stack_ovf_block = if plan.is_recursive {
+            Some(b.create_block())
+        } else {
+            None
+        };
+        let propagate_bail_block = if plan.is_recursive {
+            let blk = b.create_block();
+            b.append_block_param(blk, types::I64);
+            Some(blk)
+        } else {
+            None
+        };
 
         b.switch_to_block(entry_block);
+        let depth_var = if plan.is_recursive {
+            let v = b.declare_var(types::I64);
+            let p = b.block_params(entry_block)[param_count];
+            b.def_var(v, p);
+            Some(v)
+        } else {
+            None
+        };
         let zero_i32 = b.ins().iconst(types::I32, 0);
         let mut i32_vars = Vec::with_capacity(chunk.max_regs as usize);
         for _ in 0..chunk.max_regs {
@@ -852,7 +979,22 @@ fn compile_pure_i32_kernel(
         let neg1 = b.ins().iconst(types::I64, -1);
         b.ins().return_(&[neg1]);
 
+        if let Some(stk_blk) = stack_ovf_block {
+            b.switch_to_block(stk_blk);
+            let neg2 = b.ins().iconst(types::I64, -2);
+            b.ins().return_(&[neg2]);
+        }
+        if let Some(prop_blk) = propagate_bail_block {
+            b.switch_to_block(prop_blk);
+            let code = b.block_params(prop_blk)[0];
+            b.ins().return_(&[code]);
+        }
+
         let mut terminated = true;
+        // Within a basic block, once `depth_var > 0` has been verified and a recursive call
+        // returns `next_depth = rem_depth - 1` in the upper 32 bits of `res64`, reuse it directly
+        // for subsequent calls in the same block (zero extra callee-saved registers across calls!).
+        let mut cached_next_depth: Option<ClVal> = None;
         for (pc, &ins) in chunk.code.iter().enumerate() {
             let Some(ref state) = plan.entry_states[pc] else {
                 continue;
@@ -863,6 +1005,7 @@ fn compile_pure_i32_kernel(
                 }
                 b.switch_to_block(blk);
                 terminated = false;
+                cached_next_depth = None;
             }
             if terminated {
                 continue;
@@ -1065,23 +1208,62 @@ fn compile_pure_i32_kernel(
                     terminated = true;
                 }
                 Op::Call => {
+                    let dvar = depth_var.unwrap();
+                    let next_depth = if let Some(nd) = cached_next_depth {
+                        nd
+                    } else {
+                        let rem_depth = b.use_var(dvar);
+                        let depth_exhausted =
+                            b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, rem_depth, 0);
+                        let do_call_blk = b.create_block();
+                        b.ins().brif(
+                            depth_exhausted,
+                            stack_ovf_block.unwrap(),
+                            &[],
+                            do_call_blk,
+                            &[],
+                        );
+                        b.switch_to_block(do_call_blk);
+                        b.ins().iadd_imm_s(rem_depth, -1)
+                    };
+
                     let arg_base = ins.b as usize;
-                    let mut args = Vec::with_capacity(param_count);
+                    let mut args = Vec::with_capacity(param_count + 1);
                     for i in 0..param_count {
                         args.push(b.use_var(i32_vars[arg_base + i]));
                     }
+                    args.push(next_depth);
                     let call = b.ins().call(self_fref, &args);
                     let res64 = b.inst_results(call)[0];
                     let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, res64, 0);
                     let ok = b.create_block();
-                    b.ins().brif(is_bail, bail_block, &[], ok, &[]);
+                    b.ins().brif(
+                        is_bail,
+                        propagate_bail_block.unwrap(),
+                        &[res64.into()],
+                        ok,
+                        &[],
+                    );
                     b.switch_to_block(ok);
                     let res32 = b.ins().ireduce(types::I32, res64);
                     b.def_var(i32_vars[ins.dst as usize], res32);
+                    // Recover `next_depth` from upper 32 bits of `res64` so `depth_var` is
+                    // NEVER live across `call` (zero extra callee-saved register spills!).
+                    let ret_next_d = b.ins().ushr_imm_u(res64, 32);
+                    let restored_d = b.ins().iadd_imm_s(ret_next_d, 1);
+                    b.def_var(dvar, restored_d);
+                    cached_next_depth = Some(ret_next_d);
                 }
                 Op::Return => {
                     let v = b.use_var(i32_vars[ins.a as usize]);
-                    let res64 = b.ins().uextend(types::I64, v);
+                    let lo = b.ins().uextend(types::I64, v);
+                    let res64 = if let Some(dvar) = depth_var {
+                        let d = b.use_var(dvar);
+                        let hi = b.ins().ishl_imm_u(d, 32);
+                        b.ins().bor(lo, hi)
+                    } else {
+                        lo
+                    };
                     b.ins().return_(&[res64]);
                     terminated = true;
                 }
@@ -1178,7 +1360,7 @@ struct SpecLoopPlan {
 ///   registers, hoisted dense array `(data_ptr, len)`, hoisted `objects_ptr` & `overflow_headers_ptr`,
 ///   single `proto_epoch` entry guard, branchless cmov PICs, and 2-level small-method inlining.
 fn analyze_spec_loop_kernel(vm: &Vm, chunk: &Chunk, chunk_idx: usize) -> Option<SpecLoopPlan> {
-    if chunk.max_regs > 64 || chunk.code.is_empty() {
+    if chunk.uses_arguments || chunk.max_regs > 64 || chunk.code.is_empty() {
         return None;
     }
     let has_backedge = chunk
@@ -4261,7 +4443,7 @@ enum BoxedEntryMode {
     JitFnDirect {
         self_global: Option<(u32, u64)>,
         self_func_id: FuncId,
-        i32_kernel: Option<(FuncId, bool)>,
+        i32_kernel: Option<I32KernelInfo>,
     },
 }
 
@@ -4517,9 +4699,9 @@ fn compile_boxed_body(
     };
     let i32_direct_fref = match entry_mode {
         BoxedEntryMode::JitFnDirect {
-            i32_kernel: Some((kid, uses_self)),
+            i32_kernel: Some(info),
             ..
-        } => Some((module.declare_func_in_func(kid, &mut ctx.func), uses_self)),
+        } => Some((module.declare_func_in_func(info.func_id, &mut ctx.func), info)),
         _ => None,
     };
     let self_bits_opt = match entry_mode {
@@ -4672,6 +4854,7 @@ fn compile_boxed_body(
             (max_buf_vals * 8) as u32,
             3,
         ));
+        let self_max_depth = max_jit_depth_for_boxed_chunk(chunk);
 
         // Entry block
         b.switch_to_block(entry_block);
@@ -4760,7 +4943,7 @@ fn compile_boxed_body(
                     unpacked.push(pval);
                 }
 
-                if let Some((k_fref, uses_self)) = i32_direct_fref {
+                if let Some((k_fref, kinfo)) = i32_direct_fref {
                     let fallback_blk = pc_blocks[&0];
                     let run_k_blk = b.create_block();
                     emit_i32_kernel_guard(
@@ -4769,23 +4952,63 @@ fn compile_boxed_body(
                         mem_trusted,
                         vm_ptr,
                         &unpacked,
-                        if uses_self { self_global } else { None },
+                        if kinfo.uses_self_global {
+                            self_global
+                        } else {
+                            None
+                        },
                         run_k_blk,
                         fallback_blk,
                     );
                     b.switch_to_block(run_k_blk);
-                    let mut i32_args = Vec::with_capacity(param_count);
+                    let mut i32_args =
+                        Vec::with_capacity(param_count + usize::from(kinfo.is_recursive));
                     for &pv in &unpacked {
                         i32_args.push(b.ins().ireduce(types::I32, pv));
+                    }
+                    if kinfo.is_recursive {
+                        let cur_depth =
+                            b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+                        let max_d = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                        let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
+                        let diff = b.ins().isub(max_d, cur_depth);
+                        let rem_ptr = b.ins().select(has_room, diff, zero_ptr);
+                        let rem64 = if ptr_ty == types::I64 {
+                            rem_ptr
+                        } else {
+                            b.ins().uextend(types::I64, rem_ptr)
+                        };
+                        i32_args.push(rem64);
                     }
                     let kcall = b.ins().call(k_fref, &i32_args);
                     let kres = b.inst_results(kcall)[0];
                     let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
                     let ok_ret = b.create_block();
-                    b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                    if kinfo.is_recursive {
+                        let bail_chk = b.create_block();
+                        let stk_ovf_blk = b.create_block();
+                        b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
+
+                        b.switch_to_block(bail_chk);
+                        let is_stk = b.ins().icmp_imm_s(IntCC::Equal, kres, -2);
+                        b.ins().brif(is_stk, stk_ovf_blk, &[], fallback_blk, &[]);
+
+                        b.switch_to_block(stk_ovf_blk);
+                        let ovf_call = b.ins().call(h.throw_stack_overflow, &[vm_ptr]);
+                        let ovf_ret = b.inst_results(ovf_call)[0];
+                        b.ins().return_(&[ovf_ret]);
+                    } else {
+                        b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                    }
                     b.switch_to_block(ok_ret);
+                    let payload = if kinfo.is_recursive {
+                        let lo32 = b.ins().ireduce(types::I32, kres);
+                        b.ins().uextend(types::I64, lo32)
+                    } else {
+                        kres
+                    };
                     let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
-                    let boxed = b.ins().bor(kres, tag_c);
+                    let boxed = b.ins().bor(payload, tag_c);
                     b.ins().return_(&[boxed]);
                 } else {
                     b.ins().jump(pc_blocks[&0], &[]);
@@ -5946,7 +6169,15 @@ fn compile_boxed_body(
                         invalidate_reg(&mut b, ins.dst);
                     }
                 }
-                Op::SetProp | Op::DefineProp => {
+                Op::DefineProp => {
+                    let obj = b.use_var(reg_vars[ins.dst as usize]);
+                    let val = b.use_var(reg_vars[ins.a as usize]);
+                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                    let ic_c = b.ins().iconst(types::I32, ins.b as i64);
+                    b.ins().call(h.define_prop, &[vm_ptr, obj, val, ch_c, ic_c]);
+                    on_vm_mutating_call(&mut b);
+                }
+                Op::SetProp => {
                     let obj = b.use_var(reg_vars[ins.dst as usize]);
                     let val = b.use_var(reg_vars[ins.a as usize]);
                     let ic_idx = ins.b as usize;
@@ -6455,6 +6686,22 @@ fn compile_boxed_body(
                         b.ins().brif(is_self, direct_blk, &[], indirect_blk, &[]);
 
                         b.switch_to_block(direct_blk);
+                        let cur_depth =
+                            b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+                        let max_d = b.ins().iconst(ptr_ty, self_max_depth as i64);
+                        let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
+                        let call_self_blk = b.create_block();
+                        let ovf_blk = b.create_block();
+                        b.ins().brif(depth_ok, call_self_blk, &[], ovf_blk, &[]);
+
+                        b.switch_to_block(ovf_blk);
+                        b.ins().call(h.throw_stack_overflow, &[vm_ptr]);
+                        b.ins().jump(exc_block, &[]);
+
+                        b.switch_to_block(call_self_blk);
+                        let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
+                        b.ins()
+                            .store(mem_trusted, next_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
                         let dres = if is_fast_self_call {
                             // Direct register-passing self-recursion (zero scratch stack stores!)
                             let mut direct_args = Vec::with_capacity(2 + param_count);
@@ -6479,6 +6726,8 @@ fn compile_boxed_body(
                             let dcall = b.ins().call(sfref, &[vm_ptr, undef_this, buf_ptr, argc_c]);
                             b.inst_results(dcall)[0]
                         };
+                        b.ins()
+                            .store(mem_trusted, cur_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
                         b.ins().jump(done_blk, &[dres.into()]);
 
                         b.switch_to_block(indirect_blk);
@@ -6522,6 +6771,10 @@ fn compile_boxed_body(
                     let recv = b.use_var(reg_vars[ins.b as usize]);
                     let arg_base = ins.b as usize + 1;
                     if let Some(fused_plan) = boxed_fused_calls.get(&pc) {
+                        let mut arg_vals = Vec::with_capacity(argc);
+                        for i in 0..argc {
+                            arg_vals.push(b.use_var(reg_vars[arg_base + i]));
+                        }
                         let objs_ptr = b.use_var(objs_ptr_var);
                         let ov_hdrs_ptr = b.use_var(ov_hdrs_ptr_var);
                         let slow_call = b.create_block();
@@ -6563,11 +6816,6 @@ fn compile_boxed_body(
                                     &mut b, ptr_ty, mem_trusted, recv, objs_ptr, slow_call,
                                 )
                             };
-
-                        let mut arg_vals = Vec::with_capacity(argc);
-                        for i in 0..argc {
-                            arg_vals.push(b.use_var(reg_vars[arg_base + i]));
-                        }
 
                         for (ti, (shape_id, target)) in fused_plan.targets.iter().enumerate() {
                             let is_last = ti + 1 == fused_plan.targets.len();
@@ -6621,6 +6869,35 @@ fn compile_boxed_body(
                                     b.ins().brif(has_fn, do_call, &[], slow_call, &[]);
 
                                     b.switch_to_block(do_call);
+                                    let cur_depth = b.ins().load(
+                                        ptr_ty,
+                                        mem_trusted,
+                                        vm_ptr,
+                                        VM_JIT_DEPTH_OFFSET,
+                                    );
+                                    let callee_max = max_jit_depth_for_boxed_chunk(
+                                        &vm.program.chunks[*callee_chunk_idx],
+                                    );
+                                    let eff_max = self_max_depth.min(callee_max);
+                                    let max_d = b.ins().iconst(ptr_ty, eff_max as i64);
+                                    let depth_ok =
+                                        b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
+                                    let call_ok_blk = b.create_block();
+                                    let ovf_blk = b.create_block();
+                                    b.ins().brif(depth_ok, call_ok_blk, &[], ovf_blk, &[]);
+
+                                    b.switch_to_block(ovf_blk);
+                                    b.ins().call(h.throw_stack_overflow, &[vm_ptr]);
+                                    b.ins().jump(exc_block, &[]);
+
+                                    b.switch_to_block(call_ok_blk);
+                                    let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
+                                    b.ins().store(
+                                        mem_trusted,
+                                        next_depth,
+                                        vm_ptr,
+                                        VM_JIT_DEPTH_OFFSET,
+                                    );
                                     let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
                                     for (ai, &av) in arg_vals.iter().enumerate() {
                                         b.ins().store(mem_trusted, av, buf_ptr, (ai * 8) as i32);
@@ -6633,6 +6910,12 @@ fn compile_boxed_body(
                                         &[vm_ptr, recv, buf_ptr, argc_c],
                                     );
                                     let dres = b.inst_results(dcall)[0];
+                                    b.ins().store(
+                                        mem_trusted,
+                                        cur_depth,
+                                        vm_ptr,
+                                        VM_JIT_DEPTH_OFFSET,
+                                    );
                                     emit_check_exc(&mut b, dres);
                                     on_vm_mutating_call(&mut b);
                                     b.ins().jump(done_blk, &[dres.into()]);
@@ -6804,7 +7087,8 @@ fn compile_fast_self_wrapper(
     ctx: &mut cranelift_codegen::Context,
     wrapper_id: FuncId,
     fast_self_id: FuncId,
-    i32_kernel: Option<(FuncId, bool)>,
+    throw_stack_overflow_id: FuncId,
+    i32_kernel: Option<I32KernelInfo>,
     self_global: (u32, u64),
     param_count: usize,
 ) -> Option<()> {
@@ -6823,9 +7107,15 @@ fn compile_fast_self_wrapper(
     ctx.func.signature = sig;
 
     let fast_self_fref = module.declare_func_in_func(fast_self_id, &mut ctx.func);
-    let i32_fref = i32_kernel.map(|(kid, uses_self)| {
-        (module.declare_func_in_func(kid, &mut ctx.func), uses_self)
+    let i32_fref = i32_kernel.map(|info| {
+        (
+            module.declare_func_in_func(info.func_id, &mut ctx.func),
+            info,
+        )
     });
+    let f_throw_stk = i32_kernel
+        .filter(|info| info.is_recursive)
+        .map(|_| module.declare_func_in_func(throw_stack_overflow_id, &mut ctx.func));
 
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -6855,7 +7145,7 @@ fn compile_fast_self_wrapper(
         }
 
         let fallback_blk = b.create_block();
-        if let Some((k_fref, uses_self)) = i32_fref {
+        if let Some((k_fref, kinfo)) = i32_fref {
             let run_k_blk = b.create_block();
             emit_i32_kernel_guard(
                 &mut b,
@@ -6863,23 +7153,63 @@ fn compile_fast_self_wrapper(
                 mem_trusted,
                 vm_ptr,
                 &unpacked,
-                if uses_self { Some(self_global) } else { None },
+                if kinfo.uses_self_global {
+                    Some(self_global)
+                } else {
+                    None
+                },
                 run_k_blk,
                 fallback_blk,
             );
             b.switch_to_block(run_k_blk);
-            let mut i32_args = Vec::with_capacity(param_count);
+            let mut i32_args =
+                Vec::with_capacity(param_count + usize::from(kinfo.is_recursive));
             for &pv in &unpacked {
                 i32_args.push(b.ins().ireduce(types::I32, pv));
+            }
+            if kinfo.is_recursive {
+                let cur_depth = b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+                let max_d = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
+                let diff = b.ins().isub(max_d, cur_depth);
+                let zero_ptr = b.ins().iconst(ptr_ty, 0);
+                let rem_ptr = b.ins().select(has_room, diff, zero_ptr);
+                let rem64 = if ptr_ty == types::I64 {
+                    rem_ptr
+                } else {
+                    b.ins().uextend(types::I64, rem_ptr)
+                };
+                i32_args.push(rem64);
             }
             let kcall = b.ins().call(k_fref, &i32_args);
             let kres = b.inst_results(kcall)[0];
             let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
             let ok_ret = b.create_block();
-            b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+            if kinfo.is_recursive {
+                let bail_chk = b.create_block();
+                let stk_ovf_blk = b.create_block();
+                b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
+
+                b.switch_to_block(bail_chk);
+                let is_stk = b.ins().icmp_imm_s(IntCC::Equal, kres, -2);
+                b.ins().brif(is_stk, stk_ovf_blk, &[], fallback_blk, &[]);
+
+                b.switch_to_block(stk_ovf_blk);
+                let ovf_call = b.ins().call(f_throw_stk.unwrap(), &[vm_ptr]);
+                let ovf_ret = b.inst_results(ovf_call)[0];
+                b.ins().return_(&[ovf_ret]);
+            } else {
+                b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+            }
             b.switch_to_block(ok_ret);
+            let payload = if kinfo.is_recursive {
+                let lo32 = b.ins().ireduce(types::I32, kres);
+                b.ins().uextend(types::I64, lo32)
+            } else {
+                kres
+            };
             let tag_c = b.ins().iconst(types::I64, TAG_INT as i64);
-            let boxed = b.ins().bor(kres, tag_c);
+            let boxed = b.ins().bor(payload, tag_c);
             b.ins().return_(&[boxed]);
         } else {
             b.ins().jump(fallback_blk, &[]);
@@ -6985,11 +7315,14 @@ impl JitBackend for CraneliftJit {
         let base_id = self.next_fn_id;
         self.next_fn_id += 1;
 
-        // 1. Optional unboxed `i32` kernel `(i32, ...) -> i64`
-        let i32_kernel_info: Option<(FuncId, bool)> = if let Some(ref plan) = pure_i32_plan {
+        // 1. Optional unboxed `i32` kernel `(i32, ...[, rem_depth]) -> i64`
+        let i32_kernel_info: Option<I32KernelInfo> = if let Some(ref plan) = pure_i32_plan {
             let mut ksig = module.make_signature();
             for _ in 0..param_count {
                 ksig.params.push(AbiParam::new(types::I32));
+            }
+            if plan.is_recursive {
+                ksig.params.push(AbiParam::new(types::I64));
             }
             ksig.returns.push(AbiParam::new(types::I64));
             let kname = format!("kodra_i32_{chunk_idx}_{base_id}");
@@ -7005,7 +7338,12 @@ impl JitBackend for CraneliftJit {
                 plan,
                 &bitwise_only_regs,
             )?;
-            Some((kid, plan.uses_self_global))
+            Some(I32KernelInfo {
+                func_id: kid,
+                uses_self_global: plan.uses_self_global,
+                is_recursive: plan.is_recursive,
+                max_depth: max_jit_depth_for_i32_chunk(chunk),
+            })
         } else {
             None
         };
@@ -7059,6 +7397,7 @@ impl JitBackend for CraneliftJit {
                 &mut self.ctx,
                 func_id,
                 fast_self_id,
+                helpers.throw_stack_overflow,
                 i32_kernel_info,
                 sg,
                 param_count,

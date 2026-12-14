@@ -78,6 +78,7 @@ pub fn analyze_inlined_spec_method(
     let chunk = vm.program.chunks.get(callee_chunk_idx)?;
     if chunk.has_rest_param
         || chunk.is_async
+        || chunk.uses_arguments
         || !chunk.upvalues.is_empty()
         || chunk.code.is_empty()
         || chunk.code.len() > MAX_INLINE_CODE_LEN
