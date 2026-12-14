@@ -1,9 +1,9 @@
 use crate::heap::{
     ArrayBufferData, ArrayHeader, BoundFnData, ClosureData, ClosureHeader, DataViewData, ErrorData,
-    GeneratorData, GeneratorState, Heap, IterData, IterKind, MapData, ModuleNamespaceData, ObjKind,
-    PromiseData, PromiseState, ProxyData, RegExpData, SetData, TypedArrayData, TypedArrayKind,
-    UpvalueState, WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, FLAG_GC_MARK, NO_EXTRA,
-    NO_OVERFLOW,
+    GeneratorData, GeneratorState, Heap, IterData, IterKind, JsObject, MapData,
+    ModuleNamespaceData, ObjKind, PromiseData, PromiseState, ProxyData, RegExpData, SetData,
+    TypedArrayData, TypedArrayKind, UpvalueState, WeakMapData, WeakRefData, WeakSetData,
+    FLAG_GC_FREE, FLAG_GC_MARK, NO_EXTRA, NO_OVERFLOW,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
@@ -15,6 +15,10 @@ use kodra_ast::atoms;
 /// Sized above short benchmarks (`01..06`, which allocate <= 45,000 objects+strings)
 /// so short workloads pay zero GC pause overhead while long-running loops collect smoothly.
 pub const INITIAL_GC_THRESHOLD: usize = 65_536;
+
+/// Maximum `Vec<Value>` capacity kept pooled inside dead `arrays` / `overflow_slots` slots
+/// (64 × 8B = 512B max per recycled slot -> eliminates `malloc`/`free` churn while keeping memory bounded).
+const MAX_POOLED_VEC_CAP: usize = 64;
 
 /// Summary statistics returned by a single mark-sweep garbage collection cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +32,7 @@ pub struct GcStats {
     pub total_runs: usize,
 }
 
+#[derive(Default)]
 struct BitSet {
     words: Vec<u64>,
     len: usize,
@@ -35,11 +40,28 @@ struct BitSet {
 
 impl BitSet {
     #[inline]
-    fn new(len: usize) -> Self {
-        Self {
-            words: vec![0u64; len.div_ceil(64)],
-            len,
+    fn reset(&mut self, len: usize) {
+        self.len = len;
+        let words_needed = len.div_ceil(64);
+        if self.words.len() < words_needed {
+            self.words.resize(words_needed, 0);
         }
+        if words_needed > 0 {
+            self.words[..words_needed].fill(0);
+        }
+    }
+
+    #[inline]
+    fn populate_from_free_list(&mut self, free_list: &[u32], len: usize) -> bool {
+        if free_list.is_empty() {
+            self.len = 0;
+            return false;
+        }
+        self.reset(len);
+        for &id in free_list {
+            self.set(id as usize);
+        }
+        true
     }
 
     #[inline(always)]
@@ -74,19 +96,9 @@ impl BitSet {
     }
 }
 
-#[inline]
-fn build_was_free(free_list: &[u32], len: usize) -> BitSet {
-    if free_list.is_empty() {
-        return BitSet::new(0);
-    }
-    let mut bs = BitSet::new(len);
-    for &id in free_list {
-        bs.set(id as usize);
-    }
-    bs
-}
-
-struct MarkState {
+/// Reusable mark-sweep scratch state owned by `Heap` (default-empty on `Heap::new()`, zero cold startup cost).
+#[derive(Default)]
+pub(crate) struct GcScratch {
     obj_worklist: Vec<u32>,
     promise_worklist: Vec<u32>,
     marked_strings: BitSet,
@@ -114,64 +126,89 @@ struct MarkState {
     marked_weak_refs: BitSet,
     marked_module_namespaces: BitSet,
     live_weak_maps: Vec<u32>,
+    was_free_tmp: BitSet,
+    mod_roots_tmp: Vec<u32>,
+    acc_roots_tmp: Vec<(u32, Option<Value>, Option<Value>)>,
+    wm_entries_tmp: Vec<(u64, Value)>,
 }
 
-impl MarkState {
-    fn new(heap: &Heap) -> Self {
-        Self {
-            obj_worklist: Vec::with_capacity(256),
-            promise_worklist: Vec::new(),
-            marked_strings: BitSet::new(heap.strings.len()),
-            marked_arrays: BitSet::new(heap.arrays.len()),
-            marked_overflow: BitSet::new(heap.overflow_slots.len()),
-            marked_closures: BitSet::new(heap.closures.len()),
-            marked_upvalues: BitSet::new(heap.upvalues.len()),
-            marked_native_fns: BitSet::new(heap.native_fns.len()),
-            marked_bound_fns: BitSet::new(heap.bound_fns.len()),
-            marked_maps: BitSet::new(heap.maps.len()),
-            marked_sets: BitSet::new(heap.sets.len()),
-            marked_dates: BitSet::new(heap.dates.len()),
-            marked_regexps: BitSet::new(heap.regexps.len()),
-            marked_errors: BitSet::new(heap.errors.len()),
-            marked_promises: BitSet::new(heap.promises.len()),
-            marked_iters: BitSet::new(heap.iters.len()),
-            marked_generators: BitSet::new(heap.generators.len()),
-            marked_bigints: BitSet::new(heap.bigints.len()),
-            marked_array_buffers: BitSet::new(heap.array_buffers.len()),
-            marked_typed_arrays: BitSet::new(heap.typed_arrays.len()),
-            marked_data_views: BitSet::new(heap.data_views.len()),
-            marked_proxies: BitSet::new(heap.proxies.len()),
-            marked_weak_maps: BitSet::new(heap.weak_maps.len()),
-            marked_weak_sets: BitSet::new(heap.weak_sets.len()),
-            marked_weak_refs: BitSet::new(heap.weak_refs.len()),
-            marked_module_namespaces: BitSet::new(heap.module_namespaces.len()),
-            live_weak_maps: Vec::new(),
+impl GcScratch {
+    fn prepare(&mut self, heap: &Heap) {
+        self.obj_worklist.clear();
+        if self.obj_worklist.capacity() < 256 {
+            self.obj_worklist.reserve(256);
         }
+        self.promise_worklist.clear();
+        self.live_weak_maps.clear();
+        self.marked_strings.reset(heap.strings.len());
+        self.marked_arrays.reset(heap.arrays.len());
+        self.marked_overflow.reset(heap.overflow_slots.len());
+        self.marked_closures.reset(heap.closures.len());
+        self.marked_upvalues.reset(heap.upvalues.len());
+        self.marked_native_fns.reset(heap.native_fns.len());
+        self.marked_bound_fns.reset(heap.bound_fns.len());
+        self.marked_maps.reset(heap.maps.len());
+        self.marked_sets.reset(heap.sets.len());
+        self.marked_dates.reset(heap.dates.len());
+        self.marked_regexps.reset(heap.regexps.len());
+        self.marked_errors.reset(heap.errors.len());
+        self.marked_promises.reset(heap.promises.len());
+        self.marked_iters.reset(heap.iters.len());
+        self.marked_generators.reset(heap.generators.len());
+        self.marked_bigints.reset(heap.bigints.len());
+        self.marked_array_buffers.reset(heap.array_buffers.len());
+        self.marked_typed_arrays.reset(heap.typed_arrays.len());
+        self.marked_data_views.reset(heap.data_views.len());
+        self.marked_proxies.reset(heap.proxies.len());
+        self.marked_weak_maps.reset(heap.weak_maps.len());
+        self.marked_weak_sets.reset(heap.weak_sets.len());
+        self.marked_weak_refs.reset(heap.weak_refs.len());
+        self.marked_module_namespaces
+            .reset(heap.module_namespaces.len());
+    }
+
+    #[inline(always)]
+    fn mark_obj_in(objects: &mut [JsObject], obj_worklist: &mut Vec<u32>, oid: u32) {
+        let idx = oid as usize;
+        if idx >= objects.len() {
+            return;
+        }
+        // SAFETY: checked `idx < objects.len()` above.
+        let obj = unsafe { objects.get_unchecked_mut(idx) };
+        let flags = obj.flags;
+        if (flags & (FLAG_GC_FREE | FLAG_GC_MARK)) != 0 {
+            return;
+        }
+        obj.flags = flags | FLAG_GC_MARK;
+        obj_worklist.push(oid);
     }
 
     #[inline(always)]
     fn mark_obj(&mut self, heap: &mut Heap, oid: u32) {
-        let idx = oid as usize;
-        if idx >= heap.objects.len() {
+        Self::mark_obj_in(&mut heap.objects, &mut self.obj_worklist, oid);
+    }
+
+    #[inline(always)]
+    fn mark_value_in(&mut self, objects: &mut [JsObject], val: Value) {
+        let bits = val.bits();
+        // Single-compare fast reject for f64, i32, undefined, null, bool, and EMPTY!
+        if bits < crate::value::TAG_STR {
             return;
         }
-        let flags = heap.objects[idx].flags;
-        if (flags & (FLAG_GC_FREE | FLAG_GC_MARK)) != 0 {
-            return;
+        let tag = bits & crate::value::TAG_MASK;
+        let id = bits as u32;
+        if tag == crate::value::TAG_OBJ {
+            Self::mark_obj_in(objects, &mut self.obj_worklist, id);
+        } else if tag == crate::value::TAG_STR {
+            self.marked_strings.set(id as usize);
+        } else if tag == crate::value::TAG_BIGINT {
+            self.marked_bigints.set(id as usize);
         }
-        heap.objects[idx].flags = flags | FLAG_GC_MARK;
-        self.obj_worklist.push(oid);
     }
 
     #[inline(always)]
     fn mark_value(&mut self, heap: &mut Heap, val: Value) {
-        if let Some(oid) = val.as_obj_id() {
-            self.mark_obj(heap, oid);
-        } else if let Some(sid) = val.as_str_id() {
-            self.marked_strings.set(sid as usize);
-        } else if let Some(bid) = val.as_bigint_id() {
-            self.marked_bigints.set(bid as usize);
-        }
+        self.mark_value_in(&mut heap.objects, val);
     }
 
     #[inline(always)]
@@ -195,10 +232,9 @@ impl MarkState {
     fn mark_array(&mut self, heap: &mut Heap, aid: u32) {
         let idx = aid as usize;
         if self.marked_arrays.test_and_set(idx) {
-            let len = heap.arrays[idx].len();
-            for i in 0..len {
-                let v = heap.arrays[idx][i];
-                self.mark_value(heap, v);
+            let objects = &mut heap.objects;
+            for &v in &heap.arrays[idx] {
+                self.mark_value_in(objects, v);
             }
         }
     }
@@ -258,12 +294,11 @@ impl MarkState {
     fn mark_map(&mut self, heap: &mut Heap, mid: u32) {
         let idx = mid as usize;
         if self.marked_maps.test_and_set(idx) {
-            let len = heap.maps[idx].entries.len();
-            for i in 0..len {
-                let (k, v) = heap.maps[idx].entries[i];
+            let objects = &mut heap.objects;
+            for &(k, v) in &heap.maps[idx].entries {
                 if k != Value::EMPTY {
-                    self.mark_value(heap, k);
-                    self.mark_value(heap, v);
+                    self.mark_value_in(objects, k);
+                    self.mark_value_in(objects, v);
                 }
             }
         }
@@ -273,11 +308,10 @@ impl MarkState {
     fn mark_set(&mut self, heap: &mut Heap, sid: u32) {
         let idx = sid as usize;
         if self.marked_sets.test_and_set(idx) {
-            let len = heap.sets[idx].items.len();
-            for i in 0..len {
-                let v = heap.sets[idx].items[i];
+            let objects = &mut heap.objects;
+            for &v in &heap.sets[idx].items {
                 if v != Value::EMPTY {
-                    self.mark_value(heap, v);
+                    self.mark_value_in(objects, v);
                 }
             }
         }
@@ -359,19 +393,15 @@ impl MarkState {
         if obj.overflow != NO_OVERFLOW {
             let ov_idx = obj.overflow as usize;
             if self.marked_overflow.test_and_set(ov_idx) {
-                let len = heap.overflow_slots[ov_idx].len();
-                for i in 0..len {
-                    let v = heap.overflow_slots[ov_idx][i];
-                    self.mark_value(heap, v);
+                let objects = &mut heap.objects;
+                for &v in &heap.overflow_slots[ov_idx] {
+                    self.mark_value_in(objects, v);
                 }
             }
         }
 
-        // Trace prototype referenced by object's Shape
-        let proto = heap.shapes.get(obj.shape).proto;
-        if proto != INVALID_OBJ {
-            self.mark_obj(heap, proto);
-        }
+        // Note: every `Shape.proto` in `heap.shapes.shapes` is already rooted in step 1,
+        // so we skip per-object `heap.shapes.get(obj.shape).proto` lookups in the hot trace loop!
 
         // Trace kind-specific side table entry
         if obj.extra != NO_EXTRA {
@@ -500,7 +530,8 @@ impl Vm {
         }
         let gc_started = std::time::Instant::now();
 
-        let mut ms = MarkState::new(&self.heap);
+        let mut ms = std::mem::take(&mut self.heap.gc_scratch);
+        ms.prepare(&self.heap);
 
         // --- 1. Root marking ---
 
@@ -558,8 +589,10 @@ impl Vm {
             }
         }
         // Module graph roots (cached namespaces, import.meta objects, module envs)
-        let mod_roots: Vec<u32> = self.module_state.gc_root_objects().collect();
-        for oid in mod_roots {
+        ms.mod_roots_tmp.clear();
+        ms.mod_roots_tmp.extend(self.module_state.gc_root_objects());
+        for i in 0..ms.mod_roots_tmp.len() {
+            let oid = ms.mod_roots_tmp[i];
             if oid != INVALID_OBJ {
                 ms.mark_obj(&mut self.heap, oid);
             }
@@ -663,13 +696,15 @@ impl Vm {
 
         // Accessor table entries (owner objects + getter/setter functions)
         if !self.heap.accessors.is_empty() {
-            let acc_roots: Vec<(u32, Option<Value>, Option<Value>)> = self
-                .heap
-                .accessors
-                .iter()
-                .map(|(&(oid, _), acc)| (oid, acc.getter, acc.setter))
-                .collect();
-            for (oid, getter, setter) in acc_roots {
+            ms.acc_roots_tmp.clear();
+            ms.acc_roots_tmp.extend(
+                self.heap
+                    .accessors
+                    .iter()
+                    .map(|(&(oid, _), acc)| (oid, acc.getter, acc.setter)),
+            );
+            for i in 0..ms.acc_roots_tmp.len() {
+                let (oid, getter, setter) = ms.acc_roots_tmp[i];
                 ms.mark_obj(&mut self.heap, oid);
                 if let Some(g) = getter {
                     ms.mark_value(&mut self.heap, g);
@@ -720,12 +755,15 @@ impl Vm {
                         }
                         continue;
                     }
-                    let entries: Vec<(u64, Value)> = self.heap.weak_maps[wmid]
-                        .entries
-                        .iter()
-                        .map(|(&k, &v)| (k, v))
-                        .collect();
-                    for (kbits, val) in entries {
+                    ms.wm_entries_tmp.clear();
+                    ms.wm_entries_tmp.extend(
+                        self.heap.weak_maps[wmid]
+                            .entries
+                            .iter()
+                            .map(|(&k, &v)| (k, v)),
+                    );
+                    for j in 0..ms.wm_entries_tmp.len() {
+                        let (kbits, val) = ms.wm_entries_tmp[j];
                         let k = Value::from_bits(kbits);
                         let key_live = if let Some(koid) = k.as_obj_id() {
                             (koid as usize) < self.heap.objects.len()
@@ -819,280 +857,298 @@ impl Vm {
 
         // --- 3. Sweep phase ---
 
-        // 3a. Objects arena (64-byte JsObject slots)
+        // Helper macro: word-at-a-time (64 slots per cycle via TZCNT) sweep over any arena table!
+        macro_rules! for_each_dead_slot {
+            ($len:expr, $marked:expr, $free_list:expr, |$idx:ident| $body:block) => {{
+                let n: usize = $len;
+                if n > 0 {
+                    let has_free = ms.was_free_tmp.populate_from_free_list($free_list, n);
+                    let words = n.div_ceil(64);
+                    for w in 0..words {
+                        let marked_w = $marked.words.get(w).copied().unwrap_or(0);
+                        let free_w = if has_free {
+                            ms.was_free_tmp.words.get(w).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let mut dead_w = !(marked_w | free_w);
+                        if (w + 1) * 64 > n {
+                            let rem = n - w * 64;
+                            dead_w &= (1u64 << rem) - 1;
+                        }
+                        while dead_w != 0 {
+                            let bit = dead_w.trailing_zeros() as usize;
+                            let $idx = (w << 6) | bit;
+                            $body
+                            dead_w &= dead_w - 1;
+                        }
+                    }
+                }
+            }};
+        }
+
+        // 3a. Objects arena (64-byte JsObject slots, bounds-check-free split borrow)
         let mut live_objects = 0usize;
         let mut freed_objects = 0usize;
-        for i in 0..self.heap.objects.len() {
-            let obj = &mut self.heap.objects[i];
-            if (obj.flags & FLAG_GC_FREE) != 0 {
-                continue;
-            }
-            if (obj.flags & FLAG_GC_MARK) != 0 {
-                obj.flags &= !FLAG_GC_MARK;
-                live_objects += 1;
-            } else {
-                // Only set FLAG_GC_FREE (1 byte instead of 64 bytes!): `mark_obj` & sweep check
-                // `FLAG_GC_FREE` first, and `alloc_obj`/`alloc_literal_obj` overwrite all fields on reuse.
-                obj.flags = FLAG_GC_FREE;
-                self.heap.free_objects.push(i as u32);
-                freed_objects += 1;
+        {
+            let objects = &mut self.heap.objects;
+            let free_objects = &mut self.heap.free_objects;
+            for (i, obj) in objects.iter_mut().enumerate() {
+                let f = obj.flags;
+                if (f & FLAG_GC_FREE) != 0 {
+                    continue;
+                }
+                if (f & FLAG_GC_MARK) != 0 {
+                    obj.flags = f & !FLAG_GC_MARK;
+                    live_objects += 1;
+                } else {
+                    // Only set FLAG_GC_FREE (1 byte instead of 64 bytes!): `mark_obj` & sweep check
+                    // `FLAG_GC_FREE` first, and `alloc_obj`/`alloc_literal_obj` overwrite all fields on reuse.
+                    obj.flags = FLAG_GC_FREE;
+                    free_objects.push(i as u32);
+                    freed_objects += 1;
+                }
             }
         }
 
         // 3b. Strings & intern table (prune dead entries from str_intern so it never dangles!)
+        // Inline `JsStr` keys in `str_intern` incur ZERO `free()` during `retain`!
         self.heap
             .str_intern
             .retain(|_, &mut id| ms.marked_strings.get(id as usize));
         let mut live_strings = 0usize;
         let mut freed_strings = 0usize;
-        let str_n = self.heap.strings.len();
-        let was_free_str = build_was_free(&self.heap.free_strings, str_n);
-        for i in 0..str_n {
-            if ms.marked_strings.get(i) {
-                live_strings += 1;
-            } else if !was_free_str.get(i) {
-                self.heap.strings[i] = Box::from("");
-                self.heap.free_strings.push(i as u32);
-                if i < self.str_atom_cache.len() {
-                    self.str_atom_cache[i] = kodra_ast::Atom(u32::MAX);
+        {
+            let str_n = self.heap.strings.len();
+            if str_n > 0 {
+                let has_free = ms
+                    .was_free_tmp
+                    .populate_from_free_list(&self.heap.free_strings, str_n);
+                let words = str_n.div_ceil(64);
+                let str_atom_len = self.str_atom_cache.len();
+                for w in 0..words {
+                    let marked_w = ms.marked_strings.words.get(w).copied().unwrap_or(0);
+                    let free_w = if has_free {
+                        ms.was_free_tmp.words.get(w).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let valid_mask = if (w + 1) * 64 > str_n {
+                        (1u64 << (str_n - w * 64)) - 1
+                    } else {
+                        u64::MAX
+                    };
+                    live_strings += (marked_w & valid_mask).count_ones() as usize;
+                    let mut dead_w = !(marked_w | free_w) & valid_mask;
+                    while dead_w != 0 {
+                        let bit = dead_w.trailing_zeros() as usize;
+                        let idx = (w << 6) | bit;
+                        // Inline JsStr: resets 24B to EMPTY with ZERO `free()`; Heap JsStr: drops buffer cleanly.
+                        self.heap.strings[idx].clear_for_gc();
+                        self.heap.free_strings.push(idx as u32);
+                        if idx < str_atom_len {
+                            self.str_atom_cache[idx] = kodra_ast::Atom(u32::MAX);
+                        }
+                        freed_strings += 1;
+                        dead_w &= dead_w - 1;
+                    }
                 }
-                freed_strings += 1;
             }
         }
-        if freed_strings > 0 && !self.atom_str_cache.is_empty() {
-            for slot in &mut self.atom_str_cache {
+        if freed_strings > 0 {
+            for slot in &mut self.heap.str_l1 {
                 let sid = *slot;
                 if sid != u32::MAX && !ms.marked_strings.get(sid as usize) {
                     *slot = u32::MAX;
                 }
             }
-        }
-        if freed_strings > 0 && !self.const_cache.is_empty() {
-            for chunk_consts in &mut self.const_cache {
-                for slot in chunk_consts {
-                    if let Some(sid) = slot.as_str_id() {
-                        if !ms.marked_strings.get(sid as usize) {
-                            *slot = Value::EMPTY;
+            if !self.atom_str_cache.is_empty() {
+                for slot in &mut self.atom_str_cache {
+                    let sid = *slot;
+                    if sid != u32::MAX && !ms.marked_strings.get(sid as usize) {
+                        *slot = u32::MAX;
+                    }
+                }
+            }
+            if !self.const_cache.is_empty() {
+                for chunk_consts in &mut self.const_cache {
+                    for slot in chunk_consts {
+                        if let Some(sid) = slot.as_str_id() {
+                            if !ms.marked_strings.get(sid as usize) {
+                                *slot = Value::EMPTY;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 3c. Dense arrays & ArrayHeaders
+        // 3c. Dense arrays & ArrayHeaders (pool small Vec<Value> buffers <= 64 cap -> ZERO malloc/free!)
         let mut freed_arrays = 0usize;
-        let arr_n = self.heap.arrays.len();
-        let was_free_arr = build_was_free(&self.heap.free_arrays, arr_n);
-        for i in 0..arr_n {
-            if !ms.marked_arrays.get(i) && !was_free_arr.get(i) {
-                self.heap.arrays[i] = Vec::new();
-                self.heap.array_headers[i] = ArrayHeader {
-                    ptr: std::ptr::null_mut(),
-                    len: 0,
-                };
-                if !self.heap.array_sparse_lengths.is_empty() {
-                    self.heap.array_sparse_lengths.remove(&(i as u32));
-                }
-                self.heap.free_arrays.push(i as u32);
-                freed_arrays += 1;
+        let has_sparse = !self.heap.array_sparse_lengths.is_empty();
+        for_each_dead_slot!(self.heap.arrays.len(), ms.marked_arrays, &self.heap.free_arrays, |i| {
+            let arr = &mut self.heap.arrays[i];
+            if arr.capacity() <= MAX_POOLED_VEC_CAP {
+                arr.clear();
+            } else {
+                *arr = Vec::new();
             }
-        }
+            self.heap.array_headers[i] = ArrayHeader {
+                ptr: arr.as_mut_ptr(),
+                len: 0,
+            };
+            if has_sparse {
+                self.heap.array_sparse_lengths.remove(&(i as u32));
+            }
+            self.heap.free_arrays.push(i as u32);
+            freed_arrays += 1;
+        });
 
-        // 3d. Overflow property slot vectors & headers
+        // 3d. Overflow property slot vectors & headers (pool small Vec<Value> buffers <= 64 cap!)
         let mut freed_overflow = 0usize;
-        let ov_n = self.heap.overflow_slots.len();
-        let was_free_ov = build_was_free(&self.heap.free_overflow, ov_n);
-        for i in 0..ov_n {
-            if !ms.marked_overflow.get(i) && !was_free_ov.get(i) {
-                self.heap.overflow_slots[i] = Vec::new();
+        for_each_dead_slot!(
+            self.heap.overflow_slots.len(),
+            ms.marked_overflow,
+            &self.heap.free_overflow,
+            |i| {
+                let ov = &mut self.heap.overflow_slots[i];
+                if ov.capacity() <= MAX_POOLED_VEC_CAP {
+                    ov.clear();
+                } else {
+                    *ov = Vec::new();
+                }
                 self.heap.overflow_headers[i] = ArrayHeader {
-                    ptr: std::ptr::null_mut(),
+                    ptr: ov.as_mut_ptr(),
                     len: 0,
                 };
                 self.heap.free_overflow.push(i as u32);
                 freed_overflow += 1;
             }
-        }
+        );
 
         // 3e. Closures
-        let n = self.heap.closures.len();
-        let was_free = build_was_free(&self.heap.free_closures, n);
-        for i in 0..n {
-            if !ms.marked_closures.get(i) && !was_free.get(i) {
-                self.heap.closures[i] = ClosureData {
-                    chunk_idx: 0,
-                    upvalues: Vec::new(),
-                    home_proto: INVALID_OBJ,
-                };
-                self.heap.closure_headers[i] = ClosureHeader {
-                    chunk_idx: 0,
-                    uv_len: 0,
-                    uv_ptr: std::ptr::null(),
-                };
-                self.heap.free_closures.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.closures.len(), ms.marked_closures, &self.heap.free_closures, |i| {
+            self.heap.closures[i] = ClosureData {
+                chunk_idx: 0,
+                upvalues: Vec::new(),
+                home_proto: INVALID_OBJ,
+            };
+            self.heap.closure_headers[i] = ClosureHeader {
+                chunk_idx: 0,
+                uv_len: 0,
+                uv_ptr: std::ptr::null(),
+            };
+            self.heap.free_closures.push(i as u32);
+        });
 
         // 3f. Upvalues
-        let n = self.heap.upvalues.len();
-        let was_free = build_was_free(&self.heap.free_upvalues, n);
-        for i in 0..n {
-            if !ms.marked_upvalues.get(i) && !was_free.get(i) {
-                self.heap.upvalues[i] = UpvalueState::Closed(Value::UNDEFINED);
-                self.heap.free_upvalues.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.upvalues.len(), ms.marked_upvalues, &self.heap.free_upvalues, |i| {
+            self.heap.upvalues[i] = UpvalueState::Closed(Value::UNDEFINED);
+            self.heap.free_upvalues.push(i as u32);
+        });
 
         // 3g. Native functions
-        let n = self.heap.native_fns.len();
-        let was_free = build_was_free(&self.heap.free_native_fns, n);
-        for i in 0..n {
-            if !ms.marked_native_fns.get(i) && !was_free.get(i) {
-                self.heap.free_native_fns.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.native_fns.len(), ms.marked_native_fns, &self.heap.free_native_fns, |i| {
+            self.heap.free_native_fns.push(i as u32);
+        });
 
         // 3h. Bound functions
-        let n = self.heap.bound_fns.len();
-        let was_free = build_was_free(&self.heap.free_bound_fns, n);
-        for i in 0..n {
-            if !ms.marked_bound_fns.get(i) && !was_free.get(i) {
-                self.heap.bound_fns[i] = BoundFnData {
-                    target: INVALID_OBJ,
-                    bound_this: Value::UNDEFINED,
-                    bound_args: Vec::new(),
-                };
-                self.heap.free_bound_fns.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.bound_fns.len(), ms.marked_bound_fns, &self.heap.free_bound_fns, |i| {
+            self.heap.bound_fns[i] = BoundFnData {
+                target: INVALID_OBJ,
+                bound_this: Value::UNDEFINED,
+                bound_args: Vec::new(),
+            };
+            self.heap.free_bound_fns.push(i as u32);
+        });
 
         // 3i. Maps
-        let n = self.heap.maps.len();
-        let was_free = build_was_free(&self.heap.free_maps, n);
-        for i in 0..n {
-            if !ms.marked_maps.get(i) && !was_free.get(i) {
-                self.heap.maps[i] = MapData::default();
-                self.heap.free_maps.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.maps.len(), ms.marked_maps, &self.heap.free_maps, |i| {
+            self.heap.maps[i] = MapData::default();
+            self.heap.free_maps.push(i as u32);
+        });
 
         // 3j. Sets
-        let n = self.heap.sets.len();
-        let was_free = build_was_free(&self.heap.free_sets, n);
-        for i in 0..n {
-            if !ms.marked_sets.get(i) && !was_free.get(i) {
-                self.heap.sets[i] = SetData::default();
-                self.heap.free_sets.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.sets.len(), ms.marked_sets, &self.heap.free_sets, |i| {
+            self.heap.sets[i] = SetData::default();
+            self.heap.free_sets.push(i as u32);
+        });
 
         // 3k. Dates
-        let n = self.heap.dates.len();
-        let was_free = build_was_free(&self.heap.free_dates, n);
-        for i in 0..n {
-            if !ms.marked_dates.get(i) && !was_free.get(i) {
-                self.heap.dates[i] = 0.0;
-                self.heap.free_dates.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.dates.len(), ms.marked_dates, &self.heap.free_dates, |i| {
+            self.heap.dates[i] = 0.0;
+            self.heap.free_dates.push(i as u32);
+        });
 
         // 3l. RegExps
-        let n = self.heap.regexps.len();
-        let was_free = build_was_free(&self.heap.free_regexps, n);
-        for i in 0..n {
-            if !ms.marked_regexps.get(i) && !was_free.get(i) {
-                self.heap.regexps[i] = RegExpData {
-                    pattern: Box::from(""),
-                    flags: Box::from(""),
-                    last_index: 0,
-                };
-                self.heap.free_regexps.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.regexps.len(), ms.marked_regexps, &self.heap.free_regexps, |i| {
+            self.heap.regexps[i] = RegExpData {
+                pattern: Box::from(""),
+                flags: Box::from(""),
+                last_index: 0,
+            };
+            self.heap.free_regexps.push(i as u32);
+        });
 
         // 3m. Errors
-        let n = self.heap.errors.len();
-        let was_free = build_was_free(&self.heap.free_errors, n);
-        for i in 0..n {
-            if !ms.marked_errors.get(i) && !was_free.get(i) {
-                self.heap.errors[i] = ErrorData::default();
-                self.heap.free_errors.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.errors.len(), ms.marked_errors, &self.heap.free_errors, |i| {
+            self.heap.errors[i] = ErrorData::default();
+            self.heap.free_errors.push(i as u32);
+        });
 
         // 3n. Promises
-        let n = self.heap.promises.len();
-        let was_free = build_was_free(&self.heap.free_promises, n);
-        for i in 0..n {
-            if !ms.marked_promises.get(i) && !was_free.get(i) {
-                self.heap.promises[i] = PromiseData {
-                    state: PromiseState::Pending,
-                    result: Value::UNDEFINED,
-                    reactions: Vec::new(),
-                };
-                self.heap.free_promises.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.promises.len(), ms.marked_promises, &self.heap.free_promises, |i| {
+            self.heap.promises[i] = PromiseData {
+                state: PromiseState::Pending,
+                result: Value::UNDEFINED,
+                reactions: Vec::new(),
+            };
+            self.heap.free_promises.push(i as u32);
+        });
 
         // 3o. Iterators
-        let n = self.heap.iters.len();
-        let was_free = build_was_free(&self.heap.free_iters, n);
-        for i in 0..n {
-            if !ms.marked_iters.get(i) && !was_free.get(i) {
-                self.heap.iters[i] = IterData {
-                    kind: IterKind::Empty,
-                    index: 0,
-                };
-                self.heap.free_iters.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.iters.len(), ms.marked_iters, &self.heap.free_iters, |i| {
+            self.heap.iters[i] = IterData {
+                kind: IterKind::Empty,
+                index: 0,
+            };
+            self.heap.free_iters.push(i as u32);
+        });
 
         // 3p. Generators
-        let n = self.heap.generators.len();
-        let was_free = build_was_free(&self.heap.free_generators, n);
-        for i in 0..n {
-            if !ms.marked_generators.get(i) && !was_free.get(i) {
-                self.heap.generators[i] = GeneratorData::empty_completed();
-                self.heap.free_generators.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.generators.len(), ms.marked_generators, &self.heap.free_generators, |i| {
+            self.heap.generators[i] = GeneratorData::empty_completed();
+            self.heap.free_generators.push(i as u32);
+        });
 
         // 3q. BigInts
         let mut freed_bigints = 0usize;
-        let n = self.heap.bigints.len();
-        let was_free = build_was_free(&self.heap.free_bigints, n);
-        if !self.heap.has_heap_bigints {
-            // Fast POD sweep: every BigInt is inline (no Vec to drop), so scan ONLY the compact
-            // 8 KiB mark BitSet without touching a single cache line of the multi-MB `bigints` array!
-            let words = n.div_ceil(64);
-            for w in 0..words {
-                let marked_w = ms.marked_bigints.words.get(w).copied().unwrap_or(0);
-                let free_w = was_free.words.get(w).copied().unwrap_or(0);
-                let mut dead_w = !(marked_w | free_w);
-                if (w + 1) * 64 > n {
-                    let rem = n - w * 64;
-                    dead_w &= (1u64 << rem) - 1;
-                }
-                while dead_w != 0 {
-                    let bit = dead_w.trailing_zeros() as usize;
-                    let idx = (w << 6) | bit;
+        let bi_n = self.heap.bigints.len();
+        if bi_n > 0 {
+            if !self.heap.has_heap_bigints {
+                // Fast POD sweep: every BigInt is inline (no Vec to drop), so scan ONLY the compact
+                // mark BitSet without touching a single cache line of `bigints`!
+                for_each_dead_slot!(bi_n, ms.marked_bigints, &self.heap.free_bigints, |idx| {
                     self.heap.free_bigints.push(idx as u32);
                     freed_bigints += 1;
-                    dead_w &= dead_w - 1;
+                });
+            } else {
+                let has_free = ms
+                    .was_free_tmp
+                    .populate_from_free_list(&self.heap.free_bigints, bi_n);
+                let mut any_live_heap = false;
+                for i in 0..bi_n {
+                    let marked = ms.marked_bigints.get(i);
+                    if !marked && (!has_free || !ms.was_free_tmp.get(i)) {
+                        self.heap.bigints[i].clear_for_gc();
+                        self.heap.free_bigints.push(i as u32);
+                        freed_bigints += 1;
+                    } else if marked && self.heap.bigints[i].is_heap_allocated() {
+                        any_live_heap = true;
+                    }
                 }
+                self.heap.has_heap_bigints = any_live_heap;
             }
-        } else {
-            let mut any_live_heap = false;
-            for i in 0..n {
-                if !ms.marked_bigints.get(i) && !was_free.get(i) {
-                    self.heap.bigints[i].clear_for_gc();
-                    self.heap.free_bigints.push(i as u32);
-                    freed_bigints += 1;
-                } else if ms.marked_bigints.get(i) && self.heap.bigints[i].is_heap_allocated() {
-                    any_live_heap = true;
-                }
-            }
-            self.heap.has_heap_bigints = any_live_heap;
         }
         if freed_bigints > 0 {
             self.bigint_div_cache.bid = u32::MAX;
@@ -1110,20 +1166,22 @@ impl Vm {
         }
 
         // 3r. ArrayBuffers
-        let n = self.heap.array_buffers.len();
-        let was_free = build_was_free(&self.heap.free_array_buffers, n);
-        for i in 0..n {
-            if !ms.marked_array_buffers.get(i) && !was_free.get(i) {
+        for_each_dead_slot!(
+            self.heap.array_buffers.len(),
+            ms.marked_array_buffers,
+            &self.heap.free_array_buffers,
+            |i| {
                 self.heap.array_buffers[i] = ArrayBufferData::default();
                 self.heap.free_array_buffers.push(i as u32);
             }
-        }
+        );
 
         // 3s. TypedArrays
-        let n = self.heap.typed_arrays.len();
-        let was_free = build_was_free(&self.heap.free_typed_arrays, n);
-        for i in 0..n {
-            if !ms.marked_typed_arrays.get(i) && !was_free.get(i) {
+        for_each_dead_slot!(
+            self.heap.typed_arrays.len(),
+            ms.marked_typed_arrays,
+            &self.heap.free_typed_arrays,
+            |i| {
                 self.heap.typed_arrays[i] = TypedArrayData {
                     kind: TypedArrayKind::Uint8,
                     buffer_oid: INVALID_OBJ,
@@ -1132,13 +1190,14 @@ impl Vm {
                 };
                 self.heap.free_typed_arrays.push(i as u32);
             }
-        }
+        );
 
         // 3t. DataViews
-        let n = self.heap.data_views.len();
-        let was_free = build_was_free(&self.heap.free_data_views, n);
-        for i in 0..n {
-            if !ms.marked_data_views.get(i) && !was_free.get(i) {
+        for_each_dead_slot!(
+            self.heap.data_views.len(),
+            ms.marked_data_views,
+            &self.heap.free_data_views,
+            |i| {
                 self.heap.data_views[i] = DataViewData {
                     buffer_oid: INVALID_OBJ,
                     byte_offset: 0,
@@ -1146,55 +1205,43 @@ impl Vm {
                 };
                 self.heap.free_data_views.push(i as u32);
             }
-        }
+        );
 
         // 3u. Proxies
-        let n = self.heap.proxies.len();
-        let was_free = build_was_free(&self.heap.free_proxies, n);
-        for i in 0..n {
-            if !ms.marked_proxies.get(i) && !was_free.get(i) {
-                self.heap.proxies[i] = ProxyData {
-                    target: INVALID_OBJ,
-                    handler: INVALID_OBJ,
-                    revoked: true,
-                };
-                self.heap.free_proxies.push(i as u32);
-            }
-        }
+        for_each_dead_slot!(self.heap.proxies.len(), ms.marked_proxies, &self.heap.free_proxies, |i| {
+            self.heap.proxies[i] = ProxyData {
+                target: INVALID_OBJ,
+                handler: INVALID_OBJ,
+                revoked: true,
+            };
+            self.heap.free_proxies.push(i as u32);
+        });
 
         // 3v. WeakMaps / WeakSets / WeakRefs / ModuleNamespaces
-        let n = self.heap.weak_maps.len();
-        let was_free = build_was_free(&self.heap.free_weak_maps, n);
-        for i in 0..n {
-            if !ms.marked_weak_maps.get(i) && !was_free.get(i) {
-                self.heap.weak_maps[i] = WeakMapData::default();
-                self.heap.free_weak_maps.push(i as u32);
-            }
-        }
-        let n = self.heap.weak_sets.len();
-        let was_free = build_was_free(&self.heap.free_weak_sets, n);
-        for i in 0..n {
-            if !ms.marked_weak_sets.get(i) && !was_free.get(i) {
-                self.heap.weak_sets[i] = WeakSetData::default();
-                self.heap.free_weak_sets.push(i as u32);
-            }
-        }
-        let n = self.heap.weak_refs.len();
-        let was_free = build_was_free(&self.heap.free_weak_refs, n);
-        for i in 0..n {
-            if !ms.marked_weak_refs.get(i) && !was_free.get(i) {
-                self.heap.weak_refs[i] = WeakRefData::default();
-                self.heap.free_weak_refs.push(i as u32);
-            }
-        }
-        let n = self.heap.module_namespaces.len();
-        let was_free = build_was_free(&self.heap.free_module_namespaces, n);
-        for i in 0..n {
-            if !ms.marked_module_namespaces.get(i) && !was_free.get(i) {
+        for_each_dead_slot!(self.heap.weak_maps.len(), ms.marked_weak_maps, &self.heap.free_weak_maps, |i| {
+            self.heap.weak_maps[i] = WeakMapData::default();
+            self.heap.free_weak_maps.push(i as u32);
+        });
+        for_each_dead_slot!(self.heap.weak_sets.len(), ms.marked_weak_sets, &self.heap.free_weak_sets, |i| {
+            self.heap.weak_sets[i] = WeakSetData::default();
+            self.heap.free_weak_sets.push(i as u32);
+        });
+        for_each_dead_slot!(self.heap.weak_refs.len(), ms.marked_weak_refs, &self.heap.free_weak_refs, |i| {
+            self.heap.weak_refs[i] = WeakRefData::default();
+            self.heap.free_weak_refs.push(i as u32);
+        });
+        for_each_dead_slot!(
+            self.heap.module_namespaces.len(),
+            ms.marked_module_namespaces,
+            &self.heap.free_module_namespaces,
+            |i| {
                 self.heap.module_namespaces[i] = ModuleNamespaceData::default();
                 self.heap.free_module_namespaces.push(i as u32);
             }
-        }
+        );
+
+        // Return reusable scratch buffers to Heap for zero-alloc subsequent GC cycles.
+        self.heap.gc_scratch = ms;
 
         // --- 4. Post-sweep bookkeeping & adaptive threshold ---
         let pause_us = gc_started.elapsed().as_micros() as u64;
