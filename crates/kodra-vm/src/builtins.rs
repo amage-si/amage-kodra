@@ -15359,2430 +15359,9 @@ fn aggregate_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
     Ok(err_val)
 }
 
-// ---------- Backtracking NFA RegExp Engine (Zero External Dependencies) ----------
+// ---------- RegExp Engine & Builtins (delegated to `crate::regexp`) ----------
 
-mod regexp_engine {
-    const MAX_BACKTRACK_STEPS: usize = 20_000_000;
-    const MAX_BACKTRACK_POPS: usize = 500_000;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum UnicodeProp {
-        // Binary properties
-        Ascii,
-        AsciiHexDigit,
-        Alphabetic,
-        Any,
-        Assigned,
-        BidiControl,
-        BidiMirrored,
-        CaseIgnorable,
-        Cased,
-        ChangesWhenCasefolded,
-        ChangesWhenCasemapped,
-        ChangesWhenLowercased,
-        ChangesWhenNfkcCasefolded,
-        ChangesWhenTitlecased,
-        ChangesWhenUppercased,
-        Dash,
-        DefaultIgnorable,
-        Deprecated,
-        Diacritic,
-        Emoji,
-        EmojiComponent,
-        EmojiModifier,
-        EmojiModifierBase,
-        EmojiPresentation,
-        ExtendedPictographic,
-        Extender,
-        GraphemeBase,
-        GraphemeExtend,
-        HexDigit,
-        IdsBinaryOperator,
-        IdsTrinaryOperator,
-        IdContinue,
-        IdStart,
-        Ideographic,
-        JoinControl,
-        LogicalOrderException,
-        Lowercase,
-        Math,
-        NoncharacterCodePoint,
-        PatternSyntax,
-        PatternWhiteSpace,
-        QuotationMark,
-        Radical,
-        RegionalIndicator,
-        SentenceTerminal,
-        SoftDotted,
-        TerminalPunctuation,
-        UnifiedIdeograph,
-        Uppercase,
-        VariationSelector,
-        WhiteSpace,
-        XidContinue,
-        XidStart,
-        // General_Category values
-        GcLetter,
-        GcCasedLetter,
-        GcUppercaseLetter,
-        GcLowercaseLetter,
-        GcTitlecaseLetter,
-        GcModifierLetter,
-        GcOtherLetter,
-        GcMark,
-        GcNonspacingMark,
-        GcSpacingMark,
-        GcEnclosingMark,
-        GcNumber,
-        GcDecimalNumber,
-        GcLetterNumber,
-        GcOtherNumber,
-        GcPunctuation,
-        GcConnectorPunctuation,
-        GcDashPunctuation,
-        GcOpenPunctuation,
-        GcClosePunctuation,
-        GcInitialPunctuation,
-        GcFinalPunctuation,
-        GcOtherPunctuation,
-        GcSymbol,
-        GcMathSymbol,
-        GcCurrencySymbol,
-        GcModifierSymbol,
-        GcOtherSymbol,
-        GcSeparator,
-        GcSpaceSeparator,
-        GcLineSeparator,
-        GcParagraphSeparator,
-        GcOther,
-        GcControl,
-        GcFormat,
-        GcSurrogate,
-        GcPrivateUse,
-        GcUnassigned,
-        // Core Scripts
-        ScriptCommon,
-        ScriptLatin,
-        ScriptGreek,
-        ScriptCyrillic,
-        ScriptArabic,
-        ScriptHebrew,
-        ScriptHan,
-        ScriptHiragana,
-        ScriptKatakana,
-        ScriptHangul,
-        ScriptDevanagari,
-        ScriptThai,
-        ScriptArmenian,
-        ScriptGeorgian,
-        ScriptInherited,
-        ScriptUnknown,
-    }
-
-    fn parse_gc_value(val: &str) -> Option<UnicodeProp> {
-        match val {
-            "L" | "Letter" => Some(UnicodeProp::GcLetter),
-            "LC" | "Cased_Letter" => Some(UnicodeProp::GcCasedLetter),
-            "Lu" | "Uppercase_Letter" => Some(UnicodeProp::GcUppercaseLetter),
-            "Ll" | "Lowercase_Letter" => Some(UnicodeProp::GcLowercaseLetter),
-            "Lt" | "Titlecase_Letter" => Some(UnicodeProp::GcTitlecaseLetter),
-            "Lm" | "Modifier_Letter" => Some(UnicodeProp::GcModifierLetter),
-            "Lo" | "Other_Letter" => Some(UnicodeProp::GcOtherLetter),
-            "M" | "Mark" | "Combining_Mark" => Some(UnicodeProp::GcMark),
-            "Mn" | "Nonspacing_Mark" => Some(UnicodeProp::GcNonspacingMark),
-            "Mc" | "Spacing_Mark" => Some(UnicodeProp::GcSpacingMark),
-            "Me" | "Enclosing_Mark" => Some(UnicodeProp::GcEnclosingMark),
-            "N" | "Number" => Some(UnicodeProp::GcNumber),
-            "Nd" | "Decimal_Number" | "digit" => Some(UnicodeProp::GcDecimalNumber),
-            "Nl" | "Letter_Number" => Some(UnicodeProp::GcLetterNumber),
-            "No" | "Other_Number" => Some(UnicodeProp::GcOtherNumber),
-            "P" | "Punctuation" | "punct" => Some(UnicodeProp::GcPunctuation),
-            "Pc" | "Connector_Punctuation" => Some(UnicodeProp::GcConnectorPunctuation),
-            "Pd" | "Dash_Punctuation" => Some(UnicodeProp::GcDashPunctuation),
-            "Ps" | "Open_Punctuation" => Some(UnicodeProp::GcOpenPunctuation),
-            "Pe" | "Close_Punctuation" => Some(UnicodeProp::GcClosePunctuation),
-            "Pi" | "Initial_Punctuation" => Some(UnicodeProp::GcInitialPunctuation),
-            "Pf" | "Final_Punctuation" => Some(UnicodeProp::GcFinalPunctuation),
-            "Po" | "Other_Punctuation" => Some(UnicodeProp::GcOtherPunctuation),
-            "S" | "Symbol" => Some(UnicodeProp::GcSymbol),
-            "Sm" | "Math_Symbol" => Some(UnicodeProp::GcMathSymbol),
-            "Sc" | "Currency_Symbol" => Some(UnicodeProp::GcCurrencySymbol),
-            "Sk" | "Modifier_Symbol" => Some(UnicodeProp::GcModifierSymbol),
-            "So" | "Other_Symbol" => Some(UnicodeProp::GcOtherSymbol),
-            "Z" | "Separator" => Some(UnicodeProp::GcSeparator),
-            "Zs" | "Space_Separator" => Some(UnicodeProp::GcSpaceSeparator),
-            "Zl" | "Line_Separator" => Some(UnicodeProp::GcLineSeparator),
-            "Zp" | "Paragraph_Separator" => Some(UnicodeProp::GcParagraphSeparator),
-            "C" | "Other" => Some(UnicodeProp::GcOther),
-            "Cc" | "Control" | "cntrl" => Some(UnicodeProp::GcControl),
-            "Cf" | "Format" => Some(UnicodeProp::GcFormat),
-            "Cs" | "Surrogate" => Some(UnicodeProp::GcSurrogate),
-            "Co" | "Private_Use" => Some(UnicodeProp::GcPrivateUse),
-            "Cn" | "Unassigned" => Some(UnicodeProp::GcUnassigned),
-            _ => None,
-        }
-    }
-
-    fn parse_binary_prop(name: &str) -> Option<UnicodeProp> {
-        match name {
-            "ASCII" => Some(UnicodeProp::Ascii),
-            "ASCII_Hex_Digit" | "AHex" => Some(UnicodeProp::AsciiHexDigit),
-            "Alphabetic" | "Alpha" => Some(UnicodeProp::Alphabetic),
-            "Any" => Some(UnicodeProp::Any),
-            "Assigned" => Some(UnicodeProp::Assigned),
-            "Bidi_Control" | "Bidi_C" => Some(UnicodeProp::BidiControl),
-            "Bidi_Mirrored" | "Bidi_M" => Some(UnicodeProp::BidiMirrored),
-            "Case_Ignorable" | "CI" => Some(UnicodeProp::CaseIgnorable),
-            "Cased" => Some(UnicodeProp::Cased),
-            "Changes_When_Casefolded" | "CWCF" => Some(UnicodeProp::ChangesWhenCasefolded),
-            "Changes_When_Casemapped" | "CWCM" => Some(UnicodeProp::ChangesWhenCasemapped),
-            "Changes_When_Lowercased" | "CWL" => Some(UnicodeProp::ChangesWhenLowercased),
-            "Changes_When_NFKC_Casefolded" | "CWKCF" => Some(UnicodeProp::ChangesWhenNfkcCasefolded),
-            "Changes_When_Titlecased" | "CWT" => Some(UnicodeProp::ChangesWhenTitlecased),
-            "Changes_When_Uppercased" | "CWU" => Some(UnicodeProp::ChangesWhenUppercased),
-            "Dash" => Some(UnicodeProp::Dash),
-            "Default_Ignorable_Code_Point" | "DI" => Some(UnicodeProp::DefaultIgnorable),
-            "Deprecated" | "Dep" => Some(UnicodeProp::Deprecated),
-            "Diacritic" | "Dia" => Some(UnicodeProp::Diacritic),
-            "Emoji" => Some(UnicodeProp::Emoji),
-            "Emoji_Component" | "EComp" => Some(UnicodeProp::EmojiComponent),
-            "Emoji_Modifier" | "EMod" => Some(UnicodeProp::EmojiModifier),
-            "Emoji_Modifier_Base" | "EBase" => Some(UnicodeProp::EmojiModifierBase),
-            "Emoji_Presentation" | "EPres" => Some(UnicodeProp::EmojiPresentation),
-            "Extended_Pictographic" | "ExtPict" => Some(UnicodeProp::ExtendedPictographic),
-            "Extender" | "Ext" => Some(UnicodeProp::Extender),
-            "Grapheme_Base" | "Gr_Base" => Some(UnicodeProp::GraphemeBase),
-            "Grapheme_Extend" | "Gr_Ext" => Some(UnicodeProp::GraphemeExtend),
-            "Hex_Digit" | "Hex" => Some(UnicodeProp::HexDigit),
-            "IDS_Binary_Operator" | "IDSB" => Some(UnicodeProp::IdsBinaryOperator),
-            "IDS_Trinary_Operator" | "IDST" => Some(UnicodeProp::IdsTrinaryOperator),
-            "ID_Continue" | "IDC" => Some(UnicodeProp::IdContinue),
-            "ID_Start" | "IDS" => Some(UnicodeProp::IdStart),
-            "Ideographic" | "Ideo" => Some(UnicodeProp::Ideographic),
-            "Join_Control" | "Join_C" => Some(UnicodeProp::JoinControl),
-            "Logical_Order_Exception" | "LOE" => Some(UnicodeProp::LogicalOrderException),
-            "Lowercase" | "Lower" => Some(UnicodeProp::Lowercase),
-            "Math" => Some(UnicodeProp::Math),
-            "Noncharacter_Code_Point" | "NChar" => Some(UnicodeProp::NoncharacterCodePoint),
-            "Pattern_Syntax" | "Pat_Syn" => Some(UnicodeProp::PatternSyntax),
-            "Pattern_White_Space" | "Pat_WS" => Some(UnicodeProp::PatternWhiteSpace),
-            "Quotation_Mark" | "QMark" => Some(UnicodeProp::QuotationMark),
-            "Radical" => Some(UnicodeProp::Radical),
-            "Regional_Indicator" | "RI" => Some(UnicodeProp::RegionalIndicator),
-            "Sentence_Terminal" | "STerm" => Some(UnicodeProp::SentenceTerminal),
-            "Soft_Dotted" | "SD" => Some(UnicodeProp::SoftDotted),
-            "Terminal_Punctuation" | "Term" => Some(UnicodeProp::TerminalPunctuation),
-            "Unified_Ideograph" | "UIdeo" => Some(UnicodeProp::UnifiedIdeograph),
-            "Uppercase" | "Upper" => Some(UnicodeProp::Uppercase),
-            "Variation_Selector" | "VS" => Some(UnicodeProp::VariationSelector),
-            "White_Space" | "space" => Some(UnicodeProp::WhiteSpace),
-            "XID_Continue" | "XIDC" => Some(UnicodeProp::XidContinue),
-            "XID_Start" | "XIDS" => Some(UnicodeProp::XidStart),
-            _ => None,
-        }
-    }
-
-    fn parse_script_value(val: &str) -> Option<UnicodeProp> {
-        match val {
-            "Common" | "Zyyy" => Some(UnicodeProp::ScriptCommon),
-            "Latin" | "Latn" => Some(UnicodeProp::ScriptLatin),
-            "Greek" | "Grek" => Some(UnicodeProp::ScriptGreek),
-            "Cyrillic" | "Cyrl" => Some(UnicodeProp::ScriptCyrillic),
-            "Arabic" | "Arab" => Some(UnicodeProp::ScriptArabic),
-            "Hebrew" | "Hebr" => Some(UnicodeProp::ScriptHebrew),
-            "Han" | "Hani" => Some(UnicodeProp::ScriptHan),
-            "Hiragana" | "Hira" => Some(UnicodeProp::ScriptHiragana),
-            "Katakana" | "Kana" => Some(UnicodeProp::ScriptKatakana),
-            "Hangul" | "Hang" => Some(UnicodeProp::ScriptHangul),
-            "Devanagari" | "Deva" => Some(UnicodeProp::ScriptDevanagari),
-            "Thai" => Some(UnicodeProp::ScriptThai),
-            "Armenian" | "Armn" => Some(UnicodeProp::ScriptArmenian),
-            "Georgian" | "Geor" => Some(UnicodeProp::ScriptGeorgian),
-            "Inherited" | "Zinh" | "Qaai" => Some(UnicodeProp::ScriptInherited),
-            "Unknown" | "Zzzz" => Some(UnicodeProp::ScriptUnknown),
-            _ => None,
-        }
-    }
-
-    fn parse_unicode_property_expr(expr: &str) -> Result<UnicodeProp, String> {
-        if expr.is_empty()
-            || !expr
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'=')
-        {
-            return Err(format!("Invalid Unicode property expression '{expr}'"));
-        }
-        if let Some((prop, val)) = expr.split_once('=') {
-            if prop.is_empty() || val.is_empty() || val.contains('=') {
-                return Err(format!("Invalid Unicode property expression '{expr}'"));
-            }
-            match prop {
-                "General_Category" | "gc" => parse_gc_value(val)
-                    .ok_or_else(|| format!("Invalid General_Category value '{val}'")),
-                "Script" | "sc" | "Script_Extensions" | "scx" => parse_script_value(val)
-                    .ok_or_else(|| format!("Invalid Script value '{val}'")),
-                // Binary properties with `=value` (e.g. `ASCII=F`, `ASCII=True`) MUST be rejected!
-                _ => Err(format!("Invalid Unicode property name '{prop}'")),
-            }
-        } else {
-            parse_binary_prop(expr)
-                .or_else(|| parse_gc_value(expr))
-                .ok_or_else(|| format!("Unknown Unicode property '{expr}'"))
-        }
-    }
-
-    #[inline]
-    fn is_unicode_white_space(ch: char) -> bool {
-        matches!(
-            ch,
-            '\u{0009}'..='\u{000D}'
-                | '\u{0020}'
-                | '\u{0085}'
-                | '\u{00A0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-        )
-    }
-
-    #[inline]
-    fn is_space_separator(ch: char) -> bool {
-        matches!(
-            ch,
-            '\u{0020}'
-                | '\u{00A0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200A}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-        )
-    }
-
-    #[inline]
-    fn is_noncharacter(cp: u32) -> bool {
-        (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFE) == 0xFFFE
-    }
-
-    #[inline]
-    fn is_private_use(cp: u32) -> bool {
-        (0xE000..=0xF8FF).contains(&cp)
-            || (0xF0000..=0xFFFFD).contains(&cp)
-            || (0x100000..=0x10FFFD).contains(&cp)
-    }
-
-    #[inline]
-    fn match_unicode_prop_single(prop: UnicodeProp, ch: char) -> bool {
-        let cp = ch as u32;
-        match prop {
-            UnicodeProp::Ascii => cp <= 0x7F,
-            UnicodeProp::AsciiHexDigit => ch.is_ascii_hexdigit(),
-            UnicodeProp::HexDigit => {
-                ch.is_ascii_hexdigit()
-                    || matches!(
-                        cp,
-                        0xFF10..=0xFF19 | 0xFF21..=0xFF26 | 0xFF41..=0xFF46
-                    )
-            }
-            UnicodeProp::Any => true,
-            UnicodeProp::WhiteSpace => is_unicode_white_space(ch),
-            UnicodeProp::PatternWhiteSpace => matches!(
-                cp,
-                0x0009..=0x000D | 0x0020 | 0x0085 | 0x200E | 0x200F | 0x2028 | 0x2029
-            ),
-            UnicodeProp::BidiControl => matches!(
-                cp,
-                0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-            ),
-            UnicodeProp::JoinControl => cp == 0x200C || cp == 0x200D,
-            UnicodeProp::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
-            UnicodeProp::IdsBinaryOperator => {
-                (0x2FF0..=0x2FF1).contains(&cp) || (0x2FF4..=0x2FFB).contains(&cp) || cp == 0x2FFC || cp == 0x2FFD
-            }
-            UnicodeProp::IdsTrinaryOperator => cp == 0x2FF2 || cp == 0x2FF3,
-            UnicodeProp::NoncharacterCodePoint => is_noncharacter(cp),
-            UnicodeProp::EmojiModifier => (0x1F3FB..=0x1F3FF).contains(&cp),
-            UnicodeProp::VariationSelector => {
-                cp == 0x180B
-                    || cp == 0x180C
-                    || cp == 0x180D
-                    || cp == 0x180F
-                    || (0xFE00..=0xFE0F).contains(&cp)
-                    || (0xE0100..=0xE01EF).contains(&cp)
-            }
-            UnicodeProp::Alphabetic => ch.is_alphabetic(),
-            UnicodeProp::Lowercase => ch.is_lowercase(),
-            UnicodeProp::Uppercase => ch.is_uppercase(),
-            UnicodeProp::Cased => ch.is_lowercase() || ch.is_uppercase(),
-            UnicodeProp::ChangesWhenLowercased => ch.to_lowercase().ne(std::iter::once(ch)),
-            UnicodeProp::ChangesWhenUppercased => ch.to_uppercase().ne(std::iter::once(ch)),
-            UnicodeProp::ChangesWhenCasefolded | UnicodeProp::ChangesWhenCasemapped => {
-                ch.to_lowercase().ne(std::iter::once(ch))
-                    || ch.to_uppercase().ne(std::iter::once(ch))
-            }
-            UnicodeProp::ChangesWhenTitlecased => ch.to_uppercase().ne(std::iter::once(ch)),
-            UnicodeProp::ChangesWhenNfkcCasefolded => ch.to_lowercase().ne(std::iter::once(ch)),
-            UnicodeProp::IdStart | UnicodeProp::XidStart => ch.is_alphabetic(),
-            UnicodeProp::IdContinue | UnicodeProp::XidContinue => {
-                ch.is_alphanumeric() || ch == '_'
-            }
-            UnicodeProp::Dash => matches!(
-                cp,
-                0x002D | 0x058A | 0x05BE | 0x1400 | 0x1806 | 0x2010..=0x2015 | 0x2053 | 0x207B
-                    | 0x208B | 0x2212 | 0x2E17 | 0x2E1A | 0x2E3A | 0x2E3B | 0x2E40 | 0x301C | 0x3030
-                    | 0x30A0 | 0xFE31 | 0xFE32 | 0xFE58 | 0xFE63 | 0xFF0D | 0x10EAD
-            ),
-            UnicodeProp::GcControl => ch.is_control(),
-            UnicodeProp::GcLineSeparator => cp == 0x2028,
-            UnicodeProp::GcParagraphSeparator => cp == 0x2029,
-            UnicodeProp::GcSpaceSeparator => is_space_separator(ch),
-            UnicodeProp::GcSeparator => cp == 0x2028 || cp == 0x2029 || is_space_separator(ch),
-            UnicodeProp::GcPrivateUse => is_private_use(cp),
-            UnicodeProp::GcSurrogate => (0xD800..=0xDFFF).contains(&cp),
-            UnicodeProp::GcUppercaseLetter => ch.is_uppercase(),
-            UnicodeProp::GcLowercaseLetter => ch.is_lowercase(),
-            UnicodeProp::GcCasedLetter => ch.is_lowercase() || ch.is_uppercase(),
-            UnicodeProp::GcLetter | UnicodeProp::GcOtherLetter => ch.is_alphabetic(),
-            UnicodeProp::GcTitlecaseLetter => {
-                matches!(
-                    cp,
-                    0x01C5 | 0x01C8 | 0x01CB | 0x01F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F
-                        | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC
-                )
-            }
-            UnicodeProp::GcModifierLetter => (0x02B0..=0x02C1).contains(&cp) || (0x02C6..=0x02D1).contains(&cp),
-            UnicodeProp::GcDecimalNumber => ch.is_numeric() && ch.is_ascii_digit() || matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x0966..=0x096F | 0xFF10..=0xFF19),
-            UnicodeProp::GcNumber | UnicodeProp::GcLetterNumber | UnicodeProp::GcOtherNumber => ch.is_numeric(),
-            UnicodeProp::GcPunctuation => ch.is_ascii_punctuation() || matches!(cp, 0x2010..=0x2027 | 0x2030..=0x205E | 0x3001..=0x3003 | 0x3008..=0x3011),
-            UnicodeProp::GcConnectorPunctuation => matches!(cp, 0x005F | 0x203F | 0x2040 | 0x2054 | 0xFE33 | 0xFE34 | 0xFE4D..=0xFE4F | 0xFF3F),
-            UnicodeProp::GcDashPunctuation => matches!(cp, 0x002D | 0x2010..=0x2015 | 0xFE58 | 0xFE63 | 0xFF0D),
-            UnicodeProp::GcOpenPunctuation => matches!(cp, 0x0028 | 0x005B | 0x007B | 0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0xFF08 | 0xFF3B | 0xFF5B),
-            UnicodeProp::GcClosePunctuation => matches!(cp, 0x0029 | 0x005D | 0x007D | 0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0xFF09 | 0xFF3D | 0xFF5D),
-            UnicodeProp::GcInitialPunctuation => matches!(cp, 0x00AB | 0x2018 | 0x201B | 0x201C | 0x201F | 0x2039),
-            UnicodeProp::GcFinalPunctuation => matches!(cp, 0x00BB | 0x2019 | 0x201D | 0x203A),
-            UnicodeProp::GcOtherPunctuation => ch.is_ascii_punctuation() && !matches!(ch, '_' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~' | '$'),
-            UnicodeProp::GcCurrencySymbol => matches!(cp, 0x0024 | 0x00A2..=0x00A5 | 0x20A0..=0x20CF | 0xFF04 | 0xFFE0 | 0xFFE1 | 0xFFE5 | 0xFFE6),
-            UnicodeProp::GcMathSymbol => matches!(cp, 0x002B | 0x003C..=0x003E | 0x007C | 0x007E | 0x00AC | 0x00B1 | 0x00D7 | 0x00F7 | 0x2200..=0x22FF),
-            UnicodeProp::GcModifierSymbol => matches!(cp, 0x005E | 0x0060 | 0x00A8 | 0x00AF | 0x00B4 | 0x00B8 | 0x02C2..=0x02C5 | 0x02D2..=0x02DF),
-            UnicodeProp::GcSymbol | UnicodeProp::GcOtherSymbol => {
-                matches!(cp, 0x0024 | 0x002B | 0x003C..=0x003E | 0x005E | 0x0060 | 0x007C | 0x007E | 0x20A0..=0x2BFF | 0x1F000..=0x1FAFF)
-            }
-            UnicodeProp::GcMark | UnicodeProp::GcNonspacingMark | UnicodeProp::GcSpacingMark | UnicodeProp::GcEnclosingMark => {
-                (0x0300..=0x036F).contains(&cp) || (0x1AB0..=0x1AFF).contains(&cp) || (0x20D0..=0x20FF).contains(&cp) || (0xFE20..=0xFE2F).contains(&cp)
-            }
-            UnicodeProp::GcFormat => matches!(cp, 0x00AD | 0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF),
-            UnicodeProp::GcUnassigned => is_noncharacter(cp) || cp >= 0xE01F0,
-            UnicodeProp::GcOther => ch.is_control() || is_private_use(cp) || is_noncharacter(cp) || matches!(cp, 0x00AD | 0x200B..=0x200F | 0xFEFF),
-            UnicodeProp::Assigned => !is_noncharacter(cp) && cp < 0xE01F0,
-            UnicodeProp::Math => matches!(cp, 0x002B | 0x003C..=0x003E | 0x005E | 0x007C | 0x007E | 0x00AC | 0x00B1 | 0x00D7 | 0x00F7 | 0x2200..=0x22FF),
-            UnicodeProp::QuotationMark => matches!(cp, 0x0022 | 0x0027 | 0x00AB | 0x00BB | 0x2018..=0x201F | 0x2039 | 0x203A | 0x300C..=0x300F | 0xFF02 | 0xFF07),
-            UnicodeProp::TerminalPunctuation => matches!(cp, 0x0021 | 0x002C | 0x002E | 0x003A | 0x003B | 0x003F | 0x203C | 0x203D | 0x2047..=0x2049 | 0x3001 | 0x3002),
-            UnicodeProp::SentenceTerminal => matches!(cp, 0x0021 | 0x002E | 0x003F | 0x203C | 0x203D | 0x2047..=0x2049 | 0x3002 | 0xFF01 | 0xFF0E | 0xFF1F),
-            UnicodeProp::Emoji | UnicodeProp::EmojiPresentation | UnicodeProp::ExtendedPictographic | UnicodeProp::EmojiModifierBase | UnicodeProp::EmojiComponent => {
-                (0x1F300..=0x1FAFF).contains(&cp) || (0x2600..=0x27BF).contains(&cp)
-            }
-            UnicodeProp::ScriptLatin => ch.is_ascii_alphabetic() || (0x00C0..=0x024F).contains(&cp) || (0x1E00..=0x1EFF).contains(&cp),
-            UnicodeProp::ScriptGreek => (0x0370..=0x03FF).contains(&cp) || (0x1F00..=0x1FFF).contains(&cp),
-            UnicodeProp::ScriptCyrillic => (0x0400..=0x052F).contains(&cp),
-            UnicodeProp::ScriptArabic => (0x0600..=0x06FF).contains(&cp) || (0x0750..=0x077F).contains(&cp),
-            UnicodeProp::ScriptHebrew => (0x0590..=0x05FF).contains(&cp),
-            UnicodeProp::ScriptHan => (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) || (0x20000..=0x2A6DF).contains(&cp),
-            UnicodeProp::ScriptHiragana => (0x3040..=0x309F).contains(&cp),
-            UnicodeProp::ScriptKatakana => (0x30A0..=0x30FF).contains(&cp),
-            UnicodeProp::ScriptHangul => (0xAC00..=0xD7AF).contains(&cp) || (0x1100..=0x11FF).contains(&cp),
-            UnicodeProp::ScriptDevanagari => (0x0900..=0x097F).contains(&cp),
-            UnicodeProp::ScriptThai => (0x0E00..=0x0E7F).contains(&cp),
-            UnicodeProp::ScriptArmenian => (0x0530..=0x058F).contains(&cp),
-            UnicodeProp::ScriptGeorgian => (0x10A0..=0x10FF).contains(&cp),
-            UnicodeProp::ScriptInherited => (0x0300..=0x036F).contains(&cp) || (0x200C..=0x200D).contains(&cp),
-            UnicodeProp::ScriptCommon => cp <= 0x40 || (0x5B..=0x60).contains(&cp) || (0x7B..=0xBF).contains(&cp) || (0x2000..=0x206F).contains(&cp),
-            UnicodeProp::ScriptUnknown => is_noncharacter(cp) || is_private_use(cp),
-            UnicodeProp::Ideographic | UnicodeProp::UnifiedIdeograph => {
-                (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp)
-            }
-            UnicodeProp::BidiMirrored => matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '«' | '»'),
-            UnicodeProp::CaseIgnorable => matches!(ch, '\'' | '.' | ':' | '-') || (0x0300..=0x036F).contains(&cp),
-            UnicodeProp::DefaultIgnorable => matches!(cp, 0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0),
-            UnicodeProp::Deprecated => matches!(cp, 0x0149 | 0x0673 | 0x0F77 | 0x0F79 | 0x17A3 | 0x17A4 | 0x206A..=0x206F | 0x2329 | 0x232A),
-            UnicodeProp::Diacritic => (0x0300..=0x036F).contains(&cp) || matches!(cp, 0x005E | 0x0060 | 0x00A8 | 0x00AF | 0x00B4 | 0x00B8),
-            UnicodeProp::Extender => matches!(cp, 0x00B7 | 0x02D0 | 0x02D1 | 0x0640 | 0x3005 | 0x3031..=0x3035 | 0x309D | 0x309E | 0x30FC..=0x30FE),
-            UnicodeProp::GraphemeBase => !ch.is_control() && !(0x0300..=0x036F).contains(&cp),
-            UnicodeProp::GraphemeExtend => (0x0300..=0x036F).contains(&cp) || (0xFE00..=0xFE0F).contains(&cp),
-            UnicodeProp::LogicalOrderException => matches!(cp, 0x0E40..=0x0E44 | 0x0EC0..=0x0EC4),
-            UnicodeProp::PatternSyntax => ch.is_ascii_punctuation(),
-            UnicodeProp::Radical => (0x2E80..=0x2FD5).contains(&cp),
-            UnicodeProp::SoftDotted => matches!(ch, 'i' | 'j' | 'į' | 'ї' | 'ј'),
-        }
-    }
-
-    #[inline]
-    fn match_unicode_prop(prop: UnicodeProp, pos: bool, ch: char, ignore_case: bool) -> bool {
-        let mut hit = match_unicode_prop_single(prop, ch);
-        if !hit && ignore_case {
-            if let Some(lc) = ch.to_lowercase().next() {
-                if lc != ch && match_unicode_prop_single(prop, lc) {
-                    hit = true;
-                }
-            }
-            if !hit {
-                if let Some(uc) = ch.to_uppercase().next() {
-                    if uc != ch && match_unicode_prop_single(prop, uc) {
-                        hit = true;
-                    }
-                }
-            }
-        }
-        hit == pos
-    }
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct RegExpFlags {
-        pub has_indices: bool, // d
-        pub global: bool,      // g
-        pub ignore_case: bool, // i
-        pub multiline: bool,   // m
-        pub dot_all: bool,     // s
-        pub unicode: bool,     // u
-        pub unicode_sets: bool,// v
-        pub sticky: bool,      // y
-    }
-
-    impl RegExpFlags {
-        pub fn parse(s: &str) -> Result<Self, String> {
-            let mut f = Self::default();
-            for ch in s.chars() {
-                match ch {
-                    'd' => {
-                        if f.has_indices {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.has_indices = true;
-                    }
-                    'g' => {
-                        if f.global {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.global = true;
-                    }
-                    'i' => {
-                        if f.ignore_case {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.ignore_case = true;
-                    }
-                    'm' => {
-                        if f.multiline {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.multiline = true;
-                    }
-                    's' => {
-                        if f.dot_all {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.dot_all = true;
-                    }
-                    'u' => {
-                        if f.unicode {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.unicode = true;
-                    }
-                    'v' => {
-                        if f.unicode_sets {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.unicode_sets = true;
-                    }
-                    'y' => {
-                        if f.sticky {
-                            return Err(format!("Duplicate regular expression flag '{ch}'"));
-                        }
-                        f.sticky = true;
-                    }
-                    _ => return Err(format!("Invalid regular expression flag '{ch}'")),
-                }
-            }
-            if f.unicode && f.unicode_sets {
-                return Err("Invalid regular expression flags: cannot combine 'u' and 'v'".into());
-            }
-            Ok(f)
-        }
-
-        pub fn canonical(&self) -> String {
-            let mut s = String::with_capacity(8);
-            if self.has_indices { s.push('d'); }
-            if self.global { s.push('g'); }
-            if self.ignore_case { s.push('i'); }
-            if self.multiline { s.push('m'); }
-            if self.dot_all { s.push('s'); }
-            if self.unicode { s.push('u'); }
-            if self.unicode_sets { s.push('v'); }
-            if self.sticky { s.push('y'); }
-            s
-        }
-    }
-
-    pub fn escape_regexp_pattern(pat: &str) -> String {
-        if pat.is_empty() {
-            return "(?:)".to_owned();
-        }
-        let mut out = String::with_capacity(pat.len() + 4);
-        let mut in_class = false;
-        let mut escaped = false;
-        for ch in pat.chars() {
-            if escaped {
-                match ch {
-                    '\n' => out.push('n'),
-                    '\r' => out.push('r'),
-                    '\u{2028}' => out.push_str("u2028"),
-                    '\u{2029}' => out.push_str("u2029"),
-                    _ => out.push(ch),
-                }
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => {
-                    out.push('\\');
-                    escaped = true;
-                }
-                '[' => {
-                    in_class = true;
-                    out.push('[');
-                }
-                ']' => {
-                    in_class = false;
-                    out.push(']');
-                }
-                '/' if !in_class => {
-                    out.push_str("\\/");
-                }
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\u{2028}' => out.push_str("\\u2028"),
-                '\u{2029}' => out.push_str("\\u2029"),
-                _ => out.push(ch),
-            }
-        }
-        out
-    }
-
-    pub struct InputText<'a> {
-        pub src: &'a str,
-        pub chars: Vec<char>,
-        pub byte_offsets: Vec<usize>,
-        pub utf16_offsets: Vec<usize>,
-    }
-
-    impl<'a> InputText<'a> {
-        pub fn new(src: &'a str) -> Self {
-            let cap = src.len();
-            let mut chars = Vec::with_capacity(cap);
-            let mut byte_offsets = Vec::with_capacity(cap + 1);
-            let mut utf16_offsets = Vec::with_capacity(cap + 1);
-            let mut u16_pos = 0usize;
-            for (b_idx, ch) in src.char_indices() {
-                chars.push(ch);
-                byte_offsets.push(b_idx);
-                utf16_offsets.push(u16_pos);
-                u16_pos += ch.len_utf16();
-            }
-            byte_offsets.push(src.len());
-            utf16_offsets.push(u16_pos);
-            Self {
-                src,
-                chars,
-                byte_offsets,
-                utf16_offsets,
-            }
-        }
-
-        #[inline]
-        pub fn utf16_len(&self) -> usize {
-            *self.utf16_offsets.last().unwrap()
-        }
-
-        #[inline]
-        pub fn utf16_to_char_pos(&self, u16_pos: usize) -> Option<usize> {
-            let total = self.utf16_len();
-            if u16_pos > total {
-                return None;
-            }
-            if self.src.is_ascii() {
-                return Some(u16_pos);
-            }
-            match self.utf16_offsets.binary_search(&u16_pos) {
-                Ok(idx) => Some(idx),
-                Err(idx) => Some(idx.min(self.chars.len())),
-            }
-        }
-
-        #[inline]
-        pub fn slice(&self, c_start: usize, c_end: usize) -> &'a str {
-            &self.src[self.byte_offsets[c_start]..self.byte_offsets[c_end]]
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum ClassItem {
-        Single(char),
-        Range(char, char),
-        Digit(bool), // true = \d, false = \D
-        Word(bool),  // true = \w, false = \W
-        Space(bool), // true = \s, false = \S
-        UnicodeProp(UnicodeProp, bool), // true = \p, false = \P
-    }
-
-    #[derive(Clone, Debug)]
-    struct CharClassData {
-        negated: bool,
-        items: Vec<ClassItem>,
-    }
-
-    #[derive(Clone, Debug)]
-    enum Node {
-        Empty,
-        Seq(Vec<Node>),
-        Alt(Vec<Node>),
-        Char(char),
-        Dot,
-        AnchorStart,
-        AnchorEnd,
-        WordBoundary(bool), // true = \B (negated), false = \b
-        CharClass(CharClassData),
-        BuiltinClass(ClassItem),
-        Group {
-            index: Option<usize>, // 1-based capturing group index
-            body: Box<Node>,
-        },
-        ModifierGroup {
-            set_ic: Option<bool>,
-            set_ml: Option<bool>,
-            set_dot_all: Option<bool>,
-            body: Box<Node>,
-        },
-        DecimalEscape(u32, String),
-        NamedBackref(String),
-        Backref(usize), // 1-based capture group index
-        Lookaround {
-            positive: bool,
-            lookbehind: bool,
-            body: Box<Node>,
-        },
-        Repeat {
-            body: Box<Node>,
-            min: usize,
-            max: Option<usize>,
-            greedy: bool,
-            first_cap: usize, // 0-based inclusive
-            last_cap: usize,  // 0-based exclusive
-        },
-    }
-
-    #[inline]
-    fn is_line_terminator(c: char) -> bool {
-        matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-    }
-
-    #[inline]
-    fn is_word_char(c: char) -> bool {
-        c.is_ascii_alphanumeric() || c == '_'
-    }
-
-    #[inline]
-    fn is_js_whitespace(c: char) -> bool {
-        matches!(
-            c,
-            '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}'
-        ) || c.is_whitespace()
-    }
-
-    #[inline]
-    fn chars_eq(a: char, b: char, ignore_case: bool) -> bool {
-        if !ignore_case {
-            return a == b;
-        }
-        if a.is_ascii() && b.is_ascii() {
-            return a.eq_ignore_ascii_case(&b);
-        }
-        a == b || a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
-    }
-
-    #[inline]
-    fn match_class_item(item: ClassItem, ch: char, ignore_case: bool) -> bool {
-        match item {
-            ClassItem::Single(c) => chars_eq(ch, c, ignore_case),
-            ClassItem::Range(lo, hi) => {
-                if ch >= lo && ch <= hi {
-                    return true;
-                }
-                if ignore_case {
-                    if ch.is_ascii() {
-                        let l = ch.to_ascii_lowercase();
-                        let u = ch.to_ascii_uppercase();
-                        return (l >= lo && l <= hi) || (u >= lo && u <= hi);
-                    }
-                    let l = ch.to_lowercase().next().unwrap_or(ch);
-                    let u = ch.to_uppercase().next().unwrap_or(ch);
-                    return (l >= lo && l <= hi) || (u >= lo && u <= hi);
-                }
-                false
-            }
-            ClassItem::Digit(pos) => ch.is_ascii_digit() == pos,
-            ClassItem::Word(pos) => is_word_char(ch) == pos,
-            ClassItem::Space(pos) => is_js_whitespace(ch) == pos,
-            ClassItem::UnicodeProp(prop, pos) => match_unicode_prop(prop, pos, ch, ignore_case),
-        }
-    }
-
-    impl CharClassData {
-        #[inline]
-        fn matches(&self, ch: char, ignore_case: bool) -> bool {
-            let mut hit = false;
-            for &it in &self.items {
-                if match_class_item(it, ch, ignore_case) {
-                    hit = true;
-                    break;
-                }
-            }
-            if self.negated { !hit } else { hit }
-        }
-    }
-
-    struct RxParser {
-        chars: Vec<char>,
-        pos: usize,
-        flags: RegExpFlags,
-        capture_count: usize,
-        group_names: Vec<Option<String>>,
-    }
-
-    impl RxParser {
-        fn new(pattern: &str, flags: RegExpFlags) -> Self {
-            Self {
-                chars: pattern.chars().collect(),
-                pos: 0,
-                flags,
-                capture_count: 0,
-                group_names: Vec::new(),
-            }
-        }
-
-        #[inline]
-        fn is_unicode(&self) -> bool {
-            self.flags.unicode || self.flags.unicode_sets
-        }
-
-        #[inline]
-        fn peek(&self) -> Option<char> {
-            self.chars.get(self.pos).copied()
-        }
-
-        #[inline]
-        fn bump(&mut self) -> Option<char> {
-            let c = self.chars.get(self.pos).copied()?;
-            self.pos += 1;
-            Some(c)
-        }
-
-        fn parse(mut self) -> Result<(Node, usize, Vec<Option<String>>), String> {
-            let ast = self.parse_disjunction()?;
-            if let Some(ch) = self.peek() {
-                return Err(format!("Unexpected character '{ch}' in regular expression"));
-            }
-            let total_caps = self.capture_count;
-            let names = self.group_names;
-            let finalized = finalize_node(ast, total_caps, &names, self.flags)?;
-            Ok((finalized, total_caps, names))
-        }
-
-        fn parse_disjunction(&mut self) -> Result<Node, String> {
-            let first = self.parse_alternative()?;
-            if self.peek() != Some('|') {
-                return Ok(first);
-            }
-            let mut alts = vec![first];
-            while self.peek() == Some('|') {
-                self.pos += 1;
-                alts.push(self.parse_alternative()?);
-            }
-            Ok(Node::Alt(alts))
-        }
-
-        fn parse_alternative(&mut self) -> Result<Node, String> {
-            let mut items = Vec::new();
-            while let Some(ch) = self.peek() {
-                if ch == '|' || ch == ')' {
-                    break;
-                }
-                items.push(self.parse_term()?);
-            }
-            match items.len() {
-                0 => Ok(Node::Empty),
-                1 => Ok(items.pop().unwrap()),
-                _ => Ok(Node::Seq(items)),
-            }
-        }
-
-        fn parse_term(&mut self) -> Result<Node, String> {
-            let first_cap = self.capture_count;
-            let (node, quantifiable) = self.parse_atom_or_assertion()?;
-            let last_cap = self.capture_count;
-            if let Some((min, max, greedy)) = self.try_parse_quantifier()? {
-                if !quantifiable {
-                    return Err("Nothing to repeat in regular expression".into());
-                }
-                return Ok(Node::Repeat {
-                    body: Box::new(node),
-                    min,
-                    max,
-                    greedy,
-                    first_cap,
-                    last_cap,
-                });
-            }
-            Ok(node)
-        }
-
-        fn parse_atom_or_assertion(&mut self) -> Result<(Node, bool), String> {
-            let ch = self.bump().ok_or_else(|| "Unexpected end of regular expression".to_owned())?;
-            match ch {
-                '^' => Ok((Node::AnchorStart, false)),
-                '$' => Ok((Node::AnchorEnd, false)),
-                '.' => Ok((Node::Dot, true)),
-                '*' | '+' | '?' => Err(format!("Nothing to repeat before '{ch}'")),
-                '{' => {
-                    // Check if lone `{n,m}` at start of term -> error; otherwise literal `{` in non-u mode
-                    self.pos -= 1;
-                    if self.try_parse_quantifier()?.is_some() {
-                        return Err("Nothing to repeat before '{'".into());
-                    }
-                    self.pos += 1;
-                    if self.is_unicode() {
-                        return Err("Lone quantifier bracket '{'".into());
-                    }
-                    Ok((Node::Char('{'), true))
-                }
-                '}' | ']' => {
-                    if self.is_unicode() {
-                        return Err(format!("Lone bracket '{ch}' in unicode RegExp"));
-                    }
-                    Ok((Node::Char(ch), true))
-                }
-                '[' => {
-                    let cc = self.parse_char_class()?;
-                    Ok((Node::CharClass(cc), true))
-                }
-                '(' => self.parse_group(),
-                '\\' => self.parse_escape(),
-                _ => Ok((Node::Char(ch), true)),
-            }
-        }
-
-        fn parse_group(&mut self) -> Result<(Node, bool), String> {
-            let (node, quantifiable) = if self.peek() == Some('?') {
-                self.pos += 1;
-                match self.bump() {
-                    Some(':') => {
-                        let body = self.parse_disjunction()?;
-                        (Node::Group { index: None, body: Box::new(body) }, true)
-                    }
-                    Some('=') => {
-                        let body = self.parse_disjunction()?;
-                        (
-                            Node::Lookaround {
-                                positive: true,
-                                lookbehind: false,
-                                body: Box::new(body),
-                            },
-                            !self.is_unicode(),
-                        )
-                    }
-                    Some('!') => {
-                        let body = self.parse_disjunction()?;
-                        (
-                            Node::Lookaround {
-                                positive: false,
-                                lookbehind: false,
-                                body: Box::new(body),
-                            },
-                            !self.is_unicode(),
-                        )
-                    }
-                    Some('<') => match self.peek() {
-                        Some('=') => {
-                            self.pos += 1;
-                            let body = self.parse_disjunction()?;
-                            (
-                                Node::Lookaround {
-                                    positive: true,
-                                    lookbehind: true,
-                                    body: Box::new(body),
-                                },
-                                false,
-                            )
-                        }
-                        Some('!') => {
-                            self.pos += 1;
-                            let body = self.parse_disjunction()?;
-                            (
-                                Node::Lookaround {
-                                    positive: false,
-                                    lookbehind: true,
-                                    body: Box::new(body),
-                                },
-                                false,
-                            )
-                        }
-                        _ => {
-                            // Named capturing group `(?<name>...)`
-                            let mut name = String::new();
-                            while let Some(c) = self.bump() {
-                                if c == '>' {
-                                    break;
-                                }
-                                name.push(c);
-                            }
-                            if name.is_empty() {
-                                return Err("Invalid capture group name".into());
-                            }
-                            if self.group_names.iter().any(|n| n.as_deref() == Some(name.as_str())) {
-                                return Err(format!("Duplicate capture group name '{name}'"));
-                            }
-                            self.capture_count += 1;
-                            let idx = self.capture_count;
-                            self.group_names.push(Some(name));
-                            let body = self.parse_disjunction()?;
-                            (Node::Group { index: Some(idx), body: Box::new(body) }, true)
-                        }
-                    },
-                    Some(first_mod @ ('i' | 'm' | 's' | '-')) => {
-                        // ES2025 RegExp modifiers: `(?ims-ims:...)`
-                        let mut add_ic = false;
-                        let mut add_ml = false;
-                        let mut add_s = false;
-                        let mut rem_ic = false;
-                        let mut rem_ml = false;
-                        let mut rem_s = false;
-                        let mut in_remove = false;
-                        let mut count = 0usize;
-                        let mut cur = Some(first_mod);
-                        let mut saw_colon = false;
-                        while let Some(mc) = cur {
-                            match mc {
-                                ':' => {
-                                    saw_colon = true;
-                                    break;
-                                }
-                                '-' => {
-                                    if in_remove {
-                                        return Err("Duplicate '-' in RegExp modifier group".into());
-                                    }
-                                    in_remove = true;
-                                }
-                                'i' => {
-                                    if add_ic || rem_ic {
-                                        return Err("Duplicate 'i' modifier in RegExp group".into());
-                                    }
-                                    if in_remove {
-                                        rem_ic = true;
-                                    } else {
-                                        add_ic = true;
-                                    }
-                                    count += 1;
-                                }
-                                'm' => {
-                                    if add_ml || rem_ml {
-                                        return Err("Duplicate 'm' modifier in RegExp group".into());
-                                    }
-                                    if in_remove {
-                                        rem_ml = true;
-                                    } else {
-                                        add_ml = true;
-                                    }
-                                    count += 1;
-                                }
-                                's' => {
-                                    if add_s || rem_s {
-                                        return Err("Duplicate 's' modifier in RegExp group".into());
-                                    }
-                                    if in_remove {
-                                        rem_s = true;
-                                    } else {
-                                        add_s = true;
-                                    }
-                                    count += 1;
-                                }
-                                _ => {
-                                    return Err(format!(
-                                        "Invalid modifier '{mc}' in RegExp group"
-                                    ));
-                                }
-                            }
-                            cur = self.bump();
-                        }
-                        if !saw_colon || count == 0 {
-                            return Err("Invalid RegExp modifier group".into());
-                        }
-                        let set_ic = if add_ic {
-                            Some(true)
-                        } else if rem_ic {
-                            Some(false)
-                        } else {
-                            None
-                        };
-                        let set_ml = if add_ml {
-                            Some(true)
-                        } else if rem_ml {
-                            Some(false)
-                        } else {
-                            None
-                        };
-                        let set_dot_all = if add_s {
-                            Some(true)
-                        } else if rem_s {
-                            Some(false)
-                        } else {
-                            None
-                        };
-                        let body = self.parse_disjunction()?;
-                        (
-                            Node::ModifierGroup {
-                                set_ic,
-                                set_ml,
-                                set_dot_all,
-                                body: Box::new(body),
-                            },
-                            true,
-                        )
-                    }
-                    _ => return Err("Invalid group in regular expression".into()),
-                }
-            } else {
-                self.capture_count += 1;
-                let idx = self.capture_count;
-                self.group_names.push(None);
-                let body = self.parse_disjunction()?;
-                (Node::Group { index: Some(idx), body: Box::new(body) }, true)
-            };
-            if self.bump() != Some(')') {
-                return Err("Unterminated group in regular expression".into());
-            }
-            Ok((node, quantifiable))
-        }
-
-        fn try_parse_quantifier(&mut self) -> Result<Option<(usize, Option<usize>, bool)>, String> {
-            let Some(ch) = self.peek() else {
-                return Ok(None);
-            };
-            let (min, max) = match ch {
-                '*' => {
-                    self.pos += 1;
-                    (0usize, None)
-                }
-                '+' => {
-                    self.pos += 1;
-                    (1usize, None)
-                }
-                '?' => {
-                    self.pos += 1;
-                    (0usize, Some(1))
-                }
-                '{' => {
-                    let saved = self.pos;
-                    self.pos += 1;
-                    let n_start = self.pos;
-                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                    if self.pos == n_start {
-                        self.pos = saved;
-                        return Ok(None);
-                    }
-                    let n_str: String = self.chars[n_start..self.pos].iter().collect();
-                    let min_val = n_str.parse::<usize>().unwrap_or(usize::MAX);
-                    match self.peek() {
-                        Some('}') => {
-                            self.pos += 1;
-                            (min_val, Some(min_val))
-                        }
-                        Some(',') => {
-                            self.pos += 1;
-                            if self.peek() == Some('}') {
-                                self.pos += 1;
-                                (min_val, None)
-                            } else {
-                                let m_start = self.pos;
-                                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                                    self.pos += 1;
-                                }
-                                if self.pos == m_start || self.peek() != Some('}') {
-                                    self.pos = saved;
-                                    return Ok(None);
-                                }
-                                let m_str: String = self.chars[m_start..self.pos].iter().collect();
-                                let max_val = m_str.parse::<usize>().unwrap_or(usize::MAX);
-                                self.pos += 1; // consume '}'
-                                if max_val < min_val {
-                                    return Err("Numbers out of order in {} quantifier".into());
-                                }
-                                (min_val, Some(max_val))
-                            }
-                        }
-                        _ => {
-                            self.pos = saved;
-                            return Ok(None);
-                        }
-                    }
-                }
-                _ => return Ok(None),
-            };
-            let greedy = if self.peek() == Some('?') {
-                self.pos += 1;
-                false
-            } else {
-                true
-            };
-            Ok(Some((min, max, greedy)))
-        }
-
-        fn parse_hex(&mut self, count: usize) -> Option<u32> {
-            if self.pos + count > self.chars.len() {
-                return None;
-            }
-            let mut v = 0u32;
-            for i in 0..count {
-                let d = self.chars[self.pos + i].to_digit(16)?;
-                v = (v << 4) | d;
-            }
-            self.pos += count;
-            Some(v)
-        }
-
-        fn parse_unicode_prop(&mut self, positive: bool) -> Result<ClassItem, String> {
-            if self.bump() != Some('{') {
-                return Err("Invalid Unicode property escape: expected '{'".into());
-            }
-            let start = self.pos;
-            while let Some(c) = self.peek() {
-                if c == '}' {
-                    let expr: String = self.chars[start..self.pos].iter().collect();
-                    self.pos += 1; // consume '}'
-                    let prop = parse_unicode_property_expr(&expr)?;
-                    return Ok(ClassItem::UnicodeProp(prop, positive));
-                }
-                self.pos += 1;
-            }
-            Err("Unterminated Unicode property escape".into())
-        }
-
-        fn parse_unicode_escape(&mut self) -> Result<Option<char>, String> {
-            if self.peek() == Some('{') && self.is_unicode() {
-                let saved = self.pos;
-                self.pos += 1;
-                let h_start = self.pos;
-                while self.peek().is_some_and(|c| c != '}') {
-                    self.pos += 1;
-                }
-                if self.peek() != Some('}') || self.pos == h_start {
-                    return Err("Invalid unicode escape in regular expression".into());
-                }
-                let hex: String = self.chars[h_start..self.pos].iter().collect();
-                self.pos += 1;
-                match u32::from_str_radix(&hex, 16) {
-                    Ok(cp) if cp <= 0x10_FFFF => {
-                        Ok(Some(char::from_u32(cp).unwrap_or('\u{FFFD}')))
-                    }
-                    _ => {
-                        self.pos = saved;
-                        Err("Invalid unicode escape in regular expression".into())
-                    }
-                }
-            } else {
-                let saved = self.pos;
-                if let Some(code) = self.parse_hex(4) {
-                    // Handle surrogate pair `\uD800..\uDBFF\uDC00..\uDFFF`
-                    if (0xD800..=0xDBFF).contains(&code)
-                        && self.pos + 2 <= self.chars.len()
-                        && self.chars[self.pos] == '\\'
-                        && self.chars[self.pos + 1] == 'u'
-                    {
-                        let s2 = self.pos;
-                        self.pos += 2;
-                        if let Some(low) = self.parse_hex(4) {
-                            if (0xDC00..=0xDFFF).contains(&low) {
-                                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                                return Ok(Some(char::from_u32(cp).unwrap_or('\u{FFFD}')));
-                            }
-                        }
-                        self.pos = s2;
-                    }
-                    Ok(Some(char::from_u32(code).unwrap_or('\u{FFFD}')))
-                } else {
-                    self.pos = saved;
-                    if self.is_unicode() {
-                        Err("Invalid unicode escape in regular expression".into())
-                    } else {
-                        Ok(None)
-                    }
-                }
-            }
-        }
-
-        fn parse_escape(&mut self) -> Result<(Node, bool), String> {
-            let ch = self.bump().ok_or_else(|| "\\ at end of pattern".to_owned())?;
-            match ch {
-                'b' => Ok((Node::WordBoundary(false), false)),
-                'B' => Ok((Node::WordBoundary(true), false)),
-                'd' => Ok((Node::BuiltinClass(ClassItem::Digit(true)), true)),
-                'D' => Ok((Node::BuiltinClass(ClassItem::Digit(false)), true)),
-                'w' => Ok((Node::BuiltinClass(ClassItem::Word(true)), true)),
-                'W' => Ok((Node::BuiltinClass(ClassItem::Word(false)), true)),
-                's' => Ok((Node::BuiltinClass(ClassItem::Space(true)), true)),
-                'S' => Ok((Node::BuiltinClass(ClassItem::Space(false)), true)),
-                'n' => Ok((Node::Char('\n'), true)),
-                'r' => Ok((Node::Char('\r'), true)),
-                't' => Ok((Node::Char('\t'), true)),
-                'f' => Ok((Node::Char('\x0C'), true)),
-                'v' => Ok((Node::Char('\x0B'), true)),
-                '0' => {
-                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        if self.is_unicode() {
-                            return Err("Invalid decimal escape in unicode RegExp".into());
-                        }
-                        // Legacy octal escape starting with \0
-                        let mut val = 0u32;
-                        for _ in 0..2 {
-                            if let Some(d) = self.peek().and_then(|c| c.to_digit(8)) {
-                                val = val * 8 + d;
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok((Node::Char(char::from_u32(val).unwrap_or('\0')), true))
-                    } else {
-                        Ok((Node::Char('\0'), true))
-                    }
-                }
-                '1'..='9' => {
-                    let mut digits = String::new();
-                    digits.push(ch);
-                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        digits.push(self.bump().unwrap());
-                    }
-                    let n = digits.parse::<u32>().unwrap_or(u32::MAX);
-                    Ok((Node::DecimalEscape(n, digits), true))
-                }
-                'k' if self.peek() == Some('<') => {
-                    let saved = self.pos;
-                    self.pos += 1;
-                    let mut name = String::new();
-                    let mut closed = false;
-                    while let Some(c) = self.bump() {
-                        if c == '>' {
-                            closed = true;
-                            break;
-                        }
-                        name.push(c);
-                    }
-                    if closed && !name.is_empty() {
-                        Ok((Node::NamedBackref(name), true))
-                    } else {
-                        self.pos = saved;
-                        if self.is_unicode() {
-                            Err("Invalid named backreference".into())
-                        } else {
-                            Ok((Node::Char('k'), true))
-                        }
-                    }
-                }
-                'p' | 'P' if self.is_unicode() => {
-                    let item = self.parse_unicode_prop(ch == 'p')?;
-                    Ok((Node::BuiltinClass(item), true))
-                }
-                'c' => {
-                    if let Some(c) = self.peek().filter(|c| c.is_ascii_alphabetic()) {
-                        self.pos += 1;
-                        let code = (c as u32) % 32;
-                        Ok((Node::Char(char::from_u32(code).unwrap_or('\0')), true))
-                    } else if self.is_unicode() {
-                        Err("Invalid control escape".into())
-                    } else {
-                        Ok((Node::Char('c'), true))
-                    }
-                }
-                'x' => {
-                    if let Some(code) = self.parse_hex(2) {
-                        Ok((Node::Char(char::from_u32(code).unwrap_or('\u{FFFD}')), true))
-                    } else if self.is_unicode() {
-                        Err("Invalid hex escape in regular expression".into())
-                    } else {
-                        Ok((Node::Char('x'), true))
-                    }
-                }
-                'u' => {
-                    if let Some(c) = self.parse_unicode_escape()? {
-                        Ok((Node::Char(c), true))
-                    } else {
-                        Ok((Node::Char('u'), true))
-                    }
-                }
-                other => {
-                    if self.is_unicode()
-                        && !matches!(
-                            other,
-                            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
-                        )
-                    {
-                        return Err(format!("Invalid escape '\\{other}' in unicode RegExp"));
-                    }
-                    Ok((Node::Char(other), true))
-                }
-            }
-        }
-
-        fn parse_class_atom(&mut self) -> Result<ClassItem, String> {
-            let ch = self.bump().ok_or_else(|| "Unterminated character class".to_owned())?;
-            if ch != '\\' {
-                return Ok(ClassItem::Single(ch));
-            }
-            let esc = self.bump().ok_or_else(|| "Unterminated character class".to_owned())?;
-            match esc {
-                'd' => Ok(ClassItem::Digit(true)),
-                'D' => Ok(ClassItem::Digit(false)),
-                'w' => Ok(ClassItem::Word(true)),
-                'W' => Ok(ClassItem::Word(false)),
-                's' => Ok(ClassItem::Space(true)),
-                'S' => Ok(ClassItem::Space(false)),
-                'b' => Ok(ClassItem::Single('\x08')), // Backspace inside [...]!
-                'n' => Ok(ClassItem::Single('\n')),
-                'r' => Ok(ClassItem::Single('\r')),
-                't' => Ok(ClassItem::Single('\t')),
-                'f' => Ok(ClassItem::Single('\x0C')),
-                'v' => Ok(ClassItem::Single('\x0B')),
-                '0' => {
-                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        if self.is_unicode() {
-                            return Err("Invalid escape in character class".into());
-                        }
-                        let mut val = 0u32;
-                        for _ in 0..2 {
-                            if let Some(d) = self.peek().and_then(|c| c.to_digit(8)) {
-                                val = val * 8 + d;
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok(ClassItem::Single(char::from_u32(val).unwrap_or('\0')))
-                    } else {
-                        Ok(ClassItem::Single('\0'))
-                    }
-                }
-                'p' | 'P' if self.is_unicode() => self.parse_unicode_prop(esc == 'p'),
-                'c' => {
-                    if let Some(c) = self.peek().filter(|c| c.is_ascii_alphabetic()) {
-                        self.pos += 1;
-                        Ok(ClassItem::Single(char::from_u32((c as u32) % 32).unwrap_or('\0')))
-                    } else if self.is_unicode() {
-                        Err("Invalid control escape in character class".into())
-                    } else {
-                        Ok(ClassItem::Single('c'))
-                    }
-                }
-                'x' => {
-                    if let Some(code) = self.parse_hex(2) {
-                        Ok(ClassItem::Single(char::from_u32(code).unwrap_or('\u{FFFD}')))
-                    } else if self.is_unicode() {
-                        Err("Invalid hex escape in character class".into())
-                    } else {
-                        Ok(ClassItem::Single('x'))
-                    }
-                }
-                'u' => {
-                    if let Some(c) = self.parse_unicode_escape()? {
-                        Ok(ClassItem::Single(c))
-                    } else {
-                        Ok(ClassItem::Single('u'))
-                    }
-                }
-                other => {
-                    if self.is_unicode()
-                        && !matches!(
-                            other,
-                            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' | '-'
-                        )
-                    {
-                        return Err(format!("Invalid escape '\\{other}' in unicode character class"));
-                    }
-                    Ok(ClassItem::Single(other))
-                }
-            }
-        }
-
-        fn parse_char_class(&mut self) -> Result<CharClassData, String> {
-            let negated = if self.peek() == Some('^') {
-                self.pos += 1;
-                true
-            } else {
-                false
-            };
-            let mut items = Vec::new();
-            while let Some(ch) = self.peek() {
-                if ch == ']' {
-                    self.pos += 1;
-                    return Ok(CharClassData { negated, items });
-                }
-                let first = self.parse_class_atom()?;
-                if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
-                    self.pos += 1; // consume '-'
-                    let second = self.parse_class_atom()?;
-                    match (first, second) {
-                        (ClassItem::Single(lo), ClassItem::Single(hi)) => {
-                            if lo > hi {
-                                return Err("Range out of order in character class".into());
-                            }
-                            items.push(ClassItem::Range(lo, hi));
-                        }
-                        _ => {
-                            if self.is_unicode() {
-                                return Err("Invalid character class range".into());
-                            }
-                            items.push(first);
-                            items.push(ClassItem::Single('-'));
-                            items.push(second);
-                        }
-                    }
-                } else {
-                    items.push(first);
-                }
-            }
-            Err("Unterminated character class".into())
-        }
-    }
-
-    fn finalize_node(
-        node: Node,
-        total_caps: usize,
-        group_names: &[Option<String>],
-        flags: RegExpFlags,
-    ) -> Result<Node, String> {
-        match node {
-            Node::Seq(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(finalize_node(x, total_caps, group_names, flags)?);
-                }
-                Ok(Node::Seq(out))
-            }
-            Node::Alt(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(finalize_node(x, total_caps, group_names, flags)?);
-                }
-                Ok(Node::Alt(out))
-            }
-            Node::Group { index, body } => Ok(Node::Group {
-                index,
-                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
-            }),
-            Node::ModifierGroup {
-                set_ic,
-                set_ml,
-                set_dot_all,
-                body,
-            } => Ok(Node::ModifierGroup {
-                set_ic,
-                set_ml,
-                set_dot_all,
-                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
-            }),
-            Node::Lookaround {
-                positive,
-                lookbehind,
-                body,
-            } => Ok(Node::Lookaround {
-                positive,
-                lookbehind,
-                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
-            }),
-            Node::Repeat {
-                body,
-                min,
-                max,
-                greedy,
-                first_cap,
-                last_cap,
-            } => Ok(Node::Repeat {
-                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
-                min,
-                max,
-                greedy,
-                first_cap,
-                last_cap,
-            }),
-            Node::DecimalEscape(n, digits) => {
-                if n >= 1 && (n as usize) <= total_caps {
-                    Ok(Node::Backref(n as usize))
-                } else if flags.unicode || flags.unicode_sets {
-                    Err(format!("Invalid decimal escape '\\{digits}'"))
-                } else {
-                    // Legacy octal fallback in non-unicode mode
-                    let bytes = digits.as_bytes();
-                    let mut val = 0u32;
-                    let mut consumed = 0usize;
-                    for &b in bytes {
-                        if (b'0'..=b'7').contains(&b) && val * 8 + (b - b'0') as u32 <= 255 {
-                            val = val * 8 + (b - b'0') as u32;
-                            consumed += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if consumed == 0 {
-                        let mut seq: Vec<Node> = digits.chars().map(Node::Char).collect();
-                        return Ok(if seq.len() == 1 { seq.pop().unwrap() } else { Node::Seq(seq) });
-                    }
-                    let mut seq = vec![Node::Char(char::from_u32(val).unwrap_or('\0'))];
-                    for ch in digits[consumed..].chars() {
-                        seq.push(Node::Char(ch));
-                    }
-                    Ok(if seq.len() == 1 { seq.pop().unwrap() } else { Node::Seq(seq) })
-                }
-            }
-            Node::NamedBackref(name) => {
-                if let Some(pos) = group_names.iter().position(|n| n.as_deref() == Some(name.as_str())) {
-                    Ok(Node::Backref(pos + 1))
-                } else {
-                    Err(format!("Invalid named capture referenced '\\k<{name}>'"))
-                }
-            }
-            other => Ok(other),
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    enum RxInst {
-        Char(char),
-        Dot,
-        Class(usize),
-        BuiltinClass(ClassItem),
-        AnchorStart,
-        AnchorEnd,
-        WordBoundary(bool),
-        Backref(usize),
-        SaveStart(usize),
-        SaveEnd(usize),
-        Split(usize, usize),
-        Jump(usize),
-        LoopInit(usize),
-        LoopHead {
-            slot: usize,
-            min: usize,
-            max: Option<usize>,
-            greedy: bool,
-            body_pc: usize,
-            after_pc: usize,
-        },
-        LoopEnter {
-            slot: usize,
-            min: usize,
-            first_cap: usize,
-            last_cap: usize,
-        },
-        LoopTail {
-            slot: usize,
-            head_pc: usize,
-        },
-        Lookahead {
-            positive: bool,
-            sub_pc: usize,
-            after_pc: usize,
-        },
-        Lookbehind {
-            positive: bool,
-            sub_pc: usize,
-            after_pc: usize,
-        },
-        SetFlags {
-            ic: bool,
-            ml: bool,
-            dot_all: bool,
-        },
-        Match,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum FastPath {
-        None,
-        AnchoredPlusBuiltin(ClassItem),
-        AnchoredPlusClass(usize),
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct LoopState {
-        count: usize,
-        start_pos: usize,
-    }
-
-    pub struct RxMatch {
-        pub start: usize,
-        pub end: usize,
-        pub captures: Vec<Option<(usize, usize)>>,
-    }
-
-    pub struct CompiledRegex {
-        pub flags: RegExpFlags,
-        pub num_captures: usize,
-        pub group_names: Vec<Option<String>>,
-        code: Vec<RxInst>,
-        classes: Vec<CharClassData>,
-        num_loops: usize,
-        fast_path: FastPath,
-    }
-
-    impl CompiledRegex {
-        pub fn compile(pattern: &str, flags_str: &str) -> Result<Self, String> {
-            let flags = RegExpFlags::parse(flags_str)?;
-            let (ast, num_captures, group_names) = RxParser::new(pattern, flags).parse()?;
-            let mut compiler = RxCompiler {
-                code: Vec::new(),
-                classes: Vec::new(),
-                num_loops: 0,
-            };
-            let init_flags = (flags.ignore_case, flags.multiline, flags.dot_all);
-            compiler.emit_node(&ast, init_flags);
-            compiler.code.push(RxInst::Match);
-            let fast_path = if num_captures == 0 && !flags.multiline {
-                if let Node::Seq(ref xs) = ast {
-                    if xs.len() == 3
-                        && matches!(xs[0], Node::AnchorStart)
-                        && matches!(xs[2], Node::AnchorEnd)
-                    {
-                        if let Node::Repeat {
-                            min: 1,
-                            max: None,
-                            ref body,
-                            ..
-                        } = xs[1]
-                        {
-                            match body.as_ref() {
-                                Node::BuiltinClass(item) => FastPath::AnchoredPlusBuiltin(*item),
-                                Node::CharClass(_) if compiler.classes.len() == 1 => {
-                                    FastPath::AnchoredPlusClass(0)
-                                }
-                                _ => FastPath::None,
-                            }
-                        } else {
-                            FastPath::None
-                        }
-                    } else {
-                        FastPath::None
-                    }
-                } else {
-                    FastPath::None
-                }
-            } else {
-                FastPath::None
-            };
-            Ok(Self {
-                flags,
-                num_captures,
-                group_names,
-                code: compiler.code,
-                classes: compiler.classes,
-                num_loops: compiler.num_loops,
-                fast_path,
-            })
-        }
-
-        pub fn has_named_groups(&self) -> bool {
-            self.group_names.iter().any(|n| n.is_some())
-        }
-
-        pub fn find_from(
-            &self,
-            input: &InputText<'_>,
-            start_pos: usize,
-            sticky: bool,
-        ) -> Option<RxMatch> {
-            match self.fast_path {
-                FastPath::AnchoredPlusBuiltin(item) => {
-                    if start_pos != 0 || input.chars.is_empty() {
-                        return None;
-                    }
-                    let ic = self.flags.ignore_case;
-                    if input.chars.iter().all(|&c| match_class_item(item, c, ic)) {
-                        return Some(RxMatch {
-                            start: 0,
-                            end: input.chars.len(),
-                            captures: Vec::new(),
-                        });
-                    }
-                    return None;
-                }
-                FastPath::AnchoredPlusClass(cid) => {
-                    if start_pos != 0 || input.chars.is_empty() {
-                        return None;
-                    }
-                    let ic = self.flags.ignore_case;
-                    let cls = &self.classes[cid];
-                    if input.chars.iter().all(|&c| cls.matches(c, ic)) {
-                        return Some(RxMatch {
-                            start: 0,
-                            end: input.chars.len(),
-                            captures: Vec::new(),
-                        });
-                    }
-                    return None;
-                }
-                FastPath::None => {}
-            }
-            let mut steps = 0usize;
-            let mut backtracks = 0usize;
-            if sticky {
-                return self.exec_at_with_steps(input, start_pos, &mut steps, &mut backtracks);
-            }
-            let len = input.chars.len();
-            for pos in start_pos..=len {
-                if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
-                    return None;
-                }
-                if let Some(m) = self.exec_at_with_steps(input, pos, &mut steps, &mut backtracks) {
-                    return Some(m);
-                }
-            }
-            None
-        }
-
-        fn exec_at_with_steps(
-            &self,
-            input: &InputText<'_>,
-            start_pos: usize,
-            steps: &mut usize,
-            backtracks: &mut usize,
-        ) -> Option<RxMatch> {
-            let init_caps = vec![None; self.num_captures];
-            let init_flags = (
-                self.flags.ignore_case,
-                self.flags.multiline,
-                self.flags.dot_all,
-            );
-            let (end_pos, caps) = self.run_vm(
-                input,
-                0,
-                start_pos,
-                None,
-                init_caps,
-                init_flags,
-                steps,
-                backtracks,
-            )?;
-            Some(RxMatch {
-                start: start_pos,
-                end: end_pos,
-                captures: caps,
-            })
-        }
-
-        fn run_vm(
-            &self,
-            input: &InputText<'_>,
-            start_pc: usize,
-            start_pos: usize,
-            required_end: Option<usize>,
-            mut caps: Vec<Option<(usize, usize)>>,
-            init_flags: (bool, bool, bool),
-            steps: &mut usize,
-            backtracks: &mut usize,
-        ) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
-            struct Frame {
-                pc: usize,
-                pos: usize,
-                caps: Vec<Option<(usize, usize)>>,
-                loops: Vec<LoopState>,
-                ic: bool,
-                ml: bool,
-                dot_all: bool,
-            }
-
-            let chars = &input.chars;
-            let len = chars.len();
-            let mut ic = init_flags.0;
-            let mut ml = init_flags.1;
-            let mut dot_all = init_flags.2;
-
-            let mut pc = start_pc;
-            let mut pos = start_pos;
-            let mut loops = vec![
-                LoopState {
-                    count: 0,
-                    start_pos: usize::MAX,
-                };
-                self.num_loops
-            ];
-            let mut stack: Vec<Frame> = Vec::new();
-
-            loop {
-                *steps += 1;
-                if *steps > MAX_BACKTRACK_STEPS {
-                    return None;
-                }
-
-                let failed = match &self.code[pc] {
-                    RxInst::Char(c) => {
-                        if pos < len && chars_eq(chars[pos], *c, ic) {
-                            pos += 1;
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::Dot => {
-                        if pos < len && (dot_all || !is_line_terminator(chars[pos])) {
-                            pos += 1;
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::Class(cid) => {
-                        if pos < len && self.classes[*cid].matches(chars[pos], ic) {
-                            pos += 1;
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::BuiltinClass(item) => {
-                        if pos < len && match_class_item(*item, chars[pos], ic) {
-                            pos += 1;
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::AnchorStart => {
-                        if pos == 0 || (ml && pos > 0 && is_line_terminator(chars[pos - 1])) {
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::AnchorEnd => {
-                        if pos == len || (ml && pos < len && is_line_terminator(chars[pos])) {
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::WordBoundary(negated) => {
-                        let prev_w = pos > 0 && is_word_char(chars[pos - 1]);
-                        let next_w = pos < len && is_word_char(chars[pos]);
-                        let is_b = prev_w != next_w;
-                        if is_b != *negated {
-                            pc += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    RxInst::Backref(group_1based) => {
-                        if let Some((cs, ce)) = caps[*group_1based - 1] {
-                            let blen = ce - cs;
-                            if pos + blen <= len {
-                                let mut ok = true;
-                                for i in 0..blen {
-                                    if !chars_eq(chars[pos + i], chars[cs + i], ic) {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
-                                    pos += blen;
-                                    pc += 1;
-                                    false
-                                } else {
-                                    true
-                                }
-                            } else {
-                                true
-                            }
-                        } else {
-                            // Unmatched capture matches empty string in JS!
-                            pc += 1;
-                            false
-                        }
-                    }
-                    RxInst::SaveStart(g) => {
-                        caps[*g] = Some((pos, pos));
-                        pc += 1;
-                        false
-                    }
-                    RxInst::SaveEnd(g) => {
-                        if let Some((s, _)) = caps[*g] {
-                            caps[*g] = Some((s, pos));
-                        }
-                        pc += 1;
-                        false
-                    }
-                    RxInst::Split(first, second) => {
-                        stack.push(Frame {
-                            pc: *second,
-                            pos,
-                            caps: caps.clone(),
-                            loops: loops.clone(),
-                            ic,
-                            ml,
-                            dot_all,
-                        });
-                        pc = *first;
-                        false
-                    }
-                    RxInst::Jump(target) => {
-                        pc = *target;
-                        false
-                    }
-                    RxInst::LoopInit(slot) => {
-                        loops[*slot] = LoopState {
-                            count: 0,
-                            start_pos: usize::MAX,
-                        };
-                        pc += 1;
-                        false
-                    }
-                    RxInst::LoopHead {
-                        slot,
-                        min,
-                        max,
-                        greedy,
-                        body_pc,
-                        after_pc,
-                    } => {
-                        let c = loops[*slot].count;
-                        if c < *min {
-                            pc = *body_pc;
-                        } else if max.is_some_and(|m| c >= m) {
-                            pc = *after_pc;
-                        } else if *greedy {
-                            stack.push(Frame {
-                                pc: *after_pc,
-                                pos,
-                                caps: caps.clone(),
-                                loops: loops.clone(),
-                                ic,
-                                ml,
-                                dot_all,
-                            });
-                            pc = *body_pc;
-                        } else {
-                            stack.push(Frame {
-                                pc: *body_pc,
-                                pos,
-                                caps: caps.clone(),
-                                loops: loops.clone(),
-                                ic,
-                                ml,
-                                dot_all,
-                            });
-                            pc = *after_pc;
-                        }
-                        false
-                    }
-                    RxInst::LoopEnter {
-                        slot,
-                        min,
-                        first_cap,
-                        last_cap,
-                    } => {
-                        let c = loops[*slot].count;
-                        loops[*slot].count = c + 1;
-                        loops[*slot].start_pos = if c < *min { usize::MAX } else { pos };
-                        for slot_cap in &mut caps[*first_cap..*last_cap] {
-                            *slot_cap = None;
-                        }
-                        pc += 1;
-                        false
-                    }
-                    RxInst::LoopTail { slot, head_pc } => {
-                        if loops[*slot].start_pos != usize::MAX && pos == loops[*slot].start_pos {
-                            true
-                        } else {
-                            pc = *head_pc;
-                            false
-                        }
-                    }
-                    RxInst::Lookahead {
-                        positive,
-                        sub_pc,
-                        after_pc,
-                    } => {
-                        let sub = self.run_vm(
-                            input,
-                            *sub_pc,
-                            pos,
-                            None,
-                            caps.clone(),
-                            (ic, ml, dot_all),
-                            steps,
-                            backtracks,
-                        );
-                        match (*positive, sub) {
-                            (true, Some((_, new_caps))) => {
-                                caps = new_caps;
-                                pc = *after_pc;
-                                false
-                            }
-                            (false, None) => {
-                                pc = *after_pc;
-                                false
-                            }
-                            _ => true,
-                        }
-                    }
-                    RxInst::Lookbehind {
-                        positive,
-                        sub_pc,
-                        after_pc,
-                    } => {
-                        let mut matched_caps = None;
-                        for s_pos in 0..=pos {
-                            if *steps >= MAX_BACKTRACK_STEPS || *backtracks >= MAX_BACKTRACK_POPS {
-                                return None;
-                            }
-                            if let Some((_, new_caps)) = self.run_vm(
-                                input,
-                                *sub_pc,
-                                s_pos,
-                                Some(pos),
-                                caps.clone(),
-                                (ic, ml, dot_all),
-                                steps,
-                                backtracks,
-                            ) {
-                                matched_caps = Some(new_caps);
-                                break;
-                            }
-                        }
-                        match (*positive, matched_caps) {
-                            (true, Some(new_caps)) => {
-                                caps = new_caps;
-                                pc = *after_pc;
-                                false
-                            }
-                            (false, None) => {
-                                pc = *after_pc;
-                                false
-                            }
-                            _ => true,
-                        }
-                    }
-                    RxInst::SetFlags {
-                        ic: nic,
-                        ml: nml,
-                        dot_all: nda,
-                    } => {
-                        ic = *nic;
-                        ml = *nml;
-                        dot_all = *nda;
-                        pc += 1;
-                        false
-                    }
-                    RxInst::Match => {
-                        if let Some(req) = required_end {
-                            if pos != req {
-                                true
-                            } else {
-                                return Some((pos, caps));
-                            }
-                        } else {
-                            return Some((pos, caps));
-                        }
-                    }
-                };
-
-                if failed {
-                    if let Some(frame) = stack.pop() {
-                        *backtracks += 1;
-                        if *backtracks > MAX_BACKTRACK_POPS {
-                            return None;
-                        }
-                        pc = frame.pc;
-                        pos = frame.pos;
-                        caps = frame.caps;
-                        loops = frame.loops;
-                        ic = frame.ic;
-                        ml = frame.ml;
-                        dot_all = frame.dot_all;
-                    } else {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-
-    struct RxCompiler {
-        code: Vec<RxInst>,
-        classes: Vec<CharClassData>,
-        num_loops: usize,
-    }
-
-    impl RxCompiler {
-        fn emit_node(&mut self, node: &Node, cur_flags: (bool, bool, bool)) {
-            match node {
-                Node::Empty => {}
-                Node::Seq(xs) => {
-                    for x in xs {
-                        self.emit_node(x, cur_flags);
-                    }
-                }
-                Node::Alt(xs) => {
-                    if xs.is_empty() {
-                        return;
-                    }
-                    let mut end_jumps = Vec::with_capacity(xs.len());
-                    for (i, branch) in xs.iter().enumerate() {
-                        let is_last = i + 1 == xs.len();
-                        if !is_last {
-                            let split_idx = self.code.len();
-                            self.code.push(RxInst::Split(split_idx + 1, 0));
-                            self.emit_node(branch, cur_flags);
-                            let j_end = self.code.len();
-                            self.code.push(RxInst::Jump(0));
-                            end_jumps.push(j_end);
-                            let next_branch = self.code.len();
-                            if let RxInst::Split(_, ref mut second) = self.code[split_idx] {
-                                *second = next_branch;
-                            }
-                        } else {
-                            self.emit_node(branch, cur_flags);
-                        }
-                    }
-                    let after_pc = self.code.len();
-                    for j in end_jumps {
-                        self.code[j] = RxInst::Jump(after_pc);
-                    }
-                }
-                Node::Char(c) => self.code.push(RxInst::Char(*c)),
-                Node::Dot => self.code.push(RxInst::Dot),
-                Node::AnchorStart => self.code.push(RxInst::AnchorStart),
-                Node::AnchorEnd => self.code.push(RxInst::AnchorEnd),
-                Node::WordBoundary(neg) => self.code.push(RxInst::WordBoundary(*neg)),
-                Node::CharClass(cc) => {
-                    let cid = self.classes.len();
-                    self.classes.push(cc.clone());
-                    self.code.push(RxInst::Class(cid));
-                }
-                Node::BuiltinClass(item) => self.code.push(RxInst::BuiltinClass(*item)),
-                Node::Group { index, body } => {
-                    if let Some(idx) = index {
-                        let g = *idx - 1;
-                        self.code.push(RxInst::SaveStart(g));
-                        self.emit_node(body, cur_flags);
-                        self.code.push(RxInst::SaveEnd(g));
-                    } else {
-                        self.emit_node(body, cur_flags);
-                    }
-                }
-                Node::ModifierGroup {
-                    set_ic,
-                    set_ml,
-                    set_dot_all,
-                    body,
-                } => {
-                    let next_flags = (
-                        set_ic.unwrap_or(cur_flags.0),
-                        set_ml.unwrap_or(cur_flags.1),
-                        set_dot_all.unwrap_or(cur_flags.2),
-                    );
-                    if next_flags != cur_flags {
-                        self.code.push(RxInst::SetFlags {
-                            ic: next_flags.0,
-                            ml: next_flags.1,
-                            dot_all: next_flags.2,
-                        });
-                        self.emit_node(body, next_flags);
-                        self.code.push(RxInst::SetFlags {
-                            ic: cur_flags.0,
-                            ml: cur_flags.1,
-                            dot_all: cur_flags.2,
-                        });
-                    } else {
-                        self.emit_node(body, cur_flags);
-                    }
-                }
-                Node::Backref(idx) => self.code.push(RxInst::Backref(*idx)),
-                Node::Lookaround {
-                    positive,
-                    lookbehind,
-                    body,
-                } => {
-                    let la_idx = self.code.len();
-                    let sub_pc = la_idx + 1;
-                    self.code.push(if *lookbehind {
-                        RxInst::Lookbehind {
-                            positive: *positive,
-                            sub_pc,
-                            after_pc: 0,
-                        }
-                    } else {
-                        RxInst::Lookahead {
-                            positive: *positive,
-                            sub_pc,
-                            after_pc: 0,
-                        }
-                    });
-                    self.emit_node(body, cur_flags);
-                    self.code.push(RxInst::Match);
-                    let after_pc = self.code.len();
-                    match &mut self.code[la_idx] {
-                        RxInst::Lookahead { after_pc: ap, .. }
-                        | RxInst::Lookbehind { after_pc: ap, .. } => *ap = after_pc,
-                        _ => unreachable!(),
-                    }
-                }
-                Node::Repeat {
-                    body,
-                    min,
-                    max,
-                    greedy,
-                    first_cap,
-                    last_cap,
-                } => {
-                    let slot = self.num_loops;
-                    self.num_loops += 1;
-                    self.code.push(RxInst::LoopInit(slot));
-                    let head_pc = self.code.len();
-                    let body_pc = head_pc + 1;
-                    self.code.push(RxInst::LoopHead {
-                        slot,
-                        min: *min,
-                        max: *max,
-                        greedy: *greedy,
-                        body_pc,
-                        after_pc: 0,
-                    });
-                    self.code.push(RxInst::LoopEnter {
-                        slot,
-                        min: *min,
-                        first_cap: *first_cap,
-                        last_cap: *last_cap,
-                    });
-                    self.emit_node(body, cur_flags);
-                    self.code.push(RxInst::LoopTail { slot, head_pc });
-                    let after_pc = self.code.len();
-                    if let RxInst::LoopHead {
-                        after_pc: ref mut ap,
-                        ..
-                    } = self.code[head_pc]
-                    {
-                        *ap = after_pc;
-                    }
-                }
-                Node::DecimalEscape(_, _) | Node::NamedBackref(_) => unreachable!(),
-            }
-        }
-    }
-
-    pub fn expand_substitution(
-        repl: &str,
-        input: &InputText<'_>,
-        m_start: usize,
-        m_end: usize,
-        captures: &[Option<(usize, usize)>],
-        group_names: &[Option<String>],
-    ) -> String {
-        if !repl.contains('$') {
-            return repl.to_owned();
-        }
-        let matched = input.slice(m_start, m_end);
-        let before = input.slice(0, m_start);
-        let after = input.slice(m_end, input.chars.len());
-        let has_named = group_names.iter().any(|n| n.is_some());
-        let bytes = repl.as_bytes();
-        let mut out = String::with_capacity(repl.len() + matched.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'$' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'$' => {
-                        out.push('$');
-                        i += 2;
-                        continue;
-                    }
-                    b'&' => {
-                        out.push_str(matched);
-                        i += 2;
-                        continue;
-                    }
-                    b'`' => {
-                        out.push_str(before);
-                        i += 2;
-                        continue;
-                    }
-                    b'\'' => {
-                        out.push_str(after);
-                        i += 2;
-                        continue;
-                    }
-                    b'0'..=b'9' if !captures.is_empty() => {
-                        let d1 = (bytes[i + 1] - b'0') as usize;
-                        if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                            let d2 = (bytes[i + 2] - b'0') as usize;
-                            let nn = d1 * 10 + d2;
-                            if nn >= 1 && nn <= captures.len() {
-                                if let Some((cs, ce)) = captures[nn - 1] {
-                                    out.push_str(input.slice(cs, ce));
-                                }
-                                i += 3;
-                                continue;
-                            }
-                        }
-                        if d1 >= 1 && d1 <= captures.len() {
-                            if let Some((cs, ce)) = captures[d1 - 1] {
-                                out.push_str(input.slice(cs, ce));
-                            }
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    b'<' if has_named => {
-                        if let Some(close_rel) = repl[i + 2..].find('>') {
-                            let name = &repl[i + 2..i + 2 + close_rel];
-                            if let Some(idx) =
-                                group_names.iter().position(|n| n.as_deref() == Some(name))
-                            {
-                                if let Some((cs, ce)) = captures[idx] {
-                                    out.push_str(input.slice(cs, ce));
-                                }
-                            }
-                            i = i + 2 + close_rel + 1;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let ch = repl[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
-    }
-}
+use crate::regexp as regexp_engine;
 
 fn get_regexp_extra(vm: &mut Vm, this: Value, method: &str) -> Result<usize, Value> {
     if let Some(oid) = this.as_obj_id() {
@@ -17796,6 +15375,199 @@ fn get_regexp_extra(vm: &mut Vm, this: Value, method: &str) -> Result<usize, Val
         "TypeError",
         format!("Method RegExp.prototype.{method} called on incompatible receiver"),
     ))
+}
+
+#[inline]
+fn compile_regexp_extra(vm: &mut Vm, ex: usize) -> Result<regexp_engine::CompiledRegex, Value> {
+    let res = {
+        let r = &vm.heap.regexps[ex];
+        regexp_engine::CompiledRegex::compile(&r.pattern, &r.flags)
+    };
+    res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))
+}
+
+const REGEXP_STR_L1_MASK: usize = 16383; // 16384 2-way buckets = 32768 entries (128 KB in L2!)
+
+struct RegExpVmCache {
+    match_shape: Option<(u32, Atom, Atom, Atom, crate::shape::ShapeId)>,
+    /// 2-way set-associative cache of short `str_id`s (`1..=32` bytes).
+    /// Always validated against `heap.strings[id]` (`len > 0` guarantees live, since `gc.rs`
+    /// replaces swept strings with `Box::from("")`).
+    /// Bypasses `heap.str_intern` completely so transient regex captures never bloat the global
+    /// intern table or pay double `Box<str>` allocations!
+    str_l1: Box<[[u32; 2]; REGEXP_STR_L1_MASK + 1]>,
+}
+
+impl RegExpVmCache {
+    fn new() -> Self {
+        Self {
+            match_shape: None,
+            str_l1: Box::new([[u32::MAX; 2]; REGEXP_STR_L1_MASK + 1]),
+        }
+    }
+}
+
+#[inline(always)]
+fn alloc_raw_str_slot(heap: &mut crate::heap::Heap, boxed: Box<str>) -> u32 {
+    heap.alloc_since_gc += 1;
+    if let Some(id) = heap.free_strings.pop() {
+        heap.strings[id as usize] = boxed;
+        id
+    } else {
+        let id = heap.strings.len() as u32;
+        heap.strings.push(boxed);
+        id
+    }
+}
+
+thread_local! {
+    static REGEXP_VM_CACHE: std::cell::RefCell<RegExpVmCache> =
+        std::cell::RefCell::new(RegExpVmCache::new());
+}
+
+#[inline(always)]
+fn fast_short_str_slot(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if len >= 8 {
+        let a = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+        h ^= a.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ b.rotate_left(19);
+        if len > 16 {
+            let c = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            h = h.wrapping_mul(0x94D0_49BB_1331_11EB) ^ c;
+            if len > 24 {
+                let d = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+                h ^= d.rotate_left(29);
+            }
+        }
+    } else if len >= 4 {
+        let a = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+        let b = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap()) as u64;
+        h ^= (a << 32) | b;
+    } else {
+        let mut v = 0u64;
+        for &b in bytes {
+            v = (v << 8) | (b as u64);
+        }
+        h ^= v;
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 27)) as usize) & REGEXP_STR_L1_MASK
+}
+
+#[inline(always)]
+fn lookup_str_l1_2way(
+    str_l1: &[[u32; 2]; REGEXP_STR_L1_MASK + 1],
+    strings: &[Box<str>],
+    strings_len: usize,
+    slot: usize,
+    sb: &[u8],
+) -> Option<u32> {
+    let pair = str_l1[slot];
+    let c0 = pair[0];
+    if (c0 as usize) < strings_len && strings[c0 as usize].as_bytes() == sb {
+        return Some(c0);
+    }
+    let c1 = pair[1];
+    if (c1 as usize) < strings_len && strings[c1 as usize].as_bytes() == sb {
+        return Some(c1);
+    }
+    None
+}
+
+#[inline(always)]
+fn insert_str_l1_2way(str_l1: &mut [[u32; 2]; REGEXP_STR_L1_MASK + 1], slot: usize, id: u32) {
+    let pair = &mut str_l1[slot];
+    pair[1] = pair[0];
+    pair[0] = id;
+}
+
+#[inline(always)]
+fn resolve_match_array_shape_in_cache(
+    vm: &mut Vm,
+    cache: &mut RegExpVmCache,
+) -> crate::shape::ShapeId {
+    if let Some((proto, ai, ain, ag, sh)) = cache.match_shape {
+        let ilen = vm.interner.len();
+        if proto == vm.heap.array_proto
+            && (sh as usize) < vm.heap.shapes.shapes.len()
+            && (ai.0 as usize) < ilen
+            && (ain.0 as usize) < ilen
+            && (ag.0 as usize) < ilen
+            && vm.heap.shapes.shapes[sh as usize].proto == proto
+            && vm.heap.shapes.shapes[sh as usize].prop_order.as_slice() == [ai, ain, ag]
+            && vm.interner.resolve(ai) == "index"
+            && vm.interner.resolve(ain) == "input"
+            && vm.interner.resolve(ag) == "groups"
+        {
+            return sh;
+        }
+    }
+    let a_index = vm.interner.intern("index");
+    let a_input = vm.interner.intern("input");
+    let a_groups = vm.interner.intern("groups");
+    let sh = vm
+        .heap
+        .shapes
+        .shape_for_keys(vm.heap.array_proto, &[a_index, a_input, a_groups]);
+    cache.match_shape = Some((vm.heap.array_proto, a_index, a_input, a_groups, sh));
+    sh
+}
+
+/// Multi-VM-safe cached `ShapeId` for RegExp match result arrays (`[index, input, groups]`).
+#[inline]
+fn get_regexp_match_array_shape(vm: &mut Vm) -> crate::shape::ShapeId {
+    REGEXP_VM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        resolve_match_array_shape_in_cache(vm, &mut cache)
+    })
+}
+
+#[inline(always)]
+fn alloc_str_slice_from_sid_l1(
+    heap: &mut crate::heap::Heap,
+    str_l1: &mut [[u32; 2]; REGEXP_STR_L1_MASK + 1],
+    input_sid: u32,
+    input_len: usize,
+    cs: usize,
+    ce: usize,
+) -> Value {
+    let slen = ce - cs;
+    if slen == 0 {
+        return Value::from_str_id(0);
+    }
+    if slen == input_len {
+        return Value::from_str_id(input_sid);
+    }
+    if slen <= 32 {
+        let slice_bytes = &heap.strings[input_sid as usize].as_bytes()[cs..ce];
+        let slot = fast_short_str_slot(slice_bytes);
+        if let Some(id) = lookup_str_l1_2way(str_l1, &heap.strings, heap.strings.len(), slot, slice_bytes)
+        {
+            return Value::from_str_id(id);
+        }
+        let boxed: Box<str> = heap.strings[input_sid as usize][cs..ce].into();
+        let id = alloc_raw_str_slot(heap, boxed);
+        insert_str_l1_2way(str_l1, slot, id);
+        return Value::from_str_id(id);
+    }
+    let boxed: Box<str> = heap.strings[input_sid as usize][cs..ce].into();
+    Value::from_str_id(alloc_raw_str_slot(heap, boxed))
+}
+
+#[inline(always)]
+fn alloc_str_slice_from_sid(
+    heap: &mut crate::heap::Heap,
+    input_sid: u32,
+    input_len: usize,
+    cs: usize,
+    ce: usize,
+) -> Value {
+    REGEXP_VM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        alloc_str_slice_from_sid_l1(heap, &mut cache.str_l1, input_sid, input_len, cs, ce)
+    })
 }
 
 fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -17854,8 +15626,7 @@ fn regexp_source_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Val
         return Ok(Value::from_str_id(vm.heap.alloc_str("(?:)")));
     }
     let ex = get_regexp_extra(vm, this, "source")?;
-    let pat = vm.heap.regexps[ex].pattern.clone();
-    let escaped = regexp_engine::escape_regexp_pattern(&pat);
+    let escaped = regexp_engine::escape_regexp_pattern(&vm.heap.regexps[ex].pattern);
     Ok(Value::from_str_id(vm.heap.alloc_string(escaped)))
 }
 
@@ -17864,10 +15635,9 @@ fn regexp_flags_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Valu
         return Ok(Value::from_str_id(0));
     }
     let ex = get_regexp_extra(vm, this, "flags")?;
-    let raw = vm.heap.regexps[ex].flags.clone();
-    let canonical = regexp_engine::RegExpFlags::parse(&raw)
+    let canonical = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
         .map(|f| f.canonical())
-        .unwrap_or_else(|_| raw.into_string());
+        .unwrap_or_else(|_| vm.heap.regexps[ex].flags.to_string());
     Ok(Value::from_str_id(vm.heap.alloc_string(canonical)))
 }
 
@@ -17917,7 +15687,9 @@ fn regexp_last_index_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result
     if obj.kind != ObjKind::RegExp {
         return Ok(Value::UNDEFINED);
     }
-    Ok(Value::from_number(vm.heap.regexps[obj.extra as usize].last_index as f64))
+    Ok(Value::from_number(
+        vm.heap.regexps[obj.extra as usize].last_index as f64,
+    ))
 }
 
 fn regexp_last_index_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -17951,12 +15723,11 @@ fn regexp_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, 
     };
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::RegExp {
-        let pat = vm.heap.regexps[obj.extra as usize].pattern.clone();
-        let raw_flags = vm.heap.regexps[obj.extra as usize].flags.clone();
-        let src = regexp_engine::escape_regexp_pattern(&pat);
-        let flags = regexp_engine::RegExpFlags::parse(&raw_flags)
+        let ex = obj.extra as usize;
+        let src = regexp_engine::escape_regexp_pattern(&vm.heap.regexps[ex].pattern);
+        let flags = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
             .map(|f| f.canonical())
-            .unwrap_or_else(|_| raw_flags.into_string());
+            .unwrap_or_else(|_| vm.heap.regexps[ex].flags.to_string());
         let out = format!("/{src}/{flags}");
         return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
     }
@@ -17989,6 +15760,189 @@ fn build_regexp_groups_obj(
     Value::from_obj_id(g_oid)
 }
 
+fn build_regexp_groups_obj_ascii(
+    vm: &mut Vm,
+    input_sid: u32,
+    input_len: usize,
+    compiled: &regexp_engine::CompiledRegex,
+    m: &regexp_engine::AsciiMatch,
+) -> Value {
+    let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+    let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+    for (i, name_opt) in compiled.group_names.iter().enumerate() {
+        if let Some(name) = name_opt {
+            let atom = vm.interner.intern(name);
+            let val = match m.get_capture(i) {
+                Some((cs, ce)) => {
+                    alloc_str_slice_from_sid(&mut vm.heap, input_sid, input_len, cs, ce)
+                }
+                None => Value::UNDEFINED,
+            };
+            vm.heap.set_own_prop(g_oid, atom, val);
+        }
+    }
+    Value::from_obj_id(g_oid)
+}
+
+#[inline]
+fn build_regexp_match_array_ascii_fast(
+    vm: &mut Vm,
+    input_sid: u32,
+    input_len: usize,
+    groups_val: Value,
+    m: &regexp_engine::AsciiMatch,
+) -> Value {
+    REGEXP_VM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let match_shape = resolve_match_array_shape_in_cache(vm, &mut cache);
+        let str_l1 = &mut cache.str_l1;
+
+        let total = 1 + m.num_caps;
+        let elems = if m.num_caps <= 16 {
+            // Two-phase register-resident fast path: resolves all warm captures in ONE immutable
+            // borrow of `vm.heap.strings` via `str_l1` (ZERO `FxHashMap` probes, ZERO `str_intern`
+            // bloat, ONE `Box<str>` on cold miss!).
+            let mut stack_elems = [Value::UNDEFINED; 17];
+            let mut miss_slots = [0u16; 17];
+            let mut miss_mask = 0u32;
+            {
+                let strings = &vm.heap.strings;
+                let strings_len = strings.len();
+                let src_bytes = strings[input_sid as usize].as_bytes();
+
+                // Element 0 (full match)
+                let m0_len = m.end - m.start;
+                if m0_len == input_len {
+                    stack_elems[0] = Value::from_str_id(input_sid);
+                } else if m0_len == 0 {
+                    stack_elems[0] = Value::from_str_id(0);
+                } else if m0_len <= 32 {
+                    let sb = &src_bytes[m.start..m.end];
+                    let slot = fast_short_str_slot(sb);
+                    if let Some(id) = lookup_str_l1_2way(str_l1, strings, strings_len, slot, sb) {
+                        stack_elems[0] = Value::from_str_id(id);
+                    } else {
+                        miss_slots[0] = slot as u16;
+                        miss_mask |= 1;
+                    }
+                } else {
+                    miss_slots[0] = u16::MAX;
+                    miss_mask |= 1;
+                }
+
+                // Elements 1..=num_caps
+                for i in 0..m.num_caps {
+                    let (cs_u, ce_u) = m.inline_caps[i];
+                    if cs_u == u32::MAX {
+                        continue; // remains Value::UNDEFINED
+                    }
+                    let cs = cs_u as usize;
+                    let ce = ce_u as usize;
+                    let slen = ce - cs;
+                    if slen == 0 {
+                        stack_elems[1 + i] = Value::from_str_id(0);
+                    } else if slen == input_len {
+                        stack_elems[1 + i] = Value::from_str_id(input_sid);
+                    } else if slen <= 32 {
+                        let sb = &src_bytes[cs..ce];
+                        let slot = fast_short_str_slot(sb);
+                        if let Some(id) = lookup_str_l1_2way(str_l1, strings, strings_len, slot, sb)
+                        {
+                            stack_elems[1 + i] = Value::from_str_id(id);
+                        } else {
+                            miss_slots[1 + i] = slot as u16;
+                            miss_mask |= 1u32 << (1 + i);
+                        }
+                    } else {
+                        miss_slots[1 + i] = u16::MAX;
+                        miss_mask |= 1u32 << (1 + i);
+                    }
+                }
+            }
+
+            if miss_mask != 0 {
+                if (miss_mask & 1) != 0 {
+                    let boxed: Box<str> = vm.heap.strings[input_sid as usize][m.start..m.end].into();
+                    let id = alloc_raw_str_slot(&mut vm.heap, boxed);
+                    if miss_slots[0] != u16::MAX {
+                        insert_str_l1_2way(str_l1, miss_slots[0] as usize, id);
+                    }
+                    stack_elems[0] = Value::from_str_id(id);
+                }
+                let mut rem = miss_mask >> 1;
+                let mut i = 0usize;
+                while rem != 0 {
+                    if (rem & 1) != 0 {
+                        let (cs, ce) = m.inline_caps[i];
+                        let boxed: Box<str> =
+                            vm.heap.strings[input_sid as usize][cs as usize..ce as usize].into();
+                        let id = alloc_raw_str_slot(&mut vm.heap, boxed);
+                        let ms = miss_slots[1 + i];
+                        if ms != u16::MAX {
+                            insert_str_l1_2way(str_l1, ms as usize, id);
+                        }
+                        stack_elems[1 + i] = Value::from_str_id(id);
+                    }
+                    rem >>= 1;
+                    i += 1;
+                }
+            }
+            stack_elems[..total].to_vec()
+        } else {
+            let mut elems = Vec::with_capacity(total);
+            elems.push(alloc_str_slice_from_sid_l1(
+                &mut vm.heap,
+                str_l1,
+                input_sid,
+                input_len,
+                m.start,
+                m.end,
+            ));
+            for i in 0..m.num_caps {
+                match m.get_capture(i) {
+                    Some((cs, ce)) => {
+                        elems.push(alloc_str_slice_from_sid_l1(
+                            &mut vm.heap,
+                            str_l1,
+                            input_sid,
+                            input_len,
+                            cs,
+                            ce,
+                        ));
+                    }
+                    None => elems.push(Value::UNDEFINED),
+                }
+            }
+            elems
+        };
+
+        let arr_oid = vm.heap.alloc_array(elems);
+        let obj = &mut vm.heap.objects[arr_oid as usize];
+        obj.shape = match_shape;
+        obj.slot_len = 3;
+        obj.inline_slots[0] = Value::from_int(m.start as i32);
+        obj.inline_slots[1] = Value::from_str_id(input_sid);
+        obj.inline_slots[2] = groups_val;
+        Value::from_obj_id(arr_oid)
+    })
+}
+
+#[inline]
+fn build_regexp_match_array_ascii(
+    vm: &mut Vm,
+    input_sid: u32,
+    input_len: usize,
+    compiled: &regexp_engine::CompiledRegex,
+    m: &regexp_engine::AsciiMatch,
+) -> Value {
+    let groups_val = if compiled.has_named_groups() {
+        build_regexp_groups_obj_ascii(vm, input_sid, input_len, compiled, m)
+    } else {
+        Value::UNDEFINED
+    };
+    build_regexp_match_array_ascii_fast(vm, input_sid, input_len, groups_val, m)
+}
+
 fn build_regexp_match_array(
     vm: &mut Vm,
     input: &regexp_engine::InputText<'_>,
@@ -17996,7 +15950,9 @@ fn build_regexp_match_array(
     m: &regexp_engine::RxMatch,
 ) -> Value {
     let mut elems = Vec::with_capacity(1 + m.captures.len());
-    elems.push(Value::from_str_id(vm.heap.alloc_str(input.slice(m.start, m.end))));
+    elems.push(Value::from_str_id(
+        vm.heap.alloc_str(input.slice(m.start, m.end)),
+    ));
     for cap in &m.captures {
         match cap {
             Some((cs, ce)) => {
@@ -18005,31 +15961,107 @@ fn build_regexp_match_array(
             None => elems.push(Value::UNDEFINED),
         }
     }
-    let arr_oid = vm.heap.alloc_array(elems);
-    let a_index = vm.interner.intern("index");
-    let a_input = vm.interner.intern("input");
-    let a_groups = vm.interner.intern("groups");
+    let match_shape = get_regexp_match_array_shape(vm);
     let input_val = Value::from_str_id(vm.heap.alloc_str(input.src));
     let groups_val = if compiled.has_named_groups() {
         build_regexp_groups_obj(vm, input, compiled, &m.captures)
     } else {
         Value::UNDEFINED
     };
-    vm.heap.set_own_prop(arr_oid, a_index, Value::from_int(input.utf16_offsets[m.start] as i32));
-    vm.heap.set_own_prop(arr_oid, a_input, input_val);
-    vm.heap.set_own_prop(arr_oid, a_groups, groups_val);
+    let arr_oid = vm.heap.alloc_array(elems);
+    let obj = &mut vm.heap.objects[arr_oid as usize];
+    obj.shape = match_shape;
+    obj.slot_len = 3;
+    obj.inline_slots[0] = Value::from_int(input.utf16_offsets[m.start] as i32);
+    obj.inline_slots[1] = input_val;
+    obj.inline_slots[2] = groups_val;
     Value::from_obj_id(arr_oid)
 }
 
-fn regexp_exec_inner(
-    vm: &mut Vm,
-    ex: usize,
-    input_str: &str,
-) -> Result<Option<(regexp_engine::CompiledRegex, regexp_engine::RxMatch, usize)>, Value> {
-    let pat = vm.heap.regexps[ex].pattern.clone();
-    let flags_raw = vm.heap.regexps[ex].flags.clone();
-    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ex = get_regexp_extra(vm, this, "exec")?;
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+
+    // Ultra-fast zero-copy, zero-Rc::clone ASCII path when argument is already a JS string
+    if let Some(input_sid) = arg0.as_str_id() {
+        if vm.heap.str_ref(input_sid).is_ascii() {
+            let s_len = vm.heap.str_ref(input_sid).len();
+            let exec_res = {
+                let r = &vm.heap.regexps[ex];
+                let s_bytes = vm.heap.str_ref(input_sid).as_bytes();
+                let stored_li = r.last_index;
+                regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+                    let global = c.flags.global;
+                    let sticky = c.flags.sticky;
+                    let li = if global || sticky { stored_li } else { 0 };
+                    let m = if li <= s_len {
+                        c.find_ascii(s_bytes, li, sticky)
+                    } else {
+                        None
+                    };
+                    (global || sticky, c.has_named_groups(), m)
+                })
+            };
+            let (update_li, has_named, m_opt) =
+                exec_res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            return match m_opt {
+                Some(m) => {
+                    if update_li {
+                        vm.heap.regexps[ex].last_index = m.end;
+                    }
+                    let groups_val = if has_named {
+                        let compiled = compile_regexp_extra(vm, ex)?;
+                        build_regexp_groups_obj_ascii(vm, input_sid, s_len, &compiled, &m)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    Ok(build_regexp_match_array_ascii_fast(
+                        vm, input_sid, s_len, groups_val, &m,
+                    ))
+                }
+                None => {
+                    if update_li {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                    Ok(Value::NULL)
+                }
+            };
+        }
+        // Non-ASCII JS string
+        let compiled = compile_regexp_extra(vm, ex)?;
+        let global = compiled.flags.global;
+        let sticky = compiled.flags.sticky;
+        let last_index = if global || sticky {
+            vm.heap.regexps[ex].last_index
+        } else {
+            0
+        };
+        let input_owned = vm.heap.str_ref(input_sid).to_owned();
+        let input = regexp_engine::InputText::new(&input_owned);
+        let Some(start_char_pos) = input.utf16_to_char_pos(last_index) else {
+            if global || sticky {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Ok(Value::NULL);
+        };
+        return match compiled.find_from(&input, start_char_pos, sticky) {
+            Some(m) => {
+                if global || sticky {
+                    vm.heap.regexps[ex].last_index = input.utf16_offsets[m.end];
+                }
+                Ok(build_regexp_match_array(vm, &input, &compiled, &m))
+            }
+            None => {
+                if global || sticky {
+                    vm.heap.regexps[ex].last_index = 0;
+                }
+                Ok(Value::NULL)
+            }
+        };
+    }
+
+    // Non-string argument: convert to string
+    let compiled = compile_regexp_extra(vm, ex)?;
     let global = compiled.flags.global;
     let sticky = compiled.flags.sticky;
     let last_index = if global || sticky {
@@ -18037,58 +16069,177 @@ fn regexp_exec_inner(
     } else {
         0
     };
-    let input = regexp_engine::InputText::new(input_str);
+    let input_str = vm.val_to_rust_string(arg0);
+    if input_str.is_ascii() {
+        let s_len = input_str.len();
+        if last_index > s_len {
+            if global || sticky {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Ok(Value::NULL);
+        }
+        return match compiled.find_ascii(input_str.as_bytes(), last_index, sticky) {
+            Some(m) => {
+                if global || sticky {
+                    vm.heap.regexps[ex].last_index = m.end;
+                }
+                let input_sid = vm.heap.alloc_string(input_str);
+                Ok(build_regexp_match_array_ascii(
+                    vm, input_sid, s_len, &compiled, &m,
+                ))
+            }
+            None => {
+                if global || sticky {
+                    vm.heap.regexps[ex].last_index = 0;
+                }
+                Ok(Value::NULL)
+            }
+        };
+    }
+    let input = regexp_engine::InputText::new(&input_str);
     let Some(start_char_pos) = input.utf16_to_char_pos(last_index) else {
         if global || sticky {
             vm.heap.regexps[ex].last_index = 0;
         }
-        return Ok(None);
+        return Ok(Value::NULL);
     };
     match compiled.find_from(&input, start_char_pos, sticky) {
         Some(m) => {
-            let end_u16 = input.utf16_offsets[m.end];
             if global || sticky {
-                vm.heap.regexps[ex].last_index = end_u16;
+                vm.heap.regexps[ex].last_index = input.utf16_offsets[m.end];
             }
-            Ok(Some((compiled, m, end_u16)))
+            Ok(build_regexp_match_array(vm, &input, &compiled, &m))
         }
         None => {
             if global || sticky {
                 vm.heap.regexps[ex].last_index = 0;
             }
-            Ok(None)
+            Ok(Value::NULL)
         }
-    }
-}
-
-fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let ex = get_regexp_extra(vm, this, "exec")?;
-    let input_str = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
-    match regexp_exec_inner(vm, ex, &input_str)? {
-        Some((compiled, m, _)) => {
-            let input = regexp_engine::InputText::new(&input_str);
-            Ok(build_regexp_match_array(vm, &input, &compiled, &m))
-        }
-        None => Ok(Value::NULL),
     }
 }
 
 fn regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ex = get_regexp_extra(vm, this, "test")?;
-    let input_str = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let matched = regexp_exec_inner(vm, ex, &input_str)?.is_some();
-    Ok(Value::from_bool(matched))
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(input_sid) = arg0.as_str_id() {
+        let res = {
+            let r = &vm.heap.regexps[ex];
+            let s = vm.heap.str_ref(input_sid);
+            let stored_li = r.last_index;
+            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+                let update_li = c.flags.global || c.flags.sticky;
+                let li = if update_li { stored_li } else { 0 };
+                let matched = c.test_str(s, li, c.flags.sticky);
+                (update_li, matched)
+            })
+        };
+        let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        if update_li {
+            vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
+        }
+        return Ok(Value::from_bool(matched.is_some()));
+    }
+    let input_str = to_string_checked(vm, arg0)?;
+    let res = {
+        let r = &vm.heap.regexps[ex];
+        let stored_li = r.last_index;
+        regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+            let update_li = c.flags.global || c.flags.sticky;
+            let li = if update_li { stored_li } else { 0 };
+            let matched = c.test_str(&input_str, li, c.flags.sticky);
+            (update_li, matched)
+        })
+    };
+    let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    if update_li {
+        vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
+    }
+    Ok(Value::from_bool(matched.is_some()))
 }
 
 fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if !this.is_obj() {
+    let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
             "TypeError",
             "RegExp.prototype[Symbol.match] called on non-object",
         ));
+    };
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::RegExp {
+        let ex = obj.extra as usize;
+        let compiled = compile_regexp_extra(vm, ex)?;
+        let s_val = if arg0.is_str() {
+            arg0
+        } else {
+            let s = to_string_checked(vm, arg0)?;
+            Value::from_str_id(vm.heap.alloc_string(s))
+        };
+        let s_sid = s_val.as_str_id().unwrap();
+        if vm.heap.str_ref(s_sid).is_ascii() {
+            let s_len = vm.heap.str_ref(s_sid).len();
+            if !compiled.flags.global {
+                let start = if compiled.flags.sticky {
+                    vm.heap.regexps[ex].last_index
+                } else {
+                    0
+                };
+                let m_opt = if start <= s_len {
+                    compiled.find_ascii(
+                        vm.heap.str_ref(s_sid).as_bytes(),
+                        start,
+                        compiled.flags.sticky,
+                    )
+                } else {
+                    None
+                };
+                if compiled.flags.sticky {
+                    vm.heap.regexps[ex].last_index = m_opt.as_ref().map_or(0, |m| m.end);
+                }
+                return match m_opt {
+                    Some(m) => Ok(build_regexp_match_array_ascii(
+                        vm, s_sid, s_len, &compiled, &m,
+                    )),
+                    None => Ok(Value::NULL),
+                };
+            }
+            vm.heap.regexps[ex].last_index = 0;
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            {
+                let bytes = vm.heap.str_ref(s_sid).as_bytes();
+                let mut pos = 0usize;
+                loop {
+                    let Some((ms, me)) =
+                        compiled.find_ascii_bounds(bytes, pos, compiled.flags.sticky)
+                    else {
+                        break;
+                    };
+                    spans.push((ms, me));
+                    if me == ms {
+                        if me >= s_len {
+                            break;
+                        }
+                        pos = me + 1;
+                    } else {
+                        pos = me;
+                    }
+                }
+            }
+            vm.heap.regexps[ex].last_index = 0;
+            if spans.is_empty() {
+                return Ok(Value::NULL);
+            }
+            let mut results = Vec::with_capacity(spans.len());
+            for (ms, me) in spans {
+                results.push(alloc_str_slice_from_sid(&mut vm.heap, s_sid, s_len, ms, me));
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(results)));
+        }
+        return str_match_inner(vm, s_val, &[this], false);
     }
-    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let s = to_string_checked(vm, arg0)?;
     let s_val = Value::from_str_id(vm.heap.alloc_string(s));
     str_match_inner(vm, s_val, &[this], false)
 }
@@ -18101,50 +16252,311 @@ fn regexp_sym_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
             "RegExp.prototype[Symbol.matchAll] called on non-object",
         ));
     }
-    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let s_val = Value::from_str_id(vm.heap.alloc_string(s));
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
     str_match_all_inner(vm, s_val, &[this], false)
 }
 
 fn regexp_sym_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if !this.is_obj() {
+    let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
             "TypeError",
             "RegExp.prototype[Symbol.replace] called on non-object",
         ));
+    };
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let repl_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let obj = vm.heap.objects[oid as usize];
+
+    if obj.kind == ObjKind::RegExp && arg0.is_str() && repl_arg.is_str() {
+        let ex = obj.extra as usize;
+        let s_sid = arg0.as_str_id().unwrap();
+        let r_sid = repl_arg.as_str_id().unwrap();
+        if vm.heap.str_ref(s_sid).is_ascii() {
+            let res = {
+                let r = &vm.heap.regexps[ex];
+                let stored_li = r.last_index;
+                let s = vm.heap.str_ref(s_sid);
+                let bytes = s.as_bytes();
+                let repl = vm.heap.str_ref(r_sid);
+                let has_dollar = repl.as_bytes().contains(&b'$');
+                regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |compiled| {
+                    let global = compiled.flags.global;
+                    let sticky = compiled.flags.sticky;
+                    let update_li = global || sticky;
+                    let start_pos = if !global && sticky { stored_li } else { 0 };
+                    if start_pos > bytes.len() {
+                        return (update_li, None, 0usize);
+                    }
+                    if !has_dollar {
+                        // Ultra-fast literal replacement: check for 2nd match BEFORE allocating so
+                        // 1-match replaces allocate EXACT capacity (0 `realloc` in `into_boxed_str`!).
+                        if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky)
+                        {
+                            let second = if global {
+                                let next_pos = if me == ms {
+                                    if me >= bytes.len() {
+                                        None
+                                    } else {
+                                        Some(me + 1)
+                                    }
+                                } else {
+                                    Some(me)
+                                };
+                                next_pos.and_then(|np| {
+                                    compiled.find_ascii_bounds(bytes, np, sticky)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some((mut ms2, mut me2)) = second {
+                                let mut out =
+                                    String::with_capacity(s.len().saturating_add(repl.len() * 2));
+                                out.push_str(&s[..ms]);
+                                out.push_str(repl);
+                                let mut cursor = me;
+                                loop {
+                                    out.push_str(&s[cursor..ms2]);
+                                    out.push_str(repl);
+                                    cursor = me2;
+                                    let next_pos = if me2 == ms2 {
+                                        if me2 >= bytes.len() {
+                                            break;
+                                        }
+                                        me2 + 1
+                                    } else {
+                                        me2
+                                    };
+                                    let Some((ns, ne)) =
+                                        compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                                    else {
+                                        break;
+                                    };
+                                    ms2 = ns;
+                                    me2 = ne;
+                                }
+                                out.push_str(&s[cursor..]);
+                                (update_li, Some(out), 0usize)
+                            } else {
+                                let exact_len = s.len() - (me - ms) + repl.len();
+                                let mut out = String::with_capacity(exact_len);
+                                out.push_str(&s[..ms]);
+                                out.push_str(repl);
+                                out.push_str(&s[me..]);
+                                let li = if global {
+                                    0
+                                } else if sticky {
+                                    me
+                                } else {
+                                    0
+                                };
+                                (update_li, Some(out), li)
+                            }
+                        } else {
+                            (update_li, None, 0usize)
+                        }
+                    } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
+                        let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                        let mut cursor = 0usize;
+                        let mut last_end;
+                        loop {
+                            out.push_str(&s[cursor..m.start]);
+                            regexp_engine::push_expanded_ascii(
+                                &mut out,
+                                repl,
+                                s,
+                                &m,
+                                &compiled.group_names,
+                            );
+                            cursor = m.end;
+                            last_end = m.end;
+                            if !global {
+                                break;
+                            }
+                            let next_pos = if m.end == m.start {
+                                if m.end >= bytes.len() {
+                                    break;
+                                }
+                                m.end + 1
+                            } else {
+                                m.end
+                            };
+                            let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
+                                break;
+                            };
+                            m = nm;
+                        }
+                        out.push_str(&s[cursor..]);
+                        let li = if global {
+                            0
+                        } else if sticky {
+                            last_end
+                        } else {
+                            0
+                        };
+                        (update_li, Some(out), li)
+                    } else {
+                        (update_li, None, 0usize)
+                    }
+                })
+            };
+
+            let (update_li, out_opt, final_li) =
+                res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            if update_li {
+                vm.heap.regexps[ex].last_index = final_li;
+            }
+            return match out_opt {
+                Some(out) => Ok(Value::from_str_id(vm.heap.alloc_string(out))),
+                None => Ok(arg0),
+            };
+        }
     }
-    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-    let repl = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    str_replace_impl(vm, s_val, &[this, repl], false, false)
+
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
+    str_replace_impl(vm, s_val, &[this, repl_arg], false, false)
 }
 
 fn regexp_sym_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if !this.is_obj() {
+    let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
             "TypeError",
             "RegExp.prototype[Symbol.search] called on non-object",
         ));
+    };
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::RegExp {
+        let ex = obj.extra as usize;
+        let res = if let Some(s_sid) = arg0.as_str_id() {
+            let r = &vm.heap.regexps[ex];
+            let s = vm.heap.str_ref(s_sid);
+            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+                c.test_str(s, 0, c.flags.sticky)
+            })
+        } else {
+            let s = to_string_checked(vm, arg0)?;
+            let r = &vm.heap.regexps[ex];
+            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+                c.test_str(&s, 0, c.flags.sticky)
+            })
+        };
+        let hit = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        return Ok(Value::from_int(
+            hit.map_or(-1, |(start_u16, _)| start_u16 as i32),
+        ));
     }
-    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let s = to_string_checked(vm, arg0)?;
     let s_val = Value::from_str_id(vm.heap.alloc_string(s));
     str_search_inner(vm, s_val, &[this], false)
 }
 
 fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if !this.is_obj() {
+    let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
             "TypeError",
             "RegExp.prototype[Symbol.split] called on non-object",
         ));
+    };
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let limit_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::RegExp && arg0.is_str() {
+        let s_sid = arg0.as_str_id().unwrap();
+        if vm.heap.str_ref(s_sid).is_ascii() {
+            let limit = if !limit_arg.is_undefined() {
+                let n = to_number_checked(vm, limit_arg)?;
+                let u = if !n.is_finite() || n == 0.0 {
+                    0u32
+                } else {
+                    (n.trunc().rem_euclid(4294967296.0)) as u32
+                };
+                Some(u as usize)
+            } else {
+                None
+            };
+            if limit == Some(0) {
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+            }
+            let ex = obj.extra as usize;
+            let compiled = compile_regexp_extra(vm, ex)?;
+            let lim = limit.unwrap_or(u32::MAX as usize);
+            let s_len = vm.heap.str_ref(s_sid).len();
+            if s_len == 0 {
+                let mut parts = Vec::new();
+                if compiled.find_ascii_bounds(b"", 0, false).is_none() {
+                    parts.push(Value::from_str_id(0));
+                }
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+            }
+            let mut segs: Vec<Option<(usize, usize)>> = Vec::new();
+            {
+                let bytes = vm.heap.str_ref(s_sid).as_bytes();
+                let mut p = 0usize;
+                let mut q = 0usize;
+                let mut hit_lim = false;
+                while q < s_len {
+                    let Some(m) = compiled.find_ascii(bytes, q, false) else {
+                        break;
+                    };
+                    if m.end == p {
+                        q += 1;
+                        continue;
+                    }
+                    segs.push(Some((p, m.start)));
+                    if segs.len() >= lim {
+                        hit_lim = true;
+                        break;
+                    }
+                    for ci in 0..m.num_caps {
+                        segs.push(m.get_capture(ci));
+                        if segs.len() >= lim {
+                            hit_lim = true;
+                            break;
+                        }
+                    }
+                    if hit_lim {
+                        break;
+                    }
+                    p = m.end;
+                    q = p;
+                }
+                if !hit_lim {
+                    segs.push(Some((p, s_len)));
+                }
+            }
+            let mut parts = Vec::with_capacity(segs.len());
+            for seg in segs {
+                match seg {
+                    Some((cs, ce)) => {
+                        parts.push(alloc_str_slice_from_sid(&mut vm.heap, s_sid, s_len, cs, ce));
+                    }
+                    None => parts.push(Value::UNDEFINED),
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+        }
     }
-    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-    let limit = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    str_split_inner(vm, s_val, &[this, limit], false)
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
+    str_split_inner(vm, s_val, &[this, limit_arg], false)
 }
 
 fn unwrap_symbol_this(vm: &mut Vm, this: Value, method: &str) -> Result<u32, Value> {

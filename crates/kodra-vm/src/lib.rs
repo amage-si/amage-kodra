@@ -6,6 +6,7 @@ pub mod heap;
 pub mod json;
 pub mod modules;
 pub mod proxy_reflect;
+pub mod regexp;
 pub mod shape;
 pub mod typed_array;
 pub mod value;
