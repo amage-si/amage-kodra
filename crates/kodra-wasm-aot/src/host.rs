@@ -209,19 +209,19 @@ impl WasmDynamicRuntime {
                 kodra_parser::parse(&stripped, &mut vm.interner).map_err(|e2| {
                     let msg = e2.to_string();
                     let thrown = vm.throw_syntax_error(msg.clone());
-                    RuntimeError { message: msg, thrown }
+                    RuntimeError::simple(msg, thrown)
                 })?
             }
             Err(e) => {
                 let msg = e.to_string();
                 let thrown = vm.throw_syntax_error(msg.clone());
-                return Err(RuntimeError { message: msg, thrown });
+                return Err(RuntimeError::simple(msg, thrown));
             }
         };
         let compiled = kodra_bytecode::compile(&ast, &mut vm.interner).map_err(|e| {
             let msg = e.to_string();
             let thrown = vm.throw_syntax_error(msg.clone());
-            RuntimeError { message: msg, thrown }
+            RuntimeError::simple(msg, thrown)
         })?;
 
         let base_chunk = vm.program.chunks.len() as u32;
@@ -244,13 +244,13 @@ impl WasmDynamicRuntime {
         let report = compile_program_dynamic(&compiled, &vm.interner, options).map_err(|e| {
             let msg = format!("Wasm AOT compilation error: {e}");
             let thrown = vm.throw_type_error(msg.clone());
-            RuntimeError { message: msg, thrown }
+            RuntimeError::simple(msg, thrown)
         })?;
 
         let inst = self.instantiate_report(store, &report).map_err(|e| {
             let msg = format!("Wasmtime instantiation error: {e}");
             let thrown = store.data_mut().throw_type_error(msg.clone());
-            RuntimeError { message: msg, thrown }
+            RuntimeError::simple(msg, thrown)
         })?;
 
         Ok((report, inst))
@@ -272,7 +272,7 @@ impl WasmDynamicRuntime {
         let Some(func) = inst.instance.get_func(&mut *store, name) else {
             let msg = format!("Wasm export '{name}' not found");
             let thrown = store.data_mut().throw_reference_error(msg.clone());
-            return Err(RuntimeError { message: msg, thrown });
+            return Err(RuntimeError::simple(msg, thrown));
         };
 
         let wasm_arity = func.ty(&*store).params().len();
@@ -324,8 +324,7 @@ impl WasmDynamicRuntime {
                     let err_bits = vm.pending_exception_bits;
                     vm.pending_exception_bits = 0;
                     let thrown = Value::from_bits(err_bits);
-                    let message = vm.format_exception(thrown);
-                    return Err(RuntimeError { message, thrown });
+                    return Err(vm.runtime_error_from_thrown(thrown, kodra_vm::Phase::Runtime));
                 }
                 Ok(Value::from_bits(bits))
             }
@@ -338,12 +337,11 @@ impl WasmDynamicRuntime {
                 if pending != 0 {
                     vm.pending_exception_bits = 0;
                     let thrown = Value::from_bits(pending);
-                    let message = vm.format_exception(thrown);
-                    return Err(RuntimeError { message, thrown });
+                    return Err(vm.runtime_error_from_thrown(thrown, kodra_vm::Phase::Runtime));
                 }
                 let msg = format!("Wasm trap: {trap_err}");
                 let thrown = vm.throw_range_error(msg.clone());
-                Err(RuntimeError { message: msg, thrown })
+                Err(RuntimeError::simple(msg, thrown))
             }
         }
     }

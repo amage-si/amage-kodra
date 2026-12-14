@@ -2,24 +2,96 @@ use rustc_hash::FxHashMap;
 use std::fmt;
 
 /// Source byte span `[start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// `Span::NONE` (`u32::MAX..u32::MAX`) explicitly represents an unknown/synthetic span,
+/// distinct from byte offset `0..0` at the start of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
 }
 
 impl Span {
+    pub const EMPTY: Self = Self { start: 0, end: 0 };
+    pub const NONE: Self = Self {
+        start: u32::MAX,
+        end: u32::MAX,
+    };
+
     #[inline]
     pub const fn new(start: u32, end: u32) -> Self {
         Self { start, end }
     }
 
     #[inline]
+    pub const fn point(offset: u32) -> Self {
+        Self {
+            start: offset,
+            end: offset,
+        }
+    }
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.start == u32::MAX && self.end == u32::MAX
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        !self.is_none()
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.is_none() || self.start >= self.end
+    }
+
+    #[inline]
+    pub const fn len(self) -> u32 {
+        if self.is_none() || self.end <= self.start {
+            0
+        } else {
+            self.end - self.start
+        }
+    }
+
+    #[inline]
     pub const fn merge(self, other: Self) -> Self {
+        if self.is_none() {
+            return other;
+        }
+        if other.is_none() {
+            return self;
+        }
         Self {
             start: if self.start < other.start { self.start } else { other.start },
             end: if self.end > other.end { self.end } else { other.end },
         }
+    }
+}
+
+/// Stable identifier of a registered source file in a `SourceTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceId(pub u32);
+
+impl SourceId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != u32::MAX
+    }
+}
+
+impl Default for SourceId {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
     }
 }
 

@@ -472,22 +472,29 @@ impl Vm {
         }
     }
 
+    /// Returns `true` iff it is safe to run mark-sweep GC right now (centralized invariant).
+    #[inline(always)]
+    pub fn can_collect_garbage(&self) -> bool {
+        self.jit_depth == 0 && self.native_depth == 0
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn maybe_collect_garbage_cold(&mut self) {
-        if self.jit_depth == 0 && self.native_depth == 0 {
+        if self.can_collect_garbage() {
             let _ = self.collect_garbage();
         }
     }
 
     /// Execute an exact iterative worklist mark-sweep collection over the arena heap.
     ///
-    /// Safety: Refuses to collect while `self.jit_depth > 0` because Cranelift JIT code
-    /// keeps live NaN-boxed `Value`s in native CPU registers without GC stack maps.
+    /// Safety: Refuses to collect while `self.jit_depth > 0 || self.native_depth > 0` because
+    /// Cranelift JIT code and active native Rust frames may hold unrooted NaN-boxed `Value`s.
     pub fn collect_garbage(&mut self) -> GcStats {
-        if self.jit_depth > 0 {
+        if !self.can_collect_garbage() {
             return GcStats::default();
         }
+        let gc_started = std::time::Instant::now();
 
         let mut ms = MarkState::new(&self.heap);
 
@@ -563,13 +570,13 @@ impl Vm {
             ms.mark_value(&mut self.heap, v);
         }
 
-        // Active interpreter call frames (`closure_obj`, `this_val`)
+        // Active call frames (`closure_obj`, `this_val`)
         for i in 0..self.active_frames.len() {
-            let (closure_obj, this_val) = self.active_frames[i];
-            if closure_obj != INVALID_OBJ {
-                ms.mark_obj(&mut self.heap, closure_obj);
+            let frame = self.active_frames[i];
+            if frame.closure_obj != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, frame.closure_obj);
             }
-            ms.mark_value(&mut self.heap, this_val);
+            ms.mark_value(&mut self.heap, frame.this_val);
         }
 
         // Temporary VM-owned roots (e.g. script return value across microtask drain, spread args)
@@ -937,10 +944,7 @@ impl Vm {
         let was_free = build_was_free(&self.heap.free_errors, n);
         for i in 0..n {
             if !ms.marked_errors.get(i) && !was_free.get(i) {
-                self.heap.errors[i] = ErrorData {
-                    name: Box::from(""),
-                    message: Box::from(""),
-                };
+                self.heap.errors[i] = ErrorData::default();
                 self.heap.free_errors.push(i as u32);
             }
         }
@@ -1080,6 +1084,11 @@ impl Vm {
         }
 
         // --- 4. Post-sweep bookkeeping & adaptive threshold ---
+        let pause_us = gc_started.elapsed().as_micros() as u64;
+        self.gc_total_pause_us = self.gc_total_pause_us.saturating_add(pause_us);
+        if pause_us > self.gc_max_pause_us {
+            self.gc_max_pause_us = pause_us;
+        }
         self.sync_jit_ptrs();
         self.heap.alloc_since_gc = 0;
         self.heap.total_gc_runs += 1;
