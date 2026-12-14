@@ -1,7 +1,8 @@
+use crate::bigint::BigIntVal;
 use crate::shape::{ShapeId, ShapeTable, INVALID_OBJ};
 use crate::value::Value;
 use kodra_ast::Atom;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const INLINE_SLOTS: usize = 6;
 pub const NO_EXTRA: u32 = u32::MAX;
@@ -42,6 +43,14 @@ pub enum ObjKind {
     Promise = 10,
     Iterator = 11,
     Generator = 12,
+    ArrayBuffer = 13,
+    TypedArray = 14,
+    DataView = 15,
+    Proxy = 16,
+    WeakMap = 17,
+    WeakSet = 18,
+    WeakRef = 19,
+    ModuleNamespace = 20,
 }
 
 /// Cache-line-aligned (64-byte) JS Object.
@@ -252,6 +261,115 @@ pub struct Accessor {
     pub setter: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ArrayBufferData {
+    pub data: Vec<u8>,
+    pub max_byte_length: Option<usize>,
+    pub detached: bool,
+    pub shared: bool,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float16 = 7,
+    Float32 = 8,
+    Float64 = 9,
+    BigInt64 = 10,
+    BigUint64 = 11,
+}
+
+impl TypedArrayKind {
+    pub const COUNT: usize = 12;
+
+    #[inline]
+    pub const fn element_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TypedArrayData {
+    pub kind: TypedArrayKind,
+    pub buffer_oid: u32,
+    pub byte_offset: usize,
+    /// `None` means auto-length tracking a resizable `ArrayBuffer` (ECMA-262 §23.2).
+    pub byte_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DataViewData {
+    pub buffer_oid: u32,
+    pub byte_offset: usize,
+    pub byte_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyData {
+    pub target: u32,
+    pub handler: u32,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WeakMapData {
+    /// Keyed by raw `Value::bits()` (object or non-registered symbol).
+    pub entries: FxHashMap<u64, Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WeakSetData {
+    /// Keyed by raw `Value::bits()` (object or non-registered symbol).
+    pub items: FxHashSet<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WeakRefData {
+    /// Raw `Value::bits()` of weakly held object/symbol, cleared to `None` when collected.
+    pub target: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModuleNamespaceData {
+    /// Sorted live export bindings `(export_name, module_env_oid, local_atom)`.
+    pub live_bindings: Vec<(Atom, u32, Atom)>,
+}
+
 /// `#[repr(C)]` flat array data header for zero-overhead JIT `GetElem` / `SetElem` fast paths.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +405,15 @@ pub struct Heap {
     pub promises: Vec<PromiseData>,
     pub iters: Vec<IterData>,
     pub generators: Vec<GeneratorData>,
+    pub bigints: Vec<BigIntVal>,
+    pub array_buffers: Vec<ArrayBufferData>,
+    pub typed_arrays: Vec<TypedArrayData>,
+    pub data_views: Vec<DataViewData>,
+    pub proxies: Vec<ProxyData>,
+    pub weak_maps: Vec<WeakMapData>,
+    pub weak_sets: Vec<WeakSetData>,
+    pub weak_refs: Vec<WeakRefData>,
+    pub module_namespaces: Vec<ModuleNamespaceData>,
     pub symbols: Vec<Option<Box<str>>>,
     pub accessors: FxHashMap<(u32, Atom), Accessor>,
     pub shapes: ShapeTable,
@@ -317,6 +444,15 @@ pub struct Heap {
     pub async_generator_fn_proto: u32,
     pub boolean_proto: u32,
     pub symbol_proto: u32,
+    pub bigint_proto: u32,
+    pub array_buffer_proto: u32,
+    pub shared_array_buffer_proto: u32,
+    pub typed_array_proto: u32,
+    pub typed_array_protos: [u32; TypedArrayKind::COUNT],
+    pub data_view_proto: u32,
+    pub weak_map_proto: u32,
+    pub weak_set_proto: u32,
+    pub weak_ref_proto: u32,
 
     // Cached root shapes for zero-lookup allocation in hot paths
     pub plain_root_shape: ShapeId,
@@ -339,6 +475,13 @@ pub struct Heap {
     pub generator_fn_root_shape: ShapeId,
     pub async_generator_root_shape: ShapeId,
     pub async_generator_fn_root_shape: ShapeId,
+    pub array_buffer_root_shape: ShapeId,
+    pub shared_array_buffer_root_shape: ShapeId,
+    pub typed_array_root_shapes: [ShapeId; TypedArrayKind::COUNT],
+    pub data_view_root_shape: ShapeId,
+    pub weak_map_root_shape: ShapeId,
+    pub weak_set_root_shape: ShapeId,
+    pub weak_ref_root_shape: ShapeId,
 
     // GC free lists for O(1) slot reuse across all arena tables
     pub free_objects: Vec<u32>,
@@ -355,6 +498,15 @@ pub struct Heap {
     pub free_promises: Vec<u32>,
     pub free_iters: Vec<u32>,
     pub free_generators: Vec<u32>,
+    pub free_bigints: Vec<u32>,
+    pub free_array_buffers: Vec<u32>,
+    pub free_typed_arrays: Vec<u32>,
+    pub free_data_views: Vec<u32>,
+    pub free_proxies: Vec<u32>,
+    pub free_weak_maps: Vec<u32>,
+    pub free_weak_sets: Vec<u32>,
+    pub free_weak_refs: Vec<u32>,
+    pub free_module_namespaces: Vec<u32>,
     pub free_bound_fns: Vec<u32>,
     pub free_native_fns: Vec<u32>,
 
@@ -394,6 +546,15 @@ impl Heap {
             promises: Vec::with_capacity(64),
             iters: Vec::with_capacity(64),
             generators: Vec::with_capacity(32),
+            bigints: Vec::with_capacity(64),
+            array_buffers: Vec::with_capacity(32),
+            typed_arrays: Vec::with_capacity(32),
+            data_views: Vec::with_capacity(16),
+            proxies: Vec::with_capacity(32),
+            weak_maps: Vec::with_capacity(16),
+            weak_sets: Vec::with_capacity(16),
+            weak_refs: Vec::with_capacity(16),
+            module_namespaces: Vec::with_capacity(16),
             symbols: Vec::with_capacity(32),
             accessors: FxHashMap::default(),
             shapes: ShapeTable::new(),
@@ -422,6 +583,15 @@ impl Heap {
             async_generator_fn_proto: INVALID_OBJ,
             boolean_proto: INVALID_OBJ,
             symbol_proto: INVALID_OBJ,
+            bigint_proto: INVALID_OBJ,
+            array_buffer_proto: INVALID_OBJ,
+            shared_array_buffer_proto: INVALID_OBJ,
+            typed_array_proto: INVALID_OBJ,
+            typed_array_protos: [INVALID_OBJ; TypedArrayKind::COUNT],
+            data_view_proto: INVALID_OBJ,
+            weak_map_proto: INVALID_OBJ,
+            weak_set_proto: INVALID_OBJ,
+            weak_ref_proto: INVALID_OBJ,
             plain_root_shape: 0,
             array_root_shape: 0,
             fn_root_shape: 0,
@@ -442,6 +612,13 @@ impl Heap {
             generator_fn_root_shape: 0,
             async_generator_root_shape: 0,
             async_generator_fn_root_shape: 0,
+            array_buffer_root_shape: 0,
+            shared_array_buffer_root_shape: 0,
+            typed_array_root_shapes: [0; TypedArrayKind::COUNT],
+            data_view_root_shape: 0,
+            weak_map_root_shape: 0,
+            weak_set_root_shape: 0,
+            weak_ref_root_shape: 0,
             free_objects: Vec::new(),
             free_arrays: Vec::new(),
             free_overflow: Vec::new(),
@@ -456,6 +633,15 @@ impl Heap {
             free_promises: Vec::new(),
             free_iters: Vec::new(),
             free_generators: Vec::new(),
+            free_bigints: Vec::new(),
+            free_array_buffers: Vec::new(),
+            free_typed_arrays: Vec::new(),
+            free_data_views: Vec::new(),
+            free_proxies: Vec::new(),
+            free_weak_maps: Vec::new(),
+            free_weak_sets: Vec::new(),
+            free_weak_refs: Vec::new(),
+            free_module_namespaces: Vec::new(),
             free_bound_fns: Vec::new(),
             free_native_fns: Vec::new(),
             alloc_since_gc: 0,
@@ -831,6 +1017,167 @@ impl Heap {
     }
 
     #[inline]
+    pub fn alloc_bigint(&mut self, bi: BigIntVal) -> u32 {
+        self.alloc_since_gc += 1;
+        if let Some(id) = self.free_bigints.pop() {
+            self.bigints[id as usize] = bi;
+            id
+        } else {
+            let id = self.bigints.len() as u32;
+            self.bigints.push(bi);
+            id
+        }
+    }
+
+    #[inline]
+    pub fn alloc_array_buffer(&mut self, data: ArrayBufferData) -> u32 {
+        let shared = data.shared;
+        let id = if let Some(fid) = self.free_array_buffers.pop() {
+            self.array_buffers[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.array_buffers.len() as u32;
+            self.array_buffers.push(data);
+            nid
+        };
+        let shape = if shared && self.shared_array_buffer_proto != INVALID_OBJ {
+            self.shared_array_buffer_root_shape
+        } else if self.array_buffer_proto != INVALID_OBJ {
+            self.array_buffer_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::ArrayBuffer, id)
+    }
+
+    #[inline]
+    pub fn alloc_typed_array(&mut self, data: TypedArrayData) -> u32 {
+        let kidx = data.kind as usize;
+        let id = if let Some(fid) = self.free_typed_arrays.pop() {
+            self.typed_arrays[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.typed_arrays.len() as u32;
+            self.typed_arrays.push(data);
+            nid
+        };
+        let shape = if self.typed_array_protos[kidx] != INVALID_OBJ {
+            self.typed_array_root_shapes[kidx]
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::TypedArray, id)
+    }
+
+    #[inline]
+    pub fn alloc_data_view(&mut self, data: DataViewData) -> u32 {
+        let id = if let Some(fid) = self.free_data_views.pop() {
+            self.data_views[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.data_views.len() as u32;
+            self.data_views.push(data);
+            nid
+        };
+        let shape = if self.data_view_proto != INVALID_OBJ {
+            self.data_view_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::DataView, id)
+    }
+
+    #[inline]
+    pub fn alloc_proxy(&mut self, target: u32, handler: u32) -> u32 {
+        let data = ProxyData {
+            target,
+            handler,
+            revoked: false,
+        };
+        let id = if let Some(fid) = self.free_proxies.pop() {
+            self.proxies[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.proxies.len() as u32;
+            self.proxies.push(data);
+            nid
+        };
+        let null_shape = self.shapes.root_for_proto(INVALID_OBJ);
+        self.alloc_obj(null_shape, ObjKind::Proxy, id)
+    }
+
+    #[inline]
+    pub fn alloc_weak_map(&mut self) -> u32 {
+        let id = if let Some(fid) = self.free_weak_maps.pop() {
+            self.weak_maps[fid as usize] = WeakMapData::default();
+            fid
+        } else {
+            let nid = self.weak_maps.len() as u32;
+            self.weak_maps.push(WeakMapData::default());
+            nid
+        };
+        let shape = if self.weak_map_proto != INVALID_OBJ {
+            self.weak_map_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::WeakMap, id)
+    }
+
+    #[inline]
+    pub fn alloc_weak_set(&mut self) -> u32 {
+        let id = if let Some(fid) = self.free_weak_sets.pop() {
+            self.weak_sets[fid as usize] = WeakSetData::default();
+            fid
+        } else {
+            let nid = self.weak_sets.len() as u32;
+            self.weak_sets.push(WeakSetData::default());
+            nid
+        };
+        let shape = if self.weak_set_proto != INVALID_OBJ {
+            self.weak_set_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::WeakSet, id)
+    }
+
+    #[inline]
+    pub fn alloc_weak_ref(&mut self, target_bits: u64) -> u32 {
+        let data = WeakRefData {
+            target: Some(target_bits),
+        };
+        let id = if let Some(fid) = self.free_weak_refs.pop() {
+            self.weak_refs[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.weak_refs.len() as u32;
+            self.weak_refs.push(data);
+            nid
+        };
+        let shape = if self.weak_ref_proto != INVALID_OBJ {
+            self.weak_ref_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::WeakRef, id)
+    }
+
+    #[inline]
+    pub fn alloc_module_namespace(&mut self, data: ModuleNamespaceData) -> u32 {
+        let id = if let Some(fid) = self.free_module_namespaces.pop() {
+            self.module_namespaces[fid as usize] = data;
+            fid
+        } else {
+            let nid = self.module_namespaces.len() as u32;
+            self.module_namespaces.push(data);
+            nid
+        };
+        let null_shape = self.shapes.root_for_proto(INVALID_OBJ);
+        self.alloc_obj(null_shape, ObjKind::ModuleNamespace, id)
+    }
+
+    #[inline]
     pub fn alloc_error(&mut self, name: &str, message: String) -> u32 {
         let msg_box = message.into_boxed_str();
         let msg_for_prop = msg_box.clone();
@@ -1026,6 +1373,9 @@ pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
         0x517cc1b727220a95u64.hash(&mut h);
         heap.str_ref(sid).hash(&mut h);
         return h.finish() | 1;
+    }
+    if let Some(bid) = v.as_bigint_id() {
+        return crate::bigint::bigint_hash_key(heap, bid);
     }
     v.bits()
 }

@@ -141,6 +141,9 @@ pub struct Vm {
     pub(crate) orig_map_iter: Option<Value>,
     pub(crate) orig_set_iter: Option<Value>,
     pub(crate) orig_iter_proto_iter: Option<Value>,
+
+    // ES Module graph state (loader, cache, import.meta, active module stack)
+    pub module_state: crate::modules::ModuleState,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -212,6 +215,7 @@ impl Vm {
             orig_map_iter: None,
             orig_set_iter: None,
             orig_iter_proto_iter: None,
+            module_state: crate::modules::ModuleState::default(),
         };
         builtins::install_builtins(&mut vm);
         vm.hydrate_builtin_protos();
@@ -243,7 +247,20 @@ impl Vm {
             vm.heap.async_generator_fn_proto,
             vm.heap.boolean_proto,
             vm.heap.symbol_proto,
+            vm.heap.bigint_proto,
+            vm.heap.array_buffer_proto,
+            vm.heap.shared_array_buffer_proto,
+            vm.heap.typed_array_proto,
+            vm.heap.data_view_proto,
+            vm.heap.weak_map_proto,
+            vm.heap.weak_set_proto,
+            vm.heap.weak_ref_proto,
         ] {
+            if p != INVALID_OBJ {
+                vm.heap.mark_as_proto(p);
+            }
+        }
+        for p in vm.heap.typed_array_protos {
             if p != INVALID_OBJ {
                 vm.heap.mark_as_proto(p);
             }
@@ -756,6 +773,9 @@ impl Vm {
         if let Some(sid) = v.as_str_id() {
             return !self.heap.str_ref(sid).is_empty();
         }
+        if let Some(bid) = v.as_bigint_id() {
+            return crate::bigint::bigint_is_truthy(self, bid);
+        }
         true // Objects & Symbols are always truthy
     }
 
@@ -872,6 +892,9 @@ impl Vm {
             let desc = self.heap.symbols[sy as usize].as_deref().unwrap_or("");
             return format!("Symbol({desc})");
         }
+        if let Some(bid) = v.as_bigint_id() {
+            return crate::bigint::bigint_to_string(self, bid);
+        }
         "undefined".to_owned()
     }
 
@@ -887,12 +910,18 @@ impl Vm {
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.heap.str_ref(sa) == self.heap.str_ref(sb);
         }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return crate::bigint::bigint_strict_eq(self, ba, bb);
+        }
         false
     }
 
     pub fn abstract_eq(&self, a: Value, b: Value) -> bool {
         if self.strict_eq(a, b) {
             return true;
+        }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_abstract_eq(self, a, b);
         }
         if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
             return true;
@@ -927,9 +956,12 @@ impl Vm {
             "string"
         } else if v.is_sym() {
             "symbol"
+        } else if v.is_bigint() {
+            "bigint"
         } else if let Some(oid) = v.as_obj_id() {
             match self.heap.objects[oid as usize].kind {
                 ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => "function",
+                ObjKind::Proxy if crate::proxy_reflect::proxy_is_callable(self, oid) => "function",
                 _ => "object",
             }
         } else {
@@ -1043,6 +1075,9 @@ impl Vm {
         if v.is_sym() {
             return Err(self.throw_type_error("Cannot convert a Symbol value to a number"));
         }
+        if v.is_bigint() {
+            return Err(self.throw_type_error("Cannot convert a BigInt value to a number"));
+        }
         Ok(self.to_number(v))
     }
 
@@ -1083,6 +1118,9 @@ impl Vm {
             s.push_str(&self.val_to_rust_string(b));
             return Ok(Value::from_str_id(self.heap.alloc_string(s)));
         }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_add(self, a, b);
+        }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(Value::from_f64(na + nb))
@@ -1094,6 +1132,9 @@ impl Vm {
             if let Some(d) = a.as_int_unchecked().checked_sub(b.as_int_unchecked()) {
                 return Ok(Value::from_int(d));
             }
+        }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_sub(self, a, b);
         }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
@@ -1111,6 +1152,9 @@ impl Vm {
                 }
             }
         }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_mul(self, a, b);
+        }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(Value::from_f64(na * nb))
@@ -1118,6 +1162,9 @@ impl Vm {
 
     #[inline]
     pub fn try_div_values(&mut self, a: Value, b: Value) -> Result<Value, Value> {
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_div(self, a, b);
+        }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(Value::from_f64(na / nb))
@@ -1131,6 +1178,9 @@ impl Vm {
             if bi != 0 && !(ai == i32::MIN && bi == -1) && !(ai < 0 && ai % bi == 0) {
                 return Ok(Value::from_int(ai % bi));
             }
+        }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_mod(self, a, b);
         }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
@@ -1148,6 +1198,9 @@ impl Vm {
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return Ok(self.heap.str_ref(sa) < self.heap.str_ref(sb));
         }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_lt(self, a, b);
+        }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(na < nb)
@@ -1164,6 +1217,9 @@ impl Vm {
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return Ok(self.heap.str_ref(sa) <= self.heap.str_ref(sb));
         }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_lte(self, a, b);
+        }
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(na <= nb)
@@ -1173,6 +1229,15 @@ impl Vm {
     pub fn get_prop_ic(&mut self, obj_val: Value, chunk_idx: usize, ic_idx: usize) -> Result<Value, Value> {
         let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
         if let Some(oid) = obj_val.as_obj_id() {
+            let obj_kind = self.heap.objects[oid as usize].kind;
+            if obj_kind == ObjKind::Proxy {
+                let ks = self.interner.resolve(atom).to_owned();
+                let key_val = Value::from_str_id(self.heap.alloc_str(&ks));
+                return crate::proxy_reflect::proxy_get(self, oid, key_val, obj_val);
+            }
+            if obj_kind == ObjKind::ModuleNamespace {
+                return crate::modules::module_ns_get(self, oid, atom);
+            }
             let ic = self.program.chunks[chunk_idx].prop_ics[ic_idx];
             let obj_shape = self.heap.objects[oid as usize].shape;
             // Monomorphic own-property IC HIT!
@@ -1201,6 +1266,11 @@ impl Vm {
             if atom == atoms::LENGTH && self.heap.objects[oid as usize].kind == ObjKind::Array {
                 let extra = self.heap.objects[oid as usize].extra;
                 return Ok(self.heap.array_len_value(extra as usize));
+            }
+            if obj_kind == ObjKind::TypedArray && atom == atoms::LENGTH {
+                return Ok(Value::from_number(
+                    crate::typed_array::typed_array_length(self, oid) as f64,
+                ));
             }
             if atom == atoms::SIZE {
                 let obj = self.heap.objects[oid as usize];
@@ -1353,6 +1423,23 @@ impl Vm {
             }
             return Ok(Value::UNDEFINED);
         }
+        if val.is_bigint() {
+            let proto = if self.heap.bigint_proto != INVALID_OBJ {
+                self.heap.bigint_proto
+            } else {
+                self.heap.object_proto
+            };
+            if let Some(acc) = self.find_accessor(proto, atom) {
+                if let Some(getter) = acc.getter {
+                    return self.call_value(getter, val, &[]);
+                }
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some((v, _, _)) = self.heap.get_prop_chain(proto, atom) {
+                return Ok(v);
+            }
+            return Ok(Value::UNDEFINED);
+        }
         if val.is_nullish() {
             let prop_name = self.interner.resolve(atom).to_owned();
             return Err(self.throw_type_error(format!(
@@ -1396,6 +1483,17 @@ impl Vm {
         let Some(oid) = obj_val.as_obj_id() else {
             return Err(self.throw_type_error("Cannot set property on non-object"));
         };
+        let obj_kind = self.heap.objects[oid as usize].kind;
+        if obj_kind == ObjKind::Proxy {
+            let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
+            let ks = self.interner.resolve(atom).to_owned();
+            let key_val = Value::from_str_id(self.heap.alloc_str(&ks));
+            let _ = crate::proxy_reflect::proxy_set(self, oid, key_val, val, obj_val)?;
+            return Ok(());
+        }
+        if obj_kind == ObjKind::ModuleNamespace {
+            return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
+        }
         let obj_flags = self.heap.objects[oid as usize].flags;
         let is_restricted =
             (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0;
@@ -1671,6 +1769,22 @@ impl Vm {
         if obj_val.is_nullish() {
             return Err(self.throw_type_error("Cannot read properties of null/undefined"));
         }
+        if let Some(oid) = obj_val.as_obj_id() {
+            let kind = self.heap.objects[oid as usize].kind;
+            if kind == ObjKind::Proxy {
+                return crate::proxy_reflect::proxy_get(self, oid, key_val, obj_val);
+            }
+            if kind == ObjKind::TypedArray && !key_val.is_sym() {
+                if let Some(v) = crate::typed_array::get_typed_array_elem(self, oid, key_val)? {
+                    return Ok(v);
+                }
+            }
+            if kind == ObjKind::ModuleNamespace && !key_val.is_sym() {
+                let ks = self.val_to_rust_string(key_val);
+                let atom = self.interner.intern(&ks);
+                return crate::modules::module_ns_get(self, oid, atom);
+            }
+        }
         if let Some(sym_id) = key_val.as_sym_id() {
             let atom = self.symbol_key_atom(sym_id);
             if let Some(oid) = obj_val.as_obj_id() {
@@ -1798,6 +1912,18 @@ impl Vm {
             return Err(self.throw_type_error("Cannot set element on non-object"));
         };
         let obj = self.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Proxy {
+            let _ = crate::proxy_reflect::proxy_set(self, oid, key_val, val, obj_val)?;
+            return Ok(());
+        }
+        if obj.kind == ObjKind::TypedArray && !key_val.is_sym() {
+            if crate::typed_array::set_typed_array_elem(self, oid, key_val, val)? {
+                return Ok(());
+            }
+        }
+        if obj.kind == ObjKind::ModuleNamespace {
+            return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
+        }
         let flags = obj.flags;
 
         if let Some(sym_id) = key_val.as_sym_id() {
@@ -1964,6 +2090,7 @@ impl Vm {
                 combined.extend_from_slice(args);
                 self.call_value(Value::from_obj_id(bf.target), bf.bound_this, &combined)
             }
+            ObjKind::Proxy => crate::proxy_reflect::proxy_apply(self, oid, this_val, args),
             _ => Err(self.throw_type_error("Value is not a function")),
         }
     }
@@ -2005,6 +2132,7 @@ impl Vm {
                     Ok(inst_val)
                 }
             }
+            ObjKind::Proxy => crate::proxy_reflect::proxy_construct(self, oid, args, callee),
             _ => Err(self.throw_type_error("Not a constructor")),
         }
     }
@@ -2265,6 +2393,10 @@ impl Vm {
                     let ci = ins.get_u32() as usize;
                     let val = match &self.program.chunks[chunk_idx].consts[ci] {
                         Constant::Float(f) => Value::from_f64(*f),
+                        Constant::BigInt(dec) => {
+                            let dec_clone = dec.clone();
+                            crate::bigint::parse_bigint_const(self, &dec_clone)
+                        }
                         Constant::Str(s) => {
                             let s_clone = s.clone();
                             Value::from_str_id(self.heap.alloc_str(&s_clone))
@@ -2399,9 +2531,16 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(self.try_mod_values(a, b));
                 }
                 Op::Pow => {
-                    let a = try_or_throw!(self.try_to_number(self.regs[base + ins.a as usize]));
-                    let b = try_or_throw!(self.try_to_number(self.regs[base + ins.b as usize]));
-                    self.regs[base + ins.dst as usize] = Value::from_f64(a.powf(b));
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_pow(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_number(av));
+                        let b = try_or_throw!(self.try_to_number(bv));
+                        self.regs[base + ins.dst as usize] = Value::from_f64(a.powf(b));
+                    }
                 }
                 Op::AddIntImm => {
                     let a = self.regs[base + ins.a as usize];
@@ -2426,6 +2565,8 @@ impl Vm {
                             Some(n) => Value::from_int(n),
                             None => Value::from_f64((i as f64) + 1.0),
                         };
+                    } else if v.is_bigint() {
+                        self.regs[r] = try_or_throw!(crate::bigint::bigint_inc(self, v));
                     } else {
                         let n = try_or_throw!(self.try_to_number(v));
                         self.regs[r] = Value::from_f64(n + 1.0);
@@ -2440,45 +2581,89 @@ impl Vm {
                             Some(n) => Value::from_int(n),
                             None => Value::from_f64((i as f64) - 1.0),
                         };
+                    } else if v.is_bigint() {
+                        self.regs[r] = try_or_throw!(crate::bigint::bigint_dec(self, v));
                     } else {
                         let n = try_or_throw!(self.try_to_number(v));
                         self.regs[r] = Value::from_f64(n - 1.0);
                     }
                 }
                 Op::BitAnd => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    let b = try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize]));
-                    self.regs[base + ins.dst as usize] = Value::from_int(a & b);
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_bitand(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_i32(av));
+                        let b = try_or_throw!(self.try_to_i32(bv));
+                        self.regs[base + ins.dst as usize] = Value::from_int(a & b);
+                    }
                 }
                 Op::BitOr => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    let b = try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize]));
-                    self.regs[base + ins.dst as usize] = Value::from_int(a | b);
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_bitor(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_i32(av));
+                        let b = try_or_throw!(self.try_to_i32(bv));
+                        self.regs[base + ins.dst as usize] = Value::from_int(a | b);
+                    }
                 }
                 Op::BitXor => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    let b = try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize]));
-                    self.regs[base + ins.dst as usize] = Value::from_int(a ^ b);
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_bitxor(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_i32(av));
+                        let b = try_or_throw!(self.try_to_i32(bv));
+                        self.regs[base + ins.dst as usize] = Value::from_int(a ^ b);
+                    }
                 }
                 Op::Shl => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    let b = (try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize])) as u32) & 0x1F;
-                    self.regs[base + ins.dst as usize] = Value::from_int(a.wrapping_shl(b));
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_shl(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_i32(av));
+                        let b = (try_or_throw!(self.try_to_i32(bv)) as u32) & 0x1F;
+                        self.regs[base + ins.dst as usize] = Value::from_int(a.wrapping_shl(b));
+                    }
                 }
                 Op::Shr => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    let b = (try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize])) as u32) & 0x1F;
-                    self.regs[base + ins.dst as usize] = Value::from_int(a.wrapping_shr(b));
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_shr(self, av, bv));
+                    } else {
+                        let a = try_or_throw!(self.try_to_i32(av));
+                        let b = (try_or_throw!(self.try_to_i32(bv)) as u32) & 0x1F;
+                        self.regs[base + ins.dst as usize] = Value::from_int(a.wrapping_shr(b));
+                    }
                 }
                 Op::Ushr => {
-                    let a = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize])) as u32;
-                    let b = (try_or_throw!(self.try_to_i32(self.regs[base + ins.b as usize])) as u32) & 0x1F;
-                    let r = a.wrapping_shr(b);
-                    self.regs[base + ins.dst as usize] = if r <= i32::MAX as u32 {
-                        Value::from_int(r as i32)
+                    let av = self.regs[base + ins.a as usize];
+                    let bv = self.regs[base + ins.b as usize];
+                    if av.is_bigint() || bv.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_ushr(self, av, bv));
                     } else {
-                        Value::from_f64(r as f64)
-                    };
+                        let a = try_or_throw!(self.try_to_i32(av)) as u32;
+                        let b = (try_or_throw!(self.try_to_i32(bv)) as u32) & 0x1F;
+                        let r = a.wrapping_shr(b);
+                        self.regs[base + ins.dst as usize] = if r <= i32::MAX as u32 {
+                            Value::from_int(r as i32)
+                        } else {
+                            Value::from_f64(r as f64)
+                        };
+                    }
                 }
                 Op::Neg => {
                     let v = self.regs[base + ins.a as usize];
@@ -2491,6 +2676,9 @@ impl Vm {
                         } else {
                             Value::from_f64(-(i as f64))
                         };
+                    } else if v.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_neg(self, v));
                     } else {
                         let n = try_or_throw!(self.try_to_number(v));
                         self.regs[base + ins.dst as usize] = Value::from_f64(-n);
@@ -2506,8 +2694,14 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_bool(!self.is_truthy(v));
                 }
                 Op::BitNot => {
-                    let i = try_or_throw!(self.try_to_i32(self.regs[base + ins.a as usize]));
-                    self.regs[base + ins.dst as usize] = Value::from_int(!i);
+                    let v = self.regs[base + ins.a as usize];
+                    if v.is_bigint() {
+                        self.regs[base + ins.dst as usize] =
+                            try_or_throw!(crate::bigint::bigint_bitnot(self, v));
+                    } else {
+                        let i = try_or_throw!(self.try_to_i32(v));
+                        self.regs[base + ins.dst as usize] = Value::from_int(!i);
+                    }
                 }
                 Op::Typeof => {
                     let v = self.regs[base + ins.a as usize];
@@ -2568,14 +2762,19 @@ impl Vm {
                         }
                         return Err(err);
                     };
-                    let found = if let Some(sym_id) = key_val.as_sym_id() {
+                    let found = if self.heap.objects[oid as usize].kind == ObjKind::Proxy {
+                        try_or_throw!(crate::proxy_reflect::proxy_has(self, oid, key_val))
+                    } else if let Some(sym_id) = key_val.as_sym_id() {
                         let atom = self.symbol_key_atom(sym_id);
                         self.heap.get_prop_chain(oid, atom).is_some()
                             || self.find_accessor(oid, atom).is_some()
                     } else {
                         let key_str = self.val_to_rust_string(key_val);
                         let mut hit = false;
-                        if self.heap.objects[oid as usize].kind == ObjKind::Array {
+                        if self.heap.objects[oid as usize].kind == ObjKind::TypedArray {
+                            hit = crate::typed_array::has_typed_array_elem(self, oid, &key_str);
+                        }
+                        if !hit && self.heap.objects[oid as usize].kind == ObjKind::Array {
                             if key_str == "length" {
                                 hit = true;
                             } else if let Some(idx) = parse_canonical_array_index(&key_str) {
@@ -2825,7 +3024,11 @@ impl Vm {
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     let ok = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
-                        if atom == atoms::LENGTH && o.kind == ObjKind::Array {
+                        if o.kind == ObjKind::Proxy {
+                            let ks = self.interner.resolve(atom).to_owned();
+                            let kv = Value::from_str_id(self.heap.alloc_str(&ks));
+                            try_or_throw!(crate::proxy_reflect::proxy_delete(self, oid, kv))
+                        } else if atom == atoms::LENGTH && o.kind == ObjKind::Array {
                             false
                         } else if (o.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
                             self.heap.get_own_prop(oid, atom).is_none()
@@ -2861,6 +3064,9 @@ impl Vm {
                     let key = self.regs[base + ins.b as usize];
                     let ok = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
+                        if o.kind == ObjKind::Proxy {
+                            try_or_throw!(crate::proxy_reflect::proxy_delete(self, oid, key))
+                        } else {
                         let sealed = (o.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
                         let has_meta = (o.flags & FLAG_HAS_OWN_META) != 0;
                         if let Some(sym_id) = key.as_sym_id() {
@@ -2912,6 +3118,7 @@ impl Vm {
                                 }
                             }
                         }
+                        }
                     } else {
                         true
                     };
@@ -2921,7 +3128,12 @@ impl Vm {
                     let obj = self.regs[base + ins.a as usize];
                     let val = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
-                        if o.kind == ObjKind::Array {
+                        if o.kind == ObjKind::Proxy {
+                            let kv = Value::from_str_id(self.heap.alloc_str("length"));
+                            try_or_throw!(crate::proxy_reflect::proxy_get(self, oid, kv, obj))
+                        } else if o.kind == ObjKind::TypedArray {
+                            Value::from_number(crate::typed_array::typed_array_length(self, oid) as f64)
+                        } else if o.kind == ObjKind::Array {
                             self.heap.array_len_value(o.extra as usize)
                         } else if let Some(acc) = self.find_accessor(oid, atoms::LENGTH) {
                             if let Some(getter) = acc.getter {
@@ -3072,7 +3284,34 @@ impl Vm {
                     let mut keys = Vec::new();
                     if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
-                        if o.kind == ObjKind::Array {
+                        if o.kind == ObjKind::Proxy {
+                            let own = try_or_throw!(crate::proxy_reflect::proxy_own_keys(self, oid));
+                            let enum_atom = self.interner.intern("enumerable");
+                            for k in own {
+                                if !k.is_sym() {
+                                    let desc = try_or_throw!(
+                                        crate::proxy_reflect::proxy_get_own_prop_desc(self, oid, k)
+                                    );
+                                    if let Some(doid) = desc.as_obj_id() {
+                                        let e = self
+                                            .heap
+                                            .get_prop_chain(doid, enum_atom)
+                                            .map(|(v, _, _)| self.is_truthy(v))
+                                            .unwrap_or(false);
+                                        if e {
+                                            keys.push(k);
+                                        }
+                                    }
+                                }
+                            }
+                            self.regs[base + ins.dst as usize] =
+                                Value::from_obj_id(self.heap.alloc_array(keys));
+                            continue;
+                        } else if o.kind == ObjKind::TypedArray {
+                            for s in crate::typed_array::typed_array_own_index_keys(self, oid) {
+                                keys.push(Value::from_str_id(self.heap.alloc_str(&s)));
+                            }
+                        } else if o.kind == ObjKind::Array {
                             let len = self.heap.arrays[o.extra as usize].len();
                             for i in 0..len {
                                 let s = self.heap.alloc_string(i.to_string());
@@ -3456,6 +3695,15 @@ impl Vm {
                     if let Some(oid) = target.as_obj_id() {
                         self.define_method_on_obj(oid, atom, None, func, ins.flags);
                     }
+                }
+                Op::DynamicImport => {
+                    let spec = self.regs[base + ins.a as usize];
+                    let prom = try_or_throw!(crate::modules::dynamic_import(self, spec));
+                    self.regs[base + ins.dst as usize] = prom;
+                }
+                Op::LoadImportMeta => {
+                    let meta = crate::modules::load_import_meta(self);
+                    self.regs[base + ins.dst as usize] = meta;
                 }
             }
         }
@@ -5336,6 +5584,10 @@ pub mod jit_helpers {
         let vm = unsafe { &mut *vm };
         let val = match &vm.program.chunks[chunk_idx as usize].consts[const_idx as usize] {
             Constant::Float(f) => Value::from_f64(*f),
+            Constant::BigInt(dec) => {
+                let d = dec.clone();
+                crate::bigint::parse_bigint_const(vm, &d)
+            }
             Constant::Str(s) => {
                 let s_clone = s.clone();
                 Value::from_str_id(vm.heap.alloc_str(&s_clone))

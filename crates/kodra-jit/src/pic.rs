@@ -265,6 +265,7 @@ pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
         | Op::LoadConst
         | Op::LoadThis
         | Op::LoadArguments
+        | Op::LoadImportMeta
         | Op::LoadSuperCtor
         | Op::LoadSuperProto
         | Op::GetGlobal
@@ -298,6 +299,7 @@ pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
         | Op::WrapPromise
         | Op::Yield
         | Op::YieldStar
+        | Op::DynamicImport
         | Op::RequireObjectCoercible
         | Op::SetUpvalue => ins.a == reg,
 

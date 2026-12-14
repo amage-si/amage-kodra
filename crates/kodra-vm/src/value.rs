@@ -28,6 +28,7 @@ pub const TAG_PRIM: u64 = 0xfffa_0000_0000_0000;
 pub const TAG_STR: u64 = 0xfffb_0000_0000_0000;
 pub const TAG_OBJ: u64 = 0xfffc_0000_0000_0000;
 pub const TAG_SYM: u64 = 0xfffd_0000_0000_0000;
+pub const TAG_BIGINT: u64 = 0xfffe_0000_0000_0000;
 
 /// Special sentinel values returned by Cranelift JIT helpers / compiled functions.
 pub const JIT_EXCEPTION_BITS: u64 = 0xffff_0000_0000_0001;
@@ -97,6 +98,11 @@ impl Value {
     }
 
     #[inline(always)]
+    pub const fn from_bigint_id(id: u32) -> Self {
+        Self(TAG_BIGINT | (id as u64))
+    }
+
+    #[inline(always)]
     pub const fn is_f64(self) -> bool {
         self.0 < TAG_INT
     }
@@ -144,6 +150,11 @@ impl Value {
     #[inline(always)]
     pub const fn is_sym(self) -> bool {
         (self.0 & TAG_MASK) == TAG_SYM
+    }
+
+    #[inline(always)]
+    pub const fn is_bigint(self) -> bool {
+        (self.0 & TAG_MASK) == TAG_BIGINT
     }
 
     #[inline(always)]
@@ -210,6 +221,15 @@ impl Value {
     #[inline(always)]
     pub const fn as_sym_id(self) -> Option<u32> {
         if self.is_sym() {
+            Some(self.0 as u32)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn as_bigint_id(self) -> Option<u32> {
+        if self.is_bigint() {
             Some(self.0 as u32)
         } else {
             None

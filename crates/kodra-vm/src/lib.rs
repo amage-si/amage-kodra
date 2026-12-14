@@ -1,17 +1,28 @@
+pub mod bigint;
 pub mod builtins;
 pub mod gc;
 pub mod heap;
 pub mod json;
+pub mod modules;
+pub mod proxy_reflect;
 pub mod shape;
+pub mod typed_array;
 pub mod value;
 pub mod vm;
 
+pub use bigint::BigIntVal;
 pub use gc::{GcStats, INITIAL_GC_THRESHOLD};
 pub use heap::{
-    ArrayHeader, GeneratorData, GeneratorState, Heap, JsObject, ObjKind, FLAG_ARGUMENTS,
-    FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
-    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN,
+    ArrayBufferData, ArrayHeader, DataViewData, GeneratorData, GeneratorState, Heap, JsObject,
+    ModuleNamespaceData, ObjKind, ProxyData, TypedArrayData, TypedArrayKind, WeakMapData,
+    WeakRefData, WeakSetData, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK,
+    FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
+    MAX_DENSE_ARRAY_LEN,
 };
+pub use modules::{FileSystemModuleLoader, InMemoryModuleLoader, ModuleLoader, ModuleState};
 pub use shape::{Shape, ShapeId, ShapeTable};
-pub use value::{format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR};
+pub use value::{
+    format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT, TAG_OBJ,
+    TAG_PRIM, TAG_STR, TAG_SYM,
+};
 pub use vm::{jit_helpers, JitBackend, JitFn, RuntimeError, Vm};

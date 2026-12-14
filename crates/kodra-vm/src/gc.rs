@@ -1,7 +1,10 @@
+use crate::bigint::BigIntVal;
 use crate::heap::{
-    ArrayHeader, BoundFnData, ClosureData, ErrorData, GeneratorData, Heap, IterData, IterKind,
-    MapData, ObjKind, PromiseData, PromiseState, RegExpData, SetData, UpvalueState, FLAG_GC_FREE,
-    FLAG_GC_MARK, INLINE_SLOTS, NO_EXTRA, NO_OVERFLOW,
+    ArrayBufferData, ArrayHeader, BoundFnData, ClosureData, DataViewData, ErrorData,
+    GeneratorData, Heap, IterData, IterKind, MapData, ModuleNamespaceData, ObjKind, PromiseData,
+    PromiseState, ProxyData, RegExpData, SetData, TypedArrayData, TypedArrayKind, UpvalueState,
+    WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, FLAG_GC_MARK, INLINE_SLOTS, NO_EXTRA,
+    NO_OVERFLOW,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
@@ -99,6 +102,16 @@ struct MarkState {
     marked_promises: BitSet,
     marked_iters: BitSet,
     marked_generators: BitSet,
+    marked_bigints: BitSet,
+    marked_array_buffers: BitSet,
+    marked_typed_arrays: BitSet,
+    marked_data_views: BitSet,
+    marked_proxies: BitSet,
+    marked_weak_maps: BitSet,
+    marked_weak_sets: BitSet,
+    marked_weak_refs: BitSet,
+    marked_module_namespaces: BitSet,
+    live_weak_maps: Vec<u32>,
 }
 
 impl MarkState {
@@ -121,6 +134,16 @@ impl MarkState {
             marked_promises: BitSet::new(heap.promises.len()),
             marked_iters: BitSet::new(heap.iters.len()),
             marked_generators: BitSet::new(heap.generators.len()),
+            marked_bigints: BitSet::new(heap.bigints.len()),
+            marked_array_buffers: BitSet::new(heap.array_buffers.len()),
+            marked_typed_arrays: BitSet::new(heap.typed_arrays.len()),
+            marked_data_views: BitSet::new(heap.data_views.len()),
+            marked_proxies: BitSet::new(heap.proxies.len()),
+            marked_weak_maps: BitSet::new(heap.weak_maps.len()),
+            marked_weak_sets: BitSet::new(heap.weak_sets.len()),
+            marked_weak_refs: BitSet::new(heap.weak_refs.len()),
+            marked_module_namespaces: BitSet::new(heap.module_namespaces.len()),
+            live_weak_maps: Vec::new(),
         }
     }
 
@@ -144,6 +167,8 @@ impl MarkState {
             self.mark_obj(heap, oid);
         } else if let Some(sid) = val.as_str_id() {
             self.marked_strings.set(sid as usize);
+        } else if let Some(bid) = val.as_bigint_id() {
+            self.marked_bigints.set(bid as usize);
         }
     }
 
@@ -361,6 +386,58 @@ impl MarkState {
                 ObjKind::Promise => self.mark_promise(extra),
                 ObjKind::Iterator => self.mark_iter(heap, extra),
                 ObjKind::Generator => self.mark_generator(heap, extra),
+                ObjKind::ArrayBuffer => self.marked_array_buffers.set(extra as usize),
+                ObjKind::TypedArray => {
+                    if self.marked_typed_arrays.test_and_set(extra as usize) {
+                        let buf_oid = heap.typed_arrays[extra as usize].buffer_oid;
+                        if buf_oid != INVALID_OBJ {
+                            self.mark_obj(heap, buf_oid);
+                        }
+                    }
+                }
+                ObjKind::DataView => {
+                    if self.marked_data_views.test_and_set(extra as usize) {
+                        let buf_oid = heap.data_views[extra as usize].buffer_oid;
+                        if buf_oid != INVALID_OBJ {
+                            self.mark_obj(heap, buf_oid);
+                        }
+                    }
+                }
+                ObjKind::Proxy => {
+                    if self.marked_proxies.test_and_set(extra as usize) {
+                        let p = heap.proxies[extra as usize];
+                        if !p.revoked {
+                            if p.target != INVALID_OBJ {
+                                self.mark_obj(heap, p.target);
+                            }
+                            if p.handler != INVALID_OBJ {
+                                self.mark_obj(heap, p.handler);
+                            }
+                        }
+                    }
+                }
+                ObjKind::WeakMap => {
+                    if self.marked_weak_maps.test_and_set(extra as usize) {
+                        self.live_weak_maps.push(extra);
+                    }
+                }
+                ObjKind::WeakSet => {
+                    self.marked_weak_sets.set(extra as usize);
+                }
+                ObjKind::WeakRef => {
+                    self.marked_weak_refs.set(extra as usize);
+                }
+                ObjKind::ModuleNamespace => {
+                    if self.marked_module_namespaces.test_and_set(extra as usize) {
+                        let len = heap.module_namespaces[extra as usize].live_bindings.len();
+                        for i in 0..len {
+                            let env_oid = heap.module_namespaces[extra as usize].live_bindings[i].1;
+                            if env_oid != INVALID_OBJ {
+                                self.mark_obj(heap, env_oid);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -446,11 +523,31 @@ impl Vm {
             self.heap.async_generator_fn_proto,
             self.heap.boolean_proto,
             self.heap.symbol_proto,
+            self.heap.bigint_proto,
+            self.heap.array_buffer_proto,
+            self.heap.shared_array_buffer_proto,
+            self.heap.typed_array_proto,
+            self.heap.data_view_proto,
+            self.heap.weak_map_proto,
+            self.heap.weak_set_proto,
+            self.heap.weak_ref_proto,
             self.global_obj,
             self.arguments_iter_fn,
         ] {
             if proto != INVALID_OBJ {
                 ms.mark_obj(&mut self.heap, proto);
+            }
+        }
+        for proto in self.heap.typed_array_protos {
+            if proto != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, proto);
+            }
+        }
+        // Module graph roots (cached namespaces, import.meta objects, module envs)
+        let mod_roots: Vec<u32> = self.module_state.gc_root_objects().collect();
+        for oid in mod_roots {
+            if oid != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, oid);
             }
         }
 
@@ -568,13 +665,100 @@ impl Vm {
             }
         }
 
-        // --- 2. Iterative worklist mark phase ---
+        // --- 2. Iterative worklist mark phase + WeakMap ephemeron fixpoint ---
         while !ms.obj_worklist.is_empty() || !ms.promise_worklist.is_empty() {
             while let Some(oid) = ms.obj_worklist.pop() {
                 ms.trace_object(&mut self.heap, oid);
             }
             while let Some(pid) = ms.promise_worklist.pop() {
                 ms.trace_promise(&mut self.heap, pid);
+            }
+        }
+        if !ms.live_weak_maps.is_empty() {
+            loop {
+                let mut progressed = false;
+                let mut idx = 0usize;
+                while idx < ms.live_weak_maps.len() {
+                    let wmid = ms.live_weak_maps[idx] as usize;
+                    idx += 1;
+                    let entries: Vec<(u64, Value)> = self.heap.weak_maps[wmid]
+                        .entries
+                        .iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect();
+                    for (kbits, val) in entries {
+                        let k = Value::from_bits(kbits);
+                        let key_live = if let Some(koid) = k.as_obj_id() {
+                            (koid as usize) < self.heap.objects.len()
+                                && (self.heap.objects[koid as usize].flags & FLAG_GC_MARK) != 0
+                        } else {
+                            k.is_sym()
+                        };
+                        if key_live {
+                            let before_o = ms.obj_worklist.len();
+                            let before_p = ms.promise_worklist.len();
+                            ms.mark_value(&mut self.heap, val);
+                            if ms.obj_worklist.len() > before_o
+                                || ms.promise_worklist.len() > before_p
+                            {
+                                progressed = true;
+                            }
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                while !ms.obj_worklist.is_empty() || !ms.promise_worklist.is_empty() {
+                    while let Some(oid) = ms.obj_worklist.pop() {
+                        ms.trace_object(&mut self.heap, oid);
+                    }
+                    while let Some(pid) = ms.promise_worklist.pop() {
+                        ms.trace_promise(&mut self.heap, pid);
+                    }
+                }
+            }
+        }
+
+        // Prune dead keys from live WeakMap/WeakSet and clear dead WeakRef targets BEFORE clearing mark bits!
+        for &wmid in &ms.live_weak_maps {
+            let objects = &self.heap.objects;
+            self.heap.weak_maps[wmid as usize].entries.retain(|&kbits, _| {
+                let k = Value::from_bits(kbits);
+                if let Some(koid) = k.as_obj_id() {
+                    (koid as usize) < objects.len()
+                        && (objects[koid as usize].flags & FLAG_GC_MARK) != 0
+                } else {
+                    k.is_sym()
+                }
+            });
+        }
+        for i in 0..self.heap.weak_sets.len() {
+            if ms.marked_weak_sets.get(i) {
+                let objects = &self.heap.objects;
+                self.heap.weak_sets[i].items.retain(|&kbits| {
+                    let k = Value::from_bits(kbits);
+                    if let Some(koid) = k.as_obj_id() {
+                        (koid as usize) < objects.len()
+                            && (objects[koid as usize].flags & FLAG_GC_MARK) != 0
+                    } else {
+                        k.is_sym()
+                    }
+                });
+            }
+        }
+        for i in 0..self.heap.weak_refs.len() {
+            if ms.marked_weak_refs.get(i) {
+                if let Some(tbits) = self.heap.weak_refs[i].target {
+                    let t = Value::from_bits(tbits);
+                    if let Some(toid) = t.as_obj_id() {
+                        let live = (toid as usize) < self.heap.objects.len()
+                            && (self.heap.objects[toid as usize].flags & FLAG_GC_MARK) != 0;
+                        if !live {
+                            self.heap.weak_refs[i].target = None;
+                        }
+                    }
+                }
             }
         }
 
@@ -795,6 +979,103 @@ impl Vm {
             if !ms.marked_generators.get(i) && !was_free.get(i) {
                 self.heap.generators[i] = GeneratorData::empty_completed();
                 self.heap.free_generators.push(i as u32);
+            }
+        }
+
+        // 3q. BigInts
+        let n = self.heap.bigints.len();
+        let was_free = build_was_free(&self.heap.free_bigints, n);
+        for i in 0..n {
+            if !ms.marked_bigints.get(i) && !was_free.get(i) {
+                self.heap.bigints[i] = BigIntVal::zero();
+                self.heap.free_bigints.push(i as u32);
+            }
+        }
+
+        // 3r. ArrayBuffers
+        let n = self.heap.array_buffers.len();
+        let was_free = build_was_free(&self.heap.free_array_buffers, n);
+        for i in 0..n {
+            if !ms.marked_array_buffers.get(i) && !was_free.get(i) {
+                self.heap.array_buffers[i] = ArrayBufferData::default();
+                self.heap.free_array_buffers.push(i as u32);
+            }
+        }
+
+        // 3s. TypedArrays
+        let n = self.heap.typed_arrays.len();
+        let was_free = build_was_free(&self.heap.free_typed_arrays, n);
+        for i in 0..n {
+            if !ms.marked_typed_arrays.get(i) && !was_free.get(i) {
+                self.heap.typed_arrays[i] = TypedArrayData {
+                    kind: TypedArrayKind::Uint8,
+                    buffer_oid: INVALID_OBJ,
+                    byte_offset: 0,
+                    byte_length: Some(0),
+                };
+                self.heap.free_typed_arrays.push(i as u32);
+            }
+        }
+
+        // 3t. DataViews
+        let n = self.heap.data_views.len();
+        let was_free = build_was_free(&self.heap.free_data_views, n);
+        for i in 0..n {
+            if !ms.marked_data_views.get(i) && !was_free.get(i) {
+                self.heap.data_views[i] = DataViewData {
+                    buffer_oid: INVALID_OBJ,
+                    byte_offset: 0,
+                    byte_length: Some(0),
+                };
+                self.heap.free_data_views.push(i as u32);
+            }
+        }
+
+        // 3u. Proxies
+        let n = self.heap.proxies.len();
+        let was_free = build_was_free(&self.heap.free_proxies, n);
+        for i in 0..n {
+            if !ms.marked_proxies.get(i) && !was_free.get(i) {
+                self.heap.proxies[i] = ProxyData {
+                    target: INVALID_OBJ,
+                    handler: INVALID_OBJ,
+                    revoked: true,
+                };
+                self.heap.free_proxies.push(i as u32);
+            }
+        }
+
+        // 3v. WeakMaps / WeakSets / WeakRefs / ModuleNamespaces
+        let n = self.heap.weak_maps.len();
+        let was_free = build_was_free(&self.heap.free_weak_maps, n);
+        for i in 0..n {
+            if !ms.marked_weak_maps.get(i) && !was_free.get(i) {
+                self.heap.weak_maps[i] = WeakMapData::default();
+                self.heap.free_weak_maps.push(i as u32);
+            }
+        }
+        let n = self.heap.weak_sets.len();
+        let was_free = build_was_free(&self.heap.free_weak_sets, n);
+        for i in 0..n {
+            if !ms.marked_weak_sets.get(i) && !was_free.get(i) {
+                self.heap.weak_sets[i] = WeakSetData::default();
+                self.heap.free_weak_sets.push(i as u32);
+            }
+        }
+        let n = self.heap.weak_refs.len();
+        let was_free = build_was_free(&self.heap.free_weak_refs, n);
+        for i in 0..n {
+            if !ms.marked_weak_refs.get(i) && !was_free.get(i) {
+                self.heap.weak_refs[i] = WeakRefData::default();
+                self.heap.free_weak_refs.push(i as u32);
+            }
+        }
+        let n = self.heap.module_namespaces.len();
+        let was_free = build_was_free(&self.heap.free_module_namespaces, n);
+        for i in 0..n {
+            if !ms.marked_module_namespaces.get(i) && !was_free.get(i) {
+                self.heap.module_namespaces[i] = ModuleNamespaceData::default();
+                self.heap.free_module_namespaces.push(i as u32);
             }
         }
 

@@ -34,6 +34,7 @@ pub fn disassemble_program(prog: &CompiledProgram, interner: &Interner) -> Strin
                 | Op::LoadNull
                 | Op::LoadThis
                 | Op::LoadArguments
+                | Op::LoadImportMeta
                 | Op::NewObject
                 | Op::Inc
                 | Op::Dec => {

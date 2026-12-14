@@ -584,6 +584,7 @@ pub enum ExprKind {
     Bool(bool),
     Int(i32),
     Float(f64),
+    BigInt(Box<str>),
     Str(Box<str>),
     RegExp {
         pattern: Box<str>,

@@ -2822,12 +2822,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::BigInt(dec) => {
                 let tok = self.bump()?;
-                if let Ok(i) = dec.parse::<i32>() {
-                    Ok(Expr { kind: ExprKind::Int(i), span: tok.span })
-                } else {
-                    let f = dec.parse::<f64>().unwrap_or(f64::INFINITY);
-                    Ok(Expr { kind: ExprKind::Float(f), span: tok.span })
-                }
+                Ok(Expr { kind: ExprKind::BigInt(dec), span: tok.span })
             }
             TokenKind::Str(s) => {
                 let tok = self.bump()?;

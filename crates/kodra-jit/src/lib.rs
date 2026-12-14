@@ -406,7 +406,13 @@ fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
     }
     for ins in &chunk.code {
         match ins.op {
-            Op::LoadArguments => return false,
+            Op::LoadArguments | Op::DynamicImport | Op::LoadImportMeta => return false,
+            Op::LoadConst => {
+                let ci = ins.get_u32() as usize;
+                if matches!(chunk.consts.get(ci), Some(kodra_bytecode::Constant::BigInt(_))) {
+                    return false;
+                }
+            }
             Op::CreateClosure => {
                 let target = ins.get_u32() as usize;
                 if !vm.program.chunks[target].upvalues.is_empty() {

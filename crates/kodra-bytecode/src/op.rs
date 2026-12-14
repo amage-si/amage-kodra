@@ -178,12 +178,17 @@ pub enum Op {
     CreateClass,        // dst, a = ctor closure, b = super_cls (0xFFFF if none)
     DefineMethod,       // dst = target (proto or class), a = fn, b = ic_idx (flags: bits 0..1 = 0:method/1:get/2:set, bit 2 = non-enumerable)
     DefineComputedProp, // dst = obj, a = key, b = val (flags: 0=data prop; else bits 0..1=kind, bit 2=non-enum, bit 3=method)
+
+    // ES Modules
+    DynamicImport,      // dst = Promise, a = specifier_reg
+    LoadImportMeta,     // dst = import.meta object
 }
 
 /// Constant pool entry inside a compiled `Chunk`.
 #[derive(Debug, Clone)]
 pub enum Constant {
     Float(f64),
+    BigInt(Box<str>),
     Str(Box<str>),
     RegExp(Box<str>, Box<str>),
     Func(u32),

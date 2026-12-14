@@ -28,13 +28,13 @@ const ATTR_CONFIGURABLE: i32 = 1 << 2;
 const ATTR_DEFAULT_DATA: i32 = ATTR_WRITABLE | ATTR_ENUMERABLE | ATTR_CONFIGURABLE;
 
 // Well-known Symbol IDs (allocated deterministically in `install_builtins` on a fresh Heap)
-const SYM_ITERATOR: u32 = 0;
-const SYM_ASYNC_ITERATOR: u32 = 1;
-const SYM_TO_STRING_TAG: u32 = 2;
-const SYM_SPECIES: u32 = 3;
-const SYM_HAS_INSTANCE: u32 = 4;
-const SYM_TO_PRIMITIVE: u32 = 5;
-const SYM_IS_CONCAT_SPREADABLE: u32 = 6;
+pub(crate) const SYM_ITERATOR: u32 = 0;
+pub(crate) const SYM_ASYNC_ITERATOR: u32 = 1;
+pub(crate) const SYM_TO_STRING_TAG: u32 = 2;
+pub(crate) const SYM_SPECIES: u32 = 3;
+pub(crate) const SYM_HAS_INSTANCE: u32 = 4;
+pub(crate) const SYM_TO_PRIMITIVE: u32 = 5;
+pub(crate) const SYM_IS_CONCAT_SPREADABLE: u32 = 6;
 const SYM_MATCH: u32 = 7;
 const SYM_MATCH_ALL: u32 = 8;
 const SYM_REPLACE: u32 = 9;
@@ -119,7 +119,7 @@ fn internal_map_remove_u32(vm: &mut Vm, store_name: &str, key_u32: u32) {
 
 /// Shared Symbol property-key convention with `vm.rs`.
 #[inline]
-fn sym_key_atom(vm: &mut Vm, sym_id: u32) -> Atom {
+pub(crate) fn sym_key_atom(vm: &mut Vm, sym_id: u32) -> Atom {
     vm.interner.intern(&format!("\x01sym:{sym_id}"))
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool
     ))
 }
 
-fn def_fn_meta(vm: &mut Vm, fn_oid: u32, name_str: &str, arity: i32) {
+pub(crate) fn def_fn_meta(vm: &mut Vm, fn_oid: u32, name_str: &str, arity: i32) {
     let n_sid = vm.heap.alloc_str(name_str);
     vm.heap.set_own_prop(fn_oid, atoms::LENGTH, Value::from_int(arity));
     vm.heap.set_own_prop(fn_oid, atoms::NAME, Value::from_str_id(n_sid));
@@ -194,40 +194,40 @@ fn def_fn_meta(vm: &mut Vm, fn_oid: u32, name_str: &str, arity: i32) {
     set_prop_attrs(vm, fn_oid, atoms::NAME, false, false, true);
 }
 
-fn alloc_builtin_fn(vm: &mut Vm, name: Atom, arity: i32, func: NativeFnPtr) -> u32 {
+pub(crate) fn alloc_builtin_fn(vm: &mut Vm, name: Atom, arity: i32, func: NativeFnPtr) -> u32 {
     let f = vm.heap.alloc_native_fn(name, func);
     let name_str = vm.interner.resolve(name).to_owned();
     def_fn_meta(vm, f, &name_str, arity);
     f
 }
 
-fn def_fn_len(vm: &mut Vm, obj: u32, name: Atom, arity: i32, func: NativeFnPtr) -> u32 {
+pub(crate) fn def_fn_len(vm: &mut Vm, obj: u32, name: Atom, arity: i32, func: NativeFnPtr) -> u32 {
     let f = alloc_builtin_fn(vm, name, arity, func);
     vm.heap.set_own_prop(obj, name, Value::from_obj_id(f));
     set_prop_attrs(vm, obj, name, true, false, true);
     f
 }
 
-fn def_fn_named_len(vm: &mut Vm, obj: u32, name: &str, arity: i32, func: NativeFnPtr) -> u32 {
+pub(crate) fn def_fn_named_len(vm: &mut Vm, obj: u32, name: &str, arity: i32, func: NativeFnPtr) -> u32 {
     let atom = vm.interner.intern(name);
     def_fn_len(vm, obj, atom, arity, func)
 }
 
-fn def_fn(vm: &mut Vm, obj: u32, name: Atom, func: NativeFnPtr) {
+pub(crate) fn def_fn(vm: &mut Vm, obj: u32, name: Atom, func: NativeFnPtr) {
     def_fn_len(vm, obj, name, 0, func);
 }
 
-fn def_const_named(vm: &mut Vm, obj: u32, name: &str, val: Value) {
+pub(crate) fn def_const_named(vm: &mut Vm, obj: u32, name: &str, val: Value) {
     let atom = vm.interner.intern(name);
     vm.heap.set_own_prop(obj, atom, val);
     set_prop_attrs(vm, obj, atom, false, false, false);
 }
 
-fn def_global_fn_named(vm: &mut Vm, global_obj: u32, name: &str, func: NativeFnPtr) {
+pub(crate) fn def_global_fn_named(vm: &mut Vm, global_obj: u32, name: &str, func: NativeFnPtr) {
     def_global_fn_named_len(vm, global_obj, name, 1, func);
 }
 
-fn def_global_fn_named_len(vm: &mut Vm, global_obj: u32, name: &str, arity: i32, func: NativeFnPtr) {
+pub(crate) fn def_global_fn_named_len(vm: &mut Vm, global_obj: u32, name: &str, arity: i32, func: NativeFnPtr) {
     let atom = vm.interner.intern(name);
     let f = Value::from_obj_id(alloc_builtin_fn(vm, atom, arity, func));
     vm.set_global(atom, f);
@@ -235,7 +235,7 @@ fn def_global_fn_named_len(vm: &mut Vm, global_obj: u32, name: &str, arity: i32,
     set_prop_attrs(vm, global_obj, atom, true, false, true);
 }
 
-fn def_accessor(
+pub(crate) fn def_accessor(
     vm: &mut Vm,
     proto: u32,
     name: &str,
@@ -246,7 +246,7 @@ fn def_accessor(
     def_accessor_atom(vm, proto, atom, name, getter, setter);
 }
 
-fn def_accessor_atom(
+pub(crate) fn def_accessor_atom(
     vm: &mut Vm,
     proto: u32,
     atom: Atom,
@@ -321,7 +321,7 @@ fn alloc_error_typed(vm: &mut Vm, name: &str, msg: Option<String>) -> u32 {
     oid
 }
 
-fn throw_error_kind(vm: &mut Vm, name: &str, msg: impl Into<String>) -> Value {
+pub(crate) fn throw_error_kind(vm: &mut Vm, name: &str, msg: impl Into<String>) -> Value {
     let oid = alloc_error_typed(vm, name, Some(msg.into()));
     Value::from_obj_id(oid)
 }
@@ -333,12 +333,11 @@ fn alloc_well_known_sym(vm: &mut Vm, desc: &str) -> u32 {
 }
 
 #[inline]
-fn is_callable(vm: &Vm, v: Value) -> bool {
+pub(crate) fn is_callable(vm: &Vm, v: Value) -> bool {
     v.as_obj_id().is_some_and(|oid| {
-        matches!(
-            vm.heap.objects[oid as usize].kind,
-            ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
-        )
+        let k = vm.heap.objects[oid as usize].kind;
+        matches!(k, ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn)
+            || (k == ObjKind::Proxy && crate::proxy_reflect::proxy_is_callable(vm, oid))
     })
 }
 
@@ -553,7 +552,7 @@ fn get_sym_prop_val(vm: &mut Vm, val: Value, sym_id: u32) -> Result<Value, Value
 }
 
 /// Convert a JS property key `Value` (string/number/object/Symbol) into an `Atom`.
-fn val_to_prop_key_atom(vm: &mut Vm, key: Value) -> Result<Atom, Value> {
+pub(crate) fn val_to_prop_key_atom(vm: &mut Vm, key: Value) -> Result<Atom, Value> {
     if let Some(sid) = key.as_sym_id() {
         return Ok(sym_key_atom(vm, sid));
     }
@@ -642,7 +641,7 @@ fn to_primitive_hint(vm: &mut Vm, val: Value, hint: PrimHint) -> Result<Value, V
 }
 
 /// ECMA-262 `ToPrimitive(input, hint)` (`hint_number = true` -> `"number"`, `false` -> `"string"`).
-fn to_primitive(vm: &mut Vm, val: Value, hint_number: bool) -> Result<Value, Value> {
+pub(crate) fn to_primitive(vm: &mut Vm, val: Value, hint_number: bool) -> Result<Value, Value> {
     to_primitive_hint(
         vm,
         val,
@@ -651,9 +650,16 @@ fn to_primitive(vm: &mut Vm, val: Value, hint_number: bool) -> Result<Value, Val
 }
 
 /// ECMA-262 `ToNumber(val)` with Symbol `TypeError` and `ToPrimitive` abrupt propagation.
-fn to_number_checked(vm: &mut Vm, val: Value) -> Result<f64, Value> {
+pub(crate) fn to_number_checked(vm: &mut Vm, val: Value) -> Result<f64, Value> {
     if val.is_int() {
         return Ok(val.as_int_unchecked() as f64);
+    }
+    if val.is_bigint() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot convert a BigInt value to a number",
+        ));
     }
     if let Some(f) = val.as_f64() {
         return Ok(f);
@@ -685,7 +691,7 @@ fn to_number_checked(vm: &mut Vm, val: Value) -> Result<f64, Value> {
 }
 
 /// ECMA-262 `ToString(val)` with Symbol `TypeError` and `ToPrimitive` abrupt propagation.
-fn to_string_checked(vm: &mut Vm, val: Value) -> Result<String, Value> {
+pub(crate) fn to_string_checked(vm: &mut Vm, val: Value) -> Result<String, Value> {
     if let Some(sid) = val.as_str_id() {
         return Ok(vm.heap.str_ref(sid).to_owned());
     }
@@ -705,7 +711,7 @@ fn to_string_checked(vm: &mut Vm, val: Value) -> Result<String, Value> {
 
 /// ECMA-262 `ToIntegerOrInfinity(val)`.
 #[inline]
-fn to_integer_or_infinity(vm: &mut Vm, val: Value) -> Result<f64, Value> {
+pub(crate) fn to_integer_or_infinity(vm: &mut Vm, val: Value) -> Result<f64, Value> {
     if val.is_int() {
         return Ok(val.as_int_unchecked() as f64);
     }
@@ -1871,6 +1877,29 @@ pub fn install_builtins(vm: &mut Vm) {
     def_global_fn_named(vm, global_obj, "encodeURIComponent", global_encode_uri_component);
     def_global_fn_named(vm, global_obj, "decodeURIComponent", global_decode_uri_component);
     def_global_fn_named(vm, global_obj, "structuredClone", global_structured_clone);
+
+    // Modular ES2025/2026 builtin suites
+    crate::typed_array::install_typed_array_builtins(vm);
+    crate::bigint::install_bigint_builtins(vm);
+    crate::proxy_reflect::install_proxy_reflect_weak_builtins(vm);
+}
+
+pub(crate) fn make_resolved_promise(vm: &mut Vm, value: Value) -> Value {
+    let (oid, _) = vm.heap.alloc_promise_data(crate::heap::PromiseData {
+        state: PromiseState::Fulfilled,
+        result: value,
+        reactions: Vec::new(),
+    });
+    Value::from_obj_id(oid)
+}
+
+pub(crate) fn make_rejected_promise(vm: &mut Vm, reason: Value) -> Value {
+    let (oid, _) = vm.heap.alloc_promise_data(crate::heap::PromiseData {
+        state: PromiseState::Rejected,
+        result: reason,
+        reactions: Vec::new(),
+    });
+    Value::from_obj_id(oid)
 }
 
 // ---------- Iterators ----------
@@ -1879,7 +1908,7 @@ fn iterator_self(_vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Va
     Ok(this)
 }
 
-fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Value {
+pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Value {
     let o = vm.heap.alloc_plain_obj();
     vm.heap.set_own_prop(o, atoms::VALUE, value);
     vm.heap.set_own_prop(o, atoms::DONE, Value::from_bool(done));
@@ -2448,6 +2477,8 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
         "[object String]"
     } else if this.is_sym() {
         "[object Symbol]"
+    } else if this.is_bigint() {
+        "[object BigInt]"
     } else if let Some(oid) = this.as_obj_id() {
         if let Some(prim) = unbox_primitive(vm, this) {
             if prim.is_bool() {
@@ -2475,6 +2506,41 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 ObjKind::RegExp => "[object RegExp]",
                 ObjKind::Error => "[object Error]",
                 ObjKind::Promise => "[object Promise]",
+                ObjKind::ArrayBuffer => {
+                    if vm.heap.array_buffers[obj.extra as usize].shared {
+                        "[object SharedArrayBuffer]"
+                    } else {
+                        "[object ArrayBuffer]"
+                    }
+                }
+                ObjKind::TypedArray => match vm.heap.typed_arrays[obj.extra as usize].kind {
+                    crate::heap::TypedArrayKind::Int8 => "[object Int8Array]",
+                    crate::heap::TypedArrayKind::Uint8 => "[object Uint8Array]",
+                    crate::heap::TypedArrayKind::Uint8Clamped => "[object Uint8ClampedArray]",
+                    crate::heap::TypedArrayKind::Int16 => "[object Int16Array]",
+                    crate::heap::TypedArrayKind::Uint16 => "[object Uint16Array]",
+                    crate::heap::TypedArrayKind::Int32 => "[object Int32Array]",
+                    crate::heap::TypedArrayKind::Uint32 => "[object Uint32Array]",
+                    crate::heap::TypedArrayKind::Float16 => "[object Float16Array]",
+                    crate::heap::TypedArrayKind::Float32 => "[object Float32Array]",
+                    crate::heap::TypedArrayKind::Float64 => "[object Float64Array]",
+                    crate::heap::TypedArrayKind::BigInt64 => "[object BigInt64Array]",
+                    crate::heap::TypedArrayKind::BigUint64 => "[object BigUint64Array]",
+                },
+                ObjKind::DataView => "[object DataView]",
+                ObjKind::WeakMap => "[object WeakMap]",
+                ObjKind::WeakSet => "[object WeakSet]",
+                ObjKind::WeakRef => "[object WeakRef]",
+                ObjKind::ModuleNamespace => "[object Module]",
+                ObjKind::Proxy => {
+                    if crate::proxy_reflect::proxy_is_array(vm, oid)? {
+                        "[object Array]"
+                    } else if crate::proxy_reflect::proxy_is_callable(vm, oid) {
+                        "[object Function]"
+                    } else {
+                        "[object Object]"
+                    }
+                }
                 _ => "[object Object]",
             }
         }
@@ -2551,6 +2617,32 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         return Ok(Value::from_obj_id(vm.heap.alloc_array(keys)));
     }
     if let Some(oid) = target.as_obj_id() {
+        let kind = vm.heap.objects[oid as usize].kind;
+        if kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
+            for k in own {
+                if !k.is_sym() {
+                    let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, k)?;
+                    if let Some(doid) = desc.as_obj_id() {
+                        let enum_atom = vm.interner.intern("enumerable");
+                        let e = vm
+                            .heap
+                            .get_prop_chain(doid, enum_atom)
+                            .map(|(v, _, _)| vm.is_truthy(v))
+                            .unwrap_or(false);
+                        if e {
+                            keys.push(k);
+                        }
+                    }
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(keys)));
+        }
+        if kind == ObjKind::TypedArray {
+            for s in crate::typed_array::typed_array_own_index_keys(vm, oid) {
+                keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
+            }
+        }
         let ordered = own_property_keys_ordered(vm, oid, false);
         keys.reserve(ordered.len());
         for atom in ordered {
@@ -2582,6 +2674,35 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
         return Ok(Value::from_obj_id(vm.heap.alloc_array(vals)));
     }
     if let Some(oid) = target.as_obj_id() {
+        let kind = vm.heap.objects[oid as usize].kind;
+        if kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
+            let enum_atom = vm.interner.intern("enumerable");
+            for k in own {
+                if !k.is_sym() {
+                    let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, k)?;
+                    if let Some(doid) = desc.as_obj_id() {
+                        let e = vm
+                            .heap
+                            .get_prop_chain(doid, enum_atom)
+                            .map(|(v, _, _)| vm.is_truthy(v))
+                            .unwrap_or(false);
+                        if e {
+                            vals.push(crate::proxy_reflect::proxy_get(vm, oid, k, target)?);
+                        }
+                    }
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(vals)));
+        }
+        if kind == ObjKind::TypedArray {
+            for s in crate::typed_array::typed_array_own_index_keys(vm, oid) {
+                let kv = Value::from_str_id(vm.heap.alloc_str(&s));
+                if let Some(v) = crate::typed_array::get_typed_array_elem(vm, oid, kv)? {
+                    vals.push(v);
+                }
+            }
+        }
         let ordered = own_property_keys_ordered(vm, oid, false);
         vals.reserve(ordered.len());
         for atom in ordered {
@@ -2614,6 +2735,36 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
     }
     if let Some(oid) = target.as_obj_id() {
+        let kind = vm.heap.objects[oid as usize].kind;
+        if kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
+            let enum_atom = vm.interner.intern("enumerable");
+            for k in own {
+                if !k.is_sym() {
+                    let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, k)?;
+                    if let Some(doid) = desc.as_obj_id() {
+                        let e = vm
+                            .heap
+                            .get_prop_chain(doid, enum_atom)
+                            .map(|(v, _, _)| vm.is_truthy(v))
+                            .unwrap_or(false);
+                        if e {
+                            let v = crate::proxy_reflect::proxy_get(vm, oid, k, target)?;
+                            out.push(Value::from_obj_id(vm.heap.alloc_array(vec![k, v])));
+                        }
+                    }
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+        }
+        if kind == ObjKind::TypedArray {
+            for s in crate::typed_array::typed_array_own_index_keys(vm, oid) {
+                let kv = Value::from_str_id(vm.heap.alloc_str(&s));
+                if let Some(v) = crate::typed_array::get_typed_array_elem(vm, oid, kv)? {
+                    out.push(Value::from_obj_id(vm.heap.alloc_array(vec![kv, v])));
+                }
+            }
+        }
         let ordered = own_property_keys_ordered(vm, oid, false);
         out.reserve(ordered.len());
         for atom in ordered {
@@ -2869,6 +3020,13 @@ fn object_is(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> 
 fn object_prevent_extensions(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let Some(oid) = v.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            let ok = crate::proxy_reflect::proxy_prevent_extensions(vm, oid)?;
+            if !ok {
+                return Err(throw_error_kind(vm, "TypeError", "Proxy preventExtensions returned false"));
+            }
+            return Ok(v);
+        }
         vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE;
     }
     Ok(v)
@@ -2895,6 +3053,9 @@ fn object_is_extensible(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
     let Some(oid) = v.as_obj_id() else {
         return Ok(Value::FALSE);
     };
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        return Ok(Value::from_bool(crate::proxy_reflect::proxy_is_extensible(vm, oid)?));
+    }
     Ok(Value::from_bool((vm.heap.objects[oid as usize].flags & FLAG_NON_EXTENSIBLE) == 0))
 }
 
@@ -2988,9 +3149,15 @@ fn object_get_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
     if target.is_sym() {
         return Ok(Value::from_obj_id(vm.heap.symbol_proto));
     }
+    if target.is_bigint() {
+        return Ok(Value::from_obj_id(vm.heap.bigint_proto));
+    }
     let Some(oid) = target.as_obj_id() else {
         return Ok(Value::NULL);
     };
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        return crate::proxy_reflect::proxy_get_proto(vm, oid);
+    }
     let p = vm.heap.get_proto(oid);
     if p == INVALID_OBJ {
         Ok(Value::NULL)
@@ -3009,6 +3176,13 @@ fn object_set_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
         return Err(throw_error_kind(vm, "TypeError", "Object prototype may only be an Object or null"));
     }
     if let Some(oid) = obj.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            let ok = crate::proxy_reflect::proxy_set_proto(vm, oid, proto)?;
+            if !ok {
+                return Err(throw_error_kind(vm, "TypeError", "Proxy setPrototypeOf returned false"));
+            }
+            return Ok(obj);
+        }
         let p = proto.as_obj_id().unwrap_or(INVALID_OBJ);
         if vm.heap.get_proto(oid) == p {
             return Ok(obj);
@@ -3484,7 +3658,7 @@ fn define_property_parsed(
     Ok(())
 }
 
-fn define_property_inner(vm: &mut Vm, oid: u32, atom: Atom, desc: Value) -> Result<(), Value> {
+pub(crate) fn define_property_inner(vm: &mut Vm, oid: u32, atom: Atom, desc: Value) -> Result<(), Value> {
     let parsed = to_property_descriptor(vm, desc)?;
     define_property_parsed(vm, oid, atom, parsed)
 }
@@ -3496,6 +3670,13 @@ fn object_define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<V
     let Some(oid) = obj.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Object.defineProperty called on non-object"));
     };
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, key, desc)?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", "Proxy defineProperty returned false"));
+        }
+        return Ok(obj);
+    }
     let atom = val_to_prop_key_atom(vm, key)?;
     define_property_inner(vm, oid, atom, desc)?;
     Ok(obj)
@@ -3562,7 +3743,7 @@ fn build_accessor_descriptor(
     Value::from_obj_id(d)
 }
 
-fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom: Atom) -> Value {
+pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom: Atom) -> Value {
     let ks = vm.interner.resolve(atom).to_owned();
     if let Some(sid) = target.as_str_id() {
         let s = vm.heap.str_ref(sid);
@@ -3686,6 +3867,11 @@ fn object_get_own_property_descriptor(
         return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
     }
     let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = target.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            return crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, key);
+        }
+    }
     let atom = val_to_prop_key_atom(vm, key)?;
     Ok(get_own_property_descriptor_atom(vm, target, atom))
 }
@@ -3728,6 +3914,20 @@ fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> R
     let mut keys = Vec::new();
     if let Some(oid) = target.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
+            for k in own {
+                if !k.is_sym() {
+                    keys.push(k);
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(keys)));
+        }
+        if obj.kind == ObjKind::TypedArray {
+            for s in crate::typed_array::typed_array_own_index_keys(vm, oid) {
+                keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
+            }
+        }
         let ordered = own_property_keys_ordered(vm, oid, false);
         let mut seen: rustc_hash::FxHashSet<Atom> = rustc_hash::FxHashSet::default();
         // Partition ordered keys so canonical array indices come before implicit keys (`length`, `lastIndex`, `name`)
@@ -3790,6 +3990,15 @@ fn object_get_own_property_symbols(vm: &mut Vm, _this: Value, args: &[Value]) ->
     }
     let mut syms = Vec::new();
     if let Some(oid) = target.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
+            for k in own {
+                if k.is_sym() {
+                    syms.push(k);
+                }
+            }
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(syms)));
+        }
         let ordered = own_property_keys_ordered(vm, oid, true);
         for atom in ordered {
             if let Some(sym_id) = parse_sym_key(vm.interner.resolve(atom)) {
@@ -4455,8 +4664,13 @@ fn array_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
 }
 
 fn array_is_array(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let is_arr = args.first().copied().is_some_and(|v| is_real_array(vm, v));
-    Ok(Value::from_bool(is_arr))
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = v.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            return Ok(Value::from_bool(crate::proxy_reflect::proxy_is_array(vm, oid)?));
+        }
+    }
+    Ok(Value::from_bool(is_real_array(vm, v)))
 }
 
 fn array_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -10393,6 +10607,9 @@ fn has_custom_to_json(vm: &Vm, val: Value, depth: usize) -> bool {
     if depth > 64 {
         return true;
     }
+    if val.is_bigint() {
+        return true;
+    }
     let Some(oid) = val.as_obj_id() else {
         return false;
     };
@@ -10401,7 +10618,7 @@ fn has_custom_to_json(vm: &Vm, val: Value, depth: usize) -> bool {
         return true;
     }
     match obj.kind {
-        ObjKind::Date => true,
+        ObjKind::Date | ObjKind::Proxy | ObjKind::TypedArray => true,
         ObjKind::Array => {
             if !vm.heap.array_sparse_lengths.is_empty()
                 && vm.heap.array_sparse_lengths.contains_key(&obj.extra)
@@ -10496,6 +10713,13 @@ fn stringify_with_hooks(
     }
     if val.is_undefined() || val.is_sym() {
         return Ok(false);
+    }
+    if val.is_bigint() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Do not know how to serialize a BigInt",
+        ));
     }
     if let Some(oid) = val.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];

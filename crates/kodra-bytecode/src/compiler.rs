@@ -1529,6 +1529,10 @@ impl<'a> Compiler<'a> {
                 let ci = self.cur_mut().add_const(Constant::Float(*f));
                 self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, dst, ci));
             }
+            ExprKind::BigInt(dec) => {
+                let ci = self.cur_mut().add_const(Constant::BigInt(dec.clone()));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, dst, ci));
+            }
             ExprKind::Str(s) => {
                 let ci = self.cur_mut().add_const(Constant::Str(s.clone()));
                 self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, dst, ci));
@@ -3368,6 +3372,7 @@ fn expr_uses_arguments(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::Float(_)
+        | ExprKind::BigInt(_)
         | ExprKind::Str(_)
         | ExprKind::RegExp { .. }
         | ExprKind::This
