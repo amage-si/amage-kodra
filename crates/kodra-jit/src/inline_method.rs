@@ -1,3 +1,4 @@
+use crate::intrinsics::{classify_builtin, emit_box_f64_or_int, KnownBuiltin};
 use crate::pic::{
     emit_fast_pos_mod_const, emit_is_not_f64, emit_is_not_num, emit_is_not_tag, emit_is_tag,
     emit_load_ic_given_obj, emit_load_slot, emit_unbox_obj_addr_and_shape,
@@ -10,6 +11,7 @@ use crate::{collect_block_leaders, compute_bitwise_only_regs, needs_spec_coercio
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, Block, InstBuilder, MemFlagsData, Value as ClVal};
 use cranelift_frontend::{FunctionBuilder, Variable};
+use kodra_ast::atoms;
 use kodra_bytecode::{Constant, Op};
 use kodra_vm::{Value, Vm, INLINE_SLOTS, TAG_INT};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,6 +24,15 @@ const MAX_INLINE_REGS: u16 = 16;
 // 1. Unboxed Speculative Method Inlining (for `compile_spec_loop_kernel`)
 // ============================================================================
 
+#[derive(Clone, Copy)]
+pub struct InlinedMathCall {
+    pub builtin: KnownBuiltin,
+    pub math_oid: u32,
+    pub math_shape: u32,
+    pub fn_slot: u16,
+    pub expected_fn_bits: u64,
+}
+
 pub struct InlinedSpecMethodPlan {
     pub callee_chunk_idx: usize,
     pub entry_states: Vec<Option<Vec<SpecType>>>,
@@ -31,6 +42,8 @@ pub struct InlinedSpecMethodPlan {
     pub prop_spec_kinds: Vec<SlotSpecKind>,
     pub fused_get_pcs: FxHashSet<usize>,
     pub subcalls: FxHashMap<usize, InlinedSpecMethodPlan>,
+    pub math_global_bits: FxHashMap<usize, u64>,
+    pub math_calls: FxHashMap<usize, InlinedMathCall>,
     pub bitwise_only_regs: Vec<bool>,
 }
 
@@ -95,19 +108,24 @@ pub fn analyze_inlined_spec_method(
     let mut entry_states: Vec<Option<Vec<SpecType>>> = vec![None; code_len];
     let mut out_states: Vec<Option<Vec<SpecType>>> = vec![None; code_len];
     let mut entry_is_this: Vec<Option<Vec<bool>>> = vec![None; code_len];
+    let mut entry_is_math: Vec<Option<Vec<bool>>> = vec![None; code_len];
     let mut this_prop_slots: Vec<Option<u16>> = vec![None; code_len];
     let mut prop_spec_kinds: Vec<SlotSpecKind> = vec![SlotSpecKind::Any; code_len];
     let mut fused_get_pcs: FxHashSet<usize> = FxHashSet::default();
     let mut subcalls: FxHashMap<usize, InlinedSpecMethodPlan> = FxHashMap::default();
+    let mut math_global_bits: FxHashMap<usize, u64> = FxHashMap::default();
+    let mut math_calls: FxHashMap<usize, InlinedMathCall> = FxHashMap::default();
 
     let mut init_s = vec![SpecType::Uninit; max_regs];
     let mut init_this = vec![false; max_regs];
+    let init_math = vec![false; max_regs];
     for i in 0..(chunk.param_count as usize) {
         init_s[i] = arg_types.get(i).copied().unwrap_or(SpecType::Dyn);
         init_this[i] = false;
     }
     entry_states[0] = Some(init_s);
     entry_is_this[0] = Some(init_this);
+    entry_is_math[0] = Some(init_math);
 
     let mut ret_type: Option<SpecType> = None;
 
@@ -125,9 +143,11 @@ pub fn analyze_inlined_spec_method(
 
     // Single topological forward pass (all jumps strictly forward `tgt > pc`!)
     for pc in 0..code_len {
-        let (Some(mut state), Some(mut is_this)) =
-            (entry_states[pc].clone(), entry_is_this[pc].clone())
-        else {
+        let (Some(mut state), Some(mut is_this), Some(mut is_math)) = (
+            entry_states[pc].clone(),
+            entry_is_this[pc].clone(),
+            entry_is_math[pc].clone(),
+        ) else {
             continue;
         };
         let ins = chunk.code[pc];
@@ -159,20 +179,73 @@ pub fn analyze_inlined_spec_method(
                             merge_spec_dag_state(
                                 &mut entry_states[next_pc],
                                 &mut entry_is_this[next_pc],
+                                &mut entry_is_math[next_pc],
                                 &state,
                                 &is_this,
+                                &is_math,
                             );
                         }
                         continue;
+                    }
+                }
+            } else if is_math[info.recv_reg as usize] {
+                let ic = chunk.prop_ics[info.ic_idx];
+                if let Some(math_oid) = vm.get_global(atoms::MATH).and_then(Value::as_obj_id) {
+                    let math_shape = vm.heap.objects[math_oid as usize].shape;
+                    if let Some(slot) = vm.heap.shapes.get(math_shape).lookup(ic.atom) {
+                        let fn_val = vm.heap.get_slot(math_oid, slot);
+                        if matches!(
+                            classify_builtin(vm, fn_val),
+                            Some(
+                                KnownBuiltin::MathFloor
+                                    | KnownBuiltin::MathCeil
+                                    | KnownBuiltin::MathTrunc
+                                    | KnownBuiltin::MathAbs
+                                    | KnownBuiltin::MathSqrt
+                                    | KnownBuiltin::MathImul
+                            )
+                        ) {
+                            fused_get_pcs.insert(pc);
+                            out_states[pc] = Some(state.clone());
+                            if pc + 1 < code_len {
+                                push_fwd(pc + 1)?;
+                            }
+                            for next_pc in succs.iter().take(succ_n).flatten().copied() {
+                                merge_spec_dag_state(
+                                    &mut entry_states[next_pc],
+                                    &mut entry_is_this[next_pc],
+                                    &mut entry_is_math[next_pc],
+                                    &state,
+                                    &is_this,
+                                    &is_math,
+                                );
+                            }
+                            continue;
+                        }
                     }
                 }
             }
         }
 
         match ins.op {
+            Op::GetGlobal => {
+                if kodra_ast::Atom(ins.get_u32()) != atoms::MATH {
+                    return None;
+                }
+                let math_val = vm.get_global(atoms::MATH)?;
+                math_val.as_obj_id()?;
+                math_global_bits.insert(pc, math_val.bits());
+                state[ins.dst as usize] = SpecType::Dyn;
+                is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = true;
+                if pc + 1 < code_len {
+                    push_fwd(pc + 1)?;
+                }
+            }
             Op::LoadInt => {
                 state[ins.dst as usize] = SpecType::Int;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -183,6 +256,7 @@ pub fn analyze_inlined_spec_method(
                     Constant::Float(_) => {
                         state[ins.dst as usize] = SpecType::Float;
                         is_this[ins.dst as usize] = false;
+                        is_math[ins.dst as usize] = false;
                     }
                     _ => return None,
                 }
@@ -193,6 +267,7 @@ pub fn analyze_inlined_spec_method(
             Op::LoadUndefined | Op::LoadNull | Op::LoadBool => {
                 state[ins.dst as usize] = SpecType::Dyn;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -200,6 +275,7 @@ pub fn analyze_inlined_spec_method(
             Op::LoadThis => {
                 state[ins.dst as usize] = SpecType::Dyn;
                 is_this[ins.dst as usize] = true;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -208,6 +284,7 @@ pub fn analyze_inlined_spec_method(
                 let t = req_init(&state, ins.a)?;
                 state[ins.dst as usize] = t;
                 is_this[ins.dst as usize] = is_this[ins.a as usize];
+                is_math[ins.dst as usize] = is_math[ins.a as usize];
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -239,37 +316,92 @@ pub fn analyze_inlined_spec_method(
                     _ => SpecType::Dyn,
                 };
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
             }
             Op::CallThis => {
                 let info = fused.by_call.get(&pc)?;
-                if !fused_get_pcs.contains(&info.get_pc) || !is_this[info.recv_reg as usize] {
+                if !fused_get_pcs.contains(&info.get_pc) {
                     return None;
                 }
                 let ic = chunk.prop_ics[info.ic_idx];
-                let (_, _, fn_val) = resolve_proto_prop_for_shape(vm, known_this_shape, ic.atom)?;
-                let sub_chunk_idx = extract_upvalue_free_closure_chunk(vm, fn_val)?;
                 let argc = ins.flags as usize;
                 let arg_base = ins.b as usize + 1;
-                let mut sub_arg_types = Vec::with_capacity(argc);
-                for i in 0..argc {
-                    sub_arg_types.push(req_init(&state, (arg_base + i) as u16)?);
-                }
-                let sub_plan = analyze_inlined_spec_method(
-                    vm,
-                    sub_chunk_idx,
-                    known_this_shape,
-                    &sub_arg_types,
-                    depth + 1,
-                    &next_active,
-                )?;
-                state[ins.dst as usize] = sub_plan.ret_type;
-                is_this[ins.dst as usize] = false;
-                subcalls.insert(pc, sub_plan);
-                if pc + 1 < code_len {
-                    push_fwd(pc + 1)?;
+                if is_math[info.recv_reg as usize] {
+                    let math_oid = vm.get_global(atoms::MATH)?.as_obj_id()?;
+                    let math_shape = vm.heap.objects[math_oid as usize].shape;
+                    let fn_slot = vm.heap.shapes.get(math_shape).lookup(ic.atom)?;
+                    let fn_val = vm.heap.get_slot(math_oid, fn_slot);
+                    let builtin = classify_builtin(vm, fn_val)?;
+                    match builtin {
+                        KnownBuiltin::MathFloor
+                        | KnownBuiltin::MathCeil
+                        | KnownBuiltin::MathTrunc
+                        | KnownBuiltin::MathAbs
+                        | KnownBuiltin::MathSqrt => {
+                            if argc != 1 {
+                                return None;
+                            }
+                            req_init(&state, arg_base as u16)?;
+                            state[ins.dst as usize] = SpecType::Float;
+                        }
+                        KnownBuiltin::MathImul => {
+                            if argc != 2 {
+                                return None;
+                            }
+                            let t0 = req_init(&state, arg_base as u16)?;
+                            let t1 = req_init(&state, (arg_base + 1) as u16)?;
+                            if !matches!(t0, SpecType::Int | SpecType::Dyn)
+                                || !matches!(t1, SpecType::Int | SpecType::Dyn)
+                            {
+                                return None;
+                            }
+                            state[ins.dst as usize] = SpecType::Int;
+                        }
+                        _ => return None,
+                    }
+                    is_this[ins.dst as usize] = false;
+                    is_math[ins.dst as usize] = false;
+                    math_calls.insert(
+                        pc,
+                        InlinedMathCall {
+                            builtin,
+                            math_oid,
+                            math_shape,
+                            fn_slot,
+                            expected_fn_bits: fn_val.bits(),
+                        },
+                    );
+                    if pc + 1 < code_len {
+                        push_fwd(pc + 1)?;
+                    }
+                } else if is_this[info.recv_reg as usize] {
+                    let (_, _, fn_val) =
+                        resolve_proto_prop_for_shape(vm, known_this_shape, ic.atom)?;
+                    let sub_chunk_idx = extract_upvalue_free_closure_chunk(vm, fn_val)?;
+                    let mut sub_arg_types = Vec::with_capacity(argc);
+                    for i in 0..argc {
+                        sub_arg_types.push(req_init(&state, (arg_base + i) as u16)?);
+                    }
+                    let sub_plan = analyze_inlined_spec_method(
+                        vm,
+                        sub_chunk_idx,
+                        known_this_shape,
+                        &sub_arg_types,
+                        depth + 1,
+                        &next_active,
+                    )?;
+                    state[ins.dst as usize] = sub_plan.ret_type;
+                    is_this[ins.dst as usize] = false;
+                    is_math[ins.dst as usize] = false;
+                    subcalls.insert(pc, sub_plan);
+                    if pc + 1 < code_len {
+                        push_fwd(pc + 1)?;
+                    }
+                } else {
+                    return None;
                 }
             }
             Op::Add | Op::Sub | Op::Mul => {
@@ -281,6 +413,7 @@ pub fn analyze_inlined_spec_method(
                     SpecType::Float
                 };
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -290,6 +423,7 @@ pub fn analyze_inlined_spec_method(
                 req_init(&state, ins.b)?;
                 state[ins.dst as usize] = SpecType::Float;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -304,6 +438,7 @@ pub fn analyze_inlined_spec_method(
                 }
                 state[ins.dst as usize] = SpecType::Int;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -316,6 +451,7 @@ pub fn analyze_inlined_spec_method(
                     SpecType::Float
                 };
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -328,6 +464,7 @@ pub fn analyze_inlined_spec_method(
                     SpecType::Float
                 };
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -336,6 +473,7 @@ pub fn analyze_inlined_spec_method(
                 req_init(&state, ins.a)?;
                 state[ins.dst as usize] = SpecType::Float;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -350,6 +488,7 @@ pub fn analyze_inlined_spec_method(
                 }
                 state[ins.dst as usize] = SpecType::Int;
                 is_this[ins.dst as usize] = false;
+                is_math[ins.dst as usize] = false;
                 if pc + 1 < code_len {
                     push_fwd(pc + 1)?;
                 }
@@ -389,8 +528,10 @@ pub fn analyze_inlined_spec_method(
             merge_spec_dag_state(
                 &mut entry_states[next_pc],
                 &mut entry_is_this[next_pc],
+                &mut entry_is_math[next_pc],
                 &state,
                 &is_this,
+                &is_math,
             );
         }
     }
@@ -409,6 +550,8 @@ pub fn analyze_inlined_spec_method(
         prop_spec_kinds,
         fused_get_pcs,
         subcalls,
+        math_global_bits,
+        math_calls,
         bitwise_only_regs: compute_bitwise_only_regs(chunk),
     })
 }
@@ -416,8 +559,10 @@ pub fn analyze_inlined_spec_method(
 fn merge_spec_dag_state(
     dst_s: &mut Option<Vec<SpecType>>,
     dst_this: &mut Option<Vec<bool>>,
+    dst_math: &mut Option<Vec<bool>>,
     src_s: &[SpecType],
     src_this: &[bool],
+    src_math: &[bool],
 ) {
     match dst_s {
         None => *dst_s = Some(src_s.to_vec()),
@@ -432,6 +577,14 @@ fn merge_spec_dag_state(
         Some(existing) => {
             for r in 0..existing.len() {
                 existing[r] = existing[r] && src_this[r];
+            }
+        }
+    }
+    match dst_math {
+        None => *dst_math = Some(src_math.to_vec()),
+        Some(existing) => {
+            for r in 0..existing.len() {
+                existing[r] = existing[r] && src_math[r];
             }
         }
     }
@@ -548,6 +701,7 @@ pub fn emit_inlined_spec_method(
     ptr_ty: types::Type,
     mem_trusted: MemFlagsData,
     mem_plain: MemFlagsData,
+    vm_ptr: ClVal,
     objs_ptr: ClVal,
     ov_hdrs_ptr: ClVal,
     bail_block: Block,
@@ -766,6 +920,28 @@ pub fn emit_inlined_spec_method(
         }
 
         match ins.op {
+            Op::GetGlobal => {
+                let exp_bits = plan.math_global_bits[&pc];
+                let atom_id = ins.get_u32();
+                let g_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 40);
+                let idx_c = b.ins().iconst(ptr_ty, atom_id as i64);
+                let in_b = b.ins().icmp(IntCC::UnsignedLessThan, idx_c, g_len);
+                let load_g = b.create_block();
+                b.ins().brif(in_b, load_g, &[], bail_block, &[]);
+                b.switch_to_block(load_g);
+                let g_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 24);
+                let g_val = b
+                    .ins()
+                    .load(types::I64, mem_trusted, g_ptr, (atom_id as i32) * 8);
+                let exp_c = b.ins().iconst(types::I64, exp_bits as i64);
+                let mismatch = b.ins().icmp(IntCC::NotEqual, g_val, exp_c);
+                record_deferred_bail(b, deferred_bail, mismatch);
+                if let Some(dv) = dyn_vars[ins.dst as usize] {
+                    b.def_var(dv, g_val);
+                }
+                reg_this_slot[ins.dst as usize] = None;
+                const_i32[ins.dst as usize] = None;
+            }
             Op::LoadInt => {
                 let imm = ins.get_i32();
                 let c = b.ins().iconst(types::I32, imm as i64);
@@ -956,45 +1132,110 @@ pub fn emit_inlined_spec_method(
                 const_i32[dst] = None;
             }
             Op::CallThis => {
-                let sub_plan = &plan.subcalls[&pc];
-                let argc = ins.flags as usize;
-                let arg_base = ins.b as usize + 1;
-                let mut sub_args = Vec::with_capacity(argc);
-                for i in 0..argc {
-                    let r = arg_base + i;
-                    let ty = in_s[r];
-                    let v = match ty {
-                        SpecType::Int => b.use_var(i32_vars[r].unwrap()),
-                        SpecType::Float => b.use_var(f64_vars[r].unwrap()),
-                        SpecType::Dyn => b.use_var(dyn_vars[r].unwrap()),
+                if let Some(&mc) = plan.math_calls.get(&pc) {
+                    let math_off = b.ins().iconst(ptr_ty, (mc.math_oid as i64) << 6);
+                    let math_addr = b.ins().iadd(objs_ptr, math_off);
+                    let cur_shape = b.ins().load(types::I32, mem_trusted, math_addr, 0);
+                    let shape_bad =
+                        b.ins()
+                            .icmp_imm_s(IntCC::NotEqual, cur_shape, mc.math_shape as i64);
+                    record_deferred_bail(b, deferred_bail, shape_bad);
+                    flush_deferred_bail(b, deferred_bail, bail_block);
+                    let cur_fn = emit_load_slot(
+                        b,
+                        ptr_ty,
+                        mem_trusted,
+                        math_addr,
+                        ov_hdrs_ptr,
+                        mc.fn_slot,
+                        bail_block,
+                    );
+                    let exp_fn = b.ins().iconst(types::I64, mc.expected_fn_bits as i64);
+                    let fn_bad = b.ins().icmp(IntCC::NotEqual, cur_fn, exp_fn);
+                    record_deferred_bail(b, deferred_bail, fn_bad);
+
+                    let arg_base = ins.b as usize + 1;
+                    match mc.builtin {
+                        KnownBuiltin::MathFloor
+                        | KnownBuiltin::MathCeil
+                        | KnownBuiltin::MathTrunc
+                        | KnownBuiltin::MathAbs
+                        | KnownBuiltin::MathSqrt => {
+                            let fv = emit_spec_as_f64(
+                                b,
+                                arg_base,
+                                in_s[arg_base],
+                                &reg_this_slot,
+                                deferred_bail,
+                            );
+                            let rf = match mc.builtin {
+                                KnownBuiltin::MathFloor => b.ins().floor(fv),
+                                KnownBuiltin::MathCeil => b.ins().ceil(fv),
+                                KnownBuiltin::MathTrunc => b.ins().trunc(fv),
+                                KnownBuiltin::MathAbs => b.ins().fabs(fv),
+                                KnownBuiltin::MathSqrt => b.ins().sqrt(fv),
+                                _ => unreachable!(),
+                            };
+                            b.def_var(f64_vars[ins.dst as usize].unwrap(), rf);
+                        }
+                        KnownBuiltin::MathImul => {
+                            let a0 =
+                                emit_spec_as_i32(b, arg_base, in_s[arg_base], deferred_bail);
+                            let a1 = emit_spec_as_i32(
+                                b,
+                                arg_base + 1,
+                                in_s[arg_base + 1],
+                                deferred_bail,
+                            );
+                            let prod = b.ins().imul(a0, a1);
+                            b.def_var(i32_vars[ins.dst as usize].unwrap(), prod);
+                        }
+                        _ => unreachable!(),
+                    }
+                    reg_this_slot[ins.dst as usize] = None;
+                    const_i32[ins.dst as usize] = None;
+                } else {
+                    let sub_plan = &plan.subcalls[&pc];
+                    let argc = ins.flags as usize;
+                    let arg_base = ins.b as usize + 1;
+                    let mut sub_args = Vec::with_capacity(argc);
+                    for i in 0..argc {
+                        let r = arg_base + i;
+                        let ty = in_s[r];
+                        let v = match ty {
+                            SpecType::Int => b.use_var(i32_vars[r].unwrap()),
+                            SpecType::Float => b.use_var(f64_vars[r].unwrap()),
+                            SpecType::Dyn => b.use_var(dyn_vars[r].unwrap()),
+                            SpecType::Uninit => unreachable!(),
+                        };
+                        sub_args.push((ty, v));
+                    }
+                    let res = emit_inlined_spec_method(
+                        b,
+                        vm,
+                        ptr_ty,
+                        mem_trusted,
+                        mem_plain,
+                        vm_ptr,
+                        objs_ptr,
+                        ov_hdrs_ptr,
+                        bail_block,
+                        deferred_bail,
+                        this_val,
+                        this_obj_addr,
+                        this_facts,
+                        &sub_args,
+                        sub_plan,
+                    );
+                    match sub_plan.ret_type {
+                        SpecType::Int => b.def_var(i32_vars[ins.dst as usize].unwrap(), res),
+                        SpecType::Float => b.def_var(f64_vars[ins.dst as usize].unwrap(), res),
+                        SpecType::Dyn => b.def_var(dyn_vars[ins.dst as usize].unwrap(), res),
                         SpecType::Uninit => unreachable!(),
-                    };
-                    sub_args.push((ty, v));
+                    }
+                    reg_this_slot[ins.dst as usize] = None;
+                    const_i32[ins.dst as usize] = None;
                 }
-                let res = emit_inlined_spec_method(
-                    b,
-                    vm,
-                    ptr_ty,
-                    mem_trusted,
-                    mem_plain,
-                    objs_ptr,
-                    ov_hdrs_ptr,
-                    bail_block,
-                    deferred_bail,
-                    this_val,
-                    this_obj_addr,
-                    this_facts,
-                    &sub_args,
-                    sub_plan,
-                );
-                match sub_plan.ret_type {
-                    SpecType::Int => b.def_var(i32_vars[ins.dst as usize].unwrap(), res),
-                    SpecType::Float => b.def_var(f64_vars[ins.dst as usize].unwrap(), res),
-                    SpecType::Dyn => b.def_var(dyn_vars[ins.dst as usize].unwrap(), res),
-                    SpecType::Uninit => unreachable!(),
-                }
-                reg_this_slot[ins.dst as usize] = None;
-                const_i32[ins.dst as usize] = None;
             }
             Op::Add | Op::Sub | Op::Mul => {
                 let ta = in_s[ins.a as usize];
@@ -1414,6 +1655,7 @@ pub fn emit_inlined_boxed_method(
     ptr_ty: types::Type,
     mem_trusted: MemFlagsData,
     mem_plain: MemFlagsData,
+    vm_ptr: ClVal,
     objs_ptr: ClVal,
     ov_hdrs_ptr: ClVal,
     slow_call_blk: Block,
@@ -1431,6 +1673,7 @@ pub fn emit_inlined_boxed_method(
         ptr_ty,
         mem_trusted,
         mem_plain,
+        vm_ptr,
         objs_ptr,
         ov_hdrs_ptr,
         slow_call_blk,
@@ -1441,5 +1684,9 @@ pub fn emit_inlined_boxed_method(
         &typed_args,
         plan,
     );
-    emit_coerce_clval(b, plan.ret_type, SpecType::Dyn, res, mem_plain)
+    if plan.ret_type == SpecType::Float && !plan.math_calls.is_empty() {
+        emit_box_f64_or_int(b, res, mem_plain)
+    } else {
+        emit_coerce_clval(b, plan.ret_type, SpecType::Dyn, res, mem_plain)
+    }
 }
