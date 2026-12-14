@@ -8,7 +8,8 @@ pub mod vm;
 
 pub use gc::{GcStats, INITIAL_GC_THRESHOLD};
 pub use heap::{
-    ArrayHeader, Heap, JsObject, ObjKind, FLAG_GC_FREE, FLAG_GC_MARK, FLAG_IS_PROTO, INLINE_SLOTS,
+    ArrayHeader, Heap, JsObject, ObjKind, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK,
+    FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN,
 };
 pub use shape::{Shape, ShapeId, ShapeTable};
 pub use value::{format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR};

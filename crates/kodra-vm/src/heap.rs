@@ -12,6 +12,17 @@ pub const FLAG_IS_PROTO: u8 = 1 << 0;
 pub const FLAG_GC_MARK: u8 = 1 << 1;
 /// `JsObject.flags` bit 2: slot is currently on the GC free list.
 pub const FLAG_GC_FREE: u8 = 1 << 2;
+/// `JsObject.flags` bit 3: object is non-extensible (`Object.preventExtensions`).
+pub const FLAG_NON_EXTENSIBLE: u8 = 1 << 3;
+/// `JsObject.flags` bit 4: object is sealed (`Object.seal`).
+pub const FLAG_SEALED: u8 = 1 << 4;
+/// `JsObject.flags` bit 5: object is frozen (`Object.freeze`).
+pub const FLAG_FROZEN: u8 = 1 << 5;
+/// `JsObject.flags` bit 6: object is a function `arguments` object (iterable fallback when `Symbol.iterator` is absent).
+pub const FLAG_ARGUMENTS: u8 = 1 << 6;
+/// Maximum dense backing `Vec<Value>` length (~32 MB). Indices `>= MAX_DENSE_ARRAY_LEN`
+/// (up to `u32::MAX - 1`) are stored sparsely as own properties + `array_sparse_lengths`.
+pub const MAX_DENSE_ARRAY_LEN: usize = 4_194_304;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +200,8 @@ pub struct Heap {
     pub str_intern: FxHashMap<Box<str>, u32>,
     pub arrays: Vec<Vec<Value>>,
     pub array_headers: Vec<ArrayHeader>,
+    /// Logical `(length, oid)` overrides for sparse arrays whose length exceeds their dense backing `Vec`.
+    pub array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
     pub closures: Vec<ClosureData>,
     pub upvalues: Vec<UpvalueState>,
     pub native_fns: Vec<NativeFnData>,
@@ -284,6 +297,7 @@ impl Heap {
             str_intern: FxHashMap::with_capacity_and_hasher(2048, Default::default()),
             arrays: Vec::with_capacity(1024),
             array_headers: Vec::with_capacity(1024),
+            array_sparse_lengths: FxHashMap::default(),
             closures: Vec::with_capacity(256),
             upvalues: Vec::with_capacity(256),
             native_fns: Vec::with_capacity(256),
@@ -497,6 +511,9 @@ impl Heap {
             let idx = id as usize;
             self.arrays[idx] = elems;
             self.array_headers[idx] = hdr;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
             id
         } else {
             let id = self.arrays.len() as u32;
@@ -505,6 +522,27 @@ impl Heap {
             id
         };
         self.alloc_obj(self.array_root_shape, ObjKind::Array, arr_id)
+    }
+
+    #[inline]
+    pub fn array_len_u32(&self, arr_id: usize) -> u32 {
+        let dense = self.arrays[arr_id].len() as u32;
+        if !self.array_sparse_lengths.is_empty() {
+            if let Some(&(sparse_len, _)) = self.array_sparse_lengths.get(&(arr_id as u32)) {
+                return sparse_len.max(dense);
+            }
+        }
+        dense
+    }
+
+    #[inline]
+    pub fn array_len_value(&self, arr_id: usize) -> Value {
+        let len = self.array_len_u32(arr_id);
+        if len <= i32::MAX as u32 {
+            Value::from_int(len as i32)
+        } else {
+            Value::from_f64(len as f64)
+        }
     }
 
     #[inline]
@@ -664,7 +702,12 @@ impl Heap {
             self.iters.push(data);
             id
         };
-        self.alloc_obj(self.plain_root_shape, ObjKind::Iterator, iid)
+        let shape = if self.iterator_proto != INVALID_OBJ && self.iterator_root_shape != 0 {
+            self.iterator_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::Iterator, iid)
     }
 
     #[inline]
@@ -683,7 +726,18 @@ impl Heap {
             self.errors.push(data);
             id
         };
-        let obj = self.alloc_obj(self.error_root_shape, ObjKind::Error, eid);
+        let shape = match name {
+            "TypeError" if self.type_error_proto != INVALID_OBJ => self.type_error_root_shape,
+            "ReferenceError" if self.reference_error_proto != INVALID_OBJ => {
+                self.reference_error_root_shape
+            }
+            "RangeError" if self.range_error_proto != INVALID_OBJ => self.range_error_root_shape,
+            "SyntaxError" if self.syntax_error_proto != INVALID_OBJ => self.syntax_error_root_shape,
+            "URIError" if self.uri_error_proto != INVALID_OBJ => self.uri_error_root_shape,
+            "EvalError" if self.eval_error_proto != INVALID_OBJ => self.eval_error_root_shape,
+            _ => self.error_root_shape,
+        };
+        let obj = self.alloc_obj(shape, ObjKind::Error, eid);
         let name_val = Value::from_str_id(self.alloc_str(name));
         let msg_val = Value::from_str_id(self.alloc_str(&msg_for_prop));
         self.set_own_prop(obj, kodra_ast::atoms::NAME, name_val);
@@ -756,6 +810,9 @@ impl Heap {
 
     pub fn delete_own_prop(&mut self, obj_id: u32, key: Atom) -> bool {
         let old_shape = self.objects[obj_id as usize].shape;
+        if (self.objects[obj_id as usize].flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
+            return self.shapes.get(old_shape).lookup(key).is_none();
+        }
         let (new_shape, removed) = self.shapes.without_key(old_shape, key);
         let Some(rem_slot) = removed else {
             return true;

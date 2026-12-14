@@ -391,6 +391,7 @@ impl Vm {
             self.heap.boolean_proto,
             self.heap.symbol_proto,
             self.global_obj,
+            self.arguments_iter_fn,
         ] {
             if proto != INVALID_OBJ {
                 ms.mark_obj(&mut self.heap, proto);
@@ -440,6 +441,20 @@ impl Vm {
         }
         if self.pending_exception_bits != 0 {
             ms.mark_value(&mut self.heap, Value::from_bits(self.pending_exception_bits));
+        }
+
+        // Initial built-in `[Symbol.iterator]` snapshots used for fast-path override checks
+        for v in [
+            self.orig_array_iter,
+            self.orig_string_iter,
+            self.orig_map_iter,
+            self.orig_set_iter,
+            self.orig_iter_proto_iter,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ms.mark_value(&mut self.heap, v);
         }
 
         // Queued microtasks and currently executing microtask target promises
@@ -559,6 +574,9 @@ impl Vm {
                     ptr: std::ptr::null_mut(),
                     len: 0,
                 };
+                if !self.heap.array_sparse_lengths.is_empty() {
+                    self.heap.array_sparse_lengths.remove(&(i as u32));
+                }
                 self.heap.free_arrays.push(i as u32);
                 freed_arrays += 1;
             }
