@@ -2,15 +2,22 @@ use crate::heap::{Heap, ObjKind, INLINE_SLOTS};
 use crate::shape::ShapeId;
 use crate::value::Value;
 use kodra_ast::{Atom, Interner};
+use std::mem::MaybeUninit;
 
 const INVALID_ATOM: Atom = Atom(u32::MAX);
 const INVALID_STR: u32 = u32::MAX;
 const KEY_CACHE_SIZE: usize = 64;
-const STR_CACHE_SIZE: usize = 64;
+const SHORT4_CACHE_SIZE: usize = 32;
+const STR_CACHE_SMALL: usize = 64;
+const STR_CACHE_MEDIUM: usize = 256;
+const STR_CACHE_LARGE: usize = 4096;
 const TEMPLATE_MAX_PROPS: usize = 16;
 const TEMPLATE_MAX_DEPTH: usize = 4;
+const ARR_HINT_MAX_DEPTH: usize = 8;
 const MAX_PARSE_DEPTH: usize = 512;
 const MAX_STRINGIFY_DEPTH: usize = 256;
+const MAX_STRINGIFY_CAP: usize = 4 << 20;
+const STRINGIFY_KEY_CACHE_SIZE: usize = 64;
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
@@ -46,23 +53,40 @@ fn swar_special_mask(w: u64) -> u64 {
 }
 
 /// Find the index of the first byte in `bytes` that is `< 0x20`, `b'"'`, or `b'\\'`,
-/// or `bytes.len()` if the entire slice is clean. Uses 32-byte unrolled SWAR scanning.
-#[inline]
+/// or `bytes.len()` if the entire slice is clean.
+/// Checks the first 8 bytes immediately (fast path for short keys/values) before 32-byte unrolled SWAR.
+#[inline(always)]
 fn find_first_special(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let mut i = 0usize;
+    if len >= 8 {
+        let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let m0 = swar_special_mask(w0);
+        if m0 != 0 {
+            return (m0.trailing_zeros() >> 3) as usize;
+        }
+        i = 8;
+    }
     while i + 32 <= len {
         let w0 = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let m0 = swar_special_mask(w0);
+        if m0 != 0 {
+            return i + (m0.trailing_zeros() >> 3) as usize;
+        }
         let w1 = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+        let m1 = swar_special_mask(w1);
+        if m1 != 0 {
+            return i + 8 + (m1.trailing_zeros() >> 3) as usize;
+        }
         let w2 = u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap());
+        let m2 = swar_special_mask(w2);
+        if m2 != 0 {
+            return i + 16 + (m2.trailing_zeros() >> 3) as usize;
+        }
         let w3 = u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap());
-        if (swar_special_mask(w0)
-            | swar_special_mask(w1)
-            | swar_special_mask(w2)
-            | swar_special_mask(w3))
-            != 0
-        {
-            break;
+        let m3 = swar_special_mask(w3);
+        if m3 != 0 {
+            return i + 24 + (m3.trailing_zeros() >> 3) as usize;
         }
         i += 32;
     }
@@ -84,18 +108,20 @@ fn find_first_special(bytes: &[u8]) -> usize {
     len
 }
 
-/// Fast O(1) hash mapping a byte slice into `0..64`.
+/// Fast O(1) 64-bit hash for short/medium byte slices.
 #[inline(always)]
-fn hash_bytes_64(b: &[u8]) -> usize {
+fn hash_bytes_u64(b: &[u8]) -> u64 {
     let len = b.len();
     let mut h = (len as u64).wrapping_mul(0x517cc1b727220a95);
     if len >= 8 {
         let first = u64::from_ne_bytes(b[0..8].try_into().unwrap());
-        let mid_start = (len >> 1) - 4;
-        let mid = u64::from_ne_bytes(b[mid_start..mid_start + 8].try_into().unwrap());
         let last = u64::from_ne_bytes(b[len - 8..len].try_into().unwrap());
         h = (h ^ first).wrapping_mul(0x517cc1b727220a95);
-        h = (h ^ mid).wrapping_mul(0x517cc1b727220a95);
+        if len > 16 {
+            let mid_start = (len >> 1) - 4;
+            let mid = u64::from_ne_bytes(b[mid_start..mid_start + 8].try_into().unwrap());
+            h = (h ^ mid).wrapping_mul(0x517cc1b727220a95);
+        }
         h ^= last;
     } else if len >= 4 {
         let first = u32::from_ne_bytes(b[0..4].try_into().unwrap()) as u64;
@@ -105,14 +131,64 @@ fn hash_bytes_64(b: &[u8]) -> usize {
         let v = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
         h ^= v;
     }
-    ((h ^ (h >> 32)).wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize
+    (h ^ (h >> 32)).wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-/// Cached shape + unescaped raw key sequence for speculative homogeneous object parsing.
+#[inline(always)]
+fn hash_bytes_64(b: &[u8]) -> usize {
+    (hash_bytes_u64(b) >> 58) as usize
+}
+
+/// Compact 12-byte string deduplication slot referencing the input buffer directly.
+#[derive(Clone, Copy)]
+struct StrCacheEntry {
+    start: u32,
+    len: u32,
+    id: u32,
+}
+
+impl StrCacheEntry {
+    const EMPTY: Self = Self {
+        start: 0,
+        len: 0,
+        id: INVALID_STR,
+    };
+}
+
+enum StrCache {
+    Small([StrCacheEntry; STR_CACHE_SMALL]),
+    Medium([StrCacheEntry; STR_CACHE_MEDIUM]),
+    Large(Vec<StrCacheEntry>),
+}
+
+impl StrCache {
+    #[inline]
+    fn for_input_len(len: usize) -> Self {
+        if len < 4096 {
+            Self::Small([StrCacheEntry::EMPTY; STR_CACHE_SMALL])
+        } else if len < 65536 {
+            Self::Medium([StrCacheEntry::EMPTY; STR_CACHE_MEDIUM])
+        } else {
+            Self::Large(vec![StrCacheEntry::EMPTY; STR_CACHE_LARGE])
+        }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [StrCacheEntry] {
+        match self {
+            Self::Small(a) => a,
+            Self::Medium(a) => a,
+            Self::Large(v) => v,
+        }
+    }
+}
+
+/// Cached shape + unescaped raw key sequence (and compact `"key":` bytes) for speculative homogeneous object parsing.
 #[derive(Clone, Copy)]
 struct ObjTemplate<'a> {
     len: usize,
     keys: [&'a [u8]; TEMPLATE_MAX_PROPS],
+    key_colons: [&'a [u8]; TEMPLATE_MAX_PROPS],
     shapes_after: [ShapeId; TEMPLATE_MAX_PROPS],
 }
 
@@ -120,6 +196,7 @@ impl<'a> ObjTemplate<'a> {
     const EMPTY: Self = Self {
         len: 0,
         keys: [&[]; TEMPLATE_MAX_PROPS],
+        key_colons: [&[]; TEMPLATE_MAX_PROPS],
         shapes_after: [0; TEMPLATE_MAX_PROPS],
     };
 }
@@ -133,8 +210,11 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         heap,
         interner,
         key_cache: [("", INVALID_ATOM); KEY_CACHE_SIZE],
-        str_cache: [("", INVALID_STR); STR_CACHE_SIZE],
+        short4_cache: [(0u64, INVALID_STR); SHORT4_CACHE_SIZE],
+        str_cache: StrCache::for_input_len(src.len()),
         templates: [ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH],
+        arr_len_hints: [0; ARR_HINT_MAX_DEPTH],
+        escaped_buf: Vec::new(),
     };
     p.skip_ws();
     let val = p.parse_value(0, 0)?;
@@ -152,13 +232,16 @@ struct JsonParser<'a> {
     heap: &'a mut Heap,
     interner: &'a mut Interner,
     key_cache: [(&'a str, Atom); KEY_CACHE_SIZE],
-    str_cache: [(&'a str, u32); STR_CACHE_SIZE],
+    short4_cache: [(u64, u32); SHORT4_CACHE_SIZE],
+    str_cache: StrCache,
     templates: [ObjTemplate<'a>; TEMPLATE_MAX_DEPTH],
+    arr_len_hints: [usize; ARR_HINT_MAX_DEPTH],
+    escaped_buf: Vec<u8>,
 }
 
 #[inline(always)]
 fn push_obj_val(
-    inline_vals: &mut [Value; TEMPLATE_MAX_PROPS],
+    inline_vals: &mut [MaybeUninit<Value>; TEMPLATE_MAX_PROPS],
     overflow_vals: &mut Option<Vec<Value>>,
     count: &mut usize,
     val: Value,
@@ -166,10 +249,14 @@ fn push_obj_val(
     if let Some(ov) = overflow_vals {
         ov.push(val);
     } else if *count < TEMPLATE_MAX_PROPS {
-        inline_vals[*count] = val;
+        inline_vals[*count].write(val);
     } else {
         let mut v = Vec::with_capacity(TEMPLATE_MAX_PROPS * 2);
-        v.extend_from_slice(inline_vals);
+        // SAFETY: all `TEMPLATE_MAX_PROPS` elements were initialized before overflowing.
+        let init = unsafe {
+            std::slice::from_raw_parts(inline_vals.as_ptr() as *const Value, TEMPLATE_MAX_PROPS)
+        };
+        v.extend_from_slice(init);
         v.push(val);
         *overflow_vals = Some(v);
     }
@@ -212,37 +299,72 @@ impl<'a> JsonParser<'a> {
     }
 
     #[inline(always)]
-    fn alloc_borrowed_str(&mut self, s: &'a str) -> u32 {
-        if s.is_empty() {
+    fn alloc_borrowed_str(&mut self, start: usize, end: usize) -> u32 {
+        let len = end - start;
+        if len == 0 {
             return 0;
         }
-        let slot = hash_bytes_64(s.as_bytes());
-        let entry = self.str_cache[slot];
-        if entry.1 != INVALID_STR && entry.0 == s {
-            return entry.1;
+        // Ultra-fast zero-deref cache for 1..=4 byte strings (tags, enums, codes, flags):
+        // packs length + raw bytes into a single `u64` key, immune to eviction by longer IDs!
+        if len <= 4 {
+            let b = &self.bytes[start..end];
+            let raw = match len {
+                1 => b[0] as u32,
+                2 => (b[0] as u32) | ((b[1] as u32) << 8),
+                3 => (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16),
+                _ => u32::from_ne_bytes(b.try_into().unwrap()),
+            };
+            let packed = ((len as u64) << 32) | (raw as u64);
+            let slot = (packed.wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
+            let (k, id) = self.short4_cache[slot];
+            if k == packed {
+                return id;
+            }
+            let id = self.heap.alloc_str(&self.src[start..end]);
+            self.short4_cache[slot] = (packed, id);
+            return id;
+        }
+        let s = &self.src[start..end];
+        if end > u32::MAX as usize {
+            return self.heap.alloc_str(s);
+        }
+        let s_bytes = &self.bytes[start..end];
+        let h = hash_bytes_u64(s_bytes);
+        let cache = self.str_cache.as_mut_slice();
+        let slot = ((h >> 48) as usize) & (cache.len() - 1);
+        let entry = cache[slot];
+        if entry.id != INVALID_STR && entry.len == len as u32 {
+            let es = entry.start as usize;
+            if &self.bytes[es..es + len] == s_bytes {
+                return entry.id;
+            }
         }
         let id = self.heap.alloc_str(s);
-        self.str_cache[slot] = (s, id);
+        cache[slot] = StrCacheEntry {
+            start: start as u32,
+            len: len as u32,
+            id,
+        };
         id
     }
 
+    #[inline(always)]
     fn parse_value(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
-        self.skip_ws();
-        let Some(&b) = self.bytes.get(self.pos) else {
-            return Err("Unexpected end of JSON input".into());
+        let b = match self.bytes.get(self.pos) {
+            Some(&b) if b > b' ' => b,
+            _ => {
+                self.skip_ws_slow();
+                let Some(&b) = self.bytes.get(self.pos) else {
+                    return Err("Unexpected end of JSON input".into());
+                };
+                b
+            }
         };
         match b {
-            b'"' => {
-                let s = self.parse_string_raw()?;
-                let id = match s {
-                    StrSlice::Borrowed(slice) => self.alloc_borrowed_str(slice),
-                    StrSlice::Owned(string) => self.heap.alloc_string(string),
-                };
-                Ok(Value::from_str_id(id))
-            }
+            b'"' => self.parse_string_val(),
+            b'0'..=b'9' | b'-' => self.parse_number(),
             b'{' => self.parse_object(depth, obj_depth),
             b'[' => self.parse_array(depth, obj_depth),
-            b'-' | b'0'..=b'9' => self.parse_number(),
             b't' => {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
                     self.pos += 4;
@@ -271,23 +393,35 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_array(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
         if depth > MAX_PARSE_DEPTH {
             return Err("JSON nesting too deep".into());
         }
         self.pos += 1; // '['
-        self.skip_ws();
+        if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
+            self.skip_ws_slow();
+        }
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
             return Ok(Value::from_obj_id(self.heap.alloc_array(Vec::new())));
         }
-        let rem = self.bytes.len() - self.pos;
-        let init_cap = if depth <= 1 && rem > 1024 {
-            32
-        } else if rem > 64 {
-            8
+        let hint = if depth < ARR_HINT_MAX_DEPTH {
+            self.arr_len_hints[depth]
         } else {
-            4
+            0
+        };
+        let init_cap = if hint > 0 {
+            hint.min(4096)
+        } else {
+            let rem = self.bytes.len() - self.pos;
+            if depth <= 1 && rem > 1024 {
+                32
+            } else if rem > 64 {
+                8
+            } else {
+                4
+            }
         };
         let mut elems = Vec::with_capacity(init_cap);
         loop {
@@ -296,7 +430,7 @@ impl<'a> JsonParser<'a> {
             let delim = match self.bytes.get(self.pos) {
                 Some(&b) if b > b' ' => Some(b),
                 _ => {
-                    self.skip_ws();
+                    self.skip_ws_slow();
                     self.bytes.get(self.pos).copied()
                 }
             };
@@ -311,64 +445,60 @@ impl<'a> JsonParser<'a> {
                 _ => return Err(format!("Expected ',' or ']' in JSON array at {}", self.pos)),
             }
         }
+        if depth < ARR_HINT_MAX_DEPTH {
+            self.arr_len_hints[depth] = elems.len();
+        }
         Ok(Value::from_obj_id(self.heap.alloc_array(elems)))
     }
 
+    #[inline(never)]
     fn parse_object(&mut self, depth: usize, obj_depth: usize) -> Result<Value, String> {
         if depth > MAX_PARSE_DEPTH {
             return Err("JSON nesting too deep".into());
         }
         self.pos += 1; // '{'
-        self.skip_ws();
+        if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
+            self.skip_ws_slow();
+        }
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
             return Ok(Value::from_obj_id(self.heap.alloc_plain_obj()));
         }
 
-        let mut inline_vals = [Value::UNDEFINED; TEMPLATE_MAX_PROPS];
+        let mut inline_vals: [MaybeUninit<Value>; TEMPLATE_MAX_PROPS] =
+            [MaybeUninit::uninit(); TEMPLATE_MAX_PROPS];
         let mut overflow_vals: Option<Vec<Value>> = None;
         let mut count = 0usize;
         let mut cur_shape = self.heap.plain_root_shape;
 
         // Speculative template fast path: for repeated homogeneous objects at this depth,
-        // compare raw key bytes directly against the cached template (skipping string scan,
-        // interner lookup, and shape transition lookups) and allocate in one shot.
+        // compare raw `"key":` bytes directly against the cached template (skipping whitespace
+        // check, string scan, interner lookup, and shape transition lookups) and allocate in one shot.
         if obj_depth < TEMPLATE_MAX_DEPTH {
             let tpl_len = self.templates[obj_depth].len;
             if tpl_len > 0 {
                 for idx in 0..tpl_len {
-                    self.skip_ws();
-                    let exp = self.templates[obj_depth].keys[idx];
+                    let exp_kc = self.templates[obj_depth].key_colons[idx];
                     let p = self.pos;
-                    if self.bytes.len() - p < exp.len() + 2 {
-                        break;
-                    }
-                    let end_quote = p + 1 + exp.len();
-                    if self.bytes[p] != b'"'
-                        || self.bytes[end_quote] != b'"'
-                        || &self.bytes[p + 1..end_quote] != exp
+                    if !exp_kc.is_empty()
+                        && p + exp_kc.len() <= self.bytes.len()
+                        && &self.bytes[p..p + exp_kc.len()] == exp_kc
                     {
-                        break;
-                    }
-                    self.pos = end_quote + 1;
-                    if self.bytes.get(self.pos) == Some(&b':') {
-                        self.pos += 1;
+                        self.pos = p + exp_kc.len();
                     } else {
-                        self.skip_ws();
-                        if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(format!("Expected ':' in JSON object at {}", self.pos));
+                        let exp_key = self.templates[obj_depth].keys[idx];
+                        if !self.match_template_key_slow(exp_key)? {
+                            break;
                         }
-                        self.pos += 1;
                     }
                     let val = self.parse_value(depth + 1, obj_depth + 1)?;
-                    inline_vals[idx] = val;
-                    cur_shape = self.templates[obj_depth].shapes_after[idx];
+                    inline_vals[idx].write(val);
                     count = idx + 1;
 
                     let delim = match self.bytes.get(self.pos) {
                         Some(&b) if b > b' ' => Some(b),
                         _ => {
-                            self.skip_ws();
+                            self.skip_ws_slow();
                             self.bytes.get(self.pos).copied()
                         }
                     };
@@ -378,7 +508,15 @@ impl<'a> JsonParser<'a> {
                         }
                         Some(b'}') => {
                             self.pos += 1;
-                            let obj = self.heap.alloc_literal_obj(cur_shape, &inline_vals[..count]);
+                            let final_shape = self.templates[obj_depth].shapes_after[idx];
+                            // SAFETY: slots `0..count` were all written sequentially in this loop.
+                            let vals = unsafe {
+                                std::slice::from_raw_parts(
+                                    inline_vals.as_ptr() as *const Value,
+                                    count,
+                                )
+                            };
+                            let obj = self.heap.alloc_literal_obj(final_shape, vals);
                             return Ok(Value::from_obj_id(obj));
                         }
                         _ => {
@@ -389,6 +527,9 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                 }
+                if count > 0 {
+                    cur_shape = self.templates[obj_depth].shapes_after[count - 1];
+                }
             }
         }
 
@@ -396,9 +537,12 @@ impl<'a> JsonParser<'a> {
         // escaped/duplicate keys, or > TEMPLATE_MAX_PROPS properties).
         let mut can_template = obj_depth < TEMPLATE_MAX_DEPTH;
         let mut new_tpl_keys: [&'a [u8]; TEMPLATE_MAX_PROPS] = [&[]; TEMPLATE_MAX_PROPS];
+        let mut new_tpl_key_colons: [&'a [u8]; TEMPLATE_MAX_PROPS] = [&[]; TEMPLATE_MAX_PROPS];
         let mut new_tpl_shapes: [ShapeId; TEMPLATE_MAX_PROPS] = [0; TEMPLATE_MAX_PROPS];
         if can_template && count > 0 {
             new_tpl_keys[..count].copy_from_slice(&self.templates[obj_depth].keys[..count]);
+            new_tpl_key_colons[..count]
+                .copy_from_slice(&self.templates[obj_depth].key_colons[..count]);
             new_tpl_shapes[..count]
                 .copy_from_slice(&self.templates[obj_depth].shapes_after[..count]);
         }
@@ -408,20 +552,23 @@ impl<'a> JsonParser<'a> {
             if self.bytes.get(self.pos) != Some(&b'"') {
                 return Err(format!("Expected string key in JSON object at {}", self.pos));
             }
-            let key_raw = self.parse_string_raw()?;
-            let (atom, raw_key) = match key_raw {
-                StrSlice::Borrowed(s) => (self.intern_key_cached(s), Some(s.as_bytes())),
-                StrSlice::Owned(ref s) => (self.interner.intern(s), None),
-            };
-            if self.bytes.get(self.pos) == Some(&b':') {
+            let key_quote_start = self.pos;
+            let (atom, raw_key) = self.parse_key_atom()?;
+            let raw_key_colon = if self.bytes.get(self.pos) == Some(&b':') {
                 self.pos += 1;
+                if raw_key.is_some() {
+                    &self.bytes[key_quote_start..self.pos]
+                } else {
+                    &[]
+                }
             } else {
                 self.skip_ws();
                 if self.bytes.get(self.pos) != Some(&b':') {
                     return Err(format!("Expected ':' in JSON object at {}", self.pos));
                 }
                 self.pos += 1;
-            }
+                &[]
+            };
             let val = self.parse_value(depth + 1, obj_depth + 1)?;
 
             let (next_shape, slot) = self.heap.shapes.transition_add(cur_shape, atom);
@@ -432,13 +579,14 @@ impl<'a> JsonParser<'a> {
                 if let Some(ref mut ov) = overflow_vals {
                     ov[s] = val;
                 } else {
-                    inline_vals[s] = val;
+                    inline_vals[s].write(val);
                 }
             } else {
                 cur_shape = next_shape;
                 if can_template {
                     if let (Some(kb), true) = (raw_key, count < TEMPLATE_MAX_PROPS) {
                         new_tpl_keys[count] = kb;
+                        new_tpl_key_colons[count] = raw_key_colon;
                         new_tpl_shapes[count] = cur_shape;
                     } else {
                         can_template = false;
@@ -450,7 +598,7 @@ impl<'a> JsonParser<'a> {
             let delim = match self.bytes.get(self.pos) {
                 Some(&b) if b > b' ' => Some(b),
                 _ => {
-                    self.skip_ws();
+                    self.skip_ws_slow();
                     self.bytes.get(self.pos).copied()
                 }
             };
@@ -469,13 +617,18 @@ impl<'a> JsonParser<'a> {
         let obj = if let Some(ref ov) = overflow_vals {
             self.heap.alloc_literal_obj(cur_shape, ov)
         } else {
-            self.heap.alloc_literal_obj(cur_shape, &inline_vals[..count])
+            // SAFETY: slots `0..count` were initialized before reaching here.
+            let vals = unsafe {
+                std::slice::from_raw_parts(inline_vals.as_ptr() as *const Value, count)
+            };
+            self.heap.alloc_literal_obj(cur_shape, vals)
         };
 
         if can_template && count > 0 {
             self.templates[obj_depth] = ObjTemplate {
                 len: count,
                 keys: new_tpl_keys,
+                key_colons: new_tpl_key_colons,
                 shapes_after: new_tpl_shapes,
             };
         }
@@ -483,8 +636,157 @@ impl<'a> JsonParser<'a> {
         Ok(Value::from_obj_id(obj))
     }
 
+    #[cold]
+    fn match_template_key_slow(&mut self, exp: &[u8]) -> Result<bool, String> {
+        self.skip_ws();
+        let p2 = self.pos;
+        if self.bytes.len() - p2 < exp.len() + 2 {
+            return Ok(false);
+        }
+        let end_quote = p2 + 1 + exp.len();
+        if self.bytes[p2] != b'"'
+            || self.bytes[end_quote] != b'"'
+            || &self.bytes[p2 + 1..end_quote] != exp
+        {
+            return Ok(false);
+        }
+        self.pos = end_quote + 1;
+        if self.bytes.get(self.pos) == Some(&b':') {
+            self.pos += 1;
+        } else {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(format!("Expected ':' in JSON object at {}", self.pos));
+            }
+            self.pos += 1;
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn parse_string_val(&mut self) -> Result<Value, String> {
+        self.pos += 1; // opening '"'
+        let start = self.pos;
+        let rest = &self.bytes[start..];
+        let offset = find_first_special(rest);
+        if offset == rest.len() {
+            return Err("Unterminated JSON string".into());
+        }
+        let i = start + offset;
+        let b = self.bytes[i];
+        if b == b'"' {
+            self.pos = i + 1;
+            let id = self.alloc_borrowed_str(start, i);
+            return Ok(Value::from_str_id(id));
+        }
+        if b == b'\\' {
+            self.pos = i;
+            return self.parse_string_escaped_val(start);
+        }
+        Err(format!("Unescaped control character in JSON string at {i}"))
+    }
+
+    /// Fast stack-buffered escaped string decoder for strings <= 256 bytes (zero Vec capacity checks!).
+    fn parse_string_escaped_val(&mut self, start: usize) -> Result<Value, String> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        let prefix_len = pos - start;
+        if prefix_len <= 200 {
+            let mut stack = MaybeUninit::<[u8; 256]>::uninit();
+            let dst = stack.as_mut_ptr() as *mut u8;
+            let mut wp = prefix_len;
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst, prefix_len);
+            }
+            loop {
+                if pos >= len {
+                    self.pos = pos;
+                    return Err("Unterminated JSON string".into());
+                }
+                let b = bytes[pos];
+                if b == b'"' {
+                    self.pos = pos + 1;
+                    // SAFETY: `dst[..wp]` holds valid UTF-8 copied from `self.src` + ASCII escapes.
+                    let s = unsafe {
+                        std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, wp))
+                    };
+                    return Ok(Value::from_str_id(self.heap.alloc_str(s)));
+                }
+                if b == b'\\' {
+                    if pos + 1 >= len {
+                        self.pos = len;
+                        return Err("Unterminated escape in JSON string".into());
+                    }
+                    let e = bytes[pos + 1];
+                    let unesc = match e {
+                        b'"' => b'"',
+                        b'\\' => b'\\',
+                        b'/' => b'/',
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        _ => break, // `\u` or invalid escape -> fall back to general decoder
+                    };
+                    if wp >= 256 {
+                        break;
+                    }
+                    unsafe {
+                        *dst.add(wp) = unesc;
+                    }
+                    wp += 1;
+                    pos += 2;
+                    if pos < len {
+                        let nb = bytes[pos];
+                        if nb == b'"' {
+                            self.pos = pos + 1;
+                            let s = unsafe {
+                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, wp))
+                            };
+                            return Ok(Value::from_str_id(self.heap.alloc_str(s)));
+                        }
+                        if nb >= 0x20 && nb != b'\\' {
+                            let span = find_first_special(&bytes[pos..]);
+                            if wp + span > 256 {
+                                break;
+                            }
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr().add(pos),
+                                    dst.add(wp),
+                                    span,
+                                );
+                            }
+                            wp += span;
+                            pos += span;
+                        }
+                    }
+                } else if b < 0x20 {
+                    self.pos = pos;
+                    return Err(format!("Unescaped control character in JSON string at {pos}"));
+                } else {
+                    let span = find_first_special(&bytes[pos..]);
+                    if wp + span > 256 {
+                        break;
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), dst.add(wp), span);
+                    }
+                    wp += span;
+                    pos += span;
+                }
+            }
+        }
+        self.decode_escaped_into_buf(start)?;
+        let s = unsafe { std::str::from_utf8_unchecked(&self.escaped_buf) };
+        let id = self.heap.alloc_str(s);
+        Ok(Value::from_str_id(id))
+    }
+
     #[inline]
-    fn parse_string_raw(&mut self) -> Result<StrSlice<'a>, String> {
+    fn parse_key_atom(&mut self) -> Result<(Atom, Option<&'a [u8]>), String> {
         self.pos += 1; // opening '"'
         let start = self.pos;
         let rest = &self.bytes[start..];
@@ -497,85 +799,139 @@ impl<'a> JsonParser<'a> {
         if b == b'"' {
             let slice = &self.src[start..i];
             self.pos = i + 1;
-            return Ok(StrSlice::Borrowed(slice));
+            return Ok((self.intern_key_cached(slice), Some(slice.as_bytes())));
         }
         if b == b'\\' {
             self.pos = i;
-            return self.parse_string_escaped(start);
+            self.decode_escaped_into_buf(start)?;
+            let s = unsafe { std::str::from_utf8_unchecked(&self.escaped_buf) };
+            return Ok((self.interner.intern(s), None));
         }
         Err(format!("Unescaped control character in JSON string at {i}"))
     }
 
-    #[cold]
-    fn parse_string_escaped(&mut self, start: usize) -> Result<StrSlice<'a>, String> {
-        let mut out = String::from(&self.src[start..self.pos]);
+    /// Decode an escaped JSON string into reusable `self.escaped_buf` (zero intermediate String allocs!).
+    /// Uses local `pos` and `buf` bindings so LLVM keeps cursor and buffer pointers in CPU registers.
+    fn decode_escaped_into_buf(&mut self, start: usize) -> Result<(), String> {
         let bytes = self.bytes;
         let len = bytes.len();
-        while self.pos < len {
-            let b = bytes[self.pos];
+        let mut pos = self.pos;
+        let buf = &mut self.escaped_buf;
+        buf.clear();
+        let prefix_len = pos - start;
+        if buf.capacity() < prefix_len + 64 {
+            buf.reserve(prefix_len + 64);
+        }
+        buf.extend_from_slice(&bytes[start..pos]);
+        while pos < len {
+            let b = bytes[pos];
             if b == b'"' {
-                self.pos += 1;
-                return Ok(StrSlice::Owned(out));
+                self.pos = pos + 1;
+                return Ok(());
             }
             if b == b'\\' {
-                self.pos += 1;
-                let Some(&e) = bytes.get(self.pos) else {
+                pos += 1;
+                if pos >= len {
+                    self.pos = pos;
                     return Err("Unterminated escape in JSON string".into());
-                };
-                self.pos += 1;
-                match e {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                }
+                let e = bytes[pos];
+                pos += 1;
+                let unesc = match e {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' => 0x08,
+                    b'f' => 0x0C,
                     b'u' => {
-                        if self.pos + 4 > len {
-                            return Err("Incomplete \\u escape in JSON".into());
-                        }
-                        let Some(code) = parse_hex4(&bytes[self.pos..self.pos + 4]) else {
-                            return Err(format!("Invalid \\u escape at {}", self.pos));
-                        };
-                        self.pos += 4;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.pos + 6 <= len
-                            && bytes[self.pos] == b'\\'
-                            && bytes[self.pos + 1] == b'u'
-                        {
-                            if let Some(low) = parse_hex4(&bytes[self.pos + 2..self.pos + 6]) {
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    self.pos += 6;
-                                    let cp =
-                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                    continue;
-                                }
-                            }
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        pos = decode_unicode_escape_slow(bytes, pos, buf)?;
+                        continue;
                     }
-                    _ => return Err(format!("Invalid escape '\\{}' in JSON", e as char)),
+                    _ => {
+                        self.pos = pos;
+                        return Err(format!("Invalid escape '\\{}' in JSON", e as char));
+                    }
+                };
+                buf.push(unesc);
+                // Fast scan immediately after an escape (most escapes are followed by plain text or closing `"`)
+                if pos < len {
+                    let nb = bytes[pos];
+                    if nb == b'"' {
+                        self.pos = pos + 1;
+                        return Ok(());
+                    }
+                    if nb >= 0x20 && nb != b'\\' {
+                        let span_len = find_first_special(&bytes[pos..]);
+                        buf.extend_from_slice(&bytes[pos..pos + span_len]);
+                        pos += span_len;
+                    }
                 }
             } else if b < 0x20 {
-                return Err(format!(
-                    "Unescaped control character in JSON string at {}",
-                    self.pos
-                ));
+                self.pos = pos;
+                return Err(format!("Unescaped control character in JSON string at {pos}"));
             } else {
-                let span_len = find_first_special(&bytes[self.pos..]);
-                out.push_str(&self.src[self.pos..self.pos + span_len]);
-                self.pos += span_len;
+                let span_len = find_first_special(&bytes[pos..]);
+                buf.extend_from_slice(&bytes[pos..pos + span_len]);
+                pos += span_len;
             }
         }
+        self.pos = pos;
         Err("Unterminated JSON string".into())
     }
 
-    #[inline]
+    #[inline(always)]
     fn parse_number(&mut self) -> Result<Value, String> {
+        let bytes = self.bytes;
+        let len = bytes.len();
         let start = self.pos;
+        // Fast path for non-negative 1..=9 digit integers (99% of JSON numbers: ids, counts, prices, scores).
+        let b0 = bytes[start];
+        if (b'1'..=b'9').contains(&b0) {
+            let mut v = (b0 - b'0') as u32;
+            let mut p = start + 1;
+            let limit = len.min(start + 9);
+            while p < limit {
+                let d = bytes[p].wrapping_sub(b'0');
+                if d <= 9 {
+                    v = v * 10 + d as u32;
+                    p += 1;
+                } else {
+                    let nb = bytes[p];
+                    if nb != b'.' && nb != b'e' && nb != b'E' {
+                        self.pos = p;
+                        return Ok(Value::from_int(v as i32));
+                    }
+                    return self.parse_number_slow(start);
+                }
+            }
+            if p == len {
+                self.pos = p;
+                return Ok(Value::from_int(v as i32));
+            }
+            let nb = bytes[p];
+            if !nb.is_ascii_digit() && nb != b'.' && nb != b'e' && nb != b'E' {
+                self.pos = p;
+                return Ok(Value::from_int(v as i32));
+            }
+        } else if b0 == b'0' {
+            let p = start + 1;
+            if p == len {
+                self.pos = p;
+                return Ok(Value::from_int(0));
+            }
+            let nb = bytes[p];
+            if !nb.is_ascii_digit() && nb != b'.' && nb != b'e' && nb != b'E' {
+                self.pos = p;
+                return Ok(Value::from_int(0));
+            }
+        }
+        self.parse_number_slow(start)
+    }
+
+    fn parse_number_slow(&mut self, start: usize) -> Result<Value, String> {
         let bytes = self.bytes;
         let len = bytes.len();
         let neg = if bytes.get(self.pos) == Some(&b'-') {
@@ -694,6 +1050,45 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+#[cold]
+fn decode_unicode_escape_slow(
+    bytes: &[u8],
+    mut pos: usize,
+    buf: &mut Vec<u8>,
+) -> Result<usize, String> {
+    let len = bytes.len();
+    if pos + 4 > len {
+        return Err("Incomplete \\u escape in JSON".into());
+    }
+    let Some(code) = parse_hex4(&bytes[pos..pos + 4]) else {
+        return Err(format!("Invalid \\u escape at {pos}"));
+    };
+    pos += 4;
+    let ch = if (0xD800..=0xDBFF).contains(&code)
+        && pos + 6 <= len
+        && bytes[pos] == b'\\'
+        && bytes[pos + 1] == b'u'
+    {
+        if let Some(low) = parse_hex4(&bytes[pos + 2..pos + 6]) {
+            if (0xDC00..=0xDFFF).contains(&low) {
+                pos += 6;
+                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                char::from_u32(cp).unwrap_or('\u{FFFD}')
+            } else {
+                char::from_u32(code).unwrap_or('\u{FFFD}')
+            }
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        }
+    } else {
+        char::from_u32(code).unwrap_or('\u{FFFD}')
+    };
+    let mut utf8_tmp = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut utf8_tmp);
+    buf.extend_from_slice(encoded.as_bytes());
+    Ok(pos)
+}
+
 #[inline]
 fn parse_hex4(b: &[u8]) -> Option<u32> {
     let mut v = 0u32;
@@ -709,9 +1104,62 @@ fn parse_hex4(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
-enum StrSlice<'a> {
-    Borrowed(&'a str),
-    Owned(String),
+struct StringifyKeyCache {
+    entries: [(Atom, u32, u16); STRINGIFY_KEY_CACHE_SIZE],
+    buf: Vec<u8>,
+}
+
+impl StringifyKeyCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            entries: [(INVALID_ATOM, 0, 0); STRINGIFY_KEY_CACHE_SIZE],
+            buf: Vec::new(),
+        }
+    }
+
+    /// Write `"key":` (or `,"key":` when `!first`), caching the pre-escaped bytes per `Atom`.
+    #[inline(always)]
+    fn write_key(&mut self, atom: Atom, interner: &Interner, out: &mut Vec<u8>, first: bool) {
+        let slot = (atom.0 as usize) & (STRINGIFY_KEY_CACHE_SIZE - 1);
+        let (cached_atom, off, len) = self.entries[slot];
+        if cached_atom == atom {
+            let start = off as usize + usize::from(first);
+            let end = off as usize + len as usize;
+            out.extend_from_slice(&self.buf[start..end]);
+            return;
+        }
+        self.write_key_miss(slot, atom, interner, out, first);
+    }
+
+    #[cold]
+    fn write_key_miss(
+        &mut self,
+        slot: usize,
+        atom: Atom,
+        interner: &Interner,
+        out: &mut Vec<u8>,
+        first: bool,
+    ) {
+        let s = interner.resolve(atom);
+        let off = self.buf.len();
+        if off < 8192 && s.len() <= 256 {
+            self.buf.push(b',');
+            write_json_key_colon(s, &mut self.buf);
+            let total_len = self.buf.len() - off;
+            if total_len <= u16::MAX as usize {
+                self.entries[slot] = (atom, off as u32, total_len as u16);
+                let start = off + usize::from(first);
+                out.extend_from_slice(&self.buf[start..off + total_len]);
+                return;
+            }
+            self.buf.truncate(off);
+        }
+        if !first {
+            out.push(b',');
+        }
+        write_json_key_colon(s, out);
+    }
 }
 
 /// O(1) shallow size estimator (up to 3 levels) for pre-sizing the `JSON.stringify` output buffer.
@@ -743,7 +1191,7 @@ fn estimate_json_capacity(val: Value, heap: &Heap, interner: &Interner, depth: u
                 } else {
                     16
                 };
-                return (arr.len().saturating_mul(per_elem) + 2).min(1 << 20);
+                return (arr.len().saturating_mul(per_elem) + 2).min(MAX_STRINGIFY_CAP);
             }
             ObjKind::Date => return 26,
             ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => return 4,
@@ -754,7 +1202,7 @@ fn estimate_json_capacity(val: Value, heap: &Heap, interner: &Interner, depth: u
                 let prop_order = &heap.shapes.get(obj.shape).prop_order;
                 let n = prop_order.len();
                 if n > 32 {
-                    return (n.saturating_mul(32)).min(1 << 20);
+                    return (n.saturating_mul(32)).min(MAX_STRINGIFY_CAP);
                 }
                 let mut sum = 2usize;
                 let inline_n = n.min(INLINE_SLOTS);
@@ -779,7 +1227,7 @@ fn estimate_json_capacity(val: Value, heap: &Heap, interner: &Interner, depth: u
                         ));
                     }
                 }
-                return sum.min(1 << 20);
+                return sum.min(MAX_STRINGIFY_CAP);
             }
         }
     }
@@ -800,9 +1248,13 @@ pub fn json_stringify(val: Value, heap: &Heap, interner: &Interner) -> Result<Op
         }
     }
     let est = estimate_json_capacity(val, heap, interner, 0);
-    let cap = est.saturating_add(est >> 5).saturating_add(32).clamp(256, 1 << 20);
+    let cap = est
+        .saturating_add(est >> 5)
+        .saturating_add(32)
+        .clamp(256, MAX_STRINGIFY_CAP);
     let mut out = Vec::with_capacity(cap);
-    write_json_value(val, heap, interner, &mut out, 0)?;
+    let mut keys = StringifyKeyCache::new();
+    write_json_value(val, heap, interner, &mut keys, &mut out, 0)?;
     // SAFETY: every byte appended to `out` is either ASCII JSON syntax/numbers/escapes
     // or copied verbatim from valid UTF-8 `&str` values.
     Ok(Some(unsafe { String::from_utf8_unchecked(out) }))
@@ -812,6 +1264,11 @@ pub fn json_stringify(val: Value, heap: &Heap, interner: &Interner) -> Result<Op
 fn write_i32(out: &mut Vec<u8>, i: i32) {
     if (0..10).contains(&i) {
         out.push(b'0' + i as u8);
+        return;
+    }
+    if (10..100).contains(&i) {
+        let rem = (i as usize) * 2;
+        out.extend_from_slice(&DIGIT_PAIRS[rem..rem + 2]);
         return;
     }
     let mut buf = [0u8; 12];
@@ -982,6 +1439,7 @@ fn write_json_value(
     val: Value,
     heap: &Heap,
     interner: &Interner,
+    keys: &mut StringifyKeyCache,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), String> {
@@ -998,7 +1456,7 @@ fn write_json_value(
         return Ok(());
     }
     if let Some(oid) = val.as_obj_id() {
-        return write_json_obj(oid, heap, interner, out, depth);
+        return write_json_obj(oid, heap, interner, keys, out, depth);
     }
     if let Some(b) = val.as_bool() {
         out.extend_from_slice(if b { b"true" } else { b"false" });
@@ -1014,6 +1472,7 @@ fn write_json_object_prop(
     v: Value,
     heap: &Heap,
     interner: &Interner,
+    keys: &mut StringifyKeyCache,
     out: &mut Vec<u8>,
     depth: usize,
     first: &mut bool,
@@ -1029,18 +1488,16 @@ fn write_json_object_prop(
             return Ok(());
         }
     }
-    if !*first {
-        out.push(b',');
-    }
+    keys.write_key(atom, interner, out, *first);
     *first = false;
-    write_json_key_colon(interner.resolve(atom), out);
-    write_json_value(v, heap, interner, out, depth + 1)
+    write_json_value(v, heap, interner, keys, out, depth + 1)
 }
 
 fn write_json_obj(
     oid: u32,
     heap: &Heap,
     interner: &Interner,
+    keys: &mut StringifyKeyCache,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), String> {
@@ -1056,10 +1513,10 @@ fn write_json_obj(
                 return Ok(());
             }
             out.push(b'[');
-            write_json_value(arr[0], heap, interner, out, depth + 1)?;
+            write_json_value(arr[0], heap, interner, keys, out, depth + 1)?;
             for &elem in &arr[1..] {
                 out.push(b',');
-                write_json_value(elem, heap, interner, out, depth + 1)?;
+                write_json_value(elem, heap, interner, keys, out, depth + 1)?;
             }
             out.push(b']');
             Ok(())
@@ -1090,13 +1547,13 @@ fn write_json_obj(
             let inline_n = n.min(INLINE_SLOTS);
             for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
                 let v = obj.inline_slots[slot_idx];
-                write_json_object_prop(atom, v, heap, interner, out, depth, &mut first)?;
+                write_json_object_prop(atom, v, heap, interner, keys, out, depth, &mut first)?;
             }
             if n > INLINE_SLOTS {
                 let ov = &heap.overflow_slots[obj.overflow as usize];
                 for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
                     let v = ov[ov_idx];
-                    write_json_object_prop(atom, v, heap, interner, out, depth, &mut first)?;
+                    write_json_object_prop(atom, v, heap, interner, keys, out, depth, &mut first)?;
                 }
             }
             out.push(b'}');
