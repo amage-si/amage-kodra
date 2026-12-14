@@ -1,0 +1,18 @@
+[package]
+name = "kodra-test262"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kodra-test262"
+path = "src/main.rs"
+
+[dependencies]
+kodra-ast.workspace = true
+kodra-parser.workspace = true
+kodra-bytecode.workspace = true
+kodra-vm.workspace = true
+kodra-jit.workspace = true
+rustc-hash.workspace = true
+rayon = "1.10"

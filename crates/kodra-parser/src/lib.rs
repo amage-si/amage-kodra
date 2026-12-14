@@ -34,6 +34,8 @@ pub struct Parser<'a> {
     interner: &'a mut Interner,
     cur: Token,
     prev_end: u32,
+    in_async: bool,
+    in_generator: bool,
 }
 
 #[derive(Clone)]
@@ -41,6 +43,8 @@ struct Checkpoint {
     lexer_pos: usize,
     cur: Token,
     prev_end: u32,
+    in_async: bool,
+    in_generator: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -52,6 +56,8 @@ impl<'a> Parser<'a> {
             interner,
             cur,
             prev_end: 0,
+            in_async: false,
+            in_generator: false,
         })
     }
 
@@ -61,6 +67,8 @@ impl<'a> Parser<'a> {
             lexer_pos: self.lexer.pos(),
             cur: self.cur.clone(),
             prev_end: self.prev_end,
+            in_async: self.in_async,
+            in_generator: self.in_generator,
         }
     }
 
@@ -69,6 +77,8 @@ impl<'a> Parser<'a> {
         self.lexer.set_pos(cp.lexer_pos);
         self.cur = cp.cur;
         self.prev_end = cp.prev_end;
+        self.in_async = cp.in_async;
+        self.in_generator = cp.in_generator;
     }
 
     fn bump(&mut self) -> Result<Token, ParseError> {
@@ -175,12 +185,23 @@ impl<'a> Parser<'a> {
         Ok((atom, tok.span))
     }
 
+    fn is_ident_like(&self) -> bool {
+        match self.cur.kind {
+            TokenKind::Ident(_) | TokenKind::Let => true,
+            TokenKind::Await => !self.in_async,
+            TokenKind::Yield => !self.in_generator,
+            _ => false,
+        }
+    }
+
     fn expect_ident(&mut self) -> Result<(Atom, Span), ParseError> {
         let tok = self.bump()?;
         match tok.kind {
             TokenKind::Ident(a) => Ok((a, tok.span)),
             // Allow `let` / `yield` / `await` in non-strict identifier positions if needed.
             TokenKind::Let => Ok((self.interner.intern("let"), tok.span)),
+            TokenKind::Await if !self.in_async => Ok((self.interner.intern("await"), tok.span)),
+            TokenKind::Yield if !self.in_generator => Ok((self.interner.intern("yield"), tok.span)),
             other => Err(ParseError {
                 message: format!("Expected identifier, got {:?}", other),
                 span: tok.span,
@@ -224,12 +245,13 @@ impl<'a> Parser<'a> {
                 let is_decl = matches!(
                     self.cur.kind,
                     TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace
-                );
+                ) || (self.cur.kind == TokenKind::Await && !self.in_async)
+                    || (self.cur.kind == TokenKind::Yield && !self.in_generator);
                 self.restore(cp);
                 if is_decl {
                     self.parse_var_stmt(VarKind::Let)
                 } else {
-                    self.parse_expr_stmt()
+                    self.parse_labeled_or_expr_stmt()
                 }
             }
             TokenKind::If => self.parse_if_stmt(),
@@ -271,6 +293,8 @@ impl<'a> Parser<'a> {
                 self.parse_labeled_or_expr_stmt()
             }
             TokenKind::Ident(_) => self.parse_labeled_or_expr_stmt(),
+            TokenKind::Await if !self.in_async => self.parse_labeled_or_expr_stmt(),
+            TokenKind::Yield if !self.in_generator => self.parse_labeled_or_expr_stmt(),
             _ => self.parse_expr_stmt(),
         }
     }
@@ -278,8 +302,8 @@ impl<'a> Parser<'a> {
     fn parse_labeled_or_expr_stmt(&mut self) -> Result<Stmt, ParseError> {
         let cp = self.checkpoint();
         let start = self.cur.span.start;
-        if let TokenKind::Ident(label) = self.cur.kind {
-            self.bump()?;
+        if self.is_ident_like() {
+            let (label, _) = self.expect_ident()?;
             if self.eat(&TokenKind::Colon)? {
                 let body = self.parse_stmt()?;
                 let span = Span::new(start, body.span.end);
@@ -520,8 +544,23 @@ impl<'a> Parser<'a> {
             return self.parse_for_tail(start, None);
         }
 
-        // Var/Let/Const init
-        if matches!(self.cur.kind, TokenKind::Var | TokenKind::Let | TokenKind::Const) {
+        // Var/Let/Const init (disambiguate `for (let x ...)` vs `for (let = 0; ...)`)
+        let is_var_init = match self.cur.kind {
+            TokenKind::Var | TokenKind::Const => true,
+            TokenKind::Let => {
+                let cp = self.checkpoint();
+                self.bump()?;
+                let ok = matches!(
+                    self.cur.kind,
+                    TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace
+                ) || (self.cur.kind == TokenKind::Await && !self.in_async)
+                    || (self.cur.kind == TokenKind::Yield && !self.in_generator);
+                self.restore(cp);
+                ok
+            }
+            _ => false,
+        };
+        if is_var_init {
             let kind = match self.bump()?.kind {
                 TokenKind::Var => VarKind::Var,
                 TokenKind::Let => VarKind::Let,
@@ -672,13 +711,8 @@ impl<'a> Parser<'a> {
 
     fn parse_break_stmt(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Break)?.span.start;
-        let label = if !self.cur.line_before {
-            if let TokenKind::Ident(a) = self.cur.kind {
-                self.bump()?;
-                Some(a)
-            } else {
-                None
-            }
+        let label = if !self.cur.line_before && self.is_ident_like() {
+            Some(self.expect_ident()?.0)
         } else {
             None
         };
@@ -691,13 +725,8 @@ impl<'a> Parser<'a> {
 
     fn parse_continue_stmt(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Continue)?.span.start;
-        let label = if !self.cur.line_before {
-            if let TokenKind::Ident(a) = self.cur.kind {
-                self.bump()?;
-                Some(a)
-            } else {
-                None
-            }
+        let label = if !self.cur.line_before && self.is_ident_like() {
+            Some(self.expect_ident()?.0)
         } else {
             None
         };
@@ -811,24 +840,33 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_async: bool, is_expr: bool) -> Result<Function, ParseError> {
         let start = self.expect(&TokenKind::Function)?.span.start;
         let is_generator = self.eat(&TokenKind::Star)?;
-        let name = if matches!(self.cur.kind, TokenKind::Ident(_)) {
+        let name = if self.is_ident_like() {
             Some(self.expect_ident()?.0)
         } else if is_expr {
             None
         } else {
             None
         };
-        let params = self.parse_param_list()?;
-        let body = self.parse_block_vec()?;
-        Ok(Function {
-            name,
-            params,
-            body,
-            is_async,
-            is_generator,
-            is_arrow: false,
-            span: Span::new(start, self.prev_end),
-        })
+        let prev_async = self.in_async;
+        let prev_gen = self.in_generator;
+        self.in_async = is_async;
+        self.in_generator = is_generator;
+        let res = (|| {
+            let params = self.parse_param_list()?;
+            let body = self.parse_block_vec()?;
+            Ok(Function {
+                name,
+                params,
+                body,
+                is_async,
+                is_generator,
+                is_arrow: false,
+                span: Span::new(start, self.prev_end),
+            })
+        })();
+        self.in_async = prev_async;
+        self.in_generator = prev_gen;
+        res
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
@@ -917,8 +955,18 @@ impl<'a> Parser<'a> {
             }
             let key = self.parse_prop_key()?;
             if self.cur.kind == TokenKind::LParen {
-                let params = self.parse_param_list()?;
-                let body = self.parse_block_vec()?;
+                let prev_async = self.in_async;
+                let prev_gen = self.in_generator;
+                self.in_async = is_async;
+                self.in_generator = is_generator;
+                let parsed = (|| -> Result<_, ParseError> {
+                    let params = self.parse_param_list()?;
+                    let body = self.parse_block_vec()?;
+                    Ok((params, body))
+                })();
+                self.in_async = prev_async;
+                self.in_generator = prev_gen;
+                let (params, body) = parsed?;
                 let fn_name = match &key {
                     PropKey::Ident(a) => Some(*a),
                     _ => None,
@@ -984,18 +1032,30 @@ impl<'a> Parser<'a> {
     fn try_parse_arrow(&mut self) -> Result<Option<Expr>, ParseError> {
         let cp = self.checkpoint();
         let start = self.cur.span.start;
-        let is_async = if self.is_contextual("async") {
-            self.bump()?;
+        let mut is_async = false;
+        let mut single_async_param: Option<Param> = None;
+        if self.is_contextual("async") {
+            let tok = self.bump()?;
             if self.cur.line_before {
                 self.restore(cp);
                 return Ok(None);
             }
-            true
-        } else {
-            false
-        };
+            if self.cur.kind == TokenKind::Arrow {
+                // `async => ...` is a non-async arrow with single parameter named `async`!
+                let atom = self.interner.intern("async");
+                single_async_param = Some(Param {
+                    pattern: BindingPattern::Ident(atom, tok.span),
+                    default: None,
+                    is_rest: false,
+                });
+            } else {
+                is_async = true;
+            }
+        }
 
-        let params = if self.cur.kind == TokenKind::LParen {
+        let params = if let Some(p) = single_async_param {
+            vec![p]
+        } else if self.cur.kind == TokenKind::LParen {
             match self.parse_param_list() {
                 Ok(p) => p,
                 Err(_) => {
@@ -1003,10 +1063,10 @@ impl<'a> Parser<'a> {
                     return Ok(None);
                 }
             }
-        } else if let TokenKind::Ident(atom) = self.cur.kind {
-            let tok = self.bump()?;
+        } else if self.is_ident_like() {
+            let (atom, span) = self.expect_ident()?;
             vec![Param {
-                pattern: BindingPattern::Ident(atom, tok.span),
+                pattern: BindingPattern::Ident(atom, span),
                 default: None,
                 is_rest: false,
             }]
@@ -1021,13 +1081,21 @@ impl<'a> Parser<'a> {
         }
         self.bump()?; // consume `=>`
 
-        let body = if self.cur.kind == TokenKind::LBrace {
-            self.parse_block_vec()?
+        let prev_async = self.in_async;
+        let prev_gen = self.in_generator;
+        self.in_async = is_async;
+        self.in_generator = false;
+        let body_res = if self.cur.kind == TokenKind::LBrace {
+            self.parse_block_vec()
         } else {
-            let expr = self.parse_assign_expr(true)?;
-            let span = expr.span;
-            vec![Stmt { kind: StmtKind::Return(Some(expr)), span }]
+            self.parse_assign_expr(true).map(|expr| {
+                let span = expr.span;
+                vec![Stmt { kind: StmtKind::Return(Some(expr)), span }]
+            })
         };
+        self.in_async = prev_async;
+        self.in_generator = prev_gen;
+        let body = body_res?;
 
         let span = Span::new(start, self.prev_end);
         Ok(Some(Expr {
@@ -1045,12 +1113,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign_expr(&mut self, allow_in: bool) -> Result<Expr, ParseError> {
-        if matches!(self.cur.kind, TokenKind::LParen | TokenKind::Ident(_)) {
+        if self.cur.kind == TokenKind::LParen || self.is_ident_like() {
             if let Some(arrow) = self.try_parse_arrow()? {
                 return Ok(arrow);
             }
         }
-        if self.cur.kind == TokenKind::Yield {
+        if self.cur.kind == TokenKind::Yield && self.in_generator {
             let start = self.bump()?.span.start;
             let delegate = !self.cur.line_before && self.eat(&TokenKind::Star)?;
             let arg = if self.cur.line_before
@@ -1251,7 +1319,7 @@ impl<'a> Parser<'a> {
                 let span = Span::new(start, arg.span.end);
                 Ok(Expr { kind: ExprKind::Unary { op: UnaryOp::Delete, arg: Box::new(arg) }, span })
             }
-            TokenKind::Await => {
+            TokenKind::Await if self.in_async => {
                 self.bump()?;
                 let arg = self.parse_unary_expr()?;
                 let span = Span::new(start, arg.span.end);
@@ -1372,14 +1440,141 @@ impl<'a> Parser<'a> {
                         span,
                     };
                 }
+                TokenKind::TemplateNoSub(_) | TokenKind::TemplateHead(_) => {
+                    expr = self.parse_tagged_template(expr)?;
+                }
                 _ => break,
             }
         }
         Ok(expr)
     }
 
+    fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, ParseError> {
+        let start = tag.span.start;
+        let mut cooked: Vec<Box<str>> = Vec::new();
+        let mut raw: Vec<Box<str>> = Vec::new();
+        let mut exprs: Vec<Expr> = Vec::new();
+
+        match self.cur.kind.clone() {
+            TokenKind::TemplateNoSub(s) => {
+                let raw_s: Box<str> = self.lexer.last_template_raw().into();
+                self.bump()?;
+                cooked.push(s);
+                raw.push(raw_s);
+            }
+            TokenKind::TemplateHead(head) => {
+                let head_raw: Box<str> = self.lexer.last_template_raw().into();
+                self.bump()?;
+                cooked.push(head);
+                raw.push(head_raw);
+                loop {
+                    let expr = self.parse_expr(true)?;
+                    exprs.push(expr);
+                    if self.cur.kind != TokenKind::RBrace {
+                        return Err(ParseError {
+                            message: format!(
+                                "Expected '}}' in template literal, got {:?}",
+                                self.cur.kind
+                            ),
+                            span: self.cur.span,
+                        });
+                    }
+                    let tail_tok = self.lexer.next_template_tail()?;
+                    let seg_raw: Box<str> = self.lexer.last_template_raw().into();
+                    self.prev_end = tail_tok.span.end;
+                    match tail_tok.kind {
+                        TokenKind::TemplateTail(s) => {
+                            cooked.push(s);
+                            raw.push(seg_raw);
+                            self.cur = self.lexer.next_token(self.interner)?;
+                            break;
+                        }
+                        TokenKind::TemplateMid(s) => {
+                            cooked.push(s);
+                            raw.push(seg_raw);
+                            self.cur = self.lexer.next_token(self.interner)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let span = Span::new(start, self.prev_end);
+        let cooked_arr = Expr {
+            kind: ExprKind::Array(
+                cooked
+                    .into_iter()
+                    .map(|s| ArrayElem::Expr(Expr { kind: ExprKind::Str(s), span }))
+                    .collect(),
+            ),
+            span,
+        };
+        let raw_arr = Expr {
+            kind: ExprKind::Array(
+                raw.into_iter()
+                    .map(|s| ArrayElem::Expr(Expr { kind: ExprKind::Str(s), span }))
+                    .collect(),
+            ),
+            span,
+        };
+        let raw_atom = self.interner.intern("raw");
+        let raw_holder = Expr {
+            kind: ExprKind::Object(vec![ObjProp::KeyValue {
+                key: PropKey::Ident(raw_atom),
+                value: raw_arr,
+            }]),
+            span,
+        };
+        let template_obj = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Member {
+                        object: Box::new(Expr { kind: ExprKind::Ident(atoms::OBJECT), span }),
+                        prop: atoms::ASSIGN,
+                        optional: false,
+                    },
+                    span,
+                }),
+                args: vec![CallArg::Expr(cooked_arr), CallArg::Expr(raw_holder)],
+                optional: false,
+            },
+            span,
+        };
+        let mut call_args = Vec::with_capacity(1 + exprs.len());
+        call_args.push(CallArg::Expr(template_obj));
+        for e in exprs {
+            call_args.push(CallArg::Expr(e));
+        }
+        Ok(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(tag),
+                args: call_args,
+                optional: false,
+            },
+            span,
+        })
+    }
+
     fn parse_new_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect(&TokenKind::New)?.span.start;
+        if self.eat(&TokenKind::Dot)? {
+            let (prop, prop_span) = self.expect_ident()?;
+            if self.interner.resolve(prop) == "target" {
+                return Ok(Expr {
+                    kind: ExprKind::Ident(atoms::UNDEFINED),
+                    span: Span::new(start, prop_span.end),
+                });
+            }
+            return Err(ParseError {
+                message: format!(
+                    "Expected 'target' after 'new.', got '{}'",
+                    self.interner.resolve(prop)
+                ),
+                span: prop_span,
+            });
+        }
         let mut callee = if self.cur.kind == TokenKind::New {
             self.parse_new_expr()?
         } else {
@@ -1514,6 +1709,16 @@ impl<'a> Parser<'a> {
                 let atom = self.interner.intern("let");
                 Ok(Expr { kind: ExprKind::Ident(atom), span: tok.span })
             }
+            TokenKind::Await if !self.in_async => {
+                let tok = self.bump()?;
+                let atom = self.interner.intern("await");
+                Ok(Expr { kind: ExprKind::Ident(atom), span: tok.span })
+            }
+            TokenKind::Yield if !self.in_generator => {
+                let tok = self.bump()?;
+                let atom = self.interner.intern("yield");
+                Ok(Expr { kind: ExprKind::Ident(atom), span: tok.span })
+            }
             TokenKind::LParen => {
                 self.bump()?;
                 let expr = self.parse_expr(true)?;
@@ -1643,8 +1848,18 @@ impl<'a> Parser<'a> {
 
             let key = self.parse_prop_key()?;
             if self.cur.kind == TokenKind::LParen {
-                let params = self.parse_param_list()?;
-                let body = self.parse_block_vec()?;
+                let prev_async = self.in_async;
+                let prev_gen = self.in_generator;
+                self.in_async = is_async;
+                self.in_generator = is_generator;
+                let parsed = (|| -> Result<_, ParseError> {
+                    let params = self.parse_param_list()?;
+                    let body = self.parse_block_vec()?;
+                    Ok((params, body))
+                })();
+                self.in_async = prev_async;
+                self.in_generator = prev_gen;
+                let (params, body) = parsed?;
                 let fn_name = match &key {
                     PropKey::Ident(a) => Some(*a),
                     _ => None,

@@ -729,6 +729,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodra-test262"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-bytecode",
+ "kodra-jit",
+ "kodra-parser",
+ "kodra-vm",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
 name = "kodra-vm"
 version = "0.1.0"
 dependencies = [

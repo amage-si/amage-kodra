@@ -146,6 +146,7 @@ pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     pub line_before: bool,
+    last_template_raw: Box<str>,
 }
 
 impl<'a> Lexer<'a> {
@@ -166,7 +167,13 @@ impl<'a> Lexer<'a> {
             bytes,
             pos,
             line_before: false,
+            last_template_raw: Box::from(""),
         }
+    }
+
+    #[inline]
+    pub fn last_template_raw(&self) -> &str {
+        &self.last_template_raw
     }
 
     #[inline]
@@ -446,8 +453,19 @@ impl<'a> Lexer<'a> {
             b'"' | b'\'' => self.lex_string(b)?,
             b'`' => self.lex_template(true)?,
             b'0'..=b'9' => self.lex_number()?,
-            c if is_ident_start_byte(c) => self.lex_ident(interner),
-            _ if !b.is_ascii() => self.lex_ident(interner),
+            b'\\' => self.lex_ident_escaped(interner, start)?,
+            c if is_ident_start_byte(c) => self.lex_ident(interner)?,
+            _ if !b.is_ascii() => {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                if is_ident_start_char(ch) {
+                    self.lex_ident(interner)?
+                } else {
+                    return Err(LexError {
+                        message: format!("Unexpected character '{ch}'"),
+                        span: Span::new(start, start + ch.len_utf8() as u32),
+                    });
+                }
+            }
             _ => {
                 return Err(LexError {
                     message: format!("Unexpected character '{}'", b as char),
@@ -484,7 +502,27 @@ impl<'a> Lexer<'a> {
             let b = self.bytes[self.pos];
             match b {
                 b'\\' => {
-                    self.pos += 2;
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        break;
+                    }
+                    let nb = self.bytes[self.pos];
+                    if nb == b'\n' || nb == b'\r' {
+                        break;
+                    }
+                    if nb == 0xE2
+                        && self.pos + 2 < self.bytes.len()
+                        && self.bytes[self.pos + 1] == 0x80
+                        && (self.bytes[self.pos + 2] == 0xA8 || self.bytes[self.pos + 2] == 0xA9)
+                    {
+                        break;
+                    }
+                    if nb.is_ascii() {
+                        self.pos += 1;
+                    } else {
+                        let ch = self.src[self.pos..].chars().next().unwrap();
+                        self.pos += ch.len_utf8();
+                    }
                 }
                 b'[' => {
                     in_class = true;
@@ -499,7 +537,17 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 b'\n' | b'\r' => break,
-                _ => self.pos += 1,
+                0xE2 if self.pos + 2 < self.bytes.len()
+                    && self.bytes[self.pos + 1] == 0x80
+                    && (self.bytes[self.pos + 2] == 0xA8 || self.bytes[self.pos + 2] == 0xA9) =>
+                {
+                    break;
+                }
+                _ if b.is_ascii() => self.pos += 1,
+                _ => {
+                    let ch = self.src[self.pos..].chars().next().unwrap();
+                    self.pos += ch.len_utf8();
+                }
             }
         }
         if !closed {
@@ -511,10 +559,55 @@ impl<'a> Lexer<'a> {
         let pattern: Box<str> = self.src[pat_start..self.pos].into();
         self.pos += 1; // skip closing `/`
         let flags_start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
-            self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if is_ident_continue_byte(b) {
+                self.pos += 1;
+            } else if !b.is_ascii() {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                if is_ident_continue_char(ch) {
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
-        let flags: Box<str> = self.src[flags_start..self.pos].into();
+        let flags_str = &self.src[flags_start..self.pos];
+        let mut seen: u8 = 0;
+        for b in flags_str.bytes() {
+            let bit = match b {
+                b'd' => 1 << 0,
+                b'g' => 1 << 1,
+                b'i' => 1 << 2,
+                b'm' => 1 << 3,
+                b's' => 1 << 4,
+                b'u' => 1 << 5,
+                b'v' => 1 << 6,
+                b'y' => 1 << 7,
+                _ => {
+                    return Err(LexError {
+                        message: format!("Invalid regular expression flags '{flags_str}'"),
+                        span: Span::new(flags_start as u32, self.pos as u32),
+                    });
+                }
+            };
+            if (seen & bit) != 0 {
+                return Err(LexError {
+                    message: format!("Duplicate regular expression flag in '{flags_str}'"),
+                    span: Span::new(flags_start as u32, self.pos as u32),
+                });
+            }
+            seen |= bit;
+        }
+        if (seen & (1 << 5)) != 0 && (seen & (1 << 6)) != 0 {
+            return Err(LexError {
+                message: "Invalid regular expression flags: cannot combine 'u' and 'v'".into(),
+                span: Span::new(flags_start as u32, self.pos as u32),
+            });
+        }
+        let flags: Box<str> = flags_str.into();
         Ok(Token {
             kind: TokenKind::RegExp(pattern, flags),
             span: Span::new(slash_start as u32, self.pos as u32),
@@ -528,11 +621,13 @@ impl<'a> Lexer<'a> {
             self.pos += 1; // skip opening '`'
         }
         let mut out = String::new();
+        let mut raw = String::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
                 b'`' => {
                     self.pos += 1;
+                    self.last_template_raw = raw.into_boxed_str();
                     return Ok(if is_head {
                         TokenKind::TemplateNoSub(out.into_boxed_str())
                     } else {
@@ -541,6 +636,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'$' if self.peek2() == Some(b'{') => {
                     self.pos += 2;
+                    self.last_template_raw = raw.into_boxed_str();
                     return Ok(if is_head {
                         TokenKind::TemplateHead(out.into_boxed_str())
                     } else {
@@ -548,8 +644,19 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 b'\\' => {
+                    raw.push('\\');
                     self.pos += 1;
-                    self.read_escape(&mut out, start)?;
+                    let esc_start = self.pos;
+                    if self.peek() == Some(b'\r') {
+                        self.pos += 1;
+                        if self.peek() == Some(b'\n') {
+                            self.pos += 1;
+                        }
+                        raw.push('\n');
+                    } else {
+                        self.read_escape(&mut out, start)?;
+                        raw.push_str(&self.src[esc_start..self.pos]);
+                    }
                 }
                 b'\r' => {
                     self.pos += 1;
@@ -557,11 +664,13 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                     out.push('\n');
+                    raw.push('\n');
                 }
                 _ => {
                     let ch = self.src[self.pos..].chars().next().unwrap();
                     self.pos += ch.len_utf8();
                     out.push(ch);
+                    raw.push(ch);
                 }
             }
         }
@@ -667,10 +776,22 @@ impl<'a> Lexer<'a> {
                         });
                     }
                     self.pos += 1;
+                    if hex_str.is_empty() {
+                        return Err(LexError {
+                            message: "Invalid unicode escape".into(),
+                            span: Span::new(start, self.pos as u32),
+                        });
+                    }
                     let code = u32::from_str_radix(hex_str, 16).map_err(|_| LexError {
                         message: "Invalid unicode escape".into(),
                         span: Span::new(start, self.pos as u32),
                     })?;
+                    if code > 0x10_FFFF {
+                        return Err(LexError {
+                            message: "Undefined Unicode code-point".into(),
+                            span: Span::new(start, self.pos as u32),
+                        });
+                    }
                     out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 } else {
                     let code = self.read_hex_digits(4, start)?;
@@ -721,6 +842,71 @@ impl<'a> Lexer<'a> {
         })
     }
 
+    fn check_after_number(&self, start: usize) -> Result<(), LexError> {
+        if let Some(b) = self.peek() {
+            if b.is_ascii_digit() || is_ident_start_byte(b) || b == b'\\' {
+                return Err(LexError {
+                    message: "Identifier or digit directly after numeric literal".into(),
+                    span: Span::new(start as u32, (self.pos + 1) as u32),
+                });
+            }
+            if !b.is_ascii() {
+                if let Some(ch) = self.src[self.pos..].chars().next() {
+                    if is_ident_start_char(ch) {
+                        return Err(LexError {
+                            message: "Identifier directly after numeric literal".into(),
+                            span: Span::new(start as u32, (self.pos + ch.len_utf8()) as u32),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_dec_digits(
+        &mut self,
+        start: usize,
+        require_digits: bool,
+    ) -> Result<(usize, bool), LexError> {
+        let mut digits = 0usize;
+        let mut has_sep = false;
+        let mut prev_sep = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_digit() {
+                digits += 1;
+                prev_sep = false;
+                self.pos += 1;
+            } else if b == b'_' {
+                if digits == 0 || prev_sep {
+                    return Err(LexError {
+                        message: "Invalid numeric separator '_'".into(),
+                        span: Span::new(start as u32, (self.pos + 1) as u32),
+                    });
+                }
+                has_sep = true;
+                prev_sep = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if prev_sep {
+            return Err(LexError {
+                message: "Numeric separator '_' cannot be trailing".into(),
+                span: Span::new(start as u32, self.pos as u32),
+            });
+        }
+        if require_digits && digits == 0 {
+            return Err(LexError {
+                message: "Expected digits in numeric literal".into(),
+                span: Span::new(start as u32, self.pos as u32),
+            });
+        }
+        Ok((digits, has_sep))
+    }
+
     fn lex_number(&mut self) -> Result<TokenKind, LexError> {
         let start = self.pos;
         if self.bytes[self.pos] == b'0' && self.pos + 1 < self.bytes.len() {
@@ -737,37 +923,88 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     return self.lex_radix_int(8, start);
                 }
+                b'_' => {
+                    return Err(LexError {
+                        message: "Numeric separator is not allowed after leading zero".into(),
+                        span: Span::new(start as u32, (self.pos + 2) as u32),
+                    });
+                }
+                b'0'..=b'9' => {
+                    // Legacy octal (e.g. `010` -> 8, `077` -> 63) or non-octal decimal (`08`, `09`)
+                    self.pos += 1;
+                    let mut all_octal = true;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b.is_ascii_digit() {
+                            if b > b'7' {
+                                all_octal = false;
+                            }
+                            self.pos += 1;
+                        } else if b == b'_' {
+                            return Err(LexError {
+                                message: "Numeric separator is not allowed in legacy octal literal".into(),
+                                span: Span::new(start as u32, (self.pos + 1) as u32),
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                    // If followed by `.` or `e`/`E`, parse as regular decimal float (e.g. `010.5`, `010e2`).
+                    if !matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+                        self.check_after_number(start)?;
+                        let raw = &self.src[start..self.pos];
+                        if all_octal {
+                            let mut val: u64 = 0;
+                            let mut overflow = false;
+                            for &b in &raw.as_bytes()[1..] {
+                                let d = (b - b'0') as u64;
+                                if !overflow {
+                                    match val.checked_mul(8).and_then(|v| v.checked_add(d)) {
+                                        Some(v) => val = v,
+                                        None => overflow = true,
+                                    }
+                                }
+                            }
+                            if !overflow && val <= i32::MAX as u64 {
+                                return Ok(TokenKind::Int(val as i32));
+                            }
+                            if !overflow {
+                                return Ok(TokenKind::Float(val as f64));
+                            }
+                            let mut f = 0.0f64;
+                            for &b in &raw.as_bytes()[1..] {
+                                f = f * 8.0 + (b - b'0') as f64;
+                            }
+                            return Ok(TokenKind::Float(f));
+                        } else {
+                            if let Ok(i) = raw.parse::<i32>() {
+                                return Ok(TokenKind::Int(i));
+                            }
+                            let f = raw.parse::<f64>().map_err(|_| LexError {
+                                message: format!("Invalid number literal '{raw}'"),
+                                span: Span::new(start as u32, self.pos as u32),
+                            })?;
+                            return Ok(TokenKind::Float(f));
+                        }
+                    }
+                    // Reset to fall through to standard decimal float parsing
+                    self.pos = start;
+                }
                 _ => {}
             }
         }
 
         let mut is_float = false;
-        let mut has_sep = false;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else if b == b'_' {
-                has_sep = true;
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        let (int_digits, mut has_sep) = if self.peek() == Some(b'.') {
+            (0, false)
+        } else {
+            self.scan_dec_digits(start, true)?
+        };
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else if b == b'_' {
-                    has_sep = true;
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            let (_frac_digits, frac_sep) = self.scan_dec_digits(start, int_digits == 0)?;
+            has_sep |= frac_sep;
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
@@ -775,18 +1012,10 @@ impl<'a> Lexer<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else if b == b'_' {
-                    has_sep = true;
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            let (_exp_digits, exp_sep) = self.scan_dec_digits(start, true)?;
+            has_sep |= exp_sep;
         }
+        self.check_after_number(start)?;
 
         let raw = &self.src[start..self.pos];
         let cleaned;
@@ -814,9 +1043,17 @@ impl<'a> Lexer<'a> {
         let mut val: u64 = 0;
         let mut overflow = false;
         let mut digits = 0usize;
+        let mut prev_sep = false;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'_' {
+                if digits == 0 || prev_sep {
+                    return Err(LexError {
+                        message: "Invalid numeric separator '_' in radix literal".into(),
+                        span: Span::new(start as u32, (self.pos + 1) as u32),
+                    });
+                }
+                prev_sep = true;
                 self.pos += 1;
                 continue;
             }
@@ -827,9 +1064,13 @@ impl<'a> Lexer<'a> {
                 _ => break,
             };
             if d >= radix {
-                break;
+                return Err(LexError {
+                    message: format!("Invalid digit '{}' for base-{radix} literal", b as char),
+                    span: Span::new(start as u32, (self.pos + 1) as u32),
+                });
             }
             digits += 1;
+            prev_sep = false;
             self.pos += 1;
             if !overflow {
                 match val.checked_mul(radix as u64).and_then(|v| v.checked_add(d as u64)) {
@@ -838,12 +1079,19 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        if prev_sep {
+            return Err(LexError {
+                message: "Numeric separator '_' cannot be trailing".into(),
+                span: Span::new(start as u32, self.pos as u32),
+            });
+        }
         if digits == 0 {
             return Err(LexError {
                 message: "Expected digits after radix prefix".into(),
                 span: Span::new(start as u32, self.pos as u32),
             });
         }
+        self.check_after_number(start)?;
         if !overflow && val <= i32::MAX as u64 {
             return Ok(TokenKind::Int(val as i32));
         }
@@ -866,15 +1114,108 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Float(f))
     }
 
-    fn lex_ident(&mut self, interner: &mut Interner) -> TokenKind {
+    fn read_unicode_ident_escape(&mut self, start: u32) -> Result<char, LexError> {
+        if self.peek() != Some(b'\\') || self.peek2() != Some(b'u') {
+            return Err(LexError {
+                message: "Invalid unicode escape in identifier".into(),
+                span: Span::new(start, self.pos as u32),
+            });
+        }
+        self.pos += 2; // skip `\u`
+        let code = if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let hex_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'}' {
+                self.pos += 1;
+            }
+            let hex_str = &self.src[hex_start..self.pos];
+            if self.peek() != Some(b'}') || hex_str.is_empty() {
+                return Err(LexError {
+                    message: "Invalid unicode escape in identifier".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            }
+            self.pos += 1;
+            u32::from_str_radix(hex_str, 16).map_err(|_| LexError {
+                message: "Invalid unicode escape in identifier".into(),
+                span: Span::new(start, self.pos as u32),
+            })?
+        } else {
+            self.read_hex_digits(4, start)?
+        };
+        if code > 0x10_FFFF {
+            return Err(LexError {
+                message: "Undefined Unicode code-point in identifier".into(),
+                span: Span::new(start, self.pos as u32),
+            });
+        }
+        char::from_u32(code).ok_or_else(|| LexError {
+            message: "Invalid surrogate code point in identifier".into(),
+            span: Span::new(start, self.pos as u32),
+        })
+    }
+
+    fn lex_ident_escaped(
+        &mut self,
+        interner: &mut Interner,
+        start: u32,
+    ) -> Result<TokenKind, LexError> {
+        let first = self.read_unicode_ident_escape(start)?;
+        if !is_ident_start_char(first) {
+            return Err(LexError {
+                message: format!("Invalid Unicode escape sequence '\\u{{{:X}}}' at start of identifier", first as u32),
+                span: Span::new(start, self.pos as u32),
+            });
+        }
+        let mut out = String::new();
+        out.push(first);
+        self.lex_ident_tail_into(&mut out, start)?;
+        Ok(TokenKind::Ident(interner.intern(&out)))
+    }
+
+    fn lex_ident_tail_into(&mut self, out: &mut String, start: u32) -> Result<(), LexError> {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if is_ident_continue_byte(b) {
+                out.push(b as char);
+                self.pos += 1;
+            } else if b == b'\\' {
+                let ch = self.read_unicode_ident_escape(start)?;
+                if !is_ident_continue_char(ch) {
+                    return Err(LexError {
+                        message: format!("Invalid Unicode escape sequence '\\u{{{:X}}}' in identifier", ch as u32),
+                        span: Span::new(start, self.pos as u32),
+                    });
+                }
+                out.push(ch);
+            } else if !b.is_ascii() {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                if is_ident_continue_char(ch) {
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn lex_ident(&mut self, interner: &mut Interner) -> Result<TokenKind, LexError> {
         let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if is_ident_continue_byte(b) {
                 self.pos += 1;
+            } else if b == b'\\' {
+                let mut out = String::from(&self.src[start..self.pos]);
+                self.lex_ident_tail_into(&mut out, start as u32)?;
+                return Ok(TokenKind::Ident(interner.intern(&out)));
             } else if !b.is_ascii() {
                 let ch = self.src[self.pos..].chars().next().unwrap();
-                if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                if is_ident_continue_char(ch) {
                     self.pos += ch.len_utf8();
                 } else {
                     break;
@@ -884,7 +1225,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let s = &self.src[start..self.pos];
-        match s {
+        let kind = match s {
             "await" => TokenKind::Await,
             "break" => TokenKind::Break,
             "case" => TokenKind::Case,
@@ -924,7 +1265,8 @@ impl<'a> Lexer<'a> {
             "with" => TokenKind::With,
             "yield" => TokenKind::Yield,
             _ => TokenKind::Ident(interner.intern(s)),
-        }
+        };
+        Ok(kind)
     }
 }
 
@@ -936,4 +1278,14 @@ const fn is_ident_start_byte(b: u8) -> bool {
 #[inline]
 const fn is_ident_continue_byte(b: u8) -> bool {
     matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$')
+}
+
+#[inline]
+fn is_ident_start_char(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+#[inline]
+fn is_ident_continue_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '\u{200C}' || ch == '\u{200D}'
 }

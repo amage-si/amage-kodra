@@ -227,6 +227,29 @@ pub struct Heap {
     pub regexp_root_shape: ShapeId,
     pub error_root_shape: ShapeId,
     pub promise_root_shape: ShapeId,
+
+    // GC free lists for O(1) slot reuse across all arena tables
+    pub free_objects: Vec<u32>,
+    pub free_arrays: Vec<u32>,
+    pub free_overflow: Vec<u32>,
+    pub free_strings: Vec<u32>,
+    pub free_closures: Vec<u32>,
+    pub free_upvalues: Vec<u32>,
+    pub free_maps: Vec<u32>,
+    pub free_sets: Vec<u32>,
+    pub free_dates: Vec<u32>,
+    pub free_regexps: Vec<u32>,
+    pub free_errors: Vec<u32>,
+    pub free_promises: Vec<u32>,
+    pub free_iters: Vec<u32>,
+    pub free_bound_fns: Vec<u32>,
+    pub free_native_fns: Vec<u32>,
+
+    // GC allocation & collection telemetry
+    pub alloc_since_gc: usize,
+    pub total_gc_runs: usize,
+    pub total_freed_objects: usize,
+    pub total_freed_strings: usize,
 }
 
 impl Default for Heap {
@@ -279,10 +302,43 @@ impl Heap {
             regexp_root_shape: 0,
             error_root_shape: 0,
             promise_root_shape: 0,
+            free_objects: Vec::new(),
+            free_arrays: Vec::new(),
+            free_overflow: Vec::new(),
+            free_strings: Vec::new(),
+            free_closures: Vec::new(),
+            free_upvalues: Vec::new(),
+            free_maps: Vec::new(),
+            free_sets: Vec::new(),
+            free_dates: Vec::new(),
+            free_regexps: Vec::new(),
+            free_errors: Vec::new(),
+            free_promises: Vec::new(),
+            free_iters: Vec::new(),
+            free_bound_fns: Vec::new(),
+            free_native_fns: Vec::new(),
+            alloc_since_gc: 0,
+            total_gc_runs: 0,
+            total_freed_objects: 0,
+            total_freed_strings: 0,
         };
         // String 0 is always empty string ""
         heap.alloc_str("");
+        heap.alloc_since_gc = 0;
         heap
+    }
+
+    #[inline(always)]
+    fn alloc_string_slot(&mut self, boxed: Box<str>) -> u32 {
+        self.alloc_since_gc += 1;
+        if let Some(id) = self.free_strings.pop() {
+            self.strings[id as usize] = boxed;
+            id
+        } else {
+            let id = self.strings.len() as u32;
+            self.strings.push(boxed);
+            id
+        }
     }
 
     #[inline]
@@ -291,15 +347,12 @@ impl Heap {
             if let Some(&id) = self.str_intern.get(s) {
                 return id;
             }
-            let id = self.strings.len() as u32;
             let boxed: Box<str> = s.into();
-            self.strings.push(boxed.clone());
+            let id = self.alloc_string_slot(boxed.clone());
             self.str_intern.insert(boxed, id);
             return id;
         }
-        let id = self.strings.len() as u32;
-        self.strings.push(s.into());
-        id
+        self.alloc_string_slot(s.into())
     }
 
     #[inline]
@@ -308,15 +361,12 @@ impl Heap {
             if let Some(&id) = self.str_intern.get(s.as_str()) {
                 return id;
             }
-            let id = self.strings.len() as u32;
             let boxed: Box<str> = s.into_boxed_str();
-            self.strings.push(boxed.clone());
+            let id = self.alloc_string_slot(boxed.clone());
             self.str_intern.insert(boxed, id);
             return id;
         }
-        let id = self.strings.len() as u32;
-        self.strings.push(s.into_boxed_str());
-        id
+        self.alloc_string_slot(s.into_boxed_str())
     }
 
     #[inline]
@@ -326,9 +376,16 @@ impl Heap {
 
     #[inline]
     pub fn alloc_obj(&mut self, shape: ShapeId, kind: ObjKind, extra: u32) -> u32 {
-        let id = self.objects.len() as u32;
-        self.objects.push(JsObject::new(shape, kind, extra));
-        id
+        self.alloc_since_gc += 1;
+        let obj = JsObject::new(shape, kind, extra);
+        if let Some(id) = self.free_objects.pop() {
+            self.objects[id as usize] = obj;
+            id
+        } else {
+            let id = self.objects.len() as u32;
+            self.objects.push(obj);
+            id
+        }
     }
 
     #[inline]
@@ -336,24 +393,44 @@ impl Heap {
         self.alloc_obj(self.plain_root_shape, ObjKind::Plain, NO_EXTRA)
     }
 
+    #[inline]
+    pub fn alloc_overflow(&mut self, mut ov: Vec<Value>) -> u32 {
+        let hdr = ArrayHeader {
+            ptr: ov.as_mut_ptr(),
+            len: ov.len(),
+        };
+        if let Some(ov_id) = self.free_overflow.pop() {
+            let idx = ov_id as usize;
+            self.overflow_slots[idx] = ov;
+            self.overflow_headers[idx] = hdr;
+            ov_id
+        } else {
+            let ov_id = self.overflow_slots.len() as u32;
+            self.overflow_slots.push(ov);
+            self.overflow_headers.push(hdr);
+            ov_id
+        }
+    }
+
     /// Allocate a plain object directly in a cached final `ShapeId` with its initial slot values!
     #[inline]
     pub fn alloc_literal_obj(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
-        let id = self.objects.len() as u32;
+        self.alloc_since_gc += 1;
         let mut obj = JsObject::new(shape, ObjKind::Plain, NO_EXTRA);
         obj.slot_len = vals.len() as u16;
         let inline_n = vals.len().min(INLINE_SLOTS);
         obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
         if vals.len() > INLINE_SLOTS {
-            let mut ov = vals[INLINE_SLOTS..].to_vec();
-            let hdr = ArrayHeader { ptr: ov.as_mut_ptr(), len: ov.len() };
-            let ov_id = self.overflow_slots.len() as u32;
-            self.overflow_slots.push(ov);
-            self.overflow_headers.push(hdr);
-            obj.overflow = ov_id;
+            obj.overflow = self.alloc_overflow(vals[INLINE_SLOTS..].to_vec());
         }
-        self.objects.push(obj);
-        id
+        if let Some(id) = self.free_objects.pop() {
+            self.objects[id as usize] = obj;
+            id
+        } else {
+            let id = self.objects.len() as u32;
+            self.objects.push(obj);
+            id
+        }
     }
 
     #[inline]
@@ -380,13 +457,21 @@ impl Heap {
 
     #[inline]
     pub fn alloc_array(&mut self, mut elems: Vec<Value>) -> u32 {
-        let arr_id = self.arrays.len() as u32;
         let hdr = ArrayHeader {
             ptr: elems.as_mut_ptr(),
             len: elems.len(),
         };
-        self.arrays.push(elems);
-        self.array_headers.push(hdr);
+        let arr_id = if let Some(id) = self.free_arrays.pop() {
+            let idx = id as usize;
+            self.arrays[idx] = elems;
+            self.array_headers[idx] = hdr;
+            id
+        } else {
+            let id = self.arrays.len() as u32;
+            self.arrays.push(elems);
+            self.array_headers.push(hdr);
+            id
+        };
         self.alloc_obj(self.array_root_shape, ObjKind::Array, arr_id)
     }
 
@@ -410,32 +495,165 @@ impl Heap {
 
     #[inline]
     pub fn alloc_closure(&mut self, chunk_idx: u32, upvalues: Vec<u32>) -> u32 {
-        let cid = self.closures.len() as u32;
-        self.closures.push(ClosureData {
+        let data = ClosureData {
             chunk_idx,
             upvalues,
             home_proto: INVALID_OBJ,
-        });
+        };
+        let cid = if let Some(id) = self.free_closures.pop() {
+            self.closures[id as usize] = data;
+            id
+        } else {
+            let id = self.closures.len() as u32;
+            self.closures.push(data);
+            id
+        };
         self.alloc_obj(self.fn_root_shape, ObjKind::Closure, cid)
     }
 
     #[inline]
+    pub fn alloc_upvalue(&mut self, state: UpvalueState) -> u32 {
+        if let Some(id) = self.free_upvalues.pop() {
+            self.upvalues[id as usize] = state;
+            id
+        } else {
+            let id = self.upvalues.len() as u32;
+            self.upvalues.push(state);
+            id
+        }
+    }
+
+    #[inline]
     pub fn alloc_native_fn(&mut self, name: Atom, func: NativeFnPtr) -> u32 {
-        let nid = self.native_fns.len() as u32;
-        self.native_fns.push(NativeFnData { name, func });
+        let data = NativeFnData { name, func };
+        let nid = if let Some(id) = self.free_native_fns.pop() {
+            self.native_fns[id as usize] = data;
+            id
+        } else {
+            let id = self.native_fns.len() as u32;
+            self.native_fns.push(data);
+            id
+        };
         self.alloc_obj(self.fn_root_shape, ObjKind::NativeFn, nid)
     }
 
     #[inline]
+    pub fn alloc_bound_fn(&mut self, data: BoundFnData) -> u32 {
+        let bid = if let Some(id) = self.free_bound_fns.pop() {
+            self.bound_fns[id as usize] = data;
+            id
+        } else {
+            let id = self.bound_fns.len() as u32;
+            self.bound_fns.push(data);
+            id
+        };
+        self.alloc_obj(self.fn_root_shape, ObjKind::BoundFn, bid)
+    }
+
+    #[inline]
+    pub fn alloc_map(&mut self, data: MapData) -> u32 {
+        let mid = if let Some(id) = self.free_maps.pop() {
+            self.maps[id as usize] = data;
+            id
+        } else {
+            let id = self.maps.len() as u32;
+            self.maps.push(data);
+            id
+        };
+        self.alloc_obj(self.map_root_shape, ObjKind::Map, mid)
+    }
+
+    #[inline]
+    pub fn alloc_set(&mut self, data: SetData) -> u32 {
+        let sid = if let Some(id) = self.free_sets.pop() {
+            self.sets[id as usize] = data;
+            id
+        } else {
+            let id = self.sets.len() as u32;
+            self.sets.push(data);
+            id
+        };
+        self.alloc_obj(self.set_root_shape, ObjKind::Set, sid)
+    }
+
+    #[inline]
+    pub fn alloc_date(&mut self, ms: f64) -> u32 {
+        let did = if let Some(id) = self.free_dates.pop() {
+            self.dates[id as usize] = ms;
+            id
+        } else {
+            let id = self.dates.len() as u32;
+            self.dates.push(ms);
+            id
+        };
+        self.alloc_obj(self.date_root_shape, ObjKind::Date, did)
+    }
+
+    #[inline]
+    pub fn alloc_regexp(&mut self, pattern: Box<str>, flags: Box<str>) -> u32 {
+        let data = RegExpData {
+            pattern,
+            flags,
+            last_index: 0,
+        };
+        let rid = if let Some(id) = self.free_regexps.pop() {
+            self.regexps[id as usize] = data;
+            id
+        } else {
+            let id = self.regexps.len() as u32;
+            self.regexps.push(data);
+            id
+        };
+        self.alloc_obj(self.regexp_root_shape, ObjKind::RegExp, rid)
+    }
+
+    #[inline]
+    pub fn alloc_promise_data(&mut self, data: PromiseData) -> (u32, u32) {
+        let pid = if let Some(id) = self.free_promises.pop() {
+            self.promises[id as usize] = data;
+            id
+        } else {
+            let id = self.promises.len() as u32;
+            self.promises.push(data);
+            id
+        };
+        let oid = self.alloc_obj(self.promise_root_shape, ObjKind::Promise, pid);
+        (oid, pid)
+    }
+
+    #[inline]
+    pub fn alloc_iter(&mut self, kind: IterKind) -> u32 {
+        let data = IterData { kind, index: 0 };
+        let iid = if let Some(id) = self.free_iters.pop() {
+            self.iters[id as usize] = data;
+            id
+        } else {
+            let id = self.iters.len() as u32;
+            self.iters.push(data);
+            id
+        };
+        self.alloc_obj(self.plain_root_shape, ObjKind::Iterator, iid)
+    }
+
+    #[inline]
     pub fn alloc_error(&mut self, name: &str, message: String) -> u32 {
-        let eid = self.errors.len() as u32;
-        self.errors.push(ErrorData {
+        let msg_box = message.into_boxed_str();
+        let msg_for_prop = msg_box.clone();
+        let data = ErrorData {
             name: name.into(),
-            message: message.into_boxed_str(),
-        });
+            message: msg_box,
+        };
+        let eid = if let Some(id) = self.free_errors.pop() {
+            self.errors[id as usize] = data;
+            id
+        } else {
+            let id = self.errors.len() as u32;
+            self.errors.push(data);
+            id
+        };
         let obj = self.alloc_obj(self.error_root_shape, ObjKind::Error, eid);
         let name_val = Value::from_str_id(self.alloc_str(name));
-        let msg_val = Value::from_str_id(self.alloc_str(&self.errors[eid as usize].message.clone()));
+        let msg_val = Value::from_str_id(self.alloc_str(&msg_for_prop));
         self.set_own_prop(obj, kodra_ast::atoms::NAME, name_val);
         self.set_own_prop(obj, kodra_ast::atoms::MESSAGE, msg_val);
         obj
@@ -465,11 +683,7 @@ impl Heap {
             let ov_idx = idx - INLINE_SLOTS;
             let mut ov_id = self.objects[obj_id as usize].overflow;
             if ov_id == NO_OVERFLOW {
-                let mut v = Vec::with_capacity(8);
-                let hdr = ArrayHeader { ptr: v.as_mut_ptr(), len: 0 };
-                ov_id = self.overflow_slots.len() as u32;
-                self.overflow_slots.push(v);
-                self.overflow_headers.push(hdr);
+                ov_id = self.alloc_overflow(Vec::with_capacity(8));
                 self.objects[obj_id as usize].overflow = ov_id;
             }
             let ov = &mut self.overflow_slots[ov_id as usize];
@@ -525,19 +739,21 @@ impl Heap {
         self.objects[obj_id as usize].slot_len = vals.len() as u16;
         let inline_n = vals.len().min(INLINE_SLOTS);
         self.objects[obj_id as usize].inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
+        if inline_n < INLINE_SLOTS {
+            self.objects[obj_id as usize].inline_slots[inline_n..INLINE_SLOTS]
+                .fill(Value::UNDEFINED);
+        }
         if vals.len() > INLINE_SLOTS {
             let ov_id = self.objects[obj_id as usize].overflow;
             if ov_id != NO_OVERFLOW {
                 self.overflow_slots[ov_id as usize] = vals[INLINE_SLOTS..].to_vec();
                 self.sync_overflow_header(ov_id as usize);
             } else {
-                let mut v = vals[INLINE_SLOTS..].to_vec();
-                let hdr = ArrayHeader { ptr: v.as_mut_ptr(), len: v.len() };
-                let id = self.overflow_slots.len() as u32;
-                self.overflow_slots.push(v);
-                self.overflow_headers.push(hdr);
+                let id = self.alloc_overflow(vals[INLINE_SLOTS..].to_vec());
                 self.objects[obj_id as usize].overflow = id;
             }
+        } else {
+            self.objects[obj_id as usize].overflow = NO_OVERFLOW;
         }
         true
     }

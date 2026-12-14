@@ -1,7 +1,8 @@
 use crate::builtins;
+use crate::gc::INITIAL_GC_THRESHOLD;
 use crate::heap::{
-    map_key_hash, ArrayHeader, Heap, IterData, IterKind, JsObject, ObjKind, PromiseData,
-    PromiseState, UpvalueState, NO_EXTRA,
+    map_key_hash, ArrayHeader, Heap, IterKind, JsObject, ObjKind, PromiseData, PromiseState,
+    UpvalueState, NO_EXTRA,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
@@ -44,10 +45,10 @@ struct ExceptionHandler {
 }
 
 #[derive(Debug, Clone)]
-struct Microtask {
-    callback: Value,
-    arg: Value,
-    target_promise: u32,
+pub(crate) struct Microtask {
+    pub(crate) callback: Value,
+    pub(crate) arg: Value,
+    pub(crate) target_promise: u32,
 }
 
 /// Core Kodra JavaScript Virtual Machine.
@@ -82,7 +83,7 @@ pub struct Vm {
     pub open_upvalues: Vec<(usize, u32)>,
     handlers: Vec<ExceptionHandler>,
     pub pending_finally_err: Option<Value>,
-    microtasks: VecDeque<Microtask>,
+    pub(crate) microtasks: VecDeque<Microtask>,
 
     // Optional native JIT compiler and dispatch table
     pub jit_enabled: bool,
@@ -99,6 +100,13 @@ pub struct Vm {
     pub start_instant: Instant,
     rng_state: u64,
     call_depth: usize,
+
+    // Arena GC threshold & exact root stacks for active Rust frames
+    pub gc_threshold: usize,
+    pub(crate) active_frames: Vec<(u32, Value)>,
+    pub(crate) temp_roots: Vec<Value>,
+    pub(crate) active_microtask_promises: Vec<u32>,
+    pub(crate) native_depth: usize,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -155,6 +163,11 @@ impl Vm {
             start_instant: Instant::now(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
             call_depth: 0,
+            gc_threshold: INITIAL_GC_THRESHOLD,
+            active_frames: Vec::with_capacity(64),
+            temp_roots: Vec::with_capacity(16),
+            active_microtask_promises: Vec::with_capacity(16),
+            native_depth: 0,
         };
         builtins::install_builtins(&mut vm);
         for p in [
@@ -172,6 +185,7 @@ impl Vm {
         ] {
             vm.heap.mark_as_proto(p);
         }
+        vm.heap.alloc_since_gc = 0;
         vm.sync_jit_ptrs();
         vm
     }
@@ -264,7 +278,13 @@ impl Vm {
         let script_closure = self.heap.alloc_closure(base_chunk as u32, Vec::new());
         let this_val = Value::from_obj_id(self.global_obj);
         let res = self.call_closure(script_closure, this_val, &[]);
+        // Root script result (or thrown exception) while draining microtasks, which may trigger GC
+        let res_val = match res {
+            Ok(v) | Err(v) => v,
+        };
+        self.temp_roots.push(res_val);
         self.drain_microtasks();
+        self.temp_roots.pop();
         res.map_err(|thrown| {
             let msg = self.format_exception(thrown);
             RuntimeError { message: msg, thrown }
@@ -979,7 +999,10 @@ impl Vm {
             ObjKind::Closure => self.call_closure(oid, this_val, args),
             ObjKind::NativeFn => {
                 let func = self.heap.native_fns[obj.extra as usize].func;
-                func(self, this_val, args)
+                self.native_depth += 1;
+                let out = func(self, this_val, args);
+                self.native_depth -= 1;
+                out
             }
             ObjKind::BoundFn => {
                 let bf = self.heap.bound_fns[obj.extra as usize].clone();
@@ -1000,7 +1023,10 @@ impl Vm {
             ObjKind::NativeFn => {
                 let func = self.heap.native_fns[obj.extra as usize].func;
                 // Native constructors (Map, Set, Date, Error, Promise, Array, RegExp) construct and return the instance
-                func(self, Value::UNDEFINED, args)
+                self.native_depth += 1;
+                let out = func(self, Value::UNDEFINED, args);
+                self.native_depth -= 1;
+                out
             }
             ObjKind::Closure => {
                 let proto = self
@@ -1091,8 +1117,7 @@ impl Vm {
                 return uv_id;
             }
         }
-        let uv_id = self.heap.upvalues.len() as u32;
-        self.heap.upvalues.push(UpvalueState::Open(stack_idx));
+        let uv_id = self.heap.alloc_upvalue(UpvalueState::Open(stack_idx));
         self.open_upvalues.push((stack_idx, uv_id));
         uv_id
     }
@@ -1120,17 +1145,18 @@ impl Vm {
         self.call_depth += 1;
         let base = self.reg_top;
         let max_regs = self.program.chunks[chunk_idx].max_regs as usize;
-        let needed = base + max_regs + 4;
+        let param_count = self.program.chunks[chunk_idx].param_count as usize;
+        let has_rest = self.program.chunks[chunk_idx].has_rest_param;
+        let frame_regs = max_regs.max(param_count + usize::from(has_rest));
+        let needed = base + frame_regs + 4;
         if needed > self.regs.len() {
             self.regs.resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
         }
         let prev_top = self.reg_top;
-        self.reg_top = base + max_regs;
+        self.reg_top = base + frame_regs;
 
         // Initialize registers & copy arguments directly into r0..r(param_count-1)
-        let param_count = self.program.chunks[chunk_idx].param_count as usize;
-        let has_rest = self.program.chunks[chunk_idx].has_rest_param;
-        for i in 0..max_regs {
+        for i in 0..frame_regs {
             self.regs[base + i] = Value::UNDEFINED;
         }
         let copy_n = param_count.min(args.len());
@@ -1147,9 +1173,15 @@ impl Vm {
             self.regs[base + param_count] = Value::from_obj_id(rest_arr);
         }
 
+        self.active_frames.push((closure_obj, this_val));
+        if self.heap.alloc_since_gc >= self.gc_threshold {
+            self.maybe_collect_garbage_cold();
+        }
+
         let handler_mark = self.handlers.len();
         let res = self.exec_loop(closure_obj, chunk_idx, base, this_val);
 
+        self.active_frames.pop();
         self.handlers.truncate(handler_mark);
         self.close_upvalues_from(base);
         self.reg_top = prev_top;
@@ -1212,17 +1244,7 @@ impl Vm {
                         Constant::RegExp(pat, flags) => {
                             let p = pat.clone();
                             let f = flags.clone();
-                            let rid = self.heap.regexps.len() as u32;
-                            self.heap.regexps.push(crate::heap::RegExpData {
-                                pattern: p,
-                                flags: f,
-                                last_index: 0,
-                            });
-                            Value::from_obj_id(self.heap.alloc_obj(
-                                self.heap.regexp_root_shape,
-                                ObjKind::RegExp,
-                                rid,
-                            ))
+                            Value::from_obj_id(self.heap.alloc_regexp(p, f))
                         }
                         Constant::Func(fidx) => Value::from_int(*fidx as i32),
                     };
@@ -1537,16 +1559,28 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_bool(result);
                 }
                 Op::Jump => {
-                    pc = ins.get_u32() as usize;
+                    let target = ins.get_u32() as usize;
+                    if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                        self.maybe_collect_garbage_cold();
+                    }
+                    pc = target;
                 }
                 Op::JumpIfFalse => {
                     if !self.is_truthy(self.regs[base + ins.dst as usize]) {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                            self.maybe_collect_garbage_cold();
+                        }
+                        pc = target;
                     }
                 }
                 Op::JumpIfTrue => {
                     if self.is_truthy(self.regs[base + ins.dst as usize]) {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                            self.maybe_collect_garbage_cold();
+                        }
+                        pc = target;
                     }
                 }
                 Op::JumpIfNullish => {
@@ -1794,7 +1828,10 @@ impl Vm {
                     };
                     let args_val = self.regs[base + ins.b as usize];
                     let args = try_or_throw!(self.collect_iterable(args_val));
+                    let root_mark = self.temp_roots.len();
+                    self.temp_roots.extend_from_slice(&args);
                     let res = self.call_value(callee, recv, &args);
+                    self.temp_roots.truncate(root_mark);
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Construct => {
@@ -1815,7 +1852,10 @@ impl Vm {
                     let callee = self.regs[base + ins.a as usize];
                     let args_val = self.regs[base + ins.b as usize];
                     let args = try_or_throw!(self.collect_iterable(args_val));
+                    let root_mark = self.temp_roots.len();
+                    self.temp_roots.extend_from_slice(&args);
                     let res = self.construct_value(callee, &args);
+                    self.temp_roots.truncate(root_mark);
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Return => {
@@ -1900,9 +1940,7 @@ impl Vm {
                         }
                         return Err(err);
                     };
-                    let iter_id = self.heap.iters.len() as u32;
-                    self.heap.iters.push(IterData { kind, index: 0 });
-                    let obj = self.heap.alloc_obj(self.heap.plain_root_shape, ObjKind::Iterator, iter_id);
+                    let obj = self.heap.alloc_iter(kind);
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(obj);
                 }
                 Op::IterNext => {
@@ -2149,14 +2187,11 @@ impl Vm {
     }
 
     pub fn alloc_pending_promise(&mut self) -> (u32, u32) {
-        let pid = self.heap.promises.len() as u32;
-        self.heap.promises.push(PromiseData {
+        self.heap.alloc_promise_data(PromiseData {
             state: PromiseState::Pending,
             result: Value::UNDEFINED,
             reactions: Vec::new(),
-        });
-        let oid = self.heap.alloc_obj(self.heap.promise_root_shape, ObjKind::Promise, pid);
-        (oid, pid)
+        })
     }
 
     pub fn alloc_resolved_promise(&mut self, val: Value) -> Value {
@@ -2165,23 +2200,21 @@ impl Vm {
                 return val;
             }
         }
-        let pid = self.heap.promises.len() as u32;
-        self.heap.promises.push(PromiseData {
+        let (oid, _) = self.heap.alloc_promise_data(PromiseData {
             state: PromiseState::Fulfilled,
             result: val,
             reactions: Vec::new(),
         });
-        Value::from_obj_id(self.heap.alloc_obj(self.heap.promise_root_shape, ObjKind::Promise, pid))
+        Value::from_obj_id(oid)
     }
 
     pub fn alloc_rejected_promise(&mut self, reason: Value) -> Value {
-        let pid = self.heap.promises.len() as u32;
-        self.heap.promises.push(PromiseData {
+        let (oid, _) = self.heap.alloc_promise_data(PromiseData {
             state: PromiseState::Rejected,
             result: reason,
             reactions: Vec::new(),
         });
-        Value::from_obj_id(self.heap.alloc_obj(self.heap.promise_root_shape, ObjKind::Promise, pid))
+        Value::from_obj_id(oid)
     }
 
     pub fn settle_promise(&mut self, pid: u32, state: PromiseState, result: Value) {
@@ -2220,7 +2253,13 @@ impl Vm {
 
     pub fn drain_microtasks(&mut self) {
         while let Some(task) = self.microtasks.pop_front() {
-            match self.call_value(task.callback, Value::UNDEFINED, &[task.arg]) {
+            self.active_microtask_promises.push(task.target_promise);
+            let root_mark = self.temp_roots.len();
+            self.temp_roots.push(task.callback);
+            self.temp_roots.push(task.arg);
+            let call_res = self.call_value(task.callback, Value::UNDEFINED, &[task.arg]);
+            self.temp_roots.truncate(root_mark);
+            match call_res {
                 Ok(v) => {
                     if let Some(oid) = v.as_obj_id() {
                         if self.heap.objects[oid as usize].kind == ObjKind::Promise {
@@ -2243,6 +2282,7 @@ impl Vm {
                                     );
                                 }
                             }
+                            self.active_microtask_promises.pop();
                             continue;
                         }
                     }
@@ -2252,6 +2292,7 @@ impl Vm {
                     self.settle_promise(task.target_promise, PromiseState::Rejected, e);
                 }
             }
+            self.active_microtask_promises.pop();
         }
     }
 }
@@ -2436,9 +2477,7 @@ pub mod jit_helpers {
             Constant::RegExp(p, f) => {
                 let pat = p.clone();
                 let fl = f.clone();
-                let rid = vm.heap.regexps.len() as u32;
-                vm.heap.regexps.push(crate::heap::RegExpData { pattern: pat, flags: fl, last_index: 0 });
-                Value::from_obj_id(vm.heap.alloc_obj(vm.heap.regexp_root_shape, ObjKind::RegExp, rid))
+                Value::from_obj_id(vm.heap.alloc_regexp(pat, fl))
             }
             Constant::Func(fi) => Value::from_int(*fi as i32),
         };

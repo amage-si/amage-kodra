@@ -11,6 +11,12 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Object integrity flags stored in unused upper bits of `JsObject.flags`
+/// (bits 0..=2 are reserved by `heap.rs` for `FLAG_IS_PROTO`, `FLAG_GC_MARK`, `FLAG_GC_FREE`).
+const FLAG_NON_EXTENSIBLE: u8 = 1 << 3;
+const FLAG_SEALED: u8 = 1 << 4;
+const FLAG_FROZEN: u8 = 1 << 5;
+
 fn def_fn(vm: &mut Vm, obj: u32, name: Atom, func: NativeFnPtr) {
     let f = vm.heap.alloc_native_fn(name, func);
     vm.heap.set_own_prop(obj, name, Value::from_obj_id(f));
@@ -31,6 +37,49 @@ fn def_global_fn_named(vm: &mut Vm, global_obj: u32, name: &str, func: NativeFnP
     let f = Value::from_obj_id(vm.heap.alloc_native_fn(atom, func));
     vm.set_global(atom, f);
     vm.heap.set_own_prop(global_obj, atom, f);
+}
+
+fn def_accessor(
+    vm: &mut Vm,
+    proto: u32,
+    name: &str,
+    getter: Option<NativeFnPtr>,
+    setter: Option<NativeFnPtr>,
+) {
+    let atom = vm.interner.intern(name);
+    let get_val = getter.map(|f| {
+        let gname = vm.interner.intern(&format!("get {name}"));
+        Value::from_obj_id(vm.heap.alloc_native_fn(gname, f))
+    });
+    let set_val = setter.map(|f| {
+        let sname = vm.interner.intern(&format!("set {name}"));
+        Value::from_obj_id(vm.heap.alloc_native_fn(sname, f))
+    });
+    vm.heap.accessors.insert(
+        (proto, atom),
+        crate::heap::Accessor {
+            getter: get_val,
+            setter: set_val,
+        },
+    );
+}
+
+fn throw_error_kind(vm: &mut Vm, name: &str, msg: impl Into<String>) -> Value {
+    let oid = vm.heap.alloc_error(name, msg.into());
+    if let Some(ctor_atom) = vm.interner.lookup(name) {
+        if let Some(ctor_val) = vm.get_global(ctor_atom) {
+            if let Some(ctor_oid) = ctor_val.as_obj_id() {
+                if let Some(proto_oid) = vm
+                    .heap
+                    .get_own_prop(ctor_oid, atoms::PROTOTYPE)
+                    .and_then(Value::as_obj_id)
+                {
+                    vm.heap.set_proto(oid, proto_oid);
+                }
+            }
+        }
+    }
+    Value::from_obj_id(oid)
 }
 
 #[inline]
@@ -62,6 +111,9 @@ fn resolve_jit_chunk(vm: &Vm, cb: Value) -> Option<usize> {
 
 /// Invoke an already-compiled Cranelift `JitFn` directly, assuming `vm.sync_jit_ptrs()`
 /// was called before entering the loop (and JIT helpers re-sync on allocation).
+///
+/// Maintains `vm.jit_depth` around the native call on BOTH `Ok` and `Err` paths so the
+/// arena GC never runs while native Cranelift CPU registers hold live `Value`s.
 #[inline(always)]
 fn call_jit_direct(
     vm: &mut Vm,
@@ -69,12 +121,14 @@ fn call_jit_direct(
     this_bits: u64,
     args: &[Value],
 ) -> Result<Value, Value> {
+    vm.jit_depth += 1;
     let ret_bits = jit_fn(
         vm as *mut Vm,
         this_bits,
         args.as_ptr() as *const u64,
         args.len() as u32,
     );
+    vm.jit_depth -= 1;
     if ret_bits == JIT_EXCEPTION_BITS {
         let err = Value::from_bits(vm.pending_exception_bits);
         vm.pending_exception_bits = 0;
@@ -180,9 +234,13 @@ pub fn install_builtins(vm: &mut Vm) {
     // 2. Object.prototype & Object constructor
     def_fn(vm, obj_proto, atoms::HAS_OWN_PROPERTY, obj_has_own_property);
     def_fn(vm, obj_proto, atoms::TO_STRING, obj_to_string);
+    def_fn(vm, obj_proto, atoms::VALUE_OF, obj_value_of);
+    def_fn_named(vm, obj_proto, "isPrototypeOf", obj_is_prototype_of);
+    def_fn_named(vm, obj_proto, "propertyIsEnumerable", obj_property_is_enumerable);
 
     let object_ctor = vm.heap.alloc_native_fn(atoms::OBJECT, object_ctor_fn);
     vm.heap.set_own_prop(object_ctor, atoms::PROTOTYPE, Value::from_obj_id(obj_proto));
+    vm.heap.set_own_prop(obj_proto, atoms::CONSTRUCTOR, Value::from_obj_id(object_ctor));
     def_fn(vm, object_ctor, atoms::KEYS, object_keys);
     def_fn(vm, object_ctor, atoms::VALUES, object_values);
     def_fn(vm, object_ctor, atoms::ENTRIES, object_entries);
@@ -192,17 +250,31 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, object_ctor, atoms::HAS_OWN, object_has_own);
     def_fn(vm, object_ctor, atoms::IS, object_is);
     def_fn(vm, object_ctor, atoms::FREEZE, object_freeze);
+    def_fn_named(vm, object_ctor, "seal", object_seal);
+    def_fn_named(vm, object_ctor, "preventExtensions", object_prevent_extensions);
+    def_fn_named(vm, object_ctor, "isExtensible", object_is_extensible);
+    def_fn_named(vm, object_ctor, "isSealed", object_is_sealed);
+    def_fn_named(vm, object_ctor, "isFrozen", object_is_frozen);
     def_fn(vm, object_ctor, atoms::GET_PROTOTYPE_OF, object_get_proto);
     def_fn(vm, object_ctor, atoms::SET_PROTOTYPE_OF, object_set_proto);
     def_fn(vm, object_ctor, atoms::DEFINE_PROPERTY, object_define_property);
+    def_fn_named(vm, object_ctor, "defineProperties", object_define_properties);
+    def_fn_named(vm, object_ctor, "getOwnPropertyDescriptor", object_get_own_property_descriptor);
+    def_fn_named(vm, object_ctor, "getOwnPropertyDescriptors", object_get_own_property_descriptors);
     def_fn_named(vm, object_ctor, "getOwnPropertyNames", object_get_own_property_names);
     def_fn_named(vm, object_ctor, "groupBy", object_group_by);
     vm.set_global(atoms::OBJECT, Value::from_obj_id(object_ctor));
 
-    // 3. Function.prototype
+    // 3. Function.prototype & Function constructor
     def_fn(vm, fn_proto, atoms::CALL, fn_call);
     def_fn(vm, fn_proto, atoms::APPLY, fn_apply);
     def_fn(vm, fn_proto, atoms::BIND, fn_bind);
+    def_fn(vm, fn_proto, atoms::TO_STRING, fn_to_string);
+    def_accessor(vm, fn_proto, "name", Some(fn_name_getter), None);
+    let fn_ctor = vm.heap.alloc_native_fn(atoms::FUNCTION, fn_ctor_fn);
+    vm.heap.set_own_prop(fn_ctor, atoms::PROTOTYPE, Value::from_obj_id(fn_proto));
+    vm.heap.set_own_prop(fn_proto, atoms::CONSTRUCTOR, Value::from_obj_id(fn_ctor));
+    vm.set_global(atoms::FUNCTION, Value::from_obj_id(fn_ctor));
 
     // 4. Array.prototype & Array constructor
     def_fn(vm, arr_proto, atoms::PUSH, arr_push);
@@ -230,12 +302,14 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, arr_proto, atoms::FLAT, arr_flat);
     def_fn(vm, arr_proto, atoms::FLAT_MAP, arr_flat_map);
     def_fn(vm, arr_proto, atoms::FILL, arr_fill);
+    def_fn_named(vm, arr_proto, "copyWithin", arr_copy_within);
     def_fn(vm, arr_proto, atoms::AT, arr_at);
     def_fn(vm, arr_proto, atoms::TO_STRING, arr_to_string);
     def_fn_named(vm, arr_proto, "findLast", arr_find_last);
     def_fn_named(vm, arr_proto, "findLastIndex", arr_find_last_index);
     def_fn_named(vm, arr_proto, "toSorted", arr_to_sorted);
     def_fn_named(vm, arr_proto, "toReversed", arr_to_reversed);
+    def_fn_named(vm, arr_proto, "toSpliced", arr_to_spliced);
     def_fn_named(vm, arr_proto, "with", arr_with);
     def_fn(vm, arr_proto, atoms::KEYS, arr_keys);
     def_fn(vm, arr_proto, atoms::VALUES, arr_values);
@@ -243,6 +317,7 @@ pub fn install_builtins(vm: &mut Vm) {
 
     let array_ctor = vm.heap.alloc_native_fn(atoms::ARRAY, array_ctor_fn);
     vm.heap.set_own_prop(array_ctor, atoms::PROTOTYPE, Value::from_obj_id(arr_proto));
+    vm.heap.set_own_prop(arr_proto, atoms::CONSTRUCTOR, Value::from_obj_id(array_ctor));
     def_fn(vm, array_ctor, atoms::IS_ARRAY, array_is_array);
     def_fn(vm, array_ctor, atoms::FROM, array_from);
     def_fn_named(vm, array_ctor, "of", array_of);
@@ -254,6 +329,7 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, str_proto, atoms::PAD_END, str_pad_end);
     def_fn(vm, str_proto, atoms::SLICE, str_slice);
     def_fn(vm, str_proto, atoms::SUBSTRING, str_substring);
+    def_fn_named(vm, str_proto, "substr", str_substr);
     def_fn(vm, str_proto, atoms::SPLIT, str_split);
     def_fn(vm, str_proto, atoms::INDEX_OF, str_index_of);
     def_fn(vm, str_proto, atoms::LAST_INDEX_OF, str_last_index_of);
@@ -263,29 +339,45 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, str_proto, atoms::TRIM, str_trim);
     def_fn(vm, str_proto, atoms::TRIM_START, str_trim_start);
     def_fn(vm, str_proto, atoms::TRIM_END, str_trim_end);
+    def_fn_named(vm, str_proto, "trimLeft", str_trim_start);
+    def_fn_named(vm, str_proto, "trimRight", str_trim_end);
     def_fn(vm, str_proto, atoms::TO_LOWER_CASE, str_to_lower);
     def_fn(vm, str_proto, atoms::TO_UPPER_CASE, str_to_upper);
     def_fn(vm, str_proto, atoms::CHAR_AT, str_char_at);
     def_fn(vm, str_proto, atoms::CHAR_CODE_AT, str_char_code_at);
     def_fn(vm, str_proto, atoms::REPLACE, str_replace);
     def_fn(vm, str_proto, atoms::REPLACE_ALL, str_replace_all);
+    def_fn(vm, str_proto, atoms::MATCH, str_match);
+    def_fn_named(vm, str_proto, "matchAll", str_match_all);
+    def_fn(vm, str_proto, atoms::SEARCH, str_search);
     def_fn(vm, str_proto, atoms::CONCAT, str_concat);
     def_fn(vm, str_proto, atoms::AT, str_at);
     def_fn(vm, str_proto, atoms::TO_STRING, str_to_string);
+    def_fn(vm, str_proto, atoms::VALUE_OF, str_value_of);
     def_fn_named(vm, str_proto, "codePointAt", str_code_point_at);
+    def_fn_named(vm, str_proto, "localeCompare", str_locale_compare);
+    def_fn_named(vm, str_proto, "normalize", str_normalize);
+    def_fn_named(vm, str_proto, "isWellFormed", str_is_well_formed);
+    def_fn_named(vm, str_proto, "toWellFormed", str_to_well_formed);
 
     let string_ctor = vm.heap.alloc_native_fn(atoms::STRING, string_ctor_fn);
     vm.heap.set_own_prop(string_ctor, atoms::PROTOTYPE, Value::from_obj_id(str_proto));
+    vm.heap.set_own_prop(str_proto, atoms::CONSTRUCTOR, Value::from_obj_id(string_ctor));
     def_fn(vm, string_ctor, atoms::FROM_CHAR_CODE, string_from_char_code);
     def_fn_named(vm, string_ctor, "fromCodePoint", string_from_code_point);
+    def_fn_named(vm, string_ctor, "raw", string_raw);
     vm.set_global(atoms::STRING, Value::from_obj_id(string_ctor));
 
     // 6. Number.prototype & Number constructor
     def_fn(vm, num_proto, atoms::TO_STRING, num_to_string);
     def_fn(vm, num_proto, atoms::TO_FIXED, num_to_fixed);
+    def_fn_named(vm, num_proto, "toExponential", num_to_exponential);
+    def_fn_named(vm, num_proto, "toPrecision", num_to_precision);
+    def_fn(vm, num_proto, atoms::VALUE_OF, num_value_of);
 
     let number_ctor = vm.heap.alloc_native_fn(atoms::NUMBER, number_ctor_fn);
     vm.heap.set_own_prop(number_ctor, atoms::PROTOTYPE, Value::from_obj_id(num_proto));
+    vm.heap.set_own_prop(num_proto, atoms::CONSTRUCTOR, Value::from_obj_id(number_ctor));
     def_fn(vm, number_ctor, atoms::IS_INTEGER, number_is_integer);
     def_fn(vm, number_ctor, atoms::IS_SAFE_INTEGER, number_is_safe_integer);
     def_fn(vm, number_ctor, atoms::IS_FINITE, number_is_finite);
@@ -302,8 +394,14 @@ pub fn install_builtins(vm: &mut Vm) {
     def_const_named(vm, number_ctor, "NEGATIVE_INFINITY", Value::from_f64(f64::NEG_INFINITY));
     vm.set_global(atoms::NUMBER, Value::from_obj_id(number_ctor));
 
-    // 7. Boolean constructor
+    // 7. Boolean.prototype & Boolean constructor
+    let bool_proto = vm.heap.alloc_plain_obj();
+    vm.heap.mark_as_proto(bool_proto);
+    def_fn(vm, bool_proto, atoms::TO_STRING, bool_to_string);
+    def_fn(vm, bool_proto, atoms::VALUE_OF, bool_value_of);
     let bool_ctor = vm.heap.alloc_native_fn(atoms::BOOLEAN, boolean_ctor_fn);
+    vm.heap.set_own_prop(bool_ctor, atoms::PROTOTYPE, Value::from_obj_id(bool_proto));
+    vm.heap.set_own_prop(bool_proto, atoms::CONSTRUCTOR, Value::from_obj_id(bool_ctor));
     vm.set_global(atoms::BOOLEAN, Value::from_obj_id(bool_ctor));
 
     // 8. Math object
@@ -320,6 +418,7 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, math_obj, atoms::LOG, math_log);
     def_fn(vm, math_obj, atoms::MATH_LOG, math_log2);
     def_fn(vm, math_obj, atoms::LOG10, math_log10);
+    def_fn_named(vm, math_obj, "log1p", math_log1p);
     def_fn(vm, math_obj, atoms::TRUNC, math_trunc);
     def_fn(vm, math_obj, atoms::SIGN, math_sign);
     def_fn(vm, math_obj, atoms::IMUL, math_imul);
@@ -327,6 +426,7 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, math_obj, atoms::SIN, math_sin);
     def_fn(vm, math_obj, atoms::COS, math_cos);
     def_fn_named(vm, math_obj, "exp", math_exp);
+    def_fn_named(vm, math_obj, "expm1", math_expm1);
     def_fn_named(vm, math_obj, "cbrt", math_cbrt);
     def_fn_named(vm, math_obj, "hypot", math_hypot);
     def_fn_named(vm, math_obj, "tan", math_tan);
@@ -334,7 +434,11 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn_named(vm, math_obj, "acos", math_acos);
     def_fn_named(vm, math_obj, "atan", math_atan);
     def_fn_named(vm, math_obj, "atan2", math_atan2);
+    def_fn_named(vm, math_obj, "asinh", math_asinh);
+    def_fn_named(vm, math_obj, "acosh", math_acosh);
+    def_fn_named(vm, math_obj, "atanh", math_atanh);
     def_fn_named(vm, math_obj, "fround", math_fround);
+    def_fn_named(vm, math_obj, "f16round", math_f16round);
     def_fn_named(vm, math_obj, "sinh", math_sinh);
     def_fn_named(vm, math_obj, "cosh", math_cosh);
     def_fn_named(vm, math_obj, "tanh", math_tanh);
@@ -409,23 +513,64 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn(vm, prom_ctor, atoms::ALL, promise_all);
     vm.set_global(atoms::PROMISE, Value::from_obj_id(prom_ctor));
 
-    // 13. Error constructors
-    for (atom, fn_ptr) in [
-        (atoms::ERROR, error_ctor as NativeFnPtr),
-        (atoms::TYPE_ERROR, type_error_ctor),
-        (atoms::RANGE_ERROR, range_error_ctor),
-        (atoms::REFERENCE_ERROR, reference_error_ctor),
-        (atoms::SYNTAX_ERROR, syntax_error_ctor),
+    // 13. Error.prototype & Error constructors (with proper subclass prototype chains)
+    let err_name_val = Value::from_str_id(vm.heap.alloc_str("Error"));
+    let empty_str_val = Value::from_str_id(0);
+    vm.heap.set_own_prop(err_proto, atoms::NAME, err_name_val);
+    vm.heap.set_own_prop(err_proto, atoms::MESSAGE, empty_str_val);
+    def_fn(vm, err_proto, atoms::TO_STRING, error_to_string);
+
+    let error_ctor_obj = vm.heap.alloc_native_fn(atoms::ERROR, error_ctor);
+    vm.heap.set_own_prop(error_ctor_obj, atoms::PROTOTYPE, Value::from_obj_id(err_proto));
+    vm.heap.set_own_prop(err_proto, atoms::CONSTRUCTOR, Value::from_obj_id(error_ctor_obj));
+    def_fn_named(vm, error_ctor_obj, "isError", error_is_error);
+    vm.set_global(atoms::ERROR, Value::from_obj_id(error_ctor_obj));
+
+    let sub_err_shape = vm.heap.shapes.root_for_proto(err_proto);
+    for (name_str, fn_ptr) in [
+        ("TypeError", type_error_ctor as NativeFnPtr),
+        ("RangeError", range_error_ctor),
+        ("ReferenceError", reference_error_ctor),
+        ("SyntaxError", syntax_error_ctor),
+        ("URIError", uri_error_ctor),
+        ("EvalError", eval_error_ctor),
     ] {
+        let atom = vm.interner.intern(name_str);
+        let sub_proto = vm.heap.alloc_obj(sub_err_shape, ObjKind::Plain, NO_EXTRA);
+        vm.heap.mark_as_proto(sub_proto);
+        let nval = Value::from_str_id(vm.heap.alloc_str(name_str));
+        vm.heap.set_own_prop(sub_proto, atoms::NAME, nval);
+        vm.heap.set_own_prop(sub_proto, atoms::MESSAGE, empty_str_val);
         let ctor = vm.heap.alloc_native_fn(atom, fn_ptr);
-        vm.heap.set_own_prop(ctor, atoms::PROTOTYPE, Value::from_obj_id(err_proto));
+        vm.heap.set_proto(ctor, error_ctor_obj);
+        vm.heap.set_own_prop(ctor, atoms::PROTOTYPE, Value::from_obj_id(sub_proto));
+        vm.heap.set_own_prop(sub_proto, atoms::CONSTRUCTOR, Value::from_obj_id(ctor));
         vm.set_global(atom, Value::from_obj_id(ctor));
     }
 
-    // 14. RegExp
+    // 14. RegExp.prototype & RegExp constructor
     def_fn(vm, regexp_proto, atoms::TEST, regexp_test);
+    def_fn(vm, regexp_proto, atoms::EXEC, regexp_exec);
+    def_fn(vm, regexp_proto, atoms::TO_STRING, regexp_to_string);
+    def_accessor(vm, regexp_proto, "source", Some(regexp_source_getter), None);
+    def_accessor(vm, regexp_proto, "flags", Some(regexp_flags_getter), None);
+    def_accessor(vm, regexp_proto, "global", Some(regexp_global_getter), None);
+    def_accessor(vm, regexp_proto, "ignoreCase", Some(regexp_ignore_case_getter), None);
+    def_accessor(vm, regexp_proto, "multiline", Some(regexp_multiline_getter), None);
+    def_accessor(vm, regexp_proto, "dotAll", Some(regexp_dot_all_getter), None);
+    def_accessor(vm, regexp_proto, "unicode", Some(regexp_unicode_getter), None);
+    def_accessor(vm, regexp_proto, "sticky", Some(regexp_sticky_getter), None);
+    def_accessor(vm, regexp_proto, "hasIndices", Some(regexp_has_indices_getter), None);
+    def_accessor(
+        vm,
+        regexp_proto,
+        "lastIndex",
+        Some(regexp_last_index_getter),
+        Some(regexp_last_index_setter),
+    );
     let regexp_ctor = vm.heap.alloc_native_fn(atoms::REGEXP, regexp_ctor_fn);
     vm.heap.set_own_prop(regexp_ctor, atoms::PROTOTYPE, Value::from_obj_id(regexp_proto));
+    vm.heap.set_own_prop(regexp_proto, atoms::CONSTRUCTOR, Value::from_obj_id(regexp_ctor));
     vm.set_global(atoms::REGEXP, Value::from_obj_id(regexp_ctor));
 
     // 15. Symbol
@@ -460,6 +605,8 @@ pub fn install_builtins(vm: &mut Vm) {
 
     def_global_fn_named(vm, global_obj, "atob", global_atob);
     def_global_fn_named(vm, global_obj, "btoa", global_btoa);
+    def_global_fn_named(vm, global_obj, "encodeURI", global_encode_uri);
+    def_global_fn_named(vm, global_obj, "decodeURI", global_decode_uri);
     def_global_fn_named(vm, global_obj, "encodeURIComponent", global_encode_uri_component);
     def_global_fn_named(vm, global_obj, "decodeURIComponent", global_decode_uri_component);
     def_global_fn_named(vm, global_obj, "structuredClone", global_structured_clone);
@@ -497,13 +644,112 @@ fn object_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::from_obj_id(vm.heap.alloc_plain_obj()))
 }
 
+fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> bool {
+    let ks = vm.val_to_rust_string(key_val);
+    if let Some(sid) = target.as_str_id() {
+        if ks == "length" {
+            return true;
+        }
+        if let Some(idx) = parse_canonical_array_index(&ks) {
+            let s = vm.heap.str_ref(sid);
+            let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+            return (idx as usize) < len;
+        }
+        return false;
+    }
+    let Some(oid) = target.as_obj_id() else {
+        return false;
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Array {
+        if ks == "length" {
+            return true;
+        }
+        if let Some(idx) = parse_canonical_array_index(&ks) {
+            if (idx as usize) < vm.heap.arrays[obj.extra as usize].len() {
+                return true;
+            }
+        }
+    } else if obj.kind == ObjKind::RegExp && ks == "lastIndex" {
+        return true;
+    }
+    let atom = vm.interner.intern(&ks);
+    vm.heap.get_own_prop(oid, atom).is_some() || vm.heap.accessors.contains_key(&(oid, atom))
+}
+
 fn obj_has_own_property(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let key = args.first().copied().unwrap_or(Value::UNDEFINED);
+    Ok(Value::from_bool(has_own_key(vm, this, key)))
+}
+
+fn obj_value_of(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    Ok(this)
+}
+
+fn obj_is_prototype_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(mut cur) = v.as_obj_id() else {
+        return Ok(Value::FALSE);
+    };
+    if this.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let Some(target) = this.as_obj_id() else {
+        return Ok(Value::FALSE);
+    };
+    let mut depth = 0;
+    while depth < 64 {
+        cur = vm.heap.get_proto(cur);
+        if cur == INVALID_OBJ {
+            break;
+        }
+        if cur == target {
+            return Ok(Value::TRUE);
+        }
+        depth += 1;
+    }
+    Ok(Value::FALSE)
+}
+
+fn obj_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let ks = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
+    if let Some(sid) = this.as_str_id() {
+        if let Some(idx) = parse_canonical_array_index(&ks) {
+            let s = vm.heap.str_ref(sid);
+            let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+            return Ok(Value::from_bool((idx as usize) < len));
+        }
+        return Ok(Value::FALSE);
+    }
     let Some(oid) = this.as_obj_id() else {
         return Ok(Value::FALSE);
     };
-    let k = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let atom = vm.interner.intern(&k);
-    Ok(Value::from_bool(vm.heap.get_own_prop(oid, atom).is_some()))
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Array {
+        if ks == "length" {
+            return Ok(Value::FALSE);
+        }
+        if let Some(idx) = parse_canonical_array_index(&ks) {
+            if (idx as usize) < vm.heap.arrays[obj.extra as usize].len() {
+                return Ok(Value::TRUE);
+            }
+        }
+    } else if obj.kind == ObjKind::RegExp && ks == "lastIndex" {
+        return Ok(Value::FALSE);
+    }
+    let atom = vm.interner.intern(&ks);
+    Ok(Value::from_bool(
+        vm.heap.get_own_prop(oid, atom).is_some() || vm.heap.accessors.contains_key(&(oid, atom)),
+    ))
 }
 
 fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -680,26 +926,36 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
 }
 
 fn object_create(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let proto_arg = args.first().copied().unwrap_or(Value::NULL);
+    let proto_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let proto = if proto_arg.is_null() {
         INVALID_OBJ
     } else if let Some(oid) = proto_arg.as_obj_id() {
         oid
     } else {
-        return Err(vm.throw_type_error("Object prototype may only be an Object or null"));
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Object prototype may only be an Object or null",
+        ));
     };
     let shape = vm.heap.shapes.root_for_proto(proto);
     let obj = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
-    Ok(Value::from_obj_id(obj))
+    let obj_val = Value::from_obj_id(obj);
+    if let Some(&props) = args.get(1) {
+        if !props.is_undefined() {
+            object_define_properties(vm, Value::UNDEFINED, &[obj_val, props])?;
+        }
+    }
+    Ok(obj_val)
 }
 
 fn object_has_own(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let Some(oid) = args.first().and_then(|v| v.as_obj_id()) else {
-        return Ok(Value::FALSE);
-    };
-    let k = vm.val_to_rust_string(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let atom = vm.interner.intern(&k);
-    Ok(Value::from_bool(vm.heap.get_own_prop(oid, atom).is_some()))
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if target.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    Ok(Value::from_bool(has_own_key(vm, target, key)))
 }
 
 fn object_is(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -719,12 +975,91 @@ fn object_is(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> 
     Ok(Value::from_bool(vm.strict_eq(a, b)))
 }
 
-fn object_freeze(_vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(args.first().copied().unwrap_or(Value::UNDEFINED))
+fn obj_has_any_own_props(vm: &Vm, oid: u32) -> bool {
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Array && !vm.heap.arrays[obj.extra as usize].is_empty() {
+        return true;
+    }
+    if !vm.heap.shapes.get(obj.shape).prop_order.is_empty() {
+        return true;
+    }
+    vm.heap.accessors.keys().any(|&(o, _)| o == oid)
+}
+
+fn object_prevent_extensions(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = v.as_obj_id() {
+        vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE;
+    }
+    Ok(v)
+}
+
+fn object_seal(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = v.as_obj_id() {
+        vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE | FLAG_SEALED;
+    }
+    Ok(v)
+}
+
+fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = v.as_obj_id() {
+        vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
+    }
+    Ok(v)
+}
+
+fn object_is_extensible(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(oid) = v.as_obj_id() else {
+        return Ok(Value::FALSE);
+    };
+    Ok(Value::from_bool((vm.heap.objects[oid as usize].flags & FLAG_NON_EXTENSIBLE) == 0))
+}
+
+fn object_is_sealed(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(oid) = v.as_obj_id() else {
+        return Ok(Value::TRUE);
+    };
+    let flags = vm.heap.objects[oid as usize].flags;
+    if (flags & FLAG_SEALED) != 0 {
+        return Ok(Value::TRUE);
+    }
+    if (flags & FLAG_NON_EXTENSIBLE) != 0 && !obj_has_any_own_props(vm, oid) {
+        return Ok(Value::TRUE);
+    }
+    Ok(Value::FALSE)
+}
+
+fn object_is_frozen(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(oid) = v.as_obj_id() else {
+        return Ok(Value::TRUE);
+    };
+    let flags = vm.heap.objects[oid as usize].flags;
+    if (flags & FLAG_FROZEN) != 0 {
+        return Ok(Value::TRUE);
+    }
+    if (flags & FLAG_NON_EXTENSIBLE) != 0 && !obj_has_any_own_props(vm, oid) {
+        return Ok(Value::TRUE);
+    }
+    Ok(Value::FALSE)
 }
 
 fn object_get_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let Some(oid) = args.first().and_then(|v| v.as_obj_id()) else {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if target.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    if target.is_str() {
+        return Ok(Value::from_obj_id(vm.heap.string_proto));
+    }
+    if target.is_number() {
+        return Ok(Value::from_obj_id(vm.heap.number_proto));
+    }
+    let Some(oid) = target.as_obj_id() else {
         return Ok(Value::NULL);
     };
     let p = vm.heap.get_proto(oid);
@@ -738,11 +1073,74 @@ fn object_get_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
 fn object_set_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
     let proto = args.get(1).copied().unwrap_or(Value::NULL);
+    if obj.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Object.setPrototypeOf called on null or undefined"));
+    }
+    if !proto.is_null() && !proto.is_obj() {
+        return Err(throw_error_kind(vm, "TypeError", "Object prototype may only be an Object or null"));
+    }
     if let Some(oid) = obj.as_obj_id() {
+        if (vm.heap.objects[oid as usize].flags & FLAG_NON_EXTENSIBLE) != 0 {
+            let p = proto.as_obj_id().unwrap_or(INVALID_OBJ);
+            if vm.heap.get_proto(oid) != p {
+                return Err(throw_error_kind(vm, "TypeError", "Cannot set prototype of non-extensible object"));
+            }
+            return Ok(obj);
+        }
         let p = proto.as_obj_id().unwrap_or(INVALID_OBJ);
         vm.heap.set_proto(oid, p);
+        vm.note_proto_mutation(oid);
     }
     Ok(obj)
+}
+
+fn define_property_inner(vm: &mut Vm, oid: u32, atom: Atom, desc: Value) -> Result<(), Value> {
+    let Some(doid) = desc.as_obj_id() else {
+        return Err(throw_error_kind(vm, "TypeError", "Property description must be an object"));
+    };
+    let flags = vm.heap.objects[oid as usize].flags;
+    let exists = vm.heap.get_own_prop(oid, atom).is_some()
+        || vm.heap.accessors.contains_key(&(oid, atom));
+    if !exists && (flags & FLAG_NON_EXTENSIBLE) != 0 {
+        let name = vm.interner.resolve(atom).to_owned();
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            format!("Cannot define property {name}, object is not extensible"),
+        ));
+    }
+    let getter = vm.heap.get_prop_chain(doid, atoms::GET).map(|(v, _, _)| v).filter(|v| !v.is_undefined());
+    let setter = vm.heap.get_prop_chain(doid, atoms::SET_FN).map(|(v, _, _)| v).filter(|v| !v.is_undefined());
+    let has_get_or_set = vm.heap.get_prop_chain(doid, atoms::GET).is_some()
+        || vm.heap.get_prop_chain(doid, atoms::SET_FN).is_some();
+    if has_get_or_set {
+        vm.heap.accessors.insert(
+            (oid, atom),
+            crate::heap::Accessor { getter, setter },
+        );
+        vm.note_proto_mutation(oid);
+    } else if let Some((val, _, _)) = vm.heap.get_prop_chain(doid, atoms::VALUE) {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Array {
+            let ks = vm.interner.resolve(atom);
+            if let Some(idx) = parse_canonical_array_index(ks) {
+                let u = idx as usize;
+                let aid = obj.extra as usize;
+                if u >= vm.heap.arrays[aid].len() {
+                    vm.heap.arrays[aid].resize(u + 1, Value::UNDEFINED);
+                    vm.heap.sync_array_header(aid);
+                }
+                vm.heap.arrays[aid][u] = val;
+                return Ok(());
+            }
+        }
+        vm.heap.set_own_prop(oid, atom, val);
+        vm.note_proto_mutation(oid);
+    } else if !exists {
+        vm.heap.set_own_prop(oid, atom, Value::UNDEFINED);
+        vm.note_proto_mutation(oid);
+    }
+    Ok(())
 }
 
 fn object_define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -750,52 +1148,245 @@ fn object_define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<V
     let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
     let Some(oid) = obj.as_obj_id() else {
-        return Err(vm.throw_type_error("Object.defineProperty called on non-object"));
+        return Err(throw_error_kind(vm, "TypeError", "Object.defineProperty called on non-object"));
     };
     let ks = vm.val_to_rust_string(key);
     let atom = vm.interner.intern(&ks);
-    if let Some(doid) = desc.as_obj_id() {
-        let getter = vm.heap.get_prop_chain(doid, atoms::GET).map(|(v, _, _)| v);
-        let setter = vm.heap.get_prop_chain(doid, atoms::SET_FN).map(|(v, _, _)| v);
-        if getter.is_some() || setter.is_some() {
-            vm.heap.accessors.insert(
-                (oid, atom),
-                crate::heap::Accessor { getter, setter },
-            );
-        } else if let Some((val, _, _)) = vm.heap.get_prop_chain(doid, atoms::VALUE) {
-            vm.heap.set_own_prop(oid, atom, val);
+    define_property_inner(vm, oid, atom, desc)?;
+    Ok(obj)
+}
+
+fn object_define_properties(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let props = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let Some(oid) = obj.as_obj_id() else {
+        return Err(throw_error_kind(vm, "TypeError", "Object.defineProperties called on non-object"));
+    };
+    if props.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    if let Some(poid) = props.as_obj_id() {
+        let ordered = ordered_own_slots(vm, poid);
+        for (atom, slot) in ordered {
+            let desc = vm.heap.get_slot(poid, slot);
+            define_property_inner(vm, oid, atom, desc)?;
         }
     }
     Ok(obj)
 }
 
+fn build_data_descriptor(
+    vm: &mut Vm,
+    value: Value,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> Value {
+    let d = vm.heap.alloc_plain_obj();
+    let a_w = vm.interner.intern("writable");
+    let a_e = vm.interner.intern("enumerable");
+    let a_c = vm.interner.intern("configurable");
+    vm.heap.set_own_prop(d, atoms::VALUE, value);
+    vm.heap.set_own_prop(d, a_w, Value::from_bool(writable));
+    vm.heap.set_own_prop(d, a_e, Value::from_bool(enumerable));
+    vm.heap.set_own_prop(d, a_c, Value::from_bool(configurable));
+    Value::from_obj_id(d)
+}
+
+fn build_accessor_descriptor(
+    vm: &mut Vm,
+    getter: Value,
+    setter: Value,
+    enumerable: bool,
+    configurable: bool,
+) -> Value {
+    let d = vm.heap.alloc_plain_obj();
+    let a_e = vm.interner.intern("enumerable");
+    let a_c = vm.interner.intern("configurable");
+    vm.heap.set_own_prop(d, atoms::GET, getter);
+    vm.heap.set_own_prop(d, atoms::SET_FN, setter);
+    vm.heap.set_own_prop(d, a_e, Value::from_bool(enumerable));
+    vm.heap.set_own_prop(d, a_c, Value::from_bool(configurable));
+    Value::from_obj_id(d)
+}
+
+fn get_own_property_descriptor_inner(vm: &mut Vm, target: Value, ks: &str) -> Value {
+    if let Some(sid) = target.as_str_id() {
+        let s = vm.heap.str_ref(sid);
+        let u16_len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+        if ks == "length" {
+            return build_data_descriptor(vm, Value::from_int(u16_len as i32), false, false, false);
+        }
+        if let Some(idx) = parse_canonical_array_index(ks) {
+            let i = idx as usize;
+            if i < u16_len {
+                let ch_val = if s.is_ascii() {
+                    let b = s.as_bytes()[i];
+                    let buf = [b];
+                    let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
+                    Value::from_str_id(vm.heap.alloc_str(cs))
+                } else {
+                    let ch = s.chars().nth(i).unwrap_or('\0');
+                    let mut buf = [0u8; 4];
+                    Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf)))
+                };
+                return build_data_descriptor(vm, ch_val, false, true, false);
+            }
+        }
+        return Value::UNDEFINED;
+    }
+    let Some(oid) = target.as_obj_id() else {
+        return Value::UNDEFINED;
+    };
+    let obj = vm.heap.objects[oid as usize];
+    let frozen = (obj.flags & FLAG_FROZEN) != 0;
+    let sealed = (obj.flags & FLAG_SEALED) != 0;
+    let atom = vm.interner.intern(ks);
+
+    if let Some(acc) = vm.heap.accessors.get(&(oid, atom)).cloned() {
+        return build_accessor_descriptor(
+            vm,
+            acc.getter.unwrap_or(Value::UNDEFINED),
+            acc.setter.unwrap_or(Value::UNDEFINED),
+            true,
+            !sealed,
+        );
+    }
+    match obj.kind {
+        ObjKind::Array => {
+            if atom == atoms::LENGTH {
+                let len = vm.heap.arrays[obj.extra as usize].len();
+                return build_data_descriptor(vm, Value::from_int(len as i32), !frozen, false, false);
+            }
+            if let Some(idx) = parse_canonical_array_index(ks) {
+                let arr = &vm.heap.arrays[obj.extra as usize];
+                if (idx as usize) < arr.len() {
+                    let val = arr[idx as usize];
+                    return build_data_descriptor(vm, val, !frozen, true, !sealed);
+                }
+            }
+        }
+        ObjKind::RegExp => {
+            if atom == atoms::LAST_INDEX {
+                let li = vm.heap.regexps[obj.extra as usize].last_index;
+                return build_data_descriptor(vm, Value::from_number(li as f64), !frozen, false, false);
+            }
+        }
+        ObjKind::Closure => {
+            if atom == atoms::LENGTH {
+                let cl = &vm.heap.closures[obj.extra as usize];
+                let n = vm.program.chunks[cl.chunk_idx as usize].param_count as i32;
+                return build_data_descriptor(vm, Value::from_int(n), false, false, true);
+            }
+            if atom == atoms::NAME {
+                let cl = &vm.heap.closures[obj.extra as usize];
+                let nm = vm.program.chunks[cl.chunk_idx as usize]
+                    .name
+                    .map(|a| vm.interner.resolve(a).to_owned())
+                    .unwrap_or_default();
+                let s = Value::from_str_id(vm.heap.alloc_string(nm));
+                return build_data_descriptor(vm, s, false, false, true);
+            }
+        }
+        ObjKind::NativeFn => {
+            if atom == atoms::NAME {
+                let na = vm.heap.native_fns[obj.extra as usize].name;
+                let nm = vm.interner.resolve(na).to_owned();
+                let s = Value::from_str_id(vm.heap.alloc_string(nm));
+                return build_data_descriptor(vm, s, false, false, true);
+            }
+        }
+        _ => {}
+    }
+    if let Some(val) = vm.heap.get_own_prop(oid, atom) {
+        return build_data_descriptor(vm, val, !frozen, true, !sealed);
+    }
+    Value::UNDEFINED
+}
+
+fn object_get_own_property_descriptor(
+    vm: &mut Vm,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if target.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let ks = vm.val_to_rust_string(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    Ok(get_own_property_descriptor_inner(vm, target, &ks))
+}
+
+fn object_get_own_property_descriptors(
+    vm: &mut Vm,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if target.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let names_val = object_get_own_property_names(vm, Value::UNDEFINED, &[target])?;
+    let names = if let Some(aid) = names_val.as_obj_id().map(|o| vm.heap.objects[o as usize].extra as usize) {
+        vm.heap.arrays[aid].clone()
+    } else {
+        Vec::new()
+    };
+    let out = vm.heap.alloc_plain_obj();
+    for nv in names {
+        let ks = vm.val_to_rust_string(nv);
+        let desc = get_own_property_descriptor_inner(vm, target, &ks);
+        if !desc.is_undefined() {
+            let atom = vm.interner.intern(&ks);
+            vm.heap.set_own_prop(out, atom, desc);
+        }
+    }
+    Ok(Value::from_obj_id(out))
+}
+
 fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     if target.is_nullish() {
-        return Err(vm.throw_type_error("Cannot convert undefined or null to object"));
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
     }
     let mut keys = Vec::new();
+    let mut seen: rustc_hash::FxHashSet<Atom> = rustc_hash::FxHashSet::default();
     if let Some(oid) = target.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
-        let mut has_length = false;
         if obj.kind == ObjKind::Array {
             let len = vm.heap.arrays[obj.extra as usize].len();
             keys.reserve(len + 1);
             for i in 0..len {
                 let mut buf = [0u8; 36];
                 let s = format_i32_radix(i as i32, 10, &mut buf);
+                let atom = vm.interner.intern(s);
+                seen.insert(atom);
                 keys.push(Value::from_str_id(vm.heap.alloc_str(s)));
             }
+            seen.insert(atoms::LENGTH);
             keys.push(Value::from_str_id(vm.heap.alloc_str("length")));
-            has_length = true;
+        } else if obj.kind == ObjKind::RegExp {
+            seen.insert(atoms::LAST_INDEX);
+            keys.push(Value::from_str_id(vm.heap.alloc_str("lastIndex")));
         }
-        let prop_order = vm.heap.shapes.get(obj.shape).prop_order.clone();
-        for atom in prop_order {
-            if has_length && atom == atoms::LENGTH {
-                continue;
+        let ordered = ordered_own_slots(vm, oid);
+        for (atom, _) in ordered {
+            if seen.insert(atom) {
+                let s = vm.interner.resolve(atom).to_owned();
+                keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
             }
-            let s = vm.interner.resolve(atom).to_owned();
-            keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
+        }
+        let acc_atoms: Vec<Atom> = vm
+            .heap
+            .accessors
+            .keys()
+            .filter_map(|&(o, a)| if o == oid { Some(a) } else { None })
+            .collect();
+        for atom in acc_atoms {
+            if seen.insert(atom) {
+                let s = vm.interner.resolve(atom).to_owned();
+                keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
+            }
         }
     } else if let Some(sid) = target.as_str_id() {
         let s = vm.heap.str_ref(sid);
@@ -918,9 +1509,69 @@ fn fn_apply(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     vm.call_value(this, recv, &call_args)
 }
 
+fn fn_ctor_fn(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let f = vm.heap.alloc_native_fn(atoms::EMPTY, |_vm, _this, _args| Ok(Value::UNDEFINED));
+    Ok(Value::from_obj_id(f))
+}
+
+fn fn_name_of_obj(vm: &Vm, oid: u32) -> String {
+    let obj = vm.heap.objects[oid as usize];
+    match obj.kind {
+        ObjKind::Closure => {
+            let cl = &vm.heap.closures[obj.extra as usize];
+            vm.program.chunks[cl.chunk_idx as usize]
+                .name
+                .map(|a| vm.interner.resolve(a).to_owned())
+                .unwrap_or_default()
+        }
+        ObjKind::NativeFn => {
+            let a = vm.heap.native_fns[obj.extra as usize].name;
+            vm.interner.resolve(a).to_owned()
+        }
+        ObjKind::BoundFn => {
+            let target = vm.heap.bound_fns[obj.extra as usize].target;
+            format!("bound {}", fn_name_of_obj(vm, target))
+        }
+        _ => String::new(),
+    }
+}
+
+fn fn_name_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Ok(Value::from_str_id(0));
+    };
+    let name = fn_name_of_obj(vm, oid);
+    Ok(Value::from_str_id(vm.heap.alloc_string(name)))
+}
+
+fn fn_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Function.prototype.toString requires that 'this' be a Function",
+        ));
+    };
+    let kind = vm.heap.objects[oid as usize].kind;
+    if !matches!(kind, ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Function.prototype.toString requires that 'this' be a Function",
+        ));
+    }
+    let name = fn_name_of_obj(vm, oid);
+    let s = if name.is_empty() || kind == ObjKind::BoundFn {
+        "function () { [native code] }".to_owned()
+    } else {
+        format!("function {name}() {{ [native code] }}")
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+}
+
 fn fn_bind(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(target) = this.as_obj_id() else {
-        return Err(vm.throw_type_error("Bind must be called on a function"));
+        return Err(throw_error_kind(vm, "TypeError", "Bind must be called on a function"));
     };
     let bound_this = args.first().copied().unwrap_or(Value::UNDEFINED);
     let bound_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
@@ -1835,6 +2486,78 @@ fn arr_to_sorted(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     Ok(Value::from_obj_id(vm.heap.alloc_array(elems)))
 }
 
+fn to_relative_index(n: f64, len: usize) -> usize {
+    if n.is_nan() || n == 0.0 {
+        return 0;
+    }
+    if n.is_infinite() {
+        return if n.is_sign_negative() { 0 } else { len };
+    }
+    let rel = n.trunc();
+    let len_f = len as f64;
+    if rel < 0.0 {
+        (len_f + rel).max(0.0) as usize
+    } else {
+        rel.min(len_f) as usize
+    }
+}
+
+fn arr_to_spliced(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let aid = get_array_id(vm, this)?;
+    let len = vm.heap.arrays[aid].len();
+    let actual_start = args
+        .first()
+        .map(|&v| to_relative_index(vm.to_number(v), len))
+        .unwrap_or(0);
+    let skip_count = if args.is_empty() {
+        0usize
+    } else if args.len() == 1 {
+        len - actual_start
+    } else {
+        let dc = vm.to_number(args[1]);
+        if dc.is_nan() || dc <= 0.0 {
+            0
+        } else if dc.is_infinite() {
+            len - actual_start
+        } else {
+            (dc.trunc() as usize).min(len - actual_start)
+        }
+    };
+    let insert = if args.len() > 2 { &args[2..] } else { &[] };
+    let new_len = len - skip_count + insert.len();
+    let mut out = Vec::with_capacity(new_len);
+    {
+        let arr = &vm.heap.arrays[aid];
+        out.extend_from_slice(&arr[..actual_start]);
+        out.extend_from_slice(insert);
+        out.extend_from_slice(&arr[actual_start + skip_count..]);
+    }
+    Ok(Value::from_obj_id(vm.heap.alloc_array(out)))
+}
+
+fn arr_copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let aid = get_array_id(vm, this)?;
+    let len = vm.heap.arrays[aid].len();
+    let to = args
+        .first()
+        .map(|&v| to_relative_index(vm.to_number(v), len))
+        .unwrap_or(0);
+    let from = args
+        .get(1)
+        .map(|&v| to_relative_index(vm.to_number(v), len))
+        .unwrap_or(0);
+    let fin = args
+        .get(2)
+        .filter(|v| !v.is_undefined())
+        .map(|&v| to_relative_index(vm.to_number(v), len))
+        .unwrap_or(len);
+    let count = fin.saturating_sub(from).min(len.saturating_sub(to));
+    if count > 0 {
+        vm.heap.arrays[aid].copy_within(from..from + count, to);
+    }
+    Ok(this)
+}
+
 fn arr_to_reversed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let aid = get_array_id(vm, this)?;
     let mut out = vm.heap.arrays[aid].clone();
@@ -1923,7 +2646,19 @@ fn merge_sort_js(vm: &mut Vm, slice: &mut [Value], cb: Value) -> Result<(), Valu
 
 fn arr_flat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let aid = get_array_id(vm, this)?;
-    let depth = args.first().map(|&v| vm.to_i32(v).max(0) as usize).unwrap_or(1);
+    let depth = match args.first().copied() {
+        Some(v) if !v.is_undefined() => {
+            let n = vm.to_number(v);
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() {
+                256
+            } else {
+                (n.trunc() as usize).min(256)
+            }
+        }
+        _ => 1,
+    };
     let elems = vm.heap.arrays[aid].clone();
     let mut out = Vec::new();
     flatten_into(vm, &elems, depth, &mut out);
@@ -2011,7 +2746,232 @@ fn string_from_code_point(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<V
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
+fn string_raw(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let template = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if template.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let raw_key = Value::from_str_id(vm.heap.alloc_str("raw"));
+    let raw = vm.get_elem(template, raw_key)?;
+    if raw.is_nullish() {
+        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
+    }
+    let len_key = Value::from_str_id(vm.heap.alloc_str("length"));
+    let len_val = vm.get_elem(raw, len_key)?;
+    let len_num = vm.to_number(len_val);
+    let len = if len_num.is_nan() || len_num <= 0.0 {
+        0usize
+    } else if len_num.is_infinite() {
+        0usize
+    } else {
+        len_num.trunc() as usize
+    };
+    if len == 0 {
+        return Ok(Value::from_str_id(0));
+    }
+    let subs = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut out = String::new();
+    for i in 0..len {
+        let seg = vm.get_elem(raw, Value::from_int(i as i32))?;
+        out.push_str(&vm.val_to_rust_string(seg));
+        if i + 1 < len {
+            if let Some(&sub) = subs.get(i) {
+                out.push_str(&vm.val_to_rust_string(sub));
+            }
+        }
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
 fn str_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_str() {
+        return Ok(this);
+    }
+    let s = vm.val_to_rust_string(this);
+    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+}
+
+fn str_value_of(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_str() {
+        return Ok(this);
+    }
+    Err(throw_error_kind(
+        vm,
+        "TypeError",
+        "String.prototype.valueOf requires that 'this' be a String",
+    ))
+}
+
+fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = val_as_cow_str(vm, this);
+    if s.is_ascii() {
+        let len = s.len();
+        let start = args
+            .first()
+            .filter(|v| !v.is_undefined())
+            .map(|&v| to_relative_index(vm.to_number(v), len))
+            .unwrap_or(0);
+        let max_len = len - start;
+        let count = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                let n = vm.to_number(v);
+                if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n.is_infinite() {
+                    max_len
+                } else {
+                    (n.trunc() as usize).min(max_len)
+                }
+            }
+            _ => max_len,
+        };
+        if count == 0 {
+            return Ok(Value::from_str_id(0));
+        }
+        let sub = SmallSub::from_str(&s[start..start + count]);
+        drop(s);
+        return Ok(sub.alloc(vm));
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    drop(s);
+    let len = units.len();
+    let start = args
+        .first()
+        .filter(|v| !v.is_undefined())
+        .map(|&v| to_relative_index(vm.to_number(v), len))
+        .unwrap_or(0);
+    let max_len = len - start;
+    let count = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => {
+            let n = vm.to_number(v);
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() {
+                max_len
+            } else {
+                (n.trunc() as usize).min(max_len)
+            }
+        }
+        _ => max_len,
+    };
+    if count == 0 {
+        return Ok(Value::from_str_id(0));
+    }
+    let out = String::from_utf16_lossy(&units[start..start + count]);
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn str_locale_compare(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.localeCompare called on null or undefined",
+        ));
+    }
+    let a = val_as_cow_str(vm, this);
+    let b = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
+    let ord = {
+        let mut ca = a.chars();
+        let mut cb = b.chars();
+        let mut primary = std::cmp::Ordering::Equal;
+        let mut case_tie = std::cmp::Ordering::Equal;
+        loop {
+            match (ca.next(), cb.next()) {
+                (None, None) => break,
+                (None, Some(_)) => {
+                    primary = std::cmp::Ordering::Less;
+                    break;
+                }
+                (Some(_), None) => {
+                    primary = std::cmp::Ordering::Greater;
+                    break;
+                }
+                (Some(x), Some(y)) => {
+                    if x == y {
+                        continue;
+                    }
+                    let lx = x.to_lowercase().next().unwrap_or(x);
+                    let ly = y.to_lowercase().next().unwrap_or(y);
+                    if lx != ly {
+                        primary = lx.cmp(&ly);
+                        break;
+                    }
+                    if case_tie == std::cmp::Ordering::Equal {
+                        // In en-US ICU default collation, lowercase sorts before uppercase ('a' < 'A').
+                        let x_lower = x.is_lowercase();
+                        let y_lower = y.is_lowercase();
+                        case_tie = if x_lower && !y_lower {
+                            std::cmp::Ordering::Less
+                        } else if !x_lower && y_lower {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            x.cmp(&y)
+                        };
+                    }
+                }
+            }
+        }
+        if primary != std::cmp::Ordering::Equal {
+            primary
+        } else {
+            case_tie
+        }
+    };
+    let res = match ord {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    Ok(Value::from_int(res))
+}
+
+fn str_normalize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.normalize called on null or undefined",
+        ));
+    }
+    let form = match args.first().copied() {
+        Some(v) if !v.is_undefined() => vm.val_to_rust_string(v),
+        _ => "NFC".to_owned(),
+    };
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            format!("The normalization form should be one of NFC, NFD, NFKC, NFKD."),
+        ));
+    }
+    if this.is_str() {
+        return Ok(this);
+    }
+    let s = vm.val_to_rust_string(this);
+    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+}
+
+fn str_is_well_formed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.isWellFormed called on null or undefined",
+        ));
+    }
+    // Rust UTF-8 strings never contain unpaired UTF-16 surrogates.
+    Ok(Value::TRUE)
+}
+
+fn str_to_well_formed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.toWellFormed called on null or undefined",
+        ));
+    }
     if this.is_str() {
         return Ok(this);
     }
@@ -2303,11 +3263,78 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
 fn str_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = vm.val_to_rust_string(this);
     let sep_arg = args.first().copied();
-    let limit = args.get(1).filter(|v| !v.is_undefined()).map(|&v| vm.to_i32(v).max(0) as usize);
+    let limit = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => {
+            let n = vm.to_number(v);
+            let u = if !n.is_finite() || n == 0.0 {
+                0u32
+            } else {
+                (n.trunc().rem_euclid(4294967296.0)) as u32
+            };
+            Some(u as usize)
+        }
+        _ => None,
+    };
+    if limit == Some(0) {
+        return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+    }
     let Some(sep_v) = sep_arg.filter(|v| !v.is_undefined()) else {
         let id = vm.heap.alloc_string(s);
         return Ok(Value::from_obj_id(vm.heap.alloc_array(vec![Value::from_str_id(id)])));
     };
+    // RegExp separator (ECMA-262 RegExp.prototype[@@split])
+    if let Some(oid) = sep_v.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            let pat = vm.heap.regexps[obj.extra as usize].pattern.clone();
+            let flags_raw = vm.heap.regexps[obj.extra as usize].flags.clone();
+            let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            let lim = limit.unwrap_or(u32::MAX as usize);
+            let input = regexp_engine::InputText::new(&s);
+            let mut parts: Vec<Value> = Vec::new();
+            if input.chars.is_empty() {
+                if compiled.find_from(&input, 0, false).is_none() {
+                    parts.push(Value::from_str_id(0));
+                }
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+            }
+            let mut p = 0usize;
+            let mut q = 0usize;
+            let len = input.chars.len();
+            while q < len {
+                let Some(m) = compiled.find_from(&input, q, false) else {
+                    break;
+                };
+                if m.end == p {
+                    q += 1;
+                    continue;
+                }
+                let seg = input.slice(p, m.start);
+                parts.push(Value::from_str_id(vm.heap.alloc_str(seg)));
+                if parts.len() >= lim {
+                    return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+                }
+                for cap in &m.captures {
+                    match cap {
+                        Some((cs, ce)) => {
+                            let cseg = input.slice(*cs, *ce);
+                            parts.push(Value::from_str_id(vm.heap.alloc_str(cseg)));
+                        }
+                        None => parts.push(Value::UNDEFINED),
+                    }
+                    if parts.len() >= lim {
+                        return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+                    }
+                }
+                p = m.end;
+                q = p;
+            }
+            let tail = input.slice(p, len);
+            parts.push(Value::from_str_id(vm.heap.alloc_str(tail)));
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
+        }
+    }
     let sep = vm.val_to_rust_string(sep_v);
     let mut parts: Vec<Value> = if sep.is_empty() {
         let mut buf = [0u8; 4];
@@ -2536,26 +3563,428 @@ fn str_code_point_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::UNDEFINED)
 }
 
-fn str_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let s = val_as_cow_str(vm, this);
-    let search = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-    let repl = val_as_cow_str(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let out = s.replacen(search.as_ref(), repl.as_ref(), 1);
-    drop(repl);
-    drop(search);
-    drop(s);
+fn str_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.match called on null or undefined",
+        ));
+    }
+    let s = vm.val_to_rust_string(this);
+    let rx_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (pat, flags_raw, rx_extra) = if let Some(oid) = rx_arg.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            let r = &vm.heap.regexps[obj.extra as usize];
+            (r.pattern.clone(), r.flags.clone(), Some(obj.extra as usize))
+        } else {
+            (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from(""), None)
+        }
+    } else if rx_arg.is_undefined() {
+        (Box::from(""), Box::from(""), None)
+    } else {
+        (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from(""), None)
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let input = regexp_engine::InputText::new(&s);
+    if !compiled.flags.global {
+        let start_u16 = if compiled.flags.sticky {
+            rx_extra.map_or(0, |ex| vm.heap.regexps[ex].last_index)
+        } else {
+            0
+        };
+        let m_opt = input
+            .utf16_to_char_pos(start_u16)
+            .and_then(|cp| compiled.find_from(&input, cp, compiled.flags.sticky));
+        if let Some(ex) = rx_extra {
+            if compiled.flags.sticky {
+                vm.heap.regexps[ex].last_index =
+                    m_opt.as_ref().map_or(0, |m| input.utf16_offsets[m.end]);
+            }
+        }
+        return match m_opt {
+            Some(m) => Ok(build_regexp_match_array(vm, &input, &compiled, &m)),
+            None => Ok(Value::NULL),
+        };
+    }
+    if let Some(ex) = rx_extra {
+        vm.heap.regexps[ex].last_index = 0;
+    }
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    let len = input.chars.len();
+    loop {
+        let Some(m) = compiled.find_from(&input, pos, compiled.flags.sticky) else {
+            break;
+        };
+        let matched = input.slice(m.start, m.end);
+        results.push(Value::from_str_id(vm.heap.alloc_str(matched)));
+        if m.end == m.start {
+            if m.end >= len {
+                break;
+            }
+            pos = m.end + 1;
+        } else {
+            pos = m.end;
+        }
+    }
+    if let Some(ex) = rx_extra {
+        vm.heap.regexps[ex].last_index = 0;
+    }
+    if results.is_empty() {
+        Ok(Value::NULL)
+    } else {
+        Ok(Value::from_obj_id(vm.heap.alloc_array(results)))
+    }
+}
+
+fn str_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.matchAll called on null or undefined",
+        ));
+    }
+    let s = vm.val_to_rust_string(this);
+    let rx_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (pat, flags_raw, start_u16) = if let Some(oid) = rx_arg.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            let r = &vm.heap.regexps[obj.extra as usize];
+            if !r.flags.contains('g') {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "String.prototype.matchAll called with a non-global RegExp argument",
+                ));
+            }
+            (r.pattern.clone(), r.flags.clone(), r.last_index)
+        } else {
+            (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from("g"), 0)
+        }
+    } else if rx_arg.is_undefined() {
+        (Box::from(""), Box::from("g"), 0)
+    } else {
+        (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from("g"), 0)
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let input = regexp_engine::InputText::new(&s);
+    let mut matches = Vec::new();
+    let Some(mut pos) = input.utf16_to_char_pos(start_u16) else {
+        return Ok(Value::from_obj_id(vm.heap.alloc_array(matches)));
+    };
+    let len = input.chars.len();
+    loop {
+        let Some(m) = compiled.find_from(&input, pos, compiled.flags.sticky) else {
+            break;
+        };
+        matches.push(build_regexp_match_array(vm, &input, &compiled, &m));
+        if m.end == m.start {
+            if m.end >= len {
+                break;
+            }
+            pos = m.end + 1;
+        } else {
+            pos = m.end;
+        }
+    }
+    Ok(Value::from_obj_id(vm.heap.alloc_array(matches)))
+}
+
+fn str_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.search called on null or undefined",
+        ));
+    }
+    let s = vm.val_to_rust_string(this);
+    let rx_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (pat, flags_raw) = if let Some(oid) = rx_arg.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            let r = &vm.heap.regexps[obj.extra as usize];
+            (r.pattern.clone(), r.flags.clone())
+        } else {
+            (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from(""))
+        }
+    } else if rx_arg.is_undefined() {
+        (Box::from(""), Box::from(""))
+    } else {
+        (vm.val_to_rust_string(rx_arg).into_boxed_str(), Box::from(""))
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let input = regexp_engine::InputText::new(&s);
+    match compiled.find_from(&input, 0, compiled.flags.sticky) {
+        Some(m) => Ok(Value::from_int(input.utf16_offsets[m.start] as i32)),
+        None => Ok(Value::from_int(-1)),
+    }
+}
+
+fn invoke_replacer_for_match(
+    vm: &mut Vm,
+    repl_val: Value,
+    repl_is_fn: bool,
+    repl_str: &str,
+    orig_val: Value,
+    input: &regexp_engine::InputText<'_>,
+    compiled: Option<&regexp_engine::CompiledRegex>,
+    m_start: usize,
+    m_end: usize,
+    captures: &[Option<(usize, usize)>],
+) -> Result<String, Value> {
+    if repl_is_fn {
+        let matched = input.slice(m_start, m_end);
+        let mut call_args = Vec::with_capacity(captures.len() + 4);
+        call_args.push(Value::from_str_id(vm.heap.alloc_str(matched)));
+        for cap in captures {
+            match cap {
+                Some((cs, ce)) => {
+                    let cs_str = input.slice(*cs, *ce);
+                    call_args.push(Value::from_str_id(vm.heap.alloc_str(cs_str)));
+                }
+                None => call_args.push(Value::UNDEFINED),
+            }
+        }
+        call_args.push(Value::from_int(input.utf16_offsets[m_start] as i32));
+        call_args.push(orig_val);
+        if let Some(c) = compiled {
+            if c.has_named_groups() {
+                call_args.push(build_regexp_groups_obj(vm, input, c, captures));
+            }
+        }
+        let ret = vm.call_value(repl_val, Value::UNDEFINED, &call_args)?;
+        Ok(vm.val_to_rust_string(ret))
+    } else {
+        let group_names = compiled.map(|c| c.group_names.as_slice()).unwrap_or(&[]);
+        Ok(regexp_engine::expand_substitution(
+            repl_str,
+            input,
+            m_start,
+            m_end,
+            captures,
+            group_names,
+        ))
+    }
+}
+
+fn str_replace_impl(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype.replace called on null or undefined",
+        ));
+    }
+    let search_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let repl_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let repl_is_fn = is_callable(vm, repl_arg);
+
+    let is_regexp = search_arg
+        .as_obj_id()
+        .is_some_and(|oid| vm.heap.objects[oid as usize].kind == ObjKind::RegExp);
+
+    if is_regexp {
+        let oid = search_arg.as_obj_id().unwrap();
+        let ex = vm.heap.objects[oid as usize].extra as usize;
+        let pat = vm.heap.regexps[ex].pattern.clone();
+        let flags_raw = vm.heap.regexps[ex].flags.clone();
+        let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        if all && !compiled.flags.global {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "String.prototype.replaceAll called with a non-global RegExp argument",
+            ));
+        }
+        let s = vm.val_to_rust_string(this);
+        let orig_val = if this.is_str() {
+            this
+        } else {
+            Value::from_str_id(vm.heap.alloc_str(&s))
+        };
+        let repl_str = if repl_is_fn {
+            String::new()
+        } else {
+            vm.val_to_rust_string(repl_arg)
+        };
+        let input = regexp_engine::InputText::new(&s);
+        let global = compiled.flags.global;
+        let sticky = compiled.flags.sticky;
+
+        if global {
+            vm.heap.regexps[ex].last_index = 0;
+        }
+        let start_u16 = if !global && sticky {
+            vm.heap.regexps[ex].last_index
+        } else {
+            0
+        };
+        let Some(mut search_pos) = input.utf16_to_char_pos(start_u16) else {
+            if !global && sticky {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Ok(orig_val);
+        };
+
+        let mut matches = Vec::new();
+        let len = input.chars.len();
+        loop {
+            let Some(m) = compiled.find_from(&input, search_pos, sticky) else {
+                break;
+            };
+            matches.push(m);
+            if !global {
+                if sticky {
+                    vm.heap.regexps[ex].last_index =
+                        input.utf16_offsets[matches.last().unwrap().end];
+                }
+                break;
+            }
+            let last = matches.last().unwrap();
+            if last.end == last.start {
+                if last.end >= len {
+                    break;
+                }
+                search_pos = last.end + 1;
+            } else {
+                search_pos = last.end;
+            }
+        }
+        if global {
+            vm.heap.regexps[ex].last_index = 0;
+        } else if sticky && matches.is_empty() {
+            vm.heap.regexps[ex].last_index = 0;
+        }
+        if matches.is_empty() {
+            return Ok(orig_val);
+        }
+
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        for m in matches {
+            if m.start >= cursor {
+                out.push_str(input.slice(cursor, m.start));
+                let rep = invoke_replacer_for_match(
+                    vm,
+                    repl_arg,
+                    repl_is_fn,
+                    &repl_str,
+                    orig_val,
+                    &input,
+                    Some(&compiled),
+                    m.start,
+                    m.end,
+                    &m.captures,
+                )?;
+                out.push_str(&rep);
+                cursor = m.end;
+            }
+        }
+        out.push_str(input.slice(cursor, len));
+        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+    }
+
+    // String search fast path (no function replacer and no `$` substitution sequences)
+    if !repl_is_fn {
+        let s = val_as_cow_str(vm, this);
+        let search = val_as_cow_str(vm, search_arg);
+        let repl = val_as_cow_str(vm, repl_arg);
+        if !repl.contains('$') && (!all || !search.is_empty()) {
+            let out = if all {
+                s.replace(search.as_ref(), repl.as_ref())
+            } else {
+                s.replacen(search.as_ref(), repl.as_ref(), 1)
+            };
+            drop(repl);
+            drop(search);
+            drop(s);
+            return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+        }
+    }
+
+    // General string search path (supports `$&`, `` $` ``, `$'`, `$$`, function replacer, and empty search in replaceAll)
+    let s = vm.val_to_rust_string(this);
+    let orig_val = if this.is_str() {
+        this
+    } else {
+        Value::from_str_id(vm.heap.alloc_str(&s))
+    };
+    let search = vm.val_to_rust_string(search_arg);
+    let repl_str = if repl_is_fn {
+        String::new()
+    } else {
+        vm.val_to_rust_string(repl_arg)
+    };
+    let input = regexp_engine::InputText::new(&s);
+    let search_chars = search.chars().count();
+    let len = input.chars.len();
+
+    let mut positions: Vec<(usize, usize)> = Vec::new();
+    if search.is_empty() {
+        if all {
+            for i in 0..=len {
+                positions.push((i, i));
+            }
+        } else {
+            positions.push((0, 0));
+        }
+    } else {
+        let mut byte_cursor = 0usize;
+        while byte_cursor <= s.len() {
+            let Some(rel) = s[byte_cursor..].find(&search) else {
+                break;
+            };
+            let b_start = byte_cursor + rel;
+            let c_start = input.byte_offsets.binary_search(&b_start).unwrap_or(0);
+            let c_end = c_start + search_chars;
+            positions.push((c_start, c_end));
+            if !all {
+                break;
+            }
+            byte_cursor = b_start + search.len();
+        }
+    }
+    if positions.is_empty() {
+        return Ok(orig_val);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    for (m_start, m_end) in positions {
+        out.push_str(input.slice(cursor, m_start));
+        let rep = invoke_replacer_for_match(
+            vm,
+            repl_arg,
+            repl_is_fn,
+            &repl_str,
+            orig_val,
+            &input,
+            None,
+            m_start,
+            m_end,
+            &[],
+        )?;
+        out.push_str(&rep);
+        cursor = m_end;
+    }
+    out.push_str(input.slice(cursor, len));
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
+fn str_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    str_replace_impl(vm, this, args, false)
+}
+
 fn str_replace_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let s = val_as_cow_str(vm, this);
-    let search = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-    let repl = val_as_cow_str(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let out = s.replace(search.as_ref(), repl.as_ref());
-    drop(repl);
-    drop(search);
-    drop(s);
-    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+    str_replace_impl(vm, this, args, true)
 }
 
 fn str_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2604,6 +4033,41 @@ fn boolean_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
     Ok(Value::from_bool(args.first().is_some_and(|&v| vm.is_truthy(v))))
 }
 
+fn bool_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(b) = this.as_bool() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Boolean.prototype.toString requires that 'this' be a Boolean",
+        ));
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_str(if b { "true" } else { "false" })))
+}
+
+fn bool_value_of(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_bool() {
+        Ok(this)
+    } else {
+        Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Boolean.prototype.valueOf requires that 'this' be a Boolean",
+        ))
+    }
+}
+
+fn num_value_of(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.is_number() {
+        Ok(this)
+    } else {
+        Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Number.prototype.valueOf requires that 'this' be a Number",
+        ))
+    }
+}
+
 /// Stack-buffer `i32` radix formatter (max 33 bytes for `i32::MIN` in base 2). Zero heap allocations!
 #[inline]
 fn format_i32_radix(n: i32, radix: u32, buf: &mut [u8; 36]) -> &str {
@@ -2630,14 +4094,35 @@ fn format_i32_radix(n: i32, radix: u32, buf: &mut [u8; 36]) -> &str {
 }
 
 fn num_to_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let radix = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|&v| vm.to_i32(v))
-        .unwrap_or(10);
-    if !(2..=36).contains(&radix) {
-        return Err(vm.throw_range_error("toString() radix must be between 2 and 36"));
+    if !this.is_number() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Number.prototype.toString requires that 'this' be a Number",
+        ));
     }
+    let radix = match args.first().copied() {
+        Some(v) if !v.is_undefined() => {
+            let f = vm.to_number(v);
+            if !f.is_finite() {
+                return Err(throw_error_kind(
+                    vm,
+                    "RangeError",
+                    "toString() radix must be between 2 and 36",
+                ));
+            }
+            let t = f.trunc();
+            if !(2.0..=36.0).contains(&t) {
+                return Err(throw_error_kind(
+                    vm,
+                    "RangeError",
+                    "toString() radix must be between 2 and 36",
+                ));
+            }
+            t as i32
+        }
+        _ => 10,
+    };
     if let Some(i) = this.as_int() {
         let mut buf = [0u8; 36];
         let s = format_i32_radix(i, radix as u32, &mut buf);
@@ -2667,14 +4152,23 @@ fn format_radix_number(n: f64, radix: u32) -> String {
     }
     let neg = n < 0.0;
     let abs = n.abs();
-    let mut int_part = abs.trunc() as u64;
+    let r_f64 = radix as f64;
     let mut buf = Vec::new();
-    if int_part == 0 {
+    let mut int_f = abs.trunc();
+    if int_f == 0.0 {
         buf.push(b'0');
-    } else {
+    } else if int_f <= (u64::MAX as f64) {
+        let mut int_part = int_f as u64;
         while int_part > 0 {
             buf.push(DIGITS[(int_part % radix as u64) as usize]);
             int_part /= radix as u64;
+        }
+        buf.reverse();
+    } else {
+        while int_f >= 1.0 {
+            let rem = (int_f % r_f64) as usize;
+            buf.push(DIGITS[rem.min(35)]);
+            int_f = (int_f / r_f64).floor();
         }
         buf.reverse();
     }
@@ -2686,8 +4180,8 @@ fn format_radix_number(n: f64, radix: u32) -> String {
     let mut frac = abs.fract();
     if frac > 0.0 {
         out.push('.');
-        for _ in 0..16 {
-            frac *= radix as f64;
+        for _ in 0..52 {
+            frac *= r_f64;
             let d = frac.trunc() as usize;
             out.push(DIGITS[d.min(35)] as char);
             frac -= d as f64;
@@ -2700,17 +4194,220 @@ fn format_radix_number(n: f64, radix: u32) -> String {
 }
 
 fn num_to_fixed(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let n = vm.to_number(this);
-    let digits = args.first().map(|&v| vm.to_i32(v)).unwrap_or(0);
-    if !(0..=100).contains(&digits) {
-        return Err(vm.throw_range_error("toFixed() digits argument must be between 0 and 100"));
+    if !this.is_number() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Number.prototype.toFixed requires that 'this' be a Number",
+        ));
+    }
+    let n = this.as_number().unwrap();
+    let digits = match args.first().copied() {
+        Some(v) if !v.is_undefined() => {
+            let f = vm.to_number(v);
+            if f.is_nan() { 0.0 } else { f.trunc() }
+        }
+        _ => 0.0,
+    };
+    if !digits.is_finite() || digits < 0.0 || digits > 100.0 {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            "toFixed() digits argument must be between 0 and 100",
+        ));
     }
     let s = if !n.is_finite() {
         crate::value::format_js_number(n)
+    } else if n == 0.0 {
+        let d = digits as usize;
+        if d == 0 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(d))
+        }
     } else {
         format!("{:.*}", digits as usize, n)
     };
     Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+}
+
+fn normalize_rust_exp(raw: &str) -> String {
+    if let Some(ep) = raw.find('e') {
+        let (mant, exp_part) = raw.split_at(ep);
+        let exp_s = &exp_part[1..];
+        if exp_s.starts_with('-') || exp_s.starts_with('+') {
+            raw.to_owned()
+        } else {
+            format!("{mant}e+{exp_s}")
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn shortest_decimal_digits_and_exp(abs: f64) -> (String, i32) {
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format_finite(abs);
+    let (mant, base_exp) = if let Some(ep) = s.find('e') {
+        (&s[..ep], s[ep + 1..].parse::<i32>().unwrap_or(0))
+    } else {
+        (s, 0)
+    };
+    let mut digits = String::with_capacity(mant.len());
+    let mut dot_pos: Option<usize> = None;
+    for ch in mant.chars() {
+        if ch == '.' {
+            dot_pos = Some(digits.len());
+        } else {
+            digits.push(ch);
+        }
+    }
+    let int_digits = dot_pos.unwrap_or(digits.len()) as i32;
+    let leading_zeros = digits.bytes().take_while(|&b| b == b'0').count();
+    let trimmed = digits[leading_zeros..].trim_end_matches('0');
+    if trimmed.is_empty() {
+        return ("0".to_owned(), 0);
+    }
+    let exp = base_exp + int_digits - 1 - (leading_zeros as i32);
+    (trimmed.to_owned(), exp)
+}
+
+fn num_to_exponential(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !this.is_number() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Number.prototype.toExponential requires that 'this' be a Number",
+        ));
+    }
+    let x = this.as_number().unwrap();
+    let frac_arg = args.first().copied().filter(|v| !v.is_undefined());
+    let frac_num = frac_arg.map(|v| {
+        let f = vm.to_number(v);
+        if f.is_nan() { 0.0 } else { f.trunc() }
+    });
+    if !x.is_finite() {
+        let s = crate::value::format_js_number(x);
+        return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+    }
+    if let Some(f) = frac_num {
+        if !f.is_finite() || f < 0.0 || f > 100.0 {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "toExponential() argument must be between 0 and 100",
+            ));
+        }
+        let d = f as usize;
+        let out = if x == 0.0 {
+            if d == 0 {
+                "0e+0".to_owned()
+            } else {
+                format!("0.{}e+0", "0".repeat(d))
+            }
+        } else {
+            normalize_rust_exp(&format!("{x:.*e}", d))
+        };
+        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+    }
+    let out = if x == 0.0 {
+        "0e+0".to_owned()
+    } else {
+        let neg = x < 0.0;
+        let (digits, exp) = shortest_decimal_digits_and_exp(x.abs());
+        let mut s = String::new();
+        if neg {
+            s.push('-');
+        }
+        s.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            s.push('.');
+            s.push_str(&digits[1..]);
+        }
+        if exp >= 0 {
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("e+{exp}"));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("e{exp}"));
+        }
+        s
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn num_to_precision(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !this.is_number() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Number.prototype.toPrecision requires that 'this' be a Number",
+        ));
+    }
+    let x = this.as_number().unwrap();
+    let Some(prec_arg) = args.first().copied().filter(|v| !v.is_undefined()) else {
+        let s = crate::value::format_js_number(x);
+        return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+    };
+    let p_num = {
+        let f = vm.to_number(prec_arg);
+        if f.is_nan() { 0.0 } else { f.trunc() }
+    };
+    if !x.is_finite() {
+        let s = crate::value::format_js_number(x);
+        return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+    }
+    if !p_num.is_finite() || p_num < 1.0 || p_num > 100.0 {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            "toPrecision() argument must be between 1 and 100",
+        ));
+    }
+    let p = p_num as usize;
+    if x == 0.0 {
+        let s = if p == 1 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(p - 1))
+        };
+        return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+    }
+    let neg = x < 0.0;
+    let abs = x.abs();
+    let raw = format!("{abs:.*e}", p - 1);
+    let ep = raw.find('e').unwrap();
+    let mant = &raw[..ep];
+    let e: i32 = raw[ep + 1..].parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if e < -6 || e >= p as i32 {
+        out.push_str(&digits[..1]);
+        if p > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        if e >= 0 {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("e+{e}"));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("e{e}"));
+        }
+    } else if e == (p as i32) - 1 {
+        out.push_str(&digits);
+    } else if e >= 0 {
+        let split = (e as usize) + 1;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else {
+        out.push_str("0.");
+        for _ in 0..((-e - 1) as usize) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
 fn number_is_integer(_vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2840,8 +4537,21 @@ fn math_ceil(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> 
 }
 fn math_round(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
-    // JS Math.round rounds half toward +Infinity: floor(x + 0.5)
-    let r = if !x.is_finite() || x == 0.0 { x } else { (x + 0.5).floor() };
+    // Exact ECMA-262 Math.round: rounds half toward +Infinity, preserves -0 for [-0.5, -0].
+    let r = if !x.is_finite() || x == 0.0 || x.abs() >= 4503599627370496.0 {
+        x
+    } else if x < 0.0 && x >= -0.5 {
+        -0.0
+    } else if x > 0.0 && x < 0.5 {
+        0.0
+    } else if x > 0.0 {
+        let f = x.floor();
+        if x - f >= 0.5 { f + 1.0 } else { f }
+    } else {
+        let c = x.ceil();
+        let res = if c - x > 0.5 { c - 1.0 } else { c };
+        if res == 0.0 { -0.0 } else { res }
+    };
     Ok(Value::from_number(r))
 }
 fn math_abs(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2879,7 +4589,16 @@ fn math_sqrt(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> 
 fn math_pow(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let a = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
     let b = vm.to_number(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    Ok(Value::from_number(a.powf(b)))
+    let r = if b.is_nan() {
+        f64::NAN
+    } else if b == 0.0 {
+        1.0
+    } else if a.abs() == 1.0 && b.is_infinite() {
+        f64::NAN
+    } else {
+        a.powf(b)
+    };
+    Ok(Value::from_number(r))
 }
 fn math_random(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(Value::from_f64(vm.next_random()))
@@ -2991,6 +4710,75 @@ fn math_atan2(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
 fn math_fround(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
     Ok(Value::from_f64((x as f32) as f64))
+}
+fn f64_to_f16_round(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let sign = (bits >> 63) & 1;
+    let mut exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    let frac = bits & ((1u64 << 52) - 1);
+    let sig = (1u64 << 52) | frac;
+
+    if exp > 15 {
+        return if sign != 0 { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    if exp < -25 {
+        return if sign != 0 { -0.0 } else { 0.0 };
+    }
+    if exp >= -14 {
+        let mut q = sig >> 42;
+        let rem = sig & ((1u64 << 42) - 1);
+        let half = 1u64 << 41;
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+            if q == 2048 {
+                q = 1024;
+                exp += 1;
+                if exp > 15 {
+                    return if sign != 0 { f64::NEG_INFINITY } else { f64::INFINITY };
+                }
+            }
+        }
+        let out_bits = (sign << 63) | (((exp + 1023) as u64) << 52) | ((q & 0x3FF) << 42);
+        return f64::from_bits(out_bits);
+    }
+    // Binary16 subnormal range: exp in -25..=-15
+    let shift = (28 - exp) as u32;
+    let mut q = sig >> shift;
+    let half = 1u64 << (shift - 1);
+    let rem = sig & ((1u64 << shift) - 1);
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q += 1;
+    }
+    if q == 0 {
+        return if sign != 0 { -0.0 } else { 0.0 };
+    }
+    let mag = (q as f64) * f64::from_bits(((1023 - 24) as u64) << 52);
+    if sign != 0 { -mag } else { mag }
+}
+fn math_f16round(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    Ok(Value::from_f64(f64_to_f16_round(x)))
+}
+fn math_log1p(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).ln_1p()))
+}
+fn math_expm1(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).exp_m1()))
+}
+fn math_asinh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).asinh()))
+}
+fn math_acosh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).acosh()))
+}
+fn math_atanh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).atanh()))
 }
 fn math_sinh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).sinh()))
@@ -3845,7 +5633,41 @@ fn make_error(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, Value> {
         .filter(|v| !v.is_undefined())
         .map(|&v| vm.val_to_rust_string(v))
         .unwrap_or_default();
-    Ok(Value::from_obj_id(vm.heap.alloc_error(name, msg)))
+    Ok(throw_error_kind(vm, name, msg))
+}
+
+fn error_is_error(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ok = args
+        .first()
+        .and_then(|v| v.as_obj_id())
+        .is_some_and(|oid| vm.heap.objects[oid as usize].kind == ObjKind::Error);
+    Ok(Value::from_bool(ok))
+}
+
+fn error_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Error.prototype.toString requires that 'this' be an Object",
+        ));
+    };
+    let name = match vm.heap.get_prop_chain(oid, atoms::NAME) {
+        Some((v, _, _)) if !v.is_undefined() => vm.val_to_rust_string(v),
+        _ => "Error".to_owned(),
+    };
+    let msg = match vm.heap.get_prop_chain(oid, atoms::MESSAGE) {
+        Some((v, _, _)) if !v.is_undefined() => vm.val_to_rust_string(v),
+        _ => String::new(),
+    };
+    let out = if name.is_empty() {
+        msg
+    } else if msg.is_empty() {
+        name
+    } else {
+        format!("{name}: {msg}")
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
 fn error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -3863,35 +5685,1925 @@ fn reference_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
 fn syntax_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     make_error(vm, "SyntaxError", args)
 }
+fn uri_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    make_error(vm, "URIError", args)
+}
+fn eval_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    make_error(vm, "EvalError", args)
+}
+
+// ---------- Backtracking NFA RegExp Engine (Zero External Dependencies) ----------
+
+mod regexp_engine {
+    const MAX_BACKTRACK_STEPS: usize = 1_000_000;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct RegExpFlags {
+        pub has_indices: bool, // d
+        pub global: bool,      // g
+        pub ignore_case: bool, // i
+        pub multiline: bool,   // m
+        pub dot_all: bool,     // s
+        pub unicode: bool,     // u
+        pub unicode_sets: bool,// v
+        pub sticky: bool,      // y
+    }
+
+    impl RegExpFlags {
+        pub fn parse(s: &str) -> Result<Self, String> {
+            let mut f = Self::default();
+            for ch in s.chars() {
+                match ch {
+                    'd' => {
+                        if f.has_indices {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.has_indices = true;
+                    }
+                    'g' => {
+                        if f.global {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.global = true;
+                    }
+                    'i' => {
+                        if f.ignore_case {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.ignore_case = true;
+                    }
+                    'm' => {
+                        if f.multiline {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.multiline = true;
+                    }
+                    's' => {
+                        if f.dot_all {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.dot_all = true;
+                    }
+                    'u' => {
+                        if f.unicode {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.unicode = true;
+                    }
+                    'v' => {
+                        if f.unicode_sets {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.unicode_sets = true;
+                    }
+                    'y' => {
+                        if f.sticky {
+                            return Err(format!("Duplicate regular expression flag '{ch}'"));
+                        }
+                        f.sticky = true;
+                    }
+                    _ => return Err(format!("Invalid regular expression flag '{ch}'")),
+                }
+            }
+            if f.unicode && f.unicode_sets {
+                return Err("Invalid regular expression flags: cannot combine 'u' and 'v'".into());
+            }
+            Ok(f)
+        }
+
+        pub fn canonical(&self) -> String {
+            let mut s = String::with_capacity(8);
+            if self.has_indices { s.push('d'); }
+            if self.global { s.push('g'); }
+            if self.ignore_case { s.push('i'); }
+            if self.multiline { s.push('m'); }
+            if self.dot_all { s.push('s'); }
+            if self.unicode { s.push('u'); }
+            if self.unicode_sets { s.push('v'); }
+            if self.sticky { s.push('y'); }
+            s
+        }
+    }
+
+    pub fn escape_regexp_pattern(pat: &str) -> String {
+        if pat.is_empty() {
+            return "(?:)".to_owned();
+        }
+        let mut out = String::with_capacity(pat.len() + 4);
+        let mut in_class = false;
+        let mut escaped = false;
+        for ch in pat.chars() {
+            if escaped {
+                match ch {
+                    '\n' => out.push('n'),
+                    '\r' => out.push('r'),
+                    '\u{2028}' => out.push_str("u2028"),
+                    '\u{2029}' => out.push_str("u2029"),
+                    _ => out.push(ch),
+                }
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    out.push('\\');
+                    escaped = true;
+                }
+                '[' => {
+                    in_class = true;
+                    out.push('[');
+                }
+                ']' => {
+                    in_class = false;
+                    out.push(']');
+                }
+                '/' if !in_class => {
+                    out.push_str("\\/");
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    pub struct InputText<'a> {
+        pub src: &'a str,
+        pub chars: Vec<char>,
+        pub byte_offsets: Vec<usize>,
+        pub utf16_offsets: Vec<usize>,
+    }
+
+    impl<'a> InputText<'a> {
+        pub fn new(src: &'a str) -> Self {
+            let cap = src.len();
+            let mut chars = Vec::with_capacity(cap);
+            let mut byte_offsets = Vec::with_capacity(cap + 1);
+            let mut utf16_offsets = Vec::with_capacity(cap + 1);
+            let mut u16_pos = 0usize;
+            for (b_idx, ch) in src.char_indices() {
+                chars.push(ch);
+                byte_offsets.push(b_idx);
+                utf16_offsets.push(u16_pos);
+                u16_pos += ch.len_utf16();
+            }
+            byte_offsets.push(src.len());
+            utf16_offsets.push(u16_pos);
+            Self {
+                src,
+                chars,
+                byte_offsets,
+                utf16_offsets,
+            }
+        }
+
+        #[inline]
+        pub fn utf16_len(&self) -> usize {
+            *self.utf16_offsets.last().unwrap()
+        }
+
+        #[inline]
+        pub fn utf16_to_char_pos(&self, u16_pos: usize) -> Option<usize> {
+            let total = self.utf16_len();
+            if u16_pos > total {
+                return None;
+            }
+            if self.src.is_ascii() {
+                return Some(u16_pos);
+            }
+            match self.utf16_offsets.binary_search(&u16_pos) {
+                Ok(idx) => Some(idx),
+                Err(idx) => Some(idx.min(self.chars.len())),
+            }
+        }
+
+        #[inline]
+        pub fn slice(&self, c_start: usize, c_end: usize) -> &'a str {
+            &self.src[self.byte_offsets[c_start]..self.byte_offsets[c_end]]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ClassItem {
+        Single(char),
+        Range(char, char),
+        Digit(bool), // true = \d, false = \D
+        Word(bool),  // true = \w, false = \W
+        Space(bool), // true = \s, false = \S
+    }
+
+    #[derive(Clone, Debug)]
+    struct CharClassData {
+        negated: bool,
+        items: Vec<ClassItem>,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Node {
+        Empty,
+        Seq(Vec<Node>),
+        Alt(Vec<Node>),
+        Char(char),
+        Dot,
+        AnchorStart,
+        AnchorEnd,
+        WordBoundary(bool), // true = \B (negated), false = \b
+        CharClass(CharClassData),
+        BuiltinClass(ClassItem),
+        Group {
+            index: Option<usize>, // 1-based capturing group index
+            body: Box<Node>,
+        },
+        DecimalEscape(u32, String),
+        NamedBackref(String),
+        Backref(usize), // 1-based capture group index
+        Lookaround {
+            positive: bool,
+            lookbehind: bool,
+            body: Box<Node>,
+        },
+        Repeat {
+            body: Box<Node>,
+            min: usize,
+            max: Option<usize>,
+            greedy: bool,
+            first_cap: usize, // 0-based inclusive
+            last_cap: usize,  // 0-based exclusive
+        },
+    }
+
+    #[inline]
+    fn is_line_terminator(c: char) -> bool {
+        matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    }
+
+    #[inline]
+    fn is_word_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    #[inline]
+    fn is_js_whitespace(c: char) -> bool {
+        matches!(
+            c,
+            '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}'
+        ) || c.is_whitespace()
+    }
+
+    #[inline]
+    fn chars_eq(a: char, b: char, ignore_case: bool) -> bool {
+        if !ignore_case {
+            return a == b;
+        }
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(&b);
+        }
+        a == b || a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
+    }
+
+    #[inline]
+    fn match_class_item(item: ClassItem, ch: char, ignore_case: bool) -> bool {
+        match item {
+            ClassItem::Single(c) => chars_eq(ch, c, ignore_case),
+            ClassItem::Range(lo, hi) => {
+                if ch >= lo && ch <= hi {
+                    return true;
+                }
+                if ignore_case {
+                    if ch.is_ascii() {
+                        let l = ch.to_ascii_lowercase();
+                        let u = ch.to_ascii_uppercase();
+                        return (l >= lo && l <= hi) || (u >= lo && u <= hi);
+                    }
+                    let l = ch.to_lowercase().next().unwrap_or(ch);
+                    let u = ch.to_uppercase().next().unwrap_or(ch);
+                    return (l >= lo && l <= hi) || (u >= lo && u <= hi);
+                }
+                false
+            }
+            ClassItem::Digit(pos) => ch.is_ascii_digit() == pos,
+            ClassItem::Word(pos) => is_word_char(ch) == pos,
+            ClassItem::Space(pos) => is_js_whitespace(ch) == pos,
+        }
+    }
+
+    impl CharClassData {
+        #[inline]
+        fn matches(&self, ch: char, ignore_case: bool) -> bool {
+            let mut hit = false;
+            for &it in &self.items {
+                if match_class_item(it, ch, ignore_case) {
+                    hit = true;
+                    break;
+                }
+            }
+            if self.negated { !hit } else { hit }
+        }
+    }
+
+    struct RxParser {
+        chars: Vec<char>,
+        pos: usize,
+        flags: RegExpFlags,
+        capture_count: usize,
+        group_names: Vec<Option<String>>,
+    }
+
+    impl RxParser {
+        fn new(pattern: &str, flags: RegExpFlags) -> Self {
+            Self {
+                chars: pattern.chars().collect(),
+                pos: 0,
+                flags,
+                capture_count: 0,
+                group_names: Vec::new(),
+            }
+        }
+
+        #[inline]
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+
+        #[inline]
+        fn bump(&mut self) -> Option<char> {
+            let c = self.chars.get(self.pos).copied()?;
+            self.pos += 1;
+            Some(c)
+        }
+
+        fn parse(mut self) -> Result<(Node, usize, Vec<Option<String>>), String> {
+            let ast = self.parse_disjunction()?;
+            if let Some(ch) = self.peek() {
+                return Err(format!("Unexpected character '{ch}' in regular expression"));
+            }
+            let total_caps = self.capture_count;
+            let names = self.group_names;
+            let finalized = finalize_node(ast, total_caps, &names, self.flags)?;
+            Ok((finalized, total_caps, names))
+        }
+
+        fn parse_disjunction(&mut self) -> Result<Node, String> {
+            let first = self.parse_alternative()?;
+            if self.peek() != Some('|') {
+                return Ok(first);
+            }
+            let mut alts = vec![first];
+            while self.peek() == Some('|') {
+                self.pos += 1;
+                alts.push(self.parse_alternative()?);
+            }
+            Ok(Node::Alt(alts))
+        }
+
+        fn parse_alternative(&mut self) -> Result<Node, String> {
+            let mut items = Vec::new();
+            while let Some(ch) = self.peek() {
+                if ch == '|' || ch == ')' {
+                    break;
+                }
+                items.push(self.parse_term()?);
+            }
+            match items.len() {
+                0 => Ok(Node::Empty),
+                1 => Ok(items.pop().unwrap()),
+                _ => Ok(Node::Seq(items)),
+            }
+        }
+
+        fn parse_term(&mut self) -> Result<Node, String> {
+            let first_cap = self.capture_count;
+            let (node, quantifiable) = self.parse_atom_or_assertion()?;
+            let last_cap = self.capture_count;
+            if let Some((min, max, greedy)) = self.try_parse_quantifier()? {
+                if !quantifiable {
+                    return Err("Nothing to repeat in regular expression".into());
+                }
+                return Ok(Node::Repeat {
+                    body: Box::new(node),
+                    min,
+                    max,
+                    greedy,
+                    first_cap,
+                    last_cap,
+                });
+            }
+            Ok(node)
+        }
+
+        fn parse_atom_or_assertion(&mut self) -> Result<(Node, bool), String> {
+            let ch = self.bump().ok_or_else(|| "Unexpected end of regular expression".to_owned())?;
+            match ch {
+                '^' => Ok((Node::AnchorStart, false)),
+                '$' => Ok((Node::AnchorEnd, false)),
+                '.' => Ok((Node::Dot, true)),
+                '*' | '+' | '?' => Err(format!("Nothing to repeat before '{ch}'")),
+                '{' => {
+                    // Check if lone `{n,m}` at start of term -> error; otherwise literal `{` in non-u mode
+                    self.pos -= 1;
+                    if self.try_parse_quantifier()?.is_some() {
+                        return Err("Nothing to repeat before '{'".into());
+                    }
+                    self.pos += 1;
+                    if self.flags.unicode {
+                        return Err("Lone quantifier bracket '{'".into());
+                    }
+                    Ok((Node::Char('{'), true))
+                }
+                '}' | ']' => {
+                    if self.flags.unicode {
+                        return Err(format!("Lone bracket '{ch}' in unicode RegExp"));
+                    }
+                    Ok((Node::Char(ch), true))
+                }
+                '[' => {
+                    let cc = self.parse_char_class()?;
+                    Ok((Node::CharClass(cc), true))
+                }
+                '(' => self.parse_group(),
+                '\\' => self.parse_escape(),
+                _ => Ok((Node::Char(ch), true)),
+            }
+        }
+
+        fn parse_group(&mut self) -> Result<(Node, bool), String> {
+            let (node, quantifiable) = if self.peek() == Some('?') {
+                self.pos += 1;
+                match self.bump() {
+                    Some(':') => {
+                        let body = self.parse_disjunction()?;
+                        (Node::Group { index: None, body: Box::new(body) }, true)
+                    }
+                    Some('=') => {
+                        let body = self.parse_disjunction()?;
+                        (
+                            Node::Lookaround {
+                                positive: true,
+                                lookbehind: false,
+                                body: Box::new(body),
+                            },
+                            !self.flags.unicode,
+                        )
+                    }
+                    Some('!') => {
+                        let body = self.parse_disjunction()?;
+                        (
+                            Node::Lookaround {
+                                positive: false,
+                                lookbehind: false,
+                                body: Box::new(body),
+                            },
+                            !self.flags.unicode,
+                        )
+                    }
+                    Some('<') => match self.peek() {
+                        Some('=') => {
+                            self.pos += 1;
+                            let body = self.parse_disjunction()?;
+                            (
+                                Node::Lookaround {
+                                    positive: true,
+                                    lookbehind: true,
+                                    body: Box::new(body),
+                                },
+                                false,
+                            )
+                        }
+                        Some('!') => {
+                            self.pos += 1;
+                            let body = self.parse_disjunction()?;
+                            (
+                                Node::Lookaround {
+                                    positive: false,
+                                    lookbehind: true,
+                                    body: Box::new(body),
+                                },
+                                false,
+                            )
+                        }
+                        _ => {
+                            // Named capturing group `(?<name>...)`
+                            let mut name = String::new();
+                            while let Some(c) = self.bump() {
+                                if c == '>' {
+                                    break;
+                                }
+                                name.push(c);
+                            }
+                            if name.is_empty() {
+                                return Err("Invalid capture group name".into());
+                            }
+                            if self.group_names.iter().any(|n| n.as_deref() == Some(name.as_str())) {
+                                return Err(format!("Duplicate capture group name '{name}'"));
+                            }
+                            self.capture_count += 1;
+                            let idx = self.capture_count;
+                            self.group_names.push(Some(name));
+                            let body = self.parse_disjunction()?;
+                            (Node::Group { index: Some(idx), body: Box::new(body) }, true)
+                        }
+                    },
+                    _ => return Err("Invalid group in regular expression".into()),
+                }
+            } else {
+                self.capture_count += 1;
+                let idx = self.capture_count;
+                self.group_names.push(None);
+                let body = self.parse_disjunction()?;
+                (Node::Group { index: Some(idx), body: Box::new(body) }, true)
+            };
+            if self.bump() != Some(')') {
+                return Err("Unterminated group in regular expression".into());
+            }
+            Ok((node, quantifiable))
+        }
+
+        fn try_parse_quantifier(&mut self) -> Result<Option<(usize, Option<usize>, bool)>, String> {
+            let Some(ch) = self.peek() else {
+                return Ok(None);
+            };
+            let (min, max) = match ch {
+                '*' => {
+                    self.pos += 1;
+                    (0usize, None)
+                }
+                '+' => {
+                    self.pos += 1;
+                    (1usize, None)
+                }
+                '?' => {
+                    self.pos += 1;
+                    (0usize, Some(1))
+                }
+                '{' => {
+                    let saved = self.pos;
+                    self.pos += 1;
+                    let n_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    if self.pos == n_start {
+                        self.pos = saved;
+                        return Ok(None);
+                    }
+                    let n_str: String = self.chars[n_start..self.pos].iter().collect();
+                    let min_val = n_str.parse::<usize>().unwrap_or(usize::MAX);
+                    match self.peek() {
+                        Some('}') => {
+                            self.pos += 1;
+                            (min_val, Some(min_val))
+                        }
+                        Some(',') => {
+                            self.pos += 1;
+                            if self.peek() == Some('}') {
+                                self.pos += 1;
+                                (min_val, None)
+                            } else {
+                                let m_start = self.pos;
+                                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                                    self.pos += 1;
+                                }
+                                if self.pos == m_start || self.peek() != Some('}') {
+                                    self.pos = saved;
+                                    return Ok(None);
+                                }
+                                let m_str: String = self.chars[m_start..self.pos].iter().collect();
+                                let max_val = m_str.parse::<usize>().unwrap_or(usize::MAX);
+                                self.pos += 1; // consume '}'
+                                if max_val < min_val {
+                                    return Err("Numbers out of order in {} quantifier".into());
+                                }
+                                (min_val, Some(max_val))
+                            }
+                        }
+                        _ => {
+                            self.pos = saved;
+                            return Ok(None);
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            };
+            let greedy = if self.peek() == Some('?') {
+                self.pos += 1;
+                false
+            } else {
+                true
+            };
+            Ok(Some((min, max, greedy)))
+        }
+
+        fn parse_hex(&mut self, count: usize) -> Option<u32> {
+            if self.pos + count > self.chars.len() {
+                return None;
+            }
+            let mut v = 0u32;
+            for i in 0..count {
+                let d = self.chars[self.pos + i].to_digit(16)?;
+                v = (v << 4) | d;
+            }
+            self.pos += count;
+            Some(v)
+        }
+
+        fn parse_unicode_escape(&mut self) -> Result<Option<char>, String> {
+            if self.peek() == Some('{') {
+                let saved = self.pos;
+                self.pos += 1;
+                let h_start = self.pos;
+                while self.peek().is_some_and(|c| c != '}') {
+                    self.pos += 1;
+                }
+                if self.peek() != Some('}') || self.pos == h_start {
+                    if self.flags.unicode {
+                        return Err("Invalid unicode escape in regular expression".into());
+                    }
+                    self.pos = saved;
+                    return Ok(None);
+                }
+                let hex: String = self.chars[h_start..self.pos].iter().collect();
+                self.pos += 1;
+                match u32::from_str_radix(&hex, 16) {
+                    Ok(cp) if cp <= 0x10_FFFF => {
+                        Ok(Some(char::from_u32(cp).unwrap_or('\u{FFFD}')))
+                    }
+                    _ => {
+                        if self.flags.unicode {
+                            Err("Invalid unicode escape in regular expression".into())
+                        } else {
+                            self.pos = saved;
+                            Ok(None)
+                        }
+                    }
+                }
+            } else {
+                let saved = self.pos;
+                if let Some(code) = self.parse_hex(4) {
+                    // Handle surrogate pair `\uD800..\uDBFF\uDC00..\uDFFF`
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && self.pos + 2 <= self.chars.len()
+                        && self.chars[self.pos] == '\\'
+                        && self.chars[self.pos + 1] == 'u'
+                    {
+                        let s2 = self.pos;
+                        self.pos += 2;
+                        if let Some(low) = self.parse_hex(4) {
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                return Ok(Some(char::from_u32(cp).unwrap_or('\u{FFFD}')));
+                            }
+                        }
+                        self.pos = s2;
+                    }
+                    Ok(Some(char::from_u32(code).unwrap_or('\u{FFFD}')))
+                } else {
+                    self.pos = saved;
+                    if self.flags.unicode {
+                        Err("Invalid unicode escape in regular expression".into())
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+
+        fn parse_escape(&mut self) -> Result<(Node, bool), String> {
+            let ch = self.bump().ok_or_else(|| "\\ at end of pattern".to_owned())?;
+            match ch {
+                'b' => Ok((Node::WordBoundary(false), false)),
+                'B' => Ok((Node::WordBoundary(true), false)),
+                'd' => Ok((Node::BuiltinClass(ClassItem::Digit(true)), true)),
+                'D' => Ok((Node::BuiltinClass(ClassItem::Digit(false)), true)),
+                'w' => Ok((Node::BuiltinClass(ClassItem::Word(true)), true)),
+                'W' => Ok((Node::BuiltinClass(ClassItem::Word(false)), true)),
+                's' => Ok((Node::BuiltinClass(ClassItem::Space(true)), true)),
+                'S' => Ok((Node::BuiltinClass(ClassItem::Space(false)), true)),
+                'n' => Ok((Node::Char('\n'), true)),
+                'r' => Ok((Node::Char('\r'), true)),
+                't' => Ok((Node::Char('\t'), true)),
+                'f' => Ok((Node::Char('\x0C'), true)),
+                'v' => Ok((Node::Char('\x0B'), true)),
+                '0' => {
+                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        if self.flags.unicode {
+                            return Err("Invalid decimal escape in unicode RegExp".into());
+                        }
+                        // Legacy octal escape starting with \0
+                        let mut val = 0u32;
+                        for _ in 0..2 {
+                            if let Some(d) = self.peek().and_then(|c| c.to_digit(8)) {
+                                val = val * 8 + d;
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        Ok((Node::Char(char::from_u32(val).unwrap_or('\0')), true))
+                    } else {
+                        Ok((Node::Char('\0'), true))
+                    }
+                }
+                '1'..='9' => {
+                    let mut digits = String::new();
+                    digits.push(ch);
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        digits.push(self.bump().unwrap());
+                    }
+                    let n = digits.parse::<u32>().unwrap_or(u32::MAX);
+                    Ok((Node::DecimalEscape(n, digits), true))
+                }
+                'k' if self.peek() == Some('<') => {
+                    let saved = self.pos;
+                    self.pos += 1;
+                    let mut name = String::new();
+                    let mut closed = false;
+                    while let Some(c) = self.bump() {
+                        if c == '>' {
+                            closed = true;
+                            break;
+                        }
+                        name.push(c);
+                    }
+                    if closed && !name.is_empty() {
+                        Ok((Node::NamedBackref(name), true))
+                    } else {
+                        self.pos = saved;
+                        if self.flags.unicode {
+                            Err("Invalid named backreference".into())
+                        } else {
+                            Ok((Node::Char('k'), true))
+                        }
+                    }
+                }
+                'c' => {
+                    if let Some(c) = self.peek().filter(|c| c.is_ascii_alphabetic()) {
+                        self.pos += 1;
+                        let code = (c as u32) % 32;
+                        Ok((Node::Char(char::from_u32(code).unwrap_or('\0')), true))
+                    } else if self.flags.unicode {
+                        Err("Invalid control escape".into())
+                    } else {
+                        Ok((Node::Char('c'), true))
+                    }
+                }
+                'x' => {
+                    if let Some(code) = self.parse_hex(2) {
+                        Ok((Node::Char(char::from_u32(code).unwrap_or('\u{FFFD}')), true))
+                    } else if self.flags.unicode {
+                        Err("Invalid hex escape in regular expression".into())
+                    } else {
+                        Ok((Node::Char('x'), true))
+                    }
+                }
+                'u' => {
+                    if let Some(c) = self.parse_unicode_escape()? {
+                        Ok((Node::Char(c), true))
+                    } else {
+                        Ok((Node::Char('u'), true))
+                    }
+                }
+                other => Ok((Node::Char(other), true)),
+            }
+        }
+
+        fn parse_class_atom(&mut self) -> Result<ClassItem, String> {
+            let ch = self.bump().ok_or_else(|| "Unterminated character class".to_owned())?;
+            if ch != '\\' {
+                return Ok(ClassItem::Single(ch));
+            }
+            let esc = self.bump().ok_or_else(|| "Unterminated character class".to_owned())?;
+            match esc {
+                'd' => Ok(ClassItem::Digit(true)),
+                'D' => Ok(ClassItem::Digit(false)),
+                'w' => Ok(ClassItem::Word(true)),
+                'W' => Ok(ClassItem::Word(false)),
+                's' => Ok(ClassItem::Space(true)),
+                'S' => Ok(ClassItem::Space(false)),
+                'b' => Ok(ClassItem::Single('\x08')), // Backspace inside [...]!
+                'n' => Ok(ClassItem::Single('\n')),
+                'r' => Ok(ClassItem::Single('\r')),
+                't' => Ok(ClassItem::Single('\t')),
+                'f' => Ok(ClassItem::Single('\x0C')),
+                'v' => Ok(ClassItem::Single('\x0B')),
+                '0' => {
+                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        if self.flags.unicode {
+                            return Err("Invalid escape in character class".into());
+                        }
+                        let mut val = 0u32;
+                        for _ in 0..2 {
+                            if let Some(d) = self.peek().and_then(|c| c.to_digit(8)) {
+                                val = val * 8 + d;
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        Ok(ClassItem::Single(char::from_u32(val).unwrap_or('\0')))
+                    } else {
+                        Ok(ClassItem::Single('\0'))
+                    }
+                }
+                'c' => {
+                    if let Some(c) = self.peek().filter(|c| c.is_ascii_alphabetic()) {
+                        self.pos += 1;
+                        Ok(ClassItem::Single(char::from_u32((c as u32) % 32).unwrap_or('\0')))
+                    } else if self.flags.unicode {
+                        Err("Invalid control escape in character class".into())
+                    } else {
+                        Ok(ClassItem::Single('c'))
+                    }
+                }
+                'x' => {
+                    if let Some(code) = self.parse_hex(2) {
+                        Ok(ClassItem::Single(char::from_u32(code).unwrap_or('\u{FFFD}')))
+                    } else if self.flags.unicode {
+                        Err("Invalid hex escape in character class".into())
+                    } else {
+                        Ok(ClassItem::Single('x'))
+                    }
+                }
+                'u' => {
+                    if let Some(c) = self.parse_unicode_escape()? {
+                        Ok(ClassItem::Single(c))
+                    } else {
+                        Ok(ClassItem::Single('u'))
+                    }
+                }
+                other => Ok(ClassItem::Single(other)),
+            }
+        }
+
+        fn parse_char_class(&mut self) -> Result<CharClassData, String> {
+            let negated = if self.peek() == Some('^') {
+                self.pos += 1;
+                true
+            } else {
+                false
+            };
+            let mut items = Vec::new();
+            while let Some(ch) = self.peek() {
+                if ch == ']' {
+                    self.pos += 1;
+                    return Ok(CharClassData { negated, items });
+                }
+                let first = self.parse_class_atom()?;
+                if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                    self.pos += 1; // consume '-'
+                    let second = self.parse_class_atom()?;
+                    match (first, second) {
+                        (ClassItem::Single(lo), ClassItem::Single(hi)) => {
+                            if lo > hi {
+                                return Err("Range out of order in character class".into());
+                            }
+                            items.push(ClassItem::Range(lo, hi));
+                        }
+                        _ => {
+                            if self.flags.unicode {
+                                return Err("Invalid character class range".into());
+                            }
+                            items.push(first);
+                            items.push(ClassItem::Single('-'));
+                            items.push(second);
+                        }
+                    }
+                } else {
+                    items.push(first);
+                }
+            }
+            Err("Unterminated character class".into())
+        }
+    }
+
+    fn finalize_node(
+        node: Node,
+        total_caps: usize,
+        group_names: &[Option<String>],
+        flags: RegExpFlags,
+    ) -> Result<Node, String> {
+        match node {
+            Node::Seq(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(finalize_node(x, total_caps, group_names, flags)?);
+                }
+                Ok(Node::Seq(out))
+            }
+            Node::Alt(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(finalize_node(x, total_caps, group_names, flags)?);
+                }
+                Ok(Node::Alt(out))
+            }
+            Node::Group { index, body } => Ok(Node::Group {
+                index,
+                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
+            }),
+            Node::Lookaround {
+                positive,
+                lookbehind,
+                body,
+            } => Ok(Node::Lookaround {
+                positive,
+                lookbehind,
+                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
+            }),
+            Node::Repeat {
+                body,
+                min,
+                max,
+                greedy,
+                first_cap,
+                last_cap,
+            } => Ok(Node::Repeat {
+                body: Box::new(finalize_node(*body, total_caps, group_names, flags)?),
+                min,
+                max,
+                greedy,
+                first_cap,
+                last_cap,
+            }),
+            Node::DecimalEscape(n, digits) => {
+                if n >= 1 && (n as usize) <= total_caps {
+                    Ok(Node::Backref(n as usize))
+                } else if flags.unicode {
+                    Err(format!("Invalid decimal escape '\\{digits}'"))
+                } else {
+                    // Legacy octal fallback in non-unicode mode
+                    let bytes = digits.as_bytes();
+                    let mut val = 0u32;
+                    let mut consumed = 0usize;
+                    for &b in bytes {
+                        if (b'0'..=b'7').contains(&b) && val * 8 + (b - b'0') as u32 <= 255 {
+                            val = val * 8 + (b - b'0') as u32;
+                            consumed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if consumed == 0 {
+                        let mut seq: Vec<Node> = digits.chars().map(Node::Char).collect();
+                        return Ok(if seq.len() == 1 { seq.pop().unwrap() } else { Node::Seq(seq) });
+                    }
+                    let mut seq = vec![Node::Char(char::from_u32(val).unwrap_or('\0'))];
+                    for ch in digits[consumed..].chars() {
+                        seq.push(Node::Char(ch));
+                    }
+                    Ok(if seq.len() == 1 { seq.pop().unwrap() } else { Node::Seq(seq) })
+                }
+            }
+            Node::NamedBackref(name) => {
+                if let Some(pos) = group_names.iter().position(|n| n.as_deref() == Some(name.as_str())) {
+                    Ok(Node::Backref(pos + 1))
+                } else {
+                    Err(format!("Invalid named capture referenced '\\k<{name}>'"))
+                }
+            }
+            other => Ok(other),
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum RxInst {
+        Char(char),
+        Dot,
+        Class(usize),
+        BuiltinClass(ClassItem),
+        AnchorStart,
+        AnchorEnd,
+        WordBoundary(bool),
+        Backref(usize),
+        SaveStart(usize),
+        SaveEnd(usize),
+        Split(usize, usize),
+        Jump(usize),
+        LoopInit(usize),
+        LoopHead {
+            slot: usize,
+            min: usize,
+            max: Option<usize>,
+            greedy: bool,
+            body_pc: usize,
+            after_pc: usize,
+        },
+        LoopEnter {
+            slot: usize,
+            min: usize,
+            first_cap: usize,
+            last_cap: usize,
+        },
+        LoopTail {
+            slot: usize,
+            head_pc: usize,
+        },
+        Lookahead {
+            positive: bool,
+            sub_pc: usize,
+            after_pc: usize,
+        },
+        Lookbehind {
+            positive: bool,
+            sub_pc: usize,
+            after_pc: usize,
+        },
+        Match,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct LoopState {
+        count: usize,
+        start_pos: usize,
+    }
+
+    pub struct RxMatch {
+        pub start: usize,
+        pub end: usize,
+        pub captures: Vec<Option<(usize, usize)>>,
+    }
+
+    pub struct CompiledRegex {
+        pub flags: RegExpFlags,
+        pub num_captures: usize,
+        pub group_names: Vec<Option<String>>,
+        code: Vec<RxInst>,
+        classes: Vec<CharClassData>,
+        num_loops: usize,
+    }
+
+    impl CompiledRegex {
+        pub fn compile(pattern: &str, flags_str: &str) -> Result<Self, String> {
+            let flags = RegExpFlags::parse(flags_str)?;
+            let (ast, num_captures, group_names) = RxParser::new(pattern, flags).parse()?;
+            let mut compiler = RxCompiler {
+                code: Vec::new(),
+                classes: Vec::new(),
+                num_loops: 0,
+            };
+            compiler.emit_node(&ast);
+            compiler.code.push(RxInst::Match);
+            Ok(Self {
+                flags,
+                num_captures,
+                group_names,
+                code: compiler.code,
+                classes: compiler.classes,
+                num_loops: compiler.num_loops,
+            })
+        }
+
+        pub fn has_named_groups(&self) -> bool {
+            self.group_names.iter().any(|n| n.is_some())
+        }
+
+        pub fn find_from(
+            &self,
+            input: &InputText<'_>,
+            start_pos: usize,
+            sticky: bool,
+        ) -> Option<RxMatch> {
+            let mut steps = 0usize;
+            if sticky {
+                return self.exec_at_with_steps(input, start_pos, &mut steps);
+            }
+            let len = input.chars.len();
+            for pos in start_pos..=len {
+                if steps >= MAX_BACKTRACK_STEPS {
+                    return None;
+                }
+                if let Some(m) = self.exec_at_with_steps(input, pos, &mut steps) {
+                    return Some(m);
+                }
+            }
+            None
+        }
+
+        fn exec_at_with_steps(
+            &self,
+            input: &InputText<'_>,
+            start_pos: usize,
+            steps: &mut usize,
+        ) -> Option<RxMatch> {
+            let init_caps = vec![None; self.num_captures];
+            let (end_pos, caps) =
+                self.run_vm(input, 0, start_pos, None, init_caps, steps)?;
+            Some(RxMatch {
+                start: start_pos,
+                end: end_pos,
+                captures: caps,
+            })
+        }
+
+        fn run_vm(
+            &self,
+            input: &InputText<'_>,
+            start_pc: usize,
+            start_pos: usize,
+            required_end: Option<usize>,
+            mut caps: Vec<Option<(usize, usize)>>,
+            steps: &mut usize,
+        ) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
+            struct Frame {
+                pc: usize,
+                pos: usize,
+                caps: Vec<Option<(usize, usize)>>,
+                loops: Vec<LoopState>,
+            }
+
+            let chars = &input.chars;
+            let len = chars.len();
+            let ic = self.flags.ignore_case;
+            let ml = self.flags.multiline;
+            let dot_all = self.flags.dot_all;
+
+            let mut pc = start_pc;
+            let mut pos = start_pos;
+            let mut loops = vec![
+                LoopState {
+                    count: 0,
+                    start_pos: usize::MAX,
+                };
+                self.num_loops
+            ];
+            let mut stack: Vec<Frame> = Vec::new();
+
+            loop {
+                *steps += 1;
+                if *steps > MAX_BACKTRACK_STEPS {
+                    return None;
+                }
+
+                let failed = match &self.code[pc] {
+                    RxInst::Char(c) => {
+                        if pos < len && chars_eq(chars[pos], *c, ic) {
+                            pos += 1;
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::Dot => {
+                        if pos < len && (dot_all || !is_line_terminator(chars[pos])) {
+                            pos += 1;
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::Class(cid) => {
+                        if pos < len && self.classes[*cid].matches(chars[pos], ic) {
+                            pos += 1;
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::BuiltinClass(item) => {
+                        if pos < len && match_class_item(*item, chars[pos], ic) {
+                            pos += 1;
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::AnchorStart => {
+                        if pos == 0 || (ml && pos > 0 && is_line_terminator(chars[pos - 1])) {
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::AnchorEnd => {
+                        if pos == len || (ml && pos < len && is_line_terminator(chars[pos])) {
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::WordBoundary(negated) => {
+                        let prev_w = pos > 0 && is_word_char(chars[pos - 1]);
+                        let next_w = pos < len && is_word_char(chars[pos]);
+                        let is_b = prev_w != next_w;
+                        if is_b != *negated {
+                            pc += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    RxInst::Backref(group_1based) => {
+                        if let Some((cs, ce)) = caps[*group_1based - 1] {
+                            let blen = ce - cs;
+                            if pos + blen <= len {
+                                let mut ok = true;
+                                for i in 0..blen {
+                                    if !chars_eq(chars[pos + i], chars[cs + i], ic) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    pos += blen;
+                                    pc += 1;
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            // Unmatched capture matches empty string in JS!
+                            pc += 1;
+                            false
+                        }
+                    }
+                    RxInst::SaveStart(g) => {
+                        caps[*g] = Some((pos, pos));
+                        pc += 1;
+                        false
+                    }
+                    RxInst::SaveEnd(g) => {
+                        if let Some((s, _)) = caps[*g] {
+                            caps[*g] = Some((s, pos));
+                        }
+                        pc += 1;
+                        false
+                    }
+                    RxInst::Split(first, second) => {
+                        stack.push(Frame {
+                            pc: *second,
+                            pos,
+                            caps: caps.clone(),
+                            loops: loops.clone(),
+                        });
+                        pc = *first;
+                        false
+                    }
+                    RxInst::Jump(target) => {
+                        pc = *target;
+                        false
+                    }
+                    RxInst::LoopInit(slot) => {
+                        loops[*slot] = LoopState {
+                            count: 0,
+                            start_pos: usize::MAX,
+                        };
+                        pc += 1;
+                        false
+                    }
+                    RxInst::LoopHead {
+                        slot,
+                        min,
+                        max,
+                        greedy,
+                        body_pc,
+                        after_pc,
+                    } => {
+                        let c = loops[*slot].count;
+                        if c < *min {
+                            pc = *body_pc;
+                        } else if max.is_some_and(|m| c >= m) {
+                            pc = *after_pc;
+                        } else if *greedy {
+                            stack.push(Frame {
+                                pc: *after_pc,
+                                pos,
+                                caps: caps.clone(),
+                                loops: loops.clone(),
+                            });
+                            pc = *body_pc;
+                        } else {
+                            stack.push(Frame {
+                                pc: *body_pc,
+                                pos,
+                                caps: caps.clone(),
+                                loops: loops.clone(),
+                            });
+                            pc = *after_pc;
+                        }
+                        false
+                    }
+                    RxInst::LoopEnter {
+                        slot,
+                        min,
+                        first_cap,
+                        last_cap,
+                    } => {
+                        let c = loops[*slot].count;
+                        loops[*slot].count = c + 1;
+                        loops[*slot].start_pos = if c < *min { usize::MAX } else { pos };
+                        for slot_cap in &mut caps[*first_cap..*last_cap] {
+                            *slot_cap = None;
+                        }
+                        pc += 1;
+                        false
+                    }
+                    RxInst::LoopTail { slot, head_pc } => {
+                        if loops[*slot].start_pos != usize::MAX && pos == loops[*slot].start_pos {
+                            true
+                        } else {
+                            pc = *head_pc;
+                            false
+                        }
+                    }
+                    RxInst::Lookahead {
+                        positive,
+                        sub_pc,
+                        after_pc,
+                    } => {
+                        let sub = self.run_vm(input, *sub_pc, pos, None, caps.clone(), steps);
+                        match (*positive, sub) {
+                            (true, Some((_, new_caps))) => {
+                                caps = new_caps;
+                                pc = *after_pc;
+                                false
+                            }
+                            (false, None) => {
+                                pc = *after_pc;
+                                false
+                            }
+                            _ => true,
+                        }
+                    }
+                    RxInst::Lookbehind {
+                        positive,
+                        sub_pc,
+                        after_pc,
+                    } => {
+                        let mut matched_caps = None;
+                        for s_pos in 0..=pos {
+                            if *steps >= MAX_BACKTRACK_STEPS {
+                                return None;
+                            }
+                            if let Some((_, new_caps)) =
+                                self.run_vm(input, *sub_pc, s_pos, Some(pos), caps.clone(), steps)
+                            {
+                                matched_caps = Some(new_caps);
+                                break;
+                            }
+                        }
+                        match (*positive, matched_caps) {
+                            (true, Some(new_caps)) => {
+                                caps = new_caps;
+                                pc = *after_pc;
+                                false
+                            }
+                            (false, None) => {
+                                pc = *after_pc;
+                                false
+                            }
+                            _ => true,
+                        }
+                    }
+                    RxInst::Match => {
+                        if let Some(req) = required_end {
+                            if pos != req {
+                                true
+                            } else {
+                                return Some((pos, caps));
+                            }
+                        } else {
+                            return Some((pos, caps));
+                        }
+                    }
+                };
+
+                if failed {
+                    if let Some(frame) = stack.pop() {
+                        pc = frame.pc;
+                        pos = frame.pos;
+                        caps = frame.caps;
+                        loops = frame.loops;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    struct RxCompiler {
+        code: Vec<RxInst>,
+        classes: Vec<CharClassData>,
+        num_loops: usize,
+    }
+
+    impl RxCompiler {
+        fn emit_node(&mut self, node: &Node) {
+            match node {
+                Node::Empty => {}
+                Node::Seq(xs) => {
+                    for x in xs {
+                        self.emit_node(x);
+                    }
+                }
+                Node::Alt(xs) => {
+                    if xs.is_empty() {
+                        return;
+                    }
+                    let mut end_jumps = Vec::with_capacity(xs.len());
+                    for (i, branch) in xs.iter().enumerate() {
+                        let is_last = i + 1 == xs.len();
+                        if !is_last {
+                            let split_idx = self.code.len();
+                            self.code.push(RxInst::Split(split_idx + 1, 0));
+                            self.emit_node(branch);
+                            let j_end = self.code.len();
+                            self.code.push(RxInst::Jump(0));
+                            end_jumps.push(j_end);
+                            let next_branch = self.code.len();
+                            if let RxInst::Split(_, ref mut second) = self.code[split_idx] {
+                                *second = next_branch;
+                            }
+                        } else {
+                            self.emit_node(branch);
+                        }
+                    }
+                    let after_pc = self.code.len();
+                    for j in end_jumps {
+                        self.code[j] = RxInst::Jump(after_pc);
+                    }
+                }
+                Node::Char(c) => self.code.push(RxInst::Char(*c)),
+                Node::Dot => self.code.push(RxInst::Dot),
+                Node::AnchorStart => self.code.push(RxInst::AnchorStart),
+                Node::AnchorEnd => self.code.push(RxInst::AnchorEnd),
+                Node::WordBoundary(neg) => self.code.push(RxInst::WordBoundary(*neg)),
+                Node::CharClass(cc) => {
+                    let cid = self.classes.len();
+                    self.classes.push(cc.clone());
+                    self.code.push(RxInst::Class(cid));
+                }
+                Node::BuiltinClass(item) => self.code.push(RxInst::BuiltinClass(*item)),
+                Node::Group { index, body } => {
+                    if let Some(idx) = index {
+                        let g = *idx - 1;
+                        self.code.push(RxInst::SaveStart(g));
+                        self.emit_node(body);
+                        self.code.push(RxInst::SaveEnd(g));
+                    } else {
+                        self.emit_node(body);
+                    }
+                }
+                Node::Backref(idx) => self.code.push(RxInst::Backref(*idx)),
+                Node::Lookaround {
+                    positive,
+                    lookbehind,
+                    body,
+                } => {
+                    let la_idx = self.code.len();
+                    let sub_pc = la_idx + 1;
+                    self.code.push(if *lookbehind {
+                        RxInst::Lookbehind {
+                            positive: *positive,
+                            sub_pc,
+                            after_pc: 0,
+                        }
+                    } else {
+                        RxInst::Lookahead {
+                            positive: *positive,
+                            sub_pc,
+                            after_pc: 0,
+                        }
+                    });
+                    self.emit_node(body);
+                    self.code.push(RxInst::Match);
+                    let after_pc = self.code.len();
+                    match &mut self.code[la_idx] {
+                        RxInst::Lookahead { after_pc: ap, .. }
+                        | RxInst::Lookbehind { after_pc: ap, .. } => *ap = after_pc,
+                        _ => unreachable!(),
+                    }
+                }
+                Node::Repeat {
+                    body,
+                    min,
+                    max,
+                    greedy,
+                    first_cap,
+                    last_cap,
+                } => {
+                    let slot = self.num_loops;
+                    self.num_loops += 1;
+                    self.code.push(RxInst::LoopInit(slot));
+                    let head_pc = self.code.len();
+                    let body_pc = head_pc + 1;
+                    self.code.push(RxInst::LoopHead {
+                        slot,
+                        min: *min,
+                        max: *max,
+                        greedy: *greedy,
+                        body_pc,
+                        after_pc: 0,
+                    });
+                    self.code.push(RxInst::LoopEnter {
+                        slot,
+                        min: *min,
+                        first_cap: *first_cap,
+                        last_cap: *last_cap,
+                    });
+                    self.emit_node(body);
+                    self.code.push(RxInst::LoopTail { slot, head_pc });
+                    let after_pc = self.code.len();
+                    if let RxInst::LoopHead {
+                        after_pc: ref mut ap,
+                        ..
+                    } = self.code[head_pc]
+                    {
+                        *ap = after_pc;
+                    }
+                }
+                Node::DecimalEscape(_, _) | Node::NamedBackref(_) => unreachable!(),
+            }
+        }
+    }
+
+    pub fn expand_substitution(
+        repl: &str,
+        input: &InputText<'_>,
+        m_start: usize,
+        m_end: usize,
+        captures: &[Option<(usize, usize)>],
+        group_names: &[Option<String>],
+    ) -> String {
+        if !repl.contains('$') {
+            return repl.to_owned();
+        }
+        let matched = input.slice(m_start, m_end);
+        let before = input.slice(0, m_start);
+        let after = input.slice(m_end, input.chars.len());
+        let has_named = group_names.iter().any(|n| n.is_some());
+        let bytes = repl.as_bytes();
+        let mut out = String::with_capacity(repl.len() + matched.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'$' => {
+                        out.push('$');
+                        i += 2;
+                        continue;
+                    }
+                    b'&' => {
+                        out.push_str(matched);
+                        i += 2;
+                        continue;
+                    }
+                    b'`' => {
+                        out.push_str(before);
+                        i += 2;
+                        continue;
+                    }
+                    b'\'' => {
+                        out.push_str(after);
+                        i += 2;
+                        continue;
+                    }
+                    b'0'..=b'9' if !captures.is_empty() => {
+                        let d1 = (bytes[i + 1] - b'0') as usize;
+                        if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                            let d2 = (bytes[i + 2] - b'0') as usize;
+                            let nn = d1 * 10 + d2;
+                            if nn >= 1 && nn <= captures.len() {
+                                if let Some((cs, ce)) = captures[nn - 1] {
+                                    out.push_str(input.slice(cs, ce));
+                                }
+                                i += 3;
+                                continue;
+                            }
+                        }
+                        if d1 >= 1 && d1 <= captures.len() {
+                            if let Some((cs, ce)) = captures[d1 - 1] {
+                                out.push_str(input.slice(cs, ce));
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    b'<' if has_named => {
+                        if let Some(close_rel) = repl[i + 2..].find('>') {
+                            let name = &repl[i + 2..i + 2 + close_rel];
+                            if let Some(idx) =
+                                group_names.iter().position(|n| n.as_deref() == Some(name))
+                            {
+                                if let Some((cs, ce)) = captures[idx] {
+                                    out.push_str(input.slice(cs, ce));
+                                }
+                            }
+                            i = i + 2 + close_rel + 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let ch = repl[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+fn get_regexp_extra(vm: &mut Vm, this: Value, method: &str) -> Result<usize, Value> {
+    if let Some(oid) = this.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            return Ok(obj.extra as usize);
+        }
+    }
+    Err(throw_error_kind(
+        vm,
+        "TypeError",
+        format!("Method RegExp.prototype.{method} called on incompatible receiver"),
+    ))
+}
 
 fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let pat = args.first().filter(|v| !v.is_undefined()).map(|&v| vm.val_to_rust_string(v)).unwrap_or_default();
-    let flags = args.get(1).filter(|v| !v.is_undefined()).map(|&v| vm.val_to_rust_string(v)).unwrap_or_default();
+    let first = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let (pat, flags_raw) = if let Some(oid) = first.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::RegExp {
+            let r = &vm.heap.regexps[obj.extra as usize];
+            let p = r.pattern.to_string();
+            let f = if second.is_undefined() {
+                r.flags.to_string()
+            } else {
+                vm.val_to_rust_string(second)
+            };
+            (p, f)
+        } else {
+            let p = vm.val_to_rust_string(first);
+            let f = if second.is_undefined() {
+                String::new()
+            } else {
+                vm.val_to_rust_string(second)
+            };
+            (p, f)
+        }
+    } else {
+        let p = if first.is_undefined() {
+            String::new()
+        } else {
+            vm.val_to_rust_string(first)
+        };
+        let f = if second.is_undefined() {
+            String::new()
+        } else {
+            vm.val_to_rust_string(second)
+        };
+        (p, f)
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let canonical_flags = compiled.flags.canonical();
     let rid = vm.heap.regexps.len() as u32;
     vm.heap.regexps.push(crate::heap::RegExpData {
         pattern: pat.into_boxed_str(),
-        flags: flags.into_boxed_str(),
+        flags: canonical_flags.into_boxed_str(),
         last_index: 0,
     });
-    Ok(Value::from_obj_id(vm.heap.alloc_obj(vm.heap.regexp_root_shape, ObjKind::RegExp, rid)))
+    Ok(Value::from_obj_id(vm.heap.alloc_obj(
+        vm.heap.regexp_root_shape,
+        ObjKind::RegExp,
+        rid,
+    )))
 }
 
-fn regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+fn regexp_source_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.as_obj_id() == Some(vm.heap.regexp_proto) {
+        return Ok(Value::from_str_id(vm.heap.alloc_str("(?:)")));
+    }
+    let ex = get_regexp_extra(vm, this, "source")?;
+    let pat = vm.heap.regexps[ex].pattern.clone();
+    let escaped = regexp_engine::escape_regexp_pattern(&pat);
+    Ok(Value::from_str_id(vm.heap.alloc_string(escaped)))
+}
+
+fn regexp_flags_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if this.as_obj_id() == Some(vm.heap.regexp_proto) {
+        return Ok(Value::from_str_id(0));
+    }
+    let ex = get_regexp_extra(vm, this, "flags")?;
+    let raw = vm.heap.regexps[ex].flags.clone();
+    let canonical = regexp_engine::RegExpFlags::parse(&raw)
+        .map(|f| f.canonical())
+        .unwrap_or_else(|_| raw.into_string());
+    Ok(Value::from_str_id(vm.heap.alloc_string(canonical)))
+}
+
+fn regexp_flag_bool_getter(
+    vm: &mut Vm,
+    this: Value,
+    flag: char,
+    name: &str,
+) -> Result<Value, Value> {
+    if this.as_obj_id() == Some(vm.heap.regexp_proto) {
+        return Ok(Value::UNDEFINED);
+    }
+    let ex = get_regexp_extra(vm, this, name)?;
+    Ok(Value::from_bool(vm.heap.regexps[ex].flags.contains(flag)))
+}
+
+fn regexp_global_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'g', "global")
+}
+fn regexp_ignore_case_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'i', "ignoreCase")
+}
+fn regexp_multiline_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'm', "multiline")
+}
+fn regexp_dot_all_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 's', "dotAll")
+}
+fn regexp_unicode_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'u', "unicode")
+}
+fn regexp_sticky_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'y', "sticky")
+}
+fn regexp_has_indices_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    regexp_flag_bool_getter(vm, this, 'd', "hasIndices")
+}
+
+fn regexp_last_index_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let Some(oid) = this.as_obj_id() else {
-        return Err(vm.throw_type_error("RegExp.prototype.test called on non-RegExp"));
+        return Ok(Value::UNDEFINED);
     };
     let obj = vm.heap.objects[oid as usize];
     if obj.kind != ObjKind::RegExp {
-        return Err(vm.throw_type_error("RegExp.prototype.test called on non-RegExp"));
+        return Ok(Value::UNDEFINED);
     }
-    let pat = vm.heap.regexps[obj.extra as usize].pattern.clone();
-    let ci = vm.heap.regexps[obj.extra as usize].flags.contains('i');
-    let input = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let matched = if ci {
-        input.to_lowercase().contains(&pat.to_lowercase())
-    } else {
-        input.contains(&*pat)
+    Ok(Value::from_number(vm.heap.regexps[obj.extra as usize].last_index as f64))
+}
+
+fn regexp_last_index_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
     };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::RegExp {
+        return Ok(Value::UNDEFINED);
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let n = vm.to_number(val);
+    let li = if n.is_nan() || n <= 0.0 {
+        0usize
+    } else if n.is_infinite() {
+        usize::MAX
+    } else {
+        n.trunc() as usize
+    };
+    vm.heap.regexps[obj.extra as usize].last_index = li;
+    Ok(Value::UNDEFINED)
+}
+
+fn regexp_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.prototype.toString requires that 'this' be an Object",
+        ));
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::RegExp {
+        let pat = vm.heap.regexps[obj.extra as usize].pattern.clone();
+        let raw_flags = vm.heap.regexps[obj.extra as usize].flags.clone();
+        let src = regexp_engine::escape_regexp_pattern(&pat);
+        let flags = regexp_engine::RegExpFlags::parse(&raw_flags)
+            .map(|f| f.canonical())
+            .unwrap_or_else(|_| raw_flags.into_string());
+        let out = format!("/{src}/{flags}");
+        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+    }
+    let src_v = vm.heap.get_prop_chain(oid, atoms::SOURCE).map(|(v, _, _)| v).unwrap_or(Value::UNDEFINED);
+    let flg_v = vm.heap.get_prop_chain(oid, atoms::FLAGS).map(|(v, _, _)| v).unwrap_or(Value::UNDEFINED);
+    let out = format!("/{}/{}", vm.val_to_rust_string(src_v), vm.val_to_rust_string(flg_v));
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn build_regexp_groups_obj(
+    vm: &mut Vm,
+    input: &regexp_engine::InputText<'_>,
+    compiled: &regexp_engine::CompiledRegex,
+    captures: &[Option<(usize, usize)>],
+) -> Value {
+    let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+    let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+    for (i, name_opt) in compiled.group_names.iter().enumerate() {
+        if let Some(name) = name_opt {
+            let atom = vm.interner.intern(name);
+            let val = match captures[i] {
+                Some((cs, ce)) => Value::from_str_id(vm.heap.alloc_str(input.slice(cs, ce))),
+                None => Value::UNDEFINED,
+            };
+            vm.heap.set_own_prop(g_oid, atom, val);
+        }
+    }
+    Value::from_obj_id(g_oid)
+}
+
+fn build_regexp_match_array(
+    vm: &mut Vm,
+    input: &regexp_engine::InputText<'_>,
+    compiled: &regexp_engine::CompiledRegex,
+    m: &regexp_engine::RxMatch,
+) -> Value {
+    let mut elems = Vec::with_capacity(1 + m.captures.len());
+    elems.push(Value::from_str_id(vm.heap.alloc_str(input.slice(m.start, m.end))));
+    for cap in &m.captures {
+        match cap {
+            Some((cs, ce)) => {
+                elems.push(Value::from_str_id(vm.heap.alloc_str(input.slice(*cs, *ce))));
+            }
+            None => elems.push(Value::UNDEFINED),
+        }
+    }
+    let arr_oid = vm.heap.alloc_array(elems);
+    let a_index = vm.interner.intern("index");
+    let a_input = vm.interner.intern("input");
+    let a_groups = vm.interner.intern("groups");
+    let input_val = Value::from_str_id(vm.heap.alloc_str(input.src));
+    let groups_val = if compiled.has_named_groups() {
+        build_regexp_groups_obj(vm, input, compiled, &m.captures)
+    } else {
+        Value::UNDEFINED
+    };
+    vm.heap.set_own_prop(arr_oid, a_index, Value::from_int(input.utf16_offsets[m.start] as i32));
+    vm.heap.set_own_prop(arr_oid, a_input, input_val);
+    vm.heap.set_own_prop(arr_oid, a_groups, groups_val);
+    Value::from_obj_id(arr_oid)
+}
+
+fn regexp_exec_inner(
+    vm: &mut Vm,
+    ex: usize,
+    input_str: &str,
+) -> Result<Option<(regexp_engine::CompiledRegex, regexp_engine::RxMatch, usize)>, Value> {
+    let pat = vm.heap.regexps[ex].pattern.clone();
+    let flags_raw = vm.heap.regexps[ex].flags.clone();
+    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let global = compiled.flags.global;
+    let sticky = compiled.flags.sticky;
+    let last_index = if global || sticky {
+        vm.heap.regexps[ex].last_index
+    } else {
+        0
+    };
+    let input = regexp_engine::InputText::new(input_str);
+    let Some(start_char_pos) = input.utf16_to_char_pos(last_index) else {
+        if global || sticky {
+            vm.heap.regexps[ex].last_index = 0;
+        }
+        return Ok(None);
+    };
+    match compiled.find_from(&input, start_char_pos, sticky) {
+        Some(m) => {
+            let end_u16 = input.utf16_offsets[m.end];
+            if global || sticky {
+                vm.heap.regexps[ex].last_index = end_u16;
+            }
+            Ok(Some((compiled, m, end_u16)))
+        }
+        None => {
+            if global || sticky {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ex = get_regexp_extra(vm, this, "exec")?;
+    let input_str = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
+    match regexp_exec_inner(vm, ex, &input_str)? {
+        Some((compiled, m, _)) => {
+            let input = regexp_engine::InputText::new(&input_str);
+            Ok(build_regexp_match_array(vm, &input, &compiled, &m))
+        }
+        None => Ok(Value::NULL),
+    }
+}
+
+fn regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ex = get_regexp_extra(vm, this, "test")?;
+    let input_str = vm.val_to_rust_string(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let matched = regexp_exec_inner(vm, ex, &input_str)?.is_some();
     Ok(Value::from_bool(matched))
 }
 
@@ -4077,6 +7789,113 @@ fn global_atob(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
+#[inline]
+fn is_uri_reserved_or_hash(b: u8) -> bool {
+    matches!(b, b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#')
+}
+
+fn global_encode_uri(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let s = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let unescaped = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+            || is_uri_reserved_or_hash(b);
+        if unescaped {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    drop(s);
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn decode_uri_impl(vm: &mut Vm, arg: Value, preserve_reserved: bool) -> Result<Value, Value> {
+    #[inline]
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let s = val_as_cow_str(vm, arg);
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut pending_utf8: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                drop(s);
+                return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                drop(s);
+                return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+            };
+            let byte = (hi << 4) | lo;
+            if byte < 0x80 {
+                if !pending_utf8.is_empty() {
+                    match std::str::from_utf8(&pending_utf8) {
+                        Ok(valid) => out.push_str(valid),
+                        Err(_) => {
+                            drop(s);
+                            return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+                        }
+                    }
+                    pending_utf8.clear();
+                }
+                if preserve_reserved && is_uri_reserved_or_hash(byte) {
+                    out.push('%');
+                    out.push(bytes[i + 1] as char);
+                    out.push(bytes[i + 2] as char);
+                } else {
+                    out.push(byte as char);
+                }
+            } else {
+                pending_utf8.push(byte);
+            }
+            i += 3;
+        } else {
+            if !pending_utf8.is_empty() {
+                match std::str::from_utf8(&pending_utf8) {
+                    Ok(valid) => out.push_str(valid),
+                    Err(_) => {
+                        drop(s);
+                        return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+                    }
+                }
+                pending_utf8.clear();
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !pending_utf8.is_empty() {
+        match std::str::from_utf8(&pending_utf8) {
+            Ok(valid) => out.push_str(valid),
+            Err(_) => {
+                drop(s);
+                return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+            }
+        }
+    }
+    drop(s);
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn global_decode_uri(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    decode_uri_impl(vm, args.first().copied().unwrap_or(Value::UNDEFINED), true)
+}
+
 fn global_encode_uri_component(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -4097,47 +7916,7 @@ fn global_encode_uri_component(vm: &mut Vm, _this: Value, args: &[Value]) -> Res
 }
 
 fn global_decode_uri_component(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    #[inline]
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-
-    let s = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-    let bytes = s.as_bytes();
-    let mut out_bytes = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                drop(s);
-                let err = vm.heap.alloc_error("URIError", "URI malformed".into());
-                return Err(Value::from_obj_id(err));
-            }
-            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
-                drop(s);
-                let err = vm.heap.alloc_error("URIError", "URI malformed".into());
-                return Err(Value::from_obj_id(err));
-            };
-            out_bytes.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out_bytes.push(bytes[i]);
-            i += 1;
-        }
-    }
-    drop(s);
-    match String::from_utf8(out_bytes) {
-        Ok(decoded) => Ok(Value::from_str_id(vm.heap.alloc_string(decoded))),
-        Err(_) => {
-            let err = vm.heap.alloc_error("URIError", "URI malformed".into());
-            Err(Value::from_obj_id(err))
-        }
-    }
+    decode_uri_impl(vm, args.first().copied().unwrap_or(Value::UNDEFINED), false)
 }
 
 fn global_structured_clone(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -4429,11 +8208,13 @@ mod tests {
     static DIRECT_JIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn mock_jit_double(
-        _vm: *mut Vm,
+        vm_ptr: *mut Vm,
         _this: u64,
         args: *const u64,
         argc: u32,
     ) -> u64 {
+        let vm = unsafe { &*vm_ptr };
+        assert!(vm.jit_depth >= 1, "jit_depth must be >= 1 inside direct JIT call");
         DIRECT_JIT_CALLS.fetch_add(1, Ordering::Relaxed);
         if argc == 0 {
             return Value::UNDEFINED.bits();
@@ -4448,9 +8229,10 @@ mod tests {
         args: *const u64,
         _argc: u32,
     ) -> u64 {
+        let vm = unsafe { &mut *vm_ptr };
+        assert!(vm.jit_depth >= 1, "jit_depth must be >= 1 inside direct JIT call");
         let v = Value::from_bits(unsafe { *args }).as_int().unwrap_or(0);
         if v == 3 {
-            let vm = unsafe { &mut *vm_ptr };
             let err = vm.throw_range_error("boom-at-3");
             vm.pending_exception_bits = err.bits();
             return JIT_EXCEPTION_BITS;
@@ -4494,6 +8276,7 @@ mod tests {
         assert_eq!(vm.val_to_rust_string(v), "2,4,6,8,10,12,14,16");
         // Elem 1 (via call_closure JIT) + elems 2,3,4 (direct) + elems 0,1,2 of r2 (direct) = 7 JIT calls
         assert_eq!(DIRECT_JIT_CALLS.load(Ordering::Relaxed), 7);
+        assert_eq!(vm.jit_depth, 0, "jit_depth must return to 0 after normal direct JIT calls");
 
         // Verify JIT_EXCEPTION_BITS propagates cleanly from the tight JIT loop
         let mut vm2 = Vm::new();
@@ -4510,5 +8293,6 @@ mod tests {
             "#)
             .unwrap();
         assert_eq!(vm2.val_to_rust_string(v2), "RangeError:boom-at-3");
+        assert_eq!(vm2.jit_depth, 0, "jit_depth must return to 0 after throwing direct JIT calls");
     }
 }

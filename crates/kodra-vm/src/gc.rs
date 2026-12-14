@@ -1,0 +1,723 @@
+use crate::heap::{
+    ArrayHeader, BoundFnData, ClosureData, ErrorData, Heap, IterData, IterKind, MapData, ObjKind,
+    PromiseData, PromiseState, RegExpData, SetData, UpvalueState, FLAG_GC_FREE, FLAG_GC_MARK,
+    INLINE_SLOTS, NO_EXTRA, NO_OVERFLOW,
+};
+use crate::shape::INVALID_OBJ;
+use crate::value::Value;
+use crate::vm::Vm;
+use kodra_ast::atoms;
+
+/// Initial allocation count threshold before automatic arena GC triggers.
+///
+/// Sized above short benchmarks (`01..06`, which allocate <= 45,000 objects+strings)
+/// so short workloads pay zero GC pause overhead while long-running loops collect smoothly.
+pub const INITIAL_GC_THRESHOLD: usize = 65_536;
+
+/// Summary statistics returned by a single mark-sweep garbage collection cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub live_objects: usize,
+    pub freed_objects: usize,
+    pub live_strings: usize,
+    pub freed_strings: usize,
+    pub freed_arrays: usize,
+    pub freed_overflow: usize,
+    pub total_runs: usize,
+}
+
+struct BitSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl BitSet {
+    #[inline]
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0u64; len.div_ceil(64)],
+            len,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn set(&mut self, idx: usize) {
+        if idx < self.len {
+            self.words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    /// Marks `idx` and returns `true` iff it was in bounds and not previously marked.
+    #[inline(always)]
+    fn test_and_set(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let word = &mut self.words[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        if (*word & mask) != 0 {
+            false
+        } else {
+            *word |= mask;
+            true
+        }
+    }
+}
+
+#[inline]
+fn build_was_free(free_list: &[u32], len: usize) -> BitSet {
+    let mut bs = BitSet::new(len);
+    for &id in free_list {
+        bs.set(id as usize);
+    }
+    bs
+}
+
+struct MarkState {
+    obj_worklist: Vec<u32>,
+    promise_worklist: Vec<u32>,
+    marked_strings: BitSet,
+    marked_arrays: BitSet,
+    marked_overflow: BitSet,
+    marked_closures: BitSet,
+    marked_upvalues: BitSet,
+    marked_native_fns: BitSet,
+    marked_bound_fns: BitSet,
+    marked_maps: BitSet,
+    marked_sets: BitSet,
+    marked_dates: BitSet,
+    marked_regexps: BitSet,
+    marked_errors: BitSet,
+    marked_promises: BitSet,
+    marked_iters: BitSet,
+}
+
+impl MarkState {
+    fn new(heap: &Heap) -> Self {
+        Self {
+            obj_worklist: Vec::with_capacity(256),
+            promise_worklist: Vec::new(),
+            marked_strings: BitSet::new(heap.strings.len()),
+            marked_arrays: BitSet::new(heap.arrays.len()),
+            marked_overflow: BitSet::new(heap.overflow_slots.len()),
+            marked_closures: BitSet::new(heap.closures.len()),
+            marked_upvalues: BitSet::new(heap.upvalues.len()),
+            marked_native_fns: BitSet::new(heap.native_fns.len()),
+            marked_bound_fns: BitSet::new(heap.bound_fns.len()),
+            marked_maps: BitSet::new(heap.maps.len()),
+            marked_sets: BitSet::new(heap.sets.len()),
+            marked_dates: BitSet::new(heap.dates.len()),
+            marked_regexps: BitSet::new(heap.regexps.len()),
+            marked_errors: BitSet::new(heap.errors.len()),
+            marked_promises: BitSet::new(heap.promises.len()),
+            marked_iters: BitSet::new(heap.iters.len()),
+        }
+    }
+
+    #[inline(always)]
+    fn mark_obj(&mut self, heap: &mut Heap, oid: u32) {
+        let idx = oid as usize;
+        if idx >= heap.objects.len() {
+            return;
+        }
+        let flags = heap.objects[idx].flags;
+        if (flags & (FLAG_GC_FREE | FLAG_GC_MARK)) != 0 {
+            return;
+        }
+        heap.objects[idx].flags = flags | FLAG_GC_MARK;
+        self.obj_worklist.push(oid);
+    }
+
+    #[inline(always)]
+    fn mark_value(&mut self, heap: &mut Heap, val: Value) {
+        if let Some(oid) = val.as_obj_id() {
+            self.mark_obj(heap, oid);
+        } else if let Some(sid) = val.as_str_id() {
+            self.marked_strings.set(sid as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_promise(&mut self, pid: u32) {
+        if self.marked_promises.test_and_set(pid as usize) {
+            self.promise_worklist.push(pid);
+        }
+    }
+
+    #[inline]
+    fn mark_upvalue(&mut self, heap: &mut Heap, uv_id: u32) {
+        let idx = uv_id as usize;
+        if self.marked_upvalues.test_and_set(idx) {
+            if let UpvalueState::Closed(v) = heap.upvalues[idx] {
+                self.mark_value(heap, v);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_array(&mut self, heap: &mut Heap, aid: u32) {
+        let idx = aid as usize;
+        if self.marked_arrays.test_and_set(idx) {
+            let len = heap.arrays[idx].len();
+            for i in 0..len {
+                let v = heap.arrays[idx][i];
+                self.mark_value(heap, v);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_closure(&mut self, heap: &mut Heap, cid: u32) {
+        let idx = cid as usize;
+        if self.marked_closures.test_and_set(idx) {
+            let home_proto = heap.closures[idx].home_proto;
+            if home_proto != INVALID_OBJ {
+                self.mark_obj(heap, home_proto);
+            }
+            let uv_len = heap.closures[idx].upvalues.len();
+            for i in 0..uv_len {
+                let uv_id = heap.closures[idx].upvalues[i];
+                self.mark_upvalue(heap, uv_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_bound_fn(&mut self, heap: &mut Heap, bid: u32) {
+        let idx = bid as usize;
+        if self.marked_bound_fns.test_and_set(idx) {
+            let target = heap.bound_fns[idx].target;
+            let bound_this = heap.bound_fns[idx].bound_this;
+            if target != INVALID_OBJ {
+                self.mark_obj(heap, target);
+                // `promise_ctor_fn` binds `pid` as an i32 `bound_this` on a NativeFn
+                // named `resolve` or `reject`. Keep that PromiseData slot alive while
+                // the resolve/reject function remains reachable!
+                if (target as usize) < heap.objects.len() {
+                    let target_obj = heap.objects[target as usize];
+                    if target_obj.kind == ObjKind::NativeFn && target_obj.extra != NO_EXTRA {
+                        if let Some(nf) = heap.native_fns.get(target_obj.extra as usize) {
+                            if nf.name == atoms::RESOLVE || nf.name == atoms::REJECT {
+                                if let Some(pid_i32) = bound_this.as_int() {
+                                    if pid_i32 >= 0 && (pid_i32 as usize) < heap.promises.len() {
+                                        self.mark_promise(pid_i32 as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.mark_value(heap, bound_this);
+            let arg_len = heap.bound_fns[idx].bound_args.len();
+            for i in 0..arg_len {
+                let v = heap.bound_fns[idx].bound_args[i];
+                self.mark_value(heap, v);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_map(&mut self, heap: &mut Heap, mid: u32) {
+        let idx = mid as usize;
+        if self.marked_maps.test_and_set(idx) {
+            let len = heap.maps[idx].entries.len();
+            for i in 0..len {
+                let (k, v) = heap.maps[idx].entries[i];
+                if k != Value::EMPTY {
+                    self.mark_value(heap, k);
+                    self.mark_value(heap, v);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_set(&mut self, heap: &mut Heap, sid: u32) {
+        let idx = sid as usize;
+        if self.marked_sets.test_and_set(idx) {
+            let len = heap.sets[idx].items.len();
+            for i in 0..len {
+                let v = heap.sets[idx].items[i];
+                if v != Value::EMPTY {
+                    self.mark_value(heap, v);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_iter(&mut self, heap: &mut Heap, iid: u32) {
+        let idx = iid as usize;
+        if self.marked_iters.test_and_set(idx) {
+            match heap.iters[idx].kind {
+                IterKind::Array(aid) => self.mark_array(heap, aid),
+                IterKind::String(sid) => self.marked_strings.set(sid as usize),
+                IterKind::Map(mid) => self.mark_map(heap, mid),
+                IterKind::Set(sid) => self.mark_set(heap, sid),
+                IterKind::Empty => {}
+            }
+        }
+    }
+
+    fn trace_object(&mut self, heap: &mut Heap, oid: u32) {
+        let obj = heap.objects[oid as usize];
+
+        // Trace all 6 inline property slots
+        for &v in &obj.inline_slots {
+            self.mark_value(heap, v);
+        }
+
+        // Trace overflow property slots if allocated
+        if obj.overflow != NO_OVERFLOW {
+            let ov_idx = obj.overflow as usize;
+            if self.marked_overflow.test_and_set(ov_idx) {
+                let len = heap.overflow_slots[ov_idx].len();
+                for i in 0..len {
+                    let v = heap.overflow_slots[ov_idx][i];
+                    self.mark_value(heap, v);
+                }
+            }
+        }
+
+        // Trace prototype referenced by object's Shape
+        let proto = heap.shapes.get(obj.shape).proto;
+        if proto != INVALID_OBJ {
+            self.mark_obj(heap, proto);
+        }
+
+        // Trace kind-specific side table entry
+        if obj.extra != NO_EXTRA {
+            let extra = obj.extra;
+            match obj.kind {
+                ObjKind::Plain => {}
+                ObjKind::Array => self.mark_array(heap, extra),
+                ObjKind::Closure => self.mark_closure(heap, extra),
+                ObjKind::NativeFn => self.marked_native_fns.set(extra as usize),
+                ObjKind::BoundFn => self.mark_bound_fn(heap, extra),
+                ObjKind::Map => self.mark_map(heap, extra),
+                ObjKind::Set => self.mark_set(heap, extra),
+                ObjKind::Date => self.marked_dates.set(extra as usize),
+                ObjKind::RegExp => self.marked_regexps.set(extra as usize),
+                ObjKind::Error => self.marked_errors.set(extra as usize),
+                ObjKind::Promise => self.mark_promise(extra),
+                ObjKind::Iterator => self.mark_iter(heap, extra),
+            }
+        }
+    }
+
+    fn trace_promise(&mut self, heap: &mut Heap, pid: u32) {
+        let idx = pid as usize;
+        let result = heap.promises[idx].result;
+        self.mark_value(heap, result);
+        let r_len = heap.promises[idx].reactions.len();
+        for i in 0..r_len {
+            let on_f = heap.promises[idx].reactions[i].on_fulfilled;
+            let on_r = heap.promises[idx].reactions[i].on_rejected;
+            let target_p = heap.promises[idx].reactions[i].target_promise;
+            if let Some(v) = on_f {
+                self.mark_value(heap, v);
+            }
+            if let Some(v) = on_r {
+                self.mark_value(heap, v);
+            }
+            self.mark_promise(target_p);
+        }
+    }
+}
+
+impl Vm {
+    /// Trigger an automatic mark-sweep GC cycle when allocations exceed `gc_threshold`
+    /// and it is safe to collect (`jit_depth == 0` and `native_depth == 0`).
+    #[inline(always)]
+    pub fn maybe_collect_garbage(&mut self) {
+        if self.heap.alloc_since_gc >= self.gc_threshold {
+            self.maybe_collect_garbage_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn maybe_collect_garbage_cold(&mut self) {
+        if self.jit_depth == 0 && self.native_depth == 0 {
+            let _ = self.collect_garbage();
+        }
+    }
+
+    /// Execute an exact iterative worklist mark-sweep collection over the arena heap.
+    ///
+    /// Safety: Refuses to collect while `self.jit_depth > 0` because Cranelift JIT code
+    /// keeps live NaN-boxed `Value`s in native CPU registers without GC stack maps.
+    pub fn collect_garbage(&mut self) -> GcStats {
+        if self.jit_depth > 0 {
+            return GcStats::default();
+        }
+
+        let mut ms = MarkState::new(&self.heap);
+
+        // --- 1. Root marking ---
+
+        // String 0 is always the pinned empty string `""` (referenced directly as str_id 0).
+        ms.marked_strings.set(0);
+
+        // Built-in prototypes & global object
+        for proto in [
+            self.heap.object_proto,
+            self.heap.array_proto,
+            self.heap.function_proto,
+            self.heap.string_proto,
+            self.heap.number_proto,
+            self.heap.map_proto,
+            self.heap.set_proto,
+            self.heap.date_proto,
+            self.heap.regexp_proto,
+            self.heap.error_proto,
+            self.heap.promise_proto,
+            self.global_obj,
+        ] {
+            if proto != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, proto);
+            }
+        }
+
+        // Global variable slots
+        for &v in &self.global_slots {
+            ms.mark_value(&mut self.heap, v);
+        }
+
+        // Live interpreter register stack
+        let top = self.reg_top.min(self.regs.len());
+        for i in 0..top {
+            let v = self.regs[i];
+            ms.mark_value(&mut self.heap, v);
+        }
+
+        // Active interpreter call frames (`closure_obj`, `this_val`)
+        for i in 0..self.active_frames.len() {
+            let (closure_obj, this_val) = self.active_frames[i];
+            if closure_obj != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, closure_obj);
+            }
+            ms.mark_value(&mut self.heap, this_val);
+        }
+
+        // Temporary VM-owned roots (e.g. script return value across microtask drain, spread args)
+        for i in 0..self.temp_roots.len() {
+            let v = self.temp_roots[i];
+            ms.mark_value(&mut self.heap, v);
+        }
+
+        // Open upvalues on the active register stack
+        for i in 0..self.open_upvalues.len() {
+            let (stack_idx, uv_id) = self.open_upvalues[i];
+            ms.mark_upvalue(&mut self.heap, uv_id);
+            if stack_idx < self.regs.len() {
+                let v = self.regs[stack_idx];
+                ms.mark_value(&mut self.heap, v);
+            }
+        }
+
+        // Pending exception / finally error
+        if let Some(v) = self.pending_finally_err {
+            ms.mark_value(&mut self.heap, v);
+        }
+        if self.pending_exception_bits != 0 {
+            ms.mark_value(&mut self.heap, Value::from_bits(self.pending_exception_bits));
+        }
+
+        // Queued microtasks and currently executing microtask target promises
+        for task in &self.microtasks {
+            ms.mark_value(&mut self.heap, task.callback);
+            ms.mark_value(&mut self.heap, task.arg);
+            ms.mark_promise(task.target_promise);
+        }
+        for i in 0..self.active_microtask_promises.len() {
+            ms.mark_promise(self.active_microtask_promises[i]);
+        }
+
+        // Prototype objects pinned by ShapeTable entries
+        let shapes_len = self.heap.shapes.shapes.len();
+        for i in 0..shapes_len {
+            let proto = self.heap.shapes.shapes[i].proto;
+            if proto != INVALID_OBJ {
+                ms.mark_obj(&mut self.heap, proto);
+            }
+        }
+
+        // Prototype objects pinned by monomorphic & polymorphic PropIcs (also baked into JIT code)
+        for ch in &self.program.chunks {
+            for ic in &ch.prop_ics {
+                if ic.proto_obj != INVALID_OBJ {
+                    ms.mark_obj(&mut self.heap, ic.proto_obj);
+                }
+                for entry in &ic.entries {
+                    if entry.proto_obj != INVALID_OBJ {
+                        ms.mark_obj(&mut self.heap, entry.proto_obj);
+                    }
+                }
+            }
+        }
+
+        // Accessor table entries (owner objects + getter/setter functions)
+        if !self.heap.accessors.is_empty() {
+            let acc_roots: Vec<(u32, Option<Value>, Option<Value>)> = self
+                .heap
+                .accessors
+                .iter()
+                .map(|(&(oid, _), acc)| (oid, acc.getter, acc.setter))
+                .collect();
+            for (oid, getter, setter) in acc_roots {
+                ms.mark_obj(&mut self.heap, oid);
+                if let Some(g) = getter {
+                    ms.mark_value(&mut self.heap, g);
+                }
+                if let Some(s) = setter {
+                    ms.mark_value(&mut self.heap, s);
+                }
+            }
+        }
+
+        // --- 2. Iterative worklist mark phase ---
+        while !ms.obj_worklist.is_empty() || !ms.promise_worklist.is_empty() {
+            while let Some(oid) = ms.obj_worklist.pop() {
+                ms.trace_object(&mut self.heap, oid);
+            }
+            while let Some(pid) = ms.promise_worklist.pop() {
+                ms.trace_promise(&mut self.heap, pid);
+            }
+        }
+
+        // --- 3. Sweep phase ---
+
+        // 3a. Objects arena (64-byte JsObject slots)
+        let mut live_objects = 0usize;
+        let mut freed_objects = 0usize;
+        for i in 0..self.heap.objects.len() {
+            let obj = &mut self.heap.objects[i];
+            if (obj.flags & FLAG_GC_FREE) != 0 {
+                continue;
+            }
+            if (obj.flags & FLAG_GC_MARK) != 0 {
+                obj.flags &= !FLAG_GC_MARK;
+                live_objects += 1;
+            } else {
+                obj.flags = FLAG_GC_FREE;
+                obj.shape = 0;
+                obj.kind = ObjKind::Plain;
+                obj.slot_len = 0;
+                obj.extra = NO_EXTRA;
+                obj.overflow = NO_OVERFLOW;
+                obj.inline_slots = [Value::UNDEFINED; INLINE_SLOTS];
+                self.heap.free_objects.push(i as u32);
+                freed_objects += 1;
+            }
+        }
+
+        // 3b. Strings & intern table (prune dead entries from str_intern so it never dangles!)
+        self.heap
+            .str_intern
+            .retain(|_, &mut id| ms.marked_strings.get(id as usize));
+        let mut live_strings = 0usize;
+        let mut freed_strings = 0usize;
+        let str_n = self.heap.strings.len();
+        let was_free_str = build_was_free(&self.heap.free_strings, str_n);
+        for i in 0..str_n {
+            if ms.marked_strings.get(i) {
+                live_strings += 1;
+            } else if !was_free_str.get(i) {
+                self.heap.strings[i] = Box::from("");
+                self.heap.free_strings.push(i as u32);
+                freed_strings += 1;
+            }
+        }
+
+        // 3c. Dense arrays & ArrayHeaders
+        let mut freed_arrays = 0usize;
+        let arr_n = self.heap.arrays.len();
+        let was_free_arr = build_was_free(&self.heap.free_arrays, arr_n);
+        for i in 0..arr_n {
+            if !ms.marked_arrays.get(i) && !was_free_arr.get(i) {
+                self.heap.arrays[i] = Vec::new();
+                self.heap.array_headers[i] = ArrayHeader {
+                    ptr: std::ptr::null_mut(),
+                    len: 0,
+                };
+                self.heap.free_arrays.push(i as u32);
+                freed_arrays += 1;
+            }
+        }
+
+        // 3d. Overflow property slot vectors & headers
+        let mut freed_overflow = 0usize;
+        let ov_n = self.heap.overflow_slots.len();
+        let was_free_ov = build_was_free(&self.heap.free_overflow, ov_n);
+        for i in 0..ov_n {
+            if !ms.marked_overflow.get(i) && !was_free_ov.get(i) {
+                self.heap.overflow_slots[i] = Vec::new();
+                self.heap.overflow_headers[i] = ArrayHeader {
+                    ptr: std::ptr::null_mut(),
+                    len: 0,
+                };
+                self.heap.free_overflow.push(i as u32);
+                freed_overflow += 1;
+            }
+        }
+
+        // 3e. Closures
+        let n = self.heap.closures.len();
+        let was_free = build_was_free(&self.heap.free_closures, n);
+        for i in 0..n {
+            if !ms.marked_closures.get(i) && !was_free.get(i) {
+                self.heap.closures[i] = ClosureData {
+                    chunk_idx: 0,
+                    upvalues: Vec::new(),
+                    home_proto: INVALID_OBJ,
+                };
+                self.heap.free_closures.push(i as u32);
+            }
+        }
+
+        // 3f. Upvalues
+        let n = self.heap.upvalues.len();
+        let was_free = build_was_free(&self.heap.free_upvalues, n);
+        for i in 0..n {
+            if !ms.marked_upvalues.get(i) && !was_free.get(i) {
+                self.heap.upvalues[i] = UpvalueState::Closed(Value::UNDEFINED);
+                self.heap.free_upvalues.push(i as u32);
+            }
+        }
+
+        // 3g. Native functions
+        let n = self.heap.native_fns.len();
+        let was_free = build_was_free(&self.heap.free_native_fns, n);
+        for i in 0..n {
+            if !ms.marked_native_fns.get(i) && !was_free.get(i) {
+                self.heap.free_native_fns.push(i as u32);
+            }
+        }
+
+        // 3h. Bound functions
+        let n = self.heap.bound_fns.len();
+        let was_free = build_was_free(&self.heap.free_bound_fns, n);
+        for i in 0..n {
+            if !ms.marked_bound_fns.get(i) && !was_free.get(i) {
+                self.heap.bound_fns[i] = BoundFnData {
+                    target: INVALID_OBJ,
+                    bound_this: Value::UNDEFINED,
+                    bound_args: Vec::new(),
+                };
+                self.heap.free_bound_fns.push(i as u32);
+            }
+        }
+
+        // 3i. Maps
+        let n = self.heap.maps.len();
+        let was_free = build_was_free(&self.heap.free_maps, n);
+        for i in 0..n {
+            if !ms.marked_maps.get(i) && !was_free.get(i) {
+                self.heap.maps[i] = MapData::default();
+                self.heap.free_maps.push(i as u32);
+            }
+        }
+
+        // 3j. Sets
+        let n = self.heap.sets.len();
+        let was_free = build_was_free(&self.heap.free_sets, n);
+        for i in 0..n {
+            if !ms.marked_sets.get(i) && !was_free.get(i) {
+                self.heap.sets[i] = SetData::default();
+                self.heap.free_sets.push(i as u32);
+            }
+        }
+
+        // 3k. Dates
+        let n = self.heap.dates.len();
+        let was_free = build_was_free(&self.heap.free_dates, n);
+        for i in 0..n {
+            if !ms.marked_dates.get(i) && !was_free.get(i) {
+                self.heap.dates[i] = 0.0;
+                self.heap.free_dates.push(i as u32);
+            }
+        }
+
+        // 3l. RegExps
+        let n = self.heap.regexps.len();
+        let was_free = build_was_free(&self.heap.free_regexps, n);
+        for i in 0..n {
+            if !ms.marked_regexps.get(i) && !was_free.get(i) {
+                self.heap.regexps[i] = RegExpData {
+                    pattern: Box::from(""),
+                    flags: Box::from(""),
+                    last_index: 0,
+                };
+                self.heap.free_regexps.push(i as u32);
+            }
+        }
+
+        // 3m. Errors
+        let n = self.heap.errors.len();
+        let was_free = build_was_free(&self.heap.free_errors, n);
+        for i in 0..n {
+            if !ms.marked_errors.get(i) && !was_free.get(i) {
+                self.heap.errors[i] = ErrorData {
+                    name: Box::from(""),
+                    message: Box::from(""),
+                };
+                self.heap.free_errors.push(i as u32);
+            }
+        }
+
+        // 3n. Promises
+        let n = self.heap.promises.len();
+        let was_free = build_was_free(&self.heap.free_promises, n);
+        for i in 0..n {
+            if !ms.marked_promises.get(i) && !was_free.get(i) {
+                self.heap.promises[i] = PromiseData {
+                    state: PromiseState::Pending,
+                    result: Value::UNDEFINED,
+                    reactions: Vec::new(),
+                };
+                self.heap.free_promises.push(i as u32);
+            }
+        }
+
+        // 3o. Iterators
+        let n = self.heap.iters.len();
+        let was_free = build_was_free(&self.heap.free_iters, n);
+        for i in 0..n {
+            if !ms.marked_iters.get(i) && !was_free.get(i) {
+                self.heap.iters[i] = IterData {
+                    kind: IterKind::Empty,
+                    index: 0,
+                };
+                self.heap.free_iters.push(i as u32);
+            }
+        }
+
+        // --- 4. Post-sweep bookkeeping & adaptive threshold ---
+        self.sync_jit_ptrs();
+        self.heap.alloc_since_gc = 0;
+        self.heap.total_gc_runs += 1;
+        self.heap.total_freed_objects += freed_objects;
+        self.heap.total_freed_strings += freed_strings;
+        self.gc_threshold = ((live_objects + live_strings) * 2).max(INITIAL_GC_THRESHOLD);
+
+        GcStats {
+            live_objects,
+            freed_objects,
+            live_strings,
+            freed_strings,
+            freed_arrays,
+            freed_overflow,
+            total_runs: self.heap.total_gc_runs,
+        }
+    }
+}
