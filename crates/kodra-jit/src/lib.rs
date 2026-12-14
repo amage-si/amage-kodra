@@ -397,6 +397,7 @@ impl CraneliftJit {
 fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
     if chunk.has_rest_param
         || chunk.is_async
+        || chunk.is_generator
         || chunk.uses_arguments
         || !chunk.upvalues.is_empty()
         || chunk.code.is_empty()
@@ -684,7 +685,11 @@ struct I32KernelInfo {
 /// - Recursive calls decrement an unboxed `rem_depth: i32` register counter and return `-2` when
 ///   exhausted, causing the wrapper to throw `RangeError: Maximum call stack size exceeded`.
 fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<PureI32Plan> {
-    if chunk.uses_arguments || chunk.param_count > 4 || chunk.max_regs > 64 || chunk.code.is_empty()
+    if chunk.is_generator
+        || chunk.uses_arguments
+        || chunk.param_count > 4
+        || chunk.max_regs > 64
+        || chunk.code.is_empty()
     {
         return None;
     }
@@ -1360,7 +1365,7 @@ struct SpecLoopPlan {
 ///   registers, hoisted dense array `(data_ptr, len)`, hoisted `objects_ptr` & `overflow_headers_ptr`,
 ///   single `proto_epoch` entry guard, branchless cmov PICs, and 2-level small-method inlining.
 fn analyze_spec_loop_kernel(vm: &Vm, chunk: &Chunk, chunk_idx: usize) -> Option<SpecLoopPlan> {
-    if chunk.uses_arguments || chunk.max_regs > 64 || chunk.code.is_empty() {
+    if chunk.is_generator || chunk.uses_arguments || chunk.max_regs > 64 || chunk.code.is_empty() {
         return None;
     }
     let has_backedge = chunk

@@ -20,6 +20,8 @@ pub const FLAG_SEALED: u8 = 1 << 4;
 pub const FLAG_FROZEN: u8 = 1 << 5;
 /// `JsObject.flags` bit 6: object is a function `arguments` object (iterable fallback when `Symbol.iterator` is absent).
 pub const FLAG_ARGUMENTS: u8 = 1 << 6;
+/// `JsObject.flags` bit 7: object has non-default property descriptor metadata in `\x01store:pmeta`.
+pub const FLAG_HAS_OWN_META: u8 = 1 << 7;
 /// Maximum dense backing `Vec<Value>` length (~32 MB). Indices `>= MAX_DENSE_ARRAY_LEN`
 /// (up to `u32::MAX - 1`) are stored sparsely as own properties + `array_sparse_lengths`.
 pub const MAX_DENSE_ARRAY_LEN: usize = 4_194_304;
@@ -39,6 +41,7 @@ pub enum ObjKind {
     Error = 9,
     Promise = 10,
     Iterator = 11,
+    Generator = 12,
 }
 
 /// Cache-line-aligned (64-byte) JS Object.
@@ -173,6 +176,76 @@ pub struct IterData {
     pub index: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratorState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratorData {
+    pub closure_obj: u32,
+    pub chunk_idx: u32,
+    pub this_val: Value,
+    pub pc: usize,
+    pub yield_dst: u16,
+    pub saved_regs: Vec<Value>,
+    pub saved_handlers: Vec<(u16, u16, u16)>,
+    pub saved_upvalues: Vec<(usize, u32)>,
+    pub args_obj: Option<u32>,
+    pub saved_args: Vec<Value>,
+    pub yield_star_iter: Option<Value>,
+    pub yield_star_next: Option<Value>,
+    pub yield_star_async: bool,
+    pub yield_star_sync_wrap: bool,
+    pub pending_finally_err: Option<Value>,
+    pub pending_finally_ret: Option<Value>,
+    pub is_async: bool,
+    pub state: GeneratorState,
+}
+
+impl GeneratorData {
+    pub fn empty_completed() -> Self {
+        Self {
+            closure_obj: INVALID_OBJ,
+            chunk_idx: 0,
+            this_val: Value::UNDEFINED,
+            pc: 0,
+            yield_dst: 0,
+            saved_regs: Vec::new(),
+            saved_handlers: Vec::new(),
+            saved_upvalues: Vec::new(),
+            args_obj: None,
+            saved_args: Vec::new(),
+            yield_star_iter: None,
+            yield_star_next: None,
+            yield_star_async: false,
+            yield_star_sync_wrap: false,
+            pending_finally_err: None,
+            pending_finally_ret: None,
+            is_async: false,
+            state: GeneratorState::Completed,
+        }
+    }
+
+    pub fn clear_state(&mut self) {
+        self.saved_regs.clear();
+        self.saved_handlers.clear();
+        self.saved_upvalues.clear();
+        self.args_obj = None;
+        self.saved_args.clear();
+        self.yield_star_iter = None;
+        self.yield_star_next = None;
+        self.yield_star_async = false;
+        self.yield_star_sync_wrap = false;
+        self.pending_finally_err = None;
+        self.pending_finally_ret = None;
+        self.state = GeneratorState::Completed;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Accessor {
     pub getter: Option<Value>,
@@ -213,6 +286,7 @@ pub struct Heap {
     pub errors: Vec<ErrorData>,
     pub promises: Vec<PromiseData>,
     pub iters: Vec<IterData>,
+    pub generators: Vec<GeneratorData>,
     pub symbols: Vec<Option<Box<str>>>,
     pub accessors: FxHashMap<(u32, Atom), Accessor>,
     pub shapes: ShapeTable,
@@ -236,6 +310,11 @@ pub struct Heap {
     pub eval_error_proto: u32,
     pub promise_proto: u32,
     pub iterator_proto: u32,
+    pub async_iterator_proto: u32,
+    pub generator_proto: u32,
+    pub generator_fn_proto: u32,
+    pub async_generator_proto: u32,
+    pub async_generator_fn_proto: u32,
     pub boolean_proto: u32,
     pub symbol_proto: u32,
 
@@ -256,6 +335,10 @@ pub struct Heap {
     pub eval_error_root_shape: ShapeId,
     pub promise_root_shape: ShapeId,
     pub iterator_root_shape: ShapeId,
+    pub generator_root_shape: ShapeId,
+    pub generator_fn_root_shape: ShapeId,
+    pub async_generator_root_shape: ShapeId,
+    pub async_generator_fn_root_shape: ShapeId,
 
     // GC free lists for O(1) slot reuse across all arena tables
     pub free_objects: Vec<u32>,
@@ -271,6 +354,7 @@ pub struct Heap {
     pub free_errors: Vec<u32>,
     pub free_promises: Vec<u32>,
     pub free_iters: Vec<u32>,
+    pub free_generators: Vec<u32>,
     pub free_bound_fns: Vec<u32>,
     pub free_native_fns: Vec<u32>,
 
@@ -309,6 +393,7 @@ impl Heap {
             errors: Vec::with_capacity(32),
             promises: Vec::with_capacity(64),
             iters: Vec::with_capacity(64),
+            generators: Vec::with_capacity(32),
             symbols: Vec::with_capacity(32),
             accessors: FxHashMap::default(),
             shapes: ShapeTable::new(),
@@ -330,6 +415,11 @@ impl Heap {
             eval_error_proto: INVALID_OBJ,
             promise_proto: INVALID_OBJ,
             iterator_proto: INVALID_OBJ,
+            async_iterator_proto: INVALID_OBJ,
+            generator_proto: INVALID_OBJ,
+            generator_fn_proto: INVALID_OBJ,
+            async_generator_proto: INVALID_OBJ,
+            async_generator_fn_proto: INVALID_OBJ,
             boolean_proto: INVALID_OBJ,
             symbol_proto: INVALID_OBJ,
             plain_root_shape: 0,
@@ -348,6 +438,10 @@ impl Heap {
             eval_error_root_shape: 0,
             promise_root_shape: 0,
             iterator_root_shape: 0,
+            generator_root_shape: 0,
+            generator_fn_root_shape: 0,
+            async_generator_root_shape: 0,
+            async_generator_fn_root_shape: 0,
             free_objects: Vec::new(),
             free_arrays: Vec::new(),
             free_overflow: Vec::new(),
@@ -361,6 +455,7 @@ impl Heap {
             free_errors: Vec::new(),
             free_promises: Vec::new(),
             free_iters: Vec::new(),
+            free_generators: Vec::new(),
             free_bound_fns: Vec::new(),
             free_native_fns: Vec::new(),
             alloc_since_gc: 0,
@@ -708,6 +803,31 @@ impl Heap {
             self.plain_root_shape
         };
         self.alloc_obj(shape, ObjKind::Iterator, iid)
+    }
+
+    #[inline]
+    pub fn alloc_generator(&mut self, proto: u32, data: GeneratorData) -> u32 {
+        let gid = if let Some(id) = self.free_generators.pop() {
+            self.generators[id as usize] = data;
+            id
+        } else {
+            let id = self.generators.len() as u32;
+            self.generators.push(data);
+            id
+        };
+        let shape = if proto == self.generator_proto && self.generator_root_shape != 0 {
+            self.generator_root_shape
+        } else if proto == self.async_generator_proto && self.async_generator_root_shape != 0 {
+            self.async_generator_root_shape
+        } else if proto != INVALID_OBJ {
+            self.mark_as_proto(proto);
+            self.shapes.root_for_proto(proto)
+        } else if self.generator_root_shape != 0 {
+            self.generator_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::Generator, gid)
     }
 
     #[inline]

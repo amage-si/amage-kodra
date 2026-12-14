@@ -163,17 +163,21 @@ pub enum Op {
     EndFinally,
 
     // Iteration & Strings
-    ForInKeys,          // dst = keys array, a = obj
-    IterInit,           // dst = iter obj, a = iterable
-    IterNext,           // dst = value, a = iter obj, b = done_reg
-    ConcatStr,          // dst, a = base reg, b = count
+    ForInKeys,             // dst = keys array, a = obj
+    IterInit,              // dst = iter obj, a = iterable (flags: 0=sync, 1=async)
+    IterNext,              // dst = value, a = iter obj, b = done_reg (flags: 0=sync, 1=async)
+    IterClose,             // a = iter obj, b = done_reg (flags: bit 0=abrupt, bit 1=async)
+    RequireObjectCoercible,// a = val reg (throws TypeError if null or undefined)
+    ConcatStr,             // dst, a = base reg, b = count
 
-    // Async / Classes
+    // Async / Generators / Classes
     Await,              // dst, a = promise/val
     WrapPromise,        // dst, a = val
+    Yield,              // dst = resume_val_reg, a = yielded_val_reg (flags: 0=yield, 1=initial generator start)
+    YieldStar,          // dst = completion_val_reg, a = iterable_reg
     CreateClass,        // dst, a = ctor closure, b = super_cls (0xFFFF if none)
-    DefineMethod,       // dst = target (proto or class), a = fn, b = ic_idx (flags: 0=method, 1=get, 2=set)
-    DefineComputedProp, // dst = obj, a = key, b = val
+    DefineMethod,       // dst = target (proto or class), a = fn, b = ic_idx (flags: bits 0..1 = 0:method/1:get/2:set, bit 2 = non-enumerable)
+    DefineComputedProp, // dst = obj, a = key, b = val (flags: 0=data prop; else bits 0..1=kind, bit 2=non-enum, bit 3=method)
 }
 
 /// Constant pool entry inside a compiled `Chunk`.
@@ -266,9 +270,12 @@ pub struct UpvalueDesc {
 pub struct Chunk {
     pub name: Option<Atom>,
     pub param_count: u16,
+    pub fn_length: u16,
     pub max_regs: u16,
     pub is_async: bool,
+    pub is_generator: bool,
     pub is_arrow: bool,
+    pub is_method: bool,
     pub has_rest_param: bool,
     pub uses_arguments: bool,
     pub code: Vec<Instr>,
@@ -285,9 +292,12 @@ impl Chunk {
         Self {
             name,
             param_count: 0,
+            fn_length: 0,
             max_regs: 0,
             is_async: false,
+            is_generator: false,
             is_arrow: false,
+            is_method: false,
             has_rest_param: false,
             uses_arguments: false,
             code: Vec::new(),

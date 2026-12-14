@@ -77,6 +77,22 @@ pub fn disassemble_program(prog: &CompiledProgram, interner: &Interner) -> Strin
                 Op::Return => {
                     let _ = writeln!(out, " r{}", ins.a);
                 }
+                Op::Yield => {
+                    if ins.flags == 1 {
+                        let _ = writeln!(out, " (initial)");
+                    } else {
+                        let _ = writeln!(out, " r{}, r{}", ins.dst, ins.a);
+                    }
+                }
+                Op::YieldStar => {
+                    let _ = writeln!(out, " r{}, r{}", ins.dst, ins.a);
+                }
+                Op::IterClose => {
+                    let _ = writeln!(out, " iter=r{}, done=r{} (flags={})", ins.a, ins.b, ins.flags);
+                }
+                Op::RequireObjectCoercible => {
+                    let _ = writeln!(out, " r{}", ins.a);
+                }
                 Op::ReturnUndefined | Op::PopHandler | Op::EndFinally => {
                     let _ = writeln!(out);
                 }

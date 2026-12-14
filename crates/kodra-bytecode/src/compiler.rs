@@ -47,6 +47,7 @@ struct FnCompiler {
     locals: Vec<Local>,
     scope_depth: u32,
     next_reg: u16,
+    temp_floor: u16,
     loops: Vec<LoopCtx>,
     finally_stack: Vec<FinallyCtx>,
     is_script: bool,
@@ -59,6 +60,7 @@ impl FnCompiler {
             locals: Vec::new(),
             scope_depth: 0,
             next_reg: 0,
+            temp_floor: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
             is_script,
@@ -179,14 +181,26 @@ impl FnCompiler {
             self.emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
         }
         // Reclaim temporary/scoped registers above highest active local!
-        let min_live = self.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
+        let min_live = self
+            .locals
+            .iter()
+            .map(|l| l.reg + 1)
+            .max()
+            .unwrap_or(0)
+            .max(self.temp_floor);
         self.next_reg = min_live;
     }
 
     /// Reclaim any temporary registers allocated since `saved_reg`, preserving locals.
     #[inline]
     fn free_temps_to(&mut self, saved_reg: u16) {
-        let min_live = self.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
+        let min_live = self
+            .locals
+            .iter()
+            .map(|l| l.reg + 1)
+            .max()
+            .unwrap_or(0)
+            .max(self.temp_floor);
         self.next_reg = saved_reg.max(min_live);
     }
 }
@@ -430,19 +444,38 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_function(&mut self, func: &Function) -> Result<u32, CompileError> {
-        let chunk_idx = self.chunks.len() as u32;
-        self.chunks.push(Chunk::new(func.name));
+        self.compile_function_full(func, false, None)
+    }
 
-        let mut fc = FnCompiler::new(func.name, false);
+    fn compile_function_ex(&mut self, func: &Function, is_method: bool) -> Result<u32, CompileError> {
+        self.compile_function_full(func, is_method, None)
+    }
+
+    fn compile_function_full(
+        &mut self,
+        func: &Function,
+        is_method: bool,
+        name_override: Option<Atom>,
+    ) -> Result<u32, CompileError> {
+        let effective_name = func.name.or(name_override);
+        let chunk_idx = self.chunks.len() as u32;
+        self.chunks.push(Chunk::new(effective_name));
+
+        let mut fc = FnCompiler::new(effective_name, false);
         fc.chunk.is_async = func.is_async;
+        fc.chunk.is_generator = func.is_generator;
         fc.chunk.is_arrow = func.is_arrow;
+        fc.chunk.is_method = is_method && !func.is_generator;
 
         // Allocate parameter registers `r0 .. r(param_count - 1)` directly so calls
         // copy args right into `r0..` with zero shuffling!
         let mut non_rest_count = 0u16;
+        let mut fn_length = 0u16;
+        let mut seen_default = false;
         let mut complex_params: Vec<(u16, &Param)> = Vec::new();
         for p in &func.params {
             if p.is_rest {
+                seen_default = true;
                 fc.chunk.has_rest_param = true;
                 let reg = match &p.pattern {
                     BindingPattern::Ident(name, _) => fc.declare_local(*name, false),
@@ -454,6 +487,11 @@ impl<'a> Compiler<'a> {
                 };
                 let _ = reg;
             } else {
+                if p.default.is_some() {
+                    seen_default = true;
+                } else if !seen_default {
+                    fn_length += 1;
+                }
                 non_rest_count += 1;
                 match (&p.pattern, &p.default) {
                     (BindingPattern::Ident(name, _), None) => {
@@ -471,6 +509,7 @@ impl<'a> Compiler<'a> {
             }
         }
         fc.chunk.param_count = non_rest_count;
+        fc.chunk.fn_length = fn_length;
 
         // Implicit `arguments` binding for non-arrow functions that reference `arguments`
         // (and don't explicitly bind a parameter named `arguments`).
@@ -488,15 +527,11 @@ impl<'a> Compiler<'a> {
         // Emit default parameter evaluation and destructuring prologue
         for (param_reg, param) in complex_params {
             if let Some(def_expr) = &param.default {
-                let undef_reg = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::new(Op::LoadUndefined, undef_reg, 0, 0));
-                let cmp_reg = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::new(Op::StrictEq, cmp_reg, param_reg, undef_reg));
-                let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, cmp_reg, 0));
-                self.compile_expr_into(def_expr, param_reg)?;
-                let end_pc = self.cur().current_pc();
-                self.cur_mut().patch_jump(skip, end_pc);
-                self.cur_mut().free_temps_to(undef_reg);
+                let inferred = match &param.pattern {
+                    BindingPattern::Ident(a, _) => Some(*a),
+                    _ => None,
+                };
+                self.emit_default_if_undef_named(param_reg, def_expr, inferred)?;
             }
             if !matches!(&param.pattern, BindingPattern::Ident(_, _)) {
                 self.compile_bind_pattern(&param.pattern, param_reg, false, false)?;
@@ -506,12 +541,18 @@ impl<'a> Compiler<'a> {
         // Hoist nested functions and `var` declarations
         self.hoist_functions(&func.body, false)?;
 
+        // For generators (both sync & async), suspend at SuspendedStart right after
+        // FunctionDeclarationInstantiation (params, defaults, destructuring, hoisting).
+        if func.is_generator {
+            self.cur_mut().emit(Instr::with_flags(Op::Yield, 1, 0, 0, 0));
+        }
+
         for stmt in &func.body {
             self.compile_stmt(stmt, None)?;
         }
 
-        // Implicit return undefined (or Promise.resolve(undefined) for async)
-        if func.is_async {
+        // Implicit return undefined (or Promise.resolve(undefined) for non-generator async)
+        if func.is_async && !func.is_generator {
             let r = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::new(Op::LoadUndefined, r, 0, 0));
             self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
@@ -701,25 +742,31 @@ impl<'a> Compiler<'a> {
             StmtKind::ForIn { lhs, rhs, body } => {
                 self.compile_for_in(lhs, rhs, body)?;
             }
-            StmtKind::ForOf { lhs, rhs, body, .. } => {
-                self.compile_for_of(lhs, rhs, body)?;
+            StmtKind::ForOf { lhs, rhs, body, is_await } => {
+                self.compile_for_of(lhs, rhs, body, *is_await)?;
             }
             StmtKind::Switch { discriminant, cases } => {
                 self.compile_switch(discriminant, cases)?;
             }
             StmtKind::Return(opt_expr) => {
                 let is_async = self.cur().chunk.is_async;
+                let is_generator = self.cur().chunk.is_generator;
                 if let Some(fctx) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.ret_flag_reg, f.has_active_handler)) {
                     let (ret_val_reg, ret_flag_reg, has_handler) = fctx;
                     if let Some(e) = opt_expr {
                         self.compile_expr_into(e, ret_val_reg)?;
+                        if is_async && is_generator {
+                            self.cur_mut().emit(Instr::new(Op::Await, ret_val_reg, ret_val_reg, 0));
+                        }
                     } else {
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, ret_val_reg, 0, 0));
                     }
-                    if is_async {
+                    if is_async && !is_generator {
                         self.cur_mut().emit(Instr::new(Op::WrapPromise, ret_val_reg, ret_val_reg, 0));
                     }
                     self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, ret_flag_reg, 0, 0));
+                    // Clear any pending finally throw/return from an inner finally before jumping
+                    self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
                     if has_handler {
                         self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
                     }
@@ -728,11 +775,13 @@ impl<'a> Compiler<'a> {
                 } else if let Some(e) = opt_expr {
                     let r = self.cur_mut().alloc_reg();
                     self.compile_expr_into(e, r)?;
-                    if is_async {
+                    if is_async && is_generator {
+                        self.cur_mut().emit(Instr::new(Op::Await, r, r, 0));
+                    } else if is_async {
                         self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
                     }
                     self.cur_mut().emit(Instr::new(Op::Return, 0, r, 0));
-                } else if is_async {
+                } else if is_async && !is_generator {
                     let r = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, r, 0, 0));
                     self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
@@ -975,14 +1024,16 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn compile_for_of(&mut self, lhs: &ForLhs, rhs: &Expr, body: &Stmt) -> Result<(), CompileError> {
+    fn compile_for_of(&mut self, lhs: &ForLhs, rhs: &Expr, body: &Stmt, is_await: bool) -> Result<(), CompileError> {
         self.cur_mut().begin_scope();
         let iterable_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(rhs, iterable_reg)?;
         let iter_reg = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::new(Op::IterInit, iter_reg, iterable_reg, 0));
+        let async_flag = u8::from(is_await);
+        self.cur_mut().emit(Instr::with_flags(Op::IterInit, async_flag, iter_reg, iterable_reg, 0));
         let val_reg = self.cur_mut().alloc_reg();
         let done_reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, done_reg, 0, 0));
 
         let loop_pc = self.cur().current_pc();
         let scope_depth = self.cur().scope_depth;
@@ -995,18 +1046,21 @@ impl<'a> Compiler<'a> {
             is_switch: false,
         });
 
-        self.cur_mut().emit(Instr::new(Op::IterNext, val_reg, iter_reg, done_reg));
+        self.cur_mut().emit(Instr::with_flags(Op::IterNext, async_flag, val_reg, iter_reg, done_reg));
         let exit_jump = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
 
         self.bind_for_lhs(lhs, val_reg)?;
         self.compile_stmt(body, None)?;
 
         self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
+        let break_close_pc = self.cur().current_pc();
+        let close_flag = if is_await { 2 } else { 0 };
+        self.cur_mut().emit(Instr::with_flags(Op::IterClose, close_flag, 0, iter_reg, done_reg));
         let exit_pc = self.cur().current_pc();
         self.cur_mut().patch_jump(exit_jump, exit_pc);
 
         let lctx = self.cur_mut().loops.pop().unwrap();
-        for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
+        for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, break_close_pc); }
         self.cur_mut().end_scope();
         Ok(())
     }
@@ -1185,7 +1239,7 @@ impl<'a> Compiler<'a> {
                 if is_global {
                     let tmp = self.cur_mut().alloc_reg();
                     if let Some(init) = &d.init {
-                        self.compile_expr_into(init, tmp)?;
+                        self.compile_expr_with_name(init, tmp, Some(*name))?;
                     } else if kind != VarKind::Var {
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, tmp, 0, 0));
                     } else {
@@ -1204,7 +1258,7 @@ impl<'a> Compiler<'a> {
                         self.cur_mut().declare_local(*name, is_const)
                     };
                     if let Some(init) = &d.init {
-                        self.compile_expr_into(init, reg)?;
+                        self.compile_expr_with_name(init, reg, Some(*name))?;
                     } else if kind != VarKind::Var {
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
                     }
@@ -1242,29 +1296,45 @@ impl<'a> Compiler<'a> {
                 }
             }
             BindingPattern::Array { elems, rest, .. } => {
+                let prev_floor = self.cur().temp_floor;
                 let iter_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::IterInit, iter_reg, src_reg, 0));
                 let done_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, done_reg, 0, 0));
+                let err_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().temp_floor = self.cur().next_reg.max(prev_floor);
+
+                let push_idx = self.cur_mut().emit(Instr::new(Op::PushHandler, err_reg, 0xFFFF, 0xFFFF));
+
                 for elem in elems {
-                    let elem_reg = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
                     if let Some(be) = elem {
+                        let elem_reg = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, elem_reg, 0, 0));
+                        let skip_step = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
+                        self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
+                        let after_step = self.cur().current_pc();
+                        self.cur_mut().patch_jump(skip_step, after_step);
                         if let Some(def) = &be.default {
-                            let undef = self.cur_mut().alloc_reg();
-                            self.cur_mut().emit(Instr::new(Op::LoadUndefined, undef, 0, 0));
-                            let eq = self.cur_mut().alloc_reg();
-                            self.cur_mut().emit(Instr::new(Op::StrictEq, eq, elem_reg, undef));
-                            let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eq, 0));
-                            self.compile_expr_into(def, elem_reg)?;
-                            let end = self.cur().current_pc();
-                            self.cur_mut().patch_jump(skip, end);
+                            let inferred = match &be.pattern {
+                                BindingPattern::Ident(a, _) => Some(*a),
+                                _ => None,
+                            };
+                            self.emit_default_if_undef_named(elem_reg, def, inferred)?;
                         }
                         self.compile_bind_pattern(&be.pattern, elem_reg, is_global, is_const)?;
+                    } else {
+                        let skip_step = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
+                        let tmp = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::new(Op::IterNext, tmp, iter_reg, done_reg));
+                        self.cur_mut().free_temps_to(tmp);
+                        let after_step = self.cur().current_pc();
+                        self.cur_mut().patch_jump(skip_step, after_step);
                     }
                 }
                 if let Some(rest_pat) = rest {
                     let rest_arr = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::new(Op::NewArray, rest_arr, 0, 0));
+                    let skip_rest = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
                     let loop_pc = self.cur().current_pc();
                     let next_val = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::new(Op::IterNext, next_val, iter_reg, done_reg));
@@ -1272,11 +1342,26 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::ArrayPush, rest_arr, next_val, 0));
                     self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
                     let exit_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(skip_rest, exit_pc);
                     self.cur_mut().patch_jump(exit, exit_pc);
                     self.compile_bind_pattern(rest_pat, rest_arr, is_global, is_const)?;
                 }
+
+                self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+                self.cur_mut().emit(Instr::with_flags(Op::IterClose, 0, 0, iter_reg, done_reg));
+                let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+
+                let catch_pc = self.cur().current_pc() as u16;
+                self.cur_mut().chunk.code[push_idx].a = catch_pc;
+                self.cur_mut().emit(Instr::with_flags(Op::IterClose, 1, 0, iter_reg, done_reg));
+                self.cur_mut().emit(Instr::new(Op::Throw, 0, err_reg, 0));
+
+                let end_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(jump_end, end_pc);
+                self.cur_mut().temp_floor = prev_floor;
             }
             BindingPattern::Object { props, rest, .. } => {
+                self.cur_mut().emit(Instr::new(Op::RequireObjectCoercible, 0, src_reg, 0));
                 for p in props {
                     let prop_reg = self.cur_mut().alloc_reg();
                     match &p.key {
@@ -1313,14 +1398,11 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if let Some(def) = &p.default {
-                        let undef = self.cur_mut().alloc_reg();
-                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, undef, 0, 0));
-                        let eq = self.cur_mut().alloc_reg();
-                        self.cur_mut().emit(Instr::new(Op::StrictEq, eq, prop_reg, undef));
-                        let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eq, 0));
-                        self.compile_expr_into(def, prop_reg)?;
-                        let end = self.cur().current_pc();
-                        self.cur_mut().patch_jump(skip, end);
+                        let inferred = match &p.pattern {
+                            BindingPattern::Ident(a, _) => Some(*a),
+                            _ => None,
+                        };
+                        self.emit_default_if_undef_named(prop_reg, def, inferred)?;
                     }
                     self.compile_bind_pattern(&p.pattern, prop_reg, is_global, is_const)?;
                 }
@@ -1403,6 +1485,32 @@ impl<'a> Compiler<'a> {
         let dst = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, dst)?;
         Ok(dst)
+    }
+
+    fn compile_expr_with_name(
+        &mut self,
+        expr: &Expr,
+        dst: u16,
+        inferred_name: Option<Atom>,
+    ) -> Result<(), CompileError> {
+        if let Some(name) = inferred_name {
+            let mut cur = expr;
+            while let ExprKind::Paren(inner) = &cur.kind {
+                cur = inner;
+            }
+            match &cur.kind {
+                ExprKind::FnExpr(func) | ExprKind::Arrow(func) if func.name.is_none() => {
+                    let ci = self.compile_function_full(func, false, Some(name))?;
+                    self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, dst, ci));
+                    return Ok(());
+                }
+                ExprKind::ClassExpr(cls) if cls.name.is_none() => {
+                    return self.compile_class_with_name(cls, dst, Some(name));
+                }
+                _ => {}
+            }
+        }
+        self.compile_expr_into(expr, dst)
     }
 
     fn compile_expr_into(&mut self, expr: &Expr, dst: u16) -> Result<(), CompileError> {
@@ -1563,7 +1671,7 @@ impl<'a> Compiler<'a> {
                                 has_dup = true;
                             }
                             keys.push(atom);
-                            self.compile_expr_into(value, base + i as u16)?;
+                            self.compile_expr_with_name(value, base + i as u16, Some(atom))?;
                         }
                     }
                     if !has_dup {
@@ -1601,25 +1709,32 @@ impl<'a> Compiler<'a> {
                                 });
                             }
                             ObjProp::Method { key, func, kind } => {
-                                let ci = self.compile_function(func)?;
+                                let ci = self.compile_function_ex(func, !func.is_generator)?;
                                 let f = self.cur_mut().alloc_reg();
                                 self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, f, ci));
-                                match kind {
-                                    MethodKind::Method => self.emit_define_prop(dst, key, f)?,
-                                    MethodKind::Getter | MethodKind::Setter => {
-                                        let atom = self.prop_key_static_atom(key);
-                                        if let Some(a) = atom {
-                                            let ic = self.cur_mut().add_prop_ic(a);
-                                            let flag = if *kind == MethodKind::Getter { 1 } else { 2 };
-                                            self.cur_mut().emit(Instr::with_flags(
-                                                Op::DefineMethod,
-                                                flag,
-                                                dst,
-                                                f,
-                                                ic,
-                                            ));
-                                        }
-                                    }
+                                let kind_bits: u8 = match kind {
+                                    MethodKind::Method => 0,
+                                    MethodKind::Getter => 1,
+                                    MethodKind::Setter => 2,
+                                };
+                                if let Some(a) = self.prop_key_static_atom(key) {
+                                    let ic = self.cur_mut().add_prop_ic(a);
+                                    self.cur_mut().emit(Instr::with_flags(
+                                        Op::DefineMethod,
+                                        kind_bits,
+                                        dst,
+                                        f,
+                                        ic,
+                                    ));
+                                } else {
+                                    let k = self.compile_prop_key_to_reg(key)?;
+                                    self.cur_mut().emit(Instr::with_flags(
+                                        Op::DefineComputedProp,
+                                        kind_bits | 8,
+                                        dst,
+                                        k,
+                                        f,
+                                    ));
                                 }
                             }
                             ObjProp::Spread(ex, _) => {
@@ -1846,8 +1961,21 @@ impl<'a> Compiler<'a> {
                 let v = self.compile_expr_ref(inner)?;
                 self.cur_mut().emit(Instr::new(Op::Await, dst, v, 0));
             }
-            ExprKind::Yield { arg, .. } => {
-                if let Some(a) = arg {
+            ExprKind::Yield { arg, delegate } => {
+                if self.cur().chunk.is_generator {
+                    let v = if let Some(a) = arg {
+                        self.compile_expr_ref(a)?
+                    } else {
+                        let u = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, u, 0, 0));
+                        u
+                    };
+                    if *delegate {
+                        self.cur_mut().emit(Instr::new(Op::YieldStar, dst, v, 0));
+                    } else {
+                        self.cur_mut().emit(Instr::new(Op::Yield, dst, v, 0));
+                    }
+                } else if let Some(a) = arg {
                     self.compile_expr_into(a, dst)?;
                 } else {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
@@ -1865,6 +1993,38 @@ impl<'a> Compiler<'a> {
             PropKey::Str(s) => Some(self.interner.intern(s)),
             _ => None,
         }
+    }
+
+    fn compile_prop_key_to_reg(&mut self, key: &PropKey) -> Result<u16, CompileError> {
+        let k = self.cur_mut().alloc_reg();
+        match key {
+            PropKey::Int(i) => {
+                self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, k, *i));
+            }
+            PropKey::Float(f) => {
+                let ci = self.cur_mut().add_const(Constant::Float(*f));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+            }
+            PropKey::Computed(e) => {
+                self.compile_expr_into(e, k)?;
+            }
+            PropKey::Ident(a) => {
+                let s: Box<str> = self.interner.resolve(*a).into();
+                let ci = self.cur_mut().add_const(Constant::Str(s));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+            }
+            PropKey::Private(raw) => {
+                let mangled = self.resolve_private_atom(*raw, Span::default())?;
+                let s: Box<str> = self.interner.resolve(mangled).into();
+                let ci = self.cur_mut().add_const(Constant::Str(s));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+            }
+            PropKey::Str(s) => {
+                let ci = self.cur_mut().add_const(Constant::Str(s.clone()));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+            }
+        }
+        Ok(k)
     }
 
     fn emit_define_prop(&mut self, obj_reg: u16, key: &PropKey, val_reg: u16) -> Result<(), CompileError> {
@@ -2005,12 +2165,15 @@ impl<'a> Compiler<'a> {
             if let ExprKind::Ident(atom) = lhs.kind {
                 if let Some(loc_idx) = self.cur().resolve_local(atom) {
                     let loc_reg = self.cur().locals[loc_idx].reg;
-                    self.compile_expr_into(rhs, loc_reg)?;
+                    self.compile_expr_with_name(rhs, loc_reg, Some(atom))?;
                     if dst != loc_reg {
                         self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
                     }
                     return Ok(());
                 }
+                self.compile_expr_with_name(rhs, dst, Some(atom))?;
+                self.compile_assign_target(lhs, dst)?;
+                return Ok(());
             }
             self.compile_expr_into(rhs, dst)?;
             self.compile_assign_target(lhs, dst)?;
@@ -2220,13 +2383,18 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_default_if_undef(&mut self, reg: u16, def: &Expr) -> Result<(), CompileError> {
+    fn emit_default_if_undef_named(
+        &mut self,
+        reg: u16,
+        def: &Expr,
+        inferred_name: Option<Atom>,
+    ) -> Result<(), CompileError> {
         let undef = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::new(Op::LoadUndefined, undef, 0, 0));
         let eq = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::new(Op::StrictEq, eq, reg, undef));
         let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eq, 0));
-        self.compile_expr_into(def, reg)?;
+        self.compile_expr_with_name(def, reg, inferred_name)?;
         let end = self.cur().current_pc();
         self.cur_mut().patch_jump(skip, end);
         self.cur_mut().free_temps_to(undef);
@@ -2260,15 +2428,25 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Array(elems) => {
                 // Destructuring assignment `[a, obj.b = 1, ...obj.rest] = iterable`
+                let prev_floor = self.cur().temp_floor;
                 let iter_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::IterInit, iter_reg, val_reg, 0));
                 let done_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, done_reg, 0, 0));
+                let err_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().temp_floor = self.cur().next_reg.max(prev_floor);
+
+                let push_idx = self.cur_mut().emit(Instr::new(Op::PushHandler, err_reg, 0xFFFF, 0xFFFF));
+
                 for e in elems {
                     let elem_saved = self.cur().next_reg;
                     match e {
                         ArrayElem::Hole => {
+                            let skip_step = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
                             let elem_reg = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
+                            let after_step = self.cur().current_pc();
+                            self.cur_mut().patch_jump(skip_step, after_step);
                         }
                         ArrayElem::Expr(target_or_def) => {
                             let (target, default_opt) = match &target_or_def.kind {
@@ -2279,9 +2457,17 @@ impl<'a> Compiler<'a> {
                             };
                             let prepared = self.prepare_assign_target(target)?;
                             let elem_reg = self.cur_mut().alloc_reg();
+                            self.cur_mut().emit(Instr::new(Op::LoadUndefined, elem_reg, 0, 0));
+                            let skip_step = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
+                            let after_step = self.cur().current_pc();
+                            self.cur_mut().patch_jump(skip_step, after_step);
                             if let Some(def) = default_opt {
-                                self.emit_default_if_undef(elem_reg, def)?;
+                                let inferred = match &target.kind {
+                                    ExprKind::Ident(a) => Some(*a),
+                                    _ => None,
+                                };
+                                self.emit_default_if_undef_named(elem_reg, def, inferred)?;
                             }
                             self.store_prepared_target(prepared, elem_reg)?;
                         }
@@ -2289,6 +2475,7 @@ impl<'a> Compiler<'a> {
                             let prepared = self.prepare_assign_target(target)?;
                             let rest_arr = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::NewArray, rest_arr, 0, 0));
+                            let skip_rest = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
                             let loop_pc = self.cur().current_pc();
                             let elem_reg = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
@@ -2296,16 +2483,31 @@ impl<'a> Compiler<'a> {
                             self.cur_mut().emit(Instr::new(Op::ArrayPush, rest_arr, elem_reg, 0));
                             self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
                             let exit_pc = self.cur().current_pc();
+                            self.cur_mut().patch_jump(skip_rest, exit_pc);
                             self.cur_mut().patch_jump(exit, exit_pc);
                             self.store_prepared_target(prepared, rest_arr)?;
                         }
                     }
                     self.cur_mut().free_temps_to(elem_saved);
                 }
+
+                self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+                self.cur_mut().emit(Instr::with_flags(Op::IterClose, 0, 0, iter_reg, done_reg));
+                let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+
+                let catch_pc = self.cur().current_pc() as u16;
+                self.cur_mut().chunk.code[push_idx].a = catch_pc;
+                self.cur_mut().emit(Instr::with_flags(Op::IterClose, 1, 0, iter_reg, done_reg));
+                self.cur_mut().emit(Instr::new(Op::Throw, 0, err_reg, 0));
+
+                let end_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(jump_end, end_pc);
+                self.cur_mut().temp_floor = prev_floor;
                 Ok(())
             }
             ExprKind::Object(props) => {
                 // Destructuring assignment `({ a: obj.x, b = 1, [k]: arr[0], ...obj.rest } = src)`
+                self.cur_mut().emit(Instr::new(Op::RequireObjectCoercible, 0, val_reg, 0));
                 let has_rest = props.iter().any(|p| matches!(p, ObjProp::Spread(_, _)));
                 enum ExtractedKey {
                     Static(Atom),
@@ -2386,7 +2588,11 @@ impl<'a> Compiler<'a> {
                             }
                             // 4. Evaluate default if undefined
                             if let Some(def) = default_opt {
-                                self.emit_default_if_undef(prop_reg, def)?;
+                                let inferred = match &target.kind {
+                                    ExprKind::Ident(a) => Some(*a),
+                                    _ => None,
+                                };
+                                self.emit_default_if_undef_named(prop_reg, def, inferred)?;
                             }
                             // 5. Store into target
                             self.store_prepared_target(prepared, prop_reg)?;
@@ -2400,7 +2606,7 @@ impl<'a> Compiler<'a> {
                             let prop_reg = self.cur_mut().alloc_reg();
                             let ic = self.cur_mut().add_prop_ic(*key);
                             self.cur_mut().emit(Instr::new(Op::GetProp, prop_reg, val_reg, ic));
-                            self.emit_default_if_undef(prop_reg, default)?;
+                            self.emit_default_if_undef_named(prop_reg, default, Some(*key))?;
                             self.compile_assign_ident(*key, prop_reg);
                             self.cur_mut().free_temps_to(elem_saved);
                         }
@@ -2628,6 +2834,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_class(&mut self, cls: &Class, dst: u16) -> Result<(), CompileError> {
+        self.compile_class_with_name(cls, dst, None)
+    }
+
+    fn compile_class_with_name(
+        &mut self,
+        cls: &Class,
+        dst: u16,
+        name_override: Option<Atom>,
+    ) -> Result<(), CompileError> {
         let uid = self.next_class_uid;
         self.next_class_uid += 1;
         let mut entries: Vec<(Atom, Atom)> = Vec::new();
@@ -2654,12 +2869,17 @@ impl<'a> Compiler<'a> {
             }
         }
         self.class_priv_stack.push(ClassPrivTable { entries });
-        let res = self.compile_class_inner(cls, dst);
+        let res = self.compile_class_inner(cls, dst, name_override);
         self.class_priv_stack.pop();
         res
     }
 
-    fn compile_class_inner(&mut self, cls: &Class, dst: u16) -> Result<(), CompileError> {
+    fn compile_class_inner(
+        &mut self,
+        cls: &Class,
+        dst: u16,
+        name_override: Option<Atom>,
+    ) -> Result<(), CompileError> {
         // Synthesize constructor (injecting instance field initializers at start)
         let mut ctor_body = Vec::new();
         for f in &cls.fields {
@@ -2734,11 +2954,12 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        let ctor_name = cls.name.or(name_override);
         let ctor_fn = if let Some(c) = &cls.constructor {
             let mut body = ctor_body;
             body.extend(c.body.clone());
             Function {
-                name: cls.name,
+                name: ctor_name,
                 params: c.params.clone(),
                 body,
                 is_async: false,
@@ -2748,7 +2969,7 @@ impl<'a> Compiler<'a> {
             }
         } else {
             Function {
-                name: cls.name,
+                name: ctor_name,
                 params: Vec::new(),
                 body: ctor_body,
                 is_async: false,
@@ -2774,21 +2995,38 @@ impl<'a> Compiler<'a> {
         self.cur_mut().emit(Instr::new(Op::GetProp, proto_reg, dst, proto_ic));
 
         for m in &cls.methods {
-            let ci = self.compile_function(&m.func)?;
+            let m_saved = self.cur().next_reg;
+            let ci = self.compile_function_ex(&m.func, !m.func.is_generator)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
             let target = if m.is_static { dst } else { proto_reg };
+            let kind_bits: u8 = match m.kind {
+                MethodKind::Method => 0,
+                MethodKind::Getter => 1,
+                MethodKind::Setter => 2,
+            };
             if let Some(atom) = self.prop_key_static_atom(&m.key) {
                 let ic = self.cur_mut().add_prop_ic(atom);
-                let flag = match m.kind {
-                    MethodKind::Method => 0,
-                    MethodKind::Getter => 1,
-                    MethodKind::Setter => 2,
-                };
-                self.cur_mut().emit(Instr::with_flags(Op::DefineMethod, flag, target, fn_reg, ic));
+                // Bit 2 (4) marks class methods/accessors as non-enumerable!
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::DefineMethod,
+                    kind_bits | 4,
+                    target,
+                    fn_reg,
+                    ic,
+                ));
             } else {
-                self.emit_define_prop(target, &m.key, fn_reg)?;
+                let k = self.compile_prop_key_to_reg(&m.key)?;
+                // Bit 2 (4) = non-enumerable, bit 3 (8) = method/accessor (home_proto + name)
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::DefineComputedProp,
+                    kind_bits | 4 | 8,
+                    target,
+                    k,
+                    fn_reg,
+                ));
             }
+            self.cur_mut().free_temps_to(m_saved);
         }
         for f in &cls.fields {
             if f.is_static {

@@ -1,9 +1,9 @@
 use crate::builtins;
 use crate::gc::INITIAL_GC_THRESHOLD;
 use crate::heap::{
-    map_key_hash, ArrayHeader, Heap, IterKind, JsObject, NativeFnPtr, ObjKind, PromiseData,
-    PromiseState, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_NON_EXTENSIBLE, FLAG_SEALED,
-    MAX_DENSE_ARRAY_LEN, NO_EXTRA,
+    map_key_hash, ArrayHeader, GeneratorData, GeneratorState, Heap, IterKind, JsObject,
+    NativeFnPtr, ObjKind, PromiseData, PromiseState, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN,
+    FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, MAX_DENSE_ARRAY_LEN, NO_EXTRA,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
@@ -45,6 +45,27 @@ struct ExceptionHandler {
     finally_pc: u16,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ExecOutcome {
+    Returned(Value),
+    Yielded(Value),
+    CreatedGen(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GenResume {
+    Next(Value),
+    Return(Value),
+    Throw(Value),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum YieldStarStep {
+    Yield(Value),
+    Done(Value),
+    Return(Value),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Microtask {
     pub(crate) callback: Value,
@@ -84,6 +105,7 @@ pub struct Vm {
     pub open_upvalues: Vec<(usize, u32)>,
     handlers: Vec<ExceptionHandler>,
     pub pending_finally_err: Option<Value>,
+    pub pending_finally_ret: Option<Value>,
     pub(crate) microtasks: VecDeque<Microtask>,
 
     // Optional native JIT compiler and dispatch table
@@ -163,6 +185,7 @@ impl Vm {
             open_upvalues: Vec::with_capacity(64),
             handlers: Vec::with_capacity(32),
             pending_finally_err: None,
+            pending_finally_ret: None,
             microtasks: VecDeque::new(),
             jit_enabled: true,
             jit_threshold: 2,
@@ -192,6 +215,7 @@ impl Vm {
         };
         builtins::install_builtins(&mut vm);
         vm.hydrate_builtin_protos();
+        vm.init_generator_protos();
         vm.install_array_oom_guards();
         for p in [
             vm.heap.object_proto,
@@ -212,6 +236,11 @@ impl Vm {
             vm.heap.eval_error_proto,
             vm.heap.promise_proto,
             vm.heap.iterator_proto,
+            vm.heap.async_iterator_proto,
+            vm.heap.generator_proto,
+            vm.heap.generator_fn_proto,
+            vm.heap.async_generator_proto,
+            vm.heap.async_generator_fn_proto,
             vm.heap.boolean_proto,
             vm.heap.symbol_proto,
         ] {
@@ -328,6 +357,166 @@ impl Vm {
                 self.orig_iter_proto_iter = self.heap.get_own_prop(self.heap.iterator_proto, sa);
             }
         }
+    }
+
+    /// Initializes `%GeneratorPrototype%`, `%GeneratorFunction.prototype%`, and `%GeneratorFunction%`
+    /// per ECMA-262 §27.3–§27.5.
+    fn init_generator_protos(&mut self) {
+        let iter_shape = if self.heap.iterator_proto != INVALID_OBJ && self.heap.iterator_root_shape != 0 {
+            self.heap.iterator_root_shape
+        } else {
+            self.heap.plain_root_shape
+        };
+        let gen_proto = self.heap.alloc_obj(iter_shape, ObjKind::Plain, NO_EXTRA);
+        self.heap.mark_as_proto(gen_proto);
+        self.heap.generator_proto = gen_proto;
+        self.heap.generator_root_shape = self.heap.shapes.root_for_proto(gen_proto);
+
+        let def_gen_method = |vm: &mut Vm, obj: u32, name_str: &str, arity: i32, func: NativeFnPtr| {
+            let atom = vm.interner.intern(name_str);
+            let fn_oid = vm.heap.alloc_native_fn(atom, func);
+            let name_sid = vm.heap.alloc_str(name_str);
+            vm.heap.set_own_prop(fn_oid, atoms::LENGTH, Value::from_int(arity));
+            vm.heap.set_own_prop(fn_oid, atoms::NAME, Value::from_str_id(name_sid));
+            builtins::set_prop_attrs(vm, fn_oid, atoms::LENGTH, false, false, true);
+            builtins::set_prop_attrs(vm, fn_oid, atoms::NAME, false, false, true);
+            vm.heap.set_own_prop(obj, atom, Value::from_obj_id(fn_oid));
+            builtins::set_prop_attrs(vm, obj, atom, true, false, true);
+        };
+        def_gen_method(self, gen_proto, "next", 1, generator_next);
+        def_gen_method(self, gen_proto, "return", 1, generator_return);
+        def_gen_method(self, gen_proto, "throw", 1, generator_throw);
+
+        let gen_fn_proto = self.heap.alloc_obj(self.heap.fn_root_shape, ObjKind::Plain, NO_EXTRA);
+        self.heap.mark_as_proto(gen_fn_proto);
+        self.heap.generator_fn_proto = gen_fn_proto;
+        self.heap.generator_fn_root_shape = self.heap.shapes.root_for_proto(gen_fn_proto);
+
+        self.heap
+            .set_own_prop(gen_fn_proto, atoms::PROTOTYPE, Value::from_obj_id(gen_proto));
+        builtins::set_prop_attrs(self, gen_fn_proto, atoms::PROTOTYPE, false, false, true);
+
+        self.heap
+            .set_own_prop(gen_proto, atoms::CONSTRUCTOR, Value::from_obj_id(gen_fn_proto));
+        builtins::set_prop_attrs(self, gen_proto, atoms::CONSTRUCTOR, false, false, true);
+
+        if let Some(sym_id) = self.well_known_symbol_id("toStringTag") {
+            let tag_atom = self.symbol_key_atom(sym_id);
+            let gen_tag = Value::from_str_id(self.heap.alloc_str("Generator"));
+            self.heap.set_own_prop(gen_proto, tag_atom, gen_tag);
+            builtins::set_prop_attrs(self, gen_proto, tag_atom, false, false, true);
+
+            let gen_fn_tag = Value::from_str_id(self.heap.alloc_str("GeneratorFunction"));
+            self.heap.set_own_prop(gen_fn_proto, tag_atom, gen_fn_tag);
+            builtins::set_prop_attrs(self, gen_fn_proto, tag_atom, false, false, true);
+        }
+
+        // `%GeneratorFunction%` intrinsic constructor (accessible via `(function*(){}).constructor`)
+        let gf_name_atom = self.interner.intern("GeneratorFunction");
+        let gen_fn_ctor = self.heap.alloc_native_fn(gf_name_atom, generator_function_ctor);
+        if let Some(fn_ctor_oid) = self.get_global(atoms::FUNCTION).and_then(Value::as_obj_id) {
+            self.heap.set_proto(gen_fn_ctor, fn_ctor_oid);
+        }
+        let gf_name_sid = self.heap.alloc_str("GeneratorFunction");
+        self.heap
+            .set_own_prop(gen_fn_ctor, atoms::LENGTH, Value::from_int(1));
+        self.heap
+            .set_own_prop(gen_fn_ctor, atoms::NAME, Value::from_str_id(gf_name_sid));
+        self.heap
+            .set_own_prop(gen_fn_ctor, atoms::PROTOTYPE, Value::from_obj_id(gen_fn_proto));
+        builtins::set_prop_attrs(self, gen_fn_ctor, atoms::LENGTH, false, false, true);
+        builtins::set_prop_attrs(self, gen_fn_ctor, atoms::NAME, false, false, true);
+        builtins::set_prop_attrs(self, gen_fn_ctor, atoms::PROTOTYPE, false, false, false);
+
+        self.heap
+            .set_own_prop(gen_fn_proto, atoms::CONSTRUCTOR, Value::from_obj_id(gen_fn_ctor));
+        builtins::set_prop_attrs(self, gen_fn_proto, atoms::CONSTRUCTOR, false, false, true);
+
+        // `%AsyncIteratorPrototype%`, `%AsyncGeneratorPrototype%`, `%AsyncGeneratorFunction%`
+        let async_iter_proto = self.heap.alloc_plain_obj();
+        self.heap.mark_as_proto(async_iter_proto);
+        self.heap.async_iterator_proto = async_iter_proto;
+        if let Some(sym_id) = self.well_known_symbol_id("asyncIterator") {
+            let sym_atom = self.symbol_key_atom(sym_id);
+            let fn_name = self.interner.intern("[Symbol.asyncIterator]");
+            let fn_oid = self.heap.alloc_native_fn(fn_name, async_iterator_self);
+            let name_sid = self.heap.alloc_str("[Symbol.asyncIterator]");
+            self.heap.set_own_prop(fn_oid, atoms::LENGTH, Value::from_int(0));
+            self.heap.set_own_prop(fn_oid, atoms::NAME, Value::from_str_id(name_sid));
+            builtins::set_prop_attrs(self, fn_oid, atoms::LENGTH, false, false, true);
+            builtins::set_prop_attrs(self, fn_oid, atoms::NAME, false, false, true);
+            self.heap
+                .set_own_prop(async_iter_proto, sym_atom, Value::from_obj_id(fn_oid));
+            builtins::set_prop_attrs(self, async_iter_proto, sym_atom, true, false, true);
+        }
+
+        let async_iter_shape = self.heap.shapes.root_for_proto(async_iter_proto);
+        let async_gen_proto = self.heap.alloc_obj(async_iter_shape, ObjKind::Plain, NO_EXTRA);
+        self.heap.mark_as_proto(async_gen_proto);
+        self.heap.async_generator_proto = async_gen_proto;
+        self.heap.async_generator_root_shape = self.heap.shapes.root_for_proto(async_gen_proto);
+
+        def_gen_method(self, async_gen_proto, "next", 1, async_generator_next);
+        def_gen_method(self, async_gen_proto, "return", 1, async_generator_return);
+        def_gen_method(self, async_gen_proto, "throw", 1, async_generator_throw);
+
+        let async_gen_fn_proto = self.heap.alloc_obj(self.heap.fn_root_shape, ObjKind::Plain, NO_EXTRA);
+        self.heap.mark_as_proto(async_gen_fn_proto);
+        self.heap.async_generator_fn_proto = async_gen_fn_proto;
+        self.heap.async_generator_fn_root_shape = self.heap.shapes.root_for_proto(async_gen_fn_proto);
+
+        self.heap.set_own_prop(
+            async_gen_fn_proto,
+            atoms::PROTOTYPE,
+            Value::from_obj_id(async_gen_proto),
+        );
+        builtins::set_prop_attrs(self, async_gen_fn_proto, atoms::PROTOTYPE, false, false, true);
+
+        self.heap.set_own_prop(
+            async_gen_proto,
+            atoms::CONSTRUCTOR,
+            Value::from_obj_id(async_gen_fn_proto),
+        );
+        builtins::set_prop_attrs(self, async_gen_proto, atoms::CONSTRUCTOR, false, false, true);
+
+        if let Some(sym_id) = self.well_known_symbol_id("toStringTag") {
+            let tag_atom = self.symbol_key_atom(sym_id);
+            let ag_tag = Value::from_str_id(self.heap.alloc_str("AsyncGenerator"));
+            self.heap.set_own_prop(async_gen_proto, tag_atom, ag_tag);
+            builtins::set_prop_attrs(self, async_gen_proto, tag_atom, false, false, true);
+
+            let agf_tag = Value::from_str_id(self.heap.alloc_str("AsyncGeneratorFunction"));
+            self.heap.set_own_prop(async_gen_fn_proto, tag_atom, agf_tag);
+            builtins::set_prop_attrs(self, async_gen_fn_proto, tag_atom, false, false, true);
+        }
+
+        let agf_name_atom = self.interner.intern("AsyncGeneratorFunction");
+        let async_gen_fn_ctor = self
+            .heap
+            .alloc_native_fn(agf_name_atom, async_generator_function_ctor);
+        if let Some(fn_ctor_oid) = self.get_global(atoms::FUNCTION).and_then(Value::as_obj_id) {
+            self.heap.set_proto(async_gen_fn_ctor, fn_ctor_oid);
+        }
+        let agf_name_sid = self.heap.alloc_str("AsyncGeneratorFunction");
+        self.heap
+            .set_own_prop(async_gen_fn_ctor, atoms::LENGTH, Value::from_int(1));
+        self.heap
+            .set_own_prop(async_gen_fn_ctor, atoms::NAME, Value::from_str_id(agf_name_sid));
+        self.heap.set_own_prop(
+            async_gen_fn_ctor,
+            atoms::PROTOTYPE,
+            Value::from_obj_id(async_gen_fn_proto),
+        );
+        builtins::set_prop_attrs(self, async_gen_fn_ctor, atoms::LENGTH, false, false, true);
+        builtins::set_prop_attrs(self, async_gen_fn_ctor, atoms::NAME, false, false, true);
+        builtins::set_prop_attrs(self, async_gen_fn_ctor, atoms::PROTOTYPE, false, false, false);
+
+        self.heap.set_own_prop(
+            async_gen_fn_proto,
+            atoms::CONSTRUCTOR,
+            Value::from_obj_id(async_gen_fn_ctor),
+        );
+        builtins::set_prop_attrs(self, async_gen_fn_proto, atoms::CONSTRUCTOR, false, false, true);
     }
 
     /// Wraps `Object.defineProperty`, `Object.defineProperties`, and `Array` with OOM-safe
@@ -669,6 +858,12 @@ impl Vm {
                 ObjKind::Date => {
                     let ms = self.heap.dates[obj.extra as usize];
                     return builtins::format_iso_date(ms);
+                }
+                ObjKind::Generator => {
+                    if self.heap.generators[obj.extra as usize].is_async {
+                        return "[object AsyncGenerator]".to_owned();
+                    }
+                    return "[object Generator]".to_owned();
                 }
                 _ => return "[object Object]".to_owned(),
             }
@@ -1085,7 +1280,7 @@ impl Vm {
                 let obj = self.heap.objects[oid as usize];
                 if obj.kind == ObjKind::Closure {
                     let cidx = self.heap.closures[obj.extra as usize].chunk_idx as usize;
-                    return Ok(Value::from_int(self.program.chunks[cidx].param_count as i32));
+                    return Ok(Value::from_int(self.program.chunks[cidx].fn_length as i32));
                 }
             }
             return Ok(Value::UNDEFINED);
@@ -1168,12 +1363,42 @@ impl Vm {
         Ok(Value::UNDEFINED)
     }
 
+    #[inline]
+    fn is_prop_non_writable(&self, oid: u32, atom: Atom) -> bool {
+        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+            if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
+                return !writable;
+            }
+        }
+        if self.heap.get_own_prop(oid, atom).is_some() {
+            return false;
+        }
+        let mut cur = self.heap.get_proto(oid);
+        let mut depth = 0;
+        while cur != INVALID_OBJ && depth < 64 {
+            if (self.heap.objects[cur as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                if self.heap.get_own_prop(cur, atom).is_some() {
+                    if let Some((writable, _, _)) = builtins::get_prop_attrs(self, cur, atom) {
+                        return !writable;
+                    }
+                    return false;
+                }
+            } else if self.heap.get_own_prop(cur, atom).is_some() {
+                return false;
+            }
+            cur = self.heap.get_proto(cur);
+            depth += 1;
+        }
+        false
+    }
+
     pub fn set_prop_ic(&mut self, obj_val: Value, val: Value, chunk_idx: usize, ic_idx: usize) -> Result<(), Value> {
         let Some(oid) = obj_val.as_obj_id() else {
             return Err(self.throw_type_error("Cannot set property on non-object"));
         };
         let obj_flags = self.heap.objects[oid as usize].flags;
-        let is_restricted = (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN)) != 0;
+        let is_restricted =
+            (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0;
         let ic = self.program.chunks[chunk_idx].prop_ics[ic_idx];
         let obj_shape = self.heap.objects[oid as usize].shape;
 
@@ -1227,6 +1452,10 @@ impl Vm {
         // Special `array.length = n`
         if atom == atoms::LENGTH && self.heap.objects[oid as usize].kind == ObjKind::Array {
             return self.set_array_length(oid, val);
+        }
+
+        if self.is_prop_non_writable(oid, atom) {
+            return Ok(());
         }
 
         if (obj_flags & FLAG_NON_EXTENSIBLE) != 0 {
@@ -1305,6 +1534,13 @@ impl Vm {
         if (obj.flags & FLAG_FROZEN) != 0 {
             return Ok(());
         }
+        if (obj.flags & FLAG_HAS_OWN_META) != 0 {
+            if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atoms::LENGTH) {
+                if !writable {
+                    return Ok(());
+                }
+            }
+        }
         let new_len = num as u32;
         let aid = obj.extra as usize;
         let old_len = self.heap.array_len_u32(aid);
@@ -1368,6 +1604,17 @@ impl Vm {
         if respect_flags && (flags & FLAG_FROZEN) != 0 {
             return Ok(());
         }
+        if respect_flags && (flags & FLAG_HAS_OWN_META) != 0 {
+            let mut buf = [0u8; 16];
+            let s = format_u32_stack(idx, &mut buf);
+            if let Some(atom) = self.interner.lookup(s) {
+                if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
+                    if !writable {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let u = idx as usize;
         if u < MAX_DENSE_ARRAY_LEN {
             if u < self.heap.arrays[aid].len() {
@@ -1410,6 +1657,9 @@ impl Vm {
         while cur != INVALID_OBJ && depth < 64 {
             if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
                 return Some(acc.clone());
+            }
+            if self.heap.get_own_prop(cur, atom).is_some() {
+                return None;
             }
             cur = self.heap.get_proto(cur);
             depth += 1;
@@ -1510,7 +1760,7 @@ impl Vm {
             }
             if atom == atoms::LENGTH && obj.kind == ObjKind::Closure {
                 let cidx = self.heap.closures[obj.extra as usize].chunk_idx as usize;
-                return Ok(Value::from_int(self.program.chunks[cidx].param_count as i32));
+                return Ok(Value::from_int(self.program.chunks[cidx].fn_length as i32));
             }
             return Ok(Value::UNDEFINED);
         }
@@ -1561,7 +1811,7 @@ impl Vm {
                     return Ok(());
                 }
             }
-            if (flags & FLAG_FROZEN) != 0 {
+            if (flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(oid, atom) {
                 return Ok(());
             }
             if (flags & FLAG_NON_EXTENSIBLE) != 0 && self.heap.get_own_prop(oid, atom).is_none() {
@@ -1605,7 +1855,7 @@ impl Vm {
                 return Ok(());
             }
         }
-        if (flags & FLAG_FROZEN) != 0 {
+        if (flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(oid, atom) {
             return Ok(());
         }
         if (flags & FLAG_NON_EXTENSIBLE) != 0 && self.heap.get_own_prop(oid, atom).is_none() {
@@ -1616,31 +1866,61 @@ impl Vm {
         Ok(())
     }
 
-    /// Define an own computed property (used by `{ [key]: val }` and computed class methods).
+    /// Define an own computed property (used by `{ [key]: val }` and computed class fields).
     pub fn define_elem(&mut self, obj_val: Value, key_val: Value, val: Value) -> Result<(), Value> {
         let Some(oid) = obj_val.as_obj_id() else {
             return Err(self.throw_type_error("Cannot define property on non-object"));
         };
-        if let Some(sym_id) = key_val.as_sym_id() {
-            let atom = self.symbol_key_atom(sym_id);
+        let key_prim = if key_val.is_obj() {
+            let (atom, _) = self.to_prop_key_for_method(key_val)?;
+            let obj = self.heap.objects[oid as usize];
+            if obj.kind == ObjKind::Array {
+                let key_str = self.interner.resolve(atom).to_owned();
+                if key_str == "length" {
+                    return self.set_array_length(oid, val);
+                }
+                if let Some(idx) = parse_canonical_array_index(&key_str) {
+                    return self.set_array_index(oid, obj.extra as usize, idx, val, false);
+                }
+            }
+            if !self.heap.accessors.is_empty() {
+                self.heap.accessors.remove(&(oid, atom));
+            }
             self.heap.set_own_prop(oid, atom, val);
+            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                builtins::set_prop_attrs(self, oid, atom, true, true, true);
+            }
+            self.note_proto_mutation(oid);
+            return Ok(());
+        } else {
+            key_val
+        };
+        if let Some(sym_id) = key_prim.as_sym_id() {
+            let atom = self.symbol_key_atom(sym_id);
+            if !self.heap.accessors.is_empty() {
+                self.heap.accessors.remove(&(oid, atom));
+            }
+            self.heap.set_own_prop(oid, atom, val);
+            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                builtins::set_prop_attrs(self, oid, atom, true, true, true);
+            }
             self.note_proto_mutation(oid);
             return Ok(());
         }
         let obj = self.heap.objects[oid as usize];
         if obj.kind == ObjKind::Array {
             let aid = obj.extra as usize;
-            if let Some(idx) = key_val.as_int() {
+            if let Some(idx) = key_prim.as_int() {
                 if idx >= 0 {
                     return self.set_array_index(oid, aid, idx as u32, val, false);
                 }
-            } else if let Some(f) = key_val.as_f64() {
+            } else if let Some(f) = key_prim.as_f64() {
                 if f >= 0.0 && f.fract() == 0.0 && f < (u32::MAX as f64) {
                     return self.set_array_index(oid, aid, f as u32, val, false);
                 }
             }
         }
-        let key_str = self.val_to_rust_string(key_val);
+        let key_str = self.val_to_rust_string(key_prim);
         if obj.kind == ObjKind::Array {
             if key_str == "length" {
                 return self.set_array_length(oid, val);
@@ -1650,7 +1930,13 @@ impl Vm {
             }
         }
         let atom = self.interner.intern(&key_str);
+        if !self.heap.accessors.is_empty() {
+            self.heap.accessors.remove(&(oid, atom));
+        }
         self.heap.set_own_prop(oid, atom, val);
+        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+            builtins::set_prop_attrs(self, oid, atom, true, true, true);
+        }
         self.note_proto_mutation(oid);
         Ok(())
     }
@@ -1697,6 +1983,12 @@ impl Vm {
                 out
             }
             ObjKind::Closure => {
+                let cid = obj.extra as usize;
+                let cidx = self.heap.closures[cid].chunk_idx as usize;
+                let ch = &self.program.chunks[cidx];
+                if ch.is_generator || ch.is_arrow || ch.is_async || ch.is_method {
+                    return Err(self.throw_type_error("Value is not a constructor"));
+                }
                 let proto = self
                     .heap
                     .get_own_prop(oid, atoms::PROTOTYPE)
@@ -1850,16 +2142,43 @@ impl Vm {
             self.maybe_collect_garbage_cold();
         }
 
+        let prev_p_err = self.pending_finally_err.take();
+        let prev_p_ret = self.pending_finally_ret.take();
         let handler_mark = self.handlers.len();
-        let res = self.exec_loop(closure_obj, chunk_idx, base, this_val, args);
+        let res = self.exec_loop(
+            closure_obj,
+            chunk_idx,
+            base,
+            frame_regs,
+            this_val,
+            args,
+            0,
+            None,
+            None,
+        );
 
+        self.pending_finally_err = prev_p_err;
+        self.pending_finally_ret = prev_p_ret;
         self.temp_roots.truncate(root_mark);
         self.active_frames.pop();
         self.handlers.truncate(handler_mark);
         self.close_upvalues_from(base);
         self.reg_top = prev_top;
         self.call_depth -= 1;
-        res
+        match res {
+            Ok(ExecOutcome::Returned(v)) => Ok(v),
+            Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
+            Ok(ExecOutcome::Yielded(v)) => Ok(v),
+            Err(e) => {
+                if self.program.chunks[chunk_idx].is_async
+                    && !self.program.chunks[chunk_idx].is_generator
+                {
+                    Ok(self.alloc_rejected_promise(e))
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     fn get_or_create_arguments_iter_fn(&mut self) -> u32 {
@@ -1891,17 +2210,22 @@ impl Vm {
         oid
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_loop(
         &mut self,
         closure_obj: u32,
         chunk_idx: usize,
         base: usize,
+        frame_regs: usize,
         this_val: Value,
         args: &[Value],
-    ) -> Result<Value, Value> {
-        let mut pc: usize = 0;
+        start_pc: usize,
+        gen_oid: Option<u32>,
+        initial_arguments: Option<u32>,
+    ) -> Result<ExecOutcome, Value> {
+        let mut pc: usize = start_pc;
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
-        let mut cached_arguments: Option<u32> = None;
+        let mut cached_arguments: Option<u32> = initial_arguments;
 
         macro_rules! try_or_throw {
             ($expr:expr) => {
@@ -2415,8 +2739,38 @@ impl Vm {
                         let shape_id = self.heap.objects[soid as usize].shape;
                         let keys = self.heap.shapes.get(shape_id).prop_order.clone();
                         for (slot, k) in keys.into_iter().enumerate() {
+                            let resolved = self.interner.resolve(k);
+                            if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+                                continue;
+                            }
+                            if let Some((_, enumerable, _)) = builtins::get_prop_attrs(self, soid, k) {
+                                if !enumerable {
+                                    continue;
+                                }
+                            }
                             let v = self.heap.get_slot(soid, slot as u16);
                             self.heap.set_own_prop(doid, k, v);
+                        }
+                        if !self.heap.accessors.is_empty() {
+                            let acc_atoms: Vec<Atom> = self
+                                .heap
+                                .accessors
+                                .keys()
+                                .filter_map(|&(o, a)| if o == soid { Some(a) } else { None })
+                                .collect();
+                            for k in acc_atoms {
+                                let resolved = self.interner.resolve(k);
+                                if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+                                    continue;
+                                }
+                                if let Some((_, enumerable, _)) = builtins::get_prop_attrs(self, soid, k) {
+                                    if !enumerable {
+                                        continue;
+                                    }
+                                }
+                                let v = try_or_throw!(self.get_prop_atom_val(src_val, k));
+                                self.heap.set_own_prop(doid, k, v);
+                            }
                         }
                     } else if let (Some(doid), Some(sid)) =
                         (dst_val.as_obj_id(), src_val.as_str_id())
@@ -2447,14 +2801,24 @@ impl Vm {
                     let val = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = obj.as_obj_id() {
+                        if !self.heap.accessors.is_empty() {
+                            self.heap.accessors.remove(&(oid, atom));
+                        }
                         self.heap.set_own_prop(oid, atom, val);
+                        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                            builtins::set_prop_attrs(self, oid, atom, true, true, true);
+                        }
                     }
                 }
                 Op::DefineComputedProp => {
                     let obj = self.regs[base + ins.dst as usize];
                     let key = self.regs[base + ins.a as usize];
                     let val = self.regs[base + ins.b as usize];
-                    try_or_throw!(self.define_elem(obj, key, val));
+                    if ins.flags == 0 {
+                        try_or_throw!(self.define_elem(obj, key, val));
+                    } else {
+                        try_or_throw!(self.define_computed_method(obj, key, val, ins.flags));
+                    }
                 }
                 Op::DeleteProp => {
                     let obj = self.regs[base + ins.a as usize];
@@ -2466,6 +2830,10 @@ impl Vm {
                         } else if (o.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
                             self.heap.get_own_prop(oid, atom).is_none()
                                 && !self.heap.accessors.contains_key(&(oid, atom))
+                        } else if (o.flags & FLAG_HAS_OWN_META) != 0
+                            && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
+                        {
+                            false
                         } else {
                             self.note_proto_mutation(oid);
                             self.heap.accessors.remove(&(oid, atom));
@@ -2494,11 +2862,16 @@ impl Vm {
                     let ok = if let Some(oid) = obj.as_obj_id() {
                         let o = self.heap.objects[oid as usize];
                         let sealed = (o.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
+                        let has_meta = (o.flags & FLAG_HAS_OWN_META) != 0;
                         if let Some(sym_id) = key.as_sym_id() {
                             let atom = self.symbol_key_atom(sym_id);
                             if sealed {
                                 self.heap.get_own_prop(oid, atom).is_none()
                                     && !self.heap.accessors.contains_key(&(oid, atom))
+                            } else if has_meta
+                                && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
+                            {
+                                false
                             } else {
                                 self.note_proto_mutation(oid);
                                 self.heap.accessors.remove(&(oid, atom));
@@ -2512,7 +2885,11 @@ impl Vm {
                                 && parse_canonical_array_index(&k)
                                     .is_some_and(|idx| (idx as usize) < self.heap.arrays[o.extra as usize].len())
                             {
-                                if sealed {
+                                let non_cfg = has_meta
+                                    && self.interner.lookup(&k).is_some_and(|a| {
+                                        matches!(builtins::get_prop_attrs(self, oid, a), Some((_, _, false)))
+                                    });
+                                if sealed || non_cfg {
                                     false
                                 } else {
                                     let idx = parse_canonical_array_index(&k).unwrap() as usize;
@@ -2524,6 +2901,10 @@ impl Vm {
                                 if sealed {
                                     self.heap.get_own_prop(oid, atom).is_none()
                                         && !self.heap.accessors.contains_key(&(oid, atom))
+                                } else if has_meta
+                                    && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
+                                {
+                                    false
                                 } else {
                                     self.note_proto_mutation(oid);
                                     self.heap.accessors.remove(&(oid, atom));
@@ -2552,7 +2933,7 @@ impl Vm {
                             v
                         } else if o.kind == ObjKind::Closure {
                             let cidx = self.heap.closures[o.extra as usize].chunk_idx as usize;
-                            Value::from_int(self.program.chunks[cidx].param_count as i32)
+                            Value::from_int(self.program.chunks[cidx].fn_length as i32)
                         } else {
                             Value::UNDEFINED
                         }
@@ -2575,13 +2956,7 @@ impl Vm {
                         }
                     }
                     let obj_id = self.heap.alloc_closure(target_chunk as u32, uvs);
-                    // Give non-arrow functions a `.prototype` object for `new`
-                    if !self.program.chunks[target_chunk].is_arrow {
-                        let proto = self.heap.alloc_plain_obj();
-                        self.heap.mark_as_proto(proto);
-                        self.heap.set_own_prop(proto, atoms::CONSTRUCTOR, Value::from_obj_id(obj_id));
-                        self.heap.set_own_prop(obj_id, atoms::PROTOTYPE, Value::from_obj_id(proto));
-                    }
+                    self.init_closure_proto(obj_id, target_chunk);
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(obj_id);
                 }
                 Op::Call => {
@@ -2653,10 +3028,14 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Return => {
-                    return Ok(self.regs[base + ins.a as usize]);
+                    self.pending_finally_err = None;
+                    self.pending_finally_ret = None;
+                    return Ok(ExecOutcome::Returned(self.regs[base + ins.a as usize]));
                 }
                 Op::ReturnUndefined => {
-                    return Ok(Value::UNDEFINED);
+                    self.pending_finally_err = None;
+                    self.pending_finally_ret = None;
+                    return Ok(ExecOutcome::Returned(Value::UNDEFINED));
                 }
                 Op::PushHandler => {
                     self.handlers.push(ExceptionHandler {
@@ -2675,8 +3054,17 @@ impl Vm {
                     try_or_throw!(Err(err_val));
                 }
                 Op::EndFinally => {
-                    if let Some(err_val) = self.pending_finally_err.take() {
+                    if ins.flags != 0 {
+                        self.pending_finally_err = None;
+                        self.pending_finally_ret = None;
+                    } else if let Some(err_val) = self.pending_finally_err.take() {
                         try_or_throw!(Err(err_val));
+                    } else if let Some(ret_val) = self.pending_finally_ret.take() {
+                        if let Some(next_pc) = self.unwind_return(ret_val) {
+                            pc = next_pc;
+                        } else {
+                            return Ok(ExecOutcome::Returned(ret_val));
+                        }
                     }
                 }
                 Op::ForInKeys => {
@@ -2703,12 +3091,45 @@ impl Vm {
                             for atom in prop_order {
                                 if seen.insert(atom) {
                                     let resolved = self.interner.resolve(atom);
-                                    if resolved.starts_with("\x01sym:") {
+                                    if resolved.starts_with('\x01') {
                                         continue;
+                                    }
+                                    if let Some((_, enumerable, _)) =
+                                        builtins::get_prop_attrs(self, cur, atom)
+                                    {
+                                        if !enumerable {
+                                            continue;
+                                        }
                                     }
                                     let s = resolved.to_owned();
                                     let sid = self.heap.alloc_str(&s);
                                     keys.push(Value::from_str_id(sid));
+                                }
+                            }
+                            if !self.heap.accessors.is_empty() {
+                                let acc_atoms: Vec<Atom> = self
+                                    .heap
+                                    .accessors
+                                    .keys()
+                                    .filter_map(|&(o, a)| if o == cur { Some(a) } else { None })
+                                    .collect();
+                                for atom in acc_atoms {
+                                    if seen.insert(atom) {
+                                        let resolved = self.interner.resolve(atom);
+                                        if resolved.starts_with('\x01') {
+                                            continue;
+                                        }
+                                        if let Some((_, enumerable, _)) =
+                                            builtins::get_prop_attrs(self, cur, atom)
+                                        {
+                                            if !enumerable {
+                                                continue;
+                                            }
+                                        }
+                                        let s = resolved.to_owned();
+                                        let sid = self.heap.alloc_str(&s);
+                                        keys.push(Value::from_str_id(sid));
+                                    }
                                 }
                             }
                             cur = self.heap.get_proto(cur);
@@ -2727,14 +3148,47 @@ impl Vm {
                 }
                 Op::IterInit => {
                     let iterable = self.regs[base + ins.a as usize];
-                    let iter = try_or_throw!(self.iter_init(iterable));
+                    let iter = if ins.flags != 0 {
+                        try_or_throw!(self.async_iter_init(iterable)).0
+                    } else {
+                        try_or_throw!(self.iter_init(iterable))
+                    };
                     self.regs[base + ins.dst as usize] = iter;
                 }
                 Op::IterNext => {
                     let iter_val = self.regs[base + ins.a as usize];
-                    let (val, done) = try_or_throw!(self.iter_next(iter_val));
+                    // Mark done=true before stepping so abrupt next() does not trigger IteratorClose
+                    self.regs[base + ins.b as usize] = Value::TRUE;
+                    let (val, done) = if ins.flags != 0 {
+                        try_or_throw!(self.async_iter_next(iter_val))
+                    } else {
+                        try_or_throw!(self.iter_next(iter_val))
+                    };
                     self.regs[base + ins.dst as usize] = val;
                     self.regs[base + ins.b as usize] = Value::from_bool(done);
+                }
+                Op::IterClose => {
+                    let iter_val = self.regs[base + ins.a as usize];
+                    let done_val = self.regs[base + ins.b as usize];
+                    if !self.is_truthy(done_val) {
+                        self.regs[base + ins.b as usize] = Value::TRUE;
+                        let is_abrupt = (ins.flags & 1) != 0;
+                        let is_async = (ins.flags & 2) != 0;
+                        if is_async {
+                            try_or_throw!(self.async_iterator_close(iter_val, is_abrupt));
+                        } else {
+                            try_or_throw!(self.iterator_close(iter_val, is_abrupt));
+                        }
+                    }
+                }
+                Op::RequireObjectCoercible => {
+                    let v = self.regs[base + ins.a as usize];
+                    if v.is_nullish() {
+                        let err = self.throw_type_error(
+                            "Cannot destructure property of 'undefined' or 'null'",
+                        );
+                        try_or_throw!(Err(err));
+                    }
                 }
                 Op::ConcatStr => {
                     let start = base + ins.a as usize;
@@ -2754,34 +3208,221 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = p;
                 }
                 Op::Await => {
-                    self.drain_microtasks();
                     let val = self.regs[base + ins.a as usize];
-                    if let Some(oid) = val.as_obj_id() {
-                        let o = self.heap.objects[oid as usize];
-                        if o.kind == ObjKind::Promise {
-                            let pd = self.heap.promises[o.extra as usize].clone();
-                            match pd.state {
-                                PromiseState::Fulfilled => {
-                                    self.regs[base + ins.dst as usize] = pd.result;
+                    let awaited = try_or_throw!(self.await_value(val));
+                    self.regs[base + ins.dst as usize] = awaited;
+                }
+                Op::Yield => {
+                    let is_async = self.program.chunks[chunk_idx].is_async;
+                    if ins.flags == 1 {
+                        // Initial generator start suspend (right after FunctionDeclarationInstantiation)
+                        let proto_val = try_or_throw!(self.get_prop_atom_val(
+                            Value::from_obj_id(closure_obj),
+                            atoms::PROTOTYPE,
+                        ));
+                        let default_proto = if is_async {
+                            self.heap.async_generator_proto
+                        } else {
+                            self.heap.generator_proto
+                        };
+                        let gen_proto = proto_val.as_obj_id().unwrap_or(default_proto);
+                        let saved_regs = self.regs[base..base + frame_regs].to_vec();
+                        let saved_handlers = self.snapshot_frame_handlers(self.call_depth);
+                        let mut saved_upvalues = Vec::new();
+                        self.snapshot_open_upvalues(base, &mut saved_upvalues);
+                        let saved_args = if self.program.chunks[chunk_idx].uses_arguments {
+                            args.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let gen_data = GeneratorData {
+                            closure_obj,
+                            chunk_idx: chunk_idx as u32,
+                            this_val,
+                            pc,
+                            yield_dst: 0,
+                            saved_regs,
+                            saved_handlers,
+                            saved_upvalues,
+                            args_obj: cached_arguments,
+                            saved_args,
+                            yield_star_iter: None,
+                            yield_star_next: None,
+                            yield_star_async: false,
+                            yield_star_sync_wrap: false,
+                            pending_finally_err: None,
+                            pending_finally_ret: None,
+                            is_async,
+                            state: GeneratorState::SuspendedStart,
+                        };
+                        let g_oid = self.heap.alloc_generator(gen_proto, gen_data);
+                        return Ok(ExecOutcome::CreatedGen(g_oid));
+                    }
+                    let mut yielded = self.regs[base + ins.a as usize];
+                    if is_async {
+                        yielded = try_or_throw!(self.await_value(yielded));
+                    }
+                    if let Some(g_oid) = gen_oid {
+                        let iter_res = self.make_iter_result(yielded, false);
+                        self.save_generator_suspension(
+                            g_oid,
+                            base,
+                            frame_regs,
+                            pc,
+                            ins.dst,
+                            cached_arguments,
+                            None,
+                            None,
+                            false,
+                            false,
+                        );
+                        return Ok(ExecOutcome::Yielded(iter_res));
+                    }
+                    self.regs[base + ins.dst as usize] = yielded;
+                }
+                Op::YieldStar => {
+                    let is_async = self.program.chunks[chunk_idx].is_async;
+                    let iterable = self.regs[base + ins.a as usize];
+                    if is_async {
+                        let (inner_iter, sync_wrap) = try_or_throw!(self.async_iter_init(iterable));
+                        let ys_root = self.temp_roots.len();
+                        self.temp_roots.push(inner_iter);
+                        let next_res = self.get_prop_atom_val(inner_iter, atoms::NEXT);
+                        let next_method = match next_res {
+                            Ok(m) => m,
+                            Err(e) => {
+                                self.temp_roots.truncate(ys_root);
+                                try_or_throw!(Err(e));
+                                unreachable!();
+                            }
+                        };
+                        self.temp_roots.push(next_method);
+                        let step = self.step_async_yield_star(
+                            inner_iter,
+                            next_method,
+                            sync_wrap,
+                            GenResume::Next(Value::UNDEFINED),
+                        );
+                        self.temp_roots.truncate(ys_root);
+                        match try_or_throw!(step) {
+                            YieldStarStep::Done(val) => {
+                                self.regs[base + ins.dst as usize] = val;
+                            }
+                            YieldStarStep::Yield(val) => {
+                                let iter_res = self.make_iter_result(val, false);
+                                if let Some(g_oid) = gen_oid {
+                                    self.save_generator_suspension(
+                                        g_oid,
+                                        base,
+                                        frame_regs,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                        Some(inner_iter),
+                                        Some(next_method),
+                                        true,
+                                        sync_wrap,
+                                    );
+                                    return Ok(ExecOutcome::Yielded(iter_res));
                                 }
-                                PromiseState::Rejected => {
-                                    try_or_throw!(Err(pd.result));
-                                }
-                                PromiseState::Pending => {
-                                    self.regs[base + ins.dst as usize] = Value::UNDEFINED;
+                                self.regs[base + ins.dst as usize] = val;
+                            }
+                            YieldStarStep::Return(val) => {
+                                if let Some(next_pc) = self.unwind_return(val) {
+                                    pc = next_pc;
+                                } else {
+                                    return Ok(ExecOutcome::Returned(val));
                                 }
                             }
-                            continue;
+                        }
+                    } else {
+                        let inner_iter = try_or_throw!(self.iter_init(iterable));
+                        let ys_root = self.temp_roots.len();
+                        self.temp_roots.push(inner_iter);
+                        let step =
+                            self.step_yield_star(inner_iter, GenResume::Next(Value::UNDEFINED));
+                        self.temp_roots.truncate(ys_root);
+                        match try_or_throw!(step) {
+                            YieldStarStep::Done(val) => {
+                                self.regs[base + ins.dst as usize] = val;
+                            }
+                            YieldStarStep::Yield(inner_res) => {
+                                if let Some(g_oid) = gen_oid {
+                                    self.save_generator_suspension(
+                                        g_oid,
+                                        base,
+                                        frame_regs,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                        Some(inner_iter),
+                                        None,
+                                        false,
+                                        false,
+                                    );
+                                    return Ok(ExecOutcome::Yielded(inner_res));
+                                }
+                                self.regs[base + ins.dst as usize] = inner_res;
+                            }
+                            YieldStarStep::Return(val) => {
+                                if let Some(next_pc) = self.unwind_return(val) {
+                                    pc = next_pc;
+                                } else {
+                                    return Ok(ExecOutcome::Returned(val));
+                                }
+                            }
                         }
                     }
-                    self.regs[base + ins.dst as usize] = val;
                 }
                 Op::CreateClass => {
                     let ctor_val = self.regs[base + ins.a as usize];
                     let ctor_oid = ctor_val.as_obj_id().unwrap();
+                    if let Some(ctor_proto) = self
+                        .heap
+                        .get_own_prop(ctor_oid, atoms::PROTOTYPE)
+                        .and_then(Value::as_obj_id)
+                    {
+                        builtins::set_prop_attrs(
+                            self,
+                            ctor_proto,
+                            atoms::CONSTRUCTOR,
+                            true,
+                            false,
+                            true,
+                        );
+                    }
+                    builtins::set_prop_attrs(self, ctor_oid, atoms::PROTOTYPE, false, false, false);
+                    let ctor_cid = self.heap.objects[ctor_oid as usize].extra as usize;
+                    let ctor_chunk_idx = self.heap.closures[ctor_cid].chunk_idx as usize;
+                    let ctor_name_str = self.program.chunks[ctor_chunk_idx]
+                        .name
+                        .map(|a| self.interner.resolve(a).to_owned())
+                        .unwrap_or_default();
+                    let name_sid = self.heap.alloc_string(ctor_name_str);
+                    self.heap
+                        .set_own_prop(ctor_oid, atoms::NAME, Value::from_str_id(name_sid));
+                    builtins::set_prop_attrs(self, ctor_oid, atoms::NAME, false, false, true);
                     if ins.b != 0xFFFF {
                         let super_val = self.regs[base + ins.b as usize];
-                        if let Some(super_oid) = super_val.as_obj_id() {
+                        if super_val.is_null() {
+                            if let Some(ctor_proto) = self
+                                .heap
+                                .get_own_prop(ctor_oid, atoms::PROTOTYPE)
+                                .and_then(Value::as_obj_id)
+                            {
+                                self.heap.set_proto(ctor_proto, INVALID_OBJ);
+                            }
+                        } else if let Some(super_oid) = super_val.as_obj_id() {
+                            let super_kind = self.heap.objects[super_oid as usize].kind;
+                            if !matches!(
+                                super_kind,
+                                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+                            ) {
+                                let err = self.throw_type_error(
+                                    "Class extends value is not a constructor or null",
+                                );
+                                try_or_throw!(Err(err));
+                            }
                             // Bind constructor's `home_proto` to `super_oid` so `super(...)` works at any depth!
                             let ctor_cid = self.heap.objects[ctor_oid as usize].extra as usize;
                             self.heap.closures[ctor_cid].home_proto = super_oid;
@@ -2799,6 +3440,11 @@ impl Vm {
                                 }
                             }
                             self.heap.set_proto(ctor_oid, super_oid);
+                        } else {
+                            let err = self.throw_type_error(
+                                "Class extends value is not a constructor or null",
+                            );
+                            try_or_throw!(Err(err));
                         }
                     }
                     self.regs[base + ins.dst as usize] = ctor_val;
@@ -2808,32 +3454,7 @@ impl Vm {
                     let func = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = target.as_obj_id() {
-                        self.note_proto_mutation(oid);
-                        // Record home object on method closure so `super.method()` resolves `proto(home_proto)`!
-                        if let Some(fn_oid) = func.as_obj_id() {
-                            let fn_obj = self.heap.objects[fn_oid as usize];
-                            if fn_obj.kind == ObjKind::Closure {
-                                self.heap.closures[fn_obj.extra as usize].home_proto = oid;
-                            }
-                        }
-                        match ins.flags {
-                            0 => {
-                                self.heap.set_own_prop(oid, atom, func);
-                            }
-                            1 => {
-                                let acc = self.heap.accessors.entry((oid, atom)).or_insert(
-                                    crate::heap::Accessor { getter: None, setter: None },
-                                );
-                                acc.getter = Some(func);
-                            }
-                            2 => {
-                                let acc = self.heap.accessors.entry((oid, atom)).or_insert(
-                                    crate::heap::Accessor { getter: None, setter: None },
-                                );
-                                acc.setter = Some(func);
-                            }
-                            _ => {}
-                        }
+                        self.define_method_on_obj(oid, atom, None, func, ins.flags);
                     }
                 }
             }
@@ -2841,6 +3462,7 @@ impl Vm {
     }
 
     fn unwind_local(&mut self, err_val: Value) -> Option<usize> {
+        self.pending_finally_ret = None;
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
                 return None;
@@ -2865,6 +3487,913 @@ impl Vm {
             }
         }
         None
+    }
+
+    fn unwind_return(&mut self, ret_val: Value) -> Option<usize> {
+        self.pending_finally_err = None;
+        while let Some(&h) = self.handlers.last() {
+            if h.frame_depth != self.call_depth {
+                return None;
+            }
+            self.handlers.pop();
+            if h.finally_pc != 0xFFFF {
+                self.pending_finally_ret = Some(ret_val);
+                return Some(h.finally_pc as usize);
+            }
+        }
+        None
+    }
+
+    fn init_closure_proto(&mut self, obj_id: u32, target_chunk: usize) {
+        let (is_generator, is_async, is_arrow, is_method, fn_length, param_count) = {
+            let ch = &self.program.chunks[target_chunk];
+            (
+                ch.is_generator,
+                ch.is_async,
+                ch.is_arrow,
+                ch.is_method,
+                ch.fn_length,
+                ch.param_count,
+            )
+        };
+        if is_generator {
+            let (fn_proto, gen_root_shape) = if is_async {
+                (
+                    self.heap.async_generator_fn_proto,
+                    self.heap.async_generator_root_shape,
+                )
+            } else {
+                (self.heap.generator_fn_proto, self.heap.generator_root_shape)
+            };
+            if fn_proto != INVALID_OBJ {
+                self.heap.set_proto(obj_id, fn_proto);
+            }
+            let shape = if gen_root_shape != 0 {
+                gen_root_shape
+            } else {
+                self.heap.plain_root_shape
+            };
+            let proto = self.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+            self.heap.mark_as_proto(proto);
+            self.heap
+                .set_own_prop(obj_id, atoms::PROTOTYPE, Value::from_obj_id(proto));
+            builtins::set_prop_attrs(self, obj_id, atoms::PROTOTYPE, true, false, false);
+        } else if !is_arrow && !is_async && !is_method {
+            let proto = self.heap.alloc_plain_obj();
+            self.heap.mark_as_proto(proto);
+            self.heap
+                .set_own_prop(proto, atoms::CONSTRUCTOR, Value::from_obj_id(obj_id));
+            self.heap
+                .set_own_prop(obj_id, atoms::PROTOTYPE, Value::from_obj_id(proto));
+        }
+        if fn_length != param_count {
+            self.heap
+                .set_own_prop(obj_id, atoms::LENGTH, Value::from_int(fn_length as i32));
+            builtins::set_prop_attrs(self, obj_id, atoms::LENGTH, false, false, true);
+        }
+    }
+
+    fn await_value(&mut self, val: Value) -> Result<Value, Value> {
+        self.drain_microtasks();
+        let Some(oid) = val.as_obj_id() else {
+            return Ok(val);
+        };
+        if self.heap.objects[oid as usize].kind == ObjKind::Promise {
+            let pd = self.heap.promises[self.heap.objects[oid as usize].extra as usize].clone();
+            return match pd.state {
+                PromiseState::Fulfilled => Ok(pd.result),
+                PromiseState::Rejected => Err(pd.result),
+                PromiseState::Pending => Ok(Value::UNDEFINED),
+            };
+        }
+        // Check custom thenable (`val.then`)
+        let then_val = self.get_prop_atom_val(val, atoms::THEN)?;
+        let is_callable = then_val.as_obj_id().is_some_and(|toid| {
+            matches!(
+                self.heap.objects[toid as usize].kind,
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+            )
+        });
+        if !is_callable {
+            return Ok(val);
+        }
+        let (p_oid, pid) = self.alloc_pending_promise();
+        let res_nf = self
+            .heap
+            .alloc_native_fn(atoms::RESOLVE, internal_promise_resolve);
+        let rej_nf = self
+            .heap
+            .alloc_native_fn(atoms::REJECT, internal_promise_reject);
+        let res_bf = self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: res_nf,
+            bound_this: Value::from_int(pid as i32),
+            bound_args: Vec::new(),
+        });
+        let rej_bf = self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: rej_nf,
+            bound_this: Value::from_int(pid as i32),
+            bound_args: Vec::new(),
+        });
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(Value::from_obj_id(p_oid));
+        self.temp_roots.push(Value::from_obj_id(res_bf));
+        self.temp_roots.push(Value::from_obj_id(rej_bf));
+        let call_res = self.call_value(
+            then_val,
+            val,
+            &[Value::from_obj_id(res_bf), Value::from_obj_id(rej_bf)],
+        );
+        self.drain_microtasks();
+        self.temp_roots.truncate(root_mark);
+        if let Err(e) = call_res {
+            if self.heap.promises[pid as usize].state == PromiseState::Pending {
+                return Err(e);
+            }
+        }
+        let pd = self.heap.promises[pid as usize].clone();
+        match pd.state {
+            PromiseState::Fulfilled => {
+                if pd.result.bits() != val.bits() && pd.result.is_obj() {
+                    let r_oid = pd.result.as_obj_id().unwrap();
+                    if self.heap.objects[r_oid as usize].kind == ObjKind::Promise {
+                        return self.await_value(pd.result);
+                    }
+                }
+                Ok(pd.result)
+            }
+            PromiseState::Rejected => Err(pd.result),
+            PromiseState::Pending => Ok(Value::UNDEFINED),
+        }
+    }
+
+    /// ECMA-262 §7.4.1 `GetIterator(obj, async)`: checks `[Symbol.asyncIterator]` first,
+    /// falling back to `[Symbol.iterator]` (returning `(iter, is_sync_fallback)`).
+    fn async_iter_init(&mut self, iterable: Value) -> Result<(Value, bool), Value> {
+        if iterable.is_nullish() {
+            return Err(self.throw_type_error("Value is not async iterable"));
+        }
+        if let Some(sym_id) = self.well_known_symbol_id("asyncIterator") {
+            let sym_atom = self.symbol_key_atom(sym_id);
+            if let Some(method) = self.get_method_val(iterable, sym_atom)? {
+                let iter = self.call_value(method, iterable, &[])?;
+                if !iter.is_obj() {
+                    return Err(self.throw_type_error(
+                        "Result of the Symbol.asyncIterator method is not an object",
+                    ));
+                }
+                return Ok((iter, false));
+            }
+        }
+        let sync_iter = self.iter_init(iterable)?;
+        Ok((sync_iter, true))
+    }
+
+    fn async_iter_next(&mut self, iter_val: Value) -> Result<(Value, bool), Value> {
+        let next_fn = self.get_prop_atom_val(iter_val, atoms::NEXT)?;
+        let raw_res = self.call_value(next_fn, iter_val, &[])?;
+        let res = self.await_value(raw_res)?;
+        if !res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(res);
+        let done_res = self.get_prop_atom_val(res, atoms::DONE);
+        let done_val = match done_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.temp_roots.truncate(root_mark);
+                return Err(e);
+            }
+        };
+        if self.is_truthy(done_val) {
+            self.temp_roots.truncate(root_mark);
+            return Ok((Value::UNDEFINED, true));
+        }
+        let val_res = self.get_prop_atom_val(res, atoms::VALUE);
+        self.temp_roots.truncate(root_mark);
+        let raw_val = val_res?;
+        let val = self.await_value(raw_val)?;
+        Ok((val, false))
+    }
+
+    fn async_iterator_close(&mut self, iter_val: Value, is_abrupt: bool) -> Result<(), Value> {
+        if !iter_val.is_obj() {
+            return Ok(());
+        }
+        let ret_atom = self.interner.intern("return");
+        if is_abrupt {
+            if let Ok(func) = self.get_prop_atom_val(iter_val, ret_atom) {
+                if !func.is_nullish() {
+                    if let Ok(raw) = self.call_value(func, iter_val, &[]) {
+                        let _ = self.await_value(raw);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Some(ret_fn) = self.get_method_val(iter_val, ret_atom)? else {
+            return Ok(());
+        };
+        let raw = self.call_value(ret_fn, iter_val, &[])?;
+        let res = self.await_value(raw)?;
+        if !res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        Ok(())
+    }
+
+    fn step_async_yield_star(
+        &mut self,
+        inner_iter: Value,
+        next_method: Value,
+        sync_wrap: bool,
+        resume: GenResume,
+    ) -> Result<YieldStarStep, Value> {
+        let (raw_res, is_return) = match resume {
+            GenResume::Next(sent) => {
+                let res = self.call_value(next_method, inner_iter, &[sent])?;
+                (res, false)
+            }
+            GenResume::Throw(err) => {
+                let throw_atom = self.interner.intern("throw");
+                if let Some(throw_fn) = self.get_method_val(inner_iter, throw_atom)? {
+                    let res = self.call_value(throw_fn, inner_iter, &[err])?;
+                    (res, false)
+                } else {
+                    self.async_iterator_close(inner_iter, false)?;
+                    return Err(
+                        self.throw_type_error("The iterator does not provide a 'throw' method")
+                    );
+                }
+            }
+            GenResume::Return(val) => {
+                let ret_atom = self.interner.intern("return");
+                if let Some(ret_fn) = self.get_method_val(inner_iter, ret_atom)? {
+                    let res = self.call_value(ret_fn, inner_iter, &[val])?;
+                    (res, true)
+                } else {
+                    let awaited = self.await_value(val)?;
+                    return Ok(YieldStarStep::Return(awaited));
+                }
+            }
+        };
+        let inner_res = self.await_value(raw_res)?;
+        if !inner_res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(inner_res);
+        let done_res = self.get_prop_atom_val(inner_res, atoms::DONE);
+        let done_val = match done_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.temp_roots.truncate(root_mark);
+                return Err(e);
+            }
+        };
+        let done = self.is_truthy(done_val);
+        let val_res = self.get_prop_atom_val(inner_res, atoms::VALUE);
+        self.temp_roots.truncate(root_mark);
+        let mut v = val_res?;
+        if sync_wrap {
+            v = self.await_value(v)?;
+        }
+        if done {
+            return Ok(if is_return {
+                YieldStarStep::Return(v)
+            } else {
+                YieldStarStep::Done(v)
+            });
+        }
+        if !sync_wrap {
+            v = self.await_value(v)?;
+        }
+        Ok(YieldStarStep::Yield(v))
+    }
+
+    #[inline]
+    fn make_iter_result(&mut self, value: Value, done: bool) -> Value {
+        let oid = self.heap.alloc_plain_obj();
+        self.heap.set_own_prop(oid, atoms::VALUE, value);
+        self.heap
+            .set_own_prop(oid, atoms::DONE, Value::from_bool(done));
+        Value::from_obj_id(oid)
+    }
+
+    fn get_prop_atom_val(&mut self, obj_val: Value, atom: Atom) -> Result<Value, Value> {
+        if let Some(oid) = obj_val.as_obj_id() {
+            if let Some(acc) = self.find_accessor(oid, atom) {
+                if let Some(getter) = acc.getter {
+                    return self.call_value(getter, obj_val, &[]);
+                }
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some((v, _, _)) = self.heap.get_prop_chain(oid, atom) {
+                return Ok(v);
+            }
+            return Ok(Value::UNDEFINED);
+        }
+        self.get_prim_prop(obj_val, atom)
+    }
+
+    fn get_method_val(&mut self, obj_val: Value, atom: Atom) -> Result<Option<Value>, Value> {
+        let func = self.get_prop_atom_val(obj_val, atom)?;
+        if func.is_nullish() {
+            return Ok(None);
+        }
+        let is_callable = func.as_obj_id().is_some_and(|oid| {
+            matches!(
+                self.heap.objects[oid as usize].kind,
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+            )
+        });
+        if !is_callable {
+            return Err(self.throw_type_error("Property is not a function"));
+        }
+        Ok(Some(func))
+    }
+
+    fn iterator_close(&mut self, iter_val: Value, is_abrupt: bool) -> Result<(), Value> {
+        if !iter_val.is_obj() {
+            return Ok(());
+        }
+        let ret_atom = self.interner.intern("return");
+        if is_abrupt {
+            if let Ok(func) = self.get_prop_atom_val(iter_val, ret_atom) {
+                if !func.is_nullish() {
+                    let _ = self.call_value(func, iter_val, &[]);
+                }
+            }
+            return Ok(());
+        }
+        let Some(ret_fn) = self.get_method_val(iter_val, ret_atom)? else {
+            return Ok(());
+        };
+        let res = self.call_value(ret_fn, iter_val, &[])?;
+        if !res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        Ok(())
+    }
+
+    fn step_yield_star(
+        &mut self,
+        inner_iter: Value,
+        resume: GenResume,
+    ) -> Result<YieldStarStep, Value> {
+        let (inner_res, is_return) = match resume {
+            GenResume::Next(sent) => {
+                let next_fn = self.get_prop_atom_val(inner_iter, atoms::NEXT)?;
+                let res = self.call_value(next_fn, inner_iter, &[sent])?;
+                (res, false)
+            }
+            GenResume::Throw(err) => {
+                let throw_atom = self.interner.intern("throw");
+                if let Some(throw_fn) = self.get_method_val(inner_iter, throw_atom)? {
+                    let res = self.call_value(throw_fn, inner_iter, &[err])?;
+                    (res, false)
+                } else {
+                    self.iterator_close(inner_iter, false)?;
+                    return Err(
+                        self.throw_type_error("The iterator does not provide a 'throw' method")
+                    );
+                }
+            }
+            GenResume::Return(val) => {
+                let ret_atom = self.interner.intern("return");
+                if let Some(ret_fn) = self.get_method_val(inner_iter, ret_atom)? {
+                    let res = self.call_value(ret_fn, inner_iter, &[val])?;
+                    (res, true)
+                } else {
+                    return Ok(YieldStarStep::Return(val));
+                }
+            }
+        };
+        if !inner_res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(inner_res);
+        let done_res = self.get_prop_atom_val(inner_res, atoms::DONE);
+        let done_val = match done_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.temp_roots.truncate(root_mark);
+                return Err(e);
+            }
+        };
+        if self.is_truthy(done_val) {
+            let val_res = self.get_prop_atom_val(inner_res, atoms::VALUE);
+            self.temp_roots.truncate(root_mark);
+            let v = val_res?;
+            return Ok(if is_return {
+                YieldStarStep::Return(v)
+            } else {
+                YieldStarStep::Done(v)
+            });
+        }
+        self.temp_roots.truncate(root_mark);
+        Ok(YieldStarStep::Yield(inner_res))
+    }
+
+    fn snapshot_open_upvalues(&mut self, base: usize, out: &mut Vec<(usize, u32)>) {
+        let regs = &self.regs;
+        let upvalues = &mut self.heap.upvalues;
+        self.open_upvalues.retain(|&(slot, uv_id)| {
+            if slot >= base {
+                upvalues[uv_id as usize] = UpvalueState::Closed(regs[slot]);
+                let rel = slot - base;
+                if !out.iter().any(|&(_, id)| id == uv_id) {
+                    out.push((rel, uv_id));
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn restore_open_upvalues(&mut self, base: usize, saved: &[(usize, u32)]) {
+        for &(rel, uv_id) in saved {
+            let slot = base + rel;
+            if let UpvalueState::Closed(v) = self.heap.upvalues[uv_id as usize] {
+                self.regs[slot] = v;
+            }
+            self.heap.upvalues[uv_id as usize] = UpvalueState::Open(slot);
+            self.open_upvalues.push((slot, uv_id));
+        }
+    }
+
+    fn snapshot_frame_handlers(&mut self, depth: usize) -> Vec<(u16, u16, u16)> {
+        let mut split = self.handlers.len();
+        while split > 0 && self.handlers[split - 1].frame_depth == depth {
+            split -= 1;
+        }
+        self.handlers
+            .drain(split..)
+            .map(|h| (h.err_reg, h.catch_pc, h.finally_pc))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_generator_suspension(
+        &mut self,
+        gen_oid: u32,
+        base: usize,
+        frame_regs: usize,
+        next_pc: usize,
+        yield_dst: u16,
+        cached_arguments: Option<u32>,
+        yield_star_iter: Option<Value>,
+        yield_star_next: Option<Value>,
+        yield_star_async: bool,
+        yield_star_sync_wrap: bool,
+    ) {
+        let gid = self.heap.objects[gen_oid as usize].extra as usize;
+        let saved_regs = self.regs[base..base + frame_regs].to_vec();
+        let saved_handlers = self.snapshot_frame_handlers(self.call_depth);
+        let mut saved_upvalues = Vec::new();
+        self.snapshot_open_upvalues(base, &mut saved_upvalues);
+        let p_err = self.pending_finally_err.take();
+        let p_ret = self.pending_finally_ret.take();
+        let g = &mut self.heap.generators[gid];
+        g.pc = next_pc;
+        g.yield_dst = yield_dst;
+        g.saved_regs = saved_regs;
+        g.saved_handlers = saved_handlers;
+        g.saved_upvalues = saved_upvalues;
+        if cached_arguments.is_some() {
+            g.args_obj = cached_arguments;
+        }
+        g.yield_star_iter = yield_star_iter;
+        g.yield_star_next = yield_star_next;
+        g.yield_star_async = yield_star_async;
+        g.yield_star_sync_wrap = yield_star_sync_wrap;
+        g.pending_finally_err = p_err;
+        g.pending_finally_ret = p_ret;
+        g.state = GeneratorState::SuspendedYield;
+    }
+
+    fn resume_generator(
+        &mut self,
+        this_gen: Value,
+        mut resume: GenResume,
+        expect_async: bool,
+    ) -> Result<Value, Value> {
+        let Some(gen_oid) = this_gen.as_obj_id() else {
+            return Err(self.throw_type_error("Method called on incompatible receiver"));
+        };
+        let obj = self.heap.objects[gen_oid as usize];
+        if obj.kind != ObjKind::Generator || obj.extra == NO_EXTRA {
+            return Err(self.throw_type_error("Method called on incompatible receiver"));
+        }
+        let gid = obj.extra as usize;
+        if self.heap.generators[gid].is_async != expect_async {
+            return Err(self.throw_type_error("Method called on incompatible receiver"));
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+
+        let state = self.heap.generators[gid].state;
+        match state {
+            GeneratorState::Executing => {
+                return Err(self.throw_type_error("Generator is already running"));
+            }
+            GeneratorState::Completed => {
+                return match resume {
+                    GenResume::Next(_) => Ok(self.make_iter_result(Value::UNDEFINED, true)),
+                    GenResume::Return(v) => {
+                        let v = if expect_async { self.await_value(v)? } else { v };
+                        Ok(self.make_iter_result(v, true))
+                    }
+                    GenResume::Throw(e) => Err(e),
+                };
+            }
+            GeneratorState::SuspendedStart => match resume {
+                GenResume::Return(v) => {
+                    self.heap.generators[gid].clear_state();
+                    let v = if expect_async { self.await_value(v)? } else { v };
+                    return Ok(self.make_iter_result(v, true));
+                }
+                GenResume::Throw(e) => {
+                    self.heap.generators[gid].clear_state();
+                    return Err(e);
+                }
+                GenResume::Next(_) => {}
+            },
+            GeneratorState::SuspendedYield => {}
+        }
+
+        // Transition to Executing and take saved frame state without cloning vectors
+        let (
+            closure_obj,
+            chunk_idx,
+            this_val,
+            mut start_pc,
+            yield_dst,
+            saved_regs,
+            saved_handlers,
+            saved_upvalues,
+            args_obj,
+            saved_args,
+            yield_star_iter,
+            yield_star_next,
+            yield_star_async,
+            yield_star_sync_wrap,
+            gen_p_err,
+            gen_p_ret,
+        ) = {
+            let g = &mut self.heap.generators[gid];
+            g.state = GeneratorState::Executing;
+            (
+                g.closure_obj,
+                g.chunk_idx as usize,
+                g.this_val,
+                g.pc,
+                g.yield_dst,
+                std::mem::take(&mut g.saved_regs),
+                std::mem::take(&mut g.saved_handlers),
+                std::mem::take(&mut g.saved_upvalues),
+                g.args_obj,
+                g.saved_args.clone(),
+                g.yield_star_iter.take(),
+                g.yield_star_next.take(),
+                g.yield_star_async,
+                g.yield_star_sync_wrap,
+                g.pending_finally_err.take(),
+                g.pending_finally_ret.take(),
+            )
+        };
+
+        self.call_depth += 1;
+        let base = self.reg_top;
+        let frame_regs = saved_regs.len();
+        let needed = base + frame_regs + 4;
+        if needed > self.regs.len() {
+            self.regs.resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
+        }
+        let prev_top = self.reg_top;
+        self.reg_top = base + frame_regs;
+        self.regs[base..base + frame_regs].copy_from_slice(&saved_regs);
+        self.restore_open_upvalues(base, &saved_upvalues);
+
+        let prev_p_err = self.pending_finally_err.take();
+        let prev_p_ret = self.pending_finally_ret.take();
+        self.pending_finally_err = gen_p_err;
+        self.pending_finally_ret = gen_p_ret;
+
+        let handler_mark = self.handlers.len();
+        for (err_reg, catch_pc, finally_pc) in saved_handlers {
+            self.handlers.push(ExceptionHandler {
+                frame_depth: self.call_depth,
+                base,
+                err_reg,
+                catch_pc,
+                finally_pc,
+            });
+        }
+
+        self.active_frames.push((closure_obj, this_val));
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(this_gen);
+        if let Some(aoid) = args_obj {
+            self.temp_roots.push(Value::from_obj_id(aoid));
+        }
+        self.temp_roots.extend_from_slice(&saved_args);
+        if let Some(ys_iter) = yield_star_iter {
+            self.temp_roots.push(ys_iter);
+        }
+        if let Some(ys_next) = yield_star_next {
+            self.temp_roots.push(ys_next);
+        }
+        match resume {
+            GenResume::Next(v) | GenResume::Return(v) | GenResume::Throw(v) => {
+                self.temp_roots.push(v);
+            }
+        }
+
+        let mut early_outcome: Option<Result<ExecOutcome, Value>> = None;
+
+        if let Some(inner_iter) = yield_star_iter {
+            let step = if yield_star_async {
+                let nm = yield_star_next.unwrap_or(Value::UNDEFINED);
+                self.step_async_yield_star(inner_iter, nm, yield_star_sync_wrap, resume)
+            } else {
+                self.step_yield_star(inner_iter, resume)
+            };
+            match step {
+                Ok(YieldStarStep::Yield(val_or_res)) => {
+                    let out_res = if yield_star_async {
+                        self.make_iter_result(val_or_res, false)
+                    } else {
+                        val_or_res
+                    };
+                    self.save_generator_suspension(
+                        gen_oid,
+                        base,
+                        frame_regs,
+                        start_pc,
+                        yield_dst,
+                        args_obj,
+                        Some(inner_iter),
+                        yield_star_next,
+                        yield_star_async,
+                        yield_star_sync_wrap,
+                    );
+                    early_outcome = Some(Ok(ExecOutcome::Yielded(out_res)));
+                }
+                Ok(YieldStarStep::Done(val)) => {
+                    self.regs[base + yield_dst as usize] = val;
+                }
+                Ok(YieldStarStep::Return(val)) => {
+                    if let Some(fin_pc) = self.unwind_return(val) {
+                        start_pc = fin_pc;
+                    } else {
+                        early_outcome = Some(Ok(ExecOutcome::Returned(val)));
+                    }
+                }
+                Err(err_val) => {
+                    if let Some(catch_pc) = self.unwind_local(err_val) {
+                        start_pc = catch_pc;
+                    } else {
+                        early_outcome = Some(Err(err_val));
+                    }
+                }
+            }
+        } else if state == GeneratorState::SuspendedYield {
+            if expect_async {
+                if let GenResume::Return(v) = resume {
+                    match self.await_value(v) {
+                        Ok(awaited) => resume = GenResume::Return(awaited),
+                        Err(e) => resume = GenResume::Throw(e),
+                    }
+                }
+            }
+            match resume {
+                GenResume::Next(v) => {
+                    self.regs[base + yield_dst as usize] = v;
+                }
+                GenResume::Throw(err_val) => {
+                    self.pending_finally_err = None;
+                    if let Some(next_pc) = self.unwind_local(err_val) {
+                        start_pc = next_pc;
+                    } else {
+                        early_outcome = Some(Err(err_val));
+                    }
+                }
+                GenResume::Return(ret_val) => {
+                    if let Some(fin_pc) = self.unwind_return(ret_val) {
+                        start_pc = fin_pc;
+                    } else {
+                        early_outcome = Some(Ok(ExecOutcome::Returned(ret_val)));
+                    }
+                }
+            }
+        }
+
+        let outcome = match early_outcome {
+            Some(o) => o,
+            None => self.exec_loop(
+                closure_obj,
+                chunk_idx,
+                base,
+                frame_regs,
+                this_val,
+                &saved_args,
+                start_pc,
+                Some(gen_oid),
+                args_obj,
+            ),
+        };
+
+        self.pending_finally_err = prev_p_err;
+        self.pending_finally_ret = prev_p_ret;
+        self.temp_roots.truncate(root_mark);
+        self.active_frames.pop();
+        self.handlers.truncate(handler_mark);
+
+        match outcome {
+            Ok(ExecOutcome::Yielded(iter_res)) => {
+                // Frame was already snapshotted & open upvalues saved/closed by save_generator_suspension
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                Ok(iter_res)
+            }
+            Ok(ExecOutcome::Returned(ret_val)) => {
+                self.close_upvalues_from(base);
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                self.heap.generators[gid].clear_state();
+                Ok(self.make_iter_result(ret_val, true))
+            }
+            Ok(ExecOutcome::CreatedGen(new_oid)) => {
+                self.close_upvalues_from(base);
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                self.heap.generators[gid].clear_state();
+                Ok(Value::from_obj_id(new_oid))
+            }
+            Err(err_val) => {
+                self.close_upvalues_from(base);
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                self.heap.generators[gid].clear_state();
+                Err(err_val)
+            }
+        }
+    }
+
+    fn set_method_fn_name(&mut self, fn_oid: u32, key_display: &str, kind: u8) {
+        let prefix = match kind {
+            1 => "get ",
+            2 => "set ",
+            _ => "",
+        };
+        let full = format!("{prefix}{key_display}");
+        let sid = self.heap.alloc_string(full);
+        self.heap
+            .set_own_prop(fn_oid, atoms::NAME, Value::from_str_id(sid));
+        builtins::set_prop_attrs(self, fn_oid, atoms::NAME, false, false, true);
+    }
+
+    fn define_method_on_obj(
+        &mut self,
+        oid: u32,
+        atom: Atom,
+        sym_display: Option<&str>,
+        func: Value,
+        flags: u8,
+    ) {
+        let kind = flags & 3;
+        let non_enum = (flags & 4) != 0;
+        self.note_proto_mutation(oid);
+        if let Some(fn_oid) = func.as_obj_id() {
+            let fn_obj = self.heap.objects[fn_oid as usize];
+            if fn_obj.kind == ObjKind::Closure {
+                self.heap.closures[fn_obj.extra as usize].home_proto = oid;
+                let key_display = if let Some(d) = sym_display {
+                    d.to_owned()
+                } else {
+                    let raw = self.interner.resolve(atom);
+                    if let Some(rest) = raw.strip_prefix("__kodra_priv_") {
+                        if let Some(pos) = rest.find('_') {
+                            format!("#{}", &rest[pos + 1..])
+                        } else {
+                            raw.to_owned()
+                        }
+                    } else {
+                        raw.to_owned()
+                    }
+                };
+                self.set_method_fn_name(fn_oid, &key_display, kind);
+            }
+        }
+        match kind {
+            0 => {
+                self.heap.accessors.remove(&(oid, atom));
+                self.heap.set_own_prop(oid, atom, func);
+                if non_enum {
+                    builtins::set_prop_attrs(self, oid, atom, true, false, true);
+                } else {
+                    builtins::set_prop_attrs(self, oid, atom, true, true, true);
+                }
+            }
+            1 => {
+                self.heap.delete_own_prop(oid, atom);
+                let acc = self
+                    .heap
+                    .accessors
+                    .entry((oid, atom))
+                    .or_insert(crate::heap::Accessor {
+                        getter: None,
+                        setter: None,
+                    });
+                acc.getter = Some(func);
+                builtins::set_prop_attrs(self, oid, atom, false, !non_enum, true);
+            }
+            2 => {
+                self.heap.delete_own_prop(oid, atom);
+                let acc = self
+                    .heap
+                    .accessors
+                    .entry((oid, atom))
+                    .or_insert(crate::heap::Accessor {
+                        getter: None,
+                        setter: None,
+                    });
+                acc.setter = Some(func);
+                builtins::set_prop_attrs(self, oid, atom, false, !non_enum, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn to_prop_key_for_method(&mut self, key: Value) -> Result<(Atom, Option<String>), Value> {
+        let mut prim = key;
+        if prim.is_obj() {
+            if let Some(tp_id) = self.well_known_symbol_id("toPrimitive") {
+                let tp_atom = self.symbol_key_atom(tp_id);
+                if let Some(tp_fn) = self.get_method_val(prim, tp_atom)? {
+                    let hint = Value::from_str_id(self.heap.alloc_str("string"));
+                    let res = self.call_value(tp_fn, prim, &[hint])?;
+                    if res.is_obj() {
+                        return Err(self.throw_type_error("Cannot convert object to primitive value"));
+                    }
+                    prim = res;
+                }
+            }
+            if prim.is_obj() {
+                if let Some(ts_fn) = self.get_method_val(prim, atoms::TO_STRING)? {
+                    let res = self.call_value(ts_fn, prim, &[])?;
+                    if !res.is_obj() {
+                        prim = res;
+                    }
+                }
+            }
+            if prim.is_obj() {
+                if let Some(vo_fn) = self.get_method_val(prim, atoms::VALUE_OF)? {
+                    let res = self.call_value(vo_fn, prim, &[])?;
+                    if !res.is_obj() {
+                        prim = res;
+                    }
+                }
+            }
+            if prim.is_obj() {
+                return Err(self.throw_type_error("Cannot convert object to primitive value"));
+            }
+        }
+        if let Some(sym_id) = prim.as_sym_id() {
+            let atom = self.symbol_key_atom(sym_id);
+            let display = match self
+                .heap
+                .symbols
+                .get(sym_id as usize)
+                .and_then(|d| d.as_deref())
+            {
+                Some(d) => format!("[{d}]"),
+                None => String::new(),
+            };
+            return Ok((atom, Some(display)));
+        }
+        let s = self.val_to_rust_string(prim);
+        let atom = self.interner.intern(&s);
+        Ok((atom, None))
+    }
+
+    fn define_computed_method(
+        &mut self,
+        obj_val: Value,
+        key_val: Value,
+        val: Value,
+        flags: u8,
+    ) -> Result<(), Value> {
+        let Some(oid) = obj_val.as_obj_id() else {
+            return Err(self.throw_type_error("Cannot define property on non-object"));
+        };
+        let (atom, sym_display) = self.to_prop_key_for_method(key_val)?;
+        self.define_method_on_obj(oid, atom, sym_display.as_deref(), val, flags);
+        Ok(())
     }
 
     fn eval_instanceof(&mut self, lhs: Value, rhs: Value) -> Result<bool, Value> {
@@ -3787,7 +5316,7 @@ pub mod jit_helpers {
                 Ok(x)
             } else if o.kind == ObjKind::Closure {
                 let cidx = vm.heap.closures[o.extra as usize].chunk_idx as usize;
-                Ok(Value::from_int(vm.program.chunks[cidx].param_count as i32))
+                Ok(Value::from_int(vm.program.chunks[cidx].fn_length as i32))
             } else {
                 Ok(Value::UNDEFINED)
             }
@@ -3927,11 +5456,7 @@ pub mod jit_helpers {
     pub extern "C" fn jit_create_closure(vm: *mut Vm, target_chunk: u32) -> u64 {
         let vm = unsafe { &mut *vm };
         let oid = vm.heap.alloc_closure(target_chunk, Vec::new());
-        if !vm.program.chunks[target_chunk as usize].is_arrow {
-            let proto = vm.heap.alloc_plain_obj();
-            vm.heap.set_own_prop(proto, atoms::CONSTRUCTOR, Value::from_obj_id(oid));
-            vm.heap.set_own_prop(oid, atoms::PROTOTYPE, Value::from_obj_id(proto));
-        }
+        vm.init_closure_proto(oid, target_chunk as usize);
         vm.sync_jit_ptrs();
         Value::from_obj_id(oid).bits()
     }
@@ -3989,6 +5514,169 @@ pub(crate) fn parse_canonical_array_index(s: &str) -> Option<u32> {
         Some(v as u32)
     } else {
         None
+    }
+}
+
+/// Native `%GeneratorPrototype%.next(value)`
+fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let out = vm.resume_generator(this, GenResume::Next(arg), false);
+    if dec {
+        vm.native_depth += 1;
+    }
+    out
+}
+
+/// Native `%GeneratorPrototype%.return(value)`
+fn generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let out = vm.resume_generator(this, GenResume::Return(arg), false);
+    if dec {
+        vm.native_depth += 1;
+    }
+    out
+}
+
+/// Native `%GeneratorPrototype%.throw(exception)`
+fn generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let out = vm.resume_generator(this, GenResume::Throw(arg), false);
+    if dec {
+        vm.native_depth += 1;
+    }
+    out
+}
+
+fn async_iterator_self(_vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(this)
+}
+
+fn internal_promise_resolve(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(pid) = this.as_int() {
+        let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+        vm.settle_promise(pid as u32, PromiseState::Fulfilled, v);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn internal_promise_reject(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(pid) = this.as_int() {
+        let r = args.first().copied().unwrap_or(Value::UNDEFINED);
+        vm.settle_promise(pid as u32, PromiseState::Rejected, r);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Native `%AsyncGeneratorPrototype%.next(value)`
+fn async_generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let res = vm.resume_generator(this, GenResume::Next(arg), true);
+    if dec {
+        vm.native_depth += 1;
+    }
+    Ok(match res {
+        Ok(v) => vm.alloc_resolved_promise(v),
+        Err(e) => vm.alloc_rejected_promise(e),
+    })
+}
+
+/// Native `%AsyncGeneratorPrototype%.return(value)`
+fn async_generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let res = vm.resume_generator(this, GenResume::Return(arg), true);
+    if dec {
+        vm.native_depth += 1;
+    }
+    Ok(match res {
+        Ok(v) => vm.alloc_resolved_promise(v),
+        Err(e) => vm.alloc_rejected_promise(e),
+    })
+}
+
+/// Native `%AsyncGeneratorPrototype%.throw(exception)`
+fn async_generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let res = vm.resume_generator(this, GenResume::Throw(arg), true);
+    if dec {
+        vm.native_depth += 1;
+    }
+    Ok(match res {
+        Ok(v) => vm.alloc_resolved_promise(v),
+        Err(e) => vm.alloc_rejected_promise(e),
+    })
+}
+
+/// Native `%AsyncGeneratorFunction%` intrinsic constructor
+fn async_generator_function_ctor(
+    vm: &mut Vm,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let (params, body) = if args.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let last = args.len() - 1;
+        let mut p = String::new();
+        for (i, &a) in args[..last].iter().enumerate() {
+            if i > 0 {
+                p.push(',');
+            }
+            p.push_str(&vm.try_to_string_implicit(a)?);
+        }
+        let b = vm.try_to_string_implicit(args[last])?;
+        (p, b)
+    };
+    let src = format!("(async function* anonymous({params}\n) {{\n{body}\n}})");
+    match vm.eval(&src) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.thrown),
+    }
+}
+
+/// Native `%GeneratorFunction%` intrinsic constructor: `GeneratorFunction(p1, ..., body)`
+fn generator_function_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (params, body) = if args.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let last = args.len() - 1;
+        let mut p = String::new();
+        for (i, &a) in args[..last].iter().enumerate() {
+            if i > 0 {
+                p.push(',');
+            }
+            p.push_str(&vm.try_to_string_implicit(a)?);
+        }
+        let b = vm.try_to_string_implicit(args[last])?;
+        (p, b)
+    };
+    let src = format!("(function* anonymous({params}\n) {{\n{body}\n}})");
+    match vm.eval(&src) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.thrown),
     }
 }
 

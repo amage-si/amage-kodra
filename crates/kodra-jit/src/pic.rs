@@ -4,8 +4,8 @@ use cranelift_frontend::FunctionBuilder;
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Op, PropIc};
 use kodra_vm::{
-    JitFn, ObjKind, Value, Vm, FLAG_GC_FREE, FLAG_IS_PROTO, INLINE_SLOTS, TAG_INT, TAG_OBJ,
-    TAG_PRIM,
+    JitFn, ObjKind, Value, Vm, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
+    FLAG_NON_EXTENSIBLE, INLINE_SLOTS, TAG_INT, TAG_OBJ, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -197,6 +197,7 @@ pub fn extract_upvalue_free_closure_chunk(vm: &Vm, val: Value) -> Option<usize> 
     let ch = vm.program.chunks.get(cidx)?;
     if ch.has_rest_param
         || ch.is_async
+        || ch.is_generator
         || ch.uses_arguments
         || !ch.upvalues.is_empty()
         || ch.code.is_empty()
@@ -295,6 +296,9 @@ pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
         | Op::IterNext
         | Op::Await
         | Op::WrapPromise
+        | Op::Yield
+        | Op::YieldStar
+        | Op::RequireObjectCoercible
         | Op::SetUpvalue => ins.a == reg,
 
         Op::SetGlobal
@@ -329,7 +333,8 @@ pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
         | Op::In
         | Op::Instanceof
         | Op::GetElem
-        | Op::DeleteElem => ins.a == reg || ins.b == reg,
+        | Op::DeleteElem
+        | Op::IterClose => ins.a == reg || ins.b == reg,
 
         Op::LtJumpFalse
         | Op::LteJumpFalse
@@ -411,7 +416,11 @@ pub fn instr_writes_reg(ins: kodra_bytecode::Instr) -> Option<u16> {
         | Op::PopHandler
         | Op::Throw
         | Op::EndFinally
-        | Op::DefineMethod => None,
+        | Op::DefineMethod
+        | Op::IterClose
+        | Op::RequireObjectCoercible
+        | Op::Yield
+        | Op::YieldStar => None,
         Op::IterNext => None, // writes both dst and b; treat conservatively
         _ => Some(ins.dst),
     }
@@ -623,10 +632,12 @@ pub fn emit_store_slot_guarded(
     target_shape_opt: Option<u32>,
     fail_blk: Block,
 ) {
-    // Guard: never mutate a prototype object inline (must bump vm.proto_epoch via slow helper).
+    // Guard: never mutate a prototype, frozen, non-extensible, or descriptor-restricted object inline.
     let flags8 = b.ins().load(types::I8, mem_trusted, obj_addr, 5);
     let flags32 = b.ins().uextend(types::I32, flags8);
-    let proto_bit = b.ins().band_imm_u(flags32, FLAG_IS_PROTO as i64);
+    let restricted_mask =
+        (FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META) as i64;
+    let proto_bit = b.ins().band_imm_u(flags32, restricted_mask);
     let is_proto = b.ins().icmp_imm_s(IntCC::NotEqual, proto_bit, 0);
     let not_proto = b.create_block();
     b.ins().brif(is_proto, fail_blk, &[], not_proto, &[]);

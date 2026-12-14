@@ -1,7 +1,7 @@
 use crate::heap::{
-    ArrayHeader, BoundFnData, ClosureData, ErrorData, Heap, IterData, IterKind, MapData, ObjKind,
-    PromiseData, PromiseState, RegExpData, SetData, UpvalueState, FLAG_GC_FREE, FLAG_GC_MARK,
-    INLINE_SLOTS, NO_EXTRA, NO_OVERFLOW,
+    ArrayHeader, BoundFnData, ClosureData, ErrorData, GeneratorData, Heap, IterData, IterKind,
+    MapData, ObjKind, PromiseData, PromiseState, RegExpData, SetData, UpvalueState, FLAG_GC_FREE,
+    FLAG_GC_MARK, INLINE_SLOTS, NO_EXTRA, NO_OVERFLOW,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
@@ -98,6 +98,7 @@ struct MarkState {
     marked_errors: BitSet,
     marked_promises: BitSet,
     marked_iters: BitSet,
+    marked_generators: BitSet,
 }
 
 impl MarkState {
@@ -119,6 +120,7 @@ impl MarkState {
             marked_errors: BitSet::new(heap.errors.len()),
             marked_promises: BitSet::new(heap.promises.len()),
             marked_iters: BitSet::new(heap.iters.len()),
+            marked_generators: BitSet::new(heap.generators.len()),
         }
     }
 
@@ -268,6 +270,54 @@ impl MarkState {
         }
     }
 
+    #[inline]
+    fn mark_generator(&mut self, heap: &mut Heap, gid: u32) {
+        let idx = gid as usize;
+        if self.marked_generators.test_and_set(idx) {
+            let closure_obj = heap.generators[idx].closure_obj;
+            let this_val = heap.generators[idx].this_val;
+            let args_obj = heap.generators[idx].args_obj;
+            let yield_star_iter = heap.generators[idx].yield_star_iter;
+            let yield_star_next = heap.generators[idx].yield_star_next;
+            let pending_finally_err = heap.generators[idx].pending_finally_err;
+            let pending_finally_ret = heap.generators[idx].pending_finally_ret;
+            if closure_obj != INVALID_OBJ {
+                self.mark_obj(heap, closure_obj);
+            }
+            self.mark_value(heap, this_val);
+            if let Some(aoid) = args_obj {
+                self.mark_obj(heap, aoid);
+            }
+            if let Some(v) = yield_star_iter {
+                self.mark_value(heap, v);
+            }
+            if let Some(v) = yield_star_next {
+                self.mark_value(heap, v);
+            }
+            if let Some(v) = pending_finally_err {
+                self.mark_value(heap, v);
+            }
+            if let Some(v) = pending_finally_ret {
+                self.mark_value(heap, v);
+            }
+            let reg_len = heap.generators[idx].saved_regs.len();
+            for i in 0..reg_len {
+                let v = heap.generators[idx].saved_regs[i];
+                self.mark_value(heap, v);
+            }
+            let arg_len = heap.generators[idx].saved_args.len();
+            for i in 0..arg_len {
+                let v = heap.generators[idx].saved_args[i];
+                self.mark_value(heap, v);
+            }
+            let uv_len = heap.generators[idx].saved_upvalues.len();
+            for i in 0..uv_len {
+                let uv_id = heap.generators[idx].saved_upvalues[i].1;
+                self.mark_upvalue(heap, uv_id);
+            }
+        }
+    }
+
     fn trace_object(&mut self, heap: &mut Heap, oid: u32) {
         let obj = heap.objects[oid as usize];
 
@@ -310,6 +360,7 @@ impl MarkState {
                 ObjKind::Error => self.marked_errors.set(extra as usize),
                 ObjKind::Promise => self.mark_promise(extra),
                 ObjKind::Iterator => self.mark_iter(heap, extra),
+                ObjKind::Generator => self.mark_generator(heap, extra),
             }
         }
     }
@@ -388,6 +439,11 @@ impl Vm {
             self.heap.eval_error_proto,
             self.heap.promise_proto,
             self.heap.iterator_proto,
+            self.heap.async_iterator_proto,
+            self.heap.generator_proto,
+            self.heap.generator_fn_proto,
+            self.heap.async_generator_proto,
+            self.heap.async_generator_fn_proto,
             self.heap.boolean_proto,
             self.heap.symbol_proto,
             self.global_obj,
@@ -435,8 +491,11 @@ impl Vm {
             }
         }
 
-        // Pending exception / finally error
+        // Pending exception / finally error / finally return
         if let Some(v) = self.pending_finally_err {
+            ms.mark_value(&mut self.heap, v);
+        }
+        if let Some(v) = self.pending_finally_ret {
             ms.mark_value(&mut self.heap, v);
         }
         if self.pending_exception_bits != 0 {
@@ -726,6 +785,16 @@ impl Vm {
                     index: 0,
                 };
                 self.heap.free_iters.push(i as u32);
+            }
+        }
+
+        // 3p. Generators
+        let n = self.heap.generators.len();
+        let was_free = build_was_free(&self.heap.free_generators, n);
+        for i in 0..n {
+            if !ms.marked_generators.get(i) && !was_free.get(i) {
+                self.heap.generators[i] = GeneratorData::empty_completed();
+                self.heap.free_generators.push(i as u32);
             }
         }
 
