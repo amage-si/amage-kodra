@@ -369,6 +369,8 @@ fn box_primitive_obj(vm: &mut Vm, v: Value) -> Result<Value, Value> {
         vm.heap.string_proto
     } else if v.is_sym() {
         vm.heap.symbol_proto
+    } else if v.is_bigint() {
+        vm.heap.bigint_proto
     } else {
         vm.heap.object_proto
     };
@@ -6591,12 +6593,30 @@ fn arr_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
         if k < 0.0 {
             return Ok(Value::from_int(-1));
         }
-        let arr = &vm.heap.arrays[aid];
-        for i in (0..=(k as usize)).rev() {
-            let e = arr[i];
-            if e != Value::EMPTY && vm.strict_eq(e, needle) {
-                return Ok(Value::from_int(i as i32));
+        let ku = k as usize;
+        if ku < vm.heap.arrays[aid].len() {
+            let arr = &vm.heap.arrays[aid];
+            for i in (0..=ku).rev() {
+                let e = arr[i];
+                if e != Value::EMPTY && vm.strict_eq(e, needle) {
+                    return Ok(Value::from_int(i as i32));
+                }
             }
+            return Ok(Value::from_int(-1));
+        }
+        // Array shrank during `fromIndex` coercion: fall back to ES spec prototype-aware `HasProperty`!
+        let mut idx = k as u64;
+        loop {
+            if has_array_like_elem(vm, this, idx)? {
+                let e = get_array_like_elem(vm, this, idx)?;
+                if vm.strict_eq(e, needle) {
+                    return Ok(Value::from_number(idx as f64));
+                }
+            }
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
         }
         return Ok(Value::from_int(-1));
     }
@@ -9262,7 +9282,14 @@ fn unwrap_bool_this(vm: &mut Vm, this: Value, method: &str) -> Result<bool, Valu
 
 fn number_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let n = match args.first().copied() {
-        Some(v) => to_number_checked(vm, v)?,
+        Some(v) => {
+            let prim = to_primitive_hint(vm, v, PrimHint::Number)?;
+            if let Some(bid) = prim.as_bigint_id() {
+                vm.heap.bigints[bid as usize].to_f64()
+            } else {
+                to_number_checked(vm, prim)?
+            }
+        }
         None => 0.0,
     };
     Ok(Value::from_number(n))

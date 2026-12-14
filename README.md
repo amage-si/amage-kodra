@@ -1,10 +1,10 @@
 # amage-kodra
 
-**A from-scratch JavaScript engine written in Rust: 64-bit NaN-boxed arena runtime, mark-sweep arena GC, hidden classes, 4-way polymorphic inline caches, guarded method-inlining Cranelift JIT, resumable sync/async generators, zero-dependency backtracking RegExp engine, and direct JavaScript-to-WebAssembly AOT compilation.**
+**A from-scratch JavaScript engine written in Rust: 64-bit NaN-boxed arena runtime, ephemeron mark-sweep GC, hidden classes, 4-way polymorphic inline caches, guarded method-inlining Cranelift JIT, ES2025/2026 standard library (`TypedArray`/`DataView`, arbitrary-precision `BigInt`, `Proxy`/`Reflect`/`Weak*`, ES Modules, resumable sync/async generators, backtracking `RegExp`), and direct JS-to-WebAssembly AOT compilation with a dynamic Wasmtime 51 host ABI.**
 
 `amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript engine engineered for both native execution and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
 
-**Status:** **v0.2** — beats V8 (Node v24.22.1) on **6 of 6** execution benchmarks plus **9.7× faster cold startup**, passes **111/111** workspace tests (`0.52s`, 0 warnings), and passes **29,627 / 34,273 (`86.44%`)** official **TC39 Test262** core ES2025 conformance tests in **2.50s** (**0 crashes, 0 panics**).
+**Status:** **v0.3** — beats V8 (Node v24.22.1) on **6 of 6** execution benchmarks plus **8.9× faster cold startup**, passes **151/151** workspace tests (`0.58s`, 0 compiler warnings), and passes **34,207 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
 
 ---
 
@@ -14,15 +14,15 @@
 
 | Crate | Role |
 |---|---|
-| `kodra-ast` | Span tracking, pre-interned `Atom(u32)` string table, ES2025 AST (private fields, static blocks, generators, destructuring, classes) |
-| `kodra-lexer` | Byte-scanning JS lexer (Unicode identifier escapes `\u{...}`, hashbang, template literals, `#private` identifiers, numeric separators, BigInt literals, parse-time RegExp validation) |
-| `kodra-parser` | Recursive-descent + Pratt parser with ASI, strict-mode early errors, arrows, classes (`#private`, `static {}`), destructuring, optional chaining, `async`/`await`, sync & async generators |
-| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, closure upvalues, implicit `arguments`, fused compare-and-branch opcodes, 4-way `PropIc`, `Yield`/`YieldStar`/`IterClose`, static object-literal shape sites, disassembler |
-| `kodra-vm` | 8-byte NaN-boxed `Value`, cache-line-aligned 64-byte `JsObject` (6 inline slots + `overflow_headers`), iterative worklist Mark-Sweep Arena GC with O(1) free-list slot reuse, Hidden Classes (`ShapeTable`), 4-way PIC, SWAR-accelerated `JSON.parse`/`JSON.stringify`, zero-dependency backtracking NFA `RegExp` engine (lookaround, named captures, `\p{...}`), resumable sync/async generators, ES2025/2026 standard library |
+| `kodra-ast` | Span tracking, pre-interned `Atom(u32)` string table, full ES2025 AST (ES modules, `import()`, `import.meta`, BigInt literals, `#private` fields, static blocks, generators, destructuring, classes) |
+| `kodra-lexer` | Byte-scanning JS lexer (Unicode identifier escapes `\u{...}`, hashbang, template literals, `#private` identifiers, numeric separators, arbitrary-width BigInt literals, lone-surrogate tracking, parse-time RegExp validation) |
+| `kodra-parser` | Recursive-descent + Pratt parser (`parse` & `parse_module`) with ASI, strict-mode early errors, full `import`/`export`/re-exports/import attributes, `import()`/`import.meta`, arrows, classes (`#private`, `static {}`), destructuring, optional chaining, `async`/`await`, sync & async generators |
+| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, closure upvalues, implicit `arguments`, fused compare-and-branch opcodes, 4-way `PropIc`, `Yield`/`YieldStar`/`IterClose`/`DynamicImport`/`LoadImportMeta`, static object-literal shape sites, disassembler |
+| `kodra-vm` | 8-byte NaN-boxed `Value` (`TAG_INT`..`TAG_BIGINT`), cache-line-aligned 64-byte `JsObject` (6 inline slots + `overflow_headers`), iterative worklist Mark-Sweep Arena GC with O(1) free-list slot reuse & real `WeakMap` ephemeron fixpoint marking, Hidden Classes (`ShapeTable`), 4-way PIC, SWAR `JSON.parse`/`JSON.stringify`, zero-dependency backtracking NFA `RegExp` engine, arbitrary-precision `BigInt` (Knuth Algorithm D), all 12 `TypedArray` views + `ArrayBuffer`/`SharedArrayBuffer`/`DataView` + `TextEncoder`/`TextDecoder`, all 13 `Proxy`/`Reflect` traps + `WeakMap`/`WeakSet`/`WeakRef`, 4-phase live-binding ES Modules loader, resumable sync/async generators |
 | `kodra-jit` | Native x86-64/ARM64 Cranelift JIT (`0.138.1`) with SSA register allocation, unboxed `i32` fast kernels, speculative unboxed `i32`/`f64` loops with interpreter deopt, 4-way PIC + overflow slot loads/stores, `proto_epoch`-guarded 2-level small-method inlining, direct register-passing self-recursion with native stack-overflow guards, and inline dense array indexing |
-| `kodra-wasm-aot` | Direct JS bytecode to WebAssembly (`.wasm`) AOT compiler (`wasm-encoder 0.264.0`) with Cooper-Harvey-Kennedy dominator tree + Ramsey structured relooper (automatic `br_table` fallback for irreducible CFGs), verified in `wasmtime 51.0.1` |
-| `kodra-cli` | `kodra` CLI (`run`, `eval`, `disasm`, `--no-jit`, `--time`) + differential V8 parity test suites |
-| `kodra-test262` | Multi-process worker-pool TC39 Test262 runner (~13,700 tests/s, `$DONE` async support, per-test timeout/panic/signal isolation, JSON diff reports) |
+| `kodra-wasm-aot` | Dual-mode JS-to-WebAssembly (`.wasm`) AOT compiler (`wasm-encoder 0.264.0`) with Cooper-Harvey-Kennedy dominator tree + Ramsey structured relooper: **Standalone** zero-import `.wasm` AND **DynamicHost** 48-import `"kodra"` Wasmtime 51 host ABI for full dynamic JS objects, JSON, and Convex W1 `ctx.db` serverless handlers |
+| `kodra-cli` | `kodra` CLI (`run`, `eval`, `disasm`, `--module`/`--esm`, auto `.mjs`, `--no-jit`, `--time`) + differential V8 parity test suites |
+| `kodra-test262` | Multi-process worker-pool TC39 Test262 runner (~12,500 tests/s, `$DONE` async + ES module + dynamic `import()` support, per-test timeout/panic/signal isolation, JSON diff reports) |
 
 ---
 
@@ -38,80 +38,94 @@ Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `no
 
 | Benchmark | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT | Interp / JIT | Parity |
 |---|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` (50M integer loop) | 207.96 ms | **28.67 ms** | 707.80 ms | **7.25×** | 24.69× | OK |
-| `02_fib_recursive` (`fib(36)`) | 72.47 ms | **38.71 ms** | 1376.20 ms | **1.87×** | 35.55× | OK |
-| `03_sieve_primes` (primes to 200k) | 4.34 ms | **2.54 ms** | 13.17 ms | **1.71×** | 5.19× | OK |
-| `04_resumo_cobranca` (20k × 25 billing records) | 2.82 ms | **1.19 ms** | 17.56 ms | **2.37×** | 14.76× | OK |
-| `05_convex_json_pipeline` (200 × 30 JSON docs) | 5.10 ms | **4.52 ms** | **4.14 ms** | **1.13×** | 0.92× | OK |
-| `06_shapes_polymorphic` (3-shape + virtual calls) | 2.68 ms | **2.30 ms** | 66.41 ms | **1.17×** | 28.87× | OK |
+| `01_sum_loop` (50M integer loop) | 209.87 ms | **28.59 ms** | 750.06 ms | **7.34×** | 26.24× | OK |
+| `02_fib_recursive` (`fib(36)`) | 79.58 ms | **40.59 ms** | 1455.78 ms | **1.96×** | 35.87× | OK |
+| `03_sieve_primes` (primes to 200k) | 5.29 ms | **2.69 ms** | 14.21 ms | **1.97×** | 5.28× | OK |
+| `04_resumo_cobranca` (20k × 25 billing records) | 3.06 ms | **1.34 ms** | 22.40 ms | **2.28×** | 16.72× | OK |
+| `05_convex_json_pipeline` (200 × 30 JSON docs) | 5.26 ms | **4.67 ms** | **4.36 ms** | **1.13×** | 0.93× | OK |
+| `06_shapes_polymorphic` (3-shape + virtual calls) | 2.55 ms | **2.44 ms** | 77.07 ms | **1.05×** | 31.59× | OK |
 
 ### Cold Process Startup (median of 15 runs)
 
 | Workload | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT |
 |---|---:|---:|---:|---:|
-| `eval "1+1"` | 17.99 ms | **1.85 ms** | **1.75 ms** | **9.72×** |
+| `eval "1+1"` | 19.21 ms | **2.15 ms** | **2.01 ms** | **8.93×** |
 
 ### Arena Mark-Sweep GC Stress Benchmarks (`kodra-vm::gc_stress`)
 
-- **2,000,000 objects + nested arrays** (1M 8-field overflow objects + 1M arrays, 100-item live sliding window): completed in **132 ms**, peak arena size bounded at **65,943** slots (30 automatic GC cycles, **1,965,878** objects reclaimed, 100% checksum verified).
-- **200,000 long strings (278 B) + 80,000 unique interned strings**: completed in **176 ms**, peak string arena bounded at **65,591** slots (17 automatic GC cycles, **1,114,073** strings reclaimed, intern table pruned to `< 1,000`).
-- **JIT safepoint discipline**: `jit_depth` & `native_depth` guards guarantee zero GC sweeps while Cranelift CPU registers hold live NaN-boxed `Value`s, and adaptive `max(65_536, live * 2)` thresholds incur **0 GC pauses** on short workloads.
+- **2,000,000 objects + nested arrays** (1M 8-field overflow objects + 1M arrays, 100-item live sliding window): completed in **166 ms**, peak arena size bounded at **65,943** slots (30 automatic GC cycles, **1,965,878** objects reclaimed, 100% checksum verified).
+- **200,000 long strings (278 B) + 80,000 unique interned strings**: completed in **200 ms**, peak string arena bounded at **65,591** slots (17 automatic GC cycles, **1,114,073** strings reclaimed, intern table pruned to `< 1,000`).
+- **Ephemeron Weak GC (`proxy_weak.rs`)**: verifies `WeakMap` ephemeron chains survive while keys are reachable and reclaim dead keys/values/cycles cleanly, `WeakSet` prunes dead keys, `WeakRef.deref()` clears to `undefined`, and `Proxy.revocable` releases target/handler on `revoke()`.
+- **JIT safepoint discipline**: `jit_depth` & `native_depth` guards guarantee zero GC sweeps while Cranelift CPU registers or Wasmtime locals hold live NaN-boxed `Value`s.
 
 ### WebAssembly AOT (`kodra-wasm-aot` inside `wasmtime 51.0.1`)
 
-| Workload | Emitted `.wasm` size | `wasmtime 51.0.1` time |
-|---|---:|---:|
-| `fib(30)` (raw unboxed `i32` ABI) | 95 bytes | 2.17 ms |
-| `fib(30)` (NaN-boxed + auto-`i32` fast path) | 931 bytes | 2.78 ms |
-| `sumLoop(1_000_000)` (exact `f64` overflow promotion) | 776 bytes | 2.88 ms |
-| `gcdSum(100_000)` (100k intra-module calls) | — | 0.91 ms |
-| `xorshiftBench(1_000_000)` | — | 1.30 ms |
+| Workload | Mode | Emitted `.wasm` size | `wasmtime 51.0.1` time | Parity |
+|---|---|---:|---:|:---:|
+| `fib(30)` (raw unboxed `i32` ABI) | Standalone (0 imports) | **103 bytes** | 2.17 ms | OK |
+| `sumLoop(1_000_000)` (exact `f64` overflow) | Standalone (0 imports) | **626 bytes** | 2.69 ms | OK |
+| Convex W1 `handler(ctx, args)` (`ctx.db.get` + `list` + `JSON.stringify`) | DynamicHost (22 imports) | **4,942 bytes** | **2.9–3.4 µs / query** (1k in 2.90 ms) | OK |
+| Convex JSON pipeline (`JSON.parse` + `.map()` + `JSON.stringify`, 1.5k docs) | DynamicHost | **5,803 bytes** | **1.08 ms** | OK |
+| Convex Billing (`makeFaturas(20k)` + `resumoCobranca` × 25 passes) | DynamicHost (14 imports) | **7,359 bytes** | **10.51 ms** (500k reads) | OK (vs V8) |
 
 ---
 
 ## Official TC39 Test262 Conformance (`kodra-test262`)
 
-Evaluated against upstream `tc39/test262` (`34,362` core ES2025 tests discovered; `89` ES-module tests skipped; **`34,273` evaluated**, JIT enabled, `timeout=1500ms`, elapsed **2.50s** at **13,717 tests/s**):
+Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,909` tests total, **`0` skipped**, JIT enabled, `timeout=1500ms`):
 
-- **Passed:** **`29,627 / 34,273` (`86.44%`)** (up from `24.96%` initial v0.1 baseline)
-- **Async (`$DONE`):** **`4,588 / 5,181` (`88.55%`)**
-- **Stability:** **`0` crashes, `0` panics**, `3` timeouts
+- **Overall (31 suites): `34,207 / 38,909` (`87.92%`)** — **`0` crashes, `0` panics**
+  - **Original 18 Core Suites:** **`30,401 / 34,362` (`88.47%`)** in **2.75s** (`12,500 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → **`88.47%`** (v0.3); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
+  - **13 New v0.3 Pillar Suites:** **`3,806 / 4,547` (`83.70%`)** in **0.54s** (`8,453 tests/s`), `0` timeouts, `0` panics, `0` crashes
+
+### Original 18 Core Suites (`30,401 / 34,362` = `88.47%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
 | `language/literals` | 536 | 532 | 4 | **99.25%** |
-| `built-ins/Date` | 610 | 589 | 21 | **96.56%** |
-| `built-ins/Promise` | 732 | 694 | 38 | **94.81%** |
-| `built-ins/Number` | 340 | 315 | 25 | **92.65%** |
-| `built-ins/String` | 1,223 | 1,115 | 108 | **91.17%** |
-| `built-ins/Set` | 383 | 344 | 39 | **89.82%** |
-| `language/statements` | 9,432 | 8,451 | 981 | **89.60%** |
-| `built-ins/Map` | 204 | 182 | 22 | **89.22%** |
-| `built-ins/Object` | 3,411 | 3,023 | 388 | **88.63%** |
-| `built-ins/Math` | 327 | 289 | 38 | **88.38%** |
-| `built-ins/Array` | 3,089 | 2,696 | 393 | **87.28%** |
-| `language/expressions` | 11,171 | 9,607 | 1,564 | **86.00%** |
+| `built-ins/Date` | 610 | 591 | 19 | **96.89%** |
+| `built-ins/Promise` | 732 | 708 | 24 | **96.72%** |
+| `built-ins/Map` | 204 | 197 | 7 | **96.57%** |
+| `built-ins/Set` | 383 | 361 | 22 | **94.26%** |
+| `built-ins/Number` | 340 | 317 | 23 | **93.24%** |
+| `built-ins/String` | 1,223 | 1,126 | 97 | **92.07%** |
+| `built-ins/Object` | 3,411 | 3,097 | 314 | **90.79%** |
+| `language/expressions` | 11,240 | 10,173 | 1,067 | **90.51%** |
+| `language/statements` | 9,452 | 8,497 | 955 | **89.90%** |
+| `built-ins/Math` | 327 | 290 | 37 | **88.69%** |
+| `built-ins/Array` | 3,089 | 2,710 | 379 | **87.73%** |
+| `built-ins/Boolean` | 51 | 44 | 7 | **86.27%** |
 | `language/types` | 113 | 96 | 17 | **84.96%** |
-| `built-ins/Boolean` | 51 | 43 | 8 | **84.31%** |
-| `built-ins/Error` | 93 | 74 | 19 | **79.57%** |
-| `built-ins/JSON` | 166 | 124 | 42 | **74.70%** |
-| `built-ins/Function` | 509 | 339 | 170 | **66.60%** |
-| `built-ins/RegExp` | 1,883 | 1,114 | 766 | **59.16%** |
-| **TOTAL** | **34,273** | **29,627** | **4,643** | **86.44%** |
+| `built-ins/Error` | 93 | 78 | 15 | **83.87%** |
+| `built-ins/JSON` | 166 | 127 | 39 | **76.51%** |
+| `built-ins/Function` | 509 | 342 | 167 | **67.19%** |
+| `built-ins/RegExp` | 1,883 | 1,115 | 765 | **59.21%** |
+
+### 13 New v0.3 Pillar Suites (`3,806 / 4,547` = `83.70%`)
+
+| Suite | Evaluated | Passed | Failed | Pass % |
+|---|---:|---:|---:|---:|
+| `built-ins/WeakMap` | 141 | 139 | 2 | **98.58%** |
+| `built-ins/WeakSet` | 85 | 83 | 2 | **97.65%** |
+| `built-ins/SharedArrayBuffer` | 104 | 101 | 3 | **97.12%** |
+| `built-ins/BigInt` | 77 | 72 | 5 | **93.51%** |
+| `language/module-code` | 599 | 557 | 42 | **92.99%** |
+| `built-ins/Reflect` | 153 | 139 | 14 | **90.85%** |
+| `built-ins/WeakRef` | 29 | 26 | 3 | **89.66%** |
+| `built-ins/Uint8Array` (ES2025 Base64/Hex) | 70 | 62 | 8 | **88.57%** |
+| `built-ins/DataView` | 560 | 462 | 98 | **82.50%** |
+| `built-ins/TypedArray` | 1,453 | 1,193 | 260 | **82.11%** |
+| `built-ins/ArrayBuffer` | 221 | 178 | 43 | **80.54%** |
+| `built-ins/Proxy` | 311 | 235 | 76 | **75.56%** |
+| `built-ins/TypedArrayConstructors` | 744 | 559 | 185 | **75.13%** |
 
 ---
 
-## What is not implemented yet (roadmap to Convex W1 production swap)
+## Remaining Roadmap (for Production Convex W1 Integration)
 
-`amage-kodra` is **not** yet ready to replace QuickJS/V8 in Convex W1 production without completing these remaining spec pillars:
-
-- **`TypedArray`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`** (required by Convex binary values & Web Crypto/Streams)
-- **Full `BigInt` runtime arithmetic** (literals parse; arbitrary-precision `BigInt` runtime values & operators pending)
-- **`Proxy` and `Reflect`**
-- **ES Modules (`import`/`export`, `import()`)** module graph loader
-- **Full `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Intl`**
-- **Full ECMA-262 RegExp Unicode properties of strings / `v`-mode set operations** (remaining RegExp Test262 failures)
-- **`kodra-wasm-aot` heap/object host ABI** to execute full dynamic JS objects inside `wasm32` serverless guests
+- **Convex W1 runtime adapter**: wire `kodra-vm` + `kodra-wasm-aot` `WasmDynamicRuntime` into Convex's `isolate` / W1 syscall layer (`fetch`, `crypto.subtle`, `URL`, `Headers`, `ReadableStream`, deterministic `Date`/`Math.random`, Convex `db`/`storage`/`scheduler` host bindings) and validate against the Convex runtime test suite.
+- **`FinalizationRegistry` & `Intl`**: locale-aware formatting (`Intl.DateTimeFormat`, `Intl.NumberFormat`, `Intl.Collator`).
+- **Remaining Test262 edge cases**: `RegExp` `v`-mode Unicode properties of strings / set operations, `new.target` enforcement on non-constructor native builtins, `with` dynamic scope object lookup, and Stage 3 proposals (`using`/`await using`, `import.source`/`import.defer`, immutable `ArrayBuffer`).
 
 ---
 
@@ -121,20 +135,21 @@ Evaluated against upstream `tc39/test262` (`34,362` core ES2025 tests discovered
 # Build release binaries
 cargo build --release --bin kodra --bin kodra-test262
 
-# Run a JS file or one-liner
-./target/release/kodra eval "console.log([1,2,3].map(x => x * 10).join(','))"
+# Run a JS script, ES module (.mjs), or one-liner
+./target/release/kodra eval "console.log((2n ** 128n).toString(16))"
 ./target/release/kodra run benchmarks/06_shapes_polymorphic.js
+./target/release/kodra run --module app.mjs
 
 # Disassemble register bytecode
 ./target/release/kodra disasm benchmarks/01_sum_loop.js
 
-# Run all 111 workspace tests (V8 parity, GC stress, JIT PIC/inlining, Wasmtime AOT)
+# Run all 151 workspace tests (V8 parity, GC stress, JIT PIC/inlining, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
 cargo nextest run --release --workspace
 
 # Run full median benchmark comparison against Node (V8)
 ./benchmarks/bench_report.sh
 
-# Run official TC39 Test262 core suite (requires shallow clone at ~/.cache/kodra/test262)
+# Run official TC39 Test262 suites (requires shallow clone at ~/.cache/kodra/test262)
 ./target/release/kodra-test262
 ```
 

@@ -12,8 +12,8 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use kodra_bytecode::{Chunk, Op};
 use kodra_vm::{
-    jit_helpers, JitBackend, JitFn, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_OBJ,
-    TAG_PRIM, TAG_STR,
+    jit_helpers, JitBackend, JitFn, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_BIGINT,
+    TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -424,7 +424,6 @@ fn is_chunk_jittable(vm: &Vm, chunk: &Chunk) -> bool {
             | Op::LoadNull
             | Op::LoadBool
             | Op::LoadInt
-            | Op::LoadConst
             | Op::LoadThis
             | Op::GetGlobal
             | Op::SetGlobal
@@ -522,7 +521,6 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::LoadNull
             | Op::LoadBool
             | Op::LoadInt
-            | Op::LoadConst
             | Op::LoadThis
             | Op::LoadArguments
             | Op::GetGlobal
@@ -5968,8 +5966,10 @@ fn compile_boxed_body(
 
                     b.switch_to_block(chk_str);
                     let both_s = emit_both_tag(&mut b, lhs, rhs, TAG_STR);
+                    let both_bi = emit_both_tag(&mut b, lhs, rhs, TAG_BIGINT);
+                    let need_slow = b.ins().bor(both_s, both_bi);
                     let slow_str = b.create_block();
-                    b.ins().brif(both_s, slow_str, &[], on_neq, &[]);
+                    b.ins().brif(need_slow, slow_str, &[], on_neq, &[]);
 
                     b.switch_to_block(slow_str);
                     let call = b.ins().call(h.strict_eq, &[vm_ptr, lhs, rhs]);
@@ -7486,9 +7486,11 @@ fn emit_strict_eq_cond(
 
     b.switch_to_block(chk_str);
     let both_s = emit_both_tag(b, lhs, rhs, TAG_STR);
+    let both_bi = emit_both_tag(b, lhs, rhs, TAG_BIGINT);
+    let need_slow = b.ins().bor(both_s, both_bi);
     let slow_str = b.create_block();
     b.ins()
-        .brif(both_s, slow_str, &[], done, &[zero8.into()]);
+        .brif(need_slow, slow_str, &[], done, &[zero8.into()]);
 
     b.switch_to_block(slow_str);
     let call = b.ins().call(f_strict_eq, &[vm_ptr, lhs, rhs]);
