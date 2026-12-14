@@ -408,6 +408,60 @@ pub struct CatchClause {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImportAttribute {
+    pub key: Box<str>,
+    pub value: Box<str>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImportSpecifier {
+    /// `import def from "./a.js"`
+    Default { local: Atom, span: Span },
+    /// `import * as ns from "./a.js"`
+    Namespace { local: Atom, span: Span },
+    /// `import { imported as local } from "./a.js"` (or `import { "str" as local } from "./a.js"`)
+    Named { imported: Atom, local: Atom, span: Span },
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub specifiers: Vec<ImportSpecifier>,
+    pub source: Box<str>,
+    pub attributes: Vec<ImportAttribute>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportSpecifier {
+    pub local: Atom,
+    pub exported: Atom,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExportDefaultKind {
+    FnDecl(Function),
+    ClassDecl(Class),
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportNamedDecl {
+    pub specifiers: Vec<ExportSpecifier>,
+    pub source: Option<Box<str>>,
+    pub attributes: Vec<ImportAttribute>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportAllDecl {
+    pub exported: Option<Atom>,
+    pub source: Box<str>,
+    pub attributes: Vec<ImportAttribute>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
@@ -475,10 +529,11 @@ pub enum StmtKind {
     },
     FnDecl(Function),
     ClassDecl(Class),
-    ExportDefault(Box<Expr>),
+    ExportDefault(ExportDefaultKind),
     ExportDecl(Box<Stmt>),
-    ExportList(Vec<(Atom, Atom)>),
-    Import,
+    ExportNamed(ExportNamedDecl),
+    ExportAll(ExportAllDecl),
+    Import(ImportDecl),
 }
 
 #[derive(Debug, Clone)]
@@ -667,4 +722,9 @@ pub enum ExprKind {
         arg: Option<Box<Expr>>,
         delegate: bool,
     },
+    DynamicImport {
+        specifier: Box<Expr>,
+        options: Option<Box<Expr>>,
+    },
+    ImportMeta,
 }

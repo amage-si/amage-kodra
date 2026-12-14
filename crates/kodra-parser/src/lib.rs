@@ -30,6 +30,11 @@ pub fn parse(src: &str, interner: &mut Interner) -> Result<Program, ParseError> 
     parser.parse_program()
 }
 
+pub fn parse_module(src: &str, interner: &mut Interner) -> Result<Program, ParseError> {
+    let mut parser = Parser::new_module(src, interner)?;
+    parser.parse_module_program()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivDeclKind {
     Field,
@@ -50,6 +55,7 @@ pub struct Parser<'a> {
     interner: &'a mut Interner,
     cur: Token,
     prev_end: u32,
+    is_module: bool,
     strict: bool,
     in_async: bool,
     in_generator: bool,
@@ -95,6 +101,7 @@ impl<'a> Parser<'a> {
             interner,
             cur,
             prev_end: 0,
+            is_module: false,
             strict: false,
             in_async: false,
             in_generator: false,
@@ -110,6 +117,14 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             priv_scopes: Vec::new(),
         })
+    }
+
+    pub fn new_module(src: &'a str, interner: &'a mut Interner) -> Result<Self, ParseError> {
+        let mut p = Self::new(src, interner)?;
+        p.is_module = true;
+        p.strict = true;
+        p.in_async = true; // Enables top-level `await` & disallows `await` as module-level identifier
+        Ok(p)
     }
 
     #[inline]
@@ -406,7 +421,6 @@ impl<'a> Parser<'a> {
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut body = Vec::new();
-        let mut is_module = false;
         let (found_strict, octal_span) = self.parse_directive_prologue(&mut body)?;
         if found_strict {
             if let Some(sp) = octal_span {
@@ -419,19 +433,42 @@ impl<'a> Parser<'a> {
         }
         while self.cur.kind != TokenKind::Eof {
             let stmt = self.parse_stmt()?;
-            if matches!(
-                stmt.kind,
-                StmtKind::ExportDefault(_)
-                    | StmtKind::ExportDecl(_)
-                    | StmtKind::ExportList(_)
-                    | StmtKind::Import
-            ) {
-                is_module = true;
-            }
             body.push(stmt);
         }
         check_block_redeclarations(&body, true, self.strict, self.interner)?;
-        Ok(Program { body, is_module })
+        Ok(Program { body, is_module: false })
+    }
+
+    pub fn parse_module_program(&mut self) -> Result<Program, ParseError> {
+        let mut body = Vec::new();
+        while self.cur.kind != TokenKind::Eof {
+            let stmt = self.parse_module_item()?;
+            body.push(stmt);
+        }
+        check_module_early_errors(&body, self.interner)?;
+        Ok(Program { body, is_module: true })
+    }
+
+    fn is_import_expr_start(&mut self) -> Result<bool, ParseError> {
+        let cp = self.checkpoint();
+        self.bump()?; // skip `import`
+        let is_expr = matches!(self.cur.kind, TokenKind::LParen | TokenKind::Dot);
+        self.restore(cp);
+        Ok(is_expr)
+    }
+
+    fn parse_module_item(&mut self) -> Result<Stmt, ParseError> {
+        match &self.cur.kind {
+            TokenKind::Export => self.parse_export_decl(),
+            TokenKind::Import => {
+                if self.is_import_expr_start()? {
+                    self.parse_expr_stmt()
+                } else {
+                    self.parse_import_decl()
+                }
+            }
+            _ => self.parse_stmt(),
+        }
     }
 
     fn is_let_decl_start(&mut self) -> Result<bool, ParseError> {
@@ -588,8 +625,20 @@ impl<'a> Parser<'a> {
                 let span = cls.span;
                 Ok(Stmt { kind: StmtKind::ClassDecl(cls), span })
             }
-            TokenKind::Export => self.parse_export_stmt(),
-            TokenKind::Import => self.parse_import_stmt(),
+            TokenKind::Export => Err(ParseError {
+                message: "export declaration may only appear at top level of a module".into(),
+                span: self.cur.span,
+            }),
+            TokenKind::Import => {
+                if self.is_import_expr_start()? {
+                    self.parse_expr_stmt()
+                } else {
+                    Err(ParseError {
+                        message: "import declaration may only appear at top level of a module".into(),
+                        span: self.cur.span,
+                    })
+                }
+            }
             TokenKind::Debugger => {
                 self.bump()?;
                 self.eat_semi()?;
@@ -1361,55 +1410,386 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_export_stmt(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_module_export_name(&mut self) -> Result<(Atom, Span, bool), ParseError> {
+        if let TokenKind::Str(s) = self.cur.kind.clone() {
+            let tok = self.bump()?;
+            if self.strict && tok.legacy_octal {
+                return Err(ParseError {
+                    message: "Octal escape sequences are not allowed in strict mode".into(),
+                    span: tok.span,
+                });
+            }
+            if tok.has_lone_surrogate {
+                return Err(ParseError {
+                    message: "Module export name must be well-formed Unicode".into(),
+                    span: tok.span,
+                });
+            }
+            let atom = self.interner.intern(&s);
+            return Ok((atom, tok.span, true));
+        }
+        let (atom, span) = self.expect_prop_atom()?;
+        Ok((atom, span, false))
+    }
+
+    fn parse_module_specifier(&mut self) -> Result<(Box<str>, Span), ParseError> {
+        if let TokenKind::Str(s) = self.cur.kind.clone() {
+            let tok = self.bump()?;
+            if self.strict && tok.legacy_octal {
+                return Err(ParseError {
+                    message: "Octal escape sequences are not allowed in strict mode".into(),
+                    span: tok.span,
+                });
+            }
+            return Ok((s, tok.span));
+        }
+        Err(ParseError {
+            message: format!("Expected module specifier string, got {:?}", self.cur.kind),
+            span: self.cur.span,
+        })
+    }
+
+    fn parse_import_attributes(&mut self) -> Result<Vec<ImportAttribute>, ParseError> {
+        if self.cur.line_before || self.cur.kind != TokenKind::With {
+            return Ok(Vec::new());
+        }
+        self.bump()?; // consume `with`
+        self.expect(&TokenKind::LBrace)?;
+        let mut attrs = Vec::new();
+        let mut seen: HashSet<Box<str>> = HashSet::new();
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let (key, key_span) = if let TokenKind::Str(s) = self.cur.kind.clone() {
+                let tok = self.bump()?;
+                if self.strict && tok.legacy_octal {
+                    return Err(ParseError {
+                        message: "Octal escape sequences are not allowed in strict mode".into(),
+                        span: tok.span,
+                    });
+                }
+                (s, tok.span)
+            } else {
+                let (atom, sp) = self.expect_prop_atom()?;
+                (Box::<str>::from(self.interner.resolve(atom)), sp)
+            };
+            if !seen.insert(key.clone()) {
+                return Err(ParseError {
+                    message: format!("Duplicate import attribute key '{key}'"),
+                    span: key_span,
+                });
+            }
+            self.expect(&TokenKind::Colon)?;
+            let (value, _) = self.parse_module_specifier()?;
+            attrs.push(ImportAttribute { key, value });
+            if !self.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(attrs)
+    }
+
+    fn parse_export_decl(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Export)?.span.start;
+        // 1. `export * [as ModuleExportName] from "spec" [with {...}];`
+        if self.eat(&TokenKind::Star)? {
+            let exported = if self.is_contextual("as") {
+                self.bump()?;
+                Some(self.parse_module_export_name()?.0)
+            } else {
+                None
+            };
+            if !self.is_contextual("from") {
+                return Err(ParseError {
+                    message: format!("Expected 'from' in export *, got {:?}", self.cur.kind),
+                    span: self.cur.span,
+                });
+            }
+            self.bump()?;
+            let (source, _) = self.parse_module_specifier()?;
+            let attributes = self.parse_import_attributes()?;
+            self.eat_semi()?;
+            let span = Span::new(start, self.prev_end);
+            return Ok(Stmt {
+                kind: StmtKind::ExportAll(ExportAllDecl {
+                    exported,
+                    source,
+                    attributes,
+                    span,
+                }),
+                span,
+            });
+        }
+        // 2. `export default ...`
         if self.eat(&TokenKind::Default)? {
+            if self.cur.kind == TokenKind::Function {
+                let func = self.parse_function(false, false)?;
+                let span = Span::new(start, func.span.end);
+                return Ok(Stmt {
+                    kind: StmtKind::ExportDefault(ExportDefaultKind::FnDecl(func)),
+                    span,
+                });
+            }
+            if self.is_contextual("async") {
+                let cp = self.checkpoint();
+                self.bump()?;
+                if self.cur.kind == TokenKind::Function && !self.cur.line_before {
+                    let func = self.parse_function(true, false)?;
+                    let span = Span::new(start, func.span.end);
+                    return Ok(Stmt {
+                        kind: StmtKind::ExportDefault(ExportDefaultKind::FnDecl(func)),
+                        span,
+                    });
+                }
+                self.restore(cp);
+            }
+            if self.cur.kind == TokenKind::Class {
+                let cls = self.parse_class()?;
+                let span = Span::new(start, cls.span.end);
+                return Ok(Stmt {
+                    kind: StmtKind::ExportDefault(ExportDefaultKind::ClassDecl(cls)),
+                    span,
+                });
+            }
             let expr = self.parse_assign_expr(true)?;
             self.eat_semi()?;
             return Ok(Stmt {
-                kind: StmtKind::ExportDefault(Box::new(expr)),
+                kind: StmtKind::ExportDefault(ExportDefaultKind::Expr(Box::new(expr))),
                 span: Span::new(start, self.prev_end),
             });
         }
+        // 3. `export { ... } [from "spec" [with {...}]];`
         if self.eat(&TokenKind::LBrace)? {
-            let mut items = Vec::new();
+            let mut entries: Vec<(ExportSpecifier, bool, Span)> = Vec::new();
             while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
-                let (local, _) = self.expect_prop_atom()?;
-                let exported = if self.is_contextual("as") {
+                let item_start = self.cur.span.start;
+                let (local, local_span, local_is_str) = self.parse_module_export_name()?;
+                let (exported, end) = if self.is_contextual("as") {
                     self.bump()?;
-                    self.expect_prop_atom()?.0
+                    let (e, sp, _) = self.parse_module_export_name()?;
+                    (e, sp.end)
                 } else {
-                    local
+                    (local, local_span.end)
                 };
-                items.push((local, exported));
+                entries.push((
+                    ExportSpecifier {
+                        local,
+                        exported,
+                        span: Span::new(item_start, end),
+                    },
+                    local_is_str,
+                    local_span,
+                ));
                 if !self.eat(&TokenKind::Comma)? {
                     break;
                 }
             }
             self.expect(&TokenKind::RBrace)?;
+            let (source, attributes) = if self.is_contextual("from") {
+                self.bump()?;
+                let (src, _) = self.parse_module_specifier()?;
+                let attrs = self.parse_import_attributes()?;
+                (Some(src), attrs)
+            } else {
+                for (spec, local_is_str, local_span) in &entries {
+                    if *local_is_str {
+                        return Err(ParseError {
+                            message: "String literal export name requires a 'from' clause".into(),
+                            span: *local_span,
+                        });
+                    }
+                    self.check_ident_name(spec.local, *local_span, false)?;
+                }
+                (None, Vec::new())
+            };
             self.eat_semi()?;
+            let specifiers = entries.into_iter().map(|(s, _, _)| s).collect();
+            let span = Span::new(start, self.prev_end);
             return Ok(Stmt {
-                kind: StmtKind::ExportList(items),
-                span: Span::new(start, self.prev_end),
+                kind: StmtKind::ExportNamed(ExportNamedDecl {
+                    specifiers,
+                    source,
+                    attributes,
+                    span,
+                }),
+                span,
             });
         }
-        let decl = self.parse_stmt()?;
+        // 4. `export <Declaration>` (`var`, `let`, `const`, `function`, `async function`, `class`)
+        let decl = match &self.cur.kind {
+            TokenKind::Var => self.parse_var_stmt(VarKind::Var)?,
+            TokenKind::Let => self.parse_var_stmt(VarKind::Let)?,
+            TokenKind::Const => self.parse_var_stmt(VarKind::Const)?,
+            TokenKind::Function => {
+                let func = self.parse_function(false, false)?;
+                if func.name.is_none() {
+                    return Err(ParseError {
+                        message: "Exported function declaration requires a name".into(),
+                        span: func.span,
+                    });
+                }
+                let span = func.span;
+                Stmt { kind: StmtKind::FnDecl(func), span }
+            }
+            TokenKind::Ident(_) if self.is_contextual("async") => {
+                let fn_start = self.cur.span.start;
+                self.bump()?;
+                if self.cur.kind != TokenKind::Function || self.cur.line_before {
+                    return Err(ParseError {
+                        message: "Expected 'function' after 'export async'".into(),
+                        span: self.cur.span,
+                    });
+                }
+                let func = self.parse_function(true, false)?;
+                if func.name.is_none() {
+                    return Err(ParseError {
+                        message: "Exported async function declaration requires a name".into(),
+                        span: func.span,
+                    });
+                }
+                let span = Span::new(fn_start, func.span.end);
+                Stmt { kind: StmtKind::FnDecl(func), span }
+            }
+            TokenKind::Class => {
+                let cls = self.parse_class()?;
+                if cls.name.is_none() {
+                    return Err(ParseError {
+                        message: "Exported class declaration requires a name".into(),
+                        span: cls.span,
+                    });
+                }
+                let span = cls.span;
+                Stmt { kind: StmtKind::ClassDecl(cls), span }
+            }
+            other => {
+                return Err(ParseError {
+                    message: format!("Unexpected token {:?} after 'export'", other),
+                    span: self.cur.span,
+                });
+            }
+        };
+        let end = decl.span.end;
         Ok(Stmt {
             kind: StmtKind::ExportDecl(Box::new(decl)),
-            span: Span::new(start, self.prev_end),
+            span: Span::new(start, end),
         })
     }
 
-    fn parse_import_stmt(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_import_decl(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Import)?.span.start;
-        while !matches!(self.cur.kind, TokenKind::Semi | TokenKind::Eof) && !self.cur.line_before {
-            self.bump()?;
+        // Side-effect import: `import "spec" [with {...}];`
+        if matches!(self.cur.kind, TokenKind::Str(_)) {
+            let (source, _) = self.parse_module_specifier()?;
+            let attributes = self.parse_import_attributes()?;
+            self.eat_semi()?;
+            let span = Span::new(start, self.prev_end);
+            return Ok(Stmt {
+                kind: StmtKind::Import(ImportDecl {
+                    specifiers: Vec::new(),
+                    source,
+                    attributes,
+                    span,
+                }),
+                span,
+            });
         }
-        let _ = self.eat(&TokenKind::Semi)?;
+
+        let mut specifiers = Vec::new();
+        if self.cur.kind == TokenKind::Star {
+            self.parse_namespace_import(&mut specifiers)?;
+        } else if self.cur.kind == TokenKind::LBrace {
+            self.parse_named_imports(&mut specifiers)?;
+        } else {
+            let (local, lspan) = self.expect_binding_ident()?;
+            specifiers.push(ImportSpecifier::Default { local, span: lspan });
+            if self.eat(&TokenKind::Comma)? {
+                if self.cur.kind == TokenKind::Star {
+                    self.parse_namespace_import(&mut specifiers)?;
+                } else if self.cur.kind == TokenKind::LBrace {
+                    self.parse_named_imports(&mut specifiers)?;
+                } else {
+                    return Err(ParseError {
+                        message: format!(
+                            "Expected '*' or '{{' after ',' in import declaration, got {:?}",
+                            self.cur.kind
+                        ),
+                        span: self.cur.span,
+                    });
+                }
+            }
+        }
+
+        if !self.is_contextual("from") {
+            return Err(ParseError {
+                message: format!("Expected 'from' in import declaration, got {:?}", self.cur.kind),
+                span: self.cur.span,
+            });
+        }
+        self.bump()?;
+        let (source, _) = self.parse_module_specifier()?;
+        let attributes = self.parse_import_attributes()?;
+        self.eat_semi()?;
+        let span = Span::new(start, self.prev_end);
         Ok(Stmt {
-            kind: StmtKind::Import,
-            span: Span::new(start, self.prev_end),
+            kind: StmtKind::Import(ImportDecl {
+                specifiers,
+                source,
+                attributes,
+                span,
+            }),
+            span,
         })
+    }
+
+    fn parse_namespace_import(&mut self, out: &mut Vec<ImportSpecifier>) -> Result<(), ParseError> {
+        let start = self.expect(&TokenKind::Star)?.span.start;
+        if !self.is_contextual("as") {
+            return Err(ParseError {
+                message: format!("Expected 'as' after '*' in import, got {:?}", self.cur.kind),
+                span: self.cur.span,
+            });
+        }
+        self.bump()?;
+        let (local, lspan) = self.expect_binding_ident()?;
+        out.push(ImportSpecifier::Namespace {
+            local,
+            span: Span::new(start, lspan.end),
+        });
+        Ok(())
+    }
+
+    fn parse_named_imports(&mut self, out: &mut Vec<ImportSpecifier>) -> Result<(), ParseError> {
+        self.expect(&TokenKind::LBrace)?;
+        while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
+            let item_start = self.cur.span.start;
+            let (imported, imp_span, is_str) = self.parse_module_export_name()?;
+            if self.is_contextual("as") {
+                self.bump()?;
+                let (local, loc_span) = self.expect_binding_ident()?;
+                out.push(ImportSpecifier::Named {
+                    imported,
+                    local,
+                    span: Span::new(item_start, loc_span.end),
+                });
+            } else {
+                if is_str {
+                    return Err(ParseError {
+                        message: "String literal import specifier requires 'as <identifier>'".into(),
+                        span: imp_span,
+                    });
+                }
+                self.check_ident_name(imported, imp_span, true)?;
+                out.push(ImportSpecifier::Named {
+                    imported,
+                    local: imported,
+                    span: imp_span,
+                });
+            }
+            if !self.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(())
     }
 
     fn parse_function(&mut self, is_async: bool, is_expr: bool) -> Result<Function, ParseError> {
@@ -2659,6 +3039,12 @@ impl<'a> Parser<'a> {
             let escaped = self.cur.escaped;
             let (prop, prop_span) = self.expect_ident()?;
             if !escaped && self.interner.resolve(prop) == "target" {
+                if self.is_module && !self.in_function && !self.in_class_field_init {
+                    return Err(ParseError {
+                        message: "new.target expression is not allowed here".into(),
+                        span: Span::new(start, prop_span.end),
+                    });
+                }
                 return Ok(Expr {
                     kind: ExprKind::NewTarget,
                     span: Span::new(start, prop_span.end),
@@ -2674,6 +3060,16 @@ impl<'a> Parser<'a> {
         }
         let mut callee = if self.cur.kind == TokenKind::New {
             self.parse_new_expr()?
+        } else if self.cur.kind == TokenKind::Import {
+            let imp_start = self.bump()?.span.start;
+            if self.eat(&TokenKind::Dot)? {
+                self.parse_import_meta_tail(imp_start)?
+            } else {
+                return Err(ParseError {
+                    message: "Cannot use 'new' with dynamic import()".into(),
+                    span: Span::new(imp_start, self.cur.span.end),
+                });
+            }
         } else {
             self.parse_primary_expr()?
         };
@@ -2919,11 +3315,84 @@ impl<'a> Parser<'a> {
                 let span = cls.span;
                 Ok(Expr { kind: ExprKind::ClassExpr(Box::new(cls)), span })
             }
+            TokenKind::Import => {
+                let imp_start = self.bump()?.span.start;
+                if self.eat(&TokenKind::Dot)? {
+                    self.parse_import_meta_tail(imp_start)
+                } else if self.eat(&TokenKind::LParen)? {
+                    if self.cur.kind == TokenKind::RParen {
+                        return Err(ParseError {
+                            message: "Dynamic import() requires a module specifier argument".into(),
+                            span: Span::new(imp_start, self.cur.span.end),
+                        });
+                    }
+                    if self.cur.kind == TokenKind::DotDotDot {
+                        return Err(ParseError {
+                            message: "Spread syntax is not allowed in dynamic import()".into(),
+                            span: self.cur.span,
+                        });
+                    }
+                    let specifier = self.parse_assign_expr(true)?;
+                    let mut options = None;
+                    if self.eat(&TokenKind::Comma)? {
+                        if self.cur.kind != TokenKind::RParen {
+                            if self.cur.kind == TokenKind::DotDotDot {
+                                return Err(ParseError {
+                                    message: "Spread syntax is not allowed in dynamic import()".into(),
+                                    span: self.cur.span,
+                                });
+                            }
+                            options = Some(Box::new(self.parse_assign_expr(true)?));
+                            let _ = self.eat(&TokenKind::Comma)?;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RParen)?.span.end;
+                    Ok(Expr {
+                        kind: ExprKind::DynamicImport {
+                            specifier: Box::new(specifier),
+                            options,
+                        },
+                        span: Span::new(imp_start, end),
+                    })
+                } else {
+                    Err(ParseError {
+                        message: format!(
+                            "Unexpected token {:?} after 'import' in expression",
+                            self.cur.kind
+                        ),
+                        span: self.cur.span,
+                    })
+                }
+            }
             other => Err(ParseError {
                 message: format!("Unexpected token {:?} in expression", other),
                 span: self.cur.span,
             }),
         }
+    }
+
+    fn parse_import_meta_tail(&mut self, imp_start: u32) -> Result<Expr, ParseError> {
+        let escaped = self.cur.escaped;
+        let (prop, prop_span) = self.expect_ident()?;
+        if escaped || self.interner.resolve(prop) != "meta" {
+            return Err(ParseError {
+                message: format!(
+                    "Expected 'meta' after 'import.', got '{}'",
+                    self.interner.resolve(prop)
+                ),
+                span: prop_span,
+            });
+        }
+        if !self.is_module {
+            return Err(ParseError {
+                message: "Cannot use 'import.meta' outside a module".into(),
+                span: Span::new(imp_start, prop_span.end),
+            });
+        }
+        Ok(Expr {
+            kind: ExprKind::ImportMeta,
+            span: Span::new(imp_start, prop_span.end),
+        })
     }
 
     fn parse_template_expr(&mut self, start: u32, head: Box<str>) -> Result<Expr, ParseError> {
@@ -3531,8 +4000,167 @@ fn collect_hoisted_var_names_stmt(stmt: &Stmt, out: &mut Vec<(Atom, Span)>) {
                 }
             }
         }
+        StmtKind::ExportDecl(inner) => {
+            collect_hoisted_var_names_stmt(inner, out);
+        }
         _ => {}
     }
+}
+
+fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), ParseError> {
+    let mut lex_names: HashSet<Atom> = HashSet::new();
+    let mut var_names: Vec<(Atom, Span)> = Vec::new();
+    let mut exported_names: HashSet<Atom> = HashSet::new();
+    let mut local_export_refs: Vec<(Atom, Span)> = Vec::new();
+
+    let mut add_lex = |atom: Atom, span: Span| -> Result<(), ParseError> {
+        if !lex_names.insert(atom) {
+            return Err(ParseError {
+                message: format!(
+                    "Identifier '{}' has already been declared",
+                    interner.resolve(atom)
+                ),
+                span,
+            });
+        }
+        Ok(())
+    };
+
+    let mut add_export = |atom: Atom, span: Span| -> Result<(), ParseError> {
+        if !exported_names.insert(atom) {
+            return Err(ParseError {
+                message: format!("Duplicate export of '{}'", interner.resolve(atom)),
+                span,
+            });
+        }
+        Ok(())
+    };
+
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Import(decl) => {
+                for spec in &decl.specifiers {
+                    let (local, span) = match spec {
+                        ImportSpecifier::Default { local, span }
+                        | ImportSpecifier::Namespace { local, span }
+                        | ImportSpecifier::Named { local, span, .. } => (*local, *span),
+                    };
+                    add_lex(local, span)?;
+                }
+            }
+            StmtKind::ExportAll(decl) => {
+                if let Some(exp) = decl.exported {
+                    add_export(exp, decl.span)?;
+                }
+            }
+            StmtKind::ExportNamed(decl) => {
+                for spec in &decl.specifiers {
+                    add_export(spec.exported, spec.span)?;
+                    if decl.source.is_none() {
+                        local_export_refs.push((spec.local, spec.span));
+                    }
+                }
+            }
+            StmtKind::ExportDefault(kind) => {
+                add_export(atoms::DEFAULT, stmt.span)?;
+                match kind {
+                    ExportDefaultKind::FnDecl(func) => {
+                        if let Some(name) = func.name {
+                            add_lex(name, func.span)?;
+                        }
+                    }
+                    ExportDefaultKind::ClassDecl(cls) => {
+                        if let Some(name) = cls.name {
+                            add_lex(name, cls.span)?;
+                        }
+                    }
+                    ExportDefaultKind::Expr(_) => {}
+                }
+            }
+            StmtKind::ExportDecl(inner) => match &inner.kind {
+                StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                    for d in decls {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pattern, &mut names);
+                        for (a, sp) in names {
+                            add_lex(a, sp)?;
+                            add_export(a, sp)?;
+                        }
+                    }
+                }
+                StmtKind::VarDecl { kind: VarKind::Var, decls } => {
+                    for d in decls {
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.pattern, &mut names);
+                        for (a, sp) in names {
+                            var_names.push((a, sp));
+                            add_export(a, sp)?;
+                        }
+                    }
+                }
+                StmtKind::FnDecl(func) => {
+                    if let Some(name) = func.name {
+                        add_lex(name, func.span)?;
+                        add_export(name, func.span)?;
+                    }
+                }
+                StmtKind::ClassDecl(cls) => {
+                    if let Some(name) = cls.name {
+                        add_lex(name, cls.span)?;
+                        add_export(name, cls.span)?;
+                    }
+                }
+                _ => {}
+            },
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                for d in decls {
+                    let mut names = Vec::new();
+                    collect_pattern_names(&d.pattern, &mut names);
+                    for (a, sp) in names {
+                        add_lex(a, sp)?;
+                    }
+                }
+            }
+            StmtKind::ClassDecl(cls) => {
+                if let Some(name) = cls.name {
+                    add_lex(name, cls.span)?;
+                }
+            }
+            StmtKind::FnDecl(func) => {
+                if let Some(name) = func.name {
+                    add_lex(name, func.span)?;
+                }
+            }
+            _ => {
+                collect_hoisted_var_names_stmt(stmt, &mut var_names);
+            }
+        }
+    }
+
+    let mut var_set: HashSet<Atom> = HashSet::new();
+    for (atom, span) in var_names {
+        if lex_names.contains(&atom) {
+            return Err(ParseError {
+                message: format!(
+                    "Identifier '{}' has already been declared",
+                    interner.resolve(atom)
+                ),
+                span,
+            });
+        }
+        var_set.insert(atom);
+    }
+
+    for (local, span) in local_export_refs {
+        if !lex_names.contains(&local) && !var_set.contains(&local) {
+            return Err(ParseError {
+                message: format!("Export '{}' is not defined", interner.resolve(local)),
+                span,
+            });
+        }
+    }
+
+    Ok(())
 }
 
 fn check_block_redeclarations(

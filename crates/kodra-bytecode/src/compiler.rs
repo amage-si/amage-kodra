@@ -325,6 +325,16 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
+                StmtKind::ExportDefault(ExportDefaultKind::FnDecl(func)) => {
+                    if let Some(name) = func.name {
+                        let local_reg = if !is_global {
+                            Some(self.cur_mut().declare_local(name, false))
+                        } else {
+                            None
+                        };
+                        hoisted.push((name, func, local_reg));
+                    }
+                }
                 _ => {}
             }
         }
@@ -569,18 +579,34 @@ impl<'a> Compiler<'a> {
     fn compile_stmt(&mut self, stmt: &Stmt, script_result: Option<u16>) -> Result<(), CompileError> {
         let saved = self.cur().next_reg;
         match &stmt.kind {
-            StmtKind::Empty | StmtKind::Import | StmtKind::ExportList(_) => {}
+            StmtKind::Empty
+            | StmtKind::Import(_)
+            | StmtKind::ExportNamed(_)
+            | StmtKind::ExportAll(_) => {}
             StmtKind::FnDecl(_) => {
                 // Already hoisted!
             }
             StmtKind::ExportDecl(inner) => {
                 self.compile_stmt(inner, script_result)?;
             }
-            StmtKind::ExportDefault(expr) => {
-                let dst = script_result.unwrap_or_else(|| self.cur_mut().alloc_reg());
-                self.compile_expr_into(expr, dst)?;
-                self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, dst, atoms::DEFAULT.0));
-            }
+            StmtKind::ExportDefault(kind) => match kind {
+                ExportDefaultKind::Expr(expr) => {
+                    let dst = script_result.unwrap_or_else(|| self.cur_mut().alloc_reg());
+                    self.compile_expr_with_name(expr, dst, Some(atoms::DEFAULT))?;
+                    self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, dst, atoms::DEFAULT.0));
+                }
+                ExportDefaultKind::FnDecl(func) => {
+                    let dst = script_result.unwrap_or_else(|| self.cur_mut().alloc_reg());
+                    let ci = self.compile_function_full(func, false, Some(atoms::DEFAULT))?;
+                    self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, dst, ci));
+                    self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, dst, atoms::DEFAULT.0));
+                }
+                ExportDefaultKind::ClassDecl(cls) => {
+                    let dst = script_result.unwrap_or_else(|| self.cur_mut().alloc_reg());
+                    self.compile_class_with_name(cls, dst, Some(atoms::DEFAULT))?;
+                    self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, dst, atoms::DEFAULT.0));
+                }
+            },
             StmtKind::Block(stmts) => {
                 self.cur_mut().begin_scope();
                 self.hoist_block_functions(stmts)?;
@@ -1985,6 +2011,19 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
                 }
             }
+            ExprKind::DynamicImport { specifier, options } => {
+                let spec_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(specifier, spec_reg)?;
+                if let Some(opts) = options {
+                    let opt_reg = self.cur_mut().alloc_reg();
+                    self.compile_expr_into(opts, opt_reg)?;
+                    self.cur_mut().free_temps_to(opt_reg);
+                }
+                self.cur_mut().emit(Instr::new(Op::DynamicImport, dst, spec_reg, 0));
+            }
+            ExprKind::ImportMeta => {
+                self.cur_mut().emit(Instr::new(Op::LoadImportMeta, dst, 0, 0));
+            }
         }
         self.cur_mut().free_temps_to(saved);
         Ok(())
@@ -3259,12 +3298,20 @@ fn stmts_use_arguments(stmts: &[Stmt]) -> bool {
 
 fn stmt_uses_arguments(stmt: &Stmt) -> bool {
     match &stmt.kind {
-        StmtKind::Empty | StmtKind::Import | StmtKind::ExportList(_)
-        | StmtKind::Break(_) | StmtKind::Continue(_) => false,
+        StmtKind::Empty
+        | StmtKind::Import(_)
+        | StmtKind::ExportNamed(_)
+        | StmtKind::ExportAll(_)
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_) => false,
         StmtKind::FnDecl(_) => false, // Nested non-arrow function has its own `arguments`
         StmtKind::Block(ss) => stmts_use_arguments(ss),
         StmtKind::Expr(e) | StmtKind::Throw(e) => expr_uses_arguments(e),
-        StmtKind::ExportDefault(e) => expr_uses_arguments(e),
+        StmtKind::ExportDefault(kind) => match kind {
+            ExportDefaultKind::Expr(e) => expr_uses_arguments(e),
+            ExportDefaultKind::FnDecl(_) => false,
+            ExportDefaultKind::ClassDecl(cls) => class_outer_uses_arguments(cls),
+        },
         StmtKind::ExportDecl(inner) => stmt_uses_arguments(inner),
         StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_uses_arguments),
         StmtKind::VarDecl { decls, .. } => decls.iter().any(|d| {
@@ -3378,7 +3425,12 @@ fn expr_uses_arguments(expr: &Expr) -> bool {
         | ExprKind::This
         | ExprKind::Super
         | ExprKind::NewTarget
+        | ExprKind::ImportMeta
         | ExprKind::FnExpr(_) => false, // Nested non-arrow function has its own `arguments`
+        ExprKind::DynamicImport { specifier, options } => {
+            expr_uses_arguments(specifier)
+                || options.as_deref().is_some_and(expr_uses_arguments)
+        }
         ExprKind::Paren(inner) => expr_uses_arguments(inner),
         ExprKind::Arrow(func) => {
             // Arrow functions capture enclosing `arguments` lexically unless their own params bind it

@@ -141,16 +141,8 @@ pub fn discover_tests(
         .map(|(rel_path, suite, full_path)| {
             let src = read_file_lossy(&full_path).unwrap_or_default();
             let fm = Frontmatter::parse(&src);
-            let skip_reason = if fm.is_module() {
-                Some("module".to_owned())
-            } else if skip_async && fm.is_async() {
+            let skip_reason = if skip_async && fm.is_async() {
                 Some("async".to_owned())
-            } else if fm
-                .negative
-                .as_ref()
-                .is_some_and(|n| n.phase == "resolution")
-            {
-                Some("resolution".to_owned())
             } else {
                 None
             };
@@ -417,21 +409,11 @@ pub fn execute_single_test(
     };
     let fm = Frontmatter::parse(&src);
 
-    if fm.is_module() {
-        return Outcome::Skipped("module".to_owned());
-    }
     if skip_async && fm.is_async() {
         return Outcome::Skipped("async".to_owned());
     }
-    if fm
-        .negative
-        .as_ref()
-        .is_some_and(|n| n.phase == "resolution")
-    {
-        return Outcome::Skipped("resolution".to_owned());
-    }
 
-    let test_src = if fm.is_only_strict() && !fm.is_raw() {
+    let test_src = if !fm.is_module() && fm.is_only_strict() && !fm.is_raw() {
         format!("\"use strict\";\n{src}")
     } else {
         src
@@ -439,7 +421,7 @@ pub fn execute_single_test(
 
     LAST_PANIC_LOC.with(|cell| *cell.borrow_mut() = None);
     let res = panic::catch_unwind(AssertUnwindSafe(|| {
-        execute_inner(&test_src, &fm, harness_cache, use_jit)
+        execute_inner(&full_path, &test_src, &fm, harness_cache, use_jit)
     }));
     match res {
         Ok(outcome) => outcome,
@@ -448,6 +430,7 @@ pub fn execute_single_test(
 }
 
 fn execute_inner(
+    full_path: &Path,
     test_src: &str,
     fm: &Frontmatter,
     harness_cache: &FxHashMap<String, String>,
@@ -457,7 +440,12 @@ fn execute_inner(
     if let Some(neg) = &fm.negative {
         if neg.phase == "parse" || neg.phase == "early" {
             let mut interner = Interner::new();
-            let ast = match kodra_parser::parse(test_src, &mut interner) {
+            let ast = if fm.is_module() {
+                kodra_parser::parse_module(test_src, &mut interner)
+            } else {
+                kodra_parser::parse(test_src, &mut interner)
+            };
+            let ast = match ast {
                 Ok(ast) => ast,
                 Err(_) => return Outcome::Passed,
             };
@@ -478,13 +466,16 @@ fn execute_inner(
         }
     }
 
-    // 2. Fresh VM for execution
+    // 2. Fresh VM for execution (always configure FileSystemModuleLoader at test dir so
+    // both static ES modules and dynamic `import()` in scripts resolve relative fixtures!)
     let mut vm = Vm::new();
     vm.capture_output = true;
     vm.jit_enabled = use_jit;
     if use_jit {
         vm.set_jit_backend(Box::new(LazyJit::new()));
     }
+    let test_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
+    vm.module_state.loader = Some(Box::new(kodra_vm::FileSystemModuleLoader::new(test_dir)));
     install_test262_host_globals(&mut vm, fm.is_async());
 
     // 3. Load & execute harness scripts unless `raw`
@@ -521,17 +512,25 @@ fn execute_inner(
         }
     }
 
-    // 4. Parse, compile, and run the test source
-    let ast = match kodra_parser::parse(test_src, &mut vm.interner) {
-        Ok(a) => a,
-        Err(e) => return Outcome::Failed(format!("[parse] {e}")),
+    // 4. Parse, compile, and run the test source (as ES module if `flags: [module]`, else script)
+    let run_res = if fm.is_module() {
+        let canonical = full_path
+            .canonicalize()
+            .unwrap_or_else(|_| full_path.to_path_buf());
+        let mod_id = canonical.to_string_lossy().into_owned();
+        kodra_vm::modules::eval_module_source(&mut vm, &mod_id, test_src)
+            .map(|_| Value::UNDEFINED)
+    } else {
+        let ast = match kodra_parser::parse(test_src, &mut vm.interner) {
+            Ok(a) => a,
+            Err(e) => return Outcome::Failed(format!("[parse] {e}")),
+        };
+        let compiled = match kodra_bytecode::compile(&ast, &mut vm.interner) {
+            Ok(c) => c,
+            Err(e) => return Outcome::Failed(format!("[compile] {e}")),
+        };
+        vm.run_program(compiled)
     };
-    let compiled = match kodra_bytecode::compile(&ast, &mut vm.interner) {
-        Ok(c) => c,
-        Err(e) => return Outcome::Failed(format!("[compile] {e}")),
-    };
-
-    let run_res = vm.run_program(compiled);
 
     match (&fm.negative, run_res) {
         (Some(neg), Err(err)) => {

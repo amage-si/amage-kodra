@@ -92,6 +92,11 @@ pub struct ChunkAnalysis {
     pub global_math_loads: FxHashSet<usize>,
     pub direct_callees: FxHashSet<usize>,
     pub local_pure_i32_ok: bool,
+    /// DynamicHost mode: `GetGlobal` PCs whose loaded function value never escapes
+    /// (only consumed as the callee of a resolved direct `Op::Call`), mapped to `target_chunk`.
+    pub non_escaping_fn_loads: FxHashMap<usize, usize>,
+    /// DynamicHost mode: max number of 8-byte linear-memory scratch slots needed by this chunk.
+    pub max_mem_slots: u32,
 }
 
 /// Build `Atom -> chunk_idx` from chunk 0's top-level `CreateClosure` + `DefineGlobal`
@@ -408,6 +413,8 @@ pub fn analyze_chunk(
         global_math_loads,
         direct_callees,
         local_pure_i32_ok,
+        non_escaping_fn_loads: FxHashMap::default(),
+        max_mem_slots: 0,
     })
 }
 
@@ -701,4 +708,520 @@ pub fn compute_pure_i32_closure(analyses: &FxHashMap<usize, ChunkAnalysis>) -> F
         }
     }
     pure
+}
+
+/// Collect all global `Atom`s that may be mutated after initial script hoisting
+/// (`SetGlobal` anywhere, or `DefineGlobal` in non-script chunks / repeated `DefineGlobal` in script).
+pub fn collect_mutated_globals(program: &CompiledProgram) -> FxHashSet<Atom> {
+    let mut mutated = FxHashSet::default();
+    let mut seen_script_defs = FxHashSet::default();
+    for (cidx, chunk) in program.chunks.iter().enumerate() {
+        for ins in &chunk.code {
+            match ins.op {
+                Op::SetGlobal => {
+                    mutated.insert(Atom(ins.get_u32()));
+                }
+                Op::DefineGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    if cidx != 0 || !seen_script_defs.insert(atom) {
+                        mutated.insert(atom);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    mutated
+}
+
+fn is_dynamic_direct_callee_ok(program: &CompiledProgram, target_idx: usize) -> bool {
+    let Some(c) = program.chunks.get(target_idx) else {
+        return false;
+    };
+    !c.is_async && !c.is_generator && !c.has_rest_param && !c.uses_arguments && c.upvalues.is_empty()
+}
+
+fn step_regval_dynamic(
+    program: &CompiledProgram,
+    chunk: &Chunk,
+    pc: usize,
+    global_fn_map: &FxHashMap<Atom, usize>,
+    mutated_globals: &FxHashSet<Atom>,
+    state: &mut [RegVal],
+) {
+    let ins = chunk.code[pc];
+    let dst = ins.dst as usize;
+    match ins.op {
+        Op::Move => {
+            if dst < state.len() && (ins.a as usize) < state.len() {
+                state[dst] = state[ins.a as usize];
+            }
+        }
+        Op::GetGlobal => {
+            let atom = Atom(ins.get_u32());
+            if dst < state.len() {
+                if !mutated_globals.contains(&atom) {
+                    if let Some(&target) = global_fn_map.get(&atom) {
+                        if is_dynamic_direct_callee_ok(program, target) {
+                            state[dst] = RegVal::ChunkFn(target);
+                            return;
+                        }
+                    }
+                }
+                state[dst] = RegVal::Dynamic;
+            }
+        }
+        Op::IterNext => {
+            if dst < state.len() {
+                state[dst] = RegVal::Dynamic;
+            }
+            if (ins.b as usize) < state.len() {
+                state[ins.b as usize] = RegVal::Dynamic;
+            }
+        }
+        Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::DefineMethod
+        | Op::DefineComputedProp
+        | Op::SetElem
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::Throw
+        | Op::IterClose
+        | Op::RequireObjectCoercible => {
+            // None of these overwrite a register with a new value.
+        }
+        _ => {
+            if dst < state.len() {
+                state[dst] = RegVal::Dynamic;
+            }
+        }
+    }
+}
+
+/// Returns `true` if `ins` reads register `r` (excluding the callee operand `ins.a` of a
+/// resolved direct `Op::Call` when `ignore_direct_call_callee` is `true`).
+fn instr_reads_reg(ins: kodra_bytecode::Instr, r: u16, ignore_direct_call_callee: bool) -> bool {
+    let in_range = |base: u16, count: u16| r >= base && (r - base) < count;
+    match ins.op {
+        Op::LoadUndefined
+        | Op::LoadNull
+        | Op::LoadBool
+        | Op::LoadInt
+        | Op::LoadConst
+        | Op::LoadThis
+        | Op::GetGlobal
+        | Op::TypeofGlobal
+        | Op::NewObject
+        | Op::CreateClosure => false,
+
+        Op::Move
+        | Op::Neg
+        | Op::ToNumber
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::AddIntImm
+        | Op::GetProp
+        | Op::DeleteProp
+        | Op::GetLength
+        | Op::ForInKeys
+        | Op::IterInit
+        | Op::IterNext
+        | Op::Throw
+        | Op::RequireObjectCoercible => ins.a == r,
+
+        Op::Inc | Op::Dec | Op::SetGlobal | Op::DefineGlobal => ins.dst == r,
+
+        Op::SetProp
+        | Op::DefineProp
+        | Op::DefineMethod
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread => ins.dst == r || ins.a == r,
+
+        Op::SetElem | Op::DefineComputedProp => ins.dst == r || ins.a == r || ins.b == r,
+
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Ushr
+        | Op::Eq
+        | Op::Neq
+        | Op::StrictEq
+        | Op::StrictNeq
+        | Op::Lt
+        | Op::Lte
+        | Op::Gt
+        | Op::Gte
+        | Op::In
+        | Op::Instanceof
+        | Op::GetElem
+        | Op::DeleteElem
+        | Op::ConstructSpread
+        | Op::IterClose => ins.a == r || ins.b == r,
+
+        Op::NewObjectLiteral => in_range(ins.b, ins.flags as u16),
+        Op::NewArray | Op::ConcatStr => in_range(ins.a, ins.b),
+        Op::Call => {
+            (!ignore_direct_call_callee && ins.a == r) || in_range(ins.b, ins.flags as u16)
+        }
+        Op::CallThis => ins.a == r || ins.b == r || in_range(ins.b + 1, ins.flags as u16),
+        Op::Construct => ins.a == r || in_range(ins.b, ins.flags as u16),
+        Op::CallSpread => ins.a == r || ins.b == r || (ins.flags != 0 && ins.dst == r),
+
+        _ => true,
+    }
+}
+
+fn term_reads_reg(term: Terminator, r: u16) -> bool {
+    match term {
+        Terminator::Return(x) => x == r,
+        Terminator::ReturnUndefined | Terminator::Jump(_) => false,
+        Terminator::Branch { cond, .. } => match cond {
+            CondKind::Truthy(x) | CondKind::Nullish(x) => x == r,
+            CondKind::Lt(a, b)
+            | CondKind::Lte(a, b)
+            | CondKind::Gt(a, b)
+            | CondKind::Gte(a, b)
+            | CondKind::StrictEq(a, b)
+            | CondKind::StrictNeq(a, b) => a == r || b == r,
+        },
+    }
+}
+
+fn instr_writes_reg(ins: kodra_bytecode::Instr, r: u16) -> bool {
+    match ins.op {
+        Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::DefineMethod
+        | Op::DefineComputedProp
+        | Op::SetElem
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::Throw
+        | Op::IterClose
+        | Op::RequireObjectCoercible => false,
+        Op::IterNext => ins.dst == r || ins.b == r,
+        _ => ins.dst == r,
+    }
+}
+
+/// Analyze a single chunk for `CompileMode::DynamicHost` eligibility, direct intra-module
+/// call resolution, linear-memory scratch frame size, and non-escaping function loads.
+pub fn analyze_chunk_dynamic(
+    program: &CompiledProgram,
+    chunk_idx: usize,
+    global_fn_map: &FxHashMap<Atom, usize>,
+    mutated_globals: &FxHashSet<Atom>,
+) -> Result<ChunkAnalysis, WasmAotError> {
+    let chunk = program
+        .chunks
+        .get(chunk_idx)
+        .ok_or(WasmAotError::InvalidChunkIndex(chunk_idx))?;
+
+    if chunk.is_async {
+        return Err(WasmAotError::UnsupportedFeature {
+            chunk_idx,
+            reason: "async functions are not supported in DynamicHost Wasm AOT",
+        });
+    }
+    if chunk.is_generator {
+        return Err(WasmAotError::UnsupportedFeature {
+            chunk_idx,
+            reason: "generator functions are not supported in DynamicHost Wasm AOT",
+        });
+    }
+    if chunk.has_rest_param {
+        return Err(WasmAotError::UnsupportedFeature {
+            chunk_idx,
+            reason: "rest parameters are not supported in DynamicHost Wasm AOT",
+        });
+    }
+    if chunk.uses_arguments {
+        return Err(WasmAotError::UnsupportedFeature {
+            chunk_idx,
+            reason: "arguments object is not supported in DynamicHost Wasm AOT",
+        });
+    }
+    if !chunk.upvalues.is_empty() {
+        return Err(WasmAotError::UnsupportedFeature {
+            chunk_idx,
+            reason: "closures capturing upvalues are not supported in DynamicHost Wasm AOT",
+        });
+    }
+
+    let cfg = Cfg::build(chunk);
+    let num_regs = (chunk.max_regs as usize).max(chunk.param_count as usize);
+    let num_blks = cfg.blocks.len();
+
+    // 1. Forward dataflow for direct intra-module calls to non-mutated top-level functions.
+    let mut blk_in = vec![vec![RegVal::Uninit; num_regs]; num_blks];
+    for r in 0..chunk.param_count as usize {
+        blk_in[0][r] = RegVal::Dynamic;
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &cfg.blocks {
+            let mut state = blk_in[blk.id].clone();
+            for &pc in &blk.body_pcs {
+                step_regval_dynamic(program, chunk, pc, global_fn_map, mutated_globals, &mut state);
+            }
+            for &succ in &cfg.succs[blk.id] {
+                for r in 0..num_regs {
+                    let joined = blk_in[succ][r].join(state[r]);
+                    if joined != blk_in[succ][r] {
+                        blk_in[succ][r] = joined;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Validate every reachable instruction and compute linear memory scratch frame size.
+    let mut call_targets = FxHashMap::default();
+    let mut global_fn_loads = FxHashMap::default();
+    let mut direct_callees = FxHashSet::default();
+    let mut max_mem_slots = 0u32;
+
+    for blk in &cfg.blocks {
+        let mut state = blk_in[blk.id].clone();
+        for &pc in &blk.body_pcs {
+            let ins = chunk.code[pc];
+            match ins.op {
+                Op::Move
+                | Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadThis
+                | Op::LoadConst
+                | Op::SetGlobal
+                | Op::DefineGlobal
+                | Op::TypeofGlobal
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Pow
+                | Op::AddIntImm
+                | Op::Inc
+                | Op::Dec
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::Neg
+                | Op::ToNumber
+                | Op::Not
+                | Op::BitNot
+                | Op::Typeof
+                | Op::Eq
+                | Op::Neq
+                | Op::StrictEq
+                | Op::StrictNeq
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::In
+                | Op::Instanceof
+                | Op::NewObject
+                | Op::ArrayPush
+                | Op::ArraySpread
+                | Op::ObjectSpread
+                | Op::GetProp
+                | Op::SetProp
+                | Op::DefineProp
+                | Op::DefineMethod
+                | Op::DeleteProp
+                | Op::GetElem
+                | Op::SetElem
+                | Op::DeleteElem
+                | Op::GetLength
+                | Op::CallSpread
+                | Op::ConstructSpread
+                | Op::Throw
+                | Op::ForInKeys
+                | Op::RequireObjectCoercible => {}
+
+                Op::DefineComputedProp => {
+                    if ins.flags != 0 {
+                        return Err(WasmAotError::UnsupportedOpcode {
+                            chunk_idx,
+                            pc,
+                            op: ins.op,
+                        });
+                    }
+                }
+
+                Op::IterInit => {
+                    if ins.flags != 0 {
+                        return Err(WasmAotError::UnsupportedFeature {
+                            chunk_idx,
+                            reason: "async iterators are not supported in DynamicHost Wasm AOT",
+                        });
+                    }
+                }
+                Op::IterNext => {
+                    if ins.flags != 0 {
+                        return Err(WasmAotError::UnsupportedFeature {
+                            chunk_idx,
+                            reason: "async iterators are not supported in DynamicHost Wasm AOT",
+                        });
+                    }
+                    // Needs 4 bytes (1 8-byte slot) in linear memory for `done_ptr`.
+                    max_mem_slots = max_mem_slots.max(1);
+                }
+                Op::IterClose => {
+                    if (ins.flags & 2) != 0 {
+                        return Err(WasmAotError::UnsupportedFeature {
+                            chunk_idx,
+                            reason: "async iterator close is not supported in DynamicHost Wasm AOT",
+                        });
+                    }
+                }
+
+                Op::NewObjectLiteral | Op::Construct | Op::CallThis => {
+                    max_mem_slots = max_mem_slots.max(ins.flags as u32);
+                }
+
+                Op::NewArray | Op::ConcatStr => {
+                    max_mem_slots = max_mem_slots.max(ins.b as u32);
+                }
+
+                Op::GetGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    if !mutated_globals.contains(&atom) {
+                        if let Some(&target_idx) = global_fn_map.get(&atom) {
+                            if is_dynamic_direct_callee_ok(program, target_idx) {
+                                global_fn_loads.insert(pc, target_idx);
+                            }
+                        }
+                    }
+                }
+
+                Op::CreateClosure => {
+                    let target = ins.get_u32() as usize;
+                    let target_chunk = program
+                        .chunks
+                        .get(target)
+                        .ok_or(WasmAotError::InvalidChunkIndex(target))?;
+                    if !target_chunk.upvalues.is_empty() {
+                        return Err(WasmAotError::UnsupportedFeature {
+                            chunk_idx,
+                            reason: "nested closure capturing upvalues is not supported in DynamicHost Wasm AOT",
+                        });
+                    }
+                }
+
+                Op::Call => {
+                    max_mem_slots = max_mem_slots.max(ins.flags as u32);
+                    let callee_state = state.get(ins.a as usize).copied().unwrap_or(RegVal::Dynamic);
+                    if let RegVal::ChunkFn(target_idx) = callee_state {
+                        call_targets.insert(pc, CallTarget::Chunk(target_idx));
+                        direct_callees.insert(target_idx);
+                    }
+                }
+
+                _ => {
+                    return Err(WasmAotError::UnsupportedOpcode {
+                        chunk_idx,
+                        pc,
+                        op: ins.op,
+                    });
+                }
+            }
+            step_regval_dynamic(program, chunk, pc, global_fn_map, mutated_globals, &mut state);
+        }
+    }
+
+    // 3. Identify provably non-escaping `GetGlobal` loads of direct-call functions so we can
+    //    skip calling `kodra.get_global` on hot recursive / helper call sites!
+    let mut non_escaping_fn_loads = FxHashMap::default();
+    if !global_fn_loads.is_empty() {
+        let mut regs_read_outside_direct_callee = FxHashSet::default();
+        for blk in &cfg.blocks {
+            for &pc in &blk.body_pcs {
+                let ins = chunk.code[pc];
+                let is_direct_call =
+                    ins.op == Op::Call && matches!(call_targets.get(&pc), Some(CallTarget::Chunk(_)));
+                for r in 0..num_regs as u16 {
+                    if instr_reads_reg(ins, r, is_direct_call) {
+                        regs_read_outside_direct_callee.insert(r);
+                    }
+                }
+            }
+            for r in 0..num_regs as u16 {
+                if term_reads_reg(blk.term, r) {
+                    regs_read_outside_direct_callee.insert(r);
+                }
+            }
+        }
+
+        for blk in &cfg.blocks {
+            for (pos, &pc) in blk.body_pcs.iter().enumerate() {
+                let Some(&target_idx) = global_fn_loads.get(&pc) else {
+                    continue;
+                };
+                let r = chunk.code[pc].dst;
+                if !regs_read_outside_direct_callee.contains(&r) {
+                    non_escaping_fn_loads.insert(pc, target_idx);
+                    continue;
+                }
+                // Local block check: if `r` is overwritten before block exit and every read
+                // before overwrite is strictly the callee of a resolved direct `Op::Call`, it
+                // cannot escape either!
+                let mut safe = false;
+                for &next_pc in &blk.body_pcs[pos + 1..] {
+                    let next_ins = chunk.code[next_pc];
+                    let is_direct_call = next_ins.op == Op::Call
+                        && matches!(call_targets.get(&next_pc), Some(CallTarget::Chunk(_)));
+                    if instr_reads_reg(next_ins, r, is_direct_call) {
+                        break;
+                    }
+                    if instr_writes_reg(next_ins, r) {
+                        safe = true;
+                        break;
+                    }
+                }
+                if safe {
+                    non_escaping_fn_loads.insert(pc, target_idx);
+                }
+            }
+        }
+    }
+
+    Ok(ChunkAnalysis {
+        chunk_idx,
+        cfg,
+        call_targets,
+        prop_rewrites: FxHashMap::default(),
+        global_fn_loads,
+        global_math_loads: FxHashSet::default(),
+        direct_callees,
+        local_pure_i32_ok: false,
+        non_escaping_fn_loads,
+        max_mem_slots,
+    })
 }

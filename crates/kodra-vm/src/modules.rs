@@ -1,15 +1,38 @@
 //! ES Modules (`import`, `export`, live bindings, circular graphs, `import.meta`, dynamic `import()`).
 
+use crate::builtins;
+use crate::heap::{
+    Accessor, BoundFnData, ModuleNamespaceData, ObjKind, PromiseData, PromiseState,
+    FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, NO_EXTRA,
+};
+use crate::shape::INVALID_OBJ;
 use crate::value::Value;
-use crate::vm::{RuntimeError, Vm};
-use kodra_ast::Atom;
-use rustc_hash::FxHashMap;
-use std::path::{Path, PathBuf};
+use crate::vm::{Microtask, RuntimeError, Vm};
+use kodra_ast::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::{Component, Path, PathBuf};
 
 /// Pluggable host module resolver & source loader (filesystem for CLI/Test262, in-memory for Convex W1).
 pub trait ModuleLoader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String>;
     fn load(&self, resolved_id: &str) -> Result<String, String>;
+}
+
+/// Normalize `.` and `..` path segments lexically without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Filesystem-backed ES module loader resolving relative paths against the referrer's directory.
@@ -35,12 +58,15 @@ impl ModuleLoader for FileSystemModuleLoader {
         } else {
             base.join(specifier)
         };
-        let canonical = candidate.canonicalize().unwrap_or(candidate);
+        let canonical = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_path(&candidate));
         Ok(canonical.to_string_lossy().into_owned())
     }
 
     fn load(&self, resolved_id: &str) -> Result<String, String> {
-        std::fs::read_to_string(resolved_id).map_err(|e| format!("Cannot load module '{resolved_id}': {e}"))
+        std::fs::read_to_string(resolved_id)
+            .map_err(|e| format!("Cannot load module '{resolved_id}': {e}"))
     }
 }
 
@@ -61,13 +87,35 @@ impl InMemoryModuleLoader {
 }
 
 impl ModuleLoader for InMemoryModuleLoader {
-    fn resolve(&self, specifier: &str, _referrer: Option<&str>) -> Result<String, String> {
+    fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
         if self.modules.contains_key(specifier) {
             return Ok(specifier.to_owned());
+        }
+        // Try relative resolution against referrer's directory when specifier starts with `./` or `../`.
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            if let Some(ref_id) = referrer {
+                if let Some(parent) = Path::new(ref_id).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let joined = normalize_path(&parent.join(specifier));
+                        let joined_str = joined.to_string_lossy().replace('\\', "/");
+                        if self.modules.contains_key(&joined_str) {
+                            return Ok(joined_str);
+                        }
+                        let with_dot = format!("./{joined_str}");
+                        if self.modules.contains_key(&with_dot) {
+                            return Ok(with_dot);
+                        }
+                    }
+                }
+            }
         }
         let stripped = specifier.strip_prefix("./").unwrap_or(specifier);
         if self.modules.contains_key(stripped) {
             return Ok(stripped.to_owned());
+        }
+        let with_dot = format!("./{stripped}");
+        if self.modules.contains_key(&with_dot) {
+            return Ok(with_dot);
         }
         Err(format!("Cannot find module '{specifier}'"))
     }
@@ -80,6 +128,53 @@ impl ModuleLoader for InMemoryModuleLoader {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleEvalState {
+    Linked,
+    Evaluating,
+    Evaluated,
+    Errored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportResolution {
+    Found(usize),
+    NotFound,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BindingCell {
+    pub env_oid: u32,
+    pub local_atom: Atom,
+    pub is_const: bool,
+    pub initialized: bool,
+    pub ns_targets: Vec<(u32, Atom)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleRecord {
+    pub state: ModuleEvalState,
+    pub ns_oid: u32,
+    pub deps: Vec<String>,
+    pub resolved_exports: FxHashMap<Atom, ExportResolution>,
+    pub body_thunk_oid: Option<u32>,
+    /// Key atom into `ModuleState::error_holder_oid` when `state == Errored`.
+    pub error_key: Option<Atom>,
+    /// Cycle root canonical module ID (Tarjan SCC root per ECMA-262 §16.2.1.5.3).
+    pub cycle_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModuleNativeHelpers {
+    get_fn_oid: u32,
+    set_fn_oid: u32,
+    init_fn_oid: u32,
+    imp_err_fn_oid: u32,
+    dyn_import_fn_oid: u32,
+    dyn_import_job_fn_oid: u32,
+}
+
 /// Per-VM ES module graph cache, loader, and active referrer stack.
 #[derive(Default)]
 pub struct ModuleState {
@@ -90,8 +185,14 @@ pub struct ModuleState {
     pub active_stack: Vec<String>,
     /// Cached `import.meta` objects per canonical module ID.
     pub meta_cache: FxHashMap<String, u32>,
-    /// Extra GC-rooted module environment objects.
+    /// Extra GC-rooted module environment objects (envs, inits, imports, thunks, native helpers).
     pub env_roots: Vec<u32>,
+    pub(crate) records: FxHashMap<String, ModuleRecord>,
+    pub(crate) cells: Vec<BindingCell>,
+    /// Canonical namespace `BindingCell` per `ns_oid` (so `export * as foo` and `import * as foo; export { foo }` share identity).
+    ns_cells: FxHashMap<u32, usize>,
+    error_holder_oid: Option<u32>,
+    helpers: Option<ModuleNativeHelpers>,
 }
 
 impl ModuleState {
@@ -101,36 +202,2583 @@ impl ModuleState {
             .copied()
             .chain(self.meta_cache.values().copied())
             .chain(self.env_roots.iter().copied())
+            .chain(self.error_holder_oid.into_iter())
     }
 }
 
-pub(crate) fn dynamic_import(vm: &mut Vm, _specifier: Value) -> Result<Value, Value> {
-    let err = vm.throw_type_error("Dynamic import() not yet implemented");
-    Ok(crate::builtins::make_rejected_promise(vm, err))
+// ---------- Native Binding Accessors & Helpers ----------
+
+fn ensure_native_helpers(vm: &mut Vm) -> ModuleNativeHelpers {
+    if let Some(h) = vm.module_state.helpers {
+        return h;
+    }
+    let a_get = vm.interner.intern("\x01mod_get");
+    let a_set = vm.interner.intern("\x01mod_set");
+    let a_init = vm.interner.intern("\x01mod_init_fn");
+    let a_err = vm.interner.intern("\x01mod_imp_err");
+    let a_dyn = vm.interner.intern("\x01mod_dyn_import");
+    let a_job = vm.interner.intern("\x01mod_dyn_job");
+    let get_fn_oid = vm.heap.alloc_native_fn(a_get, native_cell_get);
+    let set_fn_oid = vm.heap.alloc_native_fn(a_set, native_cell_set);
+    let init_fn_oid = vm.heap.alloc_native_fn(a_init, native_cell_init);
+    let imp_err_fn_oid = vm.heap.alloc_native_fn(a_err, native_import_set_err);
+    let dyn_import_fn_oid = vm.heap.alloc_native_fn(a_dyn, native_module_dynamic_import);
+    let dyn_import_job_fn_oid = vm.heap.alloc_native_fn(a_job, native_dynamic_import_job);
+    vm.module_state.env_roots.extend_from_slice(&[
+        get_fn_oid,
+        set_fn_oid,
+        init_fn_oid,
+        imp_err_fn_oid,
+        dyn_import_fn_oid,
+        dyn_import_job_fn_oid,
+    ]);
+    let h = ModuleNativeHelpers {
+        get_fn_oid,
+        set_fn_oid,
+        init_fn_oid,
+        imp_err_fn_oid,
+        dyn_import_fn_oid,
+        dyn_import_job_fn_oid,
+    };
+    vm.module_state.helpers = Some(h);
+    h
+}
+
+fn native_cell_get(vm: &mut Vm, this_val: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = this_val.as_int().unwrap_or(0) as usize;
+    let cell = &vm.module_state.cells[idx];
+    if !cell.initialized {
+        let name = vm.interner.resolve(cell.local_atom).to_owned();
+        return Err(vm.throw_reference_error(format!(
+            "Cannot access '{name}' before initialization"
+        )));
+    }
+    let val = vm
+        .heap
+        .get_own_prop(cell.env_oid, cell.local_atom)
+        .unwrap_or(Value::UNDEFINED);
+    Ok(val)
+}
+
+fn native_cell_set(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = this_val.as_int().unwrap_or(0) as usize;
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (env_oid, local_atom, is_const, initialized) = {
+        let c = &vm.module_state.cells[idx];
+        (c.env_oid, c.local_atom, c.is_const, c.initialized)
+    };
+    if !initialized {
+        let name = vm.interner.resolve(local_atom).to_owned();
+        return Err(vm.throw_reference_error(format!(
+            "Cannot access '{name}' before initialization"
+        )));
+    }
+    if is_const {
+        return Err(vm.throw_type_error("Assignment to constant variable."));
+    }
+    vm.heap.set_own_prop(env_oid, local_atom, val);
+    let targets = vm.module_state.cells[idx].ns_targets.clone();
+    for (ns_oid, export_atom) in targets {
+        vm.heap.set_own_prop(ns_oid, export_atom, val);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn native_cell_init(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = this_val.as_int().unwrap_or(0) as usize;
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (env_oid, local_atom) = {
+        let c = &mut vm.module_state.cells[idx];
+        c.initialized = true;
+        (c.env_oid, c.local_atom)
+    };
+    vm.heap.set_own_prop(env_oid, local_atom, val);
+    let targets = vm.module_state.cells[idx].ns_targets.clone();
+    for (ns_oid, export_atom) in targets {
+        vm.heap.set_own_prop(ns_oid, export_atom, val);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn native_import_set_err(vm: &mut Vm, _this_val: Value, _args: &[Value]) -> Result<Value, Value> {
+    Err(vm.throw_type_error("Assignment to constant variable."))
+}
+
+fn native_module_dynamic_import(
+    vm: &mut Vm,
+    this_referrer: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let spec_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let opts_val = args.get(1).copied();
+    let referrer = this_referrer
+        .as_str_id()
+        .map(|sid| vm.heap.str_ref(sid).to_owned());
+    dynamic_import_with_referrer(vm, spec_val, opts_val, referrer.as_deref())
+}
+
+fn native_dynamic_import_job(
+    vm: &mut Vm,
+    _this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let Some(payload_oid) = args.first().and_then(|v| v.as_obj_id()) else {
+        return Err(vm.throw_type_error("Internal error: missing dynamic import payload"));
+    };
+    let a_spec = vm.interner.intern("spec");
+    let a_ref = vm.interner.intern("ref");
+    let spec_str = vm
+        .heap
+        .get_own_prop(payload_oid, a_spec)
+        .and_then(|v| v.as_str_id())
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+    let referrer = vm
+        .heap
+        .get_own_prop(payload_oid, a_ref)
+        .and_then(|v| v.as_str_id())
+        .map(|sid| vm.heap.str_ref(sid).to_owned());
+
+    let resolved = resolve_with_vm_loader(vm, &spec_str, referrer.as_deref())
+        .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?;
+    let ns_oid = load_link_eval_entry(vm, &resolved, None, false)?;
+    Ok(Value::from_obj_id(ns_oid))
+}
+
+fn get_obj_prop_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result<Value, Value> {
+    let recv = Value::from_obj_id(oid);
+    let mut cur = oid;
+    let mut depth = 0;
+    while cur != INVALID_OBJ && depth < 64 {
+        if let Some(acc) = vm.heap.accessors.get(&(cur, atom)).cloned() {
+            return if let Some(getter) = acc.getter {
+                vm.call_value(getter, recv, &[])
+            } else {
+                Ok(Value::UNDEFINED)
+            };
+        }
+        if let Some(v) = vm.heap.get_own_prop(cur, atom) {
+            return Ok(v);
+        }
+        cur = vm.heap.get_proto(cur);
+        depth += 1;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn validate_import_options(vm: &mut Vm, opts: Value) -> Result<(), Value> {
+    if opts.is_undefined() {
+        return Ok(());
+    }
+    let Some(opts_oid) = opts.as_obj_id() else {
+        return Err(vm.throw_type_error("Import options must be an object"));
+    };
+    let a_with = vm.interner.intern("with");
+    let with_val = get_obj_prop_checked(vm, opts_oid, a_with)?;
+    if with_val.is_undefined() {
+        return Ok(());
+    }
+    let Some(with_oid) = with_val.as_obj_id() else {
+        return Err(vm.throw_type_error("Import options 'with' property must be an object"));
+    };
+    let shape = vm.heap.objects[with_oid as usize].shape;
+    let prop_order = vm.heap.shapes.get(shape).prop_order.clone();
+    for atom in prop_order {
+        let s = vm.interner.resolve(atom);
+        if s.starts_with('\x01') {
+            continue;
+        }
+        if let Some((_, enumerable, _)) = builtins::get_prop_attrs(vm, with_oid, atom) {
+            if !enumerable {
+                continue;
+            }
+        }
+        let val = get_obj_prop_checked(vm, with_oid, atom)?;
+        if !val.is_str() {
+            return Err(vm.throw_type_error("Import attribute value must be a string"));
+        }
+    }
+    Ok(())
+}
+
+fn alloc_bound_cell_fn(vm: &mut Vm, target_fn_oid: u32, cell_idx: usize) -> Value {
+    let bf = vm.heap.alloc_bound_fn(BoundFnData {
+        target: target_fn_oid,
+        bound_this: Value::from_int(cell_idx as i32),
+        bound_args: Vec::new(),
+    });
+    Value::from_obj_id(bf)
+}
+
+fn record_eval_error(vm: &mut Vm, mod_id: &str, err: Value) {
+    let holder = match vm.module_state.error_holder_oid {
+        Some(oid) => oid,
+        None => {
+            let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+            let oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+            vm.module_state.error_holder_oid = Some(oid);
+            oid
+        }
+    };
+    let key = vm.interner.intern(&format!("\x01mod_err:{mod_id}"));
+    vm.heap.set_own_prop(holder, key, err);
+    if let Some(rec) = vm.module_state.records.get_mut(mod_id) {
+        rec.state = ModuleEvalState::Errored;
+        rec.error_key = Some(key);
+    }
+}
+
+fn get_cached_eval_error(vm: &Vm, mod_id: &str) -> Value {
+    if let Some(holder) = vm.module_state.error_holder_oid {
+        if let Some(key) = vm
+            .module_state
+            .records
+            .get(mod_id)
+            .and_then(|r| r.error_key)
+        {
+            if let Some(v) = vm.heap.get_own_prop(holder, key) {
+                return v;
+            }
+        }
+    }
+    Value::UNDEFINED
+}
+
+// ---------- import.meta & Module Namespace Access ----------
+
+fn format_module_url(id: &str) -> String {
+    if id.contains("://") {
+        id.to_owned()
+    } else if id.starts_with('/') {
+        format!("file://{id}")
+    } else {
+        format!("file:///{id}")
+    }
+}
+
+fn get_or_create_import_meta(vm: &mut Vm, mod_id: &str) -> u32 {
+    if let Some(&oid) = vm.module_state.meta_cache.get(mod_id) {
+        return oid;
+    }
+    let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+    let oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+    let url_str = format_module_url(mod_id);
+    let url_atom = vm.interner.intern("url");
+    let url_val = Value::from_str_id(vm.heap.alloc_string(url_str));
+    vm.heap.set_own_prop(oid, url_atom, url_val);
+    vm.module_state.meta_cache.insert(mod_id.to_owned(), oid);
+    oid
 }
 
 pub(crate) fn load_import_meta(vm: &mut Vm) -> Value {
-    let obj = vm.heap.alloc_obj(vm.heap.plain_root_shape, crate::heap::ObjKind::Plain, crate::heap::NO_EXTRA);
-    Value::from_obj_id(obj)
+    let mod_id = vm
+        .module_state
+        .active_stack
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    let oid = get_or_create_import_meta(vm, &mod_id);
+    Value::from_obj_id(oid)
 }
 
 pub(crate) fn module_ns_get(vm: &mut Vm, ns_oid: u32, atom: Atom) -> Result<Value, Value> {
     let extra = vm.heap.objects[ns_oid as usize].extra as usize;
-    let ns = &vm.heap.module_namespaces[extra];
-    for &(export_name, env_oid, local_atom) in &ns.live_bindings {
-        if export_name == atom {
-            return Ok(vm
-                .heap
-                .get_own_prop(env_oid, local_atom)
-                .unwrap_or(Value::UNDEFINED));
+    let found = {
+        let ns = &vm.heap.module_namespaces[extra];
+        ns.live_bindings
+            .iter()
+            .find(|&&(export_name, _, _)| export_name == atom)
+            .copied()
+    };
+    if let Some((export_name, env_oid, local_atom)) = found {
+        let val = vm
+            .heap
+            .get_own_prop(env_oid, local_atom)
+            .unwrap_or(Value::EMPTY);
+        if val == Value::EMPTY {
+            let name = vm.interner.resolve(export_name).to_owned();
+            return Err(vm.throw_reference_error(format!(
+                "Cannot access '{name}' before initialization"
+            )));
         }
+        return Ok(val);
     }
     Ok(vm.heap.get_own_prop(ns_oid, atom).unwrap_or(Value::UNDEFINED))
 }
 
-pub fn eval_module(_vm: &mut Vm, _specifier: &str) -> Result<Value, RuntimeError> {
-    Err(RuntimeError {
-        message: "ES module execution pending".to_owned(),
-        thrown: Value::UNDEFINED,
+// ---------- Dynamic import() ----------
+
+pub(crate) fn dynamic_import(vm: &mut Vm, specifier: Value) -> Result<Value, Value> {
+    let referrer = vm.module_state.active_stack.last().cloned();
+    dynamic_import_with_referrer(vm, specifier, None, referrer.as_deref())
+}
+
+fn dynamic_import_with_referrer(
+    vm: &mut Vm,
+    specifier: Value,
+    options: Option<Value>,
+    referrer: Option<&str>,
+) -> Result<Value, Value> {
+    // ECMA-262 §13.3.10.1 steps 5-6: ToString(specifier), IfAbruptRejectPromise!
+    let spec_str = match builtins::to_string_checked(vm, specifier) {
+        Ok(s) => s,
+        Err(err) => return Ok(builtins::make_rejected_promise(vm, err)),
+    };
+
+    if let Some(opts) = options {
+        if let Err(err) = validate_import_options(vm, opts) {
+            return Ok(builtins::make_rejected_promise(vm, err));
+        }
+    }
+
+    // Fast path: if already resolved & evaluated cleanly, return a fresh fulfilled Promise directly!
+    if let Ok(resolved) = resolve_with_vm_loader(vm, &spec_str, referrer) {
+        if let Some(rec) = vm.module_state.records.get(&resolved) {
+            let root_errored = rec.cycle_root.as_ref().is_some_and(|rid| {
+                vm.module_state
+                    .records
+                    .get(rid)
+                    .is_some_and(|r| r.state == ModuleEvalState::Errored)
+            });
+            if rec.state == ModuleEvalState::Evaluated && !root_errored {
+                let ns_oid = rec.ns_oid;
+                return Ok(builtins::make_resolved_promise(
+                    vm,
+                    Value::from_obj_id(ns_oid),
+                ));
+            }
+        }
+    }
+
+    // Schedule module load/link/evaluate asynchronously via the Promise microtask queue
+    // so dynamic import() never preempts an active DFS module evaluation (ECMA-262 §16.2.1.5.2)!
+    let helpers = ensure_native_helpers(vm);
+    let (prom_oid, pid) = vm.heap.alloc_promise_data(PromiseData {
+        state: PromiseState::Pending,
+        result: Value::UNDEFINED,
+        reactions: Vec::new(),
+    });
+    let payload_oid = vm.heap.alloc_plain_obj();
+    let a_spec = vm.interner.intern("spec");
+    let a_ref = vm.interner.intern("ref");
+    let spec_val = Value::from_str_id(vm.heap.alloc_string(spec_str));
+    vm.heap.set_own_prop(payload_oid, a_spec, spec_val);
+    if let Some(r) = referrer {
+        let ref_val = Value::from_str_id(vm.heap.alloc_str(r));
+        vm.heap.set_own_prop(payload_oid, a_ref, ref_val);
+    }
+    vm.microtasks.push_back(Microtask {
+        callback: Value::from_obj_id(helpers.dyn_import_job_fn_oid),
+        arg: Value::from_obj_id(payload_oid),
+        target_promise: pid,
+    });
+    Ok(Value::from_obj_id(prom_oid))
+}
+
+// ---------- Public Entry Points ----------
+
+/// Resolve, load, link, instantiate, and evaluate an ES module by specifier.
+/// Returns the module's namespace object (`ObjKind::ModuleNamespace`).
+pub fn eval_module(vm: &mut Vm, specifier: &str) -> Result<Value, RuntimeError> {
+    let referrer = vm.module_state.active_stack.last().cloned();
+    let resolved = resolve_with_vm_loader(vm, specifier, referrer.as_deref()).map_err(|msg| {
+        let thrown = builtins::throw_error_kind(vm, "Error", msg.clone());
+        RuntimeError { message: msg, thrown }
+    })?;
+    let ns_oid = load_link_eval_entry(vm, &resolved, None, true).map_err(|thrown| {
+        let message = vm.format_exception(thrown);
+        RuntimeError { message, thrown }
+    })?;
+    Ok(Value::from_obj_id(ns_oid))
+}
+
+/// Parse, link, instantiate, and evaluate an ES module from an in-memory source string with a canonical ID.
+/// Returns the module's namespace object ID (`ns_oid`).
+pub fn eval_module_source(
+    vm: &mut Vm,
+    module_id: &str,
+    source: &str,
+) -> Result<u32, RuntimeError> {
+    load_link_eval_entry(vm, module_id, Some(source), true).map_err(|thrown| {
+        let message = vm.format_exception(thrown);
+        RuntimeError { message, thrown }
     })
+}
+
+fn resolve_with_vm_loader(
+    vm: &Vm,
+    specifier: &str,
+    referrer: Option<&str>,
+) -> Result<String, String> {
+    if let Some(loader) = vm.module_state.loader.as_deref() {
+        loader.resolve(specifier, referrer)
+    } else {
+        let base = std::env::current_dir().unwrap_or_default();
+        FileSystemModuleLoader::new(base).resolve(specifier, referrer)
+    }
+}
+
+fn load_with_vm_loader(vm: &Vm, resolved_id: &str) -> Result<String, String> {
+    if let Some(loader) = vm.module_state.loader.as_deref() {
+        loader.load(resolved_id)
+    } else {
+        let base = std::env::current_dir().unwrap_or_default();
+        FileSystemModuleLoader::new(base).load(resolved_id)
+    }
+}
+
+// ---------- Graph Loading, Linking, Instantiation & Evaluation ----------
+
+struct ParsedModule {
+    id: String,
+    program: Program,
+    deps: Vec<String>,
+    dep_map: FxHashMap<String, String>,
+}
+
+enum RawImportEntry {
+    Default { local: Atom, dep_id: String },
+    Namespace { local: Atom, dep_id: String },
+    Named { local: Atom, dep_id: String, imported: Atom },
+}
+
+struct ModuleLinkInfo {
+    id: String,
+    ns_oid: u32,
+    env_oid: u32,
+    init_oid: u32,
+    imp_oid: u32,
+    deps: Vec<String>,
+    local_env_names: FxHashSet<Atom>,
+    import_names: FxHashSet<Atom>,
+    direct_exports: FxHashMap<Atom, usize>,
+    indirect_exports: FxHashMap<Atom, (String, Atom)>,
+    star_as_exports: FxHashMap<Atom, usize>,
+    star_exports: Vec<String>,
+    imports: Vec<RawImportEntry>,
+}
+
+fn load_link_eval_entry(
+    vm: &mut Vm,
+    entry_id: &str,
+    entry_source: Option<&str>,
+    drain: bool,
+) -> Result<u32, Value> {
+    // Fast path: already in graph
+    if let Some(rec) = vm.module_state.records.get(entry_id) {
+        // Redirect to cycle root if part of an errored SCC (ECMA-262 §16.2.1.5.3)!
+        if let Some(root_id) = rec.cycle_root.clone() {
+            if let Some(root_rec) = vm.module_state.records.get(&root_id) {
+                if root_rec.state == ModuleEvalState::Errored {
+                    return Err(get_cached_eval_error(vm, &root_id));
+                }
+            }
+        }
+        match rec.state {
+            ModuleEvalState::Evaluated | ModuleEvalState::Evaluating => {
+                return Ok(rec.ns_oid);
+            }
+            ModuleEvalState::Errored => {
+                return Err(get_cached_eval_error(vm, entry_id));
+            }
+            ModuleEvalState::Linked => {
+                let ns_oid = rec.ns_oid;
+                evaluate_module_entry(vm, entry_id)?;
+                if drain {
+                    vm.drain_microtasks();
+                }
+                return Ok(ns_oid);
+            }
+        }
+    }
+
+    // Phase 1: Recursively load & parse all uncached modules in the dependency graph
+    let mut batch: Vec<ParsedModule> = Vec::new();
+    let mut batch_index: FxHashMap<String, usize> = FxHashMap::default();
+    load_graph_dfs(vm, entry_id, entry_source, &mut batch, &mut batch_index)?;
+
+    // Phase 2: Link, validate exports & imports, build live namespace objects
+    let helpers = ensure_native_helpers(vm);
+    let cell_mark = vm.module_state.cells.len();
+    let env_root_mark = vm.module_state.env_roots.len();
+    let link_infos = match link_batch(vm, &batch, helpers) {
+        Ok(infos) => infos,
+        Err(err) => {
+            vm.module_state.cells.truncate(cell_mark);
+            vm.module_state.env_roots.truncate(env_root_mark);
+            return Err(err);
+        }
+    };
+
+    // Commit linked module records & namespace cache BEFORE instantiation/evaluation
+    let mut committed_ids: Vec<String> = Vec::with_capacity(link_infos.len());
+    for (pm, info) in batch.iter().zip(link_infos.iter()) {
+        vm.module_state.cache.insert(pm.id.clone(), info.ns_oid);
+        committed_ids.push(pm.id.clone());
+    }
+
+    // Phase 3: Lower, compile, and instantiate (hoist) every module in the batch BEFORE running any body!
+    for (pm, info) in batch.into_iter().zip(link_infos.into_iter()) {
+        let res = instantiate_module(vm, pm, info, helpers);
+        if let Err(err) = res {
+            // Rollback if instantiation fails unexpectedly
+            for id in &committed_ids {
+                vm.module_state.cache.remove(id);
+                vm.module_state.records.remove(id);
+            }
+            return Err(err);
+        }
+    }
+
+    // Phase 4: Evaluate entry module (post-order DFS over dependencies)
+    evaluate_module_entry(vm, entry_id)?;
+    let ns_oid = vm.module_state.records[entry_id].ns_oid;
+    if drain {
+        vm.drain_microtasks();
+    }
+    Ok(ns_oid)
+}
+
+fn load_graph_dfs(
+    vm: &mut Vm,
+    mod_id: &str,
+    inline_source: Option<&str>,
+    batch: &mut Vec<ParsedModule>,
+    batch_index: &mut FxHashMap<String, usize>,
+) -> Result<(), Value> {
+    if vm.module_state.records.contains_key(mod_id) || batch_index.contains_key(mod_id) {
+        return Ok(());
+    }
+
+    let source = match inline_source {
+        Some(s) => s.to_owned(),
+        None => load_with_vm_loader(vm, mod_id)
+            .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?,
+    };
+
+    let program = kodra_parser::parse_module(&source, &mut vm.interner)
+        .map_err(|e| vm.throw_syntax_error(e.to_string()))?;
+
+    // Collect static module requests in source order
+    let mut raw_specs: Vec<String> = Vec::new();
+    for stmt in &program.body {
+        match &stmt.kind {
+            StmtKind::Import(decl) => raw_specs.push(decl.source.to_string()),
+            StmtKind::ExportNamed(decl) => {
+                if let Some(src) = &decl.source {
+                    raw_specs.push(src.to_string());
+                }
+            }
+            StmtKind::ExportAll(decl) => raw_specs.push(decl.source.to_string()),
+            _ => {}
+        }
+    }
+
+    let mut deps: Vec<String> = Vec::new();
+    let mut dep_map: FxHashMap<String, String> = FxHashMap::default();
+    for spec in raw_specs {
+        let dep_id = if let Some(existing) = dep_map.get(&spec) {
+            existing.clone()
+        } else {
+            let resolved = resolve_with_vm_loader(vm, &spec, Some(mod_id))
+                .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?;
+            dep_map.insert(spec, resolved.clone());
+            resolved
+        };
+        if !deps.contains(&dep_id) {
+            deps.push(dep_id);
+        }
+    }
+
+    let idx = batch.len();
+    batch_index.insert(mod_id.to_owned(), idx);
+    let deps_clone = deps.clone();
+    batch.push(ParsedModule {
+        id: mod_id.to_owned(),
+        program,
+        deps,
+        dep_map,
+    });
+
+    for dep_id in deps_clone {
+        load_graph_dfs(vm, &dep_id, None, batch, batch_index)?;
+    }
+
+    Ok(())
+}
+
+fn link_batch(
+    vm: &mut Vm,
+    batch: &[ParsedModule],
+    helpers: ModuleNativeHelpers,
+) -> Result<Vec<ModuleLinkInfo>, Value> {
+    let default_slot_atom = vm.interner.intern("\x01default");
+    let mut infos: Vec<ModuleLinkInfo> = Vec::with_capacity(batch.len());
+    let mut info_idx_by_id: FxHashMap<String, usize> = FxHashMap::default();
+
+    // Pass A: Allocate module env/init/imp/ns objects & local BindingCells
+    for pm in batch {
+        let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+        let env_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let init_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let imp_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let ns_oid = vm.heap.alloc_module_namespace(ModuleNamespaceData::default());
+
+        vm.heap.objects[env_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.heap.objects[init_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.heap.objects[imp_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.module_state
+            .env_roots
+            .extend_from_slice(&[env_oid, init_oid, imp_oid, ns_oid]);
+
+        let mut local_env_names: FxHashSet<Atom> = FxHashSet::default();
+        let mut local_cells: FxHashMap<Atom, usize> = FxHashMap::default();
+        let mut import_names: FxHashSet<Atom> = FxHashSet::default();
+        let mut direct_exports: FxHashMap<Atom, usize> = FxHashMap::default();
+        let mut indirect_exports: FxHashMap<Atom, (String, Atom)> = FxHashMap::default();
+        let mut pending_local_exports: Vec<(Atom, Atom)> = Vec::new();
+        let mut star_exports: Vec<String> = Vec::new();
+        let mut imports: Vec<RawImportEntry> = Vec::new();
+
+        let mut add_local_cell = |vm: &mut Vm, name: Atom, is_const: bool| -> usize {
+            if let Some(&existing) = local_cells.get(&name) {
+                return existing;
+            }
+            let cell_idx = vm.module_state.cells.len();
+            vm.module_state.cells.push(BindingCell {
+                env_oid,
+                local_atom: name,
+                is_const,
+                initialized: false,
+                ns_targets: Vec::new(),
+            });
+            vm.heap.set_own_prop(env_oid, name, Value::EMPTY);
+            let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
+            let set_fn = alloc_bound_cell_fn(vm, helpers.set_fn_oid, cell_idx);
+            let init_fn = alloc_bound_cell_fn(vm, helpers.init_fn_oid, cell_idx);
+            vm.heap.accessors.insert(
+                (env_oid, name),
+                Accessor {
+                    getter: Some(get_fn),
+                    setter: Some(set_fn),
+                },
+            );
+            vm.heap.accessors.insert(
+                (init_oid, name),
+                Accessor {
+                    getter: None,
+                    setter: Some(init_fn),
+                },
+            );
+            local_env_names.insert(name);
+            local_cells.insert(name, cell_idx);
+            cell_idx
+        };
+
+        // 1. Collect all hoisted `var` names across the module (outside nested functions)
+        let mut hoisted_vars: Vec<Atom> = Vec::new();
+        for stmt in &pm.program.body {
+            collect_module_hoisted_vars_stmt(stmt, &mut hoisted_vars);
+        }
+        for atom in hoisted_vars {
+            add_local_cell(vm, atom, false);
+        }
+
+        // 2. Collect top-level lexical declarations, functions, classes, imports, exports
+        for stmt in &pm.program.body {
+            match &stmt.kind {
+                StmtKind::Import(decl) => {
+                    let dep_id = pm.dep_map[&*decl.source].clone();
+                    for spec in &decl.specifiers {
+                        match *spec {
+                            ImportSpecifier::Default { local, .. } => {
+                                import_names.insert(local);
+                                imports.push(RawImportEntry::Default {
+                                    local,
+                                    dep_id: dep_id.clone(),
+                                });
+                            }
+                            ImportSpecifier::Namespace { local, .. } => {
+                                import_names.insert(local);
+                                imports.push(RawImportEntry::Namespace {
+                                    local,
+                                    dep_id: dep_id.clone(),
+                                });
+                            }
+                            ImportSpecifier::Named { imported, local, .. } => {
+                                import_names.insert(local);
+                                imports.push(RawImportEntry::Named {
+                                    local,
+                                    dep_id: dep_id.clone(),
+                                    imported,
+                                });
+                            }
+                        }
+                    }
+                }
+                StmtKind::VarDecl { kind: kind @ (VarKind::Let | VarKind::Const), decls } => {
+                    let is_const = *kind == VarKind::Const;
+                    for d in decls {
+                        let mut names = Vec::new();
+                        collect_binding_atoms(&d.pattern, &mut names);
+                        for a in names {
+                            add_local_cell(vm, a, is_const);
+                        }
+                    }
+                }
+                StmtKind::FnDecl(func) => {
+                    if let Some(name) = func.name {
+                        add_local_cell(vm, name, false);
+                    }
+                }
+                StmtKind::ClassDecl(cls) => {
+                    if let Some(name) = cls.name {
+                        add_local_cell(vm, name, false);
+                    }
+                }
+                StmtKind::ExportDecl(inner) => match &inner.kind {
+                    StmtKind::VarDecl { kind, decls } => {
+                        let is_const = *kind == VarKind::Const;
+                        for d in decls {
+                            let mut names = Vec::new();
+                            collect_binding_atoms(&d.pattern, &mut names);
+                            for a in names {
+                                let cell = add_local_cell(vm, a, is_const);
+                                direct_exports.insert(a, cell);
+                            }
+                        }
+                    }
+                    StmtKind::FnDecl(func) => {
+                        if let Some(name) = func.name {
+                            let cell = add_local_cell(vm, name, false);
+                            direct_exports.insert(name, cell);
+                        }
+                    }
+                    StmtKind::ClassDecl(cls) => {
+                        if let Some(name) = cls.name {
+                            let cell = add_local_cell(vm, name, false);
+                            direct_exports.insert(name, cell);
+                        }
+                    }
+                    _ => {}
+                },
+                StmtKind::ExportDefault(kind) => {
+                    let slot_atom = match kind {
+                        ExportDefaultKind::FnDecl(func) => func.name.unwrap_or(default_slot_atom),
+                        ExportDefaultKind::ClassDecl(cls) => cls.name.unwrap_or(default_slot_atom),
+                        ExportDefaultKind::Expr(_) => default_slot_atom,
+                    };
+                    let cell = add_local_cell(vm, slot_atom, false);
+                    direct_exports.insert(atoms::DEFAULT, cell);
+                }
+                StmtKind::ExportNamed(decl) => {
+                    if let Some(src) = &decl.source {
+                        let dep_id = pm.dep_map[&**src].clone();
+                        for spec in &decl.specifiers {
+                            indirect_exports
+                                .insert(spec.exported, (dep_id.clone(), spec.local));
+                        }
+                    } else {
+                        for spec in &decl.specifiers {
+                            pending_local_exports.push((spec.exported, spec.local));
+                        }
+                    }
+                }
+                StmtKind::ExportAll(decl) => {
+                    let dep_id = pm.dep_map[&*decl.source].clone();
+                    if decl.exported.is_none() {
+                        star_exports.push(dep_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Map local `export { a as b }` to either a direct local cell or indirect import (namespace imports handled in Pass B)
+        for (exported, local) in pending_local_exports {
+            if let Some(&cell) = local_cells.get(&local) {
+                direct_exports.insert(exported, cell);
+            } else {
+                // Must be a re-export of an imported binding!
+                for imp in &imports {
+                    match imp {
+                        RawImportEntry::Default { local: l, dep_id } if *l == local => {
+                            indirect_exports.insert(exported, (dep_id.clone(), atoms::DEFAULT));
+                            break;
+                        }
+                        RawImportEntry::Named { local: l, dep_id, imported } if *l == local => {
+                            indirect_exports.insert(exported, (dep_id.clone(), *imported));
+                            break;
+                        }
+                        RawImportEntry::Namespace { local: l, .. } if *l == local => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let idx = infos.len();
+        info_idx_by_id.insert(pm.id.clone(), idx);
+        infos.push(ModuleLinkInfo {
+            id: pm.id.clone(),
+            ns_oid,
+            env_oid,
+            init_oid,
+            imp_oid,
+            deps: pm.deps.clone(),
+            local_env_names,
+            import_names,
+            direct_exports,
+            indirect_exports,
+            star_as_exports: FxHashMap::default(),
+            star_exports,
+            imports,
+        });
+    }
+
+    // Pass B: Create pre-initialized const BindingCells for `export * as ns from "..."` (and `import * as ns; export { ns }`)
+    for (idx, pm) in batch.iter().enumerate() {
+        let mut star_as_items: Vec<(Atom, String)> = Vec::new();
+        for stmt in &pm.program.body {
+            if let StmtKind::ExportAll(decl) = &stmt.kind {
+                if let Some(exported) = decl.exported {
+                    star_as_items.push((exported, pm.dep_map[&*decl.source].clone()));
+                }
+            } else if let StmtKind::ExportNamed(decl) = &stmt.kind {
+                if decl.source.is_none() {
+                    for spec in &decl.specifiers {
+                        for imp in &infos[idx].imports {
+                            if let RawImportEntry::Namespace { local, dep_id } = imp {
+                                if *local == spec.local {
+                                    star_as_items.push((spec.exported, dep_id.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let env_oid = infos[idx].env_oid;
+        for (exported, dep_id) in star_as_items {
+            let dep_ns_oid = lookup_ns_oid(vm, &infos, &info_idx_by_id, &dep_id);
+            let cell_idx = get_or_create_ns_cell(vm, env_oid, dep_ns_oid);
+            infos[idx].star_as_exports.insert(exported, cell_idx);
+        }
+    }
+
+    // Pass C: Validate ALL indirect exports and ALL import bindings across the batch!
+    for idx in 0..infos.len() {
+        // 1. Validate indirect exports (`export { a as b } from "./dep"` and re-exported imports)
+        let mod_id = infos[idx].id.clone();
+        let indirect_keys: Vec<Atom> = infos[idx].indirect_exports.keys().copied().collect();
+        for exp_atom in indirect_keys {
+            let mut visited = FxHashSet::default();
+            match resolve_export_in_graph(vm, &infos, &info_idx_by_id, &mod_id, exp_atom, &mut visited) {
+                ExportResolution::Found(_) => {}
+                ExportResolution::NotFound => {
+                    let name = vm.interner.resolve(exp_atom).to_owned();
+                    return Err(vm.throw_syntax_error(format!(
+                        "The requested module does not provide an export named '{name}'"
+                    )));
+                }
+                ExportResolution::Ambiguous => {
+                    let name = vm.interner.resolve(exp_atom).to_owned();
+                    return Err(vm.throw_syntax_error(format!(
+                        "Ambiguous indirect export: '{name}'"
+                    )));
+                }
+            }
+        }
+
+        // 2. Validate & wire every import onto `imp_oid`
+        let imp_oid = infos[idx].imp_oid;
+        let env_oid = infos[idx].env_oid;
+        let imp_err_val = Value::from_obj_id(helpers.imp_err_fn_oid);
+        let num_imports = infos[idx].imports.len();
+        for i in 0..num_imports {
+            let entry = match &infos[idx].imports[i] {
+                RawImportEntry::Default { local, dep_id } => (0u8, *local, dep_id.clone(), atoms::DEFAULT),
+                RawImportEntry::Namespace { local, dep_id } => (1u8, *local, dep_id.clone(), atoms::EMPTY),
+                RawImportEntry::Named { local, dep_id, imported } => (2u8, *local, dep_id.clone(), *imported),
+            };
+            let (kind, local, dep_id, imported) = entry;
+            if kind == 1 {
+                // `import * as ns from "./dep"`
+                let dep_ns_oid = lookup_ns_oid(vm, &infos, &info_idx_by_id, &dep_id);
+                let cell_idx = get_or_create_ns_cell(vm, env_oid, dep_ns_oid);
+                let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
+                vm.heap.accessors.insert(
+                    (imp_oid, local),
+                    Accessor {
+                        getter: Some(get_fn),
+                        setter: Some(imp_err_val),
+                    },
+                );
+            } else {
+                let mut visited = FxHashSet::default();
+                let target_cell = match resolve_export_in_graph(
+                    vm,
+                    &infos,
+                    &info_idx_by_id,
+                    &dep_id,
+                    imported,
+                    &mut visited,
+                ) {
+                    ExportResolution::Found(c) => c,
+                    ExportResolution::NotFound => {
+                        let name = vm.interner.resolve(imported).to_owned();
+                        return Err(vm.throw_syntax_error(format!(
+                            "The requested module '{dep_id}' does not provide an export named '{name}'"
+                        )));
+                    }
+                    ExportResolution::Ambiguous => {
+                        let name = vm.interner.resolve(imported).to_owned();
+                        return Err(vm.throw_syntax_error(format!(
+                            "The requested module '{dep_id}' contains conflicting star exports for name '{name}'"
+                        )));
+                    }
+                };
+                let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, target_cell);
+                vm.heap.accessors.insert(
+                    (imp_oid, local),
+                    Accessor {
+                        getter: Some(get_fn),
+                        setter: Some(imp_err_val),
+                    },
+                );
+            }
+        }
+    }
+
+    // Pass D: Populate each module's namespace object (`ns_oid`) in UTF-16 sorted order & register ModuleRecord!
+    let tag_atom = builtins::sym_key_atom(vm, builtins::SYM_TO_STRING_TAG);
+    let mod_tag_str = Value::from_str_id(vm.heap.alloc_str("Module"));
+
+    for idx in 0..infos.len() {
+        let mod_id = infos[idx].id.clone();
+        let ns_oid = infos[idx].ns_oid;
+        let mut export_names_set: FxHashSet<Atom> = FxHashSet::default();
+        let mut star_visited: FxHashSet<String> = FxHashSet::default();
+        collect_exported_names_in_graph(
+            vm,
+            &infos,
+            &info_idx_by_id,
+            &mod_id,
+            &mut star_visited,
+            &mut export_names_set,
+        );
+
+        let mut resolved_exports: FxHashMap<Atom, ExportResolution> = FxHashMap::default();
+        let mut live_entries: Vec<(Atom, usize)> = Vec::new();
+        for name in export_names_set {
+            let mut visited = FxHashSet::default();
+            let res = resolve_export_in_graph(
+                vm,
+                &infos,
+                &info_idx_by_id,
+                &mod_id,
+                name,
+                &mut visited,
+            );
+            resolved_exports.insert(name, res);
+            if let ExportResolution::Found(cell_idx) = res {
+                live_entries.push((name, cell_idx));
+            }
+        }
+
+        // ECMA-262 §16.2.1.10: sort exported names in ascending UTF-16 code unit order
+        live_entries.sort_by(|&(a, _), &(b, _)| {
+            vm.interner
+                .resolve(a)
+                .encode_utf16()
+                .cmp(vm.interner.resolve(b).encode_utf16())
+        });
+
+        let mut ns_live_bindings: Vec<(Atom, u32, Atom)> = Vec::with_capacity(live_entries.len());
+        for (export_atom, cell_idx) in live_entries {
+            let (cell_env, cell_local) = {
+                let cell = &mut vm.module_state.cells[cell_idx];
+                cell.ns_targets.push((ns_oid, export_atom));
+                (cell.env_oid, cell.local_atom)
+            };
+            ns_live_bindings.push((export_atom, cell_env, cell_local));
+            let cur_val = vm
+                .heap
+                .get_own_prop(cell_env, cell_local)
+                .filter(|&v| v != Value::EMPTY)
+                .unwrap_or(Value::UNDEFINED);
+            vm.heap.set_own_prop(ns_oid, export_atom, cur_val);
+            builtins::set_prop_attrs(vm, ns_oid, export_atom, true, true, false);
+        }
+
+        let extra = vm.heap.objects[ns_oid as usize].extra as usize;
+        vm.heap.module_namespaces[extra].live_bindings = ns_live_bindings;
+
+        // `[Symbol.toStringTag] = "Module"` (non-writable, non-enumerable, non-configurable)
+        vm.heap.set_own_prop(ns_oid, tag_atom, mod_tag_str);
+        builtins::set_prop_attrs(vm, ns_oid, tag_atom, false, false, false);
+        vm.heap.objects[ns_oid as usize].flags |= FLAG_NON_EXTENSIBLE;
+
+        vm.module_state.records.insert(
+            mod_id,
+            ModuleRecord {
+                state: ModuleEvalState::Linked,
+                ns_oid,
+                deps: infos[idx].deps.clone(),
+                resolved_exports,
+                body_thunk_oid: None,
+                error_key: None,
+                cycle_root: None,
+            },
+        );
+    }
+
+    Ok(infos)
+}
+
+fn get_or_create_ns_cell(vm: &mut Vm, holder_env_oid: u32, dep_ns_oid: u32) -> usize {
+    if let Some(&existing) = vm.module_state.ns_cells.get(&dep_ns_oid) {
+        return existing;
+    }
+    let slot_atom = vm.interner.intern(&format!("\x01ns_cell:{dep_ns_oid}"));
+    let cell_idx = vm.module_state.cells.len();
+    vm.module_state.cells.push(BindingCell {
+        env_oid: holder_env_oid,
+        local_atom: slot_atom,
+        is_const: true,
+        initialized: true,
+        ns_targets: Vec::new(),
+    });
+    vm.heap
+        .set_own_prop(holder_env_oid, slot_atom, Value::from_obj_id(dep_ns_oid));
+    vm.module_state.ns_cells.insert(dep_ns_oid, cell_idx);
+    cell_idx
+}
+
+fn lookup_ns_oid(
+    vm: &Vm,
+    infos: &[ModuleLinkInfo],
+    info_idx_by_id: &FxHashMap<String, usize>,
+    mod_id: &str,
+) -> u32 {
+    if let Some(&idx) = info_idx_by_id.get(mod_id) {
+        infos[idx].ns_oid
+    } else {
+        vm.module_state.records[mod_id].ns_oid
+    }
+}
+
+fn resolve_export_in_graph(
+    vm: &Vm,
+    infos: &[ModuleLinkInfo],
+    info_idx_by_id: &FxHashMap<String, usize>,
+    mod_id: &str,
+    export_name: Atom,
+    visited: &mut FxHashSet<(String, Atom)>,
+) -> ExportResolution {
+    if !visited.insert((mod_id.to_owned(), export_name)) {
+        return ExportResolution::NotFound;
+    }
+    if let Some(rec) = vm.module_state.records.get(mod_id) {
+        return rec
+            .resolved_exports
+            .get(&export_name)
+            .copied()
+            .unwrap_or(ExportResolution::NotFound);
+    }
+    let Some(&idx) = info_idx_by_id.get(mod_id) else {
+        return ExportResolution::NotFound;
+    };
+    let info = &infos[idx];
+    if let Some(&cell) = info.direct_exports.get(&export_name) {
+        return ExportResolution::Found(cell);
+    }
+    if let Some(&cell) = info.star_as_exports.get(&export_name) {
+        return ExportResolution::Found(cell);
+    }
+    if let Some((dep_id, import_name)) = info.indirect_exports.get(&export_name) {
+        return resolve_export_in_graph(
+            vm,
+            infos,
+            info_idx_by_id,
+            dep_id,
+            *import_name,
+            visited,
+        );
+    }
+    if export_name == atoms::DEFAULT {
+        return ExportResolution::NotFound;
+    }
+    let mut star_res: Option<usize> = None;
+    for dep_id in &info.star_exports {
+        match resolve_export_in_graph(vm, infos, info_idx_by_id, dep_id, export_name, visited) {
+            ExportResolution::Ambiguous => return ExportResolution::Ambiguous,
+            ExportResolution::Found(cell) => match star_res {
+                None => star_res = Some(cell),
+                Some(prev) if prev != cell => return ExportResolution::Ambiguous,
+                Some(_) => {}
+            },
+            ExportResolution::NotFound => {}
+        }
+    }
+    match star_res {
+        Some(cell) => ExportResolution::Found(cell),
+        None => ExportResolution::NotFound,
+    }
+}
+
+fn collect_exported_names_in_graph(
+    vm: &Vm,
+    infos: &[ModuleLinkInfo],
+    info_idx_by_id: &FxHashMap<String, usize>,
+    mod_id: &str,
+    visited: &mut FxHashSet<String>,
+    out: &mut FxHashSet<Atom>,
+) {
+    if !visited.insert(mod_id.to_owned()) {
+        return;
+    }
+    if let Some(rec) = vm.module_state.records.get(mod_id) {
+        for &name in rec.resolved_exports.keys() {
+            out.insert(name);
+        }
+        return;
+    }
+    let Some(&idx) = info_idx_by_id.get(mod_id) else {
+        return;
+    };
+    let info = &infos[idx];
+    for &name in info.direct_exports.keys() {
+        out.insert(name);
+    }
+    for &name in info.star_as_exports.keys() {
+        out.insert(name);
+    }
+    for &name in info.indirect_exports.keys() {
+        out.insert(name);
+    }
+    for dep_id in &info.star_exports {
+        let mut sub_names = FxHashSet::default();
+        collect_exported_names_in_graph(vm, infos, info_idx_by_id, dep_id, visited, &mut sub_names);
+        for name in sub_names {
+            if name != atoms::DEFAULT {
+                out.insert(name);
+            }
+        }
+    }
+}
+
+fn instantiate_module(
+    vm: &mut Vm,
+    pm: ParsedModule,
+    info: ModuleLinkInfo,
+    helpers: ModuleNativeHelpers,
+) -> Result<(), Value> {
+    let lowered = lower_module_program(
+        pm.program,
+        &info.local_env_names,
+        &info.import_names,
+        &mut vm.interner,
+    );
+    let compiled = kodra_bytecode::compile(&lowered, &mut vm.interner)
+        .map_err(|e| vm.throw_syntax_error(e.to_string()))?;
+
+    // Prevent `vm.run_program` from draining queued user microtasks mid-instantiation!
+    let saved_microtasks = std::mem::take(&mut vm.microtasks);
+    let factory_res = vm.run_program(compiled);
+    let extra_microtasks = std::mem::replace(&mut vm.microtasks, saved_microtasks);
+    vm.microtasks.extend(extra_microtasks);
+    let factory_val = factory_res.map_err(|e| e.thrown)?;
+    let Some(factory_oid) = factory_val.as_obj_id() else {
+        return Err(vm.throw_type_error("Internal error: module factory is not a function"));
+    };
+
+    let meta_oid = get_or_create_import_meta(vm, &pm.id);
+    let id_str_val = Value::from_str_id(vm.heap.alloc_str(&pm.id));
+    let dyn_import_oid = vm.heap.alloc_bound_fn(BoundFnData {
+        target: helpers.dyn_import_fn_oid,
+        bound_this: id_str_val,
+        bound_args: Vec::new(),
+    });
+    vm.module_state.env_roots.push(dyn_import_oid);
+
+    let root_mark = vm.temp_roots.len();
+    vm.temp_roots.push(factory_val);
+    let body_thunk_res = vm.call_closure(
+        factory_oid,
+        Value::UNDEFINED,
+        &[
+            Value::from_obj_id(info.env_oid),
+            Value::from_obj_id(info.init_oid),
+            Value::from_obj_id(info.imp_oid),
+            Value::from_obj_id(meta_oid),
+            Value::from_obj_id(dyn_import_oid),
+        ],
+    );
+    vm.temp_roots.truncate(root_mark);
+    let body_thunk_val = body_thunk_res?;
+    if let Some(thunk_oid) = body_thunk_val.as_obj_id() {
+        vm.module_state.env_roots.push(thunk_oid);
+        if let Some(rec) = vm.module_state.records.get_mut(&pm.id) {
+            rec.body_thunk_oid = Some(thunk_oid);
+        }
+    }
+    Ok(())
+}
+
+struct TarjanEvalState {
+    next_index: u32,
+    dfs_index: FxHashMap<String, u32>,
+    dfs_ancestor: FxHashMap<String, u32>,
+    stack: Vec<String>,
+}
+
+fn evaluate_module_entry(vm: &mut Vm, mod_id: &str) -> Result<(), Value> {
+    let mut state = TarjanEvalState {
+        next_index: 0,
+        dfs_index: FxHashMap::default(),
+        dfs_ancestor: FxHashMap::default(),
+        stack: Vec::new(),
+    };
+    let res = inner_evaluate_module(vm, mod_id, &mut state);
+    if let Err(err) = res {
+        for m in state.stack.drain(..) {
+            record_eval_error(vm, &m, err);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn inner_evaluate_module(
+    vm: &mut Vm,
+    mod_id: &str,
+    tstate: &mut TarjanEvalState,
+) -> Result<(), Value> {
+    let (state, deps, body_thunk_oid, cycle_root) = {
+        let rec = &vm.module_state.records[mod_id];
+        (rec.state, rec.deps.clone(), rec.body_thunk_oid, rec.cycle_root.clone())
+    };
+    if let Some(root_id) = cycle_root {
+        if let Some(root_rec) = vm.module_state.records.get(&root_id) {
+            if root_rec.state == ModuleEvalState::Errored {
+                return Err(get_cached_eval_error(vm, &root_id));
+            }
+        }
+    }
+    match state {
+        ModuleEvalState::Evaluated => return Ok(()),
+        ModuleEvalState::Evaluating => return Ok(()),
+        ModuleEvalState::Errored => return Err(get_cached_eval_error(vm, mod_id)),
+        ModuleEvalState::Linked => {}
+    }
+
+    let idx = tstate.next_index;
+    tstate.next_index += 1;
+    tstate.dfs_index.insert(mod_id.to_owned(), idx);
+    tstate.dfs_ancestor.insert(mod_id.to_owned(), idx);
+    tstate.stack.push(mod_id.to_owned());
+
+    vm.module_state
+        .records
+        .get_mut(mod_id)
+        .unwrap()
+        .state = ModuleEvalState::Evaluating;
+
+    for dep_id in &deps {
+        let dep_state = vm.module_state.records[dep_id].state;
+        if dep_state == ModuleEvalState::Linked {
+            inner_evaluate_module(vm, dep_id, tstate)?;
+            if let Some(&dep_anc) = tstate.dfs_ancestor.get(dep_id) {
+                let cur_anc = tstate.dfs_ancestor[mod_id];
+                if dep_anc < cur_anc {
+                    tstate.dfs_ancestor.insert(mod_id.to_owned(), dep_anc);
+                }
+            }
+        } else if dep_state == ModuleEvalState::Evaluating {
+            if let Some(&dep_idx) = tstate.dfs_index.get(dep_id) {
+                let cur_anc = tstate.dfs_ancestor[mod_id];
+                if dep_idx < cur_anc {
+                    tstate.dfs_ancestor.insert(mod_id.to_owned(), dep_idx);
+                }
+            }
+        } else if dep_state == ModuleEvalState::Errored {
+            let err = get_cached_eval_error(vm, dep_id);
+            record_eval_error(vm, mod_id, err);
+            return Err(err);
+        } else if let Some(root_id) = vm.module_state.records[dep_id].cycle_root.clone() {
+            if vm.module_state.records.get(&root_id).is_some_and(|r| r.state == ModuleEvalState::Errored) {
+                let err = get_cached_eval_error(vm, &root_id);
+                record_eval_error(vm, mod_id, err);
+                return Err(err);
+            }
+        }
+    }
+
+    if let Some(thunk_oid) = body_thunk_oid {
+        vm.module_state.active_stack.push(mod_id.to_owned());
+        let res = vm.call_closure(thunk_oid, Value::UNDEFINED, &[]);
+        vm.module_state.active_stack.pop();
+        if let Err(err) = res {
+            // Propagate cycle_root for every module in this SCC so importing any cycle member rejects!
+            while let Some(m) = tstate.stack.pop() {
+                if let Some(rec) = vm.module_state.records.get_mut(&m) {
+                    rec.cycle_root = Some(mod_id.to_owned());
+                }
+                if m == mod_id {
+                    break;
+                }
+            }
+            record_eval_error(vm, mod_id, err);
+            return Err(err);
+        }
+    }
+
+    if tstate.dfs_ancestor[mod_id] == tstate.dfs_index[mod_id] {
+        // Complete SCC rooted at `mod_id`
+        while let Some(m) = tstate.stack.pop() {
+            if let Some(rec) = vm.module_state.records.get_mut(&m) {
+                rec.state = ModuleEvalState::Evaluated;
+                rec.cycle_root = Some(mod_id.to_owned());
+            }
+            if m == mod_id {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- AST Lowering for Live Bindings, Hoisting, `import.meta`, and Dynamic `import()` ----------
+
+struct AstLowerer<'a> {
+    env_param: Atom,
+    init_param: Atom,
+    imp_param: Atom,
+    meta_param: Atom,
+    dyn_import_param: Atom,
+    local_env_names: &'a FxHashSet<Atom>,
+    import_names: &'a FxHashSet<Atom>,
+    scopes: Vec<FxHashSet<Atom>>,
+    in_function: bool,
+}
+
+fn lower_module_program(
+    program: Program,
+    local_env_names: &FxHashSet<Atom>,
+    import_names: &FxHashSet<Atom>,
+    interner: &mut Interner,
+) -> Program {
+    let env_param = interner.intern("\x01mod_env");
+    let init_param = interner.intern("\x01mod_init");
+    let imp_param = interner.intern("\x01mod_imp");
+    let meta_param = interner.intern("\x01mod_meta");
+    let dyn_import_param = interner.intern("\x01mod_dyn_import");
+    let default_slot = interner.intern("\x01default");
+
+    let mut lowerer = AstLowerer {
+        env_param,
+        init_param,
+        imp_param,
+        meta_param,
+        dyn_import_param,
+        local_env_names,
+        import_names,
+        scopes: Vec::new(),
+        in_function: false,
+    };
+
+    let mut factory_stmts: Vec<Stmt> = Vec::new();
+    let mut hoisted_fn_inits: Vec<Stmt> = Vec::new();
+    let mut body_stmts: Vec<Stmt> = Vec::new();
+
+    // Pre-initialize all module-level hoisted `var`s to `undefined` in the Instantiate phase!
+    let mut hoisted_vars: Vec<Atom> = Vec::new();
+    for stmt in &program.body {
+        collect_module_hoisted_vars_stmt(stmt, &mut hoisted_vars);
+    }
+    let mut seen_vars: FxHashSet<Atom> = FxHashSet::default();
+    for var_atom in hoisted_vars {
+        if seen_vars.insert(var_atom) {
+            hoisted_fn_inits.push(make_member_assign_stmt(
+                init_param,
+                var_atom,
+                Expr {
+                    kind: ExprKind::Ident(atoms::UNDEFINED),
+                    span: Span::default(),
+                },
+                Span::default(),
+            ));
+        }
+    }
+
+    for stmt in program.body {
+        let span = stmt.span;
+        match stmt.kind {
+            StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportAll(_) => {}
+            StmtKind::FnDecl(func) => {
+                let name = func.name;
+                let rewritten = lowerer.rewrite_function(func);
+                factory_stmts.push(Stmt {
+                    kind: StmtKind::FnDecl(rewritten),
+                    span,
+                });
+                if let Some(fn_name) = name {
+                    hoisted_fn_inits.push(make_member_assign_stmt(
+                        init_param,
+                        fn_name,
+                        Expr {
+                            kind: ExprKind::Ident(fn_name),
+                            span,
+                        },
+                        span,
+                    ));
+                }
+            }
+            StmtKind::ClassDecl(cls) => {
+                let name = cls.name;
+                let rewritten = lowerer.rewrite_class(cls);
+                if let Some(cls_name) = name {
+                    body_stmts.push(make_member_assign_stmt(
+                        init_param,
+                        cls_name,
+                        Expr {
+                            kind: ExprKind::ClassExpr(Box::new(rewritten)),
+                            span,
+                        },
+                        span,
+                    ));
+                } else {
+                    body_stmts.push(Stmt {
+                        kind: StmtKind::Expr(Expr {
+                            kind: ExprKind::ClassExpr(Box::new(rewritten)),
+                            span,
+                        }),
+                        span,
+                    });
+                }
+            }
+            StmtKind::VarDecl { kind, decls } => {
+                lowerer.lower_top_var_decl(kind, decls, span, &mut body_stmts);
+            }
+            StmtKind::ExportDecl(inner) => {
+                let inner_span = inner.span;
+                match inner.kind {
+                    StmtKind::FnDecl(func) => {
+                        let name = func.name;
+                        let rewritten = lowerer.rewrite_function(func);
+                        factory_stmts.push(Stmt {
+                            kind: StmtKind::FnDecl(rewritten),
+                            span: inner_span,
+                        });
+                        if let Some(fn_name) = name {
+                            hoisted_fn_inits.push(make_member_assign_stmt(
+                                init_param,
+                                fn_name,
+                                Expr {
+                                    kind: ExprKind::Ident(fn_name),
+                                    span: inner_span,
+                                },
+                                inner_span,
+                            ));
+                        }
+                    }
+                    StmtKind::ClassDecl(cls) => {
+                        let name = cls.name;
+                        let rewritten = lowerer.rewrite_class(cls);
+                        if let Some(cls_name) = name {
+                            body_stmts.push(make_member_assign_stmt(
+                                init_param,
+                                cls_name,
+                                Expr {
+                                    kind: ExprKind::ClassExpr(Box::new(rewritten)),
+                                    span: inner_span,
+                                },
+                                inner_span,
+                            ));
+                        }
+                    }
+                    StmtKind::VarDecl { kind, decls } => {
+                        lowerer.lower_top_var_decl(kind, decls, inner_span, &mut body_stmts);
+                    }
+                    other => {
+                        let s = lowerer.rewrite_stmt(Stmt {
+                            kind: other,
+                            span: inner_span,
+                        });
+                        body_stmts.push(s);
+                    }
+                }
+            }
+            StmtKind::ExportDefault(kind) => match kind {
+                ExportDefaultKind::FnDecl(func) => {
+                    if let Some(fn_name) = func.name {
+                        let rewritten = lowerer.rewrite_function(func);
+                        factory_stmts.push(Stmt {
+                            kind: StmtKind::FnDecl(rewritten),
+                            span,
+                        });
+                        hoisted_fn_inits.push(make_member_assign_stmt(
+                            init_param,
+                            fn_name,
+                            Expr {
+                                kind: ExprKind::Ident(fn_name),
+                                span,
+                            },
+                            span,
+                        ));
+                    } else {
+                        let mut rewritten = lowerer.rewrite_function(func);
+                        rewritten.name = Some(atoms::DEFAULT);
+                        hoisted_fn_inits.push(make_member_assign_stmt(
+                            init_param,
+                            default_slot,
+                            Expr {
+                                kind: ExprKind::FnExpr(Box::new(rewritten)),
+                                span,
+                            },
+                            span,
+                        ));
+                    }
+                }
+                ExportDefaultKind::ClassDecl(cls) => {
+                    if let Some(cls_name) = cls.name {
+                        let rewritten = lowerer.rewrite_class(cls);
+                        body_stmts.push(make_member_assign_stmt(
+                            init_param,
+                            cls_name,
+                            Expr {
+                                kind: ExprKind::ClassExpr(Box::new(rewritten)),
+                                span,
+                            },
+                            span,
+                        ));
+                    } else {
+                        let mut rewritten = lowerer.rewrite_class(cls);
+                        rewritten.name = Some(atoms::DEFAULT);
+                        body_stmts.push(make_member_assign_stmt(
+                            init_param,
+                            default_slot,
+                            Expr {
+                                kind: ExprKind::ClassExpr(Box::new(rewritten)),
+                                span,
+                            },
+                            span,
+                        ));
+                    }
+                }
+                ExportDefaultKind::Expr(expr) => {
+                    let mut rewritten = lowerer.rewrite_expr(*expr, false);
+                    infer_anon_name(&mut rewritten, atoms::DEFAULT);
+                    body_stmts.push(make_member_assign_stmt(
+                        init_param,
+                        default_slot,
+                        rewritten,
+                        span,
+                    ));
+                }
+            },
+            other => {
+                let s = lowerer.rewrite_stmt(Stmt { kind: other, span });
+                body_stmts.push(s);
+            }
+        }
+    }
+
+    factory_stmts.extend(hoisted_fn_inits);
+    let body_thunk = Expr {
+        kind: ExprKind::Arrow(Box::new(Function {
+            name: None,
+            params: Vec::new(),
+            body: body_stmts,
+            is_async: false,
+            is_generator: false,
+            is_arrow: true,
+            span: Span::default(),
+        })),
+        span: Span::default(),
+    };
+    factory_stmts.push(Stmt {
+        kind: StmtKind::Return(Some(body_thunk)),
+        span: Span::default(),
+    });
+
+    let make_param = |atom: Atom| Param {
+        pattern: BindingPattern::Ident(atom, Span::default()),
+        default: None,
+        is_rest: false,
+    };
+
+    let factory_fn = Expr {
+        kind: ExprKind::Arrow(Box::new(Function {
+            name: None,
+            params: vec![
+                make_param(env_param),
+                make_param(init_param),
+                make_param(imp_param),
+                make_param(meta_param),
+                make_param(dyn_import_param),
+            ],
+            body: factory_stmts,
+            is_async: false,
+            is_generator: false,
+            is_arrow: true,
+            span: Span::default(),
+        })),
+        span: Span::default(),
+    };
+
+    Program {
+        body: vec![Stmt {
+            kind: StmtKind::Expr(factory_fn),
+            span: Span::default(),
+        }],
+        is_module: false,
+    }
+}
+
+fn make_member_expr(obj_atom: Atom, prop: Atom, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Member {
+            object: Box::new(Expr {
+                kind: ExprKind::Ident(obj_atom),
+                span,
+            }),
+            prop,
+            optional: false,
+        },
+        span,
+    }
+}
+
+fn make_member_assign_stmt(obj_atom: Atom, prop: Atom, rhs: Expr, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::Expr(Expr {
+            kind: ExprKind::Assign {
+                op: AssignOp::Assign,
+                lhs: Box::new(make_member_expr(obj_atom, prop, span)),
+                rhs: Box::new(rhs),
+            },
+            span,
+        }),
+        span,
+    }
+}
+
+fn infer_anon_name(expr: &mut Expr, name: Atom) {
+    match &mut expr.kind {
+        ExprKind::Paren(inner) => infer_anon_name(inner, name),
+        ExprKind::FnExpr(f) | ExprKind::Arrow(f) if f.name.is_none() => {
+            f.name = Some(name);
+        }
+        ExprKind::ClassExpr(c) if c.name.is_none() => {
+            c.name = Some(name);
+        }
+        _ => {}
+    }
+}
+
+impl<'a> AstLowerer<'a> {
+    fn is_shadowed(&self, atom: Atom) -> bool {
+        self.scopes.iter().any(|s| s.contains(&atom))
+    }
+
+    fn resolve_binding_obj(&self, atom: Atom) -> Option<Atom> {
+        if self.is_shadowed(atom) {
+            return None;
+        }
+        if self.local_env_names.contains(&atom) {
+            Some(self.env_param)
+        } else if self.import_names.contains(&atom) {
+            Some(self.imp_param)
+        } else {
+            None
+        }
+    }
+
+    fn lower_top_var_decl(
+        &mut self,
+        kind: VarKind,
+        decls: Vec<VarDeclarator>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        let target_obj = if kind == VarKind::Var {
+            self.env_param
+        } else {
+            self.init_param
+        };
+        for d in decls {
+            if kind == VarKind::Var && d.init.is_none() {
+                // `var x;` without initializer must NOT overwrite an already-assigned `x`!
+                continue;
+            }
+            let mut rhs = match d.init {
+                Some(e) => self.rewrite_expr(e, false),
+                None => Expr {
+                    kind: ExprKind::Ident(atoms::UNDEFINED),
+                    span: d.span,
+                },
+            };
+            if let BindingPattern::Ident(name, _) = &d.pattern {
+                infer_anon_name(&mut rhs, *name);
+            }
+            let lhs = self.pattern_to_assign_target(d.pattern, target_obj);
+            out.push(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Assign {
+                        op: AssignOp::Assign,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span: d.span,
+                }),
+                span,
+            });
+        }
+    }
+
+    fn pattern_to_assign_target(&mut self, pat: BindingPattern, target_obj: Atom) -> Expr {
+        match pat {
+            BindingPattern::Ident(name, span) => make_member_expr(target_obj, name, span),
+            BindingPattern::Array { elems, rest, span } => {
+                let mut arr = Vec::with_capacity(elems.len() + usize::from(rest.is_some()));
+                for elem in elems {
+                    match elem {
+                        None => arr.push(ArrayElem::Hole),
+                        Some(be) => {
+                            let mut target = self.pattern_to_assign_target(be.pattern, target_obj);
+                            if let Some(def) = be.default {
+                                let def_rewritten = self.rewrite_expr(def, false);
+                                let sp = target.span.merge(def_rewritten.span);
+                                target = Expr {
+                                    kind: ExprKind::Assign {
+                                        op: AssignOp::Assign,
+                                        lhs: Box::new(target),
+                                        rhs: Box::new(def_rewritten),
+                                    },
+                                    span: sp,
+                                };
+                            }
+                            arr.push(ArrayElem::Expr(target));
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    let r_expr = self.pattern_to_assign_target(*r, target_obj);
+                    arr.push(ArrayElem::Spread(r_expr, false));
+                }
+                Expr {
+                    kind: ExprKind::Array(arr),
+                    span,
+                }
+            }
+            BindingPattern::Object { props, rest, span } => {
+                let mut out_props = Vec::with_capacity(props.len() + usize::from(rest.is_some()));
+                for p in props {
+                    let key = self.rewrite_prop_key(p.key);
+                    let mut val = self.pattern_to_assign_target(p.pattern, target_obj);
+                    if let Some(def) = p.default {
+                        let def_rewritten = self.rewrite_expr(def, false);
+                        let sp = val.span.merge(def_rewritten.span);
+                        val = Expr {
+                            kind: ExprKind::Assign {
+                                op: AssignOp::Assign,
+                                lhs: Box::new(val),
+                                rhs: Box::new(def_rewritten),
+                            },
+                            span: sp,
+                        };
+                    }
+                    out_props.push(ObjProp::KeyValue {
+                        key,
+                        value: val,
+                        shorthand: false,
+                    });
+                }
+                if let Some(r_atom) = rest {
+                    out_props.push(ObjProp::Spread(
+                        make_member_expr(target_obj, r_atom, span),
+                        false,
+                    ));
+                }
+                Expr {
+                    kind: ExprKind::Object(out_props),
+                    span,
+                }
+            }
+        }
+    }
+
+    fn rewrite_stmt(&mut self, stmt: Stmt) -> Stmt {
+        let span = stmt.span;
+        let kind = match stmt.kind {
+            StmtKind::Empty
+            | StmtKind::Break(_)
+            | StmtKind::Continue(_)
+            | StmtKind::Import(_)
+            | StmtKind::ExportNamed(_)
+            | StmtKind::ExportAll(_) => stmt.kind,
+            StmtKind::Block(stmts) => {
+                let block_lex = collect_block_lex_names(&stmts);
+                self.scopes.push(block_lex);
+                let out = stmts.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+                self.scopes.pop();
+                StmtKind::Block(out)
+            }
+            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, false)),
+            StmtKind::VarDecl { kind: VarKind::Var, decls } if !self.in_function => {
+                let mut lowered = Vec::new();
+                self.lower_top_var_decl(VarKind::Var, decls, span, &mut lowered);
+                match lowered.len() {
+                    0 => StmtKind::Empty,
+                    1 => return lowered.pop().unwrap(),
+                    _ => StmtKind::Block(lowered),
+                }
+            }
+            StmtKind::VarDecl { kind, decls } => {
+                let decls = decls
+                    .into_iter()
+                    .map(|d| VarDeclarator {
+                        pattern: self.rewrite_binding_pattern(d.pattern),
+                        init: d.init.map(|e| self.rewrite_expr(e, false)),
+                        span: d.span,
+                    })
+                    .collect();
+                StmtKind::VarDecl { kind, decls }
+            }
+            StmtKind::If { test, consequent, alternate } => StmtKind::If {
+                test: self.rewrite_expr(test, false),
+                consequent: Box::new(self.rewrite_stmt(*consequent)),
+                alternate: alternate.map(|a| Box::new(self.rewrite_stmt(*a))),
+            },
+            StmtKind::While { test, body } => StmtKind::While {
+                test: self.rewrite_expr(test, false),
+                body: Box::new(self.rewrite_stmt(*body)),
+            },
+            StmtKind::DoWhile { body, test } => StmtKind::DoWhile {
+                body: Box::new(self.rewrite_stmt(*body)),
+                test: self.rewrite_expr(test, false),
+            },
+            StmtKind::For { init, test, update, body } => {
+                let mut pushed = false;
+                let init = match init {
+                    Some(ForInit::VarDecl(VarKind::Var, decls)) if !self.in_function => {
+                        let mut exprs = Vec::new();
+                        for d in decls {
+                            if let Some(init_expr) = d.init {
+                                let rhs = self.rewrite_expr(init_expr, false);
+                                let lhs = self.pattern_to_assign_target(d.pattern, self.env_param);
+                                exprs.push(Expr {
+                                    kind: ExprKind::Assign {
+                                        op: AssignOp::Assign,
+                                        lhs: Box::new(lhs),
+                                        rhs: Box::new(rhs),
+                                    },
+                                    span: d.span,
+                                });
+                            }
+                        }
+                        if exprs.is_empty() {
+                            None
+                        } else if exprs.len() == 1 {
+                            Some(ForInit::Expr(exprs.pop().unwrap()))
+                        } else {
+                            Some(ForInit::Expr(Expr {
+                                kind: ExprKind::Sequence(exprs),
+                                span,
+                            }))
+                        }
+                    }
+                    Some(ForInit::VarDecl(kind, decls)) => {
+                        if kind != VarKind::Var {
+                            let mut sc = FxHashSet::default();
+                            for d in &decls {
+                                let mut names = Vec::new();
+                                collect_binding_atoms(&d.pattern, &mut names);
+                                sc.extend(names);
+                            }
+                            self.scopes.push(sc);
+                            pushed = true;
+                        }
+                        let decls = decls
+                            .into_iter()
+                            .map(|d| VarDeclarator {
+                                pattern: self.rewrite_binding_pattern(d.pattern),
+                                init: d.init.map(|e| self.rewrite_expr(e, false)),
+                                span: d.span,
+                            })
+                            .collect();
+                        Some(ForInit::VarDecl(kind, decls))
+                    }
+                    Some(ForInit::Expr(e)) => Some(ForInit::Expr(self.rewrite_expr(e, false))),
+                    None => None,
+                };
+                let test = test.map(|e| self.rewrite_expr(e, false));
+                let update = update.map(|e| self.rewrite_expr(e, false));
+                let body = Box::new(self.rewrite_stmt(*body));
+                if pushed {
+                    self.scopes.pop();
+                }
+                StmtKind::For { init, test, update, body }
+            }
+            StmtKind::ForIn { lhs, rhs, body } => {
+                let (lhs, rhs, body) = self.rewrite_for_iter(lhs, rhs, *body);
+                StmtKind::ForIn { lhs, rhs, body: Box::new(body) }
+            }
+            StmtKind::ForOf { lhs, rhs, body, is_await } => {
+                let (lhs, rhs, body) = self.rewrite_for_iter(lhs, rhs, *body);
+                StmtKind::ForOf {
+                    lhs,
+                    rhs,
+                    body: Box::new(body),
+                    is_await,
+                }
+            }
+            StmtKind::Switch { discriminant, cases } => {
+                let discriminant = self.rewrite_expr(discriminant, false);
+                let mut switch_lex = FxHashSet::default();
+                for c in &cases {
+                    switch_lex.extend(collect_block_lex_names(&c.consequent));
+                }
+                self.scopes.push(switch_lex);
+                let cases = cases
+                    .into_iter()
+                    .map(|c| SwitchCase {
+                        test: c.test.map(|t| self.rewrite_expr(t, false)),
+                        consequent: c
+                            .consequent
+                            .into_iter()
+                            .map(|s| self.rewrite_stmt(s))
+                            .collect(),
+                    })
+                    .collect();
+                self.scopes.pop();
+                StmtKind::Switch { discriminant, cases }
+            }
+            StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| self.rewrite_expr(e, false))),
+            StmtKind::Throw(e) => StmtKind::Throw(self.rewrite_expr(e, false)),
+            StmtKind::Try { block, catch, finally } => {
+                let blk_lex = collect_block_lex_names(&block);
+                self.scopes.push(blk_lex);
+                let block = block.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+                self.scopes.pop();
+
+                let catch = catch.map(|c| {
+                    let mut sc = collect_block_lex_names(&c.body);
+                    if let Some(ref p) = c.param {
+                        let mut names = Vec::new();
+                        collect_binding_atoms(p, &mut names);
+                        sc.extend(names);
+                    }
+                    self.scopes.push(sc);
+                    let param = c.param.map(|p| self.rewrite_binding_pattern(p));
+                    let body = c.body.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+                    self.scopes.pop();
+                    CatchClause { param, body }
+                });
+
+                let finally = finally.map(|f| {
+                    let fin_lex = collect_block_lex_names(&f);
+                    self.scopes.push(fin_lex);
+                    let out = f.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+                    self.scopes.pop();
+                    out
+                });
+
+                StmtKind::Try { block, catch, finally }
+            }
+            StmtKind::Labeled { label, body } => StmtKind::Labeled {
+                label,
+                body: Box::new(self.rewrite_stmt(*body)),
+            },
+            StmtKind::With { obj, body } => StmtKind::With {
+                obj: self.rewrite_expr(obj, false),
+                body: Box::new(self.rewrite_stmt(*body)),
+            },
+            StmtKind::FnDecl(func) => StmtKind::FnDecl(self.rewrite_function(func)),
+            StmtKind::ClassDecl(cls) => StmtKind::ClassDecl(self.rewrite_class(cls)),
+            StmtKind::ExportDecl(inner) => StmtKind::ExportDecl(Box::new(self.rewrite_stmt(*inner))),
+            StmtKind::ExportDefault(kind) => StmtKind::ExportDefault(kind),
+        };
+        Stmt { kind, span }
+    }
+
+    fn rewrite_for_iter(&mut self, lhs: ForLhs, rhs: Expr, body: Stmt) -> (ForLhs, Expr, Stmt) {
+        match lhs {
+            ForLhs::VarDecl(VarKind::Var, pat) if !self.in_function => {
+                let target = self.pattern_to_assign_target(pat, self.env_param);
+                let rhs = self.rewrite_expr(rhs, false);
+                let body = self.rewrite_stmt(body);
+                (ForLhs::Target(target), rhs, body)
+            }
+            ForLhs::VarDecl(kind, pat) => {
+                let pushed = kind != VarKind::Var;
+                if pushed {
+                    let mut sc = FxHashSet::default();
+                    let mut names = Vec::new();
+                    collect_binding_atoms(&pat, &mut names);
+                    sc.extend(names);
+                    self.scopes.push(sc);
+                }
+                let pat = self.rewrite_binding_pattern(pat);
+                let rhs = self.rewrite_expr(rhs, false);
+                let body = self.rewrite_stmt(body);
+                if pushed {
+                    self.scopes.pop();
+                }
+                (ForLhs::VarDecl(kind, pat), rhs, body)
+            }
+            ForLhs::Target(e) => {
+                let target = self.rewrite_expr(e, true);
+                let rhs = self.rewrite_expr(rhs, false);
+                let body = self.rewrite_stmt(body);
+                (ForLhs::Target(target), rhs, body)
+            }
+        }
+    }
+
+    fn rewrite_function(&mut self, func: Function) -> Function {
+        let prev_in_fn = self.in_function;
+        self.in_function = true;
+
+        // Parameter scope (visible to parameter defaults, BEFORE body lexical/var bindings)
+        let mut param_scope = FxHashSet::default();
+        for p in &func.params {
+            let mut names = Vec::new();
+            collect_binding_atoms(&p.pattern, &mut names);
+            param_scope.extend(names);
+        }
+        self.scopes.push(param_scope);
+        let params = func
+            .params
+            .into_iter()
+            .map(|p| Param {
+                pattern: self.rewrite_binding_pattern(p.pattern),
+                default: p.default.map(|e| self.rewrite_expr(e, false)),
+                is_rest: p.is_rest,
+            })
+            .collect();
+
+        // Body scope (hoisted `var` + top-level `let`/`const`/`class`/`function` inside function body)
+        let mut body_scope = collect_block_lex_names(&func.body);
+        let mut body_vars = Vec::new();
+        for s in &func.body {
+            collect_module_hoisted_vars_stmt(s, &mut body_vars);
+        }
+        body_scope.extend(body_vars);
+        self.scopes.push(body_scope);
+        let body = func.body.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+        self.scopes.pop();
+        self.scopes.pop();
+
+        self.in_function = prev_in_fn;
+        Function {
+            name: func.name,
+            params,
+            body,
+            is_async: func.is_async,
+            is_generator: func.is_generator,
+            is_arrow: func.is_arrow,
+            span: func.span,
+        }
+    }
+
+    fn rewrite_class(&mut self, cls: Class) -> Class {
+        let super_class = cls
+            .super_class
+            .map(|sc| Box::new(self.rewrite_expr(*sc, false)));
+        let constructor = cls.constructor.map(|c| self.rewrite_function(c));
+        let methods = cls
+            .methods
+            .into_iter()
+            .map(|m| ClassMethod {
+                key: self.rewrite_prop_key(m.key),
+                func: self.rewrite_function(m.func),
+                is_static: m.is_static,
+                kind: m.kind,
+            })
+            .collect();
+        let prev_in_fn = self.in_function;
+        let fields = cls
+            .fields
+            .into_iter()
+            .map(|f| {
+                let key = self.rewrite_prop_key(f.key);
+                self.in_function = true;
+                let init = f.init.map(|e| self.rewrite_expr(e, false));
+                self.in_function = prev_in_fn;
+                ClassField {
+                    key,
+                    init,
+                    is_static: f.is_static,
+                }
+            })
+            .collect();
+        let static_blocks = cls
+            .static_blocks
+            .into_iter()
+            .map(|blk| {
+                self.in_function = true;
+                let mut sc = collect_block_lex_names(&blk);
+                let mut vars = Vec::new();
+                for s in &blk {
+                    collect_module_hoisted_vars_stmt(s, &mut vars);
+                }
+                sc.extend(vars);
+                self.scopes.push(sc);
+                let out = blk.into_iter().map(|s| self.rewrite_stmt(s)).collect();
+                self.scopes.pop();
+                self.in_function = prev_in_fn;
+                out
+            })
+            .collect();
+        Class {
+            name: cls.name,
+            super_class,
+            constructor,
+            methods,
+            fields,
+            static_blocks,
+            span: cls.span,
+        }
+    }
+
+    fn rewrite_binding_pattern(&mut self, pat: BindingPattern) -> BindingPattern {
+        match pat {
+            BindingPattern::Ident(a, sp) => BindingPattern::Ident(a, sp),
+            BindingPattern::Array { elems, rest, span } => BindingPattern::Array {
+                elems: elems
+                    .into_iter()
+                    .map(|opt| {
+                        opt.map(|be| BindingElem {
+                            pattern: self.rewrite_binding_pattern(be.pattern),
+                            default: be.default.map(|e| self.rewrite_expr(e, false)),
+                        })
+                    })
+                    .collect(),
+                rest: rest.map(|r| Box::new(self.rewrite_binding_pattern(*r))),
+                span,
+            },
+            BindingPattern::Object { props, rest, span } => BindingPattern::Object {
+                props: props
+                    .into_iter()
+                    .map(|p| BindingProp {
+                        key: self.rewrite_prop_key(p.key),
+                        pattern: self.rewrite_binding_pattern(p.pattern),
+                        default: p.default.map(|e| self.rewrite_expr(e, false)),
+                    })
+                    .collect(),
+                rest,
+                span,
+            },
+        }
+    }
+
+    fn rewrite_prop_key(&mut self, key: PropKey) -> PropKey {
+        match key {
+            PropKey::Computed(e) => PropKey::Computed(Box::new(self.rewrite_expr(*e, false))),
+            other => other,
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: Expr, in_assign_target: bool) -> Expr {
+        let span = expr.span;
+        let kind = match expr.kind {
+            ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Str(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::NewTarget => expr.kind,
+            ExprKind::ImportMeta => ExprKind::Ident(self.meta_param),
+            ExprKind::DynamicImport { specifier, options } => {
+                let mut args = vec![CallArg::Expr(self.rewrite_expr(*specifier, false))];
+                if let Some(opts) = options {
+                    args.push(CallArg::Expr(self.rewrite_expr(*opts, false)));
+                }
+                ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Ident(self.dyn_import_param),
+                        span,
+                    }),
+                    args,
+                    optional: false,
+                }
+            }
+            ExprKind::Ident(atom) => {
+                if let Some(obj) = self.resolve_binding_obj(atom) {
+                    return make_member_expr(obj, atom, span);
+                }
+                ExprKind::Ident(atom)
+            }
+            ExprKind::Paren(inner) => {
+                ExprKind::Paren(Box::new(self.rewrite_expr(*inner, in_assign_target)))
+            }
+            ExprKind::Array(elems) => ExprKind::Array(
+                elems
+                    .into_iter()
+                    .map(|el| match el {
+                        ArrayElem::Hole => ArrayElem::Hole,
+                        ArrayElem::Expr(e) => {
+                            if in_assign_target {
+                                if let Expr {
+                                    kind: ExprKind::Assign { op: AssignOp::Assign, lhs, rhs },
+                                    span: esp,
+                                } = e
+                                {
+                                    ArrayElem::Expr(Expr {
+                                        kind: ExprKind::Assign {
+                                            op: AssignOp::Assign,
+                                            lhs: Box::new(self.rewrite_expr(*lhs, true)),
+                                            rhs: Box::new(self.rewrite_expr(*rhs, false)),
+                                        },
+                                        span: esp,
+                                    })
+                                } else {
+                                    ArrayElem::Expr(self.rewrite_expr(e, true))
+                                }
+                            } else {
+                                ArrayElem::Expr(self.rewrite_expr(e, false))
+                            }
+                        }
+                        ArrayElem::Spread(e, hc) => {
+                            ArrayElem::Spread(self.rewrite_expr(e, in_assign_target), hc)
+                        }
+                    })
+                    .collect(),
+            ),
+            ExprKind::Object(props) => ExprKind::Object(
+                props
+                    .into_iter()
+                    .map(|p| match p {
+                        ObjProp::KeyValue { key, value, shorthand } => {
+                            let key = self.rewrite_prop_key(key);
+                            let value = if in_assign_target {
+                                if let Expr {
+                                    kind: ExprKind::Assign { op: AssignOp::Assign, lhs, rhs },
+                                    span: esp,
+                                } = value
+                                {
+                                    Expr {
+                                        kind: ExprKind::Assign {
+                                            op: AssignOp::Assign,
+                                            lhs: Box::new(self.rewrite_expr(*lhs, true)),
+                                            rhs: Box::new(self.rewrite_expr(*rhs, false)),
+                                        },
+                                        span: esp,
+                                    }
+                                } else {
+                                    self.rewrite_expr(value, true)
+                                }
+                            } else {
+                                self.rewrite_expr(value, false)
+                            };
+                            let still_shorthand = shorthand && matches!(value.kind, ExprKind::Ident(_));
+                            ObjProp::KeyValue {
+                                key,
+                                value,
+                                shorthand: still_shorthand,
+                            }
+                        }
+                        ObjProp::CoverInit { key, default, span: csp } => {
+                            let def_rewritten = self.rewrite_expr(default, false);
+                            if in_assign_target {
+                                if let Some(obj) = self.resolve_binding_obj(key) {
+                                    ObjProp::KeyValue {
+                                        key: PropKey::Ident(key),
+                                        value: Expr {
+                                            kind: ExprKind::Assign {
+                                                op: AssignOp::Assign,
+                                                lhs: Box::new(make_member_expr(obj, key, csp)),
+                                                rhs: Box::new(def_rewritten),
+                                            },
+                                            span: csp,
+                                        },
+                                        shorthand: false,
+                                    }
+                                } else {
+                                    ObjProp::CoverInit {
+                                        key,
+                                        default: def_rewritten,
+                                        span: csp,
+                                    }
+                                }
+                            } else {
+                                ObjProp::CoverInit {
+                                    key,
+                                    default: def_rewritten,
+                                    span: csp,
+                                }
+                            }
+                        }
+                        ObjProp::Method { key, func, kind } => ObjProp::Method {
+                            key: self.rewrite_prop_key(key),
+                            func: self.rewrite_function(func),
+                            kind,
+                        },
+                        ObjProp::Spread(e, hc) => {
+                            ObjProp::Spread(self.rewrite_expr(e, in_assign_target), hc)
+                        }
+                    })
+                    .collect(),
+            ),
+            ExprKind::Template { quasis, exprs } => ExprKind::Template {
+                quasis,
+                exprs: exprs
+                    .into_iter()
+                    .map(|e| self.rewrite_expr(e, false))
+                    .collect(),
+            },
+            ExprKind::FnExpr(f) => ExprKind::FnExpr(Box::new(self.rewrite_function(*f))),
+            ExprKind::Arrow(f) => ExprKind::Arrow(Box::new(self.rewrite_function(*f))),
+            ExprKind::ClassExpr(c) => ExprKind::ClassExpr(Box::new(self.rewrite_class(*c))),
+            ExprKind::Unary { op, arg } => ExprKind::Unary {
+                op,
+                arg: Box::new(self.rewrite_expr(*arg, false)),
+            },
+            ExprKind::Update { op, prefix, arg } => ExprKind::Update {
+                op,
+                prefix,
+                arg: Box::new(self.rewrite_expr(*arg, false)),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op,
+                lhs: Box::new(self.rewrite_expr(*lhs, false)),
+                rhs: Box::new(self.rewrite_expr(*rhs, false)),
+            },
+            ExprKind::Logical { op, lhs, rhs } => ExprKind::Logical {
+                op,
+                lhs: Box::new(self.rewrite_expr(*lhs, false)),
+                rhs: Box::new(self.rewrite_expr(*rhs, false)),
+            },
+            ExprKind::Assign { op, lhs, rhs } => {
+                let inferred_atom = if op == AssignOp::Assign {
+                    if let ExprKind::Ident(a) = lhs.kind {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let lhs = self.rewrite_expr(*lhs, op == AssignOp::Assign);
+                let mut rhs = self.rewrite_expr(*rhs, false);
+                if let Some(a) = inferred_atom {
+                    infer_anon_name(&mut rhs, a);
+                }
+                ExprKind::Assign {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }
+            }
+            ExprKind::Conditional { test, consequent, alternate } => ExprKind::Conditional {
+                test: Box::new(self.rewrite_expr(*test, false)),
+                consequent: Box::new(self.rewrite_expr(*consequent, false)),
+                alternate: Box::new(self.rewrite_expr(*alternate, false)),
+            },
+            ExprKind::Sequence(exprs) => ExprKind::Sequence(
+                exprs
+                    .into_iter()
+                    .map(|e| self.rewrite_expr(e, false))
+                    .collect(),
+            ),
+            ExprKind::Member { object, prop, optional } => ExprKind::Member {
+                object: Box::new(self.rewrite_expr(*object, false)),
+                prop,
+                optional,
+            },
+            ExprKind::PrivateMember { object, prop, optional } => ExprKind::PrivateMember {
+                object: Box::new(self.rewrite_expr(*object, false)),
+                prop,
+                optional,
+            },
+            ExprKind::PrivateIn { prop, rhs } => ExprKind::PrivateIn {
+                prop,
+                rhs: Box::new(self.rewrite_expr(*rhs, false)),
+            },
+            ExprKind::Index { object, index, optional } => ExprKind::Index {
+                object: Box::new(self.rewrite_expr(*object, false)),
+                index: Box::new(self.rewrite_expr(*index, false)),
+                optional,
+            },
+            ExprKind::Call { callee, args, optional } => {
+                // Direct call to a module-level or imported identifier MUST pass `this = undefined`,
+                // never `__mod_env` or `__mod_imp`! Wrap rewritten Member callee as `(0, obj.prop)(...)`.
+                let was_bare_ident = unwrap_ident(&callee).is_some();
+                let mut callee = self.rewrite_expr(*callee, false);
+                if was_bare_ident && matches!(callee.kind, ExprKind::Member { .. }) {
+                    let csp = callee.span;
+                    callee = Expr {
+                        kind: ExprKind::Sequence(vec![
+                            Expr { kind: ExprKind::Int(0), span: csp },
+                            callee,
+                        ]),
+                        span: csp,
+                    };
+                }
+                let args = args
+                    .into_iter()
+                    .map(|a| match a {
+                        CallArg::Expr(e) => CallArg::Expr(self.rewrite_expr(e, false)),
+                        CallArg::Spread(e) => CallArg::Spread(self.rewrite_expr(e, false)),
+                    })
+                    .collect();
+                ExprKind::Call {
+                    callee: Box::new(callee),
+                    args,
+                    optional,
+                }
+            }
+            ExprKind::New { callee, args } => ExprKind::New {
+                callee: Box::new(self.rewrite_expr(*callee, false)),
+                args: args
+                    .into_iter()
+                    .map(|a| match a {
+                        CallArg::Expr(e) => CallArg::Expr(self.rewrite_expr(e, false)),
+                        CallArg::Spread(e) => CallArg::Spread(self.rewrite_expr(e, false)),
+                    })
+                    .collect(),
+            },
+            ExprKind::Await(inner) => ExprKind::Await(Box::new(self.rewrite_expr(*inner, false))),
+            ExprKind::Yield { arg, delegate } => ExprKind::Yield {
+                arg: arg.map(|e| Box::new(self.rewrite_expr(*e, false))),
+                delegate,
+            },
+        };
+        Expr { kind, span }
+    }
+}
+
+fn unwrap_ident(expr: &Expr) -> Option<Atom> {
+    let mut cur = expr;
+    while let ExprKind::Paren(inner) = &cur.kind {
+        cur = inner;
+    }
+    if let ExprKind::Ident(a) = cur.kind {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn collect_binding_atoms(pat: &BindingPattern, out: &mut Vec<Atom>) {
+    match pat {
+        BindingPattern::Ident(a, _) => out.push(*a),
+        BindingPattern::Array { elems, rest, .. } => {
+            for e in elems.iter().flatten() {
+                collect_binding_atoms(&e.pattern, out);
+            }
+            if let Some(r) = rest {
+                collect_binding_atoms(r, out);
+            }
+        }
+        BindingPattern::Object { props, rest, .. } => {
+            for p in props {
+                collect_binding_atoms(&p.pattern, out);
+            }
+            if let Some(r) = rest {
+                out.push(*r);
+            }
+        }
+    }
+}
+
+fn collect_block_lex_names(stmts: &[Stmt]) -> FxHashSet<Atom> {
+    let mut out = FxHashSet::default();
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                for d in decls {
+                    let mut names = Vec::new();
+                    collect_binding_atoms(&d.pattern, &mut names);
+                    out.extend(names);
+                }
+            }
+            StmtKind::FnDecl(f) => {
+                if let Some(n) = f.name {
+                    out.insert(n);
+                }
+            }
+            StmtKind::ClassDecl(c) => {
+                if let Some(n) = c.name {
+                    out.insert(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_module_hoisted_vars_stmt(stmt: &Stmt, out: &mut Vec<Atom>) {
+    match &stmt.kind {
+        StmtKind::VarDecl { kind: VarKind::Var, decls } => {
+            for d in decls {
+                collect_binding_atoms(&d.pattern, out);
+            }
+        }
+        StmtKind::ExportDecl(inner) => collect_module_hoisted_vars_stmt(inner, out),
+        StmtKind::Block(ss) => {
+            for s in ss {
+                collect_module_hoisted_vars_stmt(s, out);
+            }
+        }
+        StmtKind::If { consequent, alternate, .. } => {
+            collect_module_hoisted_vars_stmt(consequent, out);
+            if let Some(alt) = alternate {
+                collect_module_hoisted_vars_stmt(alt, out);
+            }
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::With { body, .. }
+        | StmtKind::Labeled { body, .. } => {
+            collect_module_hoisted_vars_stmt(body, out);
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::VarDecl(VarKind::Var, decls)) = init {
+                for d in decls {
+                    collect_binding_atoms(&d.pattern, out);
+                }
+            }
+            collect_module_hoisted_vars_stmt(body, out);
+        }
+        StmtKind::ForIn { lhs, body, .. } | StmtKind::ForOf { lhs, body, .. } => {
+            if let ForLhs::VarDecl(VarKind::Var, pat) = lhs {
+                collect_binding_atoms(pat, out);
+            }
+            collect_module_hoisted_vars_stmt(body, out);
+        }
+        StmtKind::Switch { cases, .. } => {
+            for c in cases {
+                for s in &c.consequent {
+                    collect_module_hoisted_vars_stmt(s, out);
+                }
+            }
+        }
+        StmtKind::Try { block, catch, finally } => {
+            for s in block {
+                collect_module_hoisted_vars_stmt(s, out);
+            }
+            if let Some(c) = catch {
+                for s in &c.body {
+                    collect_module_hoisted_vars_stmt(s, out);
+                }
+            }
+            if let Some(f) = finally {
+                for s in f {
+                    collect_module_hoisted_vars_stmt(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
