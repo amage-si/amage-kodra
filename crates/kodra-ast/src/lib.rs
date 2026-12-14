@@ -325,6 +325,7 @@ pub struct BindingProp {
 #[derive(Debug, Clone)]
 pub enum PropKey {
     Ident(Atom),
+    Private(Atom),
     Str(Box<str>),
     Int(i32),
     Float(f64),
@@ -356,6 +357,7 @@ pub struct Class {
     pub constructor: Option<Function>,
     pub methods: Vec<ClassMethod>,
     pub fields: Vec<ClassField>,
+    pub static_blocks: Vec<Vec<Stmt>>,
     pub span: Span,
 }
 
@@ -467,6 +469,10 @@ pub enum StmtKind {
         label: Atom,
         body: Box<Stmt>,
     },
+    With {
+        obj: Expr,
+        body: Box<Stmt>,
+    },
     FnDecl(Function),
     ClassDecl(Class),
     ExportDefault(Box<Expr>),
@@ -555,14 +561,15 @@ pub enum AssignOp {
 pub enum ArrayElem {
     Hole,
     Expr(Expr),
-    Spread(Expr),
+    Spread(Expr, bool),
 }
 
 #[derive(Debug, Clone)]
 pub enum ObjProp {
-    KeyValue { key: PropKey, value: Expr },
+    KeyValue { key: PropKey, value: Expr, shorthand: bool },
+    CoverInit { key: Atom, default: Expr, span: Span },
     Method { key: PropKey, func: Function, kind: MethodKind },
-    Spread(Expr),
+    Spread(Expr, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +592,8 @@ pub enum ExprKind {
     Ident(Atom),
     This,
     Super,
+    NewTarget,
+    Paren(Box<Expr>),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjProp>),
     Template {
@@ -628,6 +637,15 @@ pub enum ExprKind {
         object: Box<Expr>,
         prop: Atom,
         optional: bool,
+    },
+    PrivateMember {
+        object: Box<Expr>,
+        prop: Atom,
+        optional: bool,
+    },
+    PrivateIn {
+        prop: Atom,
+        rhs: Box<Expr>,
     },
     Index {
         object: Box<Expr>,

@@ -191,11 +191,17 @@ impl FnCompiler {
     }
 }
 
+struct ClassPrivTable {
+    entries: Vec<(Atom, Atom)>,
+}
+
 pub fn compile(program: &Program, interner: &mut Interner) -> Result<CompiledProgram, CompileError> {
     let mut compiler = Compiler {
         chunks: vec![Chunk::new(None)],
         stack: vec![FnCompiler::new(None, true)],
         interner,
+        next_class_uid: 0,
+        class_priv_stack: Vec::new(),
     };
     compiler.compile_script(&program.body)?;
     let main_fn = compiler.stack.pop().unwrap();
@@ -209,9 +215,27 @@ struct Compiler<'a> {
     chunks: Vec<Chunk>,
     stack: Vec<FnCompiler>,
     interner: &'a mut Interner,
+    next_class_uid: u32,
+    class_priv_stack: Vec<ClassPrivTable>,
 }
 
 impl<'a> Compiler<'a> {
+    fn resolve_private_atom(&self, raw: Atom, span: Span) -> Result<Atom, CompileError> {
+        for table in self.class_priv_stack.iter().rev() {
+            for &(k, mangled) in &table.entries {
+                if k == raw {
+                    return Ok(mangled);
+                }
+            }
+        }
+        Err(CompileError {
+            message: format!(
+                "Private field '{}' must be declared in an enclosing class",
+                self.interner.resolve(raw)
+            ),
+            span,
+        })
+    }
     #[inline]
     fn cur(&self) -> &FnCompiler {
         self.stack.last().unwrap()
@@ -368,7 +392,9 @@ impl<'a> Compiler<'a> {
                     self.hoist_vars_in_stmts(f);
                 }
             }
-            StmtKind::Labeled { body, .. } => self.hoist_vars_in_stmt(body),
+            StmtKind::Labeled { body, .. } | StmtKind::With { body, .. } => {
+                self.hoist_vars_in_stmt(body);
+            }
             _ => {}
         }
     }
@@ -376,8 +402,10 @@ impl<'a> Compiler<'a> {
     fn hoist_pattern(&mut self, pat: &BindingPattern) {
         match pat {
             BindingPattern::Ident(name, _) => {
-                let reg = self.cur_mut().declare_local(*name, false);
-                self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
+                if self.cur().resolve_local(*name).is_none() {
+                    let reg = self.cur_mut().declare_local(*name, false);
+                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
+                }
             }
             BindingPattern::Array { elems, rest, .. } => {
                 for e in elems.iter().flatten() {
@@ -392,8 +420,10 @@ impl<'a> Compiler<'a> {
                     self.hoist_pattern(&p.pattern);
                 }
                 if let Some(r) = rest {
-                    let reg = self.cur_mut().declare_local(*r, false);
-                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
+                    if self.cur().resolve_local(*r).is_none() {
+                        let reg = self.cur_mut().declare_local(*r, false);
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
+                    }
                 }
             }
         }
@@ -441,6 +471,18 @@ impl<'a> Compiler<'a> {
             }
         }
         fc.chunk.param_count = non_rest_count;
+
+        // Implicit `arguments` binding for non-arrow functions that reference `arguments`
+        // (and don't explicitly bind a parameter named `arguments`).
+        if !func.is_arrow
+            && !params_bind_atom(&func.params, atoms::ARGUMENTS)
+            && uses_arguments_ident(&func.body, &func.params)
+        {
+            fc.chunk.uses_arguments = true;
+            let args_reg = fc.declare_local(atoms::ARGUMENTS, false);
+            fc.emit(Instr::new(Op::LoadArguments, args_reg, 0, 0));
+        }
+
         self.stack.push(fc);
 
         // Emit default parameter evaluation and destructuring prologue
@@ -758,6 +800,12 @@ impl<'a> Compiler<'a> {
                         self.cur_mut().patch_jump(bp, exit_pc);
                     }
                 }
+            }
+            StmtKind::With { obj, body } => {
+                let obj_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(obj, obj_reg)?;
+                self.cur_mut().free_temps_to(obj_reg);
+                self.compile_stmt(body, script_result)?;
             }
             StmtKind::ClassDecl(cls) => {
                 let is_global = self.cur().is_script && self.cur().scope_depth == 0;
@@ -1257,6 +1305,12 @@ impl<'a> Compiler<'a> {
                             self.compile_expr_into(e, k)?;
                             self.cur_mut().emit(Instr::new(Op::GetElem, prop_reg, src_reg, k));
                         }
+                        PropKey::Private(_) => {
+                            return Err(CompileError {
+                                message: "Private identifier cannot be used in destructuring pattern".into(),
+                                span: Span::default(),
+                            });
+                        }
                     }
                     if let Some(def) = &p.default {
                         let undef = self.cur_mut().alloc_reg();
@@ -1276,10 +1330,19 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::ObjectSpread, rest_obj, src_reg, 0));
                     // Delete extracted static keys from rest object
                     for p in props {
-                        if let PropKey::Ident(atom) = &p.key {
-                            let ic = self.cur_mut().add_prop_ic(*atom);
-                            let tmp = self.cur_mut().alloc_reg();
-                            self.cur_mut().emit(Instr::new(Op::DeleteProp, tmp, rest_obj, ic));
+                        match &p.key {
+                            PropKey::Ident(atom) => {
+                                let ic = self.cur_mut().add_prop_ic(*atom);
+                                let tmp = self.cur_mut().alloc_reg();
+                                self.cur_mut().emit(Instr::new(Op::DeleteProp, tmp, rest_obj, ic));
+                            }
+                            PropKey::Str(s) => {
+                                let atom = self.interner.intern(s);
+                                let ic = self.cur_mut().add_prop_ic(atom);
+                                let tmp = self.cur_mut().alloc_reg();
+                                self.cur_mut().emit(Instr::new(Op::DeleteProp, tmp, rest_obj, ic));
+                            }
+                            _ => {}
                         }
                     }
                     self.compile_bind_pattern(
@@ -1372,6 +1435,12 @@ impl<'a> Compiler<'a> {
             ExprKind::Super => {
                 self.cur_mut().emit(Instr::new(Op::LoadSuperProto, dst, 0, 0));
             }
+            ExprKind::NewTarget => {
+                self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+            }
+            ExprKind::Paren(inner) => {
+                self.compile_expr_into(inner, dst)?;
+            }
             ExprKind::Ident(atom) => {
                 if *atom == atoms::UNDEFINED && self.cur().resolve_local(*atom).is_none() {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
@@ -1428,7 +1497,7 @@ impl<'a> Compiler<'a> {
                                 let v = self.compile_expr_ref(ex)?;
                                 self.cur_mut().emit(Instr::new(Op::ArrayPush, dst, v, 0));
                             }
-                            ArrayElem::Spread(ex) => {
+                            ArrayElem::Spread(ex, _) => {
                                 let v = self.compile_expr_ref(ex)?;
                                 self.cur_mut().emit(Instr::new(Op::ArraySpread, dst, v, 0));
                             }
@@ -1437,6 +1506,36 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Object(props) => {
+                // Reject CoverInitializedName `{ x = default }` outside destructuring assignment
+                // and duplicate explicit `__proto__: val` properties in object literals.
+                let mut proto_kv_count = 0u32;
+                for p in props {
+                    match p {
+                        ObjProp::CoverInit { span, .. } => {
+                            return Err(CompileError {
+                                message: "Invalid shorthand property initializer".into(),
+                                span: *span,
+                            });
+                        }
+                        ObjProp::KeyValue { key, shorthand, .. } if !*shorthand => {
+                            let is_proto = match key {
+                                PropKey::Ident(a) => *a == atoms::PROTO,
+                                PropKey::Str(s) => &**s == "__proto__",
+                                _ => false,
+                            };
+                            if is_proto {
+                                proto_kv_count += 1;
+                                if proto_kv_count > 1 {
+                                    return Err(CompileError {
+                                        message: "Duplicate __proto__ fields are not allowed in object literals".into(),
+                                        span: expr.span,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // Fast path: static-key plain object literal -> single shape-cached allocation!
                 let all_static_kv = !props.is_empty()
                     && props.len() <= 64
@@ -1454,7 +1553,7 @@ impl<'a> Compiler<'a> {
                     let base = self.cur_mut().alloc_regs(props.len() as u16);
                     let mut has_dup = false;
                     for (i, p) in props.iter().enumerate() {
-                        if let ObjProp::KeyValue { key, value } = p {
+                        if let ObjProp::KeyValue { key, value, .. } = p {
                             let atom = match key {
                                 PropKey::Ident(a) => *a,
                                 PropKey::Str(s) => self.interner.intern(s),
@@ -1491,9 +1590,15 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::NewObject, dst, 0, 0));
                     for p in props {
                         match p {
-                            ObjProp::KeyValue { key, value } => {
+                            ObjProp::KeyValue { key, value, .. } => {
                                 let v = self.compile_expr_ref(value)?;
                                 self.emit_define_prop(dst, key, v)?;
+                            }
+                            ObjProp::CoverInit { span, .. } => {
+                                return Err(CompileError {
+                                    message: "Invalid shorthand property initializer".into(),
+                                    span: *span,
+                                });
                             }
                             ObjProp::Method { key, func, kind } => {
                                 let ci = self.compile_function(func)?;
@@ -1517,7 +1622,7 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                             }
-                            ObjProp::Spread(ex) => {
+                            ObjProp::Spread(ex, _) => {
                                 let s = self.compile_expr_ref(ex)?;
                                 self.cur_mut().emit(Instr::new(Op::ObjectSpread, dst, s, 0));
                             }
@@ -1559,6 +1664,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 UnaryOp::Delete => match &arg.kind {
+                    ExprKind::PrivateMember { .. } => {
+                        return Err(CompileError {
+                            message: "Private fields can not be deleted".into(),
+                            span: expr.span,
+                        });
+                    }
                     ExprKind::Member { object, prop, .. } => {
                         let o = self.compile_expr_ref(object)?;
                         let ic = self.cur_mut().add_prop_ic(*prop);
@@ -1693,6 +1804,25 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            ExprKind::PrivateMember { object, prop, optional } => {
+                if *optional || is_optional_chain(object) {
+                    self.compile_optional_chain(expr, dst)?;
+                } else {
+                    let mangled = self.resolve_private_atom(*prop, expr.span)?;
+                    let obj = self.compile_expr_ref(object)?;
+                    let ic = self.cur_mut().add_prop_ic(mangled);
+                    self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, ic));
+                }
+            }
+            ExprKind::PrivateIn { prop, rhs } => {
+                let mangled = self.resolve_private_atom(*prop, expr.span)?;
+                let key_str: Box<str> = self.interner.resolve(mangled).into();
+                let k = self.cur_mut().alloc_reg();
+                let ci = self.cur_mut().add_const(Constant::Str(key_str));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+                let r = self.compile_expr_ref(rhs)?;
+                self.cur_mut().emit(Instr::new(Op::In, dst, k, r));
+            }
             ExprKind::Index { object, index, optional } => {
                 if *optional || is_optional_chain(object) {
                     self.compile_optional_chain(expr, dst)?;
@@ -1731,6 +1861,7 @@ impl<'a> Compiler<'a> {
     fn prop_key_static_atom(&mut self, key: &PropKey) -> Option<Atom> {
         match key {
             PropKey::Ident(a) => Some(*a),
+            PropKey::Private(raw) => self.resolve_private_atom(*raw, Span::default()).ok(),
             PropKey::Str(s) => Some(self.interner.intern(s)),
             _ => None,
         }
@@ -1740,6 +1871,11 @@ impl<'a> Compiler<'a> {
         match key {
             PropKey::Ident(atom) => {
                 let ic = self.cur_mut().add_prop_ic(*atom);
+                self.cur_mut().emit(Instr::new(Op::DefineProp, obj_reg, val_reg, ic));
+            }
+            PropKey::Private(raw) => {
+                let mangled = self.resolve_private_atom(*raw, Span::default())?;
+                let ic = self.cur_mut().add_prop_ic(mangled);
                 self.cur_mut().emit(Instr::new(Op::DefineProp, obj_reg, val_reg, ic));
             }
             PropKey::Str(s) => {
@@ -1812,6 +1948,23 @@ impl<'a> Compiler<'a> {
                 let obj = self.compile_expr_ref(object)?;
                 let get_ic = self.cur_mut().add_prop_ic(*prop);
                 let set_ic = self.cur_mut().add_prop_ic(*prop);
+                let tmp = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::GetProp, tmp, obj, get_ic));
+                if !prefix {
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                }
+                self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
+                self.cur_mut().emit(Instr::new(Op::SetProp, obj, tmp, set_ic));
+                if prefix {
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                }
+                Ok(())
+            }
+            ExprKind::PrivateMember { object, prop, .. } => {
+                let mangled = self.resolve_private_atom(*prop, arg.span)?;
+                let obj = self.compile_expr_ref(object)?;
+                let get_ic = self.cur_mut().add_prop_ic(mangled);
+                let set_ic = self.cur_mut().add_prop_ic(mangled);
                 let tmp = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::GetProp, tmp, obj, get_ic));
                 if !prefix {
@@ -1949,6 +2102,29 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().patch_jump(j, end);
                 }
             }
+            ExprKind::PrivateMember { object, prop, .. } => {
+                let mangled = self.resolve_private_atom(*prop, lhs.span)?;
+                let obj = self.compile_expr_ref(object)?;
+                let get_ic = self.cur_mut().add_prop_ic(mangled);
+                let set_ic = self.cur_mut().add_prop_ic(mangled);
+                self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, get_ic));
+                if let Some(bop) = bin_op {
+                    let r = self.compile_expr_ref(rhs)?;
+                    self.cur_mut().emit(Instr::new(bop, dst, dst, r));
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                } else {
+                    let j = match op {
+                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
+                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
+                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                        _ => unreachable!(),
+                    };
+                    self.compile_expr_into(rhs, dst)?;
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    let end = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j, end);
+                }
+            }
             ExprKind::Index { object, index, .. } => {
                 let obj = self.compile_expr_ref(object)?;
                 let idx = self.compile_expr_ref(index)?;
@@ -1996,6 +2172,67 @@ impl<'a> Compiler<'a> {
         self.cur_mut().emit(Instr::imm_u32(Op::SetGlobal, val_reg, atom.0));
     }
 
+    fn prepare_assign_target<'b>(&mut self, target: &'b Expr) -> Result<PreparedTarget<'b>, CompileError> {
+        match &target.kind {
+            ExprKind::Ident(atom) => Ok(PreparedTarget::Ident(*atom)),
+            ExprKind::Member { object, prop, .. } => {
+                let obj_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(object, obj_reg)?;
+                Ok(PreparedTarget::Member { obj_reg, prop: *prop })
+            }
+            ExprKind::PrivateMember { object, prop, .. } => {
+                let mangled = self.resolve_private_atom(*prop, target.span)?;
+                let obj_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(object, obj_reg)?;
+                Ok(PreparedTarget::Member { obj_reg, prop: mangled })
+            }
+            ExprKind::Index { object, index, .. } => {
+                let obj_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(object, obj_reg)?;
+                let idx_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(index, idx_reg)?;
+                Ok(PreparedTarget::Index { obj_reg, idx_reg })
+            }
+            ExprKind::Array(_) | ExprKind::Object(_) => Ok(PreparedTarget::Nested(target)),
+            _ => Err(CompileError {
+                message: "Invalid assignment target".into(),
+                span: target.span,
+            }),
+        }
+    }
+
+    fn store_prepared_target(&mut self, prepared: PreparedTarget<'_>, val_reg: u16) -> Result<(), CompileError> {
+        match prepared {
+            PreparedTarget::Ident(atom) => {
+                self.compile_assign_ident(atom, val_reg);
+                Ok(())
+            }
+            PreparedTarget::Member { obj_reg, prop } => {
+                let ic = self.cur_mut().add_prop_ic(prop);
+                self.cur_mut().emit(Instr::new(Op::SetProp, obj_reg, val_reg, ic));
+                Ok(())
+            }
+            PreparedTarget::Index { obj_reg, idx_reg } => {
+                self.cur_mut().emit(Instr::new(Op::SetElem, obj_reg, idx_reg, val_reg));
+                Ok(())
+            }
+            PreparedTarget::Nested(expr) => self.compile_assign_target(expr, val_reg),
+        }
+    }
+
+    fn emit_default_if_undef(&mut self, reg: u16, def: &Expr) -> Result<(), CompileError> {
+        let undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::new(Op::LoadUndefined, undef, 0, 0));
+        let eq = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::new(Op::StrictEq, eq, reg, undef));
+        let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eq, 0));
+        self.compile_expr_into(def, reg)?;
+        let end = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip, end);
+        self.cur_mut().free_temps_to(undef);
+        Ok(())
+    }
+
     fn compile_assign_target(&mut self, lhs: &Expr, val_reg: u16) -> Result<(), CompileError> {
         match &lhs.kind {
             ExprKind::Ident(atom) => {
@@ -2008,6 +2245,13 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().emit(Instr::new(Op::SetProp, obj, val_reg, ic));
                 Ok(())
             }
+            ExprKind::PrivateMember { object, prop, .. } => {
+                let mangled = self.resolve_private_atom(*prop, lhs.span)?;
+                let obj = self.compile_expr_ref(object)?;
+                let ic = self.cur_mut().add_prop_ic(mangled);
+                self.cur_mut().emit(Instr::new(Op::SetProp, obj, val_reg, ic));
+                Ok(())
+            }
             ExprKind::Index { object, index, .. } => {
                 let obj = self.compile_expr_ref(object)?;
                 let idx = self.compile_expr_ref(index)?;
@@ -2015,31 +2259,178 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             ExprKind::Array(elems) => {
-                // Destructuring assignment `[a, b] = [b, a]`
+                // Destructuring assignment `[a, obj.b = 1, ...obj.rest] = iterable`
                 let iter_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::IterInit, iter_reg, val_reg, 0));
                 let done_reg = self.cur_mut().alloc_reg();
                 for e in elems {
-                    let elem_reg = self.cur_mut().alloc_reg();
+                    let elem_saved = self.cur().next_reg;
                     match e {
                         ArrayElem::Hole => {
+                            let elem_reg = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
                         }
-                        ArrayElem::Expr(target) => {
+                        ArrayElem::Expr(target_or_def) => {
+                            let (target, default_opt) = match &target_or_def.kind {
+                                ExprKind::Assign { op: AssignOp::Assign, lhs: t, rhs: d } => {
+                                    (t.as_ref(), Some(d.as_ref()))
+                                }
+                                _ => (target_or_def, None),
+                            };
+                            let prepared = self.prepare_assign_target(target)?;
+                            let elem_reg = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
-                            self.compile_assign_target(target, elem_reg)?;
+                            if let Some(def) = default_opt {
+                                self.emit_default_if_undef(elem_reg, def)?;
+                            }
+                            self.store_prepared_target(prepared, elem_reg)?;
                         }
-                        ArrayElem::Spread(target) => {
+                        ArrayElem::Spread(target, _) => {
+                            let prepared = self.prepare_assign_target(target)?;
                             let rest_arr = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::NewArray, rest_arr, 0, 0));
                             let loop_pc = self.cur().current_pc();
+                            let elem_reg = self.cur_mut().alloc_reg();
                             self.cur_mut().emit(Instr::new(Op::IterNext, elem_reg, iter_reg, done_reg));
                             let exit = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
                             self.cur_mut().emit(Instr::new(Op::ArrayPush, rest_arr, elem_reg, 0));
                             self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
                             let exit_pc = self.cur().current_pc();
                             self.cur_mut().patch_jump(exit, exit_pc);
-                            self.compile_assign_target(target, rest_arr)?;
+                            self.store_prepared_target(prepared, rest_arr)?;
+                        }
+                    }
+                    self.cur_mut().free_temps_to(elem_saved);
+                }
+                Ok(())
+            }
+            ExprKind::Object(props) => {
+                // Destructuring assignment `({ a: obj.x, b = 1, [k]: arr[0], ...obj.rest } = src)`
+                let has_rest = props.iter().any(|p| matches!(p, ObjProp::Spread(_, _)));
+                enum ExtractedKey {
+                    Static(Atom),
+                    Dynamic(u16),
+                }
+                let mut extracted_keys: Vec<ExtractedKey> = Vec::new();
+                for p in props {
+                    match p {
+                        ObjProp::KeyValue { key, value, .. } => {
+                            let (target, default_opt) = match &value.kind {
+                                ExprKind::Assign { op: AssignOp::Assign, lhs: t, rhs: d } => {
+                                    (t.as_ref(), Some(d.as_ref()))
+                                }
+                                _ => (value, None),
+                            };
+                            // 1. Evaluate computed property key FIRST (ES6 evaluation order!)
+                            let dynamic_key_reg = match key {
+                                PropKey::Ident(atom) => {
+                                    if has_rest {
+                                        extracted_keys.push(ExtractedKey::Static(*atom));
+                                    }
+                                    None
+                                }
+                                PropKey::Str(s) => {
+                                    let atom = self.interner.intern(s);
+                                    if has_rest {
+                                        extracted_keys.push(ExtractedKey::Static(atom));
+                                    }
+                                    None
+                                }
+                                PropKey::Int(i) => {
+                                    let k = self.cur_mut().alloc_reg();
+                                    self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, k, *i));
+                                    if has_rest {
+                                        extracted_keys.push(ExtractedKey::Dynamic(k));
+                                    }
+                                    Some(k)
+                                }
+                                PropKey::Float(f) => {
+                                    let k = self.cur_mut().alloc_reg();
+                                    let ci = self.cur_mut().add_const(Constant::Float(*f));
+                                    self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+                                    if has_rest {
+                                        extracted_keys.push(ExtractedKey::Dynamic(k));
+                                    }
+                                    Some(k)
+                                }
+                                PropKey::Computed(e) => {
+                                    let k = self.cur_mut().alloc_reg();
+                                    self.compile_expr_into(e, k)?;
+                                    if has_rest {
+                                        extracted_keys.push(ExtractedKey::Dynamic(k));
+                                    }
+                                    Some(k)
+                                }
+                                PropKey::Private(_) => {
+                                    return Err(CompileError {
+                                        message: "Private identifier cannot be used in destructuring".into(),
+                                        span: lhs.span,
+                                    });
+                                }
+                            };
+                            let elem_saved = self.cur().next_reg;
+                            // 2. Evaluate target reference BEFORE reading source property!
+                            let prepared = self.prepare_assign_target(target)?;
+                            // 3. Read source property
+                            let prop_reg = self.cur_mut().alloc_reg();
+                            if let Some(k) = dynamic_key_reg {
+                                self.cur_mut().emit(Instr::new(Op::GetElem, prop_reg, val_reg, k));
+                            } else {
+                                let atom = match key {
+                                    PropKey::Ident(a) => *a,
+                                    PropKey::Str(s) => self.interner.intern(s),
+                                    _ => unreachable!(),
+                                };
+                                let ic = self.cur_mut().add_prop_ic(atom);
+                                self.cur_mut().emit(Instr::new(Op::GetProp, prop_reg, val_reg, ic));
+                            }
+                            // 4. Evaluate default if undefined
+                            if let Some(def) = default_opt {
+                                self.emit_default_if_undef(prop_reg, def)?;
+                            }
+                            // 5. Store into target
+                            self.store_prepared_target(prepared, prop_reg)?;
+                            self.cur_mut().free_temps_to(elem_saved);
+                        }
+                        ObjProp::CoverInit { key, default, .. } => {
+                            if has_rest {
+                                extracted_keys.push(ExtractedKey::Static(*key));
+                            }
+                            let elem_saved = self.cur().next_reg;
+                            let prop_reg = self.cur_mut().alloc_reg();
+                            let ic = self.cur_mut().add_prop_ic(*key);
+                            self.cur_mut().emit(Instr::new(Op::GetProp, prop_reg, val_reg, ic));
+                            self.emit_default_if_undef(prop_reg, default)?;
+                            self.compile_assign_ident(*key, prop_reg);
+                            self.cur_mut().free_temps_to(elem_saved);
+                        }
+                        ObjProp::Spread(rest_target, _) => {
+                            let elem_saved = self.cur().next_reg;
+                            let prepared = self.prepare_assign_target(rest_target)?;
+                            let rest_obj = self.cur_mut().alloc_reg();
+                            self.cur_mut().emit(Instr::new(Op::NewObject, rest_obj, 0, 0));
+                            self.cur_mut().emit(Instr::new(Op::ObjectSpread, rest_obj, val_reg, 0));
+                            for ek in &extracted_keys {
+                                let tmp = self.cur_mut().alloc_reg();
+                                match ek {
+                                    ExtractedKey::Static(atom) => {
+                                        let ic = self.cur_mut().add_prop_ic(*atom);
+                                        self.cur_mut().emit(Instr::new(Op::DeleteProp, tmp, rest_obj, ic));
+                                    }
+                                    ExtractedKey::Dynamic(k) => {
+                                        self.cur_mut().emit(Instr::new(Op::DeleteElem, tmp, rest_obj, *k));
+                                    }
+                                }
+                                self.cur_mut().free_temps_to(tmp);
+                            }
+                            self.store_prepared_target(prepared, rest_obj)?;
+                            self.cur_mut().free_temps_to(elem_saved);
+                        }
+                        ObjProp::Method { .. } => {
+                            return Err(CompileError {
+                                message: "Invalid assignment target".into(),
+                                span: lhs.span,
+                            });
                         }
                     }
                 }
@@ -2054,11 +2445,18 @@ impl<'a> Compiler<'a> {
 
     fn compile_call(&mut self, callee: &Expr, args: &[CallArg], optional: bool, dst: u16) -> Result<(), CompileError> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
-        let is_method = matches!(callee.kind, ExprKind::Member { .. } | ExprKind::Index { .. });
+        let is_method = matches!(
+            callee.kind,
+            ExprKind::Member { .. } | ExprKind::PrivateMember { .. } | ExprKind::Index { .. }
+        );
 
         if is_method {
             let (recv_expr, method_prop, method_index, member_opt) = match &callee.kind {
                 ExprKind::Member { object, prop, optional: mo } => (object.as_ref(), Some(*prop), None, *mo),
+                ExprKind::PrivateMember { object, prop, optional: mo } => {
+                    let mangled = self.resolve_private_atom(*prop, callee.span)?;
+                    (object.as_ref(), Some(mangled), None, *mo)
+                }
                 ExprKind::Index { object, index, optional: mo } => (object.as_ref(), None, Some(index.as_ref()), *mo),
                 _ => unreachable!(),
             };
@@ -2230,6 +2628,38 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_class(&mut self, cls: &Class, dst: u16) -> Result<(), CompileError> {
+        let uid = self.next_class_uid;
+        self.next_class_uid += 1;
+        let mut entries: Vec<(Atom, Atom)> = Vec::new();
+        for f in &cls.fields {
+            if let PropKey::Private(raw) = f.key {
+                if !entries.iter().any(|(k, _)| *k == raw) {
+                    let raw_name = self.interner.resolve(raw);
+                    let stripped = raw_name.strip_prefix('#').unwrap_or(raw_name);
+                    let mangled_str = format!("__kodra_priv_{uid}_{stripped}");
+                    let mangled = self.interner.intern(&mangled_str);
+                    entries.push((raw, mangled));
+                }
+            }
+        }
+        for m in &cls.methods {
+            if let PropKey::Private(raw) = m.key {
+                if !entries.iter().any(|(k, _)| *k == raw) {
+                    let raw_name = self.interner.resolve(raw);
+                    let stripped = raw_name.strip_prefix('#').unwrap_or(raw_name);
+                    let mangled_str = format!("__kodra_priv_{uid}_{stripped}");
+                    let mangled = self.interner.intern(&mangled_str);
+                    entries.push((raw, mangled));
+                }
+            }
+        }
+        self.class_priv_stack.push(ClassPrivTable { entries });
+        let res = self.compile_class_inner(cls, dst);
+        self.class_priv_stack.pop();
+        res
+    }
+
+    fn compile_class_inner(&mut self, cls: &Class, dst: u16) -> Result<(), CompileError> {
         // Synthesize constructor (injecting instance field initializers at start)
         let mut ctor_body = Vec::new();
         for f in &cls.fields {
@@ -2243,6 +2673,14 @@ impl<'a> Compiler<'a> {
                         kind: ExprKind::Member {
                             object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
                             prop: *atom,
+                            optional: false,
+                        },
+                        span: cls.span,
+                    },
+                    PropKey::Private(raw) => Expr {
+                        kind: ExprKind::PrivateMember {
+                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
+                            prop: *raw,
                             optional: false,
                         },
                         span: cls.span,
@@ -2363,6 +2801,25 @@ impl<'a> Compiler<'a> {
                 self.emit_define_prop(dst, &f.key, v)?;
             }
         }
+        for blk in &cls.static_blocks {
+            let blk_fn = Function {
+                name: None,
+                params: Vec::new(),
+                body: blk.clone(),
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                span: cls.span,
+            };
+            let ci = self.compile_function(&blk_fn)?;
+            let fn_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
+            let this_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::Move, this_reg, dst, 0));
+            let res_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, res_reg, fn_reg, this_reg));
+            self.cur_mut().free_temps_to(fn_reg);
+        }
         Ok(())
     }
 
@@ -2407,6 +2864,21 @@ impl<'a> Compiler<'a> {
                 }
                 Ok((dst, Some(obj_reg)))
             }
+            ExprKind::PrivateMember { object, prop, optional } => {
+                let mangled = self.resolve_private_atom(*prop, expr.span)?;
+                let obj_reg = self.cur_mut().alloc_reg();
+                if is_optional_chain(object) {
+                    self.compile_opt_step(object, obj_reg, short_jumps)?;
+                } else {
+                    self.compile_expr_into(object, obj_reg)?;
+                }
+                if *optional {
+                    short_jumps.push(self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNullish, obj_reg, 0)));
+                }
+                let ic = self.cur_mut().add_prop_ic(mangled);
+                self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj_reg, ic));
+                Ok((dst, Some(obj_reg)))
+            }
             ExprKind::Index { object, index, optional } => {
                 let obj_reg = self.cur_mut().alloc_reg();
                 if is_optional_chain(object) {
@@ -2424,7 +2896,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Call { callee, args, optional } => {
                 let callee_reg = self.cur_mut().alloc_reg();
                 let recv_opt = match &callee.kind {
-                    ExprKind::Member { .. } | ExprKind::Index { .. } => {
+                    ExprKind::Member { .. } | ExprKind::PrivateMember { .. } | ExprKind::Index { .. } => {
                         self.compile_opt_step(callee, callee_reg, short_jumps)?.1
                     }
                     _ => {
@@ -2492,9 +2964,223 @@ impl<'a> Compiler<'a> {
 
 fn is_optional_chain(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Member { object, optional, .. } => *optional || is_optional_chain(object),
-        ExprKind::Index { object, optional, .. } => *optional || is_optional_chain(object),
+        ExprKind::Member { object, optional, .. }
+        | ExprKind::PrivateMember { object, optional, .. }
+        | ExprKind::Index { object, optional, .. } => *optional || is_optional_chain(object),
         ExprKind::Call { callee, optional, .. } => *optional || is_optional_chain(callee),
         _ => false,
+    }
+}
+
+enum PreparedTarget<'a> {
+    Ident(Atom),
+    Member { obj_reg: u16, prop: Atom },
+    Index { obj_reg: u16, idx_reg: u16 },
+    Nested(&'a Expr),
+}
+
+fn pattern_binds_atom(pat: &BindingPattern, target: Atom) -> bool {
+    match pat {
+        BindingPattern::Ident(a, _) => *a == target,
+        BindingPattern::Array { elems, rest, .. } => {
+            elems.iter().flatten().any(|e| pattern_binds_atom(&e.pattern, target))
+                || rest.as_ref().is_some_and(|r| pattern_binds_atom(r, target))
+        }
+        BindingPattern::Object { props, rest, .. } => {
+            props.iter().any(|p| pattern_binds_atom(&p.pattern, target))
+                || rest.is_some_and(|r| r == target)
+        }
+    }
+}
+
+fn params_bind_atom(params: &[Param], target: Atom) -> bool {
+    params.iter().any(|p| pattern_binds_atom(&p.pattern, target))
+}
+
+fn uses_arguments_ident(body: &[Stmt], params: &[Param]) -> bool {
+    for p in params {
+        if let Some(def) = &p.default {
+            if expr_uses_arguments(def) {
+                return true;
+            }
+        }
+        if pattern_exprs_use_arguments(&p.pattern) {
+            return true;
+        }
+    }
+    stmts_use_arguments(body)
+}
+
+fn stmts_use_arguments(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_uses_arguments)
+}
+
+fn stmt_uses_arguments(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Empty | StmtKind::Import | StmtKind::ExportList(_)
+        | StmtKind::Break(_) | StmtKind::Continue(_) => false,
+        StmtKind::FnDecl(_) => false, // Nested non-arrow function has its own `arguments`
+        StmtKind::Block(ss) => stmts_use_arguments(ss),
+        StmtKind::Expr(e) | StmtKind::Throw(e) => expr_uses_arguments(e),
+        StmtKind::ExportDefault(e) => expr_uses_arguments(e),
+        StmtKind::ExportDecl(inner) => stmt_uses_arguments(inner),
+        StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_uses_arguments),
+        StmtKind::VarDecl { decls, .. } => decls.iter().any(|d| {
+            pattern_exprs_use_arguments(&d.pattern)
+                || d.init.as_ref().is_some_and(expr_uses_arguments)
+        }),
+        StmtKind::If { test, consequent, alternate } => {
+            expr_uses_arguments(test)
+                || stmt_uses_arguments(consequent)
+                || alternate.as_deref().is_some_and(stmt_uses_arguments)
+        }
+        StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
+            expr_uses_arguments(test) || stmt_uses_arguments(body)
+        }
+        StmtKind::For { init, test, update, body } => {
+            let init_uses = match init {
+                Some(ForInit::VarDecl(_, decls)) => decls.iter().any(|d| {
+                    pattern_exprs_use_arguments(&d.pattern)
+                        || d.init.as_ref().is_some_and(expr_uses_arguments)
+                }),
+                Some(ForInit::Expr(e)) => expr_uses_arguments(e),
+                None => false,
+            };
+            init_uses
+                || test.as_ref().is_some_and(expr_uses_arguments)
+                || update.as_ref().is_some_and(expr_uses_arguments)
+                || stmt_uses_arguments(body)
+        }
+        StmtKind::ForIn { lhs, rhs, body } | StmtKind::ForOf { lhs, rhs, body, .. } => {
+            let lhs_uses = match lhs {
+                ForLhs::VarDecl(_, pat) => pattern_exprs_use_arguments(pat),
+                ForLhs::Target(e) => expr_uses_arguments(e),
+            };
+            lhs_uses || expr_uses_arguments(rhs) || stmt_uses_arguments(body)
+        }
+        StmtKind::Switch { discriminant, cases } => {
+            expr_uses_arguments(discriminant)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_uses_arguments)
+                        || stmts_use_arguments(&c.consequent)
+                })
+        }
+        StmtKind::Try { block, catch, finally } => {
+            stmts_use_arguments(block)
+                || catch.as_ref().is_some_and(|c| {
+                    c.param.as_ref().is_some_and(pattern_exprs_use_arguments)
+                        || stmts_use_arguments(&c.body)
+                })
+                || finally.as_deref().is_some_and(stmts_use_arguments)
+        }
+        StmtKind::Labeled { body, .. } => stmt_uses_arguments(body),
+        StmtKind::With { obj, body } => expr_uses_arguments(obj) || stmt_uses_arguments(body),
+        StmtKind::ClassDecl(cls) => class_outer_uses_arguments(cls),
+    }
+}
+
+fn class_outer_uses_arguments(cls: &Class) -> bool {
+    if cls.super_class.as_deref().is_some_and(expr_uses_arguments) {
+        return true;
+    }
+    for m in &cls.methods {
+        if prop_key_uses_arguments(&m.key) {
+            return true;
+        }
+    }
+    for f in &cls.fields {
+        if prop_key_uses_arguments(&f.key) {
+            return true;
+        }
+        if f.is_static && f.init.as_ref().is_some_and(expr_uses_arguments) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prop_key_uses_arguments(key: &PropKey) -> bool {
+    match key {
+        PropKey::Computed(e) => expr_uses_arguments(e),
+        _ => false,
+    }
+}
+
+fn pattern_exprs_use_arguments(pat: &BindingPattern) -> bool {
+    match pat {
+        BindingPattern::Ident(_, _) => false,
+        BindingPattern::Array { elems, rest, .. } => {
+            elems.iter().flatten().any(|e| {
+                pattern_exprs_use_arguments(&e.pattern)
+                    || e.default.as_ref().is_some_and(expr_uses_arguments)
+            }) || rest.as_deref().is_some_and(pattern_exprs_use_arguments)
+        }
+        BindingPattern::Object { props, .. } => props.iter().any(|p| {
+            prop_key_uses_arguments(&p.key)
+                || pattern_exprs_use_arguments(&p.pattern)
+                || p.default.as_ref().is_some_and(expr_uses_arguments)
+        }),
+    }
+}
+
+fn expr_uses_arguments(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(atom) => *atom == atoms::ARGUMENTS,
+        ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::RegExp { .. }
+        | ExprKind::This
+        | ExprKind::Super
+        | ExprKind::NewTarget
+        | ExprKind::FnExpr(_) => false, // Nested non-arrow function has its own `arguments`
+        ExprKind::Paren(inner) => expr_uses_arguments(inner),
+        ExprKind::Arrow(func) => {
+            // Arrow functions capture enclosing `arguments` lexically unless their own params bind it
+            !params_bind_atom(&func.params, atoms::ARGUMENTS)
+                && uses_arguments_ident(&func.body, &func.params)
+        }
+        ExprKind::ClassExpr(cls) => class_outer_uses_arguments(cls),
+        ExprKind::Array(elems) => elems.iter().any(|e| match e {
+            ArrayElem::Hole => false,
+            ArrayElem::Expr(ex) | ArrayElem::Spread(ex, _) => expr_uses_arguments(ex),
+        }),
+        ExprKind::Object(props) => props.iter().any(|p| match p {
+            ObjProp::KeyValue { key, value, .. } => {
+                prop_key_uses_arguments(key) || expr_uses_arguments(value)
+            }
+            ObjProp::CoverInit { default, .. } => expr_uses_arguments(default),
+            ObjProp::Method { key, .. } => prop_key_uses_arguments(key),
+            ObjProp::Spread(ex, _) => expr_uses_arguments(ex),
+        }),
+        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
+            exprs.iter().any(expr_uses_arguments)
+        }
+        ExprKind::Unary { arg, .. }
+        | ExprKind::Update { arg, .. }
+        | ExprKind::Await(arg)
+        | ExprKind::Member { object: arg, .. }
+        | ExprKind::PrivateMember { object: arg, .. }
+        | ExprKind::PrivateIn { rhs: arg, .. } => expr_uses_arguments(arg),
+        ExprKind::Yield { arg, .. } => arg.as_deref().is_some_and(expr_uses_arguments),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. }
+        | ExprKind::Assign { lhs, rhs, .. }
+        | ExprKind::Index { object: lhs, index: rhs, .. } => {
+            expr_uses_arguments(lhs) || expr_uses_arguments(rhs)
+        }
+        ExprKind::Conditional { test, consequent, alternate } => {
+            expr_uses_arguments(test)
+                || expr_uses_arguments(consequent)
+                || expr_uses_arguments(alternate)
+        }
+        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+            expr_uses_arguments(callee)
+                || args.iter().any(|a| match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => expr_uses_arguments(e),
+                })
+        }
     }
 }
