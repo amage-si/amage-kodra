@@ -10,7 +10,7 @@ use crate::builtins::{
 };
 use crate::heap::{
     map_key_hash, BoundFnData, NativeFnPtr, ObjKind, FLAG_ARGUMENTS, FLAG_FROZEN,
-    FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, NO_EXTRA,
+    FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, NO_EXTRA,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
@@ -27,14 +27,58 @@ const PROXY_CAP_CONSTRUCT: i32 = 1 << 1;
 const MAX_PROXY_DEPTH: u16 = 256;
 const MAX_ARRAY_LIKE_LEN: u64 = 10_000_000;
 
+#[cold]
+#[inline(never)]
+fn throw_proxy_depth_err(vm: &mut Vm) -> Value {
+    throw_error_kind(vm, "RangeError", "Maximum call stack size exceeded")
+}
+
+#[cold]
+#[inline(never)]
+fn throw_proxy_revoked_err(vm: &mut Vm, trap_name: &str) -> Value {
+    throw_error_kind(
+        vm,
+        "TypeError",
+        format!("Cannot perform '{trap_name}' on a proxy that has been revoked"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn throw_proxy_trap_not_fn(vm: &mut Vm, trap_name: &str) -> Value {
+    throw_error_kind(
+        vm,
+        "TypeError",
+        format!("'{trap_name}' on proxy: trap is not a function"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn throw_reflect_non_obj(vm: &mut Vm, method: &str) -> Value {
+    throw_error_kind(vm, "TypeError", format!("Reflect.{method} called on non-object"))
+}
+
+#[cold]
+#[inline(never)]
+fn throw_weak_map_incompat(vm: &mut Vm, method: &str) -> Value {
+    throw_error_kind(
+        vm,
+        "TypeError",
+        format!("Method WeakMap.prototype.{method} called on incompatible receiver"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn throw_weak_key_invalid(vm: &mut Vm) -> Value {
+    throw_error_kind(vm, "TypeError", "Invalid value used as weak map key")
+}
+
 #[inline(always)]
 fn enter_proxy_depth(vm: &mut Vm) -> Result<(), Value> {
     if vm.proxy_depth >= MAX_PROXY_DEPTH {
-        return Err(throw_error_kind(
-            vm,
-            "RangeError",
-            "Maximum call stack size exceeded",
-        ));
+        return Err(throw_proxy_depth_err(vm));
     }
     vm.proxy_depth += 1;
     Ok(())
@@ -779,18 +823,45 @@ fn obj_has_prop_inner(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> 
     Ok(false)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn obj_get(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Value, Value> {
-    let (kind, flags) = {
+    let (kind, flags, shape) = {
         let obj = &vm.heap.objects[oid as usize];
-        (obj.kind, obj.flags)
+        (obj.kind, obj.flags, obj.shape)
     };
-    // Ultra-fast path for ordinary own data property lookup (zero 64B copy, zero depth guard, zero hash, zero alloc).
+    // Ultra-fast path for ordinary own data property lookup (16-entry GC-safe MRU slot cache).
     if kind == ObjKind::Plain {
-        let atom = prop_key_val_to_atom(vm, key);
-        if (flags & FLAG_HAS_OWN_META) == 0 || !vm.heap.accessors.contains_key(&(oid, atom)) {
-            if let Some(v) = vm.heap.get_own_prop(oid, atom) {
-                return Ok(v);
+        if (flags & FLAG_HAS_OWN_META) == 0 {
+            if let Some(sid) = key.as_str_id() {
+                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                let gc_gen = vm.heap.total_gc_runs as u32;
+                let e = vm.reflect_slot_cache[idx];
+                if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                    let slot = e.3 as usize;
+                    let obj = &vm.heap.objects[oid as usize];
+                    return Ok(if slot < INLINE_SLOTS {
+                        obj.inline_slots[slot]
+                    } else {
+                        vm.heap.overflow_slots[obj.overflow as usize][slot - INLINE_SLOTS]
+                    });
+                }
+                let atom = vm.str_id_to_atom(sid);
+                if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+                    vm.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                    return Ok(vm.heap.get_slot(oid, slot));
+                }
+            } else {
+                let atom = prop_key_val_to_atom(vm, key);
+                if let Some(v) = vm.heap.get_own_prop(oid, atom) {
+                    return Ok(v);
+                }
+            }
+        } else {
+            let atom = prop_key_val_to_atom(vm, key);
+            if !vm.heap.accessors.contains_key(&(oid, atom)) {
+                if let Some(v) = vm.heap.get_own_prop(oid, atom) {
+                    return Ok(v);
+                }
             }
         }
     }
@@ -875,10 +946,59 @@ fn obj_get_slow(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Va
     Ok(Value::UNDEFINED)
 }
 
+/// Epoch-guarded 4-entry cache mapping a plain Proxy handler's `ShapeId` to
+/// `(get_slot, set_slot, lacks_define_traps)` (`u16::MAX` = absent).
+#[inline(always)]
+fn lookup_plain_handler_cache(vm: &mut Vm, handler_oid: u32) -> Option<(u16, u16, bool)> {
+    let (h_kind, h_flags, h_shape) = {
+        let h_obj = &vm.heap.objects[handler_oid as usize];
+        (h_obj.kind, h_obj.flags, h_obj.shape)
+    };
+    if h_kind != ObjKind::Plain || (h_flags & FLAG_HAS_OWN_META) != 0 {
+        return None;
+    }
+    let epoch = vm.proto_epoch;
+    for &(cs, g_slot, s_slot, lacks_def, ce) in &vm.proxy_handler_cache {
+        if cs == h_shape && ce == epoch {
+            return Some((g_slot, s_slot, lacks_def));
+        }
+    }
+    populate_plain_handler_cache_cold(vm, h_shape)
+}
+
+#[cold]
+#[inline(never)]
+fn populate_plain_handler_cache_cold(vm: &mut Vm, shape: u32) -> Option<(u16, u16, bool)> {
+    let h_proto = vm.heap.shapes.get(shape).proto;
+    let clean_proto = h_proto == INVALID_OBJ
+        || (h_proto == vm.heap.object_proto && vm.object_proto_lacks_proxy_traps());
+    if !clean_proto {
+        return None;
+    }
+    let a_gopd = vm.atom_get_own_prop_desc;
+    let h_shape = vm.heap.shapes.get(shape);
+    let g_slot = h_shape.lookup(atoms::GET).unwrap_or(u16::MAX);
+    let s_slot = h_shape.lookup(atoms::SET_FN).unwrap_or(u16::MAX);
+    let lacks_def = h_shape.lookup(a_gopd).is_none() && h_shape.lookup(atoms::DEFINE_PROPERTY).is_none();
+    let idx = (vm.proxy_handler_cache_next & 3) as usize;
+    vm.proxy_handler_cache[idx] = (shape, g_slot, s_slot, lacks_def, vm.proto_epoch);
+    vm.proxy_handler_cache_next = vm.proxy_handler_cache_next.wrapping_add(1);
+    Some((g_slot, s_slot, lacks_def))
+}
+
 /// Returns `true` iff `handler_oid` is a plain object whose prototype is null or clean `Object.prototype`
-/// and lacks both `getOwnPropertyDescriptor` and `defineProperty` traps (checked in 1 pass!).
+/// and lacks both `getOwnPropertyDescriptor` and `defineProperty` traps (cached O(1) on hit!).
 #[inline(always)]
 fn plain_handler_lacks_define_traps(vm: &mut Vm, handler_oid: u32) -> bool {
+    if let Some((_, _, true)) = lookup_plain_handler_cache(vm, handler_oid) {
+        return true;
+    }
+    plain_handler_lacks_define_traps_slow(vm, handler_oid)
+}
+
+#[cold]
+#[inline(never)]
+fn plain_handler_lacks_define_traps_slow(vm: &mut Vm, handler_oid: u32) -> bool {
     let (h_kind, h_flags, h_shape_id) = {
         let h_obj = &vm.heap.objects[handler_oid as usize];
         (h_obj.kind, h_obj.flags, h_obj.shape)
@@ -914,7 +1034,7 @@ fn plain_handler_lacks_define_traps(vm: &mut Vm, handler_oid: u32) -> bool {
 
 /// Fast zero-allocation write of `val` onto `receiver` for a writable data property `atom`
 /// (ECMA-262 §10.1.9.1 steps 2.a–2.e). Returns `Some(ok)` when handled without side effects.
-#[inline(always)]
+#[inline(never)]
 fn try_fast_set_on_receiver(
     vm: &mut Vm,
     oid: u32,
@@ -1003,7 +1123,7 @@ fn try_fast_set_on_receiver(
 }
 
 /// ECMA-262 §10.1.9.1 `OrdinarySetWithOwnDescriptor(O, P, V, Receiver, ownDesc)`.
-#[inline(always)]
+#[inline(never)]
 fn obj_set(
     vm: &mut Vm,
     oid: u32,
@@ -1018,24 +1138,90 @@ fn obj_set(
     if kind == ObjKind::Plain
         && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
     {
-        let atom = prop_key_val_to_atom(vm, key);
-        if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
-            if let Some(ok) = try_fast_set_on_receiver(vm, oid, Some(slot), atom, val, receiver) {
-                return Ok(ok);
+        // Ultra-fast cached `(shape, str_id) -> slot` overwrite path (zero atom lookup, zero Shape scan!)
+        if let Some(sid) = key.as_str_id() {
+            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+            let gc_gen = vm.heap.total_gc_runs as u32;
+            let e = vm.reflect_slot_cache[idx];
+            let slot_opt = if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                Some(e.3)
+            } else {
+                let atom = vm.str_id_to_atom(sid);
+                let found = vm.heap.shapes.get(shape).lookup(atom);
+                if let Some(slot) = found {
+                    vm.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                }
+                found
+            };
+            if let Some(slot) = slot_opt {
+                if let Some(roid) = receiver.as_obj_id() {
+                    if roid == oid {
+                        vm.heap.set_slot(oid, slot, val);
+                        if (flags & FLAG_IS_PROTO) != 0 {
+                            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                        }
+                        return Ok(true);
+                    }
+                    let (r_kind, r_extra) = {
+                        let r_obj = &vm.heap.objects[roid as usize];
+                        (r_obj.kind, r_obj.extra)
+                    };
+                    if r_kind == ObjKind::Proxy && vm.proxy_depth + 2 <= MAX_PROXY_DEPTH {
+                        let p = vm.heap.proxies[r_extra as usize];
+                        if !p.revoked
+                            && p.target == oid
+                            && p.handler != INVALID_OBJ
+                            && matches!(lookup_plain_handler_cache(vm, p.handler), Some((_, _, true)))
+                        {
+                            vm.heap.set_slot(oid, slot, val);
+                            if (flags & FLAG_IS_PROTO) != 0 {
+                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+                let atom = vm.str_id_to_atom(sid);
+                if let Some(ok) = try_fast_set_on_receiver(vm, oid, Some(slot), atom, val, receiver)
+                {
+                    return Ok(ok);
+                }
+            } else {
+                let atom = vm.str_id_to_atom(sid);
+                let proto = vm.heap.shapes.get(shape).proto;
+                let clean_missing = proto == INVALID_OBJ
+                    || (proto == vm.heap.object_proto
+                        && !vm.heap.accessors.contains_key(&(proto, atom))
+                        && {
+                            let op_sh = vm.heap.shapes.get(vm.heap.objects[proto as usize].shape);
+                            op_sh.proto == INVALID_OBJ && op_sh.lookup(atom).is_none()
+                        });
+                if clean_missing {
+                    if let Some(ok) = try_fast_set_on_receiver(vm, oid, None, atom, val, receiver) {
+                        return Ok(ok);
+                    }
+                }
             }
         } else {
-            // Missing own prop on plain object whose proto is clean `Object.prototype`
-            let proto = vm.heap.shapes.get(shape).proto;
-            let clean_missing = proto == INVALID_OBJ
-                || (proto == vm.heap.object_proto
-                    && !vm.heap.accessors.contains_key(&(proto, atom))
-                    && {
-                        let op_sh = vm.heap.shapes.get(vm.heap.objects[proto as usize].shape);
-                        op_sh.proto == INVALID_OBJ && op_sh.lookup(atom).is_none()
-                    });
-            if clean_missing {
-                if let Some(ok) = try_fast_set_on_receiver(vm, oid, None, atom, val, receiver) {
+            let atom = prop_key_val_to_atom(vm, key);
+            if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+                if let Some(ok) = try_fast_set_on_receiver(vm, oid, Some(slot), atom, val, receiver)
+                {
                     return Ok(ok);
+                }
+            } else {
+                let proto = vm.heap.shapes.get(shape).proto;
+                let clean_missing = proto == INVALID_OBJ
+                    || (proto == vm.heap.object_proto
+                        && !vm.heap.accessors.contains_key(&(proto, atom))
+                        && {
+                            let op_sh = vm.heap.shapes.get(vm.heap.objects[proto as usize].shape);
+                            op_sh.proto == INVALID_OBJ && op_sh.lookup(atom).is_none()
+                        });
+                if clean_missing {
+                    if let Some(ok) = try_fast_set_on_receiver(vm, oid, None, atom, val, receiver) {
+                        return Ok(ok);
+                    }
                 }
             }
         }
@@ -1532,22 +1718,18 @@ fn construct_with_new_target_inner(
 // Proxy Core & All 13 Internal Methods (ECMA-262 §10.5)
 // ============================================================================
 
-#[inline]
+#[inline(always)]
 fn get_proxy_parts(vm: &mut Vm, proxy_oid: u32, trap_name: &str) -> Result<(u32, u32), Value> {
     let extra = vm.heap.objects[proxy_oid as usize].extra as usize;
     let p = vm.heap.proxies[extra];
     if p.revoked || p.target == INVALID_OBJ || p.handler == INVALID_OBJ {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            format!("Cannot perform '{trap_name}' on a proxy that has been revoked"),
-        ));
+        return Err(throw_proxy_revoked_err(vm, trap_name));
     }
     Ok((p.target, p.handler))
 }
 
 /// ECMA-262 §7.3.10 `GetMethod(handler, trapName)` with zero-alloc fast path for plain handlers.
-#[inline(always)]
+#[inline(never)]
 fn get_trap_atom(
     vm: &mut Vm,
     handler_oid: u32,
@@ -1566,12 +1748,13 @@ fn get_trap_atom(
             if trap.is_nullish() {
                 return Ok(None);
             }
+            if let Some(toid) = trap.as_obj_id() {
+                if vm.heap.objects[toid as usize].kind == ObjKind::Closure {
+                    return Ok(Some(trap));
+                }
+            }
             if !is_callable(vm, trap) {
-                return Err(throw_error_kind(
-                    vm,
-                    "TypeError",
-                    format!("'{trap_name}' on proxy: trap is not a function"),
-                ));
+                return Err(throw_proxy_trap_not_fn(vm, trap_name));
             }
             return Ok(Some(trap));
         }
@@ -1590,11 +1773,7 @@ fn get_trap_atom(
         return Ok(None);
     }
     if !is_callable(vm, trap) {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            format!("'{trap_name}' on proxy: trap is not a function"),
-        ));
+        return Err(throw_proxy_trap_not_fn(vm, trap_name));
     }
     Ok(Some(trap))
 }
@@ -1718,6 +1897,70 @@ pub(crate) fn proxy_get_normalized(
     res
 }
 
+#[cold]
+#[inline(never)]
+fn proxy_get_check_invariants_slow(
+    vm: &mut Vm,
+    target: u32,
+    key: Value,
+    trap_res: Value,
+    need_roots: bool,
+) -> Result<Value, Value> {
+    if need_roots {
+        vm.temp_roots.push(trap_res);
+    }
+    let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
+    if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
+        if td.configurable == Some(false) {
+            if td.is_data() && td.writable == Some(false) {
+                if !same_value(vm, trap_res, td.value.unwrap_or(Value::UNDEFINED)) {
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
+                    ));
+                }
+            } else if td.is_accessor()
+                && td.get.unwrap_or(Value::UNDEFINED).is_undefined()
+                && !trap_res.is_undefined()
+            {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "'get' on proxy: property is a non-configurable accessor property without a getter on the proxy target and the proxy did not return undefined",
+                ));
+            }
+        }
+    }
+    Ok(trap_res)
+}
+
+#[cold]
+#[inline(never)]
+fn proxy_get_trap_fallback(
+    vm: &mut Vm,
+    target: u32,
+    handler: u32,
+    key: Value,
+    receiver: Value,
+) -> Result<Option<Value>, Value> {
+    let _ = (target, key, receiver);
+    get_trap_atom(vm, handler, atoms::GET, "get")
+}
+
+#[cold]
+#[inline(never)]
+fn proxy_set_trap_fallback(
+    vm: &mut Vm,
+    target: u32,
+    handler: u32,
+    key: Value,
+    receiver: Value,
+) -> Result<Option<Value>, Value> {
+    let _ = (target, key, receiver);
+    get_trap_atom(vm, handler, atoms::SET_FN, "set")
+}
+
 fn proxy_get_inner(
     vm: &mut Vm,
     proxy_oid: u32,
@@ -1735,58 +1978,60 @@ fn proxy_get_inner(
             Value::from_obj_id(handler),
         ]);
     }
-    let res = (|| {
-        let Some(trap) = get_trap_atom(vm, handler, atoms::GET, "get")? else {
-            return obj_get(vm, target, key, receiver);
-        };
-        let trap_args = [Value::from_obj_id(target), key, receiver];
-        let trap_res = if let Some(toid) = trap.as_obj_id() {
-            if vm.heap.objects[toid as usize].kind == ObjKind::Closure {
-                vm.call_closure(toid, Value::from_obj_id(handler), &trap_args)?
-            } else {
-                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
-            }
+    let trap_opt = if let Some((g_slot, _, _)) = lookup_plain_handler_cache(vm, handler) {
+        if g_slot == u16::MAX {
+            Ok(None)
         } else {
-            vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
-        };
-        // ECMA-262 §10.5.8 steps 10-11: invariants can ONLY be violated if `target` has a
-        // non-configurable own property (or exotic `[[GetOwnProperty]]` trap on nested Proxy).
-        // Any ordinary Plain object without `FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN`
-        // only has configurable+writable properties, so skip descriptor allocation completely!
-        let t_obj = &vm.heap.objects[target as usize];
-        if t_obj.kind == ObjKind::Plain
-            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
-        {
-            return Ok(trap_res);
+            let slot = g_slot as usize;
+            let t = if slot < INLINE_SLOTS {
+                unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+            } else {
+                vm.heap.get_slot(handler, g_slot)
+            };
+            if t.is_nullish() {
+                Ok(None)
+            } else if t
+                .as_obj_id()
+                .is_some_and(|toid| unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure)
+                || is_callable(vm, t)
+            {
+                Ok(Some(t))
+            } else {
+                Err(throw_proxy_trap_not_fn(vm, "get"))
+            }
         }
-        if need_roots {
-            vm.temp_roots.push(trap_res);
-        }
-        let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
-        if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
-            if td.configurable == Some(false) {
-                if td.is_data() && td.writable == Some(false) {
-                    if !same_value(vm, trap_res, td.value.unwrap_or(Value::UNDEFINED)) {
-                        return Err(throw_error_kind(
-                            vm,
-                            "TypeError",
-                            "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
-                        ));
+    } else {
+        proxy_get_trap_fallback(vm, target, handler, key, receiver)
+    };
+    let res = match trap_opt {
+        Err(e) => Err(e),
+        Ok(None) => obj_get(vm, target, key, receiver),
+        Ok(Some(trap)) => {
+            let trap_args = [Value::from_obj_id(target), key, receiver];
+            let call_res = if let Some(toid) = trap.as_obj_id() {
+                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure {
+                    vm.call_closure_fast(toid, Value::from_obj_id(handler), &trap_args)
+                } else {
+                    vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
+                }
+            } else {
+                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
+            };
+            match call_res {
+                Err(e) => Err(e),
+                Ok(trap_res) => {
+                    let t_obj = unsafe { vm.heap.objects.get_unchecked(target as usize) };
+                    if t_obj.kind == ObjKind::Plain
+                        && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+                    {
+                        Ok(trap_res)
+                    } else {
+                        proxy_get_check_invariants_slow(vm, target, key, trap_res, need_roots)
                     }
-                } else if td.is_accessor()
-                    && td.get.unwrap_or(Value::UNDEFINED).is_undefined()
-                    && !trap_res.is_undefined()
-                {
-                    return Err(throw_error_kind(
-                        vm,
-                        "TypeError",
-                        "'get' on proxy: property is a non-configurable accessor property without a getter on the proxy target and the proxy did not return undefined",
-                    ));
                 }
             }
         }
-        Ok(trap_res)
-    })();
+    };
     if need_roots {
         vm.temp_roots.truncate(root_mark);
     }
@@ -1821,6 +2066,37 @@ pub(crate) fn proxy_set_normalized(
     res
 }
 
+#[cold]
+#[inline(never)]
+fn proxy_set_check_invariants_slow(
+    vm: &mut Vm,
+    target: u32,
+    key: Value,
+    val: Value,
+) -> Result<bool, Value> {
+    let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
+    if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
+        if td.configurable == Some(false) {
+            if td.is_data() && td.writable == Some(false) {
+                if !same_value(vm, val, td.value.unwrap_or(Value::UNDEFINED)) {
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable data property with a different value",
+                    ));
+                }
+            } else if td.is_accessor() && td.set.unwrap_or(Value::UNDEFINED).is_undefined() {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable accessor property without a setter",
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn proxy_set_inner(
     vm: &mut Vm,
     proxy_oid: u32,
@@ -1840,53 +2116,71 @@ fn proxy_set_inner(
             Value::from_obj_id(handler),
         ]);
     }
-    let res = (|| {
-        let Some(trap) = get_trap_atom(vm, handler, atoms::SET_FN, "set")? else {
-            return obj_set(vm, target, key, val, receiver);
-        };
-        let trap_args = [Value::from_obj_id(target), key, val, receiver];
-        let trap_res = if let Some(toid) = trap.as_obj_id() {
-            if vm.heap.objects[toid as usize].kind == ObjKind::Closure {
-                vm.call_closure(toid, Value::from_obj_id(handler), &trap_args)?
-            } else {
-                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
-            }
+    let trap_opt = if let Some((_, s_slot, _)) = lookup_plain_handler_cache(vm, handler) {
+        if s_slot == u16::MAX {
+            Ok(None)
         } else {
-            vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
-        };
-        if !vm.is_truthy(trap_res) {
-            return Ok(false);
+            let slot = s_slot as usize;
+            let t = if slot < INLINE_SLOTS {
+                unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+            } else {
+                vm.heap.get_slot(handler, s_slot)
+            };
+            if t.is_nullish() {
+                Ok(None)
+            } else if t
+                .as_obj_id()
+                .is_some_and(|toid| unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure)
+                || is_callable(vm, t)
+            {
+                Ok(Some(t))
+            } else {
+                Err(throw_proxy_trap_not_fn(vm, "set"))
+            }
         }
-        // ECMA-262 §10.5.9 steps 10-11: ordinary Plain objects without metadata/seal/freeze
-        // have no non-configurable properties, so skip descriptor allocation completely!
-        let t_obj = &vm.heap.objects[target as usize];
-        if t_obj.kind == ObjKind::Plain
-            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
-        {
-            return Ok(true);
-        }
-        let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
-        if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
-            if td.configurable == Some(false) {
-                if td.is_data() && td.writable == Some(false) {
-                    if !same_value(vm, val, td.value.unwrap_or(Value::UNDEFINED)) {
-                        return Err(throw_error_kind(
-                            vm,
-                            "TypeError",
-                            "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable data property with a different value",
-                        ));
+    } else {
+        proxy_set_trap_fallback(vm, target, handler, key, receiver)
+    };
+    let res = match trap_opt {
+        Err(e) => Err(e),
+        Ok(None) => obj_set(vm, target, key, val, receiver),
+        Ok(Some(trap)) => {
+            let trap_args = [Value::from_obj_id(target), key, val, receiver];
+            let call_res = if let Some(toid) = trap.as_obj_id() {
+                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure {
+                    vm.call_closure_fast(toid, Value::from_obj_id(handler), &trap_args)
+                } else {
+                    vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
+                }
+            } else {
+                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
+            };
+            match call_res {
+                Err(e) => Err(e),
+                Ok(trap_res) => {
+                    let truthy = if trap_res == Value::TRUE {
+                        true
+                    } else if trap_res == Value::FALSE {
+                        false
+                    } else {
+                        vm.is_truthy(trap_res)
+                    };
+                    if !truthy {
+                        Ok(false)
+                    } else {
+                        let t_obj = unsafe { vm.heap.objects.get_unchecked(target as usize) };
+                        if t_obj.kind == ObjKind::Plain
+                            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+                        {
+                            Ok(true)
+                        } else {
+                            proxy_set_check_invariants_slow(vm, target, key, val)
+                        }
                     }
-                } else if td.is_accessor() && td.set.unwrap_or(Value::UNDEFINED).is_undefined() {
-                    return Err(throw_error_kind(
-                        vm,
-                        "TypeError",
-                        "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable accessor property without a setter",
-                    ));
                 }
             }
         }
-        Ok(true)
-    })();
+    };
     if need_roots {
         vm.temp_roots.truncate(root_mark);
     }
@@ -2642,13 +2936,195 @@ fn proxy_is_array_inner(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
 fn require_reflect_target(vm: &mut Vm, args: &[Value], method: &str) -> Result<(u32, Value), Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let Some(oid) = target.as_obj_id() else {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            format!("Reflect.{method} called on non-object"),
-        ));
+        return Err(throw_reflect_non_obj(vm, method));
     };
     Ok((oid, target))
+}
+
+#[cold]
+#[inline(never)]
+fn reflect_get_slow(
+    vm: &mut Vm,
+    oid: u32,
+    raw_key: Value,
+    receiver: Value,
+) -> Result<(Value, bool), Value> {
+    if let Some(sid) = raw_key.as_str_id() {
+        let (kind, flags, shape) = {
+            let obj = &vm.heap.objects[oid as usize];
+            (obj.kind, obj.flags, obj.shape)
+        };
+        if kind == ObjKind::Plain && (flags & FLAG_HAS_OWN_META) == 0 {
+            let atom = vm.str_id_to_atom(sid);
+            if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                let gc_gen = vm.heap.total_gc_runs as u32;
+                vm.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                return Ok((vm.heap.get_slot(oid, slot), true));
+            }
+        }
+    }
+    let key = to_property_key(vm, raw_key)?;
+    Ok((obj_get(vm, oid, key, receiver)?, false))
+}
+
+/// Fast non-allocating `Reflect.get(target, key, receiver)` entry for `Op::CallThis` & `jit_call_at`.
+/// Returns `Ok((val, pure_no_jit_ptr_change))`.
+#[inline]
+pub(crate) fn reflect_get_fast(
+    vm: &mut Vm,
+    target: Value,
+    raw_key: Value,
+    receiver: Value,
+) -> Result<(Value, bool), Value> {
+    let Some(oid) = target.as_obj_id() else {
+        return Err(throw_reflect_non_obj(vm, "get"));
+    };
+    if let Some(sid) = raw_key.as_str_id() {
+        let obj = unsafe { vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
+            let shape = obj.shape;
+            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+            let gc_gen = vm.heap.total_gc_runs as u32;
+            let e = vm.reflect_slot_cache[idx];
+            if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                let slot = e.3 as usize;
+                if slot < INLINE_SLOTS {
+                    return Ok((obj.inline_slots[slot], true));
+                }
+            }
+        }
+    }
+    reflect_get_slow(vm, oid, raw_key, receiver)
+}
+
+#[cold]
+#[inline(never)]
+fn reflect_set_slow(
+    vm: &mut Vm,
+    oid: u32,
+    raw_key: Value,
+    val: Value,
+    receiver: Value,
+) -> Result<(Value, bool), Value> {
+    if let Some(sid) = raw_key.as_str_id() {
+        let (kind, flags, shape) = {
+            let obj = &vm.heap.objects[oid as usize];
+            (obj.kind, obj.flags, obj.shape)
+        };
+        if kind == ObjKind::Plain
+            && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+        {
+            let atom = vm.str_id_to_atom(sid);
+            if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                let gc_gen = vm.heap.total_gc_runs as u32;
+                vm.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                if let Some(roid) = receiver.as_obj_id() {
+                    if roid == oid {
+                        vm.heap.set_slot(oid, slot, val);
+                        if (flags & FLAG_IS_PROTO) != 0 {
+                            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                        }
+                        return Ok((Value::TRUE, true));
+                    }
+                    let (r_kind, r_extra) = {
+                        let r_obj = &vm.heap.objects[roid as usize];
+                        (r_obj.kind, r_obj.extra)
+                    };
+                    if r_kind == ObjKind::Proxy && vm.proxy_depth + 2 <= MAX_PROXY_DEPTH {
+                        let p = vm.heap.proxies[r_extra as usize];
+                        if !p.revoked
+                            && p.target == oid
+                            && p.handler != INVALID_OBJ
+                            && matches!(
+                                lookup_plain_handler_cache(vm, p.handler),
+                                Some((_, _, true))
+                            )
+                        {
+                            vm.heap.set_slot(oid, slot, val);
+                            if (flags & FLAG_IS_PROTO) != 0 {
+                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            }
+                            return Ok((Value::TRUE, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let key = to_property_key(vm, raw_key)?;
+    Ok((Value::from_bool(obj_set(vm, oid, key, val, receiver)?), false))
+}
+
+/// Fast non-allocating `Reflect.set(target, key, val, receiver)` entry for `Op::CallThis` & `jit_call_at`.
+/// Returns `Ok((bool_res, pure_no_jit_ptr_change))`.
+#[inline]
+pub(crate) fn reflect_set_fast(
+    vm: &mut Vm,
+    target: Value,
+    raw_key: Value,
+    val: Value,
+    receiver: Value,
+) -> Result<(Value, bool), Value> {
+    let Some(oid) = target.as_obj_id() else {
+        return Err(throw_reflect_non_obj(vm, "set"));
+    };
+    if let Some(sid) = raw_key.as_str_id() {
+        let (kind, flags, shape) = {
+            let obj = unsafe { vm.heap.objects.get_unchecked(oid as usize) };
+            (obj.kind, obj.flags, obj.shape)
+        };
+        if kind == ObjKind::Plain
+            && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+        {
+            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+            let gc_gen = vm.heap.total_gc_runs as u32;
+            let e = vm.reflect_slot_cache[idx];
+            if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                let slot = e.3 as usize;
+                if slot < INLINE_SLOTS {
+                    if let Some(roid) = receiver.as_obj_id() {
+                        if roid == oid {
+                            unsafe {
+                                vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] =
+                                    val;
+                            }
+                            if (flags & FLAG_IS_PROTO) != 0 {
+                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            }
+                            return Ok((Value::TRUE, true));
+                        }
+                        let (r_kind, r_extra) = {
+                            let r_obj = unsafe { vm.heap.objects.get_unchecked(roid as usize) };
+                            (r_obj.kind, r_obj.extra)
+                        };
+                        if r_kind == ObjKind::Proxy && vm.proxy_depth + 2 <= MAX_PROXY_DEPTH {
+                            let p = unsafe { *vm.heap.proxies.get_unchecked(r_extra as usize) };
+                            if !p.revoked
+                                && p.target == oid
+                                && p.handler != INVALID_OBJ
+                                && matches!(
+                                    lookup_plain_handler_cache(vm, p.handler),
+                                    Some((_, _, true))
+                                )
+                            {
+                                unsafe {
+                                    vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots
+                                        [slot] = val;
+                                }
+                                if (flags & FLAG_IS_PROTO) != 0 {
+                                    vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                }
+                                return Ok((Value::TRUE, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reflect_set_slow(vm, oid, raw_key, val, receiver)
 }
 
 fn reflect_apply(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2948,11 +3424,78 @@ fn require_weak_map_id(vm: &mut Vm, this: Value, method: &str) -> Result<usize, 
             return Ok(obj.extra as usize);
         }
     }
-    Err(throw_error_kind(
-        vm,
-        "TypeError",
-        format!("Method WeakMap.prototype.{method} called on incompatible receiver"),
-    ))
+    Err(throw_weak_map_incompat(vm, method))
+}
+
+#[cold]
+#[inline(never)]
+fn weak_map_get_slow(vm: &mut Vm, wmid: usize, key: Value) -> Value {
+    if !key.is_obj() && !is_valid_weak_key(vm, key) {
+        return Value::UNDEFINED;
+    }
+    let kb = key.bits();
+    let wm = &mut vm.heap.weak_maps[wmid];
+    if wm.inline_key == kb {
+        return wm.inline_val;
+    }
+    if wm.entries.is_empty() {
+        return Value::UNDEFINED;
+    }
+    if let Some(&v) = wm.entries.get(&kb) {
+        wm.inline_key = kb;
+        wm.inline_val = v;
+        v
+    } else {
+        Value::UNDEFINED
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn weak_map_set_slow(vm: &mut Vm, wmid: usize, this: Value, key: Value, val: Value) -> Result<Value, Value> {
+    if !key.is_obj() && !is_valid_weak_key(vm, key) {
+        return Err(throw_weak_key_invalid(vm));
+    }
+    weak_map_insert_raw(&mut vm.heap.weak_maps[wmid], key.bits(), val);
+    Ok(this)
+}
+
+/// Fast `WeakMap.prototype.get(key)` entry (zero slice packing, never mutates JIT ptr tables).
+#[inline]
+pub(crate) fn weak_map_get_fast(vm: &mut Vm, this: Value, key: Value) -> Result<Value, Value> {
+    let wmid = require_weak_map_id(vm, this, "get")?;
+    if key.is_obj() {
+        let kb = key.bits();
+        let wm = unsafe { vm.heap.weak_maps.get_unchecked(wmid) };
+        if wm.inline_key == kb {
+            return Ok(wm.inline_val);
+        }
+        if wm.entries.is_empty() {
+            return Ok(Value::UNDEFINED);
+        }
+    }
+    Ok(weak_map_get_slow(vm, wmid, key))
+}
+
+/// Fast `WeakMap.prototype.set(key, val)` entry (zero slice packing, never mutates JIT ptr tables).
+#[inline]
+pub(crate) fn weak_map_set_fast(
+    vm: &mut Vm,
+    this: Value,
+    key: Value,
+    val: Value,
+) -> Result<Value, Value> {
+    let wmid = require_weak_map_id(vm, this, "set")?;
+    if key.is_obj() {
+        let kb = key.bits();
+        let wm = unsafe { vm.heap.weak_maps.get_unchecked_mut(wmid) };
+        if wm.entries.is_empty() && (wm.inline_key == 0 || wm.inline_key == kb) {
+            wm.inline_key = kb;
+            wm.inline_val = val;
+            return Ok(this);
+        }
+    }
+    weak_map_set_slow(vm, wmid, this, key, val)
 }
 
 fn weak_map_construct_with_proto(
@@ -3093,18 +3636,9 @@ fn weak_map_insert_raw(wm: &mut crate::heap::WeakMapData, kb: u64, val: Value) {
 }
 
 fn weak_map_set(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let wmid = require_weak_map_id(vm, this, "set")?;
     let key = args.first().copied().unwrap_or(Value::UNDEFINED);
     let val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if !is_valid_weak_key(vm, key) {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            "Invalid value used as weak map key",
-        ));
-    }
-    weak_map_insert_raw(&mut vm.heap.weak_maps[wmid], key.bits(), val);
-    Ok(this)
+    weak_map_set_fast(vm, this, key, val)
 }
 
 fn weak_map_get_or_insert(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {

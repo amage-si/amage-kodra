@@ -140,6 +140,19 @@ struct ExceptionHandler {
     finally_pc: u16,
 }
 
+#[derive(Clone, Copy)]
+struct GenChainFrame {
+    gen_oid: u32,
+    gid: u32,
+    pc: u32,
+    iter_val_dst: u16,
+    iter_done_dst: u16,
+    code_ptr: *const Instr,
+    regs_ptr: *mut Value,
+}
+
+const _: () = assert!(std::mem::size_of::<GenChainFrame>() == 32);
+
 #[derive(Debug, Clone, Copy)]
 enum ExecOutcome {
     Returned(Value),
@@ -299,6 +312,19 @@ pub struct Vm {
     pub(crate) last_throw_frames: Vec<RawStackFrame>,
     pub(crate) last_throw_truncated: bool,
     pub(crate) last_throw_omitted: u32,
+
+    // Fast zero-copy coroutine generator chain & Proxy/Reflect hot-path caches (after JIT header)
+    chunk_fast_gen: Vec<u8>,
+    gen_chain_stack: Vec<GenChainFrame>,
+    active_direct_gens: Vec<(u32, u32)>,
+    orig_array_push_oid: u32,
+    orig_weak_map_get_oid: u32,
+    orig_weak_map_set_oid: u32,
+    orig_reflect_get_oid: u32,
+    orig_reflect_set_oid: u32,
+    pub(crate) reflect_slot_cache: [(u32, u32, u32, u16); 16],
+    pub(crate) proxy_handler_cache: [(u32, u16, u16, bool, u64); 4],
+    pub(crate) proxy_handler_cache_next: u8,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -531,8 +557,61 @@ impl Vm {
             last_throw_frames: Vec::new(),
             last_throw_truncated: false,
             last_throw_omitted: 0,
+            chunk_fast_gen: Vec::new(),
+            gen_chain_stack: Vec::with_capacity(16),
+            active_direct_gens: Vec::with_capacity(8),
+            orig_array_push_oid: INVALID_OBJ,
+            orig_weak_map_get_oid: INVALID_OBJ,
+            orig_weak_map_set_oid: INVALID_OBJ,
+            orig_reflect_get_oid: INVALID_OBJ,
+            orig_reflect_set_oid: INVALID_OBJ,
+            reflect_slot_cache: [(u32::MAX, u32::MAX, u32::MAX, 0); 16],
+            proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
+            proxy_handler_cache_next: 0,
         };
         builtins::install_builtins(&mut vm);
+        if vm.heap.array_proto != INVALID_OBJ {
+            let push_atom = vm.interner.intern("push");
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(vm.heap.array_proto, push_atom)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_array_push_oid = oid;
+            }
+        }
+        if vm.heap.weak_map_proto != INVALID_OBJ {
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(vm.heap.weak_map_proto, atoms::GET)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_weak_map_get_oid = oid;
+            }
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(vm.heap.weak_map_proto, atoms::SET_FN)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_weak_map_set_oid = oid;
+            }
+        }
+        if let Some(reflect_oid) = vm.get_global(atoms::REFLECT).and_then(Value::as_obj_id) {
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(reflect_oid, atoms::GET)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_reflect_get_oid = oid;
+            }
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(reflect_oid, atoms::SET_FN)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_reflect_set_oid = oid;
+            }
+        }
         vm.hydrate_builtin_protos();
         vm.init_generator_protos();
         vm.install_array_oom_guards();
@@ -1653,13 +1732,74 @@ impl Vm {
         if a.is_number() && b.is_number() {
             return Value::from_f64(a.as_number().unwrap() + b.as_number().unwrap());
         }
-        // String concatenation
+        // String concatenation (zero intermediate String allocation fast paths)
         if a.is_str() || b.is_str() {
-            let mut s = self.val_to_rust_string(a);
-            s.push_str(&self.val_to_rust_string(b));
-            return Value::from_str_id(self.heap.alloc_string(s));
+            return self.concat_two_values_fast(a, b);
         }
         Value::from_f64(self.to_number(a) + self.to_number(b))
+    }
+
+    #[inline]
+    fn concat_two_values_fast(&mut self, a: Value, b: Value) -> Value {
+        if let (Some(ida), Some(idb)) = (a.as_str_id(), b.as_str_id()) {
+            let sa = self.heap.str_ref(ida);
+            if sa.is_empty() {
+                return b;
+            }
+            let sb = self.heap.str_ref(idb);
+            if sb.is_empty() {
+                return a;
+            }
+            let total = sa.len() + sb.len();
+            if total <= 32 {
+                let mut buf = [0u8; 32];
+                buf[..sa.len()].copy_from_slice(sa.as_bytes());
+                buf[sa.len()..total].copy_from_slice(sb.as_bytes());
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
+                return Value::from_str_id(self.heap.alloc_str(s));
+            }
+            let mut out = String::with_capacity(total);
+            out.push_str(sa);
+            out.push_str(sb);
+            return Value::from_str_id(self.heap.alloc_string(out));
+        }
+        if let (Some(ida), Some(bi)) = (a.as_str_id(), b.as_int()) {
+            let mut ibuf = [0u8; 16];
+            let num_s = format_i32_stack(bi, &mut ibuf);
+            let sa = self.heap.str_ref(ida);
+            let total = sa.len() + num_s.len();
+            if total <= 32 {
+                let mut buf = [0u8; 32];
+                buf[..sa.len()].copy_from_slice(sa.as_bytes());
+                buf[sa.len()..total].copy_from_slice(num_s.as_bytes());
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
+                return Value::from_str_id(self.heap.alloc_str(s));
+            }
+            let mut out = String::with_capacity(total);
+            out.push_str(sa);
+            out.push_str(num_s);
+            return Value::from_str_id(self.heap.alloc_string(out));
+        }
+        if let (Some(ai), Some(idb)) = (a.as_int(), b.as_str_id()) {
+            let mut ibuf = [0u8; 16];
+            let num_s = format_i32_stack(ai, &mut ibuf);
+            let sb = self.heap.str_ref(idb);
+            let total = num_s.len() + sb.len();
+            if total <= 32 {
+                let mut buf = [0u8; 32];
+                buf[..num_s.len()].copy_from_slice(num_s.as_bytes());
+                buf[num_s.len()..total].copy_from_slice(sb.as_bytes());
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
+                return Value::from_str_id(self.heap.alloc_str(s));
+            }
+            let mut out = String::with_capacity(total);
+            out.push_str(num_s);
+            out.push_str(sb);
+            return Value::from_str_id(self.heap.alloc_string(out));
+        }
+        let mut s = self.val_to_rust_string(a);
+        s.push_str(&self.val_to_rust_string(b));
+        Value::from_str_id(self.heap.alloc_string(s))
     }
 
     #[inline]
@@ -1781,9 +1921,7 @@ impl Vm {
             if a.is_sym() || b.is_sym() {
                 return Err(self.throw_type_error("Cannot convert a Symbol value to a string"));
             }
-            let mut s = self.val_to_rust_string(a);
-            s.push_str(&self.val_to_rust_string(b));
-            return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+            return Ok(self.concat_two_values_fast(a, b));
         }
         if a.is_bigint() || b.is_bigint() {
             return crate::bigint::bigint_add(self, a, b);
@@ -2537,6 +2675,28 @@ impl Vm {
         }
         if let Some(oid) = obj_val.as_obj_id() {
             let obj = self.heap.objects[oid as usize];
+            // Fast path for Plain object indexed by string key (`obj[str_key]` — zero String alloc, zero intern!)
+            if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
+                if let Some(sid) = key_val.as_str_id() {
+                    let shape = obj.shape;
+                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let gc_gen = self.heap.total_gc_runs as u32;
+                    let e = self.reflect_slot_cache[idx];
+                    if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                        let slot = e.3 as usize;
+                        return Ok(if slot < INLINE_SLOTS {
+                            obj.inline_slots[slot]
+                        } else {
+                            self.heap.overflow_slots[obj.overflow as usize][slot - INLINE_SLOTS]
+                        });
+                    }
+                    let atom = self.str_id_to_atom(sid);
+                    if let Some(slot) = self.heap.shapes.get(shape).lookup(atom) {
+                        self.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                        return Ok(self.heap.get_slot(oid, slot));
+                    }
+                }
+            }
             if obj.kind == ObjKind::Array {
                 let aid = obj.extra as usize;
                 if let Some(idx) = key_val.as_int() {
@@ -2682,6 +2842,34 @@ impl Vm {
             return Ok(());
         }
 
+        if obj.kind == ObjKind::Plain
+            && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+        {
+            if let Some(sid) = key_val.as_str_id() {
+                let shape = obj.shape;
+                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                let gc_gen = self.heap.total_gc_runs as u32;
+                let e = self.reflect_slot_cache[idx];
+                let slot_opt = if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                    Some(e.3)
+                } else {
+                    let atom = self.str_id_to_atom(sid);
+                    let found = self.heap.shapes.get(shape).lookup(atom);
+                    if let Some(slot) = found {
+                        self.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                    }
+                    found
+                };
+                if let Some(slot) = slot_opt {
+                    self.heap.set_slot(oid, slot, val);
+                    if (flags & FLAG_IS_PROTO) != 0 {
+                        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         if obj.kind == ObjKind::Array {
             let aid = obj.extra as usize;
             if let Some(idx) = key_val.as_int() {
@@ -2802,8 +2990,18 @@ impl Vm {
     }
 
     /// Sound conservative liveness check for `Op::Mul tmp, a, b; Op::Mod dst, tmp, m` fusion:
-    /// returns `Some(flags)` iff at least one instruction in `chunk_idx` can safely fuse `(a * b) % m`.
+    /// returns a non-null pointer iff at least one instruction in `chunk_idx` can safely fuse `(a * b) % m`.
+    #[inline(always)]
     fn get_or_compute_mul_mod_fuse(&mut self, chunk_idx: usize) -> *const u8 {
+        if let Some(Some(v)) = self.mul_mod_fuse.get(chunk_idx) {
+            return if v.is_empty() { std::ptr::null() } else { v.as_ptr() };
+        }
+        self.compute_mul_mod_fuse_cold(chunk_idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_mul_mod_fuse_cold(&mut self, chunk_idx: usize) -> *const u8 {
         if chunk_idx >= self.mul_mod_fuse.len() {
             self.mul_mod_fuse.resize(self.program.chunks.len(), None);
         }
@@ -3013,6 +3211,25 @@ impl Vm {
         res
     }
 
+    /// Direct inline JIT-first closure dispatch used by `proxy_reflect.rs` and `jit_call_at`
+    /// (skips `call_closure` -> `call_closure_with_flags` indirection without inflating `exec_loop`).
+    #[inline(always)]
+    pub(crate) fn call_closure_fast(
+        &mut self,
+        closure_obj: u32,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        let cid = self.heap.objects[closure_obj as usize].extra as usize;
+        let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
+        if self.jit_enabled {
+            if let Some(jit_fn) = self.jit_entries[chunk_idx] {
+                return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
+            }
+        }
+        self.call_closure_with_flags(closure_obj, this_val, args, 0)
+    }
+
     /// Invoke a JS closure, automatically using Cranelift JIT if hot & eligible!
     #[inline(never)]
     pub fn call_closure(&mut self, closure_obj: u32, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -3157,7 +3374,14 @@ impl Vm {
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = self.heap.closures[cid].upvalues.as_ptr();
         self.pending_exception_bits = 0;
-        self.sync_jit_ptrs();
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
         let raw_args_ptr = args.as_ptr() as *const u64;
         let ret_bits = jit_fn(self as *mut Vm, this_val.bits(), raw_args_ptr, args.len() as u32);
         self.jit_closure_obj = prev_jit_closure_obj;
@@ -3195,6 +3419,79 @@ impl Vm {
                 true
             }
         });
+    }
+
+    /// Compact non-inlined dispatch for hot Proxy/Reflect/WeakMap native builtins called from
+    /// `exec_loop`'s `Op::CallThis` (keeps `exec_loop`'s stack frame compact while bypassing
+    /// indirect calls, `[Value; 4]` copying, and `native_depth` churn).
+    #[inline(never)]
+    fn call_proxy_builtin_from_regs(
+        &mut self,
+        oid: u32,
+        this_arg: Value,
+        arg_start: usize,
+        argc: usize,
+    ) -> Result<Value, Value> {
+        if oid == self.orig_weak_map_get_oid {
+            let k = if argc >= 1 {
+                self.regs[arg_start]
+            } else {
+                Value::UNDEFINED
+            };
+            return crate::proxy_reflect::weak_map_get_fast(self, this_arg, k);
+        }
+        if oid == self.orig_weak_map_set_oid {
+            let k = if argc >= 1 {
+                self.regs[arg_start]
+            } else {
+                Value::UNDEFINED
+            };
+            let v = if argc >= 2 {
+                self.regs[arg_start + 1]
+            } else {
+                Value::UNDEFINED
+            };
+            return crate::proxy_reflect::weak_map_set_fast(self, this_arg, k, v);
+        }
+        if oid == self.orig_reflect_get_oid {
+            let target = if argc >= 1 {
+                self.regs[arg_start]
+            } else {
+                Value::UNDEFINED
+            };
+            let key = if argc >= 2 {
+                self.regs[arg_start + 1]
+            } else {
+                Value::UNDEFINED
+            };
+            let recv = if argc >= 3 {
+                self.regs[arg_start + 2]
+            } else {
+                target
+            };
+            return crate::proxy_reflect::reflect_get_fast(self, target, key, recv).map(|(v, _)| v);
+        }
+        let target = if argc >= 1 {
+            self.regs[arg_start]
+        } else {
+            Value::UNDEFINED
+        };
+        let key = if argc >= 2 {
+            self.regs[arg_start + 1]
+        } else {
+            Value::UNDEFINED
+        };
+        let val = if argc >= 3 {
+            self.regs[arg_start + 2]
+        } else {
+            Value::UNDEFINED
+        };
+        let recv = if argc >= 4 {
+            self.regs[arg_start + 3]
+        } else {
+            target
+        };
+        crate::proxy_reflect::reflect_set_fast(self, target, key, val, recv).map(|(v, _)| v)
     }
 
     #[inline(never)]
@@ -3258,7 +3555,7 @@ impl Vm {
             self.temp_roots.push(v);
         }
         if self.heap.alloc_since_gc >= self.gc_threshold {
-            self.maybe_collect_garbage_cold();
+            self.maybe_collect_garbage_safe();
         }
         let handler_mark = self.handlers.len();
         let res = self.exec_loop(
@@ -3920,7 +4217,7 @@ impl Vm {
                 Op::Jump => {
                     let target = ins.get_u32() as usize;
                     if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                        self.maybe_collect_garbage_cold();
+                        self.maybe_collect_garbage_safe();
                     }
                     pc = target;
                 }
@@ -3928,7 +4225,7 @@ impl Vm {
                     if !self.is_truthy(self.regs[base + ins.dst as usize]) {
                         let target = ins.get_u32() as usize;
                         if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                            self.maybe_collect_garbage_cold();
+                            self.maybe_collect_garbage_safe();
                         }
                         pc = target;
                     }
@@ -3937,7 +4234,7 @@ impl Vm {
                     if self.is_truthy(self.regs[base + ins.dst as usize]) {
                         let target = ins.get_u32() as usize;
                         if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                            self.maybe_collect_garbage_cold();
+                            self.maybe_collect_garbage_safe();
                         }
                         pc = target;
                     }
@@ -4285,11 +4582,50 @@ impl Vm {
                     let this_arg = self.regs[base + ins.b as usize];
                     let arg_start = base + ins.b as usize + 1;
                     if let Some(oid) = callee.as_obj_id() {
+                        if oid == self.orig_array_push_oid && argc == 1 {
+                            if let Some(arr_oid) = this_arg.as_obj_id() {
+                                let arr_obj = &self.heap.objects[arr_oid as usize];
+                                if arr_obj.kind == ObjKind::Array
+                                    && (arr_obj.flags
+                                        & (FLAG_ARGUMENTS
+                                            | FLAG_HAS_OWN_META
+                                            | FLAG_FROZEN
+                                            | FLAG_SEALED
+                                            | FLAG_NON_EXTENSIBLE))
+                                        == 0
+                                    && self.heap.array_sparse_lengths.is_empty()
+                                {
+                                    let aid = arr_obj.extra as usize;
+                                    let val = self.regs[arg_start];
+                                    let arr = &mut self.heap.arrays[aid];
+                                    arr.push(val);
+                                    let new_len = arr.len();
+                                    self.heap.array_headers[aid] = ArrayHeader {
+                                        ptr: arr.as_mut_ptr(),
+                                        len: new_len,
+                                    };
+                                    self.regs[base + ins.dst as usize] =
+                                        Value::from_int(new_len as i32);
+                                    continue;
+                                }
+                            }
+                        }
                         let (o_kind, o_extra) = {
                             let o = &self.heap.objects[oid as usize];
                             (o.kind, o.extra)
                         };
                         if o_kind == ObjKind::NativeFn && argc <= 4 {
+                            if oid == self.orig_weak_map_get_oid
+                                || oid == self.orig_weak_map_set_oid
+                                || oid == self.orig_reflect_get_oid
+                                || oid == self.orig_reflect_set_oid
+                            {
+                                let res = self.call_proxy_builtin_from_regs(
+                                    oid, this_arg, arg_start, argc,
+                                );
+                                self.regs[base + ins.dst as usize] = try_or_throw!(res);
+                                continue;
+                            }
                             let func = self.heap.native_fns[o_extra as usize].func;
                             self.native_depth += 1;
                             let res = if argc == 0 {
@@ -4436,9 +4772,20 @@ impl Vm {
                             if self.heap.objects[iter_oid as usize].kind == ObjKind::Generator {
                                 if let Some(gid) = self.is_native_sync_generator_next(iter_oid) {
                                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
-                                    let step = if self.heap.generators[gid].is_simple
-                                        && self.heap.generators[gid].state
-                                            == GeneratorState::SuspendedYield
+                                    let (is_simple, g_state, g_chunk) = {
+                                        let g = &self.heap.generators[gid];
+                                        (g.is_simple, g.state, g.chunk_idx as usize)
+                                    };
+                                    let step = if is_simple
+                                        && matches!(
+                                            g_state,
+                                            GeneratorState::SuspendedYield
+                                                | GeneratorState::SuspendedStart
+                                        )
+                                        && self.is_chunk_fast_gen(g_chunk)
+                                    {
+                                        self.step_simple_gen_chain(iter_oid, gid)
+                                    } else if is_simple && g_state == GeneratorState::SuspendedYield
                                     {
                                         self.resume_sync_gen_next_fast(iter_oid, gid)
                                     } else {
@@ -5150,11 +5497,149 @@ impl Vm {
 
     #[inline(never)]
     fn exec_concat_str(&mut self, start: usize, count: usize) -> Result<Value, Value> {
-        let mut out = String::new();
+        let mut total_len = 0usize;
+        let mut all_fast = true;
         for i in 0..count {
             let v = self.regs[start + i];
-            let part = self.try_to_string_implicit(v)?;
-            out.push_str(&part);
+            if let Some(sid) = v.as_str_id() {
+                total_len += self.heap.str_ref(sid).len();
+            } else if v.is_int() {
+                total_len += 11;
+            } else if v == Value::TRUE {
+                total_len += 4;
+            } else if v == Value::FALSE {
+                total_len += 5;
+            } else if v == Value::NULL {
+                total_len += 4;
+            } else if v == Value::UNDEFINED {
+                total_len += 9;
+            } else if v.is_sym() {
+                return Err(self.throw_type_error("Cannot convert a Symbol value to a string"));
+            } else {
+                all_fast = false;
+                total_len += 16;
+            }
+        }
+        if all_fast && total_len <= 32 {
+            let mut buf = [0u8; 32];
+            let mut pos = 0usize;
+            let mut ibuf = [0u8; 16];
+            for i in 0..count {
+                let v = self.regs[start + i];
+                let part: &str = if let Some(sid) = v.as_str_id() {
+                    self.heap.str_ref(sid)
+                } else if v.is_int() {
+                    format_i32_stack(v.as_int_unchecked(), &mut ibuf)
+                } else if v == Value::TRUE {
+                    "true"
+                } else if v == Value::FALSE {
+                    "false"
+                } else if v == Value::NULL {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let pb = part.as_bytes();
+                buf[pos..pos + pb.len()].copy_from_slice(pb);
+                pos += pb.len();
+            }
+            // SAFETY: all appended pieces are valid UTF-8.
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
+            return Ok(Value::from_str_id(self.heap.alloc_str(s)));
+        }
+        let mut out = String::with_capacity(total_len);
+        let mut ibuf = [0u8; 16];
+        for i in 0..count {
+            let v = self.regs[start + i];
+            if let Some(sid) = v.as_str_id() {
+                out.push_str(self.heap.str_ref(sid));
+            } else if v.is_int() {
+                out.push_str(format_i32_stack(v.as_int_unchecked(), &mut ibuf));
+            } else if v == Value::TRUE {
+                out.push_str("true");
+            } else if v == Value::FALSE {
+                out.push_str("false");
+            } else if v == Value::NULL {
+                out.push_str("null");
+            } else if v == Value::UNDEFINED {
+                out.push_str("undefined");
+            } else {
+                let part = self.try_to_string_implicit(v)?;
+                out.push_str(&part);
+            }
+        }
+        let sid = self.heap.alloc_string(out);
+        Ok(Value::from_str_id(sid))
+    }
+
+    #[inline(never)]
+    pub(crate) fn concat_values_slice(&mut self, slice: &[Value]) -> Result<Value, Value> {
+        let mut total_len = 0usize;
+        let mut all_fast = true;
+        for &v in slice {
+            if let Some(sid) = v.as_str_id() {
+                total_len += self.heap.str_ref(sid).len();
+            } else if v.is_int() {
+                total_len += 11;
+            } else if v == Value::TRUE {
+                total_len += 4;
+            } else if v == Value::FALSE {
+                total_len += 5;
+            } else if v == Value::NULL {
+                total_len += 4;
+            } else if v == Value::UNDEFINED {
+                total_len += 9;
+            } else if v.is_sym() {
+                return Err(self.throw_type_error("Cannot convert a Symbol value to a string"));
+            } else {
+                all_fast = false;
+                total_len += 16;
+            }
+        }
+        if all_fast && total_len <= 32 {
+            let mut buf = [0u8; 32];
+            let mut pos = 0usize;
+            let mut ibuf = [0u8; 16];
+            for &v in slice {
+                let part: &str = if let Some(sid) = v.as_str_id() {
+                    self.heap.str_ref(sid)
+                } else if v.is_int() {
+                    format_i32_stack(v.as_int_unchecked(), &mut ibuf)
+                } else if v == Value::TRUE {
+                    "true"
+                } else if v == Value::FALSE {
+                    "false"
+                } else if v == Value::NULL {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let pb = part.as_bytes();
+                buf[pos..pos + pb.len()].copy_from_slice(pb);
+                pos += pb.len();
+            }
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
+            return Ok(Value::from_str_id(self.heap.alloc_str(s)));
+        }
+        let mut out = String::with_capacity(total_len);
+        let mut ibuf = [0u8; 16];
+        for &v in slice {
+            if let Some(sid) = v.as_str_id() {
+                out.push_str(self.heap.str_ref(sid));
+            } else if v.is_int() {
+                out.push_str(format_i32_stack(v.as_int_unchecked(), &mut ibuf));
+            } else if v == Value::TRUE {
+                out.push_str("true");
+            } else if v == Value::FALSE {
+                out.push_str("false");
+            } else if v == Value::NULL {
+                out.push_str("null");
+            } else if v == Value::UNDEFINED {
+                out.push_str("undefined");
+            } else {
+                let part = self.try_to_string_implicit(v)?;
+                out.push_str(&part);
+            }
         }
         let sid = self.heap.alloc_string(out);
         Ok(Value::from_str_id(sid))
@@ -5982,6 +6467,1595 @@ impl Vm {
             && g.yield_star_iter.is_none()
             && g.pending_finally_err.is_none()
             && g.pending_finally_ret.is_none();
+    }
+
+    /// GC entry point that roots any direct-executing zero-copy generator chain frames
+    /// (since `gc.rs` skips `g.saved_regs` when `g.state == GeneratorState::Executing`).
+    #[cold]
+    #[inline(never)]
+    fn maybe_collect_garbage_safe(&mut self) {
+        if !self.can_collect_garbage() {
+            return;
+        }
+        if self.gen_chain_stack.is_empty() && self.active_direct_gens.is_empty() {
+            let _ = self.collect_garbage();
+            return;
+        }
+        let root_mark = self.temp_roots.len();
+        for i in 0..self.gen_chain_stack.len() {
+            let f = self.gen_chain_stack[i];
+            self.temp_roots.push(Value::from_obj_id(f.gen_oid));
+            let regs_len = self.heap.generators[f.gid as usize].saved_regs.len();
+            for r in 0..regs_len {
+                let v = self.heap.generators[f.gid as usize].saved_regs[r];
+                self.temp_roots.push(v);
+            }
+        }
+        for i in 0..self.active_direct_gens.len() {
+            let (gen_oid, gid) = self.active_direct_gens[i];
+            self.temp_roots.push(Value::from_obj_id(gen_oid));
+            let regs_len = self.heap.generators[gid as usize].saved_regs.len();
+            for r in 0..regs_len {
+                let v = self.heap.generators[gid as usize].saved_regs[r];
+                self.temp_roots.push(v);
+            }
+        }
+        let _ = self.collect_garbage();
+        self.temp_roots.truncate(root_mark);
+    }
+
+    #[inline(always)]
+    fn is_chunk_fast_gen(&mut self, chunk_idx: usize) -> bool {
+        if chunk_idx < self.chunk_fast_gen.len() {
+            let f = self.chunk_fast_gen[chunk_idx];
+            if f != 0 {
+                return f == 1;
+            }
+        }
+        self.compute_chunk_fast_gen_cold(chunk_idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_chunk_fast_gen_cold(&mut self, chunk_idx: usize) -> bool {
+        if self.chunk_fast_gen.len() < self.program.chunks.len() {
+            self.chunk_fast_gen.resize(self.program.chunks.len(), 0);
+        }
+        let ch = &self.program.chunks[chunk_idx];
+        let eligible = ch.is_generator
+            && !ch.is_async
+            && !ch.uses_arguments
+            && ch.upvalues.is_empty()
+            && ch.code.iter().all(|ins| {
+                matches!(
+                    ins.op,
+                    Op::Move
+                        | Op::LoadUndefined
+                        | Op::LoadNull
+                        | Op::LoadBool
+                        | Op::LoadInt
+                        | Op::LoadConst
+                        | Op::LoadThis
+                        | Op::GetGlobal
+                        | Op::SetGlobal
+                        | Op::DefineGlobal
+                        | Op::TypeofGlobal
+                        | Op::Add
+                        | Op::Sub
+                        | Op::Mul
+                        | Op::Div
+                        | Op::Mod
+                        | Op::Pow
+                        | Op::AddIntImm
+                        | Op::Inc
+                        | Op::Dec
+                        | Op::BitAnd
+                        | Op::BitOr
+                        | Op::BitXor
+                        | Op::Shl
+                        | Op::Shr
+                        | Op::Ushr
+                        | Op::Neg
+                        | Op::ToNumber
+                        | Op::Not
+                        | Op::BitNot
+                        | Op::Typeof
+                        | Op::Eq
+                        | Op::Neq
+                        | Op::StrictEq
+                        | Op::StrictNeq
+                        | Op::Lt
+                        | Op::Lte
+                        | Op::Gt
+                        | Op::Gte
+                        | Op::In
+                        | Op::Instanceof
+                        | Op::Jump
+                        | Op::JumpIfFalse
+                        | Op::JumpIfTrue
+                        | Op::JumpIfNullish
+                        | Op::JumpIfNotNullish
+                        | Op::LtJumpFalse
+                        | Op::LteJumpFalse
+                        | Op::GtJumpFalse
+                        | Op::GteJumpFalse
+                        | Op::StrictEqJumpFalse
+                        | Op::StrictNeqJumpFalse
+                        | Op::NewObject
+                        | Op::NewObjectLiteral
+                        | Op::NewArray
+                        | Op::ArrayPush
+                        | Op::GetProp
+                        | Op::SetProp
+                        | Op::DefineProp
+                        | Op::DefineComputedProp
+                        | Op::DeleteProp
+                        | Op::GetElem
+                        | Op::SetElem
+                        | Op::DeleteElem
+                        | Op::GetLength
+                        | Op::Call
+                        | Op::CallThis
+                        | Op::Construct
+                        | Op::Return
+                        | Op::ReturnUndefined
+                        | Op::Throw
+                        | Op::IterInit
+                        | Op::IterNext
+                        | Op::IterClose
+                        | Op::RequireObjectCoercible
+                        | Op::ConcatStr
+                        | Op::Yield
+                )
+            });
+        self.chunk_fast_gen[chunk_idx] = if eligible { 1 } else { 2 };
+        eligible
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_gen_chain_frames(
+        &mut self,
+        stack_base: usize,
+        cur_gen_oid: u32,
+        cur_gid: usize,
+        cur_chunk_idx: usize,
+        cur_op_pc: u32,
+    ) -> usize {
+        let saved_frames = self.active_frames.len();
+        for i in stack_base..self.gen_chain_stack.len() {
+            let f = self.gen_chain_stack[i];
+            let g = &self.heap.generators[f.gid as usize];
+            self.active_frames.push(CallFrame {
+                this_val: g.this_val,
+                closure_obj: g.closure_obj,
+                chunk_idx: g.chunk_idx,
+                pc: f.pc.saturating_sub(1),
+                flags: 0,
+            });
+        }
+        let g = &self.heap.generators[cur_gid];
+        self.active_frames.push(CallFrame {
+            this_val: g.this_val,
+            closure_obj: g.closure_obj,
+            chunk_idx: cur_chunk_idx as u32,
+            pc: cur_op_pc,
+            flags: 0,
+        });
+        self.active_direct_gens.push((cur_gen_oid, cur_gid as u32));
+        saved_frames
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_gen_chain_on_err(&mut self, stack_base: usize, cur_gid: usize) {
+        self.heap.generators[cur_gid].clear_state();
+        self.call_depth -= 1;
+        while self.gen_chain_stack.len() > stack_base {
+            let f = self.gen_chain_stack.pop().unwrap();
+            self.heap.generators[f.gid as usize].clear_state();
+            self.call_depth -= 1;
+        }
+    }
+
+    /// Cold handler for infrequent opcodes and slow paths inside `step_simple_gen_chain`,
+    /// keeping the hot coroutine loop compact in L1 I-cache with zero register spills.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_simple_gen_cold_op(
+        &mut self,
+        stack_base: usize,
+        cur_gen_oid: u32,
+        cur_gid: usize,
+        cur_chunk_idx: usize,
+        pc: &mut usize,
+        ins: Instr,
+    ) -> Result<(), Value> {
+        let op_pc = (*pc - 1) as u32;
+        let saved_frames = self.materialize_gen_chain_frames(
+            stack_base,
+            cur_gen_oid,
+            cur_gid,
+            cur_chunk_idx,
+            op_pc,
+        );
+        let out: Result<(), Value> = (|| {
+            macro_rules! cg_get {
+                ($r:expr) => {
+                    self.heap.generators[cur_gid].saved_regs[$r as usize]
+                };
+            }
+            macro_rules! cg_set {
+                ($r:expr, $v:expr) => {
+                    self.heap.generators[cur_gid].saved_regs[$r as usize] = $v;
+                };
+            }
+            match ins.op {
+                Op::LoadConst => {
+                    let ci = ins.get_u32() as usize;
+                    let val = self.load_const_val(cur_chunk_idx, ci);
+                    cg_set!(ins.dst, val);
+                }
+                Op::LoadThis => {
+                    let tv = self.heap.generators[cur_gid].this_val;
+                    cg_set!(ins.dst, tv);
+                }
+                Op::GetGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    if let Some(v) = self.get_global(atom) {
+                        cg_set!(ins.dst, v);
+                    } else if let Some((v, _, _)) = self.heap.get_prop_chain(self.global_obj, atom)
+                    {
+                        cg_set!(ins.dst, v);
+                    } else {
+                        return Err(self.exec_get_global_missing(atom));
+                    }
+                }
+                Op::SetGlobal | Op::DefineGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    let val = cg_get!(ins.dst);
+                    self.set_global(atom, val);
+                }
+                Op::TypeofGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    let v = self.get_global(atom).unwrap_or(Value::UNDEFINED);
+                    let tv = self.js_typeof(v);
+                    cg_set!(ins.dst, tv);
+                }
+                Op::Add => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let v = self.try_add_values(a, b)?;
+                    cg_set!(ins.dst, v);
+                }
+                Op::Sub => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let v = self.try_sub_values(a, b)?;
+                    cg_set!(ins.dst, v);
+                }
+                Op::Mul => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let v = self.try_mul_values(a, b)?;
+                    cg_set!(ins.dst, v);
+                }
+                Op::Div => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let v = if a.is_number() && b.is_number() {
+                        Value::from_f64(a.as_number().unwrap() / b.as_number().unwrap())
+                    } else {
+                        self.try_div_values(a, b)?
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::Mod => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let v = self.try_mod_values(a, b)?;
+                    cg_set!(ins.dst, v);
+                }
+                Op::Pow => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_number() && bv.is_number() {
+                        Value::from_f64(av.as_number().unwrap().powf(bv.as_number().unwrap()))
+                    } else if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_pow(self, av, bv)?
+                    } else {
+                        let a = self.try_to_number(av)?;
+                        let b = self.try_to_number(bv)?;
+                        Value::from_f64(a.powf(b))
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::AddIntImm => {
+                    let a = cg_get!(ins.a);
+                    let imm = ins.b as i16 as i32;
+                    let v = self.try_add_values(a, Value::from_int(imm))?;
+                    cg_set!(ins.dst, v);
+                }
+                Op::Inc => {
+                    let v = cg_get!(ins.dst);
+                    let nv = if v.is_bigint() {
+                        crate::bigint::bigint_inc(self, v)?
+                    } else {
+                        Value::from_f64(self.try_to_number(v)? + 1.0)
+                    };
+                    cg_set!(ins.dst, nv);
+                }
+                Op::Dec => {
+                    let v = cg_get!(ins.dst);
+                    let nv = if v.is_bigint() {
+                        crate::bigint::bigint_dec(self, v)?
+                    } else {
+                        Value::from_f64(self.try_to_number(v)? - 1.0)
+                    };
+                    cg_set!(ins.dst, nv);
+                }
+                Op::BitAnd => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_int() && bv.is_int() {
+                        Value::from_int(av.as_int_unchecked() & bv.as_int_unchecked())
+                    } else if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_bitand(self, av, bv)?
+                    } else {
+                        Value::from_int(self.try_to_i32(av)? & self.try_to_i32(bv)?)
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::BitOr => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_int() && bv.is_int() {
+                        Value::from_int(av.as_int_unchecked() | bv.as_int_unchecked())
+                    } else if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_bitor(self, av, bv)?
+                    } else {
+                        Value::from_int(self.try_to_i32(av)? | self.try_to_i32(bv)?)
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::BitXor => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_int() && bv.is_int() {
+                        Value::from_int(av.as_int_unchecked() ^ bv.as_int_unchecked())
+                    } else if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_bitxor(self, av, bv)?
+                    } else {
+                        Value::from_int(self.try_to_i32(av)? ^ self.try_to_i32(bv)?)
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::Shl => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_shl(self, av, bv)?
+                    } else {
+                        let a = self.try_to_i32(av)?;
+                        let b = (self.try_to_i32(bv)? as u32) & 0x1F;
+                        Value::from_int(a.wrapping_shl(b))
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::Shr => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_shr(self, av, bv)?
+                    } else {
+                        let a = self.try_to_i32(av)?;
+                        let b = (self.try_to_i32(bv)? as u32) & 0x1F;
+                        Value::from_int(a.wrapping_shr(b))
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::Ushr => {
+                    let av = cg_get!(ins.a);
+                    let bv = cg_get!(ins.b);
+                    let v = if av.is_bigint() || bv.is_bigint() {
+                        crate::bigint::bigint_ushr(self, av, bv)?
+                    } else {
+                        let a = self.try_to_i32(av)? as u32;
+                        let b = (self.try_to_i32(bv)? as u32) & 0x1F;
+                        let r = a.wrapping_shr(b);
+                        if r <= i32::MAX as u32 {
+                            Value::from_int(r as i32)
+                        } else {
+                            Value::from_f64(r as f64)
+                        }
+                    };
+                    cg_set!(ins.dst, v);
+                }
+                Op::Neg => {
+                    let v = cg_get!(ins.a);
+                    let nv = if v.is_int() {
+                        let i = v.as_int_unchecked();
+                        if i == 0 {
+                            Value::from_f64(-0.0)
+                        } else if let Some(n) = i.checked_neg() {
+                            Value::from_int(n)
+                        } else {
+                            Value::from_f64(-(i as f64))
+                        }
+                    } else if v.is_bigint() {
+                        crate::bigint::bigint_neg(self, v)?
+                    } else {
+                        Value::from_f64(-self.try_to_number(v)?)
+                    };
+                    cg_set!(ins.dst, nv);
+                }
+                Op::ToNumber => {
+                    let v = cg_get!(ins.a);
+                    let n = self.try_to_number(v)?;
+                    cg_set!(ins.dst, Value::from_number(n));
+                }
+                Op::Not => {
+                    let v = cg_get!(ins.a);
+                    cg_set!(ins.dst, Value::from_bool(!self.is_truthy(v)));
+                }
+                Op::BitNot => {
+                    let v = cg_get!(ins.a);
+                    let nv = if v.is_bigint() {
+                        crate::bigint::bigint_bitnot(self, v)?
+                    } else {
+                        Value::from_int(!self.try_to_i32(v)?)
+                    };
+                    cg_set!(ins.dst, nv);
+                }
+                Op::Typeof => {
+                    let v = cg_get!(ins.a);
+                    let tv = self.js_typeof(v);
+                    cg_set!(ins.dst, tv);
+                }
+                Op::Eq => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    cg_set!(ins.dst, Value::from_bool(self.abstract_eq(a, b)));
+                }
+                Op::Neq => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    cg_set!(ins.dst, Value::from_bool(!self.abstract_eq(a, b)));
+                }
+                Op::StrictEq => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    cg_set!(ins.dst, Value::from_bool(self.strict_eq(a, b)));
+                }
+                Op::StrictNeq => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    cg_set!(ins.dst, Value::from_bool(!self.strict_eq(a, b)));
+                }
+                Op::JumpIfNullish => {
+                    if cg_get!(ins.dst).is_nullish() {
+                        *pc = ins.get_u32() as usize;
+                    }
+                }
+                Op::JumpIfNotNullish => {
+                    if !cg_get!(ins.dst).is_nullish() {
+                        *pc = ins.get_u32() as usize;
+                    }
+                }
+                Op::LteJumpFalse => {
+                    let l = cg_get!(ins.dst);
+                    let r = cg_get!(ins.a);
+                    if !self.try_lte_values(l, r)? {
+                        *pc = ins.b as usize;
+                    }
+                }
+                Op::GtJumpFalse => {
+                    let l = cg_get!(ins.dst);
+                    let r = cg_get!(ins.a);
+                    if !self.try_lt_values(r, l)? {
+                        *pc = ins.b as usize;
+                    }
+                }
+                Op::GteJumpFalse => {
+                    let l = cg_get!(ins.dst);
+                    let r = cg_get!(ins.a);
+                    if !self.try_lte_values(r, l)? {
+                        *pc = ins.b as usize;
+                    }
+                }
+                Op::StrictNeqJumpFalse => {
+                    let l = cg_get!(ins.dst);
+                    let r = cg_get!(ins.a);
+                    if self.strict_eq(l, r) {
+                        *pc = ins.b as usize;
+                    }
+                }
+                Op::Lt => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let res = self.try_lt_values(a, b)?;
+                    cg_set!(ins.dst, Value::from_bool(res));
+                }
+                Op::Lte => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let res = self.try_lte_values(a, b)?;
+                    cg_set!(ins.dst, Value::from_bool(res));
+                }
+                Op::Gt => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let res = self.try_lt_values(b, a)?;
+                    cg_set!(ins.dst, Value::from_bool(res));
+                }
+                Op::Gte => {
+                    let a = cg_get!(ins.a);
+                    let b = cg_get!(ins.b);
+                    let res = self.try_lte_values(b, a)?;
+                    cg_set!(ins.dst, Value::from_bool(res));
+                }
+                Op::In => {
+                    let kv = cg_get!(ins.a);
+                    let ov = cg_get!(ins.b);
+                    let found = self.exec_in_op(kv, ov)?;
+                    cg_set!(ins.dst, Value::from_bool(found));
+                }
+                Op::Instanceof => {
+                    let lhs = cg_get!(ins.a);
+                    let rhs = cg_get!(ins.b);
+                    let res = self.eval_instanceof(lhs, rhs)?;
+                    cg_set!(ins.dst, Value::from_bool(res));
+                }
+                Op::NewObject => {
+                    let id = self.heap.alloc_plain_obj();
+                    cg_set!(ins.dst, Value::from_obj_id(id));
+                }
+                Op::ArrayPush => {
+                    let arr_val = cg_get!(ins.dst);
+                    let val = cg_get!(ins.a);
+                    if let Some(oid) = arr_val.as_obj_id() {
+                        let extra = self.heap.objects[oid as usize].extra as usize;
+                        self.heap.arrays[extra].push(val);
+                        self.heap.sync_array_header(extra);
+                    }
+                }
+                Op::GetProp => {
+                    let obj = cg_get!(ins.a);
+                    let val = self.get_prop_ic_at(obj, cur_chunk_idx, ins.b as usize, op_pc)?;
+                    cg_set!(ins.dst, val);
+                }
+                Op::SetProp => {
+                    let obj = cg_get!(ins.dst);
+                    let val = cg_get!(ins.a);
+                    self.set_prop_ic_at(obj, val, cur_chunk_idx, ins.b as usize, op_pc)?;
+                }
+                Op::DefineProp => {
+                    let obj = cg_get!(ins.dst);
+                    let val = cg_get!(ins.a);
+                    let atom = self.program.chunks[cur_chunk_idx].prop_ics[ins.b as usize].atom;
+                    if let Some(oid) = obj.as_obj_id() {
+                        if !self.heap.accessors.is_empty() {
+                            self.heap.accessors.remove(&(oid, atom));
+                        }
+                        self.heap.set_own_prop(oid, atom, val);
+                        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                            builtins::set_prop_attrs(self, oid, atom, true, true, true);
+                        }
+                    }
+                }
+                Op::DefineComputedProp => {
+                    let obj = cg_get!(ins.dst);
+                    let key = cg_get!(ins.a);
+                    let val = cg_get!(ins.b);
+                    if ins.flags == 0 {
+                        self.define_elem(obj, key, val)?;
+                    } else {
+                        self.define_computed_method(obj, key, val, ins.flags)?;
+                    }
+                }
+                Op::DeleteProp => {
+                    let obj = cg_get!(ins.a);
+                    let atom = self.program.chunks[cur_chunk_idx].prop_ics[ins.b as usize].atom;
+                    let ok = self.exec_delete_prop(obj, atom)?;
+                    cg_set!(ins.dst, Value::from_bool(ok));
+                }
+                Op::GetElem => {
+                    let obj = cg_get!(ins.a);
+                    let key = cg_get!(ins.b);
+                    let val = self.get_elem(obj, key)?;
+                    cg_set!(ins.dst, val);
+                }
+                Op::SetElem => {
+                    let obj = cg_get!(ins.dst);
+                    let key = cg_get!(ins.a);
+                    let val = cg_get!(ins.b);
+                    self.set_elem(obj, key, val)?;
+                }
+                Op::DeleteElem => {
+                    let obj = cg_get!(ins.a);
+                    let key = cg_get!(ins.b);
+                    let ok = self.exec_delete_elem(obj, key)?;
+                    cg_set!(ins.dst, Value::from_bool(ok));
+                }
+                Op::GetLength => {
+                    let obj = cg_get!(ins.a);
+                    let val = self.exec_get_length_slow(obj)?;
+                    cg_set!(ins.dst, val);
+                }
+                Op::CallThis => {
+                    let callee = cg_get!(ins.a);
+                    let argc = ins.flags as usize;
+                    let this_arg = cg_get!(ins.b);
+                    let arg_start = ins.b as usize + 1;
+                    let res = if argc == 0 {
+                        self.call_value(callee, this_arg, &[])?
+                    } else if argc <= 4 {
+                        let mut a = [Value::UNDEFINED; 4];
+                        a[..argc].copy_from_slice(
+                            &self.heap.generators[cur_gid].saved_regs[arg_start..arg_start + argc],
+                        );
+                        self.call_value(callee, this_arg, &a[..argc])?
+                    } else {
+                        let v = self.heap.generators[cur_gid].saved_regs
+                            [arg_start..arg_start + argc]
+                            .to_vec();
+                        self.call_value(callee, this_arg, &v)?
+                    };
+                    cg_set!(ins.dst, res);
+                }
+                Op::Call => {
+                    let callee = cg_get!(ins.a);
+                    let argc = ins.flags as usize;
+                    let arg_start = ins.b as usize;
+                    let res = if argc == 0 {
+                        self.call_value(callee, Value::UNDEFINED, &[])?
+                    } else if argc <= 4 {
+                        let mut a = [Value::UNDEFINED; 4];
+                        a[..argc].copy_from_slice(
+                            &self.heap.generators[cur_gid].saved_regs[arg_start..arg_start + argc],
+                        );
+                        self.call_value(callee, Value::UNDEFINED, &a[..argc])?
+                    } else {
+                        let v = self.heap.generators[cur_gid].saved_regs
+                            [arg_start..arg_start + argc]
+                            .to_vec();
+                        self.call_value(callee, Value::UNDEFINED, &v)?
+                    };
+                    cg_set!(ins.dst, res);
+                }
+                Op::Construct => {
+                    let callee = cg_get!(ins.a);
+                    let argc = ins.flags as usize;
+                    let arg_start = ins.b as usize;
+                    let res = if argc == 0 {
+                        self.construct_value(callee, &[])?
+                    } else if argc <= 4 {
+                        let mut a = [Value::UNDEFINED; 4];
+                        a[..argc].copy_from_slice(
+                            &self.heap.generators[cur_gid].saved_regs[arg_start..arg_start + argc],
+                        );
+                        self.construct_value(callee, &a[..argc])?
+                    } else {
+                        let v = self.heap.generators[cur_gid].saved_regs
+                            [arg_start..arg_start + argc]
+                            .to_vec();
+                        self.construct_value(callee, &v)?
+                    };
+                    cg_set!(ins.dst, res);
+                }
+                Op::IterInit => {
+                    let iterable = cg_get!(ins.a);
+                    let iter = if ins.flags != 0 {
+                        self.async_iter_init(iterable)?.0
+                    } else {
+                        self.iter_init(iterable)?
+                    };
+                    cg_set!(ins.dst, iter);
+                }
+                Op::IterNext => {
+                    let iter_val = cg_get!(ins.a);
+                    let (val, done) = if ins.flags != 0 {
+                        self.async_iter_next(iter_val)?
+                    } else {
+                        self.iter_next(iter_val)?
+                    };
+                    cg_set!(ins.dst, val);
+                    cg_set!(ins.b, Value::from_bool(done));
+                }
+                Op::IterClose => {
+                    let iter_val = cg_get!(ins.a);
+                    let done_val = cg_get!(ins.b);
+                    if !self.is_truthy(done_val) {
+                        cg_set!(ins.b, Value::TRUE);
+                        let is_abrupt = (ins.flags & 1) != 0;
+                        let is_async = (ins.flags & 2) != 0;
+                        if is_async {
+                            self.async_iterator_close(iter_val, is_abrupt)?;
+                        } else {
+                            self.iterator_close(iter_val, is_abrupt)?;
+                        }
+                    }
+                }
+                Op::RequireObjectCoercible => {
+                    if cg_get!(ins.a).is_nullish() {
+                        return Err(self.throw_type_error(
+                            "Cannot destructure property of 'undefined' or 'null'",
+                        ));
+                    }
+                }
+                Op::ConcatStr => {
+                    let start = ins.a as usize;
+                    let count = ins.b as usize;
+                    let slice = self.heap.generators[cur_gid].saved_regs[start..start + count]
+                        .to_vec();
+                    let val = self.concat_values_slice(&slice)?;
+                    cg_set!(ins.dst, val);
+                }
+                Op::Throw => {
+                    let err_val = cg_get!(ins.a);
+                    let is_err_obj = err_val
+                        .as_obj_id()
+                        .is_some_and(|oid| self.heap.objects[oid as usize].kind == ObjKind::Error);
+                    if !is_err_obj {
+                        let (frames, trunc, omitted) = self.capture_raw_stack();
+                        self.last_throw_frames = frames;
+                        self.last_throw_truncated = trunc;
+                        self.last_throw_omitted = omitted;
+                    }
+                    return Err(err_val);
+                }
+                _ => unreachable!("unexpected cold opcode in fast generator loop: {:?}", ins.op),
+            }
+            Ok(())
+        })();
+        self.active_direct_gens.pop();
+        self.active_frames.truncate(saved_frames);
+        if let Err(e) = out {
+            self.unwind_gen_chain_on_err(stack_base, cur_gid);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_simple_gen_cmp_cold(
+        &mut self,
+        stack_base: usize,
+        cur_gen_oid: u32,
+        cur_gid: usize,
+        cur_chunk_idx: usize,
+        op_pc: u32,
+        l: Value,
+        r: Value,
+        is_lte: bool,
+    ) -> Result<bool, Value> {
+        let saved_frames = self.materialize_gen_chain_frames(
+            stack_base,
+            cur_gen_oid,
+            cur_gid,
+            cur_chunk_idx,
+            op_pc,
+        );
+        let out = if is_lte {
+            self.try_lte_values(l, r)
+        } else {
+            self.try_lt_values(l, r)
+        };
+        self.active_direct_gens.pop();
+        self.active_frames.truncate(saved_frames);
+        if let Err(e) = out {
+            self.unwind_gen_chain_on_err(stack_base, cur_gid);
+            return Err(e);
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn throw_stack_overflow_cold(&mut self) -> Value {
+        self.throw_range_error("Maximum call stack size exceeded")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_backedge_gc_cold(&mut self, cur_gen_oid: u32, cur_gid: usize) -> *mut Value {
+        self.active_direct_gens.push((cur_gen_oid, cur_gid as u32));
+        self.maybe_collect_garbage_safe();
+        self.active_direct_gens.pop();
+        self.heap.generators[cur_gid].saved_regs.as_mut_ptr()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_strict_eq_cold(&self, a: Value, b: Value) -> bool {
+        self.strict_eq(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_is_truthy_cold(&self, v: Value) -> bool {
+        self.is_truthy(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_push_obj_grow_cold(&mut self, obj: JsObject) -> u32 {
+        let id = self.heap.objects.len() as u32;
+        self.heap.objects.push(obj);
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_new_obj_lit_cold(
+        &mut self,
+        cur_chunk_idx: usize,
+        site_idx: usize,
+        regs_ptr: *const Value,
+        src_reg: usize,
+        count: usize,
+    ) -> u32 {
+        let mut shape = self.program.chunks[cur_chunk_idx].obj_sites[site_idx].cached_shape_id;
+        if shape == u32::MAX {
+            shape = self.resolve_obj_literal_shape(cur_chunk_idx, site_idx);
+        }
+        let vals = unsafe { std::slice::from_raw_parts(regs_ptr.add(src_reg), count) }.to_vec();
+        self.heap.alloc_literal_obj(shape, &vals)
+    }
+
+    #[inline(never)]
+    fn gen_new_array_fast(&mut self, regs_ptr: *const Value, a: u16, len: usize) -> Value {
+        let elems = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(regs_ptr.add(a as usize), len) }.to_vec()
+        };
+        Value::from_obj_id(self.heap.alloc_array(elems))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_array_push_grow_cold(&mut self, aid: usize, val: Value) -> Value {
+        let arr = &mut self.heap.arrays[aid];
+        arr.push(val);
+        let new_len = arr.len();
+        self.heap.array_headers[aid] = ArrayHeader {
+            ptr: arr.as_mut_ptr(),
+            len: new_len,
+        };
+        Value::from_int(new_len as i32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_overflow_slot_get_cold(&self, overflow: u32, slot: usize) -> Value {
+        self.heap.overflow_slots[overflow as usize][slot - INLINE_SLOTS]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_stack_push_cold(&mut self, frame: GenChainFrame) {
+        self.gen_chain_stack.push(frame);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_warmup_child_cold(&mut self, child_oid: u32, child_gid: usize) -> bool {
+        let (is_simple, state, child_chunk) = {
+            let g = &self.heap.generators[child_gid];
+            (g.is_simple, g.state, g.chunk_idx as usize)
+        };
+        if !is_simple
+            || !matches!(
+                state,
+                GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
+            )
+            || self.call_depth >= MAX_CALL_DEPTH
+        {
+            return false;
+        }
+        self.is_native_sync_generator_next(child_oid).is_some()
+            && self.is_chunk_fast_gen(child_chunk)
+    }
+
+    /// Zero-copy, single-frame coroutine stepper for chained simple sync generators.
+    ///
+    /// Executes directly inside each generator's preallocated `saved_regs` buffer (zero
+    /// register memcpy on yield/resume), switches between chained generators in-place via
+    /// `self.gen_chain_stack`, and keeps ONLY hot opcodes inline (all rare opcodes & slow
+    /// paths live in `#[cold]` helpers for maximum L1 I-cache density and zero spills).
+    #[inline(never)]
+    fn step_simple_gen_chain(
+        &mut self,
+        root_gen_oid: u32,
+        root_gid: usize,
+    ) -> Result<GenStepOut, Value> {
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(self.throw_stack_overflow_cold());
+        }
+        let stack_base = self.gen_chain_stack.len();
+        self.call_depth += 1;
+
+        let (mut cur_gen_oid, mut cur_gid, mut cur_chunk_idx, mut pc, mut regs_ptr) = {
+            let g = unsafe { self.heap.generators.get_unchecked_mut(root_gid) };
+            let was_yield = g.state == GeneratorState::SuspendedYield;
+            g.state = GeneratorState::Executing;
+            let rptr = g.saved_regs.as_mut_ptr();
+            if was_yield {
+                unsafe {
+                    *rptr.add(g.yield_dst as usize) = Value::UNDEFINED;
+                }
+            }
+            (root_gen_oid, root_gid, g.chunk_idx as usize, g.pc, rptr)
+        };
+        let mut code_ptr = unsafe { self.program.chunks.get_unchecked(cur_chunk_idx).code.as_ptr() };
+        let array_push_bits = Value::from_obj_id(self.orig_array_push_oid).bits();
+
+        macro_rules! rget {
+            ($r:expr) => {
+                unsafe { *regs_ptr.add($r as usize) }
+            };
+        }
+        macro_rules! rset {
+            ($r:expr, $v:expr) => {
+                unsafe {
+                    *regs_ptr.add($r as usize) = $v;
+                }
+            };
+        }
+        macro_rules! fast_strict_eq {
+            ($a:expr, $b:expr) => {{
+                let av = $a;
+                let bv = $b;
+                if av.is_int() && bv.is_int() {
+                    av.bits() == bv.bits()
+                } else {
+                    self.gen_strict_eq_cold(av, bv)
+                }
+            }};
+        }
+        macro_rules! fast_is_truthy {
+            ($v:expr) => {{
+                let vv = $v;
+                if vv == Value::TRUE {
+                    true
+                } else if vv == Value::FALSE || vv.is_nullish() {
+                    false
+                } else if vv.is_int() {
+                    vv.as_int_unchecked() != 0
+                } else {
+                    self.gen_is_truthy_cold(vv)
+                }
+            }};
+        }
+
+        loop {
+            let mut ins: Instr = unsafe { *code_ptr.add(pc) };
+            pc += 1;
+            match ins.op {
+                Op::Move => {
+                    let v = rget!(ins.a);
+                    rset!(ins.dst, v);
+                    continue;
+                }
+                Op::LoadUndefined => {
+                    rset!(ins.dst, Value::UNDEFINED);
+                    continue;
+                }
+                Op::LoadNull => {
+                    rset!(ins.dst, Value::NULL);
+                    continue;
+                }
+                Op::LoadBool => {
+                    rset!(ins.dst, Value::from_bool(ins.flags != 0));
+                    continue;
+                }
+                Op::LoadInt => {
+                    let imm = ins.get_i32();
+                    rset!(ins.dst, Value::from_int(imm));
+                    // Universal 2-op fusion for `LoadInt r_tmp, IMM` + integer binary op using `r_tmp`
+                    let next = unsafe { *code_ptr.add(pc) };
+                    if next.b == ins.dst {
+                        match next.op {
+                            Op::Mod if imm > 0 => {
+                                let a = rget!(next.a);
+                                if a.is_int() {
+                                    let ai = a.as_int_unchecked();
+                                    if ai >= 0 {
+                                        rset!(
+                                            next.dst,
+                                            Value::from_int(((ai as u32) % (imm as u32)) as i32)
+                                        );
+                                        pc += 1;
+                                    }
+                                }
+                            }
+                            Op::Mul => {
+                                let a = rget!(next.a);
+                                if a.is_int() {
+                                    let ai = a.as_int_unchecked();
+                                    if !(ai == 0 && imm < 0) && !(imm == 0 && ai < 0) {
+                                        if let Some(p) = ai.checked_mul(imm) {
+                                            rset!(next.dst, Value::from_int(p));
+                                            pc += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            Op::Shr => {
+                                let a = rget!(next.a);
+                                if a.is_int() {
+                                    rset!(
+                                        next.dst,
+                                        Value::from_int(
+                                            a.as_int_unchecked().wrapping_shr((imm as u32) & 0x1F)
+                                        )
+                                    );
+                                    pc += 1;
+                                }
+                            }
+                            Op::StrictNeq => {
+                                let a = rget!(next.a);
+                                if a.is_int() {
+                                    rset!(next.dst, Value::from_bool(a.as_int_unchecked() != imm));
+                                    pc += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                Op::Add => {
+                    let a = rget!(ins.a);
+                    let b = rget!(ins.b);
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        rset!(
+                            ins.dst,
+                            match ai.checked_add(bi) {
+                                Some(sum) => Value::from_int(sum),
+                                None => Value::from_f64((ai as f64) + (bi as f64)),
+                            }
+                        );
+                        continue;
+                    }
+                }
+                Op::Sub => {
+                    let a = rget!(ins.a);
+                    let b = rget!(ins.b);
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        rset!(
+                            ins.dst,
+                            match ai.checked_sub(bi) {
+                                Some(d) => Value::from_int(d),
+                                None => Value::from_f64((ai as f64) - (bi as f64)),
+                            }
+                        );
+                        continue;
+                    }
+                }
+                Op::Mul => {
+                    let a = rget!(ins.a);
+                    let b = rget!(ins.b);
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        if !(ai == 0 && bi < 0) && !(bi == 0 && ai < 0) {
+                            if let Some(p) = ai.checked_mul(bi) {
+                                rset!(ins.dst, Value::from_int(p));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Op::Mod => {
+                    let a = rget!(ins.a);
+                    let b = rget!(ins.b);
+                    if a.is_int() && b.is_int() {
+                        let ai = a.as_int_unchecked();
+                        let bi = b.as_int_unchecked();
+                        if ai >= 0 && bi > 0 {
+                            rset!(ins.dst, Value::from_int(((ai as u32) % (bi as u32)) as i32));
+                            continue;
+                        }
+                    }
+                }
+                Op::Shr => {
+                    let av = rget!(ins.a);
+                    let bv = rget!(ins.b);
+                    if av.is_int() && bv.is_int() {
+                        let a = av.as_int_unchecked();
+                        let b = (bv.as_int_unchecked() as u32) & 0x1F;
+                        rset!(ins.dst, Value::from_int(a.wrapping_shr(b)));
+                        continue;
+                    }
+                }
+                Op::Inc => {
+                    let v = rget!(ins.dst);
+                    if v.is_int() {
+                        let i = v.as_int_unchecked();
+                        rset!(
+                            ins.dst,
+                            match i.checked_add(1) {
+                                Some(n) => Value::from_int(n),
+                                None => Value::from_f64((i as f64) + 1.0),
+                            }
+                        );
+                        // Fuse loop-tail `Inc; Jump` (every JS `for (let i = 0; ...; i++)`!)
+                        let next = unsafe { *code_ptr.add(pc) };
+                        if next.op == Op::Jump {
+                            let target = next.get_u32() as usize;
+                            if target <= pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            }
+                            pc = target;
+                        }
+                        continue;
+                    }
+                }
+                Op::Jump => {
+                    let target = ins.get_u32() as usize;
+                    if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                        regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                    }
+                    pc = target;
+                    continue;
+                }
+                Op::JumpIfFalse => {
+                    if !fast_is_truthy!(rget!(ins.dst)) {
+                        let mut target = ins.get_u32() as usize;
+                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                            regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                        }
+                        let t_ins = unsafe { *code_ptr.add(target) };
+                        if t_ins.op == Op::Jump {
+                            let jt = t_ins.get_u32() as usize;
+                            if jt < target && self.heap.alloc_since_gc >= self.gc_threshold {
+                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            }
+                            target = jt;
+                        }
+                        pc = target;
+                    }
+                    continue;
+                }
+                Op::JumpIfTrue => {
+                    if fast_is_truthy!(rget!(ins.dst)) {
+                        let target = ins.get_u32() as usize;
+                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
+                            regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                        }
+                        pc = target;
+                    }
+                    continue;
+                }
+                Op::LtJumpFalse => {
+                    let l = rget!(ins.dst);
+                    let r = rget!(ins.a);
+                    let ok = if l.is_int() && r.is_int() {
+                        l.as_int_unchecked() < r.as_int_unchecked()
+                    } else {
+                        let res = self.step_simple_gen_cmp_cold(
+                            stack_base,
+                            cur_gen_oid,
+                            cur_gid,
+                            cur_chunk_idx,
+                            (pc - 1) as u32,
+                            l,
+                            r,
+                            false,
+                        )?;
+                        regs_ptr = unsafe {
+                            self.heap
+                                .generators
+                                .get_unchecked_mut(cur_gid)
+                                .saved_regs
+                                .as_mut_ptr()
+                        };
+                        res
+                    };
+                    if !ok {
+                        pc = ins.b as usize;
+                    }
+                    continue;
+                }
+                Op::StrictEqJumpFalse => {
+                    if !fast_strict_eq!(rget!(ins.dst), rget!(ins.a)) {
+                        let mut target = ins.b as usize;
+                        let t_ins = unsafe { *code_ptr.add(target) };
+                        if t_ins.op == Op::Jump {
+                            let jt = t_ins.get_u32() as usize;
+                            if jt < target && self.heap.alloc_since_gc >= self.gc_threshold {
+                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            }
+                            target = jt;
+                        }
+                        pc = target;
+                    }
+                    continue;
+                }
+                Op::NewObjectLiteral => {
+                    let site_idx = ins.a as usize;
+                    let count = ins.flags as usize;
+                    let shape = unsafe {
+                        self.program
+                            .chunks
+                            .get_unchecked(cur_chunk_idx)
+                            .obj_sites
+                            .get_unchecked(site_idx)
+                            .cached_shape_id
+                    };
+                    let src = ins.b as usize;
+                    let id = if shape != u32::MAX && count <= INLINE_SLOTS {
+                        let mut slots = [Value::UNDEFINED; INLINE_SLOTS];
+                        let sp = unsafe { regs_ptr.add(src) };
+                        match count {
+                            0 => {}
+                            1 => unsafe {
+                                slots[0] = *sp;
+                            },
+                            2 => unsafe {
+                                slots[0] = *sp;
+                                slots[1] = *sp.add(1);
+                            },
+                            3 => unsafe {
+                                slots[0] = *sp;
+                                slots[1] = *sp.add(1);
+                                slots[2] = *sp.add(2);
+                            },
+                            4 => unsafe {
+                                slots[0] = *sp;
+                                slots[1] = *sp.add(1);
+                                slots[2] = *sp.add(2);
+                                slots[3] = *sp.add(3);
+                            },
+                            5 => unsafe {
+                                slots[0] = *sp;
+                                slots[1] = *sp.add(1);
+                                slots[2] = *sp.add(2);
+                                slots[3] = *sp.add(3);
+                                slots[4] = *sp.add(4);
+                            },
+                            _ => unsafe {
+                                slots[0] = *sp;
+                                slots[1] = *sp.add(1);
+                                slots[2] = *sp.add(2);
+                                slots[3] = *sp.add(3);
+                                slots[4] = *sp.add(4);
+                                slots[5] = *sp.add(5);
+                            },
+                        }
+                        self.heap.alloc_since_gc += 1;
+                        let obj = JsObject {
+                            shape,
+                            kind: ObjKind::Plain,
+                            flags: 0,
+                            slot_len: count as u16,
+                            extra: NO_EXTRA,
+                            overflow: crate::heap::NO_OVERFLOW,
+                            inline_slots: slots,
+                        };
+                        if let Some(id) = self.heap.free_objects.pop() {
+                            unsafe {
+                                *self.heap.objects.get_unchecked_mut(id as usize) = obj;
+                            }
+                            id
+                        } else if self.heap.objects.len() < self.heap.objects.capacity() {
+                            let len = self.heap.objects.len();
+                            unsafe {
+                                self.heap.objects.as_mut_ptr().add(len).write(obj);
+                                self.heap.objects.set_len(len + 1);
+                            }
+                            len as u32
+                        } else {
+                            self.gen_push_obj_grow_cold(obj)
+                        }
+                    } else {
+                        self.gen_new_obj_lit_cold(cur_chunk_idx, site_idx, regs_ptr, src, count)
+                    };
+                    rset!(ins.dst, Value::from_obj_id(id));
+                    continue;
+                }
+                Op::NewArray => {
+                    let v = self.gen_new_array_fast(regs_ptr, ins.a, ins.b as usize);
+                    rset!(ins.dst, v);
+                    continue;
+                }
+                Op::GetProp => {
+                    let obj = rget!(ins.a);
+                    let ic_idx = ins.b as usize;
+                    if let Some(oid) = obj.as_obj_id() {
+                        let o = unsafe { self.heap.objects.get_unchecked(oid as usize) };
+                        if o.kind != ObjKind::Proxy && o.kind != ObjKind::ModuleNamespace {
+                            let ic = unsafe {
+                                self.program
+                                    .chunks
+                                    .get_unchecked(cur_chunk_idx)
+                                    .prop_ics
+                                    .get_unchecked(ic_idx)
+                            };
+                            if ic.state == 1 && ic.shape_id == o.shape {
+                                let slot = ic.slot as usize;
+                                let v = if slot < INLINE_SLOTS {
+                                    o.inline_slots[slot]
+                                } else {
+                                    self.gen_overflow_slot_get_cold(o.overflow, slot)
+                                };
+                                rset!(ins.dst, v);
+                                continue;
+                            }
+                            if ic.state == 3 && ic.shape_id == o.shape {
+                                let po = unsafe {
+                                    self.heap.objects.get_unchecked(ic.proto_obj as usize)
+                                };
+                                let slot = ic.slot as usize;
+                                let v = if slot < INLINE_SLOTS {
+                                    po.inline_slots[slot]
+                                } else {
+                                    self.gen_overflow_slot_get_cold(po.overflow, slot)
+                                };
+                                rset!(ins.dst, v);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Op::GetLength => {
+                    let obj = rget!(ins.a);
+                    if let Some(oid) = obj.as_obj_id() {
+                        let o = unsafe { self.heap.objects.get_unchecked(oid as usize) };
+                        if o.kind == ObjKind::Array && self.heap.array_sparse_lengths.is_empty() {
+                            let len = unsafe {
+                                self.heap.array_headers.get_unchecked(o.extra as usize).len
+                            };
+                            rset!(ins.dst, Value::from_int(len as i32));
+                            continue;
+                        }
+                    }
+                }
+                Op::CallThis => {
+                    let callee = rget!(ins.a);
+                    let argc = ins.flags as usize;
+                    if argc == 1 && callee.bits() == array_push_bits {
+                        let this_arg = rget!(ins.b);
+                        if let Some(arr_oid) = this_arg.as_obj_id() {
+                            let arr_obj =
+                                unsafe { self.heap.objects.get_unchecked(arr_oid as usize) };
+                            if arr_obj.kind == ObjKind::Array
+                                && (arr_obj.flags
+                                    & (FLAG_ARGUMENTS
+                                        | FLAG_HAS_OWN_META
+                                        | FLAG_FROZEN
+                                        | FLAG_SEALED
+                                        | FLAG_NON_EXTENSIBLE))
+                                    == 0
+                                && self.heap.array_sparse_lengths.is_empty()
+                            {
+                                let aid = arr_obj.extra as usize;
+                                let val = rget!(ins.b + 1);
+                                let arr = unsafe { self.heap.arrays.get_unchecked_mut(aid) };
+                                let len = arr.len();
+                                let res = if len < arr.capacity() {
+                                    unsafe {
+                                        arr.as_mut_ptr().add(len).write(val);
+                                        arr.set_len(len + 1);
+                                        self.heap.array_headers.get_unchecked_mut(aid).len =
+                                            len + 1;
+                                    }
+                                    Value::from_int((len + 1) as i32)
+                                } else {
+                                    self.gen_array_push_grow_cold(aid, val)
+                                };
+                                rset!(ins.dst, res);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Op::IterNext => {
+                    let mut switched = false;
+                    'next_child: loop {
+                        let iter_val = rget!(ins.a);
+                        rset!(ins.b, Value::TRUE);
+                        if ins.flags == 0 {
+                            if let Some(child_oid) = iter_val.as_obj_id() {
+                                let co =
+                                    unsafe { self.heap.objects.get_unchecked(child_oid as usize) };
+                                if co.kind == ObjKind::Generator
+                                    && co.extra != NO_EXTRA
+                                    && co.slot_len == 0
+                                    && (co.flags & FLAG_HAS_OWN_META) == 0
+                                {
+                                    let child_gid = co.extra as usize;
+                                    let cg =
+                                        unsafe { self.heap.generators.get_unchecked(child_gid) };
+                                    let child_chunk = cg.chunk_idx as usize;
+                                    let fast_ready = cg.cached_clean_shape == co.shape
+                                        && cg.cached_clean_epoch == self.proto_epoch
+                                        && cg.is_simple
+                                        && cg.state == GeneratorState::SuspendedYield
+                                        && child_chunk < self.chunk_fast_gen.len()
+                                        && unsafe { *self.chunk_fast_gen.get_unchecked(child_chunk) }
+                                            == 1
+                                        && self.call_depth < MAX_CALL_DEPTH;
+                                    if fast_ready || self.gen_warmup_child_cold(child_oid, child_gid)
+                                    {
+                                        let frame = GenChainFrame {
+                                            gen_oid: cur_gen_oid,
+                                            gid: cur_gid as u32,
+                                            pc: pc as u32,
+                                            iter_val_dst: ins.dst,
+                                            iter_done_dst: ins.b,
+                                            code_ptr,
+                                            regs_ptr,
+                                        };
+                                        if self.gen_chain_stack.len()
+                                            < self.gen_chain_stack.capacity()
+                                        {
+                                            let slen = self.gen_chain_stack.len();
+                                            unsafe {
+                                                self.gen_chain_stack
+                                                    .as_mut_ptr()
+                                                    .add(slen)
+                                                    .write(frame);
+                                                self.gen_chain_stack.set_len(slen + 1);
+                                            }
+                                        } else {
+                                            self.gen_stack_push_cold(frame);
+                                        }
+                                        self.call_depth += 1;
+                                        let cg_mut = unsafe {
+                                            self.heap.generators.get_unchecked_mut(child_gid)
+                                        };
+                                        let was_yield =
+                                            cg_mut.state == GeneratorState::SuspendedYield;
+                                        cg_mut.state = GeneratorState::Executing;
+                                        let mut child_pc = cg_mut.pc;
+                                        let child_rptr = cg_mut.saved_regs.as_mut_ptr();
+                                        if was_yield {
+                                            unsafe {
+                                                *child_rptr.add(cg_mut.yield_dst as usize) =
+                                                    Value::UNDEFINED;
+                                            }
+                                        }
+                                        let child_code_ptr = unsafe {
+                                            self.program
+                                                .chunks
+                                                .get_unchecked(child_chunk)
+                                                .code
+                                                .as_ptr()
+                                        };
+                                        cur_gen_oid = child_oid;
+                                        cur_gid = child_gid;
+                                        cur_chunk_idx = child_chunk;
+                                        code_ptr = child_code_ptr;
+                                        regs_ptr = child_rptr;
+                                        // Pipeline tail-switch: in `for..of` generator pipelines,
+                                        // resuming after `Yield` immediately executes `Jump -> IterNext`.
+                                        let first_ins = unsafe { *code_ptr.add(child_pc) };
+                                        if first_ins.op == Op::Jump {
+                                            let target = first_ins.get_u32() as usize;
+                                            if target <= child_pc
+                                                && self.heap.alloc_since_gc >= self.gc_threshold
+                                            {
+                                                regs_ptr =
+                                                    self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                            }
+                                            child_pc = target;
+                                        }
+                                        let next_ins = unsafe { *code_ptr.add(child_pc) };
+                                        if next_ins.op == Op::IterNext {
+                                            pc = child_pc + 1;
+                                            ins = next_ins;
+                                            continue 'next_child;
+                                        }
+                                        pc = child_pc;
+                                        switched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if switched {
+                        continue;
+                    }
+                }
+                Op::Yield => {
+                    let yielded = rget!(ins.a);
+                    let g_mut = unsafe { self.heap.generators.get_unchecked_mut(cur_gid) };
+                    g_mut.pc = pc;
+                    g_mut.yield_dst = ins.dst;
+                    g_mut.state = GeneratorState::SuspendedYield;
+                    if self.gen_chain_stack.len() > stack_base {
+                        let parent = unsafe { self.gen_chain_stack.pop().unwrap_unchecked() };
+                        self.call_depth -= 1;
+                        unsafe {
+                            *parent.regs_ptr.add(parent.iter_val_dst as usize) = yielded;
+                            *parent.regs_ptr.add(parent.iter_done_dst as usize) = Value::FALSE;
+                        }
+                        cur_gen_oid = parent.gen_oid;
+                        cur_gid = parent.gid as usize;
+                        cur_chunk_idx = unsafe {
+                            self.heap.generators.get_unchecked(cur_gid).chunk_idx as usize
+                        };
+                        let mut next_pc = parent.pc as usize;
+                        code_ptr = parent.code_ptr;
+                        regs_ptr = parent.regs_ptr;
+                        // Universal `for..of` post-IterNext fusion: since `done` is known `false`,
+                        // skip `JumpIfTrue(done)` and absorb following `Move(loop_var, val)`!
+                        let n1 = unsafe { *code_ptr.add(next_pc) };
+                        if n1.op == Op::JumpIfTrue && n1.dst == parent.iter_done_dst {
+                            next_pc += 1;
+                            let n2 = unsafe { *code_ptr.add(next_pc) };
+                            if n2.op == Op::Move && n2.a == parent.iter_val_dst {
+                                rset!(n2.dst, yielded);
+                                next_pc += 1;
+                            }
+                        }
+                        pc = next_pc;
+                        continue;
+                    }
+                    self.call_depth -= 1;
+                    return Ok(GenStepOut::YieldVal(yielded));
+                }
+                Op::Return | Op::ReturnUndefined => {
+                    let ret_val = if ins.op == Op::Return {
+                        rget!(ins.a)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    unsafe { self.heap.generators.get_unchecked_mut(cur_gid) }.clear_state();
+                    self.call_depth -= 1;
+                    if self.gen_chain_stack.len() > stack_base {
+                        let parent = unsafe { self.gen_chain_stack.pop().unwrap_unchecked() };
+                        unsafe {
+                            *parent.regs_ptr.add(parent.iter_val_dst as usize) = Value::UNDEFINED;
+                            *parent.regs_ptr.add(parent.iter_done_dst as usize) = Value::TRUE;
+                        }
+                        cur_gen_oid = parent.gen_oid;
+                        cur_gid = parent.gid as usize;
+                        cur_chunk_idx = unsafe {
+                            self.heap.generators.get_unchecked(cur_gid).chunk_idx as usize
+                        };
+                        let mut next_pc = parent.pc as usize;
+                        code_ptr = parent.code_ptr;
+                        regs_ptr = parent.regs_ptr;
+                        let n1 = unsafe { *code_ptr.add(next_pc) };
+                        if n1.op == Op::JumpIfTrue && n1.dst == parent.iter_done_dst {
+                            next_pc = n1.get_u32() as usize;
+                        }
+                        pc = next_pc;
+                        continue;
+                    }
+                    return Ok(GenStepOut::Done(ret_val));
+                }
+                _ => {}
+            }
+            // Single shared cold fallthrough for all infrequent opcodes & slow paths
+            self.step_simple_gen_cold_op(
+                stack_base,
+                cur_gen_oid,
+                cur_gid,
+                cur_chunk_idx,
+                &mut pc,
+                ins,
+            )?;
+            regs_ptr = unsafe {
+                self.heap
+                    .generators
+                    .get_unchecked_mut(cur_gid)
+                    .saved_regs
+                    .as_mut_ptr()
+            };
+        }
     }
 
     /// Ultra-lean resume path for simple sync generators (`SuspendedYield`, `is_simple == true`, `.next(undefined)`).
@@ -6903,12 +8977,29 @@ impl Vm {
         let iter_obj = self.heap.objects[iter_oid as usize];
         if iter_obj.kind == ObjKind::Generator {
             if let Some(gid) = self.is_native_sync_generator_next(iter_oid) {
-                return match self.resume_generator_core(
-                    iter_oid,
-                    gid,
-                    GenResume::Next(Value::UNDEFINED),
-                    false,
-                )? {
+                let (is_simple, g_state, g_chunk) = {
+                    let g = &self.heap.generators[gid];
+                    (g.is_simple, g.state, g.chunk_idx as usize)
+                };
+                let step = if is_simple
+                    && matches!(
+                        g_state,
+                        GeneratorState::SuspendedYield | GeneratorState::SuspendedStart
+                    )
+                    && self.is_chunk_fast_gen(g_chunk)
+                {
+                    self.step_simple_gen_chain(iter_oid, gid)?
+                } else if is_simple && g_state == GeneratorState::SuspendedYield {
+                    self.resume_sync_gen_next_fast(iter_oid, gid)?
+                } else {
+                    self.resume_generator_core(
+                        iter_oid,
+                        gid,
+                        GenResume::Next(Value::UNDEFINED),
+                        false,
+                    )?
+                };
+                return match step {
                     GenStepOut::YieldVal(val) => Ok((val, false)),
                     GenStepOut::Done(_) => Ok((Value::UNDEFINED, true)),
                     GenStepOut::YieldObj(res_obj) => {
@@ -7459,7 +9550,12 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_add(vm: *mut Vm, a: u64, b: u64) -> u64 {
         let vm = unsafe { &mut *vm };
-        match vm.try_add_values(Value::from_bits(a), Value::from_bits(b)) {
+        let av = Value::from_bits(a);
+        let bv = Value::from_bits(b);
+        if (av.is_str() || av.is_number()) && (bv.is_str() || bv.is_number()) {
+            return vm.add_values(av, bv).bits();
+        }
+        match vm.try_add_values(av, bv) {
             Ok(res) => {
                 vm.sync_jit_ptrs();
                 res.bits()
@@ -7623,7 +9719,43 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_get_elem(vm: *mut Vm, obj: u64, key: u64) -> u64 {
         let vm = unsafe { &mut *vm };
-        match vm.get_elem(Value::from_bits(obj), Value::from_bits(key)) {
+        let obj_val = Value::from_bits(obj);
+        let key_val = Value::from_bits(key);
+        if let Some(oid) = obj_val.as_obj_id() {
+            let o = &vm.heap.objects[oid as usize];
+            if o.kind == ObjKind::Array {
+                if let Some(idx) = key_val.as_int() {
+                    if idx >= 0 {
+                        let arr = &vm.heap.arrays[o.extra as usize];
+                        if (idx as usize) < arr.len() {
+                            return arr[idx as usize].bits();
+                        }
+                    }
+                }
+            } else if o.kind == ObjKind::Plain && (o.flags & FLAG_HAS_OWN_META) == 0 {
+                if let Some(sid) = key_val.as_str_id() {
+                    let shape = o.shape;
+                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let gc_gen = vm.heap.total_gc_runs as u32;
+                    let e = vm.reflect_slot_cache[idx];
+                    if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                        let slot = e.3 as usize;
+                        let v = if slot < INLINE_SLOTS {
+                            o.inline_slots[slot]
+                        } else {
+                            vm.heap.overflow_slots[o.overflow as usize][slot - INLINE_SLOTS]
+                        };
+                        return v.bits();
+                    }
+                    let atom = vm.str_id_to_atom(sid);
+                    if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+                        vm.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
+                        return vm.heap.get_slot(oid, slot).bits();
+                    }
+                }
+            }
+        }
+        match vm.get_elem(obj_val, key_val) {
             Ok(v) => {
                 vm.sync_jit_ptrs();
                 v.bits()
@@ -7637,7 +9769,57 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_set_elem(vm: *mut Vm, obj: u64, key: u64, val: u64) -> u64 {
         let vm = unsafe { &mut *vm };
-        match vm.set_elem(Value::from_bits(obj), Value::from_bits(key), Value::from_bits(val)) {
+        let obj_val = Value::from_bits(obj);
+        let key_val = Value::from_bits(key);
+        let val_v = Value::from_bits(val);
+        if let Some(oid) = obj_val.as_obj_id() {
+            let (o_kind, o_flags, o_shape, o_extra) = {
+                let o = &vm.heap.objects[oid as usize];
+                (o.kind, o.flags, o.shape, o.extra)
+            };
+            if o_kind == ObjKind::Array
+                && (o_flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META))
+                    == 0
+            {
+                if let Some(idx) = key_val.as_int() {
+                    if idx >= 0 {
+                        let arr = &mut vm.heap.arrays[o_extra as usize];
+                        if (idx as usize) < arr.len() {
+                            arr[idx as usize] = val_v;
+                            return 0;
+                        }
+                    }
+                }
+            } else if o_kind == ObjKind::Plain
+                && (o_flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_HAS_OWN_META)) == 0
+            {
+                if let Some(sid) = key_val.as_str_id() {
+                    let idx = ((o_shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let gc_gen = vm.heap.total_gc_runs as u32;
+                    let e = vm.reflect_slot_cache[idx];
+                    let slot_opt = if e.0 == o_shape && e.1 == sid && e.2 == gc_gen {
+                        Some(e.3)
+                    } else {
+                        let atom = vm.str_id_to_atom(sid);
+                        let found = vm.heap.shapes.get(o_shape).lookup(atom);
+                        if let Some(slot) = found {
+                            vm.reflect_slot_cache[idx] = (o_shape, sid, gc_gen, slot);
+                        }
+                        found
+                    };
+                    if let Some(slot) = slot_opt {
+                        if (slot as usize) < INLINE_SLOTS {
+                            vm.heap.objects[oid as usize].inline_slots[slot as usize] = val_v;
+                            if (o_flags & FLAG_IS_PROTO) != 0 {
+                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            }
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        match vm.set_elem(obj_val, key_val, val_v) {
             Ok(()) => {
                 vm.sync_jit_ptrs();
                 0
@@ -7652,11 +9834,17 @@ pub mod jit_helpers {
     pub extern "C" fn jit_get_length(vm: *mut Vm, obj: u64) -> u64 {
         let vm = unsafe { &mut *vm };
         let v = Value::from_bits(obj);
+        if let Some(oid) = v.as_obj_id() {
+            let o = &vm.heap.objects[oid as usize];
+            if o.kind == ObjKind::Array {
+                return vm.heap.array_len_value(o.extra as usize).bits();
+            }
+        } else if let Some(sid) = v.as_str_id() {
+            return Value::from_int(vm.heap.str_ref(sid).encode_utf16().count() as i32).bits();
+        }
         let res = if let Some(oid) = v.as_obj_id() {
             let o = vm.heap.objects[oid as usize];
-            if o.kind == ObjKind::Array {
-                Ok(vm.heap.array_len_value(o.extra as usize))
-            } else if let Some(acc) = vm.find_accessor(oid, atoms::LENGTH) {
+            if let Some(acc) = vm.find_accessor(oid, atoms::LENGTH) {
                 if let Some(getter) = acc.getter {
                     vm.call_value(getter, v, &[])
                 } else {
@@ -7670,8 +9858,6 @@ pub mod jit_helpers {
             } else {
                 Ok(Value::UNDEFINED)
             }
-        } else if let Some(sid) = v.as_str_id() {
-            Ok(Value::from_int(vm.heap.str_ref(sid).encode_utf16().count() as i32))
         } else {
             vm.get_prim_prop(v, atoms::LENGTH)
         };
@@ -7684,7 +9870,16 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_load_const(vm: *mut Vm, chunk_idx: u32, const_idx: u32) -> u64 {
         let vm = unsafe { &mut *vm };
-        let val = vm.load_const_val(chunk_idx as usize, const_idx as usize);
+        let ci = chunk_idx as usize;
+        let idx = const_idx as usize;
+        if let Some(chunk_cache) = vm.const_cache.get(ci) {
+            if let Some(&v) = chunk_cache.get(idx) {
+                if v != Value::EMPTY {
+                    return v.bits();
+                }
+            }
+        }
+        let val = vm.load_const_val_slow(ci, idx);
         vm.sync_jit_ptrs();
         val.bits()
     }
@@ -7780,20 +9975,18 @@ pub mod jit_helpers {
     pub extern "C" fn jit_concat_str(vm: *mut Vm, vals_ptr: *const u64, count: u32) -> u64 {
         let vm = unsafe { &mut *vm };
         let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count as usize) };
-        let mut out = String::new();
-        for &v in slice {
-            out.push_str(&vm.val_to_rust_string(v));
+        match vm.concat_values_slice(slice) {
+            Ok(v) => v.bits(),
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
         }
-        let sid = vm.heap.alloc_string(out);
-        vm.sync_jit_ptrs();
-        Value::from_str_id(sid).bits()
     }
 
     pub extern "C" fn jit_typeof(vm: *mut Vm, val: u64) -> u64 {
         let vm = unsafe { &mut *vm };
-        let v = vm.js_typeof(Value::from_bits(val));
-        vm.sync_jit_ptrs();
-        v.bits()
+        vm.js_typeof(Value::from_bits(val)).bits()
     }
 
     pub extern "C" fn jit_create_closure(vm: *mut Vm, target_chunk: u32) -> u64 {
@@ -7854,14 +10047,106 @@ pub mod jit_helpers {
         site: u64,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
-        let (chunk_idx, op_pc) = unpack_site(site);
-        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        let callee_v = Value::from_bits(callee);
+        let this_v = Value::from_bits(this_val);
         let args = if argc == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
         };
-        let res = vm.call_value(Value::from_bits(callee), Value::from_bits(this_val), args);
+        let (chunk_idx, op_pc) = unpack_site(site);
+        let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
+        if let Some(oid) = callee_v.as_obj_id() {
+            if oid == vm.orig_reflect_get_oid {
+                let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let recv = if args.len() < 3 { target } else { args[2] };
+                let r = crate::proxy_reflect::reflect_get_fast(vm, target, key, recv);
+                leave_jit_logical_site(vm, saved);
+                return match r {
+                    Ok((v, true)) => v.bits(),
+                    Ok((v, false)) => {
+                        vm.sync_jit_ptrs();
+                        v.bits()
+                    }
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+            if oid == vm.orig_reflect_set_oid {
+                let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                let recv = if args.len() < 4 { target } else { args[3] };
+                let r = crate::proxy_reflect::reflect_set_fast(vm, target, key, val, recv);
+                leave_jit_logical_site(vm, saved);
+                return match r {
+                    Ok((v, true)) => v.bits(),
+                    Ok((v, false)) => {
+                        vm.sync_jit_ptrs();
+                        v.bits()
+                    }
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+            if oid == vm.orig_weak_map_get_oid {
+                let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let r = crate::proxy_reflect::weak_map_get_fast(vm, this_v, k);
+                leave_jit_logical_site(vm, saved);
+                return match r {
+                    Ok(v) => v.bits(),
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+            if oid == vm.orig_weak_map_set_oid {
+                let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let r = crate::proxy_reflect::weak_map_set_fast(vm, this_v, k, v);
+                leave_jit_logical_site(vm, saved);
+                return match r {
+                    Ok(out) => out.bits(),
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+            let (kind, extra) = {
+                let obj = &vm.heap.objects[oid as usize];
+                (obj.kind, obj.extra)
+            };
+            let res = match kind {
+                ObjKind::Closure => vm.call_closure_fast(oid, this_v, args),
+                ObjKind::NativeFn => {
+                    let func = vm.heap.native_fns[extra as usize].func;
+                    vm.native_depth += 1;
+                    let out = func(vm, this_v, args);
+                    vm.native_depth -= 1;
+                    out
+                }
+                _ => vm.call_value(callee_v, this_v, args),
+            };
+            leave_jit_logical_site(vm, saved);
+            return match res {
+                Ok(v) => {
+                    vm.sync_jit_ptrs();
+                    v.bits()
+                }
+                Err(e) => {
+                    vm.sync_jit_ptrs();
+                    fail(vm, e)
+                }
+            };
+        }
+        let res = vm.call_value(callee_v, this_v, args);
         leave_jit_logical_site(vm, saved);
         match res {
             Ok(v) => {
@@ -7940,9 +10225,28 @@ pub mod jit_helpers {
         site: u64,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
+        let obj_val = Value::from_bits(obj);
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
-        let res = vm.get_prop_ic(Value::from_bits(obj), chunk_idx as usize, ic_idx as usize);
+        if let Some(oid) = obj_val.as_obj_id() {
+            if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+                let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+                let key_val = vm.atom_to_str_val(atom);
+                let res = crate::proxy_reflect::proxy_get_normalized(vm, oid, key_val, obj_val);
+                leave_jit_logical_site(vm, saved);
+                return match res {
+                    Ok(v) => {
+                        vm.sync_jit_ptrs();
+                        v.bits()
+                    }
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+        }
+        let res = vm.get_prop_ic(obj_val, chunk_idx as usize, ic_idx as usize);
         leave_jit_logical_site(vm, saved);
         match res {
             Ok(v) => {
@@ -7964,14 +10268,30 @@ pub mod jit_helpers {
         site: u64,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
+        let obj_val = Value::from_bits(obj);
+        let val_v = Value::from_bits(val);
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
-        let res = vm.set_prop_ic(
-            Value::from_bits(obj),
-            Value::from_bits(val),
-            chunk_idx as usize,
-            ic_idx as usize,
-        );
+        if let Some(oid) = obj_val.as_obj_id() {
+            if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+                let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+                let key_val = vm.atom_to_str_val(atom);
+                let res =
+                    crate::proxy_reflect::proxy_set_normalized(vm, oid, key_val, val_v, obj_val);
+                leave_jit_logical_site(vm, saved);
+                return match res {
+                    Ok(_) => {
+                        vm.sync_jit_ptrs();
+                        0
+                    }
+                    Err(e) => {
+                        vm.sync_jit_ptrs();
+                        fail(vm, e)
+                    }
+                };
+            }
+        }
+        let res = vm.set_prop_ic(obj_val, val_v, chunk_idx as usize, ic_idx as usize);
         leave_jit_logical_site(vm, saved);
         match res {
             Ok(()) => {
@@ -7987,6 +10307,27 @@ pub mod jit_helpers {
 }
 
 // ---------- Stack-allocated key formatters & VM native helpers ----------
+
+#[inline]
+fn format_i32_stack(n: i32, buf: &mut [u8; 16]) -> &str {
+    if n == 0 {
+        buf[0] = b'0';
+        return unsafe { std::str::from_utf8_unchecked(&buf[..1]) };
+    }
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut pos = buf.len();
+    while u > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
+}
 
 #[inline]
 fn format_u32_stack(mut n: u32, buf: &mut [u8; 16]) -> &str {
@@ -8048,7 +10389,40 @@ fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     if dec {
         vm.native_depth -= 1;
     }
-    let out = vm.resume_generator(this, GenResume::Next(arg), false);
+    let out = if arg.is_undefined() {
+        if let Some(gen_oid) = this.as_obj_id() {
+            let obj = vm.heap.objects[gen_oid as usize];
+            if obj.kind == ObjKind::Generator && obj.extra != NO_EXTRA {
+                let gid = obj.extra as usize;
+                let (is_async, is_simple, g_state, g_chunk) = {
+                    let g = &vm.heap.generators[gid];
+                    (g.is_async, g.is_simple, g.state, g.chunk_idx as usize)
+                };
+                if !is_async
+                    && is_simple
+                    && matches!(
+                        g_state,
+                        GeneratorState::SuspendedYield | GeneratorState::SuspendedStart
+                    )
+                    && vm.is_chunk_fast_gen(g_chunk)
+                {
+                    vm.step_simple_gen_chain(gen_oid, gid).map(|step| match step {
+                        GenStepOut::YieldVal(v) => vm.make_iter_result(v, false),
+                        GenStepOut::YieldObj(obj_res) => obj_res,
+                        GenStepOut::Done(v) => vm.make_iter_result(v, true),
+                    })
+                } else {
+                    vm.resume_generator(this, GenResume::Next(arg), false)
+                }
+            } else {
+                vm.resume_generator(this, GenResume::Next(arg), false)
+            }
+        } else {
+            vm.resume_generator(this, GenResume::Next(arg), false)
+        }
+    } else {
+        vm.resume_generator(this, GenResume::Next(arg), false)
+    };
     if dec {
         vm.native_depth += 1;
     }
