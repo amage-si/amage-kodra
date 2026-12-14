@@ -138,7 +138,7 @@ impl<'a> Stripper<'a> {
         self.depth += 1;
         if self.depth > MAX_NESTING_DEPTH {
             return Err(TsError::new(
-                "KODRA_E2003",
+                "KODRA_E2001",
                 "Maximum TypeScript nesting depth exceeded",
                 self.cur.span,
             ));

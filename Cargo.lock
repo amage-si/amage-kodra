@@ -694,10 +694,13 @@ version = "0.1.0"
 dependencies = [
  "kodra-ast",
  "kodra-bytecode",
+ "kodra-diag",
  "kodra-jit",
  "kodra-lexer",
  "kodra-parser",
+ "kodra-ts",
  "kodra-vm",
+ "kodra-wasm-aot",
 ]
 
 [[package]]
@@ -750,6 +753,15 @@ dependencies = [
  "kodra-vm",
  "rayon",
  "rustc-hash",
+]
+
+[[package]]
+name = "kodra-ts"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-parser",
+ "kodra-vm",
 ]
 
 [[package]]

@@ -1,11 +1,17 @@
-//! `kodra check` — Fast parallel syntax, module resolution, and bytecode validation (no execution).
+//! `kodra check` — Fast parallel syntax, real ES module graph/export validation
+//! (`kodra_vm::modules::check_module_graph`), and bytecode compilation without execution.
 
 use crate::args::{CheckOpts, EXIT_CLI_ERROR, EXIT_CODE_ERROR, EXIT_OK};
-use crate::diag_bridge::CliDiag;
-use crate::json::JsonWriter;
-use crate::loader::{is_module_path, source_looks_like_esm, CliModuleLoader};
-use kodra_ast::{Interner, StmtKind};
-use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
+use crate::cmd_run::{configure_cli_loader, make_vm};
+use crate::diag_bridge::{
+    diag_from_compile_error, diag_from_parse_error, diag_io_error, render_human,
+    source_kind_for_path,
+};
+use crate::loader::{build_loaded_module, is_module_path, source_looks_like_esm};
+use kodra_ast::Interner;
+use kodra_diag::json::{write_diagnostic_json, JsonWriter, SCHEMA_VERSION};
+use kodra_diag::{Diagnostic, Phase, Severity, SourceSpan, SourceTable};
+use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -25,38 +31,53 @@ const IGNORED_DIRS: &[&str] = &[
     ".cache",
 ];
 
+struct FileCheckOutput {
+    diags: Vec<Diagnostic>,
+    sources: SourceTable,
+}
+
 pub fn cmd_check(opts: CheckOpts) -> i32 {
     let started = Instant::now();
 
     if opts.from_stdin {
         let mut src = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut src) {
-            let diag = CliDiag::simple("KODRA_E7001", "IoError", "cli", format!("Failed reading stdin: {e}"));
-            return emit_check_report(&opts, 0, vec![diag], started, EXIT_CLI_ERROR);
+            let out = FileCheckOutput {
+                diags: vec![diag_io_error(format!("Failed reading stdin: {e}"))],
+                sources: SourceTable::new(),
+            };
+            return emit_check_report(&opts, 0, vec![out], started, EXIT_CLI_ERROR);
         }
         let vname = opts
             .stdin_filename
             .clone()
             .unwrap_or_else(|| if opts.force_ts { "<stdin>.ts" } else { "<stdin>.js" }.to_owned());
-        let diags = check_source(&vname, &src, opts.force_ts, opts.force_module, opts.stdin_filename.as_deref());
-        let code = if diags.is_empty() { EXIT_OK } else { EXIT_CODE_ERROR };
-        return emit_check_report(&opts, 1, diags, started, code);
+        let out = check_source(
+            &vname,
+            &src,
+            opts.force_ts,
+            opts.force_module,
+            opts.stdin_filename.as_deref(),
+        );
+        let code = if out.diags.is_empty() {
+            EXIT_OK
+        } else {
+            EXIT_CODE_ERROR
+        };
+        return emit_check_report(&opts, 1, vec![out], started, code);
     }
 
-    // Discover all files deterministically (sorted, skipping ignored dirs, symlink-cycle safe)
     let mut files: Vec<PathBuf> = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut io_diags: Vec<CliDiag> = Vec::new();
+    let mut io_outs: Vec<FileCheckOutput> = Vec::new();
 
     for p in &opts.paths {
         let path = PathBuf::from(p);
         if !path.exists() {
-            io_diags.push(CliDiag::simple(
-                "KODRA_E7001",
-                "IoError",
-                "cli",
-                format!("Path not found: '{p}'"),
-            ));
+            io_outs.push(FileCheckOutput {
+                diags: vec![diag_io_error(format!("Path not found: '{p}'"))],
+                sources: SourceTable::new(),
+            });
             continue;
         }
         if path.is_file() {
@@ -68,15 +89,14 @@ pub fn cmd_check(opts: CheckOpts) -> i32 {
     files.sort();
     files.dedup();
 
-    if !io_diags.is_empty() && files.is_empty() {
-        return emit_check_report(&opts, 0, io_diags, started, EXIT_CLI_ERROR);
+    if !io_outs.is_empty() && files.is_empty() {
+        return emit_check_report(&opts, 0, io_outs, started, EXIT_CLI_ERROR);
     }
 
-    // Parallel check across `opts.jobs` worker threads (independent Interner per worker!)
     let num_files = files.len();
     let next_idx = AtomicUsize::new(0);
-    let err_count = AtomicUsize::new(io_diags.len());
-    let results: Mutex<Vec<(usize, Vec<CliDiag>)>> = Mutex::new(Vec::with_capacity(num_files));
+    let err_count = AtomicUsize::new(io_outs.len());
+    let results: Mutex<Vec<(usize, FileCheckOutput)>> = Mutex::new(Vec::with_capacity(num_files));
     let jobs = opts.jobs.min(num_files.max(1));
 
     std::thread::scope(|s| {
@@ -91,7 +111,7 @@ pub fn cmd_check(opts: CheckOpts) -> i32 {
                 }
                 let path = &files[idx];
                 let path_str = path.to_string_lossy().into_owned();
-                let diags = match fs::read_to_string(path) {
+                let out = match fs::read_to_string(path) {
                     Ok(src) => check_source(
                         &path_str,
                         &src,
@@ -99,38 +119,37 @@ pub fn cmd_check(opts: CheckOpts) -> i32 {
                         opts.force_module,
                         Some(&path_str),
                     ),
-                    Err(e) => vec![CliDiag::simple(
-                        "KODRA_E7001",
-                        "IoError",
-                        "cli",
-                        format!("Cannot read '{path_str}': {e}"),
-                    )],
+                    Err(e) => FileCheckOutput {
+                        diags: vec![diag_io_error(format!("Cannot read '{path_str}': {e}"))],
+                        sources: SourceTable::new(),
+                    },
                 };
-                if !diags.is_empty() {
-                    err_count.fetch_add(diags.len(), Ordering::Relaxed);
-                    results.lock().unwrap().push((idx, diags));
+                if !out.diags.is_empty() {
+                    err_count.fetch_add(out.diags.len(), Ordering::Relaxed);
+                    results.lock().unwrap().push((idx, out));
                 }
             });
         }
     });
 
-    // Reassemble diagnostics in deterministic file order
     let mut grouped = results.into_inner().unwrap();
     grouped.sort_by_key(|(idx, _)| *idx);
-    let mut all_diags = io_diags;
-    for (_, ds) in grouped {
-        all_diags.extend(ds);
-    }
-    if opts.max_errors > 0 && all_diags.len() > opts.max_errors {
-        all_diags.truncate(opts.max_errors);
+    let mut all_outs = io_outs;
+    for (_, o) in grouped {
+        all_outs.push(o);
     }
 
-    let exit_code = if all_diags.is_empty() {
+    let total_errors: usize = all_outs
+        .iter()
+        .flat_map(|o| o.diags.iter())
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let exit_code = if total_errors == 0 {
         EXIT_OK
     } else {
         EXIT_CODE_ERROR
     };
-    emit_check_report(&opts, num_files, all_diags, started, exit_code)
+    emit_check_report(&opts, num_files, all_outs, started, exit_code)
 }
 
 fn check_source(
@@ -139,107 +158,110 @@ fn check_source(
     force_ts: bool,
     force_module: bool,
     resolve_from: Option<&str>,
-) -> Vec<CliDiag> {
+) -> FileCheckOutput {
     if is_dts_path(display_name) {
-        return Vec::new(); // Skip ambient .d.ts files during directory checks
+        return FileCheckOutput {
+            diags: Vec::new(),
+            sources: SourceTable::new(),
+        };
     }
+
     let is_ts = force_ts || is_ts_path(display_name);
-    let exec_src = if is_ts {
-        match strip_typescript_with_options(
-            raw_src,
-            &StripOptions {
-                filename: Some(display_name.to_owned()),
-            },
-        ) {
-            Ok(out) => out.code,
-            Err(e) => return vec![CliDiag::from_ts_error(&e, display_name, raw_src)],
+    let loaded = match build_loaded_module(display_name, raw_src.to_owned(), force_ts) {
+        Ok(l) => l,
+        Err(err) => {
+            let mut sources = SourceTable::new();
+            let sid = sources.register(
+                display_name,
+                raw_src,
+                source_kind_for_path(display_name, true, force_module),
+                None,
+            );
+            let mut diag = Diagnostic::error(
+                "TypeScriptError",
+                Phase::TypeScript,
+                err.code,
+                err.message,
+            );
+            if let Some(sp) = err.span {
+                diag = diag.with_primary(SourceSpan::new(sid, sp), "");
+            }
+            if let Some(h) = err.hint {
+                diag = diag.with_hint(h);
+            }
+            return FileCheckOutput {
+                diags: vec![diag],
+                sources,
+            };
         }
-    } else {
-        raw_src.to_owned()
     };
 
     let is_mod = force_module
         || is_module_path(display_name)
-        || (is_ts && source_looks_like_esm(&exec_src))
-        || source_looks_like_esm(&exec_src);
+        || source_looks_like_esm(loaded.executable_str());
 
-    let mut interner = Interner::new();
-    let ast = if is_mod {
-        kodra_parser::parse_module(&exec_src, &mut interner)
-    } else {
-        kodra_parser::parse(&exec_src, &mut interner)
-    };
-    let ast = match ast {
-        Ok(a) => a,
-        Err(e) => {
-            return vec![CliDiag::from_span_error(
-                "KODRA_E1001",
-                "SyntaxError",
-                "parse",
-                e.message,
-                display_name,
-                raw_src,
-                e.span.start,
-                e.span.end,
-            )];
-        }
-    };
-
-    let mut diags = Vec::new();
-
-    // Check bytecode compilation
-    if let Err(e) = kodra_bytecode::compile(&ast, &mut interner) {
-        diags.push(CliDiag::from_span_error(
-            "KODRA_E5001",
-            "CompileError",
-            "compile",
-            e.message,
-            display_name,
-            raw_src,
-            e.span.start,
-            e.span.end,
-        ));
-    }
-
-    // Check static ES module import/re-export resolution
     if is_mod {
-        let base_dir = resolve_from
-            .and_then(|p| Path::new(p).parent())
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let loader = CliModuleLoader::new(base_dir, force_ts);
-        for stmt in &ast.body {
-            let spec_and_span = match &stmt.kind {
-                StmtKind::Import(decl) => Some((decl.source.as_ref(), decl.span)),
-                StmtKind::ExportNamed(decl) => decl.source.as_deref().map(|s| (s, decl.span)),
-                StmtKind::ExportAll(decl) => Some((decl.source.as_ref(), decl.span)),
-                _ => None,
-            };
-            if let Some((spec, span)) = spec_and_span {
-                if let Err(msg) = loader.resolve_path(spec, resolve_from) {
-                    diags.push(CliDiag::from_span_error(
-                        "KODRA_E4001",
-                        "ModuleResolutionError",
-                        "module",
-                        msg,
-                        display_name,
-                        raw_src,
-                        span.start,
-                        span.end,
-                    ));
-                }
+        // Real module graph check via Pilar 1's shared module preparation pipeline
+        // (`resolve -> load -> transform -> parse -> link -> lower -> compile`, ZERO execution)!
+        let mut vm = make_vm(false, false);
+        configure_cli_loader(&mut vm, resolve_from, force_ts);
+        let entry_id = resolve_from
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_name.to_owned());
+
+        match kodra_vm::modules::check_module_graph(&mut vm, &entry_id, Some(loaded)) {
+            Ok(_) => {
+                return FileCheckOutput {
+                    diags: Vec::new(),
+                    sources: vm.sources,
+                };
+            }
+            Err(e) => {
+                let diag = vm.runtime_error_to_diagnostic(&e);
+                return FileCheckOutput {
+                    diags: vec![diag],
+                    sources: vm.sources,
+                };
             }
         }
     }
 
-    diags
+    // Script check: parse + compile with independent Interner
+    let mut sources = SourceTable::new();
+    let sid = sources.register(
+        display_name,
+        &loaded.original_source,
+        source_kind_for_path(display_name, is_ts, false),
+        loaded.offset_map(),
+    );
+    let mut interner = Interner::new();
+    let ast = match kodra_parser::parse(loaded.executable_str(), &mut interner) {
+        Ok(a) => a,
+        Err(e) => {
+            return FileCheckOutput {
+                diags: vec![diag_from_parse_error(&e, sid)],
+                sources,
+            };
+        }
+    };
+    if let Err(e) = kodra_bytecode::compile(&ast, &mut interner) {
+        return FileCheckOutput {
+            diags: vec![diag_from_compile_error(&e, sid)],
+            sources,
+        };
+    }
+
+    FileCheckOutput {
+        diags: Vec::new(),
+        sources,
+    }
 }
 
 fn collect_check_files(dir: &Path, visited: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
     let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     if !visited.insert(canon) {
-        return; // Symlink cycle guard!
+        return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -272,43 +294,72 @@ fn is_checkable_file(name: &str) -> bool {
 fn emit_check_report(
     opts: &CheckOpts,
     files_checked: usize,
-    diags: Vec<CliDiag>,
+    outputs: Vec<FileCheckOutput>,
     started: Instant,
     exit_code: i32,
 ) -> i32 {
     let elapsed_us = started.elapsed().as_micros() as u64;
-    let errors = diags.iter().filter(|d| d.severity == "error").count();
-    let warnings = diags.iter().filter(|d| d.severity == "warning").count();
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut shown = 0usize;
+    let max_err = opts.max_errors;
+
+    for out in &outputs {
+        for d in &out.diags {
+            if max_err > 0 && shown >= max_err {
+                break;
+            }
+            match d.severity {
+                Severity::Error => errors += 1,
+                Severity::Warning => warnings += 1,
+                Severity::Note => {}
+            }
+            shown += 1;
+        }
+    }
 
     if opts.json {
         let mut w = JsonWriter::new();
-        w.begin_object();
-        w.kv_u64("schema_version", 1);
-        w.kv_str("command", "check");
-        w.kv_bool("ok", exit_code == EXIT_OK);
-        w.kv_i64("exit_code", exit_code as i64);
-        w.key("checks");
-        w.begin_object();
-        w.kv_bool("syntax", true);
-        w.kv_bool("module_resolution", true);
-        w.kv_bool("bytecode", true);
-        w.kv_bool("type_checking", false);
-        w.end_object();
-        w.kv_u64("files_checked", files_checked as u64);
-        w.kv_u64("errors", errors as u64);
-        w.kv_u64("warnings", warnings as u64);
-        w.key("diagnostics");
-        w.begin_array();
-        for d in &diags {
-            d.write_json(&mut w);
-        }
-        w.end_array();
-        w.kv_u64("duration_us", elapsed_us);
-        w.end_object();
-        println!("{}", w.into_string());
+        w.begin_obj();
+        w.key_u32("schema_version", SCHEMA_VERSION);
+        w.key_str("command", "check");
+        w.key_bool("ok", exit_code == EXIT_OK);
+        w.key_i64("exit_code", exit_code as i64);
+        w.key_obj("checks", |w| {
+            w.key_bool("syntax", true);
+            w.key_bool("module_resolution", true);
+            w.key_bool("module_linking", true);
+            w.key_bool("bytecode", true);
+            w.key_bool("type_checking", false);
+        });
+        w.key_usize("files_checked", files_checked);
+        w.key_usize("errors", errors);
+        w.key_usize("warnings", warnings);
+        w.key_arr("diagnostics", |w| {
+            let mut count = 0usize;
+            for out in &outputs {
+                for d in &out.diags {
+                    if max_err > 0 && count >= max_err {
+                        break;
+                    }
+                    write_diagnostic_json(w, d, &out.sources);
+                    count += 1;
+                }
+            }
+        });
+        w.key_u64("duration_us", elapsed_us);
+        w.end_obj();
+        println!("{}", w.finish());
     } else {
-        for d in &diags {
-            eprint!("{}", d.render_human(opts.color));
+        let mut count = 0usize;
+        for out in &outputs {
+            for d in &out.diags {
+                if max_err > 0 && count >= max_err {
+                    break;
+                }
+                eprint!("{}", render_human(d, &out.sources, opts.color));
+                count += 1;
+            }
         }
         if !opts.quiet {
             let ms = elapsed_us as f64 / 1000.0;
@@ -319,7 +370,7 @@ fn emit_check_report(
             };
             if errors == 0 {
                 println!(
-                    "{green}check ok{reset}: {files_checked} file(s) checked in {ms:.2} ms (syntax + modules + bytecode; type-checking: off)"
+                    "{green}check ok{reset}: {files_checked} file(s) checked in {ms:.2} ms (syntax + module graph/exports + bytecode; type-checking: off)"
                 );
             } else {
                 eprintln!(

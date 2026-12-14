@@ -1,4 +1,5 @@
-//! Deterministic filesystem ES module loader with native TypeScript stripping.
+//! Deterministic filesystem ES module loader with native TypeScript stripping
+//! and full Pilar 1 `LoadedModule` / `ModuleLoadError` integration.
 //!
 //! Resolution precedence (deterministic, zero silent ambiguity):
 //! 1. Exact path if it exists as a regular file (NEVER falls back if the exact file exists).
@@ -6,12 +7,15 @@
 //!    - `.js` -> try `.ts`, `.mts` (TypeScript NodeNext ESM convention)
 //!    - `.mjs` -> try `.mts`, `.ts`
 //!    - `.cjs` -> try `.cts`, `.ts`
-//!    - Extensionless -> try `.ts`, `.mts`, `.js`, `.mjs`, then `/index.{ts,mts,js,mjs}`
+//!    - Extensionless -> try `.ts`, `.mts`, `.js`, `.mjs`, then directory `/index.{ts,mts,js,mjs}`
 //! 3. Canonicalize symlinks so identical target files always share one module instance.
-//! 4. Pure `.js`/`.mjs` files bypass `kodra-ts` completely (ZERO overhead!).
+//! 4. Pure `.js`/`.mjs` files return `LoadedModule::js` directly (ZERO TS cost, ZERO copy!).
 
+use crate::diag_bridge::ts_offset_map;
+use kodra_ast::Span;
+use kodra_diag::codes;
 use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
-use kodra_vm::ModuleLoader;
+use kodra_vm::{LoadedModule, ModuleLoadError, ModuleLoader};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -96,37 +100,92 @@ impl CliModuleLoader {
     }
 }
 
+/// Build a `LoadedModule` from raw source text (performing TS strip/lower when applicable,
+/// preserving the original `.ts` text for diagnostic snippets and exact `OffsetMap`).
+pub fn build_loaded_module(
+    filename: &str,
+    raw: String,
+    force_ts: bool,
+) -> Result<LoadedModule, ModuleLoadError> {
+    if is_dts_path(filename) {
+        return Err(ModuleLoadError::typescript(
+            format!("Cannot execute TypeScript declaration file '{filename}'"),
+            codes::E2003_TS_DTS_EXECUTION,
+            filename.to_owned(),
+            raw,
+            Span::new(0, 0),
+            Some("`.d.ts` files contain only type declarations and cannot be executed.".to_owned()),
+        ));
+    }
+    if is_tsx_path(filename) {
+        return Err(ModuleLoadError::typescript(
+            format!("JSX/TSX file '{filename}' is not supported by kodra-ts"),
+            codes::E2002_TS_UNSUPPORTED,
+            filename.to_owned(),
+            raw,
+            Span::new(0, 0),
+            Some("Use plain `.ts` or `.mts` files without JSX syntax.".to_owned()),
+        ));
+    }
+    if force_ts || is_ts_path(filename) {
+        match strip_typescript_with_options(
+            &raw,
+            &StripOptions {
+                filename: Some(filename.to_owned()),
+            },
+        ) {
+            Ok(out) => {
+                if let Some(map) = ts_offset_map(&out.offset_segments) {
+                    Ok(LoadedModule::lowered(raw, out.code, map))
+                } else {
+                    Ok(LoadedModule::erased(raw, out.code))
+                }
+            }
+            Err(e) => Err(ModuleLoadError::typescript(
+                e.message,
+                e.code,
+                filename.to_owned(),
+                raw,
+                Span::new(e.span.start, e.span.end),
+                e.hint,
+            )),
+        }
+    } else {
+        Ok(LoadedModule::js(raw))
+    }
+}
+
 impl ModuleLoader for CliModuleLoader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
         let p = self.resolve_path(specifier, referrer)?;
         Ok(p.to_string_lossy().into_owned())
     }
 
+    fn resolve_module(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+    ) -> Result<String, ModuleLoadError> {
+        self.resolve(specifier, referrer).map_err(|msg| {
+            let mut err = ModuleLoadError::resolve(msg);
+            if !specifier.starts_with("./") && !specifier.starts_with("../") && !specifier.starts_with('/') {
+                err.hint = Some(
+                    "Bare package specifiers are not resolved automatically; use a relative path like './file.ts'.".to_owned(),
+                );
+            }
+            err
+        })
+    }
+
     fn load(&self, resolved_id: &str) -> Result<String, String> {
-        if is_dts_path(resolved_id) {
-            return Err(format!(
-                "Cannot execute TypeScript declaration file '{resolved_id}'"
-            ));
-        }
-        if is_tsx_path(resolved_id) {
-            return Err(format!(
-                "JSX/TSX file '{resolved_id}' is not supported by kodra-ts"
-            ));
-        }
+        let loaded = self.load_module(resolved_id).map_err(|e| e.message)?;
+        Ok(loaded.executable_str().to_owned())
+    }
+
+    fn load_module(&self, resolved_id: &str) -> Result<LoadedModule, ModuleLoadError> {
         let raw = fs::read_to_string(resolved_id)
-            .map_err(|e| format!("Cannot load module '{resolved_id}': {e}"))?;
-        if self.force_ts || is_ts_path(resolved_id) {
-            let out = strip_typescript_with_options(
-                &raw,
-                &StripOptions {
-                    filename: Some(resolved_id.to_owned()),
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(out.code)
-        } else {
-            Ok(raw)
-        }
+            .map_err(|e| ModuleLoadError::io(format!("Cannot load module '{resolved_id}': {e}")))?;
+        build_loaded_module(resolved_id, raw, self.force_ts)
     }
 }
 
@@ -155,7 +214,7 @@ pub fn is_module_path(path: &str) -> bool {
     lower.ends_with(".mjs") || lower.ends_with(".mts")
 }
 
-/// Heuristic: detect if a `.ts` file uses top-level `import` / `export` so `kodra run foo.ts`
+/// Detect if source text uses top-level `import` / `export` so `kodra run foo.ts`
 /// works seamlessly for both script-style `.ts` and ES-module `.ts` files!
 pub fn source_looks_like_esm(src: &str) -> bool {
     let mut lex = kodra_ts::lexer::Lexer::new(src);
@@ -210,7 +269,6 @@ pub fn source_looks_like_esm(src: &str) -> bool {
                     && bracket_depth == 0
                     && (prev_is_stmt_boundary || tok.line_before) =>
             {
-                // Ignore dynamic `import(...)` and `import.meta`!
                 if let Ok(next) = lex.next_token() {
                     if !matches!(
                         next.kind,

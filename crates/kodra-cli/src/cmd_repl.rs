@@ -1,12 +1,20 @@
-//! `kodra repl` — Interactive multi-line JavaScript / TypeScript REPL.
+//! `kodra repl` — Interactive multi-line JavaScript / TypeScript REPL
+//! powered by Pilar 1's `kodra_parser::classify_input`, `LazyCraneliftJit`,
+//! `format_value_summary`, `stats_snapshot`, `disassemble_program_with_sources`,
+//! and colored `kodra-diag` diagnostics.
 
 use crate::args::{ReplOpts, EXIT_OK, KODRA_VERSION};
 use crate::cmd_run::{configure_cli_loader, make_vm};
-use crate::diag_bridge::{format_vm_stats_human, summarize_value, CliDiag};
+use crate::diag_bridge::{
+    diag_from_compile_error, diag_from_parse_error, diag_from_ts_error, format_vm_stats_human,
+    render_human, ts_offset_map,
+};
 use kodra_ast::Interner;
+use kodra_diag::{SourceKind, SourceTable};
+use kodra_parser::{classify_input, InputCompleteness};
 use kodra_ts::lexer::{Lexer, TokKind};
 use kodra_ts::strip_typescript;
-use kodra_vm::Vm;
+use kodra_vm::{EvalSource, Vm};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Instant;
 
@@ -18,6 +26,7 @@ pub fn cmd_repl(opts: ReplOpts) -> i32 {
 
     let mut vm = make_repl_vm(use_jit, ts_mode);
     let started = Instant::now();
+    let mut turn = 0u64;
 
     if interactive {
         let (cyan, dim, bold, reset) = if color {
@@ -52,9 +61,9 @@ pub fn cmd_repl(opts: ReplOpts) -> i32 {
         }
 
         let Some(line_res) = lines.next() else {
-            // EOF (Ctrl+D)
             if !buf.trim().is_empty() {
-                eval_repl_input(&mut vm, &buf, ts_mode, color);
+                turn += 1;
+                eval_repl_input(&mut vm, &buf, ts_mode, color, turn);
             }
             if interactive {
                 println!();
@@ -65,7 +74,6 @@ pub fn cmd_repl(opts: ReplOpts) -> i32 {
             break;
         };
 
-        // Handle dot-commands when buffer is empty
         if buf.is_empty() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -88,7 +96,8 @@ pub fn cmd_repl(opts: ReplOpts) -> i32 {
             continue;
         }
 
-        eval_repl_input(&mut vm, &buf, ts_mode, color);
+        turn += 1;
+        eval_repl_input(&mut vm, &buf, ts_mode, color, turn);
         buf.clear();
     }
 
@@ -126,8 +135,8 @@ fn handle_dot_command(
                 "REPL Commands:\n  \
                  .help           Show this help message\n  \
                  .stats          Display live VM, GC, and JIT statistics\n  \
-                 .disasm <expr>  Disassemble expression/statement bytecode\n  \
-                 .type <expr>    Inspect runtime value type, tag, and object shape\n  \
+                 .disasm <expr>  Disassemble expression/statement bytecode with spans\n  \
+                 .type <expr>    Inspect runtime value type, class, and object shape\n  \
                  .ts             Toggle TypeScript stripping mode (currently: {})\n  \
                  .reset          Reset VM and JIT state\n  \
                  .exit           Exit the REPL\n\n  \
@@ -136,9 +145,10 @@ fn handle_dot_command(
             );
         }
         ".stats" => {
+            let stats = vm.stats_snapshot();
             println!(
                 "{}",
-                format_vm_stats_human(vm, started.elapsed().as_secs_f64() * 1000.0)
+                format_vm_stats_human(&stats, started.elapsed().as_secs_f64() * 1000.0)
             );
         }
         ".ts" => {
@@ -158,25 +168,42 @@ fn handle_dot_command(
                 eprintln!("Usage: .disasm <expression or statement>");
                 return DotOutcome::Continue;
             }
-            let src = if *ts_mode {
+            let mut sources = SourceTable::new();
+            let (exec_src, offset_map) = if *ts_mode {
                 match strip_typescript(rest) {
-                    Ok(o) => o.code,
+                    Ok(o) => (o.code, ts_offset_map(&o.offset_segments)),
                     Err(e) => {
-                        let d = CliDiag::from_ts_error(&e, "<repl>", rest);
-                        eprint!("{}", d.render_human(color));
+                        let sid = sources.register("<repl>", rest, SourceKind::Repl, None);
+                        let d = diag_from_ts_error(&e, sid);
+                        eprint!("{}", render_human(&d, &sources, color));
                         return DotOutcome::Continue;
                     }
                 }
             } else {
-                rest.to_owned()
+                (rest.to_owned(), None)
             };
+            let sid = sources.register("<repl>", rest, SourceKind::Repl, offset_map);
             let mut interner = Interner::new();
-            match kodra_parser::parse(&src, &mut interner) {
+            match kodra_parser::parse(&exec_src, &mut interner) {
                 Ok(ast) => match kodra_bytecode::compile(&ast, &mut interner) {
-                    Ok(prog) => print!("{}", kodra_bytecode::disassemble_program(&prog, &interner)),
-                    Err(e) => eprintln!("{e}"),
+                    Ok(mut prog) => {
+                        prog.set_source_id(sid);
+                        print!(
+                            "{}",
+                            kodra_bytecode::disassemble_program_with_sources(
+                                &prog, &interner, &sources
+                            )
+                        );
+                    }
+                    Err(e) => {
+                        let d = diag_from_compile_error(&e, sid);
+                        eprint!("{}", render_human(&d, &sources, color));
+                    }
                 },
-                Err(e) => eprintln!("{e}"),
+                Err(e) => {
+                    let d = diag_from_parse_error(&e, sid);
+                    eprint!("{}", render_human(&d, &sources, color));
+                }
             }
         }
         ".type" => {
@@ -184,24 +211,34 @@ fn handle_dot_command(
                 eprintln!("Usage: .type <expression>");
                 return DotOutcome::Continue;
             }
-            let src = if *ts_mode {
+            let (exec_src, offset_map, original) = if *ts_mode {
                 match strip_typescript(rest) {
-                    Ok(o) => o.code,
+                    Ok(o) => (o.code, ts_offset_map(&o.offset_segments), Some(rest)),
                     Err(e) => {
-                        let d = CliDiag::from_ts_error(&e, "<repl>", rest);
-                        eprint!("{}", d.render_human(color));
+                        let sid = vm.sources.register("<repl>", rest, SourceKind::Repl, None);
+                        let d = diag_from_ts_error(&e, sid);
+                        eprint!("{}", render_human(&d, &vm.sources, color));
                         return DotOutcome::Continue;
                     }
                 }
             } else {
-                rest.to_owned()
+                (rest.to_owned(), None, None)
             };
-            match vm.eval(&src) {
+            match vm.eval_with_source(EvalSource {
+                filename: "<repl:.type>",
+                executable: &exec_src,
+                original,
+                kind: SourceKind::Repl,
+                offset_map,
+            }) {
                 Ok(val) => {
-                    let s = summarize_value(vm, val);
-                    println!("{}", s.detail);
+                    let summary = vm.format_value_summary(val);
+                    println!("{} ({})", summary.kind, summary.display);
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => {
+                    let diag = vm.runtime_error_to_diagnostic(&e);
+                    eprint!("{}", render_human(&diag, &vm.sources, color));
+                }
             }
         }
         other => {
@@ -211,135 +248,108 @@ fn handle_dot_command(
     DotOutcome::Continue
 }
 
-fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool) {
-    let stripped = if ts_mode {
+fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64) {
+    let vname = format!("<repl:{turn}>");
+    let (stripped, offset_map, transformed) = if ts_mode {
         match strip_typescript(raw) {
-            Ok(out) => out.code,
+            Ok(out) => (out.code, ts_offset_map(&out.offset_segments), true),
             Err(e) => {
-                let d = CliDiag::from_ts_error(&e, "<repl>", raw);
-                eprint!("{}", d.render_human(color));
+                let sid = vm.sources.register(&vname, raw, SourceKind::Repl, None);
+                let d = diag_from_ts_error(&e, sid);
+                eprint!("{}", render_human(&d, &vm.sources, color));
                 return;
             }
         }
     } else {
-        raw.to_owned()
+        (raw.to_owned(), None, false)
     };
 
     // Rewrite top-level `let`/`const` declarations to `var` so bindings persist cleanly across REPL turns
-    let prepared = rewrite_repl_top_level_decls(&stripped);
+    let (prepared, rewrote_decls) = rewrite_repl_top_level_decls(&stripped);
+    let trimmed = prepared.trim();
 
     // If the input looks like an object literal `{ a: 1 }`, try evaluating as `({ a: 1 })` first
-    let trimmed = prepared.trim();
-    let res = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    let (final_exec, use_original) = if trimmed.starts_with('{') && trimmed.ends_with('}') {
         let wrapped = format!("({trimmed})");
         let mut probe_interner = Interner::new();
         if kodra_parser::parse(&wrapped, &mut probe_interner).is_ok() {
-            vm.eval(&wrapped)
+            (wrapped, false)
         } else {
-            vm.eval(&prepared)
+            (prepared, transformed && !rewrote_decls)
         }
     } else {
-        vm.eval(&prepared)
+        (prepared, transformed && !rewrote_decls)
     };
+
+    let res = vm.eval_with_source(EvalSource {
+        filename: &vname,
+        executable: &final_exec,
+        original: if use_original { Some(raw) } else { None },
+        kind: SourceKind::Repl,
+        offset_map: if use_original { offset_map } else { None },
+    });
 
     match res {
         Ok(val) => {
             let underscore = vm.interner.intern("_");
             vm.set_global(underscore, val);
-            let s = summarize_value(vm, val);
+            let s = vm.format_value_summary(val);
             let (dim, green, cyan, reset) = if color {
                 ("\x1b[2m", "\x1b[32m", "\x1b[36m", "\x1b[0m")
             } else {
                 ("", "", "", "")
             };
-            match s.type_tag {
-                "string" => println!("{green}{}{reset}", s.json_primitive.as_deref().unwrap_or(&s.display)),
+            match s.kind.as_str() {
+                "string" => println!(
+                    "{green}{}{reset}",
+                    s.json_primitive.as_deref().unwrap_or(&s.display)
+                ),
                 "number" | "bigint" | "boolean" => println!("{cyan}{}{reset}", s.display),
                 "undefined" | "null" => println!("{dim}{}{reset}", s.display),
                 _ => println!("{}", s.display),
             }
         }
         Err(e) => {
-            let (red, reset) = if color { ("\x1b[31m", "\x1b[0m") } else { ("", "") };
-            eprintln!("{red}{e}{reset}");
+            let diag = vm.runtime_error_to_diagnostic(&e);
+            eprint!("{}", render_human(&diag, &vm.sources, color));
         }
     }
 }
 
-/// Detect whether REPL input is structurally incomplete (unclosed delimiters, trailing
-/// operator, or incomplete parse at EOF). After merging Pilar 1, this delegates directly
-/// to `kodra_parser::classify_input(src)`.
+/// Parser-accurate multi-line completeness check using Pilar 1's `kodra_parser::classify_input`!
 fn is_input_incomplete(src: &str, ts_mode: bool) -> bool {
-    // First check lexical delimiter balance (respecting strings, templates, comments)
-    let mut lex = Lexer::new(src);
-    let mut parens = 0i32;
-    let mut braces = 0i32;
-    let mut brackets = 0i32;
-    let mut last_kind = TokKind::Eof;
-
-    loop {
-        match lex.next_token() {
-            Ok(tok) => {
-                if tok.kind == TokKind::Eof {
-                    break;
-                }
-                match tok.kind {
-                    TokKind::LParen => parens += 1,
-                    TokKind::RParen => parens -= 1,
-                    TokKind::LBrace => braces += 1,
-                    TokKind::RBrace => braces -= 1,
-                    TokKind::LBracket => brackets += 1,
-                    TokKind::RBracket => brackets -= 1,
-                    TokKind::TemplateHead => {
-                        // Incomplete template literal until closed
-                        braces += 1;
-                    }
-                    _ => {}
-                }
-                last_kind = tok.kind;
-            }
+    let check_src = if ts_mode {
+        match strip_typescript(src) {
+            Ok(out) => out.code,
             Err(e) => {
-                // Unterminated template or block comment -> keep reading lines
-                if e.message.contains("Unterminated template")
-                    || e.message.contains("Unterminated block comment")
+                // If TS stripper stopped at EOF on an unterminated block/template/type, keep reading!
+                if e.span.end as usize >= src.trim_end().len()
+                    || e.message.contains("Unterminated")
                 {
                     return true;
                 }
                 return false;
             }
         }
+    } else {
+        src.to_owned()
+    };
+
+    // Object literal `{ a: 1 }` is complete even though `{` at stmt start parses as block
+    let trimmed = check_src.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let wrapped = format!("({trimmed})");
+        if matches!(classify_input(&wrapped), InputCompleteness::Complete) {
+            return false;
+        }
     }
 
-    if parens > 0 || braces > 0 || brackets > 0 {
-        return true;
-    }
-
-    // Trailing continuation operator (e.g. `1 +`, `const x =`, `x =>`)
-    if matches!(
-        last_kind,
-        TokKind::Assign
-            | TokKind::Arrow
-            | TokKind::Plus
-            | TokKind::Minus
-            | TokKind::Star
-            | TokKind::Slash
-            | TokKind::And
-            | TokKind::Or
-            | TokKind::Nullish
-            | TokKind::Comma
-            | TokKind::Dot
-            | TokKind::Question
-    ) {
-        return true;
-    }
-
-    let _ = ts_mode;
-    false
+    matches!(classify_input(&check_src), InputCompleteness::Incomplete)
 }
 
 /// Rewrite top-level `let` / `const` keywords (at brace/paren/bracket depth 0) to `var`
 /// so REPL bindings persist across evaluations and can be interactively redefined.
-fn rewrite_repl_top_level_decls(src: &str) -> String {
+fn rewrite_repl_top_level_decls(src: &str) -> (String, bool) {
     let mut lex = Lexer::new(src);
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0u32;
@@ -347,7 +357,7 @@ fn rewrite_repl_top_level_decls(src: &str) -> String {
 
     loop {
         let Ok(tok) = lex.next_token() else {
-            return src.to_owned();
+            return (src.to_owned(), false);
         };
         match tok.kind {
             TokKind::Eof => break,
@@ -373,7 +383,7 @@ fn rewrite_repl_top_level_decls(src: &str) -> String {
     }
 
     if edits.is_empty() {
-        return src.to_owned();
+        return (src.to_owned(), false);
     }
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0usize;
@@ -383,5 +393,5 @@ fn rewrite_repl_top_level_decls(src: &str) -> String {
         cursor = e;
     }
     out.push_str(&src[cursor..]);
-    out
+    (out, true)
 }

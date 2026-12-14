@@ -9,8 +9,9 @@ mod json;
 mod loader;
 
 use args::{parse_cli, print_help, print_version, Command, EXIT_CLI_ERROR, EXIT_OK};
-use diag_bridge::CliDiag;
-use json::JsonWriter;
+use diag_bridge::{diag_cli_error, render_human};
+use kodra_diag::json::{write_diagnostic_json, JsonWriter, SCHEMA_VERSION};
+use kodra_diag::SourceTable;
 use std::env;
 use std::process;
 
@@ -37,24 +38,23 @@ fn main() {
             }
         },
         Err(err) => {
-            let diag = CliDiag::simple("KODRA_E7001", "CliError", "cli", err.message)
-                .with_hint(err.hint);
+            let diag = diag_cli_error(err.message, err.hint);
+            let empty_sources = SourceTable::new();
             if err.json {
                 let mut w = JsonWriter::new();
-                w.begin_object();
-                w.kv_u64("schema_version", 1);
-                w.kv_str("command", &err.command);
-                w.kv_bool("ok", false);
-                w.kv_i64("exit_code", EXIT_CLI_ERROR as i64);
-                w.key("diagnostics");
-                w.begin_array();
-                diag.write_json(&mut w);
-                w.end_array();
-                w.end_object();
-                println!("{}", w.into_string());
+                w.begin_obj();
+                w.key_u32("schema_version", SCHEMA_VERSION);
+                w.key_str("command", &err.command);
+                w.key_bool("ok", false);
+                w.key_i64("exit_code", EXIT_CLI_ERROR as i64);
+                w.key_arr("diagnostics", |w| {
+                    write_diagnostic_json(w, &diag, &empty_sources);
+                });
+                w.end_obj();
+                println!("{}", w.finish());
             } else {
                 let color = args::default_color(false, false);
-                eprint!("{}", diag.render_human(color));
+                eprint!("{}", render_human(&diag, &empty_sources, color));
             }
             EXIT_CLI_ERROR
         }

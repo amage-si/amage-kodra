@@ -1,6 +1,6 @@
 //! Zero-dependency CLI argument parser and help/version metadata for `kodra`.
 
-use crate::json::JsonWriter;
+use crate::json::{JsonWriter, SCHEMA_VERSION};
 use std::env;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -1078,20 +1078,19 @@ fn parse_explain(args: &[String]) -> Result<Command, CliArgError> {
 pub fn print_version(json: bool) {
     if json {
         let mut w = JsonWriter::new();
-        w.begin_object();
-        w.kv_u64("schema_version", 1);
-        w.kv_str("command", "version");
-        w.kv_bool("ok", true);
-        w.kv_str("version", KODRA_VERSION);
-        w.kv_str("engine", "amage-kodra");
-        w.key("features");
-        w.begin_array();
-        for feat in ["typescript", "cranelift-jit", "wasm-aot", "esm", "test-runner", "repl"] {
-            w.str_val(feat);
-        }
-        w.end_array();
-        w.end_object();
-        println!("{}", w.into_string());
+        w.begin_obj();
+        w.key_u32("schema_version", SCHEMA_VERSION);
+        w.key_str("command", "version");
+        w.key_bool("ok", true);
+        w.key_str("version", KODRA_VERSION);
+        w.key_str("engine", "amage-kodra");
+        w.key_arr("features", |w| {
+            for feat in ["typescript", "cranelift-jit", "wasm-aot", "esm", "test-runner", "repl", "diagnostics-v1"] {
+                w.str_val(feat);
+            }
+        });
+        w.end_obj();
+        println!("{}", w.finish());
     } else {
         println!("kodra {KODRA_VERSION} (amage-kodra · Cranelift JIT · Native TS · Wasm AOT)");
     }
@@ -1100,32 +1099,31 @@ pub fn print_version(json: bool) {
 pub fn print_help(topic: Option<&str>, json: bool) {
     if json {
         let mut w = JsonWriter::new();
-        w.begin_object();
-        w.kv_u64("schema_version", 1);
-        w.kv_str("command", "help");
-        w.kv_bool("ok", true);
-        w.kv_str("version", KODRA_VERSION);
-        w.kv_opt_str("topic", topic);
-        w.key("commands");
-        w.begin_array();
-        for (name, summary) in [
-            ("run", "Execute a JavaScript or TypeScript file (.js, .mjs, .ts, .mts)"),
-            ("eval", "Evaluate inline JS/TS code or stdin (`-`)"),
-            ("check", "Validate syntax, modules, and bytecode compilation without executing"),
-            ("test", "Run isolated parallel JS/TS test suites with expect/assert"),
-            ("wasm build", "Compile JS/TS functions AOT to WebAssembly (.wasm)"),
-            ("repl", "Start an interactive multi-line JS/TS REPL"),
-            ("disasm", "Disassemble bytecode with source locations"),
-            ("explain", "Show detailed explanation and fix guidance for a KODRA_E* code"),
-        ] {
-            w.begin_object();
-            w.kv_str("name", name);
-            w.kv_str("summary", summary);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
-        println!("{}", w.into_string());
+        w.begin_obj();
+        w.key_u32("schema_version", SCHEMA_VERSION);
+        w.key_str("command", "help");
+        w.key_bool("ok", true);
+        w.key_str("version", KODRA_VERSION);
+        w.key_opt_str("topic", topic);
+        w.key_arr("commands", |w| {
+            for (name, summary) in [
+                ("run", "Execute a JavaScript or TypeScript file (.js, .mjs, .ts, .mts)"),
+                ("eval", "Evaluate inline JS/TS code or stdin (`-`)"),
+                ("check", "Validate syntax, modules, and bytecode compilation without executing"),
+                ("test", "Run isolated parallel JS/TS test suites with expect/assert"),
+                ("wasm build", "Compile JS/TS functions AOT to WebAssembly (.wasm)"),
+                ("repl", "Start an interactive multi-line JS/TS REPL"),
+                ("disasm", "Disassemble bytecode with source locations"),
+                ("explain", "Show detailed explanation and fix guidance for a KODRA_E* code"),
+            ] {
+                w.begin_obj();
+                w.key_str("name", name);
+                w.key_str("summary", summary);
+                w.end_obj();
+            }
+        });
+        w.end_obj();
+        println!("{}", w.finish());
         return;
     }
 

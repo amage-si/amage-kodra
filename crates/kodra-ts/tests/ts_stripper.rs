@@ -533,7 +533,7 @@ fn explicit_errors_for_unsupported_constructs() {
         },
     )
     .unwrap_err();
-    assert_eq!(e6.code, "KODRA_E2002");
+    assert_eq!(e6.code, "KODRA_E2003");
 
     let e7 = strip_typescript_with_options(
         "const el = <div />;",

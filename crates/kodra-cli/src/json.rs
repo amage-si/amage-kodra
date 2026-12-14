@@ -1,190 +1,8 @@
-//! Zero-dependency RFC 8259 JSON writer for strict `--json` agent output.
-//! After merging Pilar 1, this delegates cleanly to `kodra_diag::json::JsonWriter`.
+//! Minimal zero-dependency JSON parser for structured worker IPC lines in `kodra test`,
+//! plus re-export of Pilar 1's canonical `kodra_diag::json::JsonWriter`.
 
-pub struct JsonWriter {
-    buf: String,
-    need_comma: Vec<bool>,
-}
+pub use kodra_diag::json::{JsonWriter, SCHEMA_VERSION};
 
-impl Default for JsonWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl JsonWriter {
-    pub fn new() -> Self {
-        Self {
-            buf: String::with_capacity(256),
-            need_comma: Vec::with_capacity(8),
-        }
-    }
-
-    pub fn into_string(self) -> String {
-        self.buf
-    }
-
-    #[inline]
-    fn before_value(&mut self) {
-        if let Some(last) = self.need_comma.last_mut() {
-            if *last {
-                self.buf.push(',');
-            } else {
-                *last = true;
-            }
-        }
-    }
-
-    pub fn begin_object(&mut self) {
-        self.before_value();
-        self.buf.push('{');
-        self.need_comma.push(false);
-    }
-
-    pub fn end_object(&mut self) {
-        self.need_comma.pop();
-        self.buf.push('}');
-    }
-
-    pub fn begin_array(&mut self) {
-        self.before_value();
-        self.buf.push('[');
-        self.need_comma.push(false);
-    }
-
-    pub fn end_array(&mut self) {
-        self.need_comma.pop();
-        self.buf.push(']');
-    }
-
-    pub fn key(&mut self, name: &str) {
-        if let Some(last) = self.need_comma.last_mut() {
-            if *last {
-                self.buf.push(',');
-            } else {
-                *last = true;
-            }
-        }
-        write_escaped_str(&mut self.buf, name);
-        self.buf.push(':');
-        // Prevent the immediately following value from emitting another comma
-        if let Some(last) = self.need_comma.last_mut() {
-            *last = false;
-        }
-    }
-
-    pub fn null(&mut self) {
-        self.before_value();
-        self.buf.push_str("null");
-    }
-
-    pub fn bool_val(&mut self, v: bool) {
-        self.before_value();
-        self.buf.push_str(if v { "true" } else { "false" });
-    }
-
-    pub fn u64_val(&mut self, v: u64) {
-        self.before_value();
-        use std::fmt::Write;
-        let _ = write!(&mut self.buf, "{v}");
-    }
-
-    pub fn i64_val(&mut self, v: i64) {
-        self.before_value();
-        use std::fmt::Write;
-        let _ = write!(&mut self.buf, "{v}");
-    }
-
-    #[allow(dead_code)]
-    pub fn f64_val(&mut self, v: f64) {
-        self.before_value();
-        if v.is_finite() {
-            use std::fmt::Write;
-            let _ = write!(&mut self.buf, "{v:.3}");
-        } else {
-            self.buf.push_str("null");
-        }
-    }
-
-    pub fn str_val(&mut self, s: &str) {
-        self.before_value();
-        write_escaped_str(&mut self.buf, s);
-    }
-
-    /// Write an already-formatted valid JSON value verbatim.
-    pub fn raw_json(&mut self, raw: &str) {
-        self.before_value();
-        self.buf.push_str(raw);
-    }
-
-    // Convenience keyed helpers
-    pub fn kv_str(&mut self, k: &str, v: &str) {
-        self.key(k);
-        self.str_val(v);
-    }
-
-    pub fn kv_opt_str(&mut self, k: &str, v: Option<&str>) {
-        self.key(k);
-        match v {
-            Some(s) => self.str_val(s),
-            None => self.null(),
-        }
-    }
-
-    pub fn kv_bool(&mut self, k: &str, v: bool) {
-        self.key(k);
-        self.bool_val(v);
-    }
-
-    pub fn kv_u64(&mut self, k: &str, v: u64) {
-        self.key(k);
-        self.u64_val(v);
-    }
-
-    pub fn kv_i64(&mut self, k: &str, v: i64) {
-        self.key(k);
-        self.i64_val(v);
-    }
-
-    #[allow(dead_code)]
-    pub fn kv_f64(&mut self, k: &str, v: f64) {
-        self.key(k);
-        self.f64_val(v);
-    }
-
-    pub fn kv_null(&mut self, k: &str) {
-        self.key(k);
-        self.null();
-    }
-
-    pub fn kv_raw(&mut self, k: &str, raw: &str) {
-        self.key(k);
-        self.raw_json(raw);
-    }
-}
-
-pub fn write_escaped_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// Minimal zero-dependency JSON parser for structured worker IPC lines in `kodra test`.
 #[derive(Debug, Clone)]
 pub enum JsonVal {
     Null,
@@ -334,13 +152,16 @@ impl<'a> MiniJsonParser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        let hex =
+                            std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
                         self.pos += 4;
                         let code = u32::from_str_radix(hex, 16).ok()?;
                         if (0xD800..=0xDBFF).contains(&code)
                             && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
                         {
-                            let hex2 = std::str::from_utf8(self.bytes.get(self.pos + 2..self.pos + 6)?).ok()?;
+                            let hex2 =
+                                std::str::from_utf8(self.bytes.get(self.pos + 2..self.pos + 6)?)
+                                    .ok()?;
                             let low = u32::from_str_radix(hex2, 16).ok()?;
                             if (0xDC00..=0xDFFF).contains(&low) {
                                 self.pos += 6;
@@ -395,7 +216,7 @@ impl<'a> MiniJsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Option<JsonVal> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -417,7 +238,7 @@ impl<'a> MiniJsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Option<JsonVal> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {

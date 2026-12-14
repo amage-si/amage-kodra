@@ -70,7 +70,7 @@ pub fn strip_typescript_with_options(
     if let Some(ref name) = opts.filename {
         if is_dts_path(name) {
             return Err(TsError::new(
-                "KODRA_E2002",
+                "KODRA_E2003",
                 format!("Cannot execute TypeScript declaration file '{name}'"),
                 TsSpan::new(0, 0),
             )

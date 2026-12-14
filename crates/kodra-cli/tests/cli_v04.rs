@@ -69,7 +69,7 @@ fn version_help_explain_and_strict_json_cli_errors() {
 
     let exp = run_kodra(&["explain", "KODRA_E2002", "--json"]);
     assert_eq!(exp.status.code(), Some(0));
-    assert!(stdout_str(&exp).contains("\"Unsupported TypeScript Construct\""));
+    assert!(stdout_str(&exp).contains("\"Unsupported TypeScript construct\""));
 
     // Invalid CLI flag with --json MUST emit valid JSON on stdout and exit 2!
     let bad = run_kodra(&["run", "--bogus-flag", "--json"]);
@@ -450,7 +450,7 @@ typeof x
     let s = stdout_str(&out);
     assert!(s.contains("42"), "expected 42 in:\n{s}");
     assert!(s.contains("50"), "expected _ + 8 == 50 in:\n{s}");
-    assert!(s.contains("number (i32"), "expected .type output in:\n{s}");
+    assert!(s.contains("number (42)"), "expected .type output in:\n{s}");
     assert!(s.contains("[kodra stats]"), "expected .stats output in:\n{s}");
     assert!(s.contains("VM and JIT state reset"), "expected .reset in:\n{s}");
     assert!(s.contains("\"undefined\""), "expected x undefined after .reset in:\n{s}");
@@ -467,6 +467,149 @@ fn disasm_supports_typescript_files() {
     .unwrap();
     let out = run_kodra(&["disasm", f.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
-    assert!(stdout_str(&out).contains("sq"));
+    let s = stdout_str(&out);
+    assert!(s.contains("sq"));
+    assert!(s.contains("sample.ts:1:"), "expected original .ts line annotation in disasm:\n{s}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_p2_integrated_ts_stack_trace_original_snippets_and_suggestions() {
+    let dir = make_tmp_dir("p1_p2_ts_diag");
+    fs::write(
+        dir.join("billing.ts"),
+        "export interface Item { price: number }\n\
+         export function calcTotal(items: Item[]): number {\n\
+           const totalAmount: number = items.length;\n\
+           return totalAmunt + 1;\n\
+         }\n",
+    )
+    .unwrap();
+    let entry = dir.join("entry.ts");
+    fs::write(
+        &entry,
+        "import { calcTotal } from \"./billing.js\";\n\
+         function runBilling(): number {\n\
+           return calcTotal([{ price: 10 }]);\n\
+         }\n\
+         runBilling();\n",
+    )
+    .unwrap();
+
+    // Human output must show ORIGINAL `.ts` line + exact line 4 + suggestion `totalAmount` + stack frames!
+    let hout = run_kodra(&["run", "--no-color", entry.to_str().unwrap()]);
+    assert_eq!(hout.status.code(), Some(1));
+    let err = stderr_str(&hout);
+    assert!(err.contains("KODRA_E3001"), "expected E3001 in:\n{err}");
+    assert!(err.contains("totalAmount"), "expected Did-you-mean 'totalAmount' in:\n{err}");
+    assert!(err.contains("billing.ts:4:"), "expected billing.ts:4 in:\n{err}");
+    assert!(err.contains("runBilling"), "expected stack frame runBilling in:\n{err}");
+
+    // JSON output must include structured `suggestions`, `frames`, and original `snippet`!
+    let jout = run_kodra(&["run", "--json", entry.to_str().unwrap()]);
+    assert_eq!(jout.status.code(), Some(1));
+    let js = stdout_str(&jout);
+    assert!(js.contains("\"code\":\"KODRA_E3001\""), "got: {js}");
+    assert!(js.contains("\"replacement\":\"totalAmount\""), "got: {js}");
+    assert!(js.contains("\"line\":4"), "got: {js}");
+    assert!(js.contains("\"function\":\"runBilling\""), "got: {js}");
+
+    // Lowered enum runtime error maps straight back to the exact line inside the original `.ts` enum!
+    let enum_err = dir.join("enum_boom.ts");
+    fs::write(
+        &enum_err,
+        "function boom(): number { throw new TypeError(\"enum-fail\"); }\n\
+         enum Status {\n\
+           Ok = 1,\n\
+           Bad = boom(),\n\
+         }\n",
+    )
+    .unwrap();
+    let eout = run_kodra(&["run", "--json", enum_err.to_str().unwrap()]);
+    assert_eq!(eout.status.code(), Some(1));
+    let es = stdout_str(&eout);
+    assert!(es.contains("enum-fail"), "got: {es}");
+    assert!(es.contains("\"line\":4"), "expected enum member boom() on line 4 in:\n{es}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_p2_integrated_jit_trace_chronological_streams_and_module_export_check() {
+    let dir = make_tmp_dir("p1_p2_obs");
+    let hot = dir.join("hot.ts");
+    fs::write(
+        &hot,
+        "function sumLoop(n: number): number {\n\
+           let s: number = 0;\n\
+           for (let i: number = 0; i < n; i++) s += i;\n\
+           return s;\n\
+         }\n\
+         console.log(\"A\");\n\
+         console.error(\"B\");\n\
+         console.log(\"C=\" + (sumLoop(50) + sumLoop(50) + sumLoop(50)));\n",
+    )
+    .unwrap();
+
+    let out = run_kodra(&["run", "--json", "--stats", "--trace-jit", hot.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    let s = stdout_str(&out);
+    assert!(s.contains("\"ok\":true"), "got: {s}");
+    // Chronological stdout -> stderr -> stdout ordering preserved!
+    assert!(
+        s.contains("{\"stream\":\"stdout\",\"text\":\"A\"},{\"stream\":\"stderr\",\"text\":\"B\"},{\"stream\":\"stdout\",\"text\":\"C=3675\"}"),
+        "expected chronological output events in:\n{s}"
+    );
+    assert!(s.contains("\"stderr\":\"B\""), "got: {s}");
+    assert!(s.contains("\"jit_trace\":{"), "expected jit_trace in:\n{s}");
+    assert!(s.contains("\"event\":\"compiled\""), "expected compiled event in:\n{s}");
+    assert!(
+        s.contains("\"tier\":\"spec_loop\"") || s.contains("\"tier\":\"pure_i32\""),
+        "expected compiled JIT tier in:\n{s}"
+    );
+
+    // `kodra check` catches missing named export (`KODRA_E4003`) WITHOUT executing user code!
+    fs::write(
+        dir.join("lib.ts"),
+        "throw new Error(\"MUST NOT EXECUTE DURING CHECK\");\n\
+         export function calculateTotal(): number { return 1; }\n",
+    )
+    .unwrap();
+    let consumer = dir.join("consumer.ts");
+    fs::write(
+        &consumer,
+        "import { calculate } from \"./lib.js\";\nconsole.log(calculate());\n",
+    )
+    .unwrap();
+    let chk = run_kodra(&["check", consumer.to_str().unwrap(), "--json"]);
+    assert_eq!(chk.status.code(), Some(1), "out: {}", stdout_str(&chk));
+    let cs = stdout_str(&chk);
+    assert!(cs.contains("\"code\":\"KODRA_E4003\""), "expected missing export E4003 in:\n{cs}");
+    assert!(!cs.contains("MUST NOT EXECUTE"), "check must never execute code!");
+
+    // Pending `await new Promise(() => {})` inside `kodra test` MUST fail via `fail_on_pending_await`!
+    let pend_test = dir.join("pending_await.test.ts");
+    fs::write(
+        &pend_test,
+        "test(\"pending await fails explicitly\", async () => {\n\
+           await new Promise(() => {});\n\
+         });\n",
+    )
+    .unwrap();
+    let tout = run_kodra(&["test", pend_test.to_str().unwrap(), "--json"]);
+    assert_eq!(tout.status.code(), Some(1), "out: {}", stdout_str(&tout));
+    let ts = stdout_str(&tout);
+    assert!(ts.contains("\"failed\":1"), "got: {ts}");
+    assert!(ts.contains("\"passed\":0"), "got: {ts}");
+
+    // TS syntax in a plain `.js` file produces `KODRA_E1004` hinting `--ts`!
+    let js_with_ts = dir.join("oops.js");
+    fs::write(&js_with_ts, "const count: number = 42;\n").unwrap();
+    let jerr = run_kodra(&["run", "--json", js_with_ts.to_str().unwrap()]);
+    assert_eq!(jerr.status.code(), Some(1));
+    let jerrs = stdout_str(&jerr);
+    assert!(jerrs.contains("\"code\":\"KODRA_E1004\""), "got: {jerrs}");
+    assert!(jerrs.contains("--ts"), "got: {jerrs}");
+
     let _ = fs::remove_dir_all(&dir);
 }

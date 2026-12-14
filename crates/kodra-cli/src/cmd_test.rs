@@ -5,9 +5,11 @@ use crate::args::{
     TestOpts, TestWorkerOpts, EXIT_CLI_ERROR, EXIT_CODE_ERROR, EXIT_INTERNAL_ERROR, EXIT_OK,
 };
 use crate::cmd_run::{configure_cli_loader, make_vm};
-use crate::json::{parse_json, JsonVal, JsonWriter};
-use crate::loader::{is_module_path, source_looks_like_esm};
-use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
+use crate::diag_bridge::{render_human, source_kind_for_path};
+use crate::json::{parse_json, JsonVal, JsonWriter, SCHEMA_VERSION};
+use crate::loader::{build_loaded_module, is_module_path, source_looks_like_esm};
+use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path};
+use kodra_vm::EvalSource;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -486,8 +488,8 @@ fn mark_remaining_not_run(
 
 pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
     emit_evt(|w| {
-        w.kv_str("event", "FILE_STARTED");
-        w.kv_str("file", &opts.file);
+        w.key_str("event", "FILE_STARTED");
+        w.key_str("file", &opts.file);
     });
 
     let raw_src = match fs::read_to_string(&opts.file) {
@@ -499,24 +501,17 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
     };
 
     let is_ts = is_ts_path(&opts.file) || is_dts_path(&opts.file) || is_tsx_path(&opts.file);
-    let exec_src = if is_ts {
-        match strip_typescript_with_options(
-            &raw_src,
-            &StripOptions {
-                filename: Some(opts.file.clone()),
-            },
-        ) {
-            Ok(out) => out.code,
-            Err(e) => {
-                emit_file_finished(&opts.file, Some(&e.to_string()));
-                return EXIT_CODE_ERROR;
-            }
+    let loaded = match build_loaded_module(&opts.file, raw_src, false) {
+        Ok(l) => l,
+        Err(e) => {
+            emit_file_finished(&opts.file, Some(&e.message));
+            return EXIT_CODE_ERROR;
         }
-    } else {
-        raw_src.clone()
     };
 
     let mut vm = make_vm(opts.use_jit, true);
+    vm.fail_on_pending_await = true;
+    vm.max_output_bytes = MAX_OUTPUT_BYTES_PER_TEST;
     configure_cli_loader(&mut vm, Some(&opts.file), is_ts);
 
     // Install test harness API (`describe`, `test`, `it`, `expect`, `assert`, hooks)
@@ -525,19 +520,33 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
         return EXIT_INTERNAL_ERROR;
     }
 
-    // Load & discover tests in the target file
-    let is_mod = is_module_path(&opts.file) || source_looks_like_esm(&exec_src);
+    // Load & discover tests in the target file (preserving original `.ts` source for stack traces!)
+    let is_mod = is_module_path(&opts.file) || source_looks_like_esm(loaded.executable_str());
     let load_res = if is_mod {
         let canonical = fs::canonicalize(&opts.file)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| opts.file.clone());
-        kodra_vm::modules::eval_module_source(&mut vm, &canonical, &exec_src).map(|_| ())
+        kodra_vm::modules::eval_module_loaded(&mut vm, &canonical, loaded).map(|_| ())
     } else {
-        vm.eval(&exec_src).map(|_| ())
+        let kind = source_kind_for_path(&opts.file, is_ts, false);
+        let original = match &loaded.transform {
+            kodra_vm::SourceTransform::Identity => None,
+            _ => Some(loaded.original_source.as_str()),
+        };
+        vm.eval_with_source(EvalSource {
+            filename: &opts.file,
+            executable: loaded.executable_str(),
+            original,
+            kind,
+            offset_map: loaded.offset_map(),
+        })
+        .map(|_| ())
     };
 
     if let Err(e) = load_res {
-        emit_file_finished(&opts.file, Some(&e.message));
+        let diag = vm.runtime_error_to_diagnostic(&e);
+        let rendered = render_human(&diag, &vm.sources, false);
+        emit_file_finished(&opts.file, Some(rendered.trim()));
         return EXIT_CODE_ERROR;
     }
 
@@ -598,16 +607,15 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
             }
 
             emit_evt(|w| {
-                w.kv_str("event", "TEST_DISCOVERED");
-                w.kv_u64("id", id as u64);
-                w.key("suite");
-                w.begin_array();
-                for s in &suite {
-                    w.str_val(s);
-                }
-                w.end_array();
-                w.kv_str("name", &name);
-                w.kv_str("full_name", &full_name);
+                w.key_str("event", "TEST_DISCOVERED");
+                w.key_u64("id", id as u64);
+                w.key_arr("suite", |w| {
+                    for s in &suite {
+                        w.str_val(s);
+                    }
+                });
+                w.key_str("name", &name);
+                w.key_str("full_name", &full_name);
             });
 
             metas.push(Meta {
@@ -627,22 +635,27 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
     for m in &metas {
         if m.skip || (has_only && !m.only) {
             emit_evt(|w| {
-                w.kv_str("event", "TEST_FINISHED");
-                w.kv_u64("id", m.id as u64);
-                w.kv_str("status", "skip");
-                w.kv_u64("duration_us", 0);
-                w.kv_str("stdout", "");
-                w.kv_str("stderr", "");
+                w.key_str("event", "TEST_FINISHED");
+                w.key_u64("id", m.id as u64);
+                w.key_str("status", "skip");
+                w.key_u64("duration_us", 0);
+                w.key_str("stdout", "");
+                w.key_str("stderr", "");
             });
             continue;
         }
 
         emit_evt(|w| {
-            w.kv_str("event", "TEST_STARTED");
-            w.kv_u64("id", m.id as u64);
+            w.key_str("event", "TEST_STARTED");
+            w.key_u64("id", m.id as u64);
         });
 
         vm.output_lines.clear();
+        vm.stderr_lines.clear();
+        vm.output_events.clear();
+        vm.output_bytes_recorded = 0;
+        vm.output_truncated = false;
+        vm.unsettled_awaits = 0;
         let t0 = Instant::now();
         let run_res = vm.eval(&format!("globalThis.__kodraRunOne({})", m.id));
         let dur_us = t0.elapsed().as_micros() as u64;
@@ -652,18 +665,23 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
             captured_stdout.truncate(MAX_OUTPUT_BYTES_PER_TEST);
             captured_stdout.push_str("\n...[output truncated]");
         }
+        let mut captured_stderr = vm.stderr_lines.join("\n");
+        if captured_stderr.len() > MAX_OUTPUT_BYTES_PER_TEST {
+            captured_stderr.truncate(MAX_OUTPUT_BYTES_PER_TEST);
+            captured_stderr.push_str("\n...[output truncated]");
+        }
 
         match run_res {
             Err(e) => {
                 any_fail = true;
                 emit_evt(|w| {
-                    w.kv_str("event", "TEST_FINISHED");
-                    w.kv_u64("id", m.id as u64);
-                    w.kv_str("status", "fail");
-                    w.kv_u64("duration_us", dur_us);
-                    w.kv_str("stdout", &captured_stdout);
-                    w.kv_str("stderr", "");
-                    w.kv_str("error_message", &e.message);
+                    w.key_str("event", "TEST_FINISHED");
+                    w.key_u64("id", m.id as u64);
+                    w.key_str("status", "fail");
+                    w.key_u64("duration_us", dur_us);
+                    w.key_str("stdout", &captured_stdout);
+                    w.key_str("stderr", &captured_stderr);
+                    w.key_str("error_message", &e.message);
                 });
                 if opts.bail {
                     break;
@@ -687,20 +705,20 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                if settled && passed {
+                if settled && passed && vm.unsettled_awaits == 0 {
                     emit_evt(|w| {
-                        w.kv_str("event", "TEST_FINISHED");
-                        w.kv_u64("id", m.id as u64);
-                        w.kv_str("status", "pass");
-                        w.kv_u64("duration_us", dur_us);
-                        w.kv_str("stdout", &captured_stdout);
-                        w.kv_str("stderr", "");
+                        w.key_str("event", "TEST_FINISHED");
+                        w.key_u64("id", m.id as u64);
+                        w.key_str("status", "pass");
+                        w.key_u64("duration_us", dur_us);
+                        w.key_str("stdout", &captured_stdout);
+                        w.key_str("stderr", &captured_stderr);
                     });
                 } else {
                     any_fail = true;
-                    let (msg, diff, stack) = if !settled {
+                    let (msg, diff, stack) = if !settled || vm.unsettled_awaits > 0 {
                         (
-                            "Async test returned a Promise that never settled (possible unresolved await)".to_owned(),
+                            "Async test returned a Promise or awaited a Promise that never settled (KODRA_E3009)".to_owned(),
                             None,
                             None,
                         )
@@ -724,18 +742,18 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
                         (msg, diff, stack)
                     };
                     emit_evt(|w| {
-                        w.kv_str("event", "TEST_FINISHED");
-                        w.kv_u64("id", m.id as u64);
-                        w.kv_str("status", "fail");
-                        w.kv_u64("duration_us", dur_us);
-                        w.kv_str("stdout", &captured_stdout);
-                        w.kv_str("stderr", "");
-                        w.kv_str("error_message", &msg);
+                        w.key_str("event", "TEST_FINISHED");
+                        w.key_u64("id", m.id as u64);
+                        w.key_str("status", "fail");
+                        w.key_u64("duration_us", dur_us);
+                        w.key_str("stdout", &captured_stdout);
+                        w.key_str("stderr", &captured_stderr);
+                        w.key_str("error_message", &msg);
                         if let Some(ref d) = diff {
-                            w.kv_str("error_diff", d);
+                            w.key_str("error_diff", d);
                         }
                         if let Some(ref st) = stack {
-                            w.kv_str("error_stack", st);
+                            w.key_str("error_stack", st);
                         }
                     });
                     if opts.bail {
@@ -759,17 +777,17 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
 
 fn emit_evt<F: FnOnce(&mut JsonWriter)>(f: F) {
     let mut w = JsonWriter::new();
-    w.begin_object();
+    w.begin_obj();
     f(&mut w);
-    w.end_object();
-    println!("{EVT_PREFIX}{}", w.into_string());
+    w.end_obj();
+    println!("{EVT_PREFIX}{}", w.finish());
 }
 
 fn emit_file_finished(file: &str, err: Option<&str>) {
     emit_evt(|w| {
-        w.kv_str("event", "FILE_FINISHED");
-        w.kv_str("file", file);
-        w.kv_opt_str("error", err);
+        w.key_str("event", "FILE_FINISHED");
+        w.key_str("file", file);
+        w.key_opt_str("error", err);
     });
 }
 
@@ -819,15 +837,15 @@ fn is_test_filename(name: &str) -> bool {
 fn emit_test_cli_error(opts: &TestOpts, msg: &str, started: Instant, exit_code: i32) -> i32 {
     if opts.json {
         let mut w = JsonWriter::new();
-        w.begin_object();
-        w.kv_u64("schema_version", 1);
-        w.kv_str("command", "test");
-        w.kv_bool("ok", false);
-        w.kv_i64("exit_code", exit_code as i64);
-        w.kv_str("error", msg);
-        w.kv_u64("duration_us", started.elapsed().as_micros() as u64);
-        w.end_object();
-        println!("{}", w.into_string());
+        w.begin_obj();
+        w.key_u32("schema_version", SCHEMA_VERSION);
+        w.key_str("command", "test");
+        w.key_bool("ok", false);
+        w.key_i64("exit_code", exit_code as i64);
+        w.key_str("error", msg);
+        w.key_u64("duration_us", started.elapsed().as_micros() as u64);
+        w.end_obj();
+        println!("{}", w.finish());
     } else {
         eprintln!("error: {msg}");
     }
@@ -867,71 +885,67 @@ fn emit_test_report(
 
     if opts.json {
         let mut w = JsonWriter::new();
-        w.begin_object();
-        w.kv_u64("schema_version", 1);
-        w.kv_str("command", "test");
-        w.kv_bool("ok", exit_code == EXIT_OK);
-        w.kv_i64("exit_code", exit_code as i64);
-        w.kv_bool("list_only", opts.list_only);
-        w.kv_u64("files_total", files.len() as u64);
-        w.kv_u64("passed", passed);
-        w.kv_u64("failed", failed);
-        w.kv_u64("skipped", skipped);
-        w.kv_u64("timed_out", timed_out);
-        w.kv_u64("crashed", crashed);
-        w.kv_u64("not_run", not_run);
-        w.kv_u64("duration_us", elapsed_us);
+        w.begin_obj();
+        w.key_u32("schema_version", SCHEMA_VERSION);
+        w.key_str("command", "test");
+        w.key_bool("ok", exit_code == EXIT_OK);
+        w.key_i64("exit_code", exit_code as i64);
+        w.key_bool("list_only", opts.list_only);
+        w.key_usize("files_total", files.len());
+        w.key_u64("passed", passed);
+        w.key_u64("failed", failed);
+        w.key_u64("skipped", skipped);
+        w.key_u64("timed_out", timed_out);
+        w.key_u64("crashed", crashed);
+        w.key_u64("not_run", not_run);
+        w.key_u64("duration_us", elapsed_us);
 
-        w.key("files");
-        w.begin_array();
-        for f in &files {
-            w.begin_object();
-            w.kv_str("file", &f.file);
-            w.kv_opt_str("load_error", f.load_error.as_deref());
-            w.kv_u64("duration_us", f.duration_us);
-            w.kv_u64("tests_count", f.tests.len() as u64);
-            w.end_object();
-        }
-        w.end_array();
-
-        w.key("tests");
-        w.begin_array();
-        for f in &files {
-            for t in &f.tests {
-                w.begin_object();
-                w.kv_str("file", &t.file);
-                w.key("suite");
-                w.begin_array();
-                for s in &t.suite {
-                    w.str_val(s);
-                }
-                w.end_array();
-                w.kv_str("name", &t.name);
-                w.kv_str("full_name", &t.full_name);
-                w.kv_str("status", &t.status);
-                w.kv_u64("duration_us", t.duration_us);
-                if !t.stdout.is_empty() {
-                    w.kv_str("stdout", &t.stdout);
-                }
-                if !t.stderr.is_empty() {
-                    w.kv_str("stderr", &t.stderr);
-                }
-                if t.error_message.is_some() {
-                    w.key("error");
-                    w.begin_object();
-                    w.kv_opt_str("message", t.error_message.as_deref());
-                    w.kv_opt_str("diff", t.error_diff.as_deref());
-                    w.kv_opt_str("stack", t.error_stack.as_deref());
-                    w.end_object();
-                } else {
-                    w.kv_null("error");
-                }
-                w.end_object();
+        w.key_arr("files", |w| {
+            for f in &files {
+                w.begin_obj();
+                w.key_str("file", &f.file);
+                w.key_opt_str("load_error", f.load_error.as_deref());
+                w.key_u64("duration_us", f.duration_us);
+                w.key_usize("tests_count", f.tests.len());
+                w.end_obj();
             }
-        }
-        w.end_array();
-        w.end_object();
-        println!("{}", w.into_string());
+        });
+
+        w.key_arr("tests", |w| {
+            for f in &files {
+                for t in &f.tests {
+                    w.begin_obj();
+                    w.key_str("file", &t.file);
+                    w.key_arr("suite", |w| {
+                        for s in &t.suite {
+                            w.str_val(s);
+                        }
+                    });
+                    w.key_str("name", &t.name);
+                    w.key_str("full_name", &t.full_name);
+                    w.key_str("status", &t.status);
+                    w.key_u64("duration_us", t.duration_us);
+                    if !t.stdout.is_empty() {
+                        w.key_str("stdout", &t.stdout);
+                    }
+                    if !t.stderr.is_empty() {
+                        w.key_str("stderr", &t.stderr);
+                    }
+                    if t.error_message.is_some() {
+                        w.key_obj("error", |w| {
+                            w.key_opt_str("message", t.error_message.as_deref());
+                            w.key_opt_str("diff", t.error_diff.as_deref());
+                            w.key_opt_str("stack", t.error_stack.as_deref());
+                        });
+                    } else {
+                        w.key_null("error");
+                    }
+                    w.end_obj();
+                }
+            }
+        });
+        w.end_obj();
+        println!("{}", w.finish());
         return exit_code;
     }
 

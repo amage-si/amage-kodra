@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 kodra-ast.workspace = true
+kodra-diag.workspace = true
 kodra-lexer.workspace = true
 kodra-parser.workspace = true
 kodra-bytecode.workspace = true

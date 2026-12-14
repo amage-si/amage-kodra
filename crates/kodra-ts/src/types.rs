@@ -81,7 +81,7 @@ impl<'a> TypeParser<'a> {
     fn bump(&mut self) -> Result<Token, TsError> {
         if self.step_budget == 0 {
             return Err(TsError::new(
-                "KODRA_E2003",
+                "KODRA_E2001",
                 "Type expression exceeded complexity budget",
                 self.cur.span,
             ));
@@ -124,7 +124,7 @@ impl<'a> TypeParser<'a> {
         self.depth += 1;
         if self.depth > MAX_TYPE_DEPTH {
             return Err(TsError::new(
-                "KODRA_E2003",
+                "KODRA_E2001",
                 "TypeScript type nesting limit exceeded",
                 self.cur.span,
             ));
