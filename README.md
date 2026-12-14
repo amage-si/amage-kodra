@@ -4,28 +4,30 @@
 
 <h1 align="center">amage-kodra</h1>
 
-**A from-scratch JavaScript engine written in Rust: 64-bit NaN-boxed arena runtime, ephemeron mark-sweep GC, hidden classes, 4-way polymorphic inline caches, guarded method-inlining Cranelift JIT, ES2025/2026 standard library (`TypedArray`/`DataView`, arbitrary-precision `BigInt`, `Proxy`/`Reflect`/`Weak*`, ES Modules, resumable sync/async generators, backtracking `RegExp`), and direct JS-to-WebAssembly AOT compilation with a dynamic Wasmtime 51 host ABI.**
+**A from-scratch JavaScript & TypeScript engine written in Rust: 64-bit NaN-boxed arena runtime, ephemeron mark-sweep GC, hidden classes, 4-way polymorphic inline caches, lazy guarded method-inlining Cranelift JIT, zero-config native TypeScript stripper, agent-grade diagnostics & CLI (`run`, `eval`, `check`, `test`, `wasm build`, `repl`, `disasm`, `explain`, `--json`), ES2025/2026 standard library (`TypedArray`/`DataView`, arbitrary-precision `BigInt`, `Proxy`/`Reflect`/`Weak*`, ES Modules, resumable sync/async generators, backtracking `RegExp`), and direct JS/TS-to-WebAssembly AOT compilation with a dynamic Wasmtime 51 host ABI.**
 
-`amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript engine engineered for both native execution and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
+`amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript/TypeScript engine engineered for native execution, AI coding-agent workflows, and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
 
-**Status:** **v0.3** — beats V8 (Node v24.22.1) on **6 of 6** execution benchmarks plus **8.9× faster cold startup**, passes **151/151** workspace tests (`0.58s`, 0 compiler warnings), and passes **34,207 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
+**Status:** **v0.4** — beats V8 (Node v24.22.1) on **6 of 6** execution benchmarks plus **~9× faster cold startup**, runs **TypeScript natively in <1 ms**, passes **214/214** workspace tests (`0.57s`, 0 compiler warnings), and passes **34,207 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
 
 ---
 
 ## Architecture
 
-9-crate Rust workspace with zero circular dependencies:
+11-crate Rust workspace (~103k LOC) with zero circular dependencies:
 
 | Crate | Role |
 |---|---|
 | `kodra-ast` | Span tracking, pre-interned `Atom(u32)` string table, full ES2025 AST (ES modules, `import()`, `import.meta`, BigInt literals, `#private` fields, static blocks, generators, destructuring, classes) |
+| `kodra-diag` | Zero-dependency diagnostic engine: lazy `SourceTable` (UTF-16 columns, BOM/CRLF/U+2028/U+2029), `OffsetMap` (`Linear`/`Generated`) for 1:1 original-source mapping, stable `KODRA_E1xxx..E7xxx` registry + `explain()`, ANSI/plain snippet renderer with carets & `Did you mean?` hints, and shared RFC 8259 `JsonWriter` (schema v1) |
+| `kodra-ts` | Zero-dependency native TypeScript stripper/lowerer (<1 ms / 1k lines): preserves 1:1 UTF-8 byte offsets/lines for type erasure (`interface`, `type`, generics, `as`/`satisfies`, `import/export type`, class modifiers) and lowers standard `enum` & constructor parameter properties with exact `OffsetMap` |
 | `kodra-lexer` | Byte-scanning JS lexer (Unicode identifier escapes `\u{...}`, hashbang, template literals, `#private` identifiers, numeric separators, arbitrary-width BigInt literals, lone-surrogate tracking, parse-time RegExp validation) |
-| `kodra-parser` | Recursive-descent + Pratt parser (`parse` & `parse_module`) with ASI, strict-mode early errors, full `import`/`export`/re-exports/import attributes, `import()`/`import.meta`, arrows, classes (`#private`, `static {}`), destructuring, optional chaining, `async`/`await`, sync & async generators |
-| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, closure upvalues, implicit `arguments`, fused compare-and-branch opcodes, 4-way `PropIc`, `Yield`/`YieldStar`/`IterClose`/`DynamicImport`/`LoadImportMeta`, static object-literal shape sites, disassembler |
-| `kodra-vm` | 8-byte NaN-boxed `Value` (`TAG_INT`..`TAG_BIGINT`), cache-line-aligned 64-byte `JsObject` (6 inline slots + `overflow_headers`), iterative worklist Mark-Sweep Arena GC with O(1) free-list slot reuse & real `WeakMap` ephemeron fixpoint marking, Hidden Classes (`ShapeTable`), 4-way PIC, SWAR `JSON.parse`/`JSON.stringify`, zero-dependency backtracking NFA `RegExp` engine, arbitrary-precision `BigInt` (Knuth Algorithm D), all 12 `TypedArray` views + `ArrayBuffer`/`SharedArrayBuffer`/`DataView` + `TextEncoder`/`TextDecoder`, all 13 `Proxy`/`Reflect` traps + `WeakMap`/`WeakSet`/`WeakRef`, 4-phase live-binding ES Modules loader, resumable sync/async generators |
-| `kodra-jit` | Native x86-64/ARM64 Cranelift JIT (`0.138.1`) with SSA register allocation, unboxed `i32` fast kernels, speculative unboxed `i32`/`f64` loops with interpreter deopt, 4-way PIC + overflow slot loads/stores, `proto_epoch`-guarded 2-level small-method inlining, direct register-passing self-recursion with native stack-overflow guards, and inline dense array indexing |
-| `kodra-wasm-aot` | Dual-mode JS-to-WebAssembly (`.wasm`) AOT compiler (`wasm-encoder 0.264.0`) with Cooper-Harvey-Kennedy dominator tree + Ramsey structured relooper: **Standalone** zero-import `.wasm` AND **DynamicHost** 48-import `"kodra"` Wasmtime 51 host ABI for full dynamic JS objects, JSON, and Convex W1 `ctx.db` serverless handlers |
-| `kodra-cli` | `kodra` CLI (`run`, `eval`, `disasm`, `--module`/`--esm`, auto `.mjs`, `--no-jit`, `--time`) + differential V8 parity test suites |
+| `kodra-parser` | Recursive-descent + Pratt parser (`parse`, `parse_module`, `classify_input` for REPL) with ASI, strict-mode early errors, rich `ParseError` with unclosed-delimiter spans & TS-in-JS hints, full `import`/`export`/re-exports/import attributes, `import()`/`import.meta`, arrows, classes (`#private`, `static {}`), destructuring, optional chaining, `async`/`await`, sync & async generators |
+| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, compact RLE `pc -> Span` + sparse `CallSiteInfo` tables, closure upvalues, implicit `arguments`, fused compare-and-branch opcodes, 4-way `PropIc`, `Yield`/`YieldStar`/`IterClose`/`DynamicImport`/`LoadImportMeta`, static object-literal shape sites, source-annotated disassembler |
+| `kodra-vm` | 8-byte NaN-boxed `Value` (`TAG_INT`..`TAG_BIGINT`), cache-line-aligned 64-byte `JsObject` (6 inline slots + `overflow_headers`), 24-byte `CallFrame` zero-hot-loop-overhead stack tracking, V8-style lazy `Error.prototype.stack`, read-only `Did you mean?` suggestions, `VmStats`/`TraceBuffer`, `check_module_graph`, `fail_on_pending_await`, iterative worklist Mark-Sweep Arena GC with `jit_depth == 0 && native_depth == 0` guard & real `WeakMap` ephemeron fixpoint marking, Hidden Classes (`ShapeTable`), 4-way PIC, SWAR JSON, backtracking NFA `RegExp`, arbitrary-precision `BigInt`, all 12 `TypedArray` views + `ArrayBuffer`/`SharedArrayBuffer`/`DataView` + `TextEncoder`/`TextDecoder`, all 13 `Proxy`/`Reflect` traps + `Weak*`, 4-phase live-binding ES Modules loader, resumable sync/async generators |
+| `kodra-jit` | Native x86-64/ARM64 Cranelift JIT (`0.138.1`) with `LazyCraneliftJit` cold-startup deferral, SSA register allocation, unboxed `i32` fast kernels, speculative unboxed `i32`/`f64` loops with deduplicated interpreter deopt, honest `exact`/`partial` frame attribution, arithmetic exception parity, 4-way PIC + overflow slot loads/stores, `proto_epoch`-guarded 2-level small-method inlining, direct register-passing self-recursion with native stack-overflow guards, and `--trace-jit` telemetry |
+| `kodra-wasm-aot` | Dual-mode JS/TS-to-WebAssembly (`.wasm`) AOT compiler (`wasm-encoder 0.264.0`) with Cooper-Harvey-Kennedy dominator tree + Ramsey structured relooper: **Standalone** zero-import `.wasm` AND **DynamicHost** 48-import `"kodra"` Wasmtime 51 host ABI (optional `runtime` feature — zero `wasmtime` linked into `kodra` CLI) |
+| `kodra-cli` | Agent-grade `kodra` CLI (`run`, `eval`, `check`, `test` parallel process-per-file runner with hard timeout & `expect`/`assert`, `wasm build`, `repl`, `disasm`, `explain`, native `.ts`/`.mts`, `--json` schema v1, `--stats`, `--trace-jit`, `--no-jit`, `--time`) + differential V8 parity test suites |
 | `kodra-test262` | Multi-process worker-pool TC39 Test262 runner (~12,500 tests/s, `$DONE` async + ES module + dynamic `import()` support, per-test timeout/panic/signal isolation, JSON diff reports) |
 
 ---
@@ -42,18 +44,18 @@ Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `no
 
 | Benchmark | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT | Interp / JIT | Parity |
 |---|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` (50M integer loop) | 209.87 ms | **28.59 ms** | 750.06 ms | **7.34×** | 26.24× | OK |
-| `02_fib_recursive` (`fib(36)`) | 79.58 ms | **40.59 ms** | 1455.78 ms | **1.96×** | 35.87× | OK |
-| `03_sieve_primes` (primes to 200k) | 5.29 ms | **2.69 ms** | 14.21 ms | **1.97×** | 5.28× | OK |
-| `04_resumo_cobranca` (20k × 25 billing records) | 3.06 ms | **1.34 ms** | 22.40 ms | **2.28×** | 16.72× | OK |
-| `05_convex_json_pipeline` (200 × 30 JSON docs) | 5.26 ms | **4.67 ms** | **4.36 ms** | **1.13×** | 0.93× | OK |
-| `06_shapes_polymorphic` (3-shape + virtual calls) | 2.55 ms | **2.44 ms** | 77.07 ms | **1.05×** | 31.59× | OK |
+| `01_sum_loop` (50M integer loop) | 207.80 ms | **29.03 ms** | 717.97 ms | **7.16×** | 24.73× | OK |
+| `02_fib_recursive` (`fib(36)`) | 75.32 ms | **40.15 ms** | 1517.11 ms | **1.88×** | 37.79× | OK |
+| `03_sieve_primes` (primes to 200k) | 5.23 ms | **2.71 ms** | 13.26 ms | **1.93×** | 4.89× | OK |
+| `04_resumo_cobranca` (20k × 25 billing records) | 3.04 ms | **1.37 ms** | 21.38 ms | **2.22×** | 15.61× | OK |
+| `05_convex_json_pipeline` (200 × 30 JSON docs) | 5.37 ms | **4.71 ms** | **4.74 ms** | **1.14×** | 1.01× | OK |
+| `06_shapes_polymorphic` (3-shape + virtual calls) | 4.89 ms | **2.51 ms** | 76.47 ms | **1.95×** | 30.47× | OK |
 
 ### Cold Process Startup (median of 15 runs)
 
 | Workload | Node v24.22.1 (V8) | Kodra JIT | Kodra Interp | V8 / Kodra JIT |
 |---|---:|---:|---:|---:|
-| `eval "1+1"` | 19.21 ms | **2.15 ms** | **2.01 ms** | **8.93×** |
+| `eval "1+1"` | 19.88 ms | **2.22 ms** | **2.10 ms** | **8.95×** |
 
 ### Arena Mark-Sweep GC Stress Benchmarks (`kodra-vm::gc_stress`)
 
@@ -139,15 +141,26 @@ Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,
 # Build release binaries
 cargo build --release --bin kodra --bin kodra-test262
 
-# Run a JS script, ES module (.mjs), or one-liner
-./target/release/kodra eval "console.log((2n ** 128n).toString(16))"
-./target/release/kodra run benchmarks/06_shapes_polymorphic.js
-./target/release/kodra run --module app.mjs
+# Run a JS/TS script, ES module (.mjs/.mts), or one-liner (human or --json)
+./target/release/kodra eval --ts --json "const add = (a: number, b: number): number => a + b; add(20, 22)"
+./target/release/kodra run benchmarks/06_shapes_polymorphic.js --stats
+./target/release/kodra app.ts
 
-# Disassemble register bytecode
-./target/release/kodra disasm benchmarks/01_sum_loop.js
+# Check syntax & module export graph without executing user code
+./target/release/kodra check src/ --json
 
-# Run all 151 workspace tests (V8 parity, GC stress, JIT PIC/inlining, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
+# Run tests in parallel isolated workers with hard timeouts
+./target/release/kodra test --timeout 5000 --json
+
+# Compile JS/TS directly to WebAssembly (.wasm)
+./target/release/kodra wasm build handler.ts -o handler.wasm --mode dynamic --json
+
+# Interactive REPL, source-annotated disassembler, and error code docs
+./target/release/kodra repl --ts
+./target/release/kodra disasm app.ts
+./target/release/kodra explain KODRA_E3001
+
+# Run all 214 workspace tests (V8 parity, GC stress, JIT PIC/inlining, diagnostics, TypeScript, CLI, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
 cargo nextest run --release --workspace
 
 # Run full median benchmark comparison against Node (V8)
