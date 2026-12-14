@@ -25,6 +25,16 @@ use wasm_encoder::{
     InstructionSink, Module, TypeSection, ValType,
 };
 
+/// Compilation mode determining whether the emitted `.wasm` module is self-contained
+/// (zero imports) or uses the `"kodra"` Dynamic Host ABI backed by `kodra_vm::Vm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileMode {
+    /// Zero-import standalone `.wasm` module (pure numbers, primitives & control flow).
+    Standalone,
+    /// Dynamic Host ABI importing `"kodra"` host functions backed by a live `kodra_vm::Vm`.
+    DynamicHost,
+}
+
 /// Metadata about a single exported Wasm function produced by the AOT compiler.
 #[derive(Debug, Clone)]
 pub struct ExportedFunctionInfo {
@@ -33,6 +43,9 @@ pub struct ExportedFunctionInfo {
     pub param_count: u16,
     pub used_i32_fast_path: bool,
     pub strategy: LowerStrategy,
+    /// `true` when the exported Wasm function expects `this` as `param 0` before JS params
+    /// (`DynamicHost` mode); `false` for `Standalone` zero-import functions.
+    pub has_this_param: bool,
 }
 
 /// Complete result of compiling a program or chunk to WebAssembly.
@@ -40,6 +53,9 @@ pub struct ExportedFunctionInfo {
 pub struct WasmCompileReport {
     pub wasm_bytes: Vec<u8>,
     pub exports: Vec<ExportedFunctionInfo>,
+    pub mode: CompileMode,
+    /// Names of `"kodra"` host functions imported by this module (empty for `Standalone`).
+    pub imported_host_fns: Vec<&'static str>,
 }
 
 /// Compilation options for fine-grained control (e.g. testing `br_table` fallback).
@@ -60,21 +76,44 @@ impl Default for CompileOptions {
     }
 }
 
+/// Compilation options for [`CompileMode::DynamicHost`] AOT modules.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicCompileOptions {
+    /// Force the `loop` + `br_table` dispatcher even for reducible CFGs (default: `false`).
+    pub force_br_table: bool,
+    /// Offset added to every `chunk_idx` passed to `"kodra"` host imports when the
+    /// `CompiledProgram` is appended to an existing `Vm::program` (default: `0`).
+    pub chunk_idx_offset: u32,
+    /// Allow direct intra-module Wasm `call` to non-mutated sibling functions compiled in
+    /// the same `.wasm` module (default: `true`).
+    pub enable_direct_calls: bool,
+}
+
+impl Default for DynamicCompileOptions {
+    fn default() -> Self {
+        Self {
+            force_br_table: false,
+            chunk_idx_offset: 0,
+            enable_direct_calls: true,
+        }
+    }
+}
+
 /// Deduplicating builder for Wasm `TypeSection`.
-struct TypePool {
-    section: TypeSection,
+pub(crate) struct TypePool {
+    pub(crate) section: TypeSection,
     map: FxHashMap<(Vec<ValType>, Vec<ValType>), u32>,
 }
 
 impl TypePool {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             section: TypeSection::new(),
             map: FxHashMap::default(),
         }
     }
 
-    fn intern(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+    pub(crate) fn intern(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
         let key = (params, results);
         if let Some(&idx) = self.map.get(&key) {
             return idx;
@@ -310,6 +349,7 @@ pub fn emit_nanboxed_module(
             param_count: program.chunks[*cidx].param_count,
             used_i32_fast_path: fast_i32_idx.contains_key(cidx),
             strategy,
+            has_this_param: false,
         });
     }
 
@@ -362,6 +402,8 @@ pub fn emit_nanboxed_module(
     WasmCompileReport {
         wasm_bytes: module.finish(),
         exports: export_infos,
+        mode: CompileMode::Standalone,
+        imported_host_fns: Vec::new(),
     }
 }
 
@@ -402,6 +444,7 @@ pub fn emit_raw_i32_module(
             param_count: program.chunks[*cidx].param_count,
             used_i32_fast_path: true,
             strategy,
+            has_this_param: false,
         });
     }
 
@@ -422,6 +465,8 @@ pub fn emit_raw_i32_module(
     WasmCompileReport {
         wasm_bytes: module.finish(),
         exports: export_infos,
+        mode: CompileMode::Standalone,
+        imported_host_fns: Vec::new(),
     }
 }
 
@@ -701,7 +746,7 @@ fn emit_nb_br_table(
 }
 
 #[inline]
-fn emit_is_int(ins: &mut InstructionSink<'_>, reg: u32) {
+pub(crate) fn emit_is_int(ins: &mut InstructionSink<'_>, reg: u32) {
     ins.local_get(reg)
         .i64_const(48)
         .i64_shr_u()
@@ -710,7 +755,7 @@ fn emit_is_int(ins: &mut InstructionSink<'_>, reg: u32) {
 }
 
 #[inline]
-fn emit_both_int(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
+pub(crate) fn emit_both_int(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
     ins.local_get(a)
         .i64_const(TAG_INT as i64)
         .i64_xor()
@@ -724,7 +769,7 @@ fn emit_both_int(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
 }
 
 #[inline]
-fn emit_both_num(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
+pub(crate) fn emit_both_num(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
     ins.local_get(a)
         .i64_const(TAG_PRIM as i64)
         .i64_lt_u()
@@ -736,7 +781,7 @@ fn emit_both_num(ins: &mut InstructionSink<'_>, a: u32, b: u32) {
 
 /// Unbox a known-number (`< TAG_PRIM`) register to `f64`.
 #[inline]
-fn emit_unbox_num_to_f64(ins: &mut InstructionSink<'_>, reg: u32) {
+pub(crate) fn emit_unbox_num_to_f64(ins: &mut InstructionSink<'_>, reg: u32) {
     ins.local_get(reg)
         .i64_const(TAG_INT as i64)
         .i64_ge_u()
@@ -752,7 +797,7 @@ fn emit_unbox_num_to_f64(ins: &mut InstructionSink<'_>, reg: u32) {
 
 /// Box an `i32` currently on top of stack as `TAG_INT | u32`.
 #[inline]
-fn emit_box_i32_tos(ins: &mut InstructionSink<'_>) {
+pub(crate) fn emit_box_i32_tos(ins: &mut InstructionSink<'_>) {
     ins.i64_extend_i32_u()
         .i64_const(TAG_INT as i64)
         .i64_or();
@@ -761,7 +806,7 @@ fn emit_box_i32_tos(ins: &mut InstructionSink<'_>) {
 /// Box an `i64` in `val_local` as `TAG_INT | low32` if it fits in signed `i32`,
 /// otherwise promote cleanly to IEEE-754 `f64` bits.
 #[inline]
-fn emit_box_i64_or_f64(ins: &mut InstructionSink<'_>, val_local: u32) {
+pub(crate) fn emit_box_i64_or_f64(ins: &mut InstructionSink<'_>, val_local: u32) {
     ins.local_get(val_local)
         .local_get(val_local)
         .i64_extend32_s()

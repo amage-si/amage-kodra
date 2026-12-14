@@ -19,20 +19,35 @@
 
 pub mod analysis;
 pub mod cfg;
+pub mod dynamic_emit;
 pub mod emit;
 pub mod helpers;
+#[cfg(feature = "host-runtime")]
+pub mod host;
 pub mod value;
 
 pub use cfg::LowerStrategy;
-pub use emit::{CompileOptions, ExportedFunctionInfo, WasmCompileReport};
+pub use dynamic_emit::{KODRA_HOST_MODULE, KODRA_MEMORY_EXPORT, KODRA_SP_EXPORT};
+pub use emit::{
+    CompileMode, CompileOptions, DynamicCompileOptions, ExportedFunctionInfo, WasmCompileReport,
+};
+#[cfg(feature = "host-runtime")]
+pub use host::{
+    link_kodra_host, register_native_global, set_native_method, WasmDynamicRuntime,
+    WasmHostRuntime, WasmModuleInstance, KODRA_HOST_IMPORTS,
+};
 pub use value::{
     box_bool, box_f64, box_i32, box_null, box_number, box_undefined, is_f64, is_int, is_null,
-    is_number, is_undefined, unbox_bool, unbox_i32, unbox_number, CANONICAL_NAN, NEG_ZERO_BITS,
-    TAG_INT, TAG_MASK, TAG_OBJ, TAG_PRIM, TAG_STR, TAG_SYM, VAL_FALSE, VAL_NULL, VAL_TRUE,
-    VAL_UNDEFINED,
+    is_number, is_undefined, unbox_bool, unbox_i32, unbox_number, CANONICAL_NAN,
+    JIT_EXCEPTION_BITS, NEG_ZERO_BITS, TAG_BIGINT, TAG_INT, TAG_MASK, TAG_OBJ, TAG_PRIM, TAG_STR,
+    TAG_SYM, VAL_FALSE, VAL_NULL, VAL_TRUE, VAL_UNDEFINED,
 };
 
-use analysis::{analyze_chunk, build_global_fn_map, compute_pure_i32_closure, ChunkAnalysis};
+use analysis::{
+    analyze_chunk, analyze_chunk_dynamic, build_global_fn_map, collect_mutated_globals,
+    compute_pure_i32_closure, ChunkAnalysis,
+};
+use dynamic_emit::emit_dynamic_module;
 use emit::{emit_nanboxed_module, emit_raw_i32_module};
 use kodra_ast::{Atom, Interner};
 use kodra_bytecode::{CompiledProgram, Op};
@@ -312,6 +327,136 @@ pub fn compile_program_to_wasm_detailed(
         &exported,
         &ok_analyses,
         &pure_i32,
+        options,
+    ))
+}
+
+/// Compile a single Kodra bytecode chunk (plus any DynamicHost-eligible sibling functions
+/// it transitively calls) into a [`CompileMode::DynamicHost`] `.wasm` module importing the
+/// `"kodra"` Host ABI and exporting the entry function under `export_name`.
+///
+/// The exported function uses signature `(param $this i64, param $p0 i64, ...) -> (result i64)`.
+pub fn compile_chunk_dynamic(
+    program: &CompiledProgram,
+    chunk_idx: usize,
+    export_name: &str,
+    options: DynamicCompileOptions,
+) -> Result<WasmCompileReport, WasmAotError> {
+    let global_fn_map = build_global_fn_map(program);
+    let mutated_globals = collect_mutated_globals(program);
+
+    let root = analyze_chunk_dynamic(program, chunk_idx, &global_fn_map, &mutated_globals)?;
+    let mut analyses: FxHashMap<usize, ChunkAnalysis> = FxHashMap::default();
+    let mut order: Vec<usize> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    if options.enable_direct_calls {
+        for &callee in &root.direct_callees {
+            if callee != chunk_idx {
+                queue.push_back(callee);
+            }
+        }
+    }
+    order.push(chunk_idx);
+    analyses.insert(chunk_idx, root);
+
+    while let Some(cidx) = queue.pop_front() {
+        if analyses.contains_key(&cidx) {
+            continue;
+        }
+        // In DynamicHost mode, if a transitive callee is ineligible (e.g. async or upvalues),
+        // simply skip it and let the caller dispatch dynamically through `kodra.call`!
+        if let Ok(a) = analyze_chunk_dynamic(program, cidx, &global_fn_map, &mutated_globals) {
+            if options.enable_direct_calls {
+                for &callee in &a.direct_callees {
+                    if !analyses.contains_key(&callee) {
+                        queue.push_back(callee);
+                    }
+                }
+            }
+            order.push(cidx);
+            analyses.insert(cidx, a);
+        }
+    }
+
+    let exported = vec![(chunk_idx, export_name.to_owned())];
+    Ok(emit_dynamic_module(
+        program,
+        &order,
+        &exported,
+        &analyses,
+        options,
+    ))
+}
+
+/// Compile all DynamicHost-eligible named functions in a `CompiledProgram` into a single
+/// [`CompileMode::DynamicHost`] `.wasm` module importing `"kodra"` host functions backed
+/// by `kodra_vm::Vm`.
+///
+/// Every exported function receives `(param $this i64, param $p0 i64, ...) -> (result i64)`.
+pub fn compile_program_dynamic(
+    program: &CompiledProgram,
+    interner: &Interner,
+    options: DynamicCompileOptions,
+) -> Result<WasmCompileReport, WasmAotError> {
+    let global_fn_map = build_global_fn_map(program);
+    let mutated_globals = collect_mutated_globals(program);
+
+    let mut ok_analyses: FxHashMap<usize, ChunkAnalysis> = FxHashMap::default();
+    for cidx in 1..program.chunks.len() {
+        if let Ok(a) = analyze_chunk_dynamic(program, cidx, &global_fn_map, &mutated_globals) {
+            ok_analyses.insert(cidx, a);
+        }
+    }
+
+    if ok_analyses.is_empty() {
+        return Err(WasmAotError::NoEligibleFunctions);
+    }
+
+    let mut all_chunks: Vec<usize> = ok_analyses.keys().copied().collect();
+    all_chunks.sort_unstable();
+
+    let mut exported: Vec<(usize, String)> = Vec::new();
+    let mut used_names: FxHashSet<String> = FxHashSet::default();
+    let mut exported_chunks: FxHashSet<usize> = FxHashSet::default();
+
+    let mut top_level: Vec<(usize, Atom)> = global_fn_map
+        .iter()
+        .filter(|(_, cidx)| ok_analyses.contains_key(cidx))
+        .map(|(&atom, &cidx)| (cidx, atom))
+        .collect();
+    top_level.sort_unstable_by_key(|&(cidx, _)| cidx);
+
+    for (cidx, atom) in top_level {
+        let name = interner.resolve(atom).to_owned();
+        if used_names.insert(name.clone()) {
+            exported.push((cidx, name));
+            exported_chunks.insert(cidx);
+        }
+    }
+
+    for &cidx in &all_chunks {
+        if exported_chunks.contains(&cidx) {
+            continue;
+        }
+        if let Some(atom) = program.chunks[cidx].name {
+            let name = interner.resolve(atom).to_owned();
+            if used_names.insert(name.clone()) {
+                exported.push((cidx, name));
+                exported_chunks.insert(cidx);
+            }
+        }
+    }
+
+    if exported.is_empty() {
+        return Err(WasmAotError::NoEligibleFunctions);
+    }
+
+    Ok(emit_dynamic_module(
+        program,
+        &all_chunks,
+        &exported,
+        &ok_analyses,
         options,
     ))
 }

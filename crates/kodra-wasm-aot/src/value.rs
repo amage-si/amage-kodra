@@ -19,8 +19,13 @@ pub const TAG_PRIM: u64 = 0xfffa_0000_0000_0000;
 pub const TAG_STR: u64 = 0xfffb_0000_0000_0000;
 pub const TAG_OBJ: u64 = 0xfffc_0000_0000_0000;
 pub const TAG_SYM: u64 = 0xfffd_0000_0000_0000;
+pub const TAG_BIGINT: u64 = 0xfffe_0000_0000_0000;
 
-/// Internal tag used only inside a Wasm module for static intra-module function references.
+/// Special exception sentinel matching `kodra_vm::JIT_EXCEPTION_BITS`.
+pub const JIT_EXCEPTION_BITS: u64 = 0xffff_0000_0000_0001;
+
+/// Internal tag used only inside standalone zero-import Wasm modules for static
+/// intra-module function references (never emitted in `DynamicHost` mode).
 pub(crate) const TAG_FN_REF: u64 = 0xfffe_0000_0000_0000;
 
 pub const VAL_UNDEFINED: u64 = TAG_PRIM | 0;
