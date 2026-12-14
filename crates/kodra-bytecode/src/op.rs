@@ -68,6 +68,7 @@ pub enum Op {
     LoadInt,       // dst, imm_i32
     LoadConst,     // dst, imm_u32 (index in chunk.consts)
     LoadThis,      // dst
+    LoadArguments, // dst (array-like `arguments` object for current non-arrow call)
     LoadSuperCtor, // dst (resolves current class constructor's superclass)
     LoadSuperProto,// dst (resolves proto(home_proto) for super.method())
 
@@ -269,6 +270,7 @@ pub struct Chunk {
     pub is_async: bool,
     pub is_arrow: bool,
     pub has_rest_param: bool,
+    pub uses_arguments: bool,
     pub code: Vec<Instr>,
     pub consts: Vec<Constant>,
     pub prop_ics: Vec<PropIc>,
@@ -287,6 +289,7 @@ impl Chunk {
             is_async: false,
             is_arrow: false,
             has_rest_param: false,
+            uses_arguments: false,
             code: Vec::new(),
             consts: Vec::new(),
             prop_ics: Vec::new(),

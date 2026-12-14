@@ -30,7 +30,13 @@ pub fn disassemble_program(prog: &CompiledProgram, interner: &Interner) -> Strin
                 Op::LoadBool => {
                     let _ = writeln!(out, " r{}, {}", ins.dst, ins.flags != 0);
                 }
-                Op::LoadUndefined | Op::LoadNull | Op::LoadThis | Op::NewObject | Op::Inc | Op::Dec => {
+                Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadThis
+                | Op::LoadArguments
+                | Op::NewObject
+                | Op::Inc
+                | Op::Dec => {
                     let _ = writeln!(out, " r{}", ins.dst);
                 }
                 Op::GetGlobal | Op::SetGlobal | Op::DefineGlobal | Op::TypeofGlobal => {

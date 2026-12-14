@@ -380,7 +380,16 @@ impl Vm {
             self.heap.date_proto,
             self.heap.regexp_proto,
             self.heap.error_proto,
+            self.heap.type_error_proto,
+            self.heap.reference_error_proto,
+            self.heap.range_error_proto,
+            self.heap.syntax_error_proto,
+            self.heap.uri_error_proto,
+            self.heap.eval_error_proto,
             self.heap.promise_proto,
+            self.heap.iterator_proto,
+            self.heap.boolean_proto,
+            self.heap.symbol_proto,
             self.global_obj,
         ] {
             if proto != INVALID_OBJ {

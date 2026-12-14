@@ -258,6 +258,7 @@ pub fn instr_reads_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
         | Op::LoadInt
         | Op::LoadConst
         | Op::LoadThis
+        | Op::LoadArguments
         | Op::LoadSuperCtor
         | Op::LoadSuperProto
         | Op::GetGlobal

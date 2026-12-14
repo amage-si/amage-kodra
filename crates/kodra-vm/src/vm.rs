@@ -181,9 +181,20 @@ impl Vm {
             vm.heap.date_proto,
             vm.heap.regexp_proto,
             vm.heap.error_proto,
+            vm.heap.type_error_proto,
+            vm.heap.reference_error_proto,
+            vm.heap.range_error_proto,
+            vm.heap.syntax_error_proto,
+            vm.heap.uri_error_proto,
+            vm.heap.eval_error_proto,
             vm.heap.promise_proto,
+            vm.heap.iterator_proto,
+            vm.heap.boolean_proto,
+            vm.heap.symbol_proto,
         ] {
-            vm.heap.mark_as_proto(p);
+            if p != INVALID_OBJ {
+                vm.heap.mark_as_proto(p);
+            }
         }
         vm.heap.alloc_since_gc = 0;
         vm.sync_jit_ptrs();
@@ -1287,6 +1298,10 @@ impl Vm {
                         Value::NULL
                     };
                     self.regs[base + ins.dst as usize] = super_proto;
+                }
+                Op::LoadArguments => {
+                    let arr = self.heap.alloc_array(Vec::new());
+                    self.regs[base + ins.dst as usize] = Value::from_obj_id(arr);
                 }
                 Op::GetGlobal => {
                     let atom = Atom(ins.get_u32());
