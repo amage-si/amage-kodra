@@ -19,7 +19,8 @@ pub struct Shape {
     pub prop_index: FxHashMap<Atom, u16>,
     pub transitions: FxHashMap<Atom, ShapeId>,
     pub proto_transitions: FxHashMap<u32, ShapeId>,
-    fast_transition: (Atom, ShapeId),
+    fast_transitions: [(Atom, ShapeId); 4],
+    fast_next: u8,
 }
 
 impl Shape {
@@ -30,8 +31,16 @@ impl Shape {
             prop_index: FxHashMap::default(),
             transitions: FxHashMap::default(),
             proto_transitions: FxHashMap::default(),
-            fast_transition: (Atom(u32::MAX), u32::MAX),
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            fast_next: 0,
         }
+    }
+
+    #[inline(always)]
+    fn record_fast_transition(&mut self, key: Atom, next: ShapeId) {
+        let idx = (self.fast_next & 3) as usize;
+        self.fast_transitions[idx] = (key, next);
+        self.fast_next = self.fast_next.wrapping_add(1);
     }
 
     #[inline(always)]
@@ -97,9 +106,11 @@ impl ShapeTable {
     #[inline]
     pub fn transition_add(&mut self, from: ShapeId, key: Atom) -> (ShapeId, u16) {
         let parent = &self.shapes[from as usize];
-        // Fast path 1: 1-entry MRU transition hit (zero hashing, zero linear scan)
-        if parent.fast_transition.1 != u32::MAX && parent.fast_transition.0 == key {
-            return (parent.fast_transition.1, parent.prop_order.len() as u16);
+        // Fast path 1: 4-entry inline polymorphic transition cache (zero hashing, zero lookup)
+        for &(fk, fnext) in &parent.fast_transitions {
+            if fnext != u32::MAX && fk == key {
+                return (fnext, parent.prop_order.len() as u16);
+            }
         }
         // Fast path 2: property already exists in `from`
         if let Some(slot) = parent.lookup(key) {
@@ -108,7 +119,7 @@ impl ShapeTable {
         // Fast path 3: cached outgoing transition in map
         if let Some(&next) = parent.transitions.get(&key) {
             let slot = parent.prop_order.len() as u16;
-            self.shapes[from as usize].fast_transition = (key, next);
+            self.shapes[from as usize].record_fast_transition(key, next);
             return (next, slot);
         }
         // Cold path: create a new child Shape
@@ -139,11 +150,12 @@ impl ShapeTable {
             prop_index,
             transitions: FxHashMap::default(),
             proto_transitions: FxHashMap::default(),
-            fast_transition: (Atom(u32::MAX), u32::MAX),
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            fast_next: 0,
         });
         let from_shape = &mut self.shapes[from as usize];
         from_shape.transitions.insert(key, next_id);
-        from_shape.fast_transition = (key, next_id);
+        from_shape.record_fast_transition(key, next_id);
         (next_id, slot)
     }
 
