@@ -5724,12 +5724,6 @@ fn guarded_object_define_property(vm: &mut Vm, this: Value, args: &[Value]) -> R
             let has_get_or_set = vm.heap.get_prop_chain(doid, atoms::GET).is_some()
                 || vm.heap.get_prop_chain(doid, atoms::SET_FN).is_some();
             if !has_get_or_set {
-                if ks == "length" {
-                    if let Some((val, _, _)) = vm.heap.get_prop_chain(doid, atoms::VALUE) {
-                        vm.set_array_length(oid, val)?;
-                    }
-                    return Ok(obj);
-                }
                 if let Some(idx) = parse_canonical_array_index(&ks) {
                     if (idx as usize) >= MAX_DENSE_ARRAY_LEN {
                         let atom = vm.interner.intern(&ks);
@@ -5776,9 +5770,8 @@ fn guarded_object_define_properties(
             let prop_order = &vm.heap.shapes.get(pshape).prop_order;
             let needs_guard = prop_order.iter().any(|&atom| {
                 let s = vm.interner.resolve(atom);
-                s == "length"
-                    || parse_canonical_array_index(s)
-                        .is_some_and(|idx| (idx as usize) >= MAX_DENSE_ARRAY_LEN)
+                parse_canonical_array_index(s)
+                    .is_some_and(|idx| (idx as usize) >= MAX_DENSE_ARRAY_LEN)
             });
             if needs_guard {
                 let mut indices: Vec<(u32, Atom, u16)> = Vec::new();
