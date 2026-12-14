@@ -512,7 +512,7 @@ fn is_pure_non_throwing_between_get_and_call(chunk: &Chunk, ins: kodra_bytecode:
         | Op::Gte => true,
         Op::LoadConst => matches!(
             chunk.consts.get(ins.get_u32() as usize),
-            Some(kodra_bytecode::Constant::Float(_))
+            Some(kodra_bytecode::Constant::Float(_) | kodra_bytecode::Constant::Str(_))
         ),
         _ => false,
     }

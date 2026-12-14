@@ -80,7 +80,7 @@ fn emit_box_i32(b: &mut FunctionBuilder, i32v: ClVal) -> ClVal {
 }
 
 #[inline]
-fn emit_box_u32(b: &mut FunctionBuilder, u32v: ClVal, mem_plain: MemFlagsData, bitwise_only: bool) -> ClVal {
+pub fn emit_box_u32(b: &mut FunctionBuilder, u32v: ClVal, mem_plain: MemFlagsData, bitwise_only: bool) -> ClVal {
     if bitwise_only {
         return emit_box_i32(b, u32v);
     }
@@ -112,25 +112,14 @@ fn emit_unbox_num_to_f64_inline(b: &mut FunctionBuilder, v: ClVal, mem_plain: Me
 /// Converts a verified JS numeric `Value` (`v < TAG_PRIM`) to a wrapping 32-bit integer
 /// matching ECMA-262 `ToInt32` / `ToUint32` for all `i32` values and all `f64` values in
 /// `[-2^31, 2^32)`. Jumps to `slow_blk` for NaN/Inf/out-of-range floats.
+/// Compact 1-block IR (down from 4 blocks) using branchless int/f64 unboxing.
 pub fn emit_num_to_wrap_i32(
     b: &mut FunctionBuilder,
     val: ClVal,
     mem_plain: MemFlagsData,
     slow_blk: Block,
 ) -> ClVal {
-    let is_i = pic::emit_is_tag(b, val, TAG_INT);
-    let int_blk = b.create_block();
-    let flt_blk = b.create_block();
-    let got_blk = b.create_block();
-    b.append_block_param(got_blk, types::I32);
-    b.ins().brif(is_i, int_blk, &[], flt_blk, &[]);
-
-    b.switch_to_block(int_blk);
-    let iv = b.ins().ireduce(types::I32, val);
-    b.ins().jump(got_blk, &[iv.into()]);
-
-    b.switch_to_block(flt_blk);
-    let fv = b.ins().bitcast(types::F64, mem_plain, val);
+    let fv = emit_unbox_num_to_f64_inline(b, val, mem_plain);
     let lo_c = b.ins().f64const(-2147483648.0);
     let hi_c = b.ins().f64const(4294967296.0);
     let ge_lo = b.ins().fcmp(FloatCC::GreaterThanOrEqual, fv, lo_c);
@@ -141,11 +130,7 @@ pub fn emit_num_to_wrap_i32(
 
     b.switch_to_block(conv_blk);
     let i64v = b.ins().fcvt_to_sint_sat(types::I64, fv);
-    let i32v = b.ins().ireduce(types::I32, i64v);
-    b.ins().jump(got_blk, &[i32v.into()]);
-
-    b.switch_to_block(got_blk);
-    b.block_params(got_blk)[0]
+    b.ins().ireduce(types::I32, i64v)
 }
 
 /// Emits an inline typed load from `(ta_ptr, idx_u, ta_kind)` (caller guarantees `idx_u < len`
@@ -379,18 +364,23 @@ pub fn emit_ta_store_exact(
     idx_u: ClVal,
     exact_kind: TypedArrayKind,
     val: ClVal,
+    val_is_f64: bool,
     slow_blk: Block,
     done_blk: Block,
 ) {
     let mem = mem_unaligned_notrap();
     match exact_kind {
         TypedArrayKind::Float64 | TypedArrayKind::Float32 => {
-            let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
-            let is_num = b.ins().icmp(IntCC::UnsignedLessThan, val, prim_c);
-            let ok_blk = b.create_block();
-            b.ins().brif(is_num, ok_blk, &[], slow_blk, &[]);
-            b.switch_to_block(ok_blk);
-            let fv = emit_unbox_num_to_f64_inline(b, val, mem_plain);
+            let fv = if val_is_f64 {
+                b.ins().bitcast(types::F64, mem_plain, val)
+            } else {
+                let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+                let is_num = b.ins().icmp(IntCC::UnsignedLessThan, val, prim_c);
+                let ok_blk = b.create_block();
+                b.ins().brif(is_num, ok_blk, &[], slow_blk, &[]);
+                b.switch_to_block(ok_blk);
+                emit_unbox_num_to_f64_inline(b, val, mem_plain)
+            };
             if exact_kind == TypedArrayKind::Float64 {
                 let off = b.ins().ishl_imm_u(idx_u, 3);
                 let addr = b.ins().iadd(ta_ptr, off);
@@ -505,13 +495,19 @@ pub fn emit_dv_get(
     dv_len: ClVal,
     off_val: ClVal,
     le_val_opt: Option<ClVal>,
+    const_le: Option<bool>,
     kind: TypedArrayKind,
     bitwise_only: bool,
     slow_blk: Block,
 ) -> ClVal {
     let mem = mem_unaligned_notrap();
     let es = kind.element_size();
-    let is_le = if es > 1 {
+    let static_le = if le_val_opt.is_none() {
+        Some(false)
+    } else {
+        const_le
+    };
+    let is_le = if es > 1 && static_le.is_none() {
         Some(emit_decode_le_flag(b, le_val_opt, slow_blk))
     } else {
         None
@@ -519,15 +515,39 @@ pub fn emit_dv_get(
     let addr = emit_dv_checked_addr(b, ptr_ty, dv_ptr, dv_len, off_val, es, slow_blk);
 
     let maybe_swap = |b: &mut FunctionBuilder, v: ClVal| -> ClVal {
-        let le = is_le.unwrap();
-        let swapped = b.ins().bswap(v);
-        #[cfg(target_endian = "little")]
-        {
-            b.ins().select(le, v, swapped)
-        }
-        #[cfg(target_endian = "big")]
-        {
-            b.ins().select(le, swapped, v)
+        match static_le {
+            Some(true) => {
+                #[cfg(target_endian = "little")]
+                {
+                    v
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    b.ins().bswap(v)
+                }
+            }
+            Some(false) => {
+                #[cfg(target_endian = "little")]
+                {
+                    b.ins().bswap(v)
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    v
+                }
+            }
+            None => {
+                let le = is_le.unwrap();
+                let swapped = b.ins().bswap(v);
+                #[cfg(target_endian = "little")]
+                {
+                    b.ins().select(le, v, swapped)
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    b.ins().select(le, swapped, v)
+                }
+            }
         }
     };
 
@@ -590,6 +610,7 @@ pub fn emit_dv_set(
     off_val: ClVal,
     val: ClVal,
     le_val_opt: Option<ClVal>,
+    const_le: Option<bool>,
     kind: TypedArrayKind,
     slow_blk: Block,
 ) -> ClVal {
@@ -603,22 +624,51 @@ pub fn emit_dv_set(
     b.ins().brif(is_num, num_ok, &[], slow_blk, &[]);
     b.switch_to_block(num_ok);
 
-    let is_le = if es > 1 {
+    let static_le = if le_val_opt.is_none() {
+        Some(false)
+    } else {
+        const_le
+    };
+    let is_le = if es > 1 && static_le.is_none() {
         Some(emit_decode_le_flag(b, le_val_opt, slow_blk))
     } else {
         None
     };
 
     let maybe_swap = |b: &mut FunctionBuilder, v: ClVal| -> ClVal {
-        let le = is_le.unwrap();
-        let swapped = b.ins().bswap(v);
-        #[cfg(target_endian = "little")]
-        {
-            b.ins().select(le, v, swapped)
-        }
-        #[cfg(target_endian = "big")]
-        {
-            b.ins().select(le, swapped, v)
+        match static_le {
+            Some(true) => {
+                #[cfg(target_endian = "little")]
+                {
+                    v
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    b.ins().bswap(v)
+                }
+            }
+            Some(false) => {
+                #[cfg(target_endian = "little")]
+                {
+                    b.ins().bswap(v)
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    v
+                }
+            }
+            None => {
+                let le = is_le.unwrap();
+                let swapped = b.ins().bswap(v);
+                #[cfg(target_endian = "little")]
+                {
+                    b.ins().select(le, v, swapped)
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    b.ins().select(le, swapped, v)
+                }
+            }
         }
     };
 
