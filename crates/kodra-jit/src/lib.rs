@@ -57,6 +57,8 @@ struct HelperIds {
     is_truthy: FuncId,
     to_i32: FuncId,
     to_f64: FuncId,
+    inc_dec: FuncId,
+    neg_slow: FuncId,
     get_global: FuncId,
     set_global: FuncId,
     get_prop: FuncId,
@@ -112,6 +114,8 @@ struct HelperRefs {
     is_truthy: FuncRef,
     to_i32: FuncRef,
     to_f64: FuncRef,
+    inc_dec: FuncRef,
+    neg_slow: FuncRef,
     get_global: FuncRef,
     set_global: FuncRef,
     get_prop: FuncRef,
@@ -169,6 +173,8 @@ impl HelperIds {
             is_truthy: module.declare_func_in_func(self.is_truthy, func),
             to_i32: module.declare_func_in_func(self.to_i32, func),
             to_f64: module.declare_func_in_func(self.to_f64, func),
+            inc_dec: module.declare_func_in_func(self.inc_dec, func),
+            neg_slow: module.declare_func_in_func(self.neg_slow, func),
             get_global: module.declare_func_in_func(self.get_global, func),
             set_global: module.declare_func_in_func(self.set_global, func),
             get_prop: module.declare_func_in_func(self.get_prop, func),
@@ -429,6 +435,8 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
     jb.symbol("kodra_jit_is_truthy", jit_helpers::jit_is_truthy as *const u8);
     jb.symbol("kodra_jit_to_i32", jit_helpers::jit_to_i32 as *const u8);
     jb.symbol("kodra_jit_to_f64", jit_helpers::jit_to_f64 as *const u8);
+    jb.symbol("kodra_jit_inc_dec", jit_helpers::jit_inc_dec as *const u8);
+    jb.symbol("kodra_jit_neg_slow", jit_helpers::jit_neg_slow as *const u8);
     jb.symbol("kodra_jit_get_global", jit_helpers::jit_get_global_at as *const u8);
     jb.symbol("kodra_jit_set_global", jit_helpers::jit_set_global as *const u8);
     jb.symbol("kodra_jit_get_prop", jit_helpers::jit_get_prop_at as *const u8);
@@ -561,6 +569,8 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         is_truthy: decl(&mut module, "kodra_jit_is_truthy", &[ptr_ty, types::I64], Some(types::I32))?,
         to_i32: decl(&mut module, "kodra_jit_to_i32", &[ptr_ty, types::I64], Some(types::I32))?,
         to_f64: decl(&mut module, "kodra_jit_to_f64", &[ptr_ty, types::I64], Some(types::F64))?,
+        inc_dec: decl(&mut module, "kodra_jit_inc_dec", &[ptr_ty, types::I64, types::I32], Some(types::I64))?,
+        neg_slow: decl(&mut module, "kodra_jit_neg_slow", &[ptr_ty, types::I64], Some(types::I64))?,
         get_global: decl(&mut module, "kodra_jit_get_global", &[ptr_ty, types::I32, types::I64], Some(types::I64))?,
         set_global: decl(&mut module, "kodra_jit_set_global", &[ptr_ty, types::I32, types::I64], None)?,
         get_prop: decl(&mut module, "kodra_jit_get_prop", &[ptr_ty, types::I64, types::I32, types::I64], Some(types::I64))?,
@@ -7176,12 +7186,13 @@ fn compile_boxed_body(
                     b.ins().jump(done, &[nbits.into()]);
 
                     b.switch_to_block(slow);
-                    let fcall = b.ins().call(h.to_f64, &[vm_ptr, cur]);
-                    let fv = b.inst_results(fcall)[0];
-                    let df = b.ins().f64const(delta as f64);
-                    let nf = b.ins().fadd(fv, df);
-                    let nbits = b.ins().bitcast(types::I64, mem_plain, nf);
-                    b.ins().jump(done, &[nbits.into()]);
+                    b.set_cold_block(slow);
+                    let dc = b.ins().iconst(types::I32, delta);
+                    let call = b.ins().call(h.inc_dec, &[vm_ptr, cur, dc]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
                     let res = b.block_params(done)[0];
@@ -7661,11 +7672,12 @@ fn compile_boxed_body(
                     b.ins().jump(done, &[bits.into()]);
 
                     b.switch_to_block(slow);
-                    let call = b.ins().call(h.to_f64, &[vm_ptr, v]);
-                    let fv = b.inst_results(call)[0];
-                    let nf = b.ins().fneg(fv);
-                    let bits = b.ins().bitcast(types::I64, mem_plain, nf);
-                    b.ins().jump(done, &[bits.into()]);
+                    b.set_cold_block(slow);
+                    let call = b.ins().call(h.neg_slow, &[vm_ptr, v]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
 
                     b.switch_to_block(done);
                     let res = b.block_params(done)[0];

@@ -9658,6 +9658,51 @@ pub mod jit_helpers {
         vm.to_number(Value::from_bits(a))
     }
 
+    pub extern "C" fn jit_inc_dec(vm: *mut Vm, a: u64, delta: i32) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let v = Value::from_bits(a);
+        let res = if v.is_bigint() {
+            if delta >= 0 {
+                crate::bigint::bigint_inc(vm, v)
+            } else {
+                crate::bigint::bigint_dec(vm, v)
+            }
+        } else {
+            vm.try_to_number(v)
+                .map(|n| Value::from_f64(n + (delta as f64)))
+        };
+        match res {
+            Ok(out) => {
+                vm.sync_jit_ptrs();
+                out.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
+    }
+
+    pub extern "C" fn jit_neg_slow(vm: *mut Vm, a: u64) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let v = Value::from_bits(a);
+        let res = if v.is_bigint() {
+            crate::bigint::bigint_neg(vm, v)
+        } else {
+            vm.try_to_number(v).map(|n| Value::from_f64(-n))
+        };
+        match res {
+            Ok(out) => {
+                vm.sync_jit_ptrs();
+                out.bits()
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+        }
+    }
+
     pub extern "C" fn jit_get_global(vm: *mut Vm, atom: u32) -> u64 {
         let vm = unsafe { &mut *vm };
         let atom = Atom(atom);

@@ -1096,15 +1096,10 @@ fn resolve_jit_chunk(vm: &Vm, cb: Value) -> Option<(u32, usize)> {
     None
 }
 
-/// Integration hook for zero-malloc array allocation from a stack slice
-/// (can be switched to `vm.heap.alloc_array_from_slice(elems)` after Wave 2 merge).
+/// Zero-malloc array allocation from a stack slice using `Heap`'s recycled `free_arrays` pool.
 #[inline(always)]
 fn alloc_array_slice(vm: &mut Vm, elems: &[Value]) -> u32 {
-    if elems.is_empty() {
-        vm.heap.alloc_array(Vec::new())
-    } else {
-        vm.heap.alloc_array(elems.to_vec())
-    }
+    vm.heap.alloc_array_from_slice(elems)
 }
 
 /// Set `vm.jit_closure_obj` and `vm.jit_closure_uv_ptr` for a direct JIT closure loop,
@@ -16399,8 +16394,7 @@ fn alloc_raw_str_slice<S: for<'a> From<&'a str> + AsRef<str>>(
     }
 }
 
-/// Integration hook for zero-malloc array allocation from a stack slice
-/// (can be switched to `vm.heap.alloc_array_with_shape_from_slice` after Wave 2 merge).
+/// Zero-malloc RegExp match array allocation from a stack slice using `Heap`'s recycled `free_arrays` pool.
 #[inline(always)]
 fn alloc_match_array_from_slice(
     vm: &mut Vm,
@@ -16410,9 +16404,8 @@ fn alloc_match_array_from_slice(
     input_sid: u32,
     groups_val: Value,
 ) -> Value {
-    let arr_oid = vm.heap.alloc_array(elems.to_vec());
+    let arr_oid = vm.heap.alloc_array_with_shape_from_slice(match_shape, elems);
     let obj = &mut vm.heap.objects[arr_oid as usize];
-    obj.shape = match_shape;
     obj.slot_len = 3;
     obj.inline_slots[0] = Value::from_int(index);
     obj.inline_slots[1] = Value::from_str_id(input_sid);
