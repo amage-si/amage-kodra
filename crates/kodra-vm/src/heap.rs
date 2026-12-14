@@ -98,13 +98,27 @@ pub struct ClosureData {
     pub home_proto: u32,
 }
 
+#[repr(C, u8)]
 #[derive(Debug, Clone, Copy)]
 pub enum UpvalueState {
     /// Open: points directly to `vm.regs[stack_idx]`.
-    Open(usize),
+    Open(usize) = 0,
     /// Closed: owns the captured value after the defining frame returns.
-    Closed(Value),
+    Closed(Value) = 1,
 }
+
+const _: () = assert!(std::mem::size_of::<UpvalueState>() == 16);
+
+/// `#[repr(C)]` flat closure metadata header for direct Cranelift JIT closure & upvalue dispatch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureHeader {
+    pub chunk_idx: u32,
+    pub uv_len: u32,
+    pub uv_ptr: *const u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ClosureHeader>() == 16);
 
 pub type NativeFnPtr = fn(&mut crate::vm::Vm, Value, &[Value]) -> Result<Value, Value>;
 
@@ -248,6 +262,11 @@ pub struct GeneratorData {
     pub pending_finally_ret: Option<Value>,
     pub is_async: bool,
     pub state: GeneratorState,
+    /// `true` iff no handlers, upvalues, args_obj, saved_args, yield*, or pending finally state exist.
+    pub is_simple: bool,
+    /// Cached shape & `proto_epoch` verifying unmodified `%GeneratorPrototype%.next` in 3 compares.
+    pub cached_clean_shape: ShapeId,
+    pub cached_clean_epoch: u64,
 }
 
 impl GeneratorData {
@@ -271,6 +290,9 @@ impl GeneratorData {
             pending_finally_ret: None,
             is_async: false,
             state: GeneratorState::Completed,
+            is_simple: false,
+            cached_clean_shape: u32::MAX,
+            cached_clean_epoch: 0,
         }
     }
 
@@ -287,6 +309,7 @@ impl GeneratorData {
         self.pending_finally_err = None;
         self.pending_finally_ret = None;
         self.state = GeneratorState::Completed;
+        self.is_simple = false;
     }
 }
 
@@ -381,10 +404,25 @@ pub struct ProxyData {
     pub revoked: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WeakMapData {
     /// Keyed by raw `Value::bits()` (object or non-registered symbol).
     pub entries: FxHashMap<u64, Value>,
+    /// Fast 1-entry inline storage (used alone when `entries.is_empty()`) and MRU cache when non-empty.
+    /// `0` means empty/invalid (all valid weak key `Value::bits()` have high tag bits `>= 0xfffc`).
+    pub inline_key: u64,
+    pub inline_val: Value,
+}
+
+impl Default for WeakMapData {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            inline_key: 0,
+            inline_val: Value::UNDEFINED,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -429,6 +467,7 @@ pub struct Heap {
     /// Logical `(length, oid)` overrides for sparse arrays whose length exceeds their dense backing `Vec`.
     pub array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
     pub closures: Vec<ClosureData>,
+    pub closure_headers: Vec<ClosureHeader>,
     pub upvalues: Vec<UpvalueState>,
     pub native_fns: Vec<NativeFnData>,
     pub bound_fns: Vec<BoundFnData>,
@@ -517,6 +556,14 @@ pub struct Heap {
     pub weak_map_root_shape: ShapeId,
     pub weak_set_root_shape: ShapeId,
     pub weak_ref_root_shape: ShapeId,
+    /// Cached `{ value, done }` shape for zero-transition iterator result allocation.
+    pub iter_result_shape: ShapeId,
+    /// Permanently pinned `0n` and `1n` BigInt IDs (always marked as GC roots).
+    pub bigint_zero_id: u32,
+    pub bigint_one_id: u32,
+    /// `true` iff any `BigIntVal` in `self.bigints` may hold a heap-allocated `InlineLimbs::Heap`.
+    /// When `false`, GC sweeps `bigints` purely via the compact mark BitSet without touching `self.bigints`!
+    pub has_heap_bigints: bool,
 
     // GC free lists for O(1) slot reuse across all arena tables
     pub free_objects: Vec<u32>,
@@ -570,6 +617,7 @@ impl Heap {
             array_headers: Vec::with_capacity(1024),
             array_sparse_lengths: FxHashMap::default(),
             closures: Vec::with_capacity(256),
+            closure_headers: Vec::with_capacity(256),
             upvalues: Vec::with_capacity(256),
             native_fns: Vec::with_capacity(256),
             bound_fns: Vec::with_capacity(32),
@@ -654,6 +702,10 @@ impl Heap {
             weak_map_root_shape: 0,
             weak_set_root_shape: 0,
             weak_ref_root_shape: 0,
+            iter_result_shape: 0,
+            bigint_zero_id: 0,
+            bigint_one_id: 1,
+            has_heap_bigints: false,
             free_objects: Vec::new(),
             free_arrays: Vec::new(),
             free_overflow: Vec::new(),
@@ -686,6 +738,9 @@ impl Heap {
         };
         // String 0 is always empty string ""
         heap.alloc_str("");
+        // BigInt 0 is always `0n` and BigInt 1 is always `1n` (pinned GC roots)
+        heap.bigint_zero_id = heap.alloc_bigint(BigIntVal::zero());
+        heap.bigint_one_id = heap.alloc_bigint(BigIntVal::from_u64(1));
         heap.alloc_since_gc = 0;
         heap
     }
@@ -775,22 +830,42 @@ impl Heap {
     }
 
     /// Allocate a plain object directly in a cached final `ShapeId` with its initial slot values!
-    #[inline]
+    #[inline(always)]
     pub fn alloc_literal_obj(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
         self.alloc_since_gc += 1;
-        let mut obj = JsObject::new(shape, ObjKind::Plain, NO_EXTRA);
-        obj.slot_len = vals.len() as u16;
-        let inline_n = vals.len().min(INLINE_SLOTS);
-        obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
-        if vals.len() > INLINE_SLOTS {
-            obj.overflow = self.alloc_overflow(vals[INLINE_SLOTS..].to_vec());
-        }
+        let len = vals.len();
+        let overflow = if len > INLINE_SLOTS {
+            self.alloc_overflow(vals[INLINE_SLOTS..].to_vec())
+        } else {
+            NO_OVERFLOW
+        };
+        let inline_n = len.min(INLINE_SLOTS);
         if let Some(id) = self.free_objects.pop() {
-            self.objects[id as usize] = obj;
+            let obj = &mut self.objects[id as usize];
+            obj.shape = shape;
+            obj.kind = ObjKind::Plain;
+            obj.flags = 0;
+            obj.slot_len = len as u16;
+            obj.extra = NO_EXTRA;
+            obj.overflow = overflow;
+            obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
+            if inline_n < INLINE_SLOTS {
+                obj.inline_slots[inline_n..].fill(Value::UNDEFINED);
+            }
             id
         } else {
+            let mut inline_slots = [Value::UNDEFINED; INLINE_SLOTS];
+            inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
             let id = self.objects.len() as u32;
-            self.objects.push(obj);
+            self.objects.push(JsObject {
+                shape,
+                kind: ObjKind::Plain,
+                flags: 0,
+                slot_len: len as u16,
+                extra: NO_EXTRA,
+                overflow,
+                inline_slots,
+            });
             id
         }
     }
@@ -881,17 +956,25 @@ impl Heap {
 
     #[inline]
     pub fn alloc_closure(&mut self, chunk_idx: u32, upvalues: Vec<u32>) -> u32 {
+        let hdr = ClosureHeader {
+            chunk_idx,
+            uv_len: upvalues.len() as u32,
+            uv_ptr: upvalues.as_ptr(),
+        };
         let data = ClosureData {
             chunk_idx,
             upvalues,
             home_proto: INVALID_OBJ,
         };
         let cid = if let Some(id) = self.free_closures.pop() {
-            self.closures[id as usize] = data;
+            let idx = id as usize;
+            self.closures[idx] = data;
+            self.closure_headers[idx] = hdr;
             id
         } else {
             let id = self.closures.len() as u32;
             self.closures.push(data);
+            self.closure_headers.push(hdr);
             id
         };
         self.alloc_obj(self.fn_root_shape, ObjKind::Closure, cid)
@@ -1054,6 +1137,9 @@ impl Heap {
     #[inline]
     pub fn alloc_bigint(&mut self, bi: BigIntVal) -> u32 {
         self.alloc_since_gc += 1;
+        if bi.is_heap_allocated() {
+            self.has_heap_bigints = true;
+        }
         if let Some(id) = self.free_bigints.pop() {
             self.bigints[id as usize] = bi;
             id
@@ -1061,6 +1147,19 @@ impl Heap {
             let id = self.bigints.len() as u32;
             self.bigints.push(bi);
             id
+        }
+    }
+
+    /// Reserve a `BigIntVal` slot in-place (avoids 72-byte stack-to-heap copy on recycled slots!).
+    #[inline(always)]
+    pub fn alloc_bigint_slot(&mut self) -> (u32, &mut BigIntVal) {
+        self.alloc_since_gc += 1;
+        if let Some(id) = self.free_bigints.pop() {
+            (id, &mut self.bigints[id as usize])
+        } else {
+            let id = self.bigints.len() as u32;
+            self.bigints.push(BigIntVal::zero());
+            (id, &mut self.bigints[id as usize])
         }
     }
 
@@ -1406,12 +1505,19 @@ pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
         return f.to_bits();
     }
     if let Some(sid) = v.as_str_id() {
-        // Hash string contents directly so non-interned strings (>32 bytes) match!
+        let s = heap.str_ref(sid);
+        // All live strings with `len <= 32` are canonically interned in `Heap::str_intern`,
+        // so `v.bits()` (`TAG_STR | sid`) is globally unique with zero hashing or string deref!
+        if s.len() <= 32 {
+            return v.bits();
+        }
+        // Hash non-interned strings (>32 bytes) into the reserved `0xFFF8_...` tag space
+        // (strictly disjoint from all finite/Inf `f64`, canonical `NaN`, and `TAG_INT..=TAG_BIGINT`).
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         0x517cc1b727220a95u64.hash(&mut h);
-        heap.str_ref(sid).hash(&mut h);
-        return h.finish() | 1;
+        s.hash(&mut h);
+        return (h.finish() & 0x0000_FFFF_FFFF_FFFF) | 0xFFF8_0000_0000_0001;
     }
     if let Some(bid) = v.as_bigint_id() {
         return crate::bigint::bigint_hash_key(heap, bid);

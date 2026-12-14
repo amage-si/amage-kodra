@@ -1,6 +1,5 @@
 //! ES2025/2026 `Proxy`, `Reflect`, `WeakMap`, `WeakSet`, and `WeakRef` runtime & builtins.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::builtins::{
@@ -25,38 +24,25 @@ use rustc_hash::FxHashSet;
 const PROXY_CAP_CALLABLE: i32 = 1 << 0;
 const PROXY_CAP_CONSTRUCT: i32 = 1 << 1;
 
-const MAX_PROXY_DEPTH: usize = 256;
+const MAX_PROXY_DEPTH: u16 = 256;
 const MAX_ARRAY_LIKE_LEN: u64 = 10_000_000;
 
-thread_local! {
-    static PROXY_DEPTH: Cell<usize> = const { Cell::new(0) };
+#[inline(always)]
+fn enter_proxy_depth(vm: &mut Vm) -> Result<(), Value> {
+    if vm.proxy_depth >= MAX_PROXY_DEPTH {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            "Maximum call stack size exceeded",
+        ));
+    }
+    vm.proxy_depth += 1;
+    Ok(())
 }
 
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter(vm: &mut Vm) -> Result<Self, Value> {
-        let d = PROXY_DEPTH.with(|c| {
-            let next = c.get() + 1;
-            c.set(next);
-            next
-        });
-        if d > MAX_PROXY_DEPTH {
-            PROXY_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
-            return Err(throw_error_kind(
-                vm,
-                "RangeError",
-                "Maximum call stack size exceeded",
-            ));
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        PROXY_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
-    }
+#[inline(always)]
+fn leave_proxy_depth(vm: &mut Vm) {
+    vm.proxy_depth -= 1;
 }
 
 // ============================================================================
@@ -81,10 +67,16 @@ fn same_value(vm: &Vm, a: Value, b: Value) -> bool {
 }
 
 /// ECMA-262 §7.1.19 `ToPropertyKey(argument)`: always returns a `String` or `Symbol` `Value`.
+#[inline(always)]
 fn to_property_key(vm: &mut Vm, key: Value) -> Result<Value, Value> {
     if key.is_str() || key.is_sym() {
         return Ok(key);
     }
+    to_property_key_slow(vm, key)
+}
+
+#[cold]
+fn to_property_key_slow(vm: &mut Vm, key: Value) -> Result<Value, Value> {
     let prim = to_primitive(vm, key, false)?;
     if prim.is_sym() {
         return Ok(prim);
@@ -94,14 +86,13 @@ fn to_property_key(vm: &mut Vm, key: Value) -> Result<Value, Value> {
 }
 
 /// Convert an already-normalized property key (`String` or `Symbol` `Value`) to an `Atom`.
-#[inline]
+#[inline(always)]
 fn prop_key_val_to_atom(vm: &mut Vm, key: Value) -> Atom {
+    if let Some(sid) = key.as_str_id() {
+        return vm.str_id_to_atom(sid);
+    }
     if let Some(sym_id) = key.as_sym_id() {
         return sym_key_atom(vm, sym_id);
-    }
-    if let Some(sid) = key.as_str_id() {
-        let s = vm.heap.str_ref(sid).to_owned();
-        return vm.interner.intern(&s);
     }
     let s = vm.val_to_rust_string(key);
     vm.interner.intern(&s)
@@ -766,7 +757,13 @@ fn obj_define_own_prop_parsed(
 }
 
 fn obj_has_prop(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = obj_has_prop_inner(vm, oid, key);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn obj_has_prop_inner(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Proxy {
         return proxy_has(vm, oid, key);
@@ -782,8 +779,28 @@ fn obj_has_prop(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> {
     Ok(false)
 }
 
+#[inline(always)]
 fn obj_get(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    let (kind, flags) = {
+        let obj = &vm.heap.objects[oid as usize];
+        (obj.kind, obj.flags)
+    };
+    // Ultra-fast path for ordinary own data property lookup (zero 64B copy, zero depth guard, zero hash, zero alloc).
+    if kind == ObjKind::Plain {
+        let atom = prop_key_val_to_atom(vm, key);
+        if (flags & FLAG_HAS_OWN_META) == 0 || !vm.heap.accessors.contains_key(&(oid, atom)) {
+            if let Some(v) = vm.heap.get_own_prop(oid, atom) {
+                return Ok(v);
+            }
+        }
+    }
+    enter_proxy_depth(vm)?;
+    let res = obj_get_slow(vm, oid, key, receiver);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn obj_get_slow(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Value, Value> {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Proxy {
         return proxy_get(vm, oid, key, receiver);
@@ -807,12 +824,14 @@ fn obj_get(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Value, 
     }
 
     // Own property lookup (fast path for ordinary properties + accessors + array elements)
-    if let Some(acc) = vm.heap.accessors.get(&(oid, atom)).cloned() {
-        return if let Some(getter) = acc.getter {
-            vm.call_value(getter, receiver, &[])
-        } else {
-            Ok(Value::UNDEFINED)
-        };
+    if !vm.heap.accessors.is_empty() {
+        if let Some(acc) = vm.heap.accessors.get(&(oid, atom)).cloned() {
+            return if let Some(getter) = acc.getter {
+                vm.call_value(getter, receiver, &[])
+            } else {
+                Ok(Value::UNDEFINED)
+            };
+        }
     }
 
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_ARGUMENTS) == 0 {
@@ -856,7 +875,135 @@ fn obj_get(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Value, 
     Ok(Value::UNDEFINED)
 }
 
+/// Returns `true` iff `handler_oid` is a plain object whose prototype is null or clean `Object.prototype`
+/// and lacks both `getOwnPropertyDescriptor` and `defineProperty` traps (checked in 1 pass!).
+#[inline(always)]
+fn plain_handler_lacks_define_traps(vm: &mut Vm, handler_oid: u32) -> bool {
+    let (h_kind, h_flags, h_shape_id) = {
+        let h_obj = &vm.heap.objects[handler_oid as usize];
+        (h_obj.kind, h_obj.flags, h_obj.shape)
+    };
+    if h_kind != ObjKind::Plain {
+        return false;
+    }
+    let a_gopd = vm.atom_get_own_prop_desc;
+    let a_def = atoms::DEFINE_PROPERTY;
+    if (h_flags & FLAG_HAS_OWN_META) != 0
+        && (vm.heap.accessors.contains_key(&(handler_oid, a_gopd))
+            || vm.heap.accessors.contains_key(&(handler_oid, a_def)))
+    {
+        return false;
+    }
+    let h_shape = vm.heap.shapes.get(h_shape_id);
+    if let Some(slot) = h_shape.lookup(a_gopd) {
+        if !vm.heap.get_slot(handler_oid, slot).is_nullish() {
+            return false;
+        }
+    }
+    if let Some(slot) = h_shape.lookup(a_def) {
+        if !vm.heap.get_slot(handler_oid, slot).is_nullish() {
+            return false;
+        }
+    }
+    let h_proto = h_shape.proto;
+    if h_proto == INVALID_OBJ {
+        return true;
+    }
+    h_proto == vm.heap.object_proto && vm.object_proto_lacks_proxy_traps()
+}
+
+/// Fast zero-allocation write of `val` onto `receiver` for a writable data property `atom`
+/// (ECMA-262 §10.1.9.1 steps 2.a–2.e). Returns `Some(ok)` when handled without side effects.
+#[inline(always)]
+fn try_fast_set_on_receiver(
+    vm: &mut Vm,
+    oid: u32,
+    oid_slot: Option<u16>,
+    atom: Atom,
+    val: Value,
+    receiver: Value,
+) -> Option<bool> {
+    let Some(roid) = receiver.as_obj_id() else {
+        return Some(false);
+    };
+    // Case 1: receiver === target (direct plain object overwrite/add)
+    if roid == oid {
+        if let Some(slot) = oid_slot {
+            vm.heap.set_slot(oid, slot, val);
+            vm.note_proto_mutation(oid);
+            return Some(true);
+        }
+        let flags = vm.heap.objects[oid as usize].flags;
+        if (flags & FLAG_NON_EXTENSIBLE) != 0 {
+            return Some(false);
+        }
+        vm.heap.set_own_prop(oid, atom, val);
+        vm.note_proto_mutation(oid);
+        return Some(true);
+    }
+
+    let (r_kind, r_flags, r_shape, r_extra) = {
+        let r_obj = &vm.heap.objects[roid as usize];
+        (r_obj.kind, r_obj.flags, r_obj.shape, r_obj.extra)
+    };
+    // Case 2: receiver is another ordinary Plain object (FLAG_HAS_OWN_META == 0 implies no own accessors)
+    if r_kind == ObjKind::Plain
+        && (r_flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+    {
+        if let Some(r_slot) = vm.heap.shapes.get(r_shape).lookup(atom) {
+            vm.heap.set_slot(roid, r_slot, val);
+            vm.note_proto_mutation(roid);
+            return Some(true);
+        }
+        if (r_flags & FLAG_NON_EXTENSIBLE) != 0 {
+            return Some(false);
+        }
+        vm.heap.set_own_prop(roid, atom, val);
+        vm.note_proto_mutation(roid);
+        return Some(true);
+    }
+
+    // Case 3: receiver is a Proxy whose handler has neither `getOwnPropertyDescriptor`
+    // nor `defineProperty` traps (the exact hot path of `Reflect.set(target, prop, val, receiver)`!).
+    if r_kind == ObjKind::Proxy && vm.proxy_depth + 2 <= MAX_PROXY_DEPTH {
+        let p = vm.heap.proxies[r_extra as usize];
+        if !p.revoked && p.target != INVALID_OBJ && p.handler != INVALID_OBJ {
+            if plain_handler_lacks_define_traps(vm, p.handler) {
+                let pt = p.target;
+                let (pt_kind, pt_flags, pt_shape) = {
+                    let pt_obj = &vm.heap.objects[pt as usize];
+                    (pt_obj.kind, pt_obj.flags, pt_obj.shape)
+                };
+                if pt_kind == ObjKind::Plain
+                    && (pt_flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+                {
+                    // `pt == oid` is the canonical reactive Proxy case: reuse `oid_slot` directly!
+                    let existing_slot = if pt == oid {
+                        oid_slot
+                    } else {
+                        vm.heap.shapes.get(pt_shape).lookup(atom)
+                    };
+                    if let Some(slot) = existing_slot {
+                        vm.heap.set_slot(pt, slot, val);
+                        vm.note_proto_mutation(pt);
+                        return Some(true);
+                    }
+                    if (pt_flags & FLAG_NON_EXTENSIBLE) != 0 {
+                        return Some(false);
+                    }
+                    vm.heap.set_own_prop(pt, atom, val);
+                    vm.note_proto_mutation(pt);
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// ECMA-262 §10.1.9.1 `OrdinarySetWithOwnDescriptor(O, P, V, Receiver, ownDesc)`.
+#[inline(always)]
 fn obj_set(
     vm: &mut Vm,
     oid: u32,
@@ -864,7 +1011,48 @@ fn obj_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    let (kind, flags, shape) = {
+        let obj = &vm.heap.objects[oid as usize];
+        (obj.kind, obj.flags, obj.shape)
+    };
+    if kind == ObjKind::Plain
+        && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+    {
+        let atom = prop_key_val_to_atom(vm, key);
+        if let Some(slot) = vm.heap.shapes.get(shape).lookup(atom) {
+            if let Some(ok) = try_fast_set_on_receiver(vm, oid, Some(slot), atom, val, receiver) {
+                return Ok(ok);
+            }
+        } else {
+            // Missing own prop on plain object whose proto is clean `Object.prototype`
+            let proto = vm.heap.shapes.get(shape).proto;
+            let clean_missing = proto == INVALID_OBJ
+                || (proto == vm.heap.object_proto
+                    && !vm.heap.accessors.contains_key(&(proto, atom))
+                    && {
+                        let op_sh = vm.heap.shapes.get(vm.heap.objects[proto as usize].shape);
+                        op_sh.proto == INVALID_OBJ && op_sh.lookup(atom).is_none()
+                    });
+            if clean_missing {
+                if let Some(ok) = try_fast_set_on_receiver(vm, oid, None, atom, val, receiver) {
+                    return Ok(ok);
+                }
+            }
+        }
+    }
+    enter_proxy_depth(vm)?;
+    let res = obj_set_slow(vm, oid, key, val, receiver);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn obj_set_slow(
+    vm: &mut Vm,
+    oid: u32,
+    key: Value,
+    val: Value,
+    receiver: Value,
+) -> Result<bool, Value> {
     if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
         return proxy_set(vm, oid, key, val, receiver);
     }
@@ -1239,7 +1427,18 @@ fn construct_with_new_target(
     args: &[Value],
     new_target: Value,
 ) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = construct_with_new_target_inner(vm, target, args, new_target);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn construct_with_new_target_inner(
+    vm: &mut Vm,
+    target: Value,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Value, Value> {
     let Some(toid) = target.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
@@ -1347,9 +1546,44 @@ fn get_proxy_parts(vm: &mut Vm, proxy_oid: u32, trap_name: &str) -> Result<(u32,
     Ok((p.target, p.handler))
 }
 
-/// ECMA-262 §7.3.10 `GetMethod(handler, trapName)` (Proxy-aware when handler is itself a Proxy).
-fn get_trap(vm: &mut Vm, handler_oid: u32, trap_name: &str) -> Result<Option<Value>, Value> {
-    let key = Value::from_str_id(vm.heap.alloc_str(trap_name));
+/// ECMA-262 §7.3.10 `GetMethod(handler, trapName)` with zero-alloc fast path for plain handlers.
+#[inline(always)]
+fn get_trap_atom(
+    vm: &mut Vm,
+    handler_oid: u32,
+    trap_atom: Atom,
+    trap_name: &str,
+) -> Result<Option<Value>, Value> {
+    let (h_kind, h_flags, h_shape) = {
+        let h_obj = &vm.heap.objects[handler_oid as usize];
+        (h_obj.kind, h_obj.flags, h_obj.shape)
+    };
+    if h_kind == ObjKind::Plain
+        && ((h_flags & FLAG_HAS_OWN_META) == 0
+            || !vm.heap.accessors.contains_key(&(handler_oid, trap_atom)))
+    {
+        if let Some(trap) = vm.heap.get_own_prop(handler_oid, trap_atom) {
+            if trap.is_nullish() {
+                return Ok(None);
+            }
+            if !is_callable(vm, trap) {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    format!("'{trap_name}' on proxy: trap is not a function"),
+                ));
+            }
+            return Ok(Some(trap));
+        }
+        let h_proto = vm.heap.shapes.get(h_shape).proto;
+        if h_proto == INVALID_OBJ {
+            return Ok(None);
+        }
+        if h_proto == vm.heap.object_proto && vm.object_proto_lacks_proxy_traps() {
+            return Ok(None);
+        }
+    }
+    let key = vm.atom_to_str_val(trap_atom);
     let handler_val = Value::from_obj_id(handler_oid);
     let trap = obj_get(vm, handler_oid, key, handler_val)?;
     if trap.is_nullish() {
@@ -1363,6 +1597,12 @@ fn get_trap(vm: &mut Vm, handler_oid: u32, trap_name: &str) -> Result<Option<Val
         ));
     }
     Ok(Some(trap))
+}
+
+/// ECMA-262 §7.3.10 `GetMethod(handler, trapName)` (Proxy-aware when handler is itself a Proxy).
+fn get_trap(vm: &mut Vm, handler_oid: u32, trap_name: &str) -> Result<Option<Value>, Value> {
+    let atom = vm.interner.intern(trap_name);
+    get_trap_atom(vm, handler_oid, atom, trap_name)
 }
 
 /// ECMA-262 §10.5.14 `ProxyCreate(target, handler)`.
@@ -1453,32 +1693,75 @@ fn proxy_revocable_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value
 }
 
 /// ECMA-262 §10.5.8 `Proxy.[[Get]](P, Receiver)`.
+#[inline]
 pub(crate) fn proxy_get(
     vm: &mut Vm,
     proxy_oid: u32,
     raw_key: Value,
     receiver: Value,
 ) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
     let key = to_property_key(vm, raw_key)?;
+    proxy_get_normalized(vm, proxy_oid, key, receiver)
+}
+
+/// Fast entry for `Op::GetProp` where `key` is already an interned String `Value` from `Atom`.
+#[inline]
+pub(crate) fn proxy_get_normalized(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    key: Value,
+    receiver: Value,
+) -> Result<Value, Value> {
+    enter_proxy_depth(vm)?;
+    let res = proxy_get_inner(vm, proxy_oid, key, receiver);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_get_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    key: Value,
+    receiver: Value,
+) -> Result<Value, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "get")?;
+    let need_roots = vm.jit_depth == 0;
     let root_mark = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&[
-        key,
-        receiver,
-        Value::from_obj_id(target),
-        Value::from_obj_id(handler),
-    ]);
+    if need_roots {
+        vm.temp_roots.extend_from_slice(&[
+            key,
+            receiver,
+            Value::from_obj_id(target),
+            Value::from_obj_id(handler),
+        ]);
+    }
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "get")? else {
+        let Some(trap) = get_trap_atom(vm, handler, atoms::GET, "get")? else {
             return obj_get(vm, target, key, receiver);
         };
-        let trap_res = vm.call_value(
-            trap,
-            Value::from_obj_id(handler),
-            &[Value::from_obj_id(target), key, receiver],
-        )?;
-        vm.temp_roots.push(trap_res);
+        let trap_args = [Value::from_obj_id(target), key, receiver];
+        let trap_res = if let Some(toid) = trap.as_obj_id() {
+            if vm.heap.objects[toid as usize].kind == ObjKind::Closure {
+                vm.call_closure(toid, Value::from_obj_id(handler), &trap_args)?
+            } else {
+                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
+            }
+        } else {
+            vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
+        };
+        // ECMA-262 §10.5.8 steps 10-11: invariants can ONLY be violated if `target` has a
+        // non-configurable own property (or exotic `[[GetOwnProperty]]` trap on nested Proxy).
+        // Any ordinary Plain object without `FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN`
+        // only has configurable+writable properties, so skip descriptor allocation completely!
+        let t_obj = &vm.heap.objects[target as usize];
+        if t_obj.kind == ObjKind::Plain
+            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+        {
+            return Ok(trap_res);
+        }
+        if need_roots {
+            vm.temp_roots.push(trap_res);
+        }
         let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
         if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
             if td.configurable == Some(false) {
@@ -1504,11 +1787,14 @@ pub(crate) fn proxy_get(
         }
         Ok(trap_res)
     })();
-    vm.temp_roots.truncate(root_mark);
+    if need_roots {
+        vm.temp_roots.truncate(root_mark);
+    }
     res
 }
 
 /// ECMA-262 §10.5.9 `Proxy.[[Set]](P, V, Receiver)`.
+#[inline]
 pub(crate) fn proxy_set(
     vm: &mut Vm,
     proxy_oid: u32,
@@ -1516,28 +1802,68 @@ pub(crate) fn proxy_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
     let key = to_property_key(vm, raw_key)?;
+    proxy_set_normalized(vm, proxy_oid, key, val, receiver)
+}
+
+/// Fast entry for `Op::SetProp` where `key` is already an interned String `Value` from `Atom`.
+#[inline]
+pub(crate) fn proxy_set_normalized(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    key: Value,
+    val: Value,
+    receiver: Value,
+) -> Result<bool, Value> {
+    enter_proxy_depth(vm)?;
+    let res = proxy_set_inner(vm, proxy_oid, key, val, receiver);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_set_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    key: Value,
+    val: Value,
+    receiver: Value,
+) -> Result<bool, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "set")?;
+    let need_roots = vm.jit_depth == 0;
     let root_mark = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&[
-        key,
-        val,
-        receiver,
-        Value::from_obj_id(target),
-        Value::from_obj_id(handler),
-    ]);
+    if need_roots {
+        vm.temp_roots.extend_from_slice(&[
+            key,
+            val,
+            receiver,
+            Value::from_obj_id(target),
+            Value::from_obj_id(handler),
+        ]);
+    }
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "set")? else {
+        let Some(trap) = get_trap_atom(vm, handler, atoms::SET_FN, "set")? else {
             return obj_set(vm, target, key, val, receiver);
         };
-        let trap_res = vm.call_value(
-            trap,
-            Value::from_obj_id(handler),
-            &[Value::from_obj_id(target), key, val, receiver],
-        )?;
+        let trap_args = [Value::from_obj_id(target), key, val, receiver];
+        let trap_res = if let Some(toid) = trap.as_obj_id() {
+            if vm.heap.objects[toid as usize].kind == ObjKind::Closure {
+                vm.call_closure(toid, Value::from_obj_id(handler), &trap_args)?
+            } else {
+                vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
+            }
+        } else {
+            vm.call_value(trap, Value::from_obj_id(handler), &trap_args)?
+        };
         if !vm.is_truthy(trap_res) {
             return Ok(false);
+        }
+        // ECMA-262 §10.5.9 steps 10-11: ordinary Plain objects without metadata/seal/freeze
+        // have no non-configurable properties, so skip descriptor allocation completely!
+        let t_obj = &vm.heap.objects[target as usize];
+        if t_obj.kind == ObjKind::Plain
+            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+        {
+            return Ok(true);
         }
         let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
         if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
@@ -1561,13 +1887,21 @@ pub(crate) fn proxy_set(
         }
         Ok(true)
     })();
-    vm.temp_roots.truncate(root_mark);
+    if need_roots {
+        vm.temp_roots.truncate(root_mark);
+    }
     res
 }
 
 /// ECMA-262 §10.5.7 `Proxy.[[HasProperty]](P)`.
 pub(crate) fn proxy_has(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_has_inner(vm, proxy_oid, raw_key);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_has_inner(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<bool, Value> {
     let key = to_property_key(vm, raw_key)?;
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "has")?;
     let root_mark = vm.temp_roots.len();
@@ -1577,7 +1911,7 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<b
         Value::from_obj_id(handler),
     ]);
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "has")? else {
+        let Some(trap) = get_trap_atom(vm, handler, atoms::HAS, "has")? else {
             return obj_has_prop(vm, target, key);
         };
         let trap_res = vm.call_value(
@@ -1587,6 +1921,12 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<b
         )?;
         let bool_res = vm.is_truthy(trap_res);
         if !bool_res {
+            let t_obj = vm.heap.objects[target as usize];
+            if t_obj.kind == ObjKind::Plain
+                && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN | FLAG_NON_EXTENSIBLE)) == 0
+            {
+                return Ok(false);
+            }
             let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
             if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
                 if td.configurable == Some(false) {
@@ -1613,7 +1953,13 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<b
 
 /// ECMA-262 §10.5.10 `Proxy.[[Delete]](P)`.
 pub(crate) fn proxy_delete(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_delete_inner(vm, proxy_oid, raw_key);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_delete_inner(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Result<bool, Value> {
     let key = to_property_key(vm, raw_key)?;
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "deleteProperty")?;
     let root_mark = vm.temp_roots.len();
@@ -1633,6 +1979,12 @@ pub(crate) fn proxy_delete(vm: &mut Vm, proxy_oid: u32, raw_key: Value) -> Resul
         )?;
         if !vm.is_truthy(trap_res) {
             return Ok(false);
+        }
+        let t_obj = vm.heap.objects[target as usize];
+        if t_obj.kind == ObjKind::Plain
+            && (t_obj.flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN | FLAG_NON_EXTENSIBLE)) == 0
+        {
+            return Ok(true);
         }
         let target_desc_val = obj_get_own_prop_desc(vm, target, key)?;
         if let Some(td) = parse_desc_from_val(vm, target_desc_val)? {
@@ -1664,7 +2016,18 @@ pub(crate) fn proxy_apply(
     this_arg: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_apply_inner(vm, proxy_oid, this_arg, args);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_apply_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    this_arg: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
     if !proxy_is_callable(vm, proxy_oid) {
         return Err(throw_error_kind(
             vm,
@@ -1681,7 +2044,7 @@ pub(crate) fn proxy_apply(
     ]);
     vm.temp_roots.extend_from_slice(args);
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "apply")? else {
+        let Some(trap) = get_trap_atom(vm, handler, atoms::APPLY, "apply")? else {
             return vm.call_value(Value::from_obj_id(target), this_arg, args);
         };
         let arg_array = Value::from_obj_id(vm.heap.alloc_array(args.to_vec()));
@@ -1703,7 +2066,18 @@ pub(crate) fn proxy_construct(
     args: &[Value],
     new_target: Value,
 ) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_construct_inner(vm, proxy_oid, args, new_target);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_construct_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Value, Value> {
     if !proxy_is_constructor(vm, proxy_oid) {
         return Err(throw_error_kind(
             vm,
@@ -1745,7 +2119,13 @@ pub(crate) fn proxy_construct(
 
 /// ECMA-262 §10.5.11 `Proxy.[[OwnPropertyKeys]]()`.
 pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_oid: u32) -> Result<Vec<Value>, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_own_keys_inner(vm, proxy_oid);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_own_keys_inner(vm: &mut Vm, proxy_oid: u32) -> Result<Vec<Value>, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "ownKeys")?;
     let root_mark = vm.temp_roots.len();
     vm.temp_roots
@@ -1841,7 +2221,17 @@ pub(crate) fn proxy_get_own_prop_desc(
     proxy_oid: u32,
     raw_key: Value,
 ) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_get_own_prop_desc_inner(vm, proxy_oid, raw_key);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_get_own_prop_desc_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    raw_key: Value,
+) -> Result<Value, Value> {
     let key = to_property_key(vm, raw_key)?;
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "getOwnPropertyDescriptor")?;
     let root_mark = vm.temp_roots.len();
@@ -1851,7 +2241,8 @@ pub(crate) fn proxy_get_own_prop_desc(
         Value::from_obj_id(handler),
     ]);
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "getOwnPropertyDescriptor")? else {
+        let a_gopd = vm.atom_get_own_prop_desc;
+        let Some(trap) = get_trap_atom(vm, handler, a_gopd, "getOwnPropertyDescriptor")? else {
             return obj_get_own_prop_desc(vm, target, key);
         };
         let trap_result_obj = vm.call_value(
@@ -1945,7 +2336,18 @@ fn proxy_define_prop_parsed(
     key: Value,
     desc: PropDesc,
 ) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_define_prop_parsed_inner(vm, proxy_oid, key, desc);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_define_prop_parsed_inner(
+    vm: &mut Vm,
+    proxy_oid: u32,
+    key: Value,
+    desc: PropDesc,
+) -> Result<bool, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "defineProperty")?;
     let root_mark = vm.temp_roots.len();
     vm.temp_roots.extend_from_slice(&[
@@ -1963,7 +2365,8 @@ fn proxy_define_prop_parsed(
         vm.temp_roots.push(s);
     }
     let res = (|| {
-        let Some(trap) = get_trap(vm, handler, "defineProperty")? else {
+        let Some(trap) = get_trap_atom(vm, handler, atoms::DEFINE_PROPERTY, "defineProperty")?
+        else {
             return obj_define_own_prop_parsed(vm, target, key, desc);
         };
         let desc_obj = from_property_descriptor(vm, desc);
@@ -2031,7 +2434,13 @@ fn proxy_define_prop_parsed(
 
 /// ECMA-262 §10.5.1 `Proxy.[[GetPrototypeOf]]()`.
 pub(crate) fn proxy_get_proto(vm: &mut Vm, proxy_oid: u32) -> Result<Value, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_get_proto_inner(vm, proxy_oid);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_get_proto_inner(vm: &mut Vm, proxy_oid: u32) -> Result<Value, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "getPrototypeOf")?;
     let root_mark = vm.temp_roots.len();
     vm.temp_roots
@@ -2069,7 +2478,13 @@ pub(crate) fn proxy_get_proto(vm: &mut Vm, proxy_oid: u32) -> Result<Value, Valu
 
 /// ECMA-262 §10.5.2 `Proxy.[[SetPrototypeOf]](V)`.
 pub(crate) fn proxy_set_proto(vm: &mut Vm, proxy_oid: u32, proto: Value) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_set_proto_inner(vm, proxy_oid, proto);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_set_proto_inner(vm: &mut Vm, proxy_oid: u32, proto: Value) -> Result<bool, Value> {
     if !proto.is_obj() && !proto.is_null() {
         return Err(throw_error_kind(
             vm,
@@ -2115,7 +2530,13 @@ pub(crate) fn proxy_set_proto(vm: &mut Vm, proxy_oid: u32, proto: Value) -> Resu
 
 /// ECMA-262 §10.5.3 `Proxy.[[IsExtensible]]()`.
 pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_is_extensible_inner(vm, proxy_oid);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_is_extensible_inner(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "isExtensible")?;
     let root_mark = vm.temp_roots.len();
     vm.temp_roots
@@ -2143,7 +2564,13 @@ pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_oid: u32) -> Result<bool, V
 
 /// ECMA-262 §10.5.4 `Proxy.[[PreventExtensions]]()`.
 pub(crate) fn proxy_prevent_extensions(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_prevent_extensions_inner(vm, proxy_oid);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_prevent_extensions_inner(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
     let (target, handler) = get_proxy_parts(vm, proxy_oid, "preventExtensions")?;
     let root_mark = vm.temp_roots.len();
     vm.temp_roots
@@ -2184,7 +2611,13 @@ pub(crate) fn proxy_is_callable(vm: &Vm, proxy_oid: u32) -> bool {
 }
 
 pub(crate) fn proxy_is_array(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
-    let _g = DepthGuard::enter(vm)?;
+    enter_proxy_depth(vm)?;
+    let res = proxy_is_array_inner(vm, proxy_oid);
+    leave_proxy_depth(vm);
+    res
+}
+
+fn proxy_is_array_inner(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value> {
     let extra = vm.heap.objects[proxy_oid as usize].extra as usize;
     let p = vm.heap.proxies[extra];
     if p.revoked || p.target == INVALID_OBJ {
@@ -2205,7 +2638,7 @@ pub(crate) fn proxy_is_array(vm: &mut Vm, proxy_oid: u32) -> Result<bool, Value>
 // Reflect Namespace Methods (ECMA-262 §28.1 — All 13 Static Methods)
 // ============================================================================
 
-#[inline]
+#[inline(always)]
 fn require_reflect_target(vm: &mut Vm, args: &[Value], method: &str) -> Result<(u32, Value), Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let Some(oid) = target.as_obj_id() else {
@@ -2376,7 +2809,7 @@ fn is_registered_symbol(vm: &Vm, sym: Value) -> bool {
 }
 
 /// ECMA-262 §7.2.15 `CanBeHeldWeakly(v)`: Objects and non-registered Symbols (ES2023).
-#[inline]
+#[inline(always)]
 fn is_valid_weak_key(vm: &Vm, val: Value) -> bool {
     val.is_obj() || (val.is_sym() && !is_registered_symbol(vm, val))
 }
@@ -2507,10 +2940,10 @@ where
 
 // ---------- WeakMap ----------
 
-#[inline]
+#[inline(always)]
 fn require_weak_map_id(vm: &mut Vm, this: Value, method: &str) -> Result<usize, Value> {
     if let Some(oid) = this.as_obj_id() {
-        let obj = vm.heap.objects[oid as usize];
+        let obj = &vm.heap.objects[oid as usize];
         if obj.kind == ObjKind::WeakMap {
             return Ok(obj.extra as usize);
         }
@@ -2580,11 +3013,21 @@ fn weak_map_get(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     if !is_valid_weak_key(vm, key) {
         return Ok(Value::UNDEFINED);
     }
-    Ok(vm.heap.weak_maps[wmid]
-        .entries
-        .get(&key.bits())
-        .copied()
-        .unwrap_or(Value::UNDEFINED))
+    let kb = key.bits();
+    let wm = &mut vm.heap.weak_maps[wmid];
+    if wm.inline_key == kb {
+        return Ok(wm.inline_val);
+    }
+    if wm.entries.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    if let Some(&v) = wm.entries.get(&kb) {
+        wm.inline_key = kb;
+        wm.inline_val = v;
+        Ok(v)
+    } else {
+        Ok(Value::UNDEFINED)
+    }
 }
 
 fn weak_map_has(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2593,9 +3036,15 @@ fn weak_map_has(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     if !is_valid_weak_key(vm, key) {
         return Ok(Value::FALSE);
     }
-    Ok(Value::from_bool(
-        vm.heap.weak_maps[wmid].entries.contains_key(&key.bits()),
-    ))
+    let kb = key.bits();
+    let wm = &vm.heap.weak_maps[wmid];
+    if wm.inline_key == kb {
+        return Ok(Value::TRUE);
+    }
+    if wm.entries.is_empty() {
+        return Ok(Value::FALSE);
+    }
+    Ok(Value::from_bool(wm.entries.contains_key(&kb)))
 }
 
 fn weak_map_delete(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2604,9 +3053,43 @@ fn weak_map_delete(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
     if !is_valid_weak_key(vm, key) {
         return Ok(Value::FALSE);
     }
-    Ok(Value::from_bool(
-        vm.heap.weak_maps[wmid].entries.remove(&key.bits()).is_some(),
-    ))
+    let kb = key.bits();
+    let wm = &mut vm.heap.weak_maps[wmid];
+    if wm.entries.is_empty() {
+        if wm.inline_key == kb {
+            wm.inline_key = 0;
+            wm.inline_val = Value::UNDEFINED;
+            return Ok(Value::TRUE);
+        }
+        return Ok(Value::FALSE);
+    }
+    if wm.inline_key == kb {
+        wm.inline_key = 0;
+        wm.inline_val = Value::UNDEFINED;
+    }
+    Ok(Value::from_bool(wm.entries.remove(&kb).is_some()))
+}
+
+#[inline(always)]
+fn weak_map_insert_raw(wm: &mut crate::heap::WeakMapData, kb: u64, val: Value) {
+    if wm.entries.is_empty() {
+        if wm.inline_key == 0 || wm.inline_key == kb {
+            wm.inline_key = kb;
+            wm.inline_val = val;
+            return;
+        }
+        let prev_k = wm.inline_key;
+        let prev_v = wm.inline_val;
+        wm.entries.reserve(4);
+        wm.entries.insert(prev_k, prev_v);
+        wm.entries.insert(kb, val);
+        wm.inline_key = kb;
+        wm.inline_val = val;
+        return;
+    }
+    wm.entries.insert(kb, val);
+    wm.inline_key = kb;
+    wm.inline_val = val;
 }
 
 fn weak_map_set(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2620,7 +3103,7 @@ fn weak_map_set(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
             "Invalid value used as weak map key",
         ));
     }
-    vm.heap.weak_maps[wmid].entries.insert(key.bits(), val);
+    weak_map_insert_raw(&mut vm.heap.weak_maps[wmid], key.bits(), val);
     Ok(this)
 }
 
@@ -2635,12 +3118,19 @@ fn weak_map_get_or_insert(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Va
             "Invalid value used as weak map key",
         ));
     }
-    if let Some(&existing) = vm.heap.weak_maps[wmid].entries.get(&key.bits()) {
-        return Ok(existing);
+    let kb = key.bits();
+    let wm = &mut vm.heap.weak_maps[wmid];
+    if wm.inline_key == kb {
+        return Ok(wm.inline_val);
     }
-    vm.heap.weak_maps[wmid]
-        .entries
-        .insert(key.bits(), default_val);
+    if !wm.entries.is_empty() {
+        if let Some(&existing) = wm.entries.get(&kb) {
+            wm.inline_key = kb;
+            wm.inline_val = existing;
+            return Ok(existing);
+        }
+    }
+    weak_map_insert_raw(wm, kb, default_val);
     Ok(default_val)
 }
 
@@ -2666,11 +3156,22 @@ fn weak_map_get_or_insert_computed(
             "WeakMap.prototype.getOrInsertComputed callback must be a function",
         ));
     }
-    if let Some(&existing) = vm.heap.weak_maps[wmid].entries.get(&key.bits()) {
-        return Ok(existing);
+    let kb = key.bits();
+    {
+        let wm = &mut vm.heap.weak_maps[wmid];
+        if wm.inline_key == kb {
+            return Ok(wm.inline_val);
+        }
+        if !wm.entries.is_empty() {
+            if let Some(&existing) = wm.entries.get(&kb) {
+                wm.inline_key = kb;
+                wm.inline_val = existing;
+                return Ok(existing);
+            }
+        }
     }
     let computed = vm.call_value(cb, Value::UNDEFINED, &[key])?;
-    vm.heap.weak_maps[wmid].entries.insert(key.bits(), computed);
+    weak_map_insert_raw(&mut vm.heap.weak_maps[wmid], kb, computed);
     Ok(computed)
 }
 

@@ -10,8 +10,8 @@ use crate::value::Value;
 use crate::vm::Vm;
 use kodra_ast::atoms;
 use std::cmp::Ordering;
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 
 /// Maximum bit length of a `BigInt` (1,048,576 bits = 32,768 `u32` limbs = 128 KiB).
 /// Prevents OOM on expressions like `2n ** 1000000000n` or `1n << 100000000n`.
@@ -20,11 +20,353 @@ pub const MAX_BIGINT_BITS: usize = 1_048_576;
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
 const STORE_PRIM: &str = "\x01store:prim";
 
+/// Inline `u32` limb capacity: 16 × `u32` = 8 × `u64` = **512 bits with ZERO heap allocation**!
+/// Covers both 256-bit operands AND their 512-bit intermediate products (e.g. Curve25519 `b * b`).
+const INLINE_U32_CAP: usize = 16;
+
 /// Error kind returned by `BigIntVal::from_js_string`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseBigIntErr {
     Syntax,
     Range,
+}
+
+/// Small-buffer-optimized little-endian `u32` limb storage (100% API-compatible with `Vec<u32>`).
+///
+/// Stores up to 512 bits (16 `u32`s / 8 `u64`s) inline with zero heap allocation, spilling to
+/// `Vec<u32>` only for values > 512 bits. All arithmetic kernels operate on 64-bit limbs with `u128`.
+#[repr(C, align(8))]
+#[derive(Clone)]
+pub enum InlineLimbs {
+    Inline {
+        len: u8,
+        data: [u32; INLINE_U32_CAP],
+    },
+    Heap(Vec<u32>),
+}
+
+impl Default for InlineLimbs {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineLimbs {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            data: [0; INLINE_U32_CAP],
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, data } => &data[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [u32] {
+        match self {
+            Self::Inline { len, data } => &mut data[..*len as usize],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, val: u32) {
+        match self {
+            Self::Inline { len, data } => {
+                let l = *len as usize;
+                if l < INLINE_U32_CAP {
+                    data[l] = val;
+                    *len = (l + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_U32_CAP * 2);
+                    v.extend_from_slice(data);
+                    v.push(val);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<u32> {
+        match self {
+            Self::Inline { len, data } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(data[*len as usize])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn trim(&mut self) {
+        match self {
+            Self::Inline { len, data } => {
+                let mut l = *len as usize;
+                while l > 0 && data[l - 1] == 0 {
+                    l -= 1;
+                }
+                *len = l as u8;
+            }
+            Self::Heap(v) => {
+                while v.last() == Some(&0) {
+                    v.pop();
+                }
+                if v.len() <= INLINE_U32_CAP {
+                    let mut data = [0u32; INLINE_U32_CAP];
+                    let l = v.len();
+                    data[..l].copy_from_slice(v);
+                    *self = Self::Inline {
+                        len: l as u8,
+                        data,
+                    };
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn from_u32_slice(slice: &[u32]) -> Self {
+        let mut l = slice.len();
+        while l > 0 && slice[l - 1] == 0 {
+            l -= 1;
+        }
+        if l <= INLINE_U32_CAP {
+            let mut data = [0u32; INLINE_U32_CAP];
+            data[..l].copy_from_slice(&slice[..l]);
+            Self::Inline {
+                len: l as u8,
+                data,
+            }
+        } else {
+            Self::Heap(slice[..l].to_vec())
+        }
+    }
+
+    #[inline]
+    fn from_vec(mut v: Vec<u32>) -> Self {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+        if v.len() <= INLINE_U32_CAP {
+            let mut data = [0u32; INLINE_U32_CAP];
+            let l = v.len();
+            data[..l].copy_from_slice(&v);
+            Self::Inline {
+                len: l as u8,
+                data,
+            }
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    fn from_u64_slice(words: &[u64]) -> Self {
+        let mut n = words.len();
+        while n > 0 && words[n - 1] == 0 {
+            n -= 1;
+        }
+        if n == 0 {
+            return Self::new();
+        }
+        let top = words[n - 1];
+        let u32_len = n * 2 - usize::from((top >> 32) == 0);
+        if u32_len <= INLINE_U32_CAP {
+            let mut data = [0u32; INLINE_U32_CAP];
+            for i in 0..(n - 1) {
+                let w = words[i];
+                data[2 * i] = w as u32;
+                data[2 * i + 1] = (w >> 32) as u32;
+            }
+            data[2 * (n - 1)] = top as u32;
+            if (top >> 32) != 0 {
+                data[2 * (n - 1) + 1] = (top >> 32) as u32;
+            }
+            Self::Inline {
+                len: u32_len as u8,
+                data,
+            }
+        } else {
+            let mut v = Vec::with_capacity(u32_len);
+            for i in 0..(n - 1) {
+                let w = words[i];
+                v.push(w as u32);
+                v.push((w >> 32) as u32);
+            }
+            v.push(top as u32);
+            if (top >> 32) != 0 {
+                v.push((top >> 32) as u32);
+            }
+            Self::Heap(v)
+        }
+    }
+
+    /// Write a non-empty, already-trimmed `u64` slice directly into `self` without zeroing unused tail bytes.
+    #[inline(always)]
+    fn write_u64_trimmed(&mut self, words: &[u64]) {
+        let n = words.len();
+        debug_assert!(n > 0 && words[n - 1] != 0);
+        let top = words[n - 1];
+        let u32_len = n * 2 - usize::from((top >> 32) == 0);
+        if u32_len <= INLINE_U32_CAP {
+            if let Self::Inline { len, data } = self {
+                for i in 0..(n - 1) {
+                    let w = words[i];
+                    data[2 * i] = w as u32;
+                    data[2 * i + 1] = (w >> 32) as u32;
+                }
+                data[2 * (n - 1)] = top as u32;
+                if (top >> 32) != 0 {
+                    data[2 * (n - 1) + 1] = (top >> 32) as u32;
+                }
+                *len = u32_len as u8;
+                return;
+            }
+            let mut data = [0u32; INLINE_U32_CAP];
+            for i in 0..(n - 1) {
+                let w = words[i];
+                data[2 * i] = w as u32;
+                data[2 * i + 1] = (w >> 32) as u32;
+            }
+            data[2 * (n - 1)] = top as u32;
+            if (top >> 32) != 0 {
+                data[2 * (n - 1) + 1] = (top >> 32) as u32;
+            }
+            *self = Self::Inline {
+                len: u32_len as u8,
+                data,
+            };
+        } else {
+            let mut v = Vec::with_capacity(u32_len);
+            for i in 0..(n - 1) {
+                let w = words[i];
+                v.push(w as u32);
+                v.push((w >> 32) as u32);
+            }
+            v.push(top as u32);
+            if (top >> 32) != 0 {
+                v.push((top >> 32) as u32);
+            }
+            *self = Self::Heap(v);
+        }
+    }
+
+    #[inline(always)]
+    fn from_single_u32(v: u32) -> Self {
+        if v == 0 {
+            return Self::new();
+        }
+        let mut data = [0u32; INLINE_U32_CAP];
+        data[0] = v;
+        Self::Inline { len: 1, data }
+    }
+
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        if v == 0 {
+            return Self::new();
+        }
+        let mut data = [0u32; INLINE_U32_CAP];
+        data[0] = v as u32;
+        let hi = (v >> 32) as u32;
+        if hi == 0 {
+            Self::Inline { len: 1, data }
+        } else {
+            data[1] = hi;
+            Self::Inline { len: 2, data }
+        }
+    }
+}
+
+impl Deref for InlineLimbs {
+    type Target = [u32];
+    #[inline(always)]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for InlineLimbs {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u32] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a InlineLimbs {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut InlineLimbs {
+    type Item = &'a mut u32;
+    type IntoIter = std::slice::IterMut<'a, u32>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl PartialEq for InlineLimbs {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineLimbs {}
+
+impl Hash for InlineLimbs {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl std::fmt::Debug for InlineLimbs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+/// 1-entry MRU divisor normalization cache for repeated modular arithmetic / division (`a % m`, `a / m`).
+/// Invalidated whenever GC sweeps BigInts so recycled IDs can never alias.
+#[derive(Clone, Copy)]
+pub(crate) struct BigIntDivCache {
+    pub bid: u32,
+    pub shift: u8,
+    pub recip: u64,
+    pub vn: [u64; 8],
+}
+
+impl Default for BigIntDivCache {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            bid: u32::MAX,
+            shift: 0,
+            recip: 0,
+            vn: [0u64; 8],
+        }
+    }
 }
 
 /// Canonical arbitrary-precision signed integer (sign-magnitude, little-endian `u32` limbs).
@@ -35,17 +377,34 @@ pub enum ParseBigIntErr {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BigIntVal {
     pub neg: bool,
-    pub limbs: Vec<u32>,
+    pub limbs: InlineLimbs,
 }
 
-#[inline]
-fn trim_limbs(limbs: &mut Vec<u32>) {
+impl BigIntVal {
+    #[inline(always)]
+    pub fn is_heap_allocated(&self) -> bool {
+        matches!(self.limbs, InlineLimbs::Heap(_))
+    }
+
+    /// Fast GC sweep reset: avoids zeroing the 64-byte inline buffer when already inline.
+    #[inline(always)]
+    pub fn clear_for_gc(&mut self) {
+        self.neg = false;
+        match &mut self.limbs {
+            InlineLimbs::Inline { len, .. } => *len = 0,
+            InlineLimbs::Heap(_) => self.limbs = InlineLimbs::new(),
+        }
+    }
+}
+
+#[inline(always)]
+fn trim_limbs_vec(limbs: &mut Vec<u32>) {
     while limbs.last() == Some(&0) {
         limbs.pop();
     }
 }
 
-#[inline]
+#[inline(always)]
 fn limbs_bit_len(limbs: &[u32]) -> usize {
     match limbs.last() {
         None => 0,
@@ -53,7 +412,7 @@ fn limbs_bit_len(limbs: &[u32]) -> usize {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn check_bit_len(limbs: &[u32]) -> Result<(), &'static str> {
     if limbs_bit_len(limbs) > MAX_BIGINT_BITS {
         Err("Maximum BigInt size exceeded")
@@ -62,44 +421,107 @@ fn check_bit_len(limbs: &[u32]) -> Result<(), &'static str> {
     }
 }
 
-/// Unsigned magnitude addition: `a + b`.
-fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let n = a.len().max(b.len());
-    let mut out = Vec::with_capacity(n + 1);
-    let mut carry = 0u64;
-    for i in 0..n {
-        let av = a.get(i).copied().unwrap_or(0) as u64;
-        let bv = b.get(i).copied().unwrap_or(0) as u64;
-        let sum = av + bv + carry;
-        out.push(sum as u32);
-        carry = sum >> 32;
+#[inline(always)]
+fn read_u64_limb(a: &[u32], idx: usize) -> u64 {
+    let i = idx * 2;
+    if i + 1 < a.len() {
+        (a[i] as u64) | ((a[i + 1] as u64) << 32)
+    } else if i < a.len() {
+        a[i] as u64
+    } else {
+        0
     }
-    if carry != 0 {
-        out.push(carry as u32);
+}
+
+#[inline(always)]
+fn unpack_u64_stack<const N: usize>(a: &[u32], out: &mut [u64; N]) -> usize {
+    let full = a.len() / 2;
+    for i in 0..full {
+        out[i] = (a[2 * i] as u64) | ((a[2 * i + 1] as u64) << 32);
     }
-    trim_limbs(&mut out);
+    if (a.len() & 1) != 0 {
+        out[full] = a[a.len() - 1] as u64;
+        full + 1
+    } else {
+        full
+    }
+}
+
+fn unpack_u64_vec(a: &[u32]) -> Vec<u64> {
+    let n = a.len().div_ceil(2);
+    let mut out = Vec::with_capacity(n);
+    let full = a.len() / 2;
+    for i in 0..full {
+        out.push((a[2 * i] as u64) | ((a[2 * i + 1] as u64) << 32));
+    }
+    if (a.len() & 1) != 0 {
+        out.push(a[a.len() - 1] as u64);
+    }
     out
 }
 
-/// Unsigned magnitude subtraction: `a - b` (requires `a >= b`).
-fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len());
-    let mut borrow = 0i64;
-    for i in 0..a.len() {
-        let av = a[i] as i64;
-        let bv = b.get(i).copied().unwrap_or(0) as i64;
-        let diff = av - bv - borrow;
-        if diff < 0 {
-            out.push((diff + (1i64 << 32)) as u32);
-            borrow = 1;
-        } else {
-            out.push(diff as u32);
-            borrow = 0;
+/// Unsigned magnitude addition: `a + b` in base `2^64` (zero heap allocation up to 512 bits).
+fn add_mag(a: &[u32], b: &[u32]) -> InlineLimbs {
+    let na = a.len().div_ceil(2);
+    let nb = b.len().div_ceil(2);
+    let n = na.max(nb);
+    if n < 8 {
+        let mut out = [0u64; 8];
+        let mut carry = 0u128;
+        for i in 0..n {
+            let sum = (read_u64_limb(a, i) as u128) + (read_u64_limb(b, i) as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
         }
+        let mut len = n;
+        if carry != 0 {
+            out[len] = carry as u64;
+            len += 1;
+        }
+        return InlineLimbs::from_u64_slice(&out[..len]);
+    }
+    let mut out = Vec::with_capacity(n + 1);
+    let mut carry = 0u128;
+    for i in 0..n {
+        let sum = (read_u64_limb(a, i) as u128) + (read_u64_limb(b, i) as u128) + carry;
+        out.push(sum as u64);
+        carry = sum >> 64;
+    }
+    if carry != 0 {
+        out.push(carry as u64);
+    }
+    InlineLimbs::from_u64_slice(&out)
+}
+
+/// Unsigned magnitude subtraction: `a - b` in base `2^64` (requires `a >= b`).
+fn sub_mag(a: &[u32], b: &[u32]) -> InlineLimbs {
+    let na = a.len().div_ceil(2);
+    if na <= 8 {
+        let mut out = [0u64; 8];
+        let mut borrow = 0u64;
+        for i in 0..na {
+            let av = read_u64_limb(a, i);
+            let bv = read_u64_limb(b, i);
+            let (d1, b1) = av.overflowing_sub(bv);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out[i] = d2;
+            borrow = u64::from(b1 | b2);
+        }
+        debug_assert_eq!(borrow, 0);
+        return InlineLimbs::from_u64_slice(&out[..na]);
+    }
+    let mut out = Vec::with_capacity(na);
+    let mut borrow = 0u64;
+    for i in 0..na {
+        let av = read_u64_limb(a, i);
+        let bv = read_u64_limb(b, i);
+        let (d1, b1) = av.overflowing_sub(bv);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out.push(d2);
+        borrow = u64::from(b1 | b2);
     }
     debug_assert_eq!(borrow, 0);
-    trim_limbs(&mut out);
-    out
+    InlineLimbs::from_u64_slice(&out)
 }
 
 /// Signed addition helper avoiding clones on negation.
@@ -112,13 +534,13 @@ fn add_signed(
     if a_limbs.is_empty() {
         return Ok(BigIntVal {
             neg: if b_limbs.is_empty() { false } else { b_neg },
-            limbs: b_limbs.to_vec(),
+            limbs: InlineLimbs::from_u32_slice(b_limbs),
         });
     }
     if b_limbs.is_empty() {
         return Ok(BigIntVal {
             neg: a_neg,
-            limbs: a_limbs.to_vec(),
+            limbs: InlineLimbs::from_u32_slice(a_limbs),
         });
     }
     if a_neg == b_neg {
@@ -140,160 +562,664 @@ fn add_signed(
     }
 }
 
-/// Unsigned magnitude multiplication: schoolbook `O(n * m)` with `u64` accumulator.
-fn mul_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
+/// Unrolled 4-limb (193..=256-bit) symmetric squaring in base `2^64` (10 muls, 0 loops).
+#[inline(always)]
+fn sqr_4_words(aw: [u64; 4]) -> [u64; 8] {
+    let a0 = aw[0] as u128;
+    let a1 = aw[1] as u128;
+    let a2 = aw[2] as u128;
+    let a3 = aw[3] as u128;
+
+    // 1. Off-diagonal terms (6 muls)
+    let p01 = a0 * a1;
+    let r1 = p01 as u64;
+    let p02 = a0 * a2 + (p01 >> 64);
+    let r2 = p02 as u64;
+    let p03 = a0 * a3 + (p02 >> 64);
+    let mut r3 = p03 as u64;
+    let mut r4 = (p03 >> 64) as u64;
+
+    let p12 = a1 * a2 + (r3 as u128);
+    r3 = p12 as u64;
+    let p13 = a1 * a3 + (r4 as u128) + (p12 >> 64);
+    r4 = p13 as u64;
+    let mut r5 = (p13 >> 64) as u64;
+
+    let p23 = a2 * a3 + (r5 as u128);
+    r5 = p23 as u64;
+    let r6_pre = (p23 >> 64) as u64;
+
+    // 2. Double off-diagonal terms (<< 1)
+    let r7_dbl = r6_pre >> 63;
+    let r6_dbl = (r6_pre << 1) | (r5 >> 63);
+    let r5_dbl = (r5 << 1) | (r4 >> 63);
+    let r4_dbl = (r4 << 1) | (r3 >> 63);
+    let r3_dbl = (r3 << 1) | (r2 >> 63);
+    let r2_dbl = (r2 << 1) | (r1 >> 63);
+    let r1_dbl = r1 << 1;
+
+    // 3. Add diagonal squares a_i^2 (4 muls)
+    let d0 = a0 * a0;
+    let o0 = d0 as u64;
+    let s1 = (r1_dbl as u128) + (d0 >> 64);
+    let o1 = s1 as u64;
+    let dc = s1 >> 64;
+
+    let d1 = a1 * a1;
+    let s2 = (r2_dbl as u128) + (d1 as u64 as u128) + dc;
+    let o2 = s2 as u64;
+    let s3 = (r3_dbl as u128) + (d1 >> 64) + (s2 >> 64);
+    let o3 = s3 as u64;
+    let dc = s3 >> 64;
+
+    let d2 = a2 * a2;
+    let s4 = (r4_dbl as u128) + (d2 as u64 as u128) + dc;
+    let o4 = s4 as u64;
+    let s5 = (r5_dbl as u128) + (d2 >> 64) + (s4 >> 64);
+    let o5 = s5 as u64;
+    let dc = s5 >> 64;
+
+    let d3 = a3 * a3;
+    let s6 = (r6_dbl as u128) + (d3 as u64 as u128) + dc;
+    let o6 = s6 as u64;
+    let o7 = ((r7_dbl as u128) + (d3 >> 64) + (s6 >> 64)) as u64;
+
+    [o0, o1, o2, o3, o4, o5, o6, o7]
+}
+
+/// Unrolled 4x4-limb multiplication in base `2^64` (16 muls, 0 loops).
+#[inline(always)]
+fn mul_4x4_words(aw: [u64; 4], bw: [u64; 4]) -> [u64; 8] {
+    let b0 = bw[0] as u128;
+    let b1 = bw[1] as u128;
+    let b2 = bw[2] as u128;
+    let b3 = bw[3] as u128;
+
+    let a0 = aw[0] as u128;
+    let p = a0 * b0;
+    let o0 = p as u64;
+    let p = a0 * b1 + (p >> 64);
+    let mut o1 = p as u64;
+    let p = a0 * b2 + (p >> 64);
+    let mut o2 = p as u64;
+    let p = a0 * b3 + (p >> 64);
+    let mut o3 = p as u64;
+    let mut o4 = (p >> 64) as u64;
+
+    let a1 = aw[1] as u128;
+    let p = a1 * b0 + (o1 as u128);
+    o1 = p as u64;
+    let p = a1 * b1 + (o2 as u128) + (p >> 64);
+    o2 = p as u64;
+    let p = a1 * b2 + (o3 as u128) + (p >> 64);
+    o3 = p as u64;
+    let p = a1 * b3 + (o4 as u128) + (p >> 64);
+    o4 = p as u64;
+    let mut o5 = (p >> 64) as u64;
+
+    let a2 = aw[2] as u128;
+    let p = a2 * b0 + (o2 as u128);
+    o2 = p as u64;
+    let p = a2 * b1 + (o3 as u128) + (p >> 64);
+    o3 = p as u64;
+    let p = a2 * b2 + (o4 as u128) + (p >> 64);
+    o4 = p as u64;
+    let p = a2 * b3 + (o5 as u128) + (p >> 64);
+    o5 = p as u64;
+    let mut o6 = (p >> 64) as u64;
+
+    let a3 = aw[3] as u128;
+    let p = a3 * b0 + (o3 as u128);
+    o3 = p as u64;
+    let p = a3 * b1 + (o4 as u128) + (p >> 64);
+    o4 = p as u64;
+    let p = a3 * b2 + (o5 as u128) + (p >> 64);
+    o5 = p as u64;
+    let p = a3 * b3 + (o6 as u128) + (p >> 64);
+    o6 = p as u64;
+    let o7 = (p >> 64) as u64;
+
+    [o0, o1, o2, o3, o4, o5, o6, o7]
+}
+
+/// Symmetric squaring in base `2^64`: computes `a * a` using ~half the multiplications of `mul_mag`.
+fn sqr_mag(a: &[u32]) -> InlineLimbs {
+    if a.is_empty() {
+        return InlineLimbs::new();
     }
-    let mut out = vec![0u32; a.len() + b.len()];
-    for (i, &ai) in a.iter().enumerate() {
-        let ai = ai as u64;
+    let na = a.len().div_ceil(2);
+    if na == 1 {
+        let aw = read_u64_limb(a, 0) as u128;
+        let p = aw * aw;
+        return InlineLimbs::from_u64_slice(&[p as u64, (p >> 64) as u64]);
+    }
+    if na <= 4 {
+        let mut aw = [0u64; 4];
+        unpack_u64_stack(a, &mut aw);
+        let out = sqr_4_words(aw);
+        return InlineLimbs::from_u64_slice(&out[..2 * na]);
+    }
+    mul_mag(a, a)
+}
+
+/// Unsigned magnitude multiplication in base `2^64` with `u128` accumulator (4× fewer muls than `u32`).
+/// Zero heap allocation for all operands up to 256×256 → 512 bits!
+fn mul_mag(a: &[u32], b: &[u32]) -> InlineLimbs {
+    if a.is_empty() || b.is_empty() {
+        return InlineLimbs::new();
+    }
+    let na = a.len().div_ceil(2);
+    let nb = b.len().div_ceil(2);
+    if na == 1 && nb == 1 {
+        let p = (read_u64_limb(a, 0) as u128) * (read_u64_limb(b, 0) as u128);
+        return InlineLimbs::from_u64_slice(&[p as u64, (p >> 64) as u64]);
+    }
+    if na <= 4 && nb <= 4 {
+        let mut aw = [0u64; 4];
+        let mut bw = [0u64; 4];
+        unpack_u64_stack(a, &mut aw);
+        unpack_u64_stack(b, &mut bw);
+        let mut out = [0u64; 8];
+        for i in 0..na {
+            let ai = aw[i] as u128;
+            if ai == 0 {
+                continue;
+            }
+            let mut carry = 0u128;
+            for j in 0..nb {
+                let prod = ai * (bw[j] as u128) + (out[i + j] as u128) + carry;
+                out[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            out[i + nb] = carry as u64;
+        }
+        return InlineLimbs::from_u64_slice(&out[..na + nb]);
+    }
+    let aw = unpack_u64_vec(a);
+    let bw = unpack_u64_vec(b);
+    let mut out = vec![0u64; na + nb];
+    for (i, &ai_u64) in aw.iter().enumerate() {
+        let ai = ai_u64 as u128;
         if ai == 0 {
             continue;
         }
-        let mut carry = 0u64;
-        for (j, &bj) in b.iter().enumerate() {
-            let prod = ai * (bj as u64) + (out[i + j] as u64) + carry;
-            out[i + j] = prod as u32;
-            carry = prod >> 32;
+        let mut carry = 0u128;
+        for (j, &bj_u64) in bw.iter().enumerate() {
+            let prod = ai * (bj_u64 as u128) + (out[i + j] as u128) + carry;
+            out[i + j] = prod as u64;
+            carry = prod >> 64;
         }
-        out[i + b.len()] = carry as u32;
+        out[i + nb] = carry as u64;
     }
-    trim_limbs(&mut out);
-    out
+    InlineLimbs::from_u64_slice(&out)
 }
 
-/// Unsigned magnitude division with remainder: `(u / v, u % v)` (requires `!v.is_empty()`).
-///
-/// Uses a fast single-limb `u64` division path when `v.len() == 1` and Knuth's Algorithm D
-/// (TAOCP Vol. 2 §4.3.1) in base `2^32` for multi-limb divisors.
-fn div_rem_mag(u: &[u32], v: &[u32]) -> (Vec<u32>, Vec<u32>) {
+/// Möller & Granlund (2010) reciprocal `v = floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`.
+#[inline(always)]
+fn reciprocal_2by1(d: u64) -> u64 {
+    debug_assert!(d >= (1u64 << 63));
+    if d < (1u64 << 63) {
+        // SAFETY: all callers guarantee `d >= 2^63`; asserting this lets LLVM prove `(!d) < d`
+        // and lower the 128-by-64 division to a single hardware `divq` instruction!
+        unsafe { std::hint::unreachable_unchecked() };
+    }
+    let num: u128 = ((!d as u128) << 64) | (u64::MAX as u128);
+    (num / (d as u128)) as u64
+}
+
+/// Const-generic unrolled Knuth Algorithm D remainder kernel for fixed `N`-word (`u64`) divisors (`N >= 2`).
+/// Computes remainder in `un[0..N]` (shifted by `shift`) with zero inner-loop overhead and zero quotient writes.
+#[inline(always)]
+fn knuth_d_rem_fixed<const N: usize>(un: &mut [u64], vn: &[u64; N], recip: u64, m: usize) {
+    let v_hi = vn[N - 1];
+    let v_lo = vn[N - 2];
+
+    for j in (0..=m).rev() {
+        let u_top = un[j + N];
+        let u_mid = un[j + N - 1];
+        let (mut qhat, mut rhat) = if u_top >= v_hi {
+            (u64::MAX, (u_mid as u128) + (v_hi as u128))
+        } else {
+            let (q1, r1) = div_rem_2by1(u_top, u_mid, v_hi, recip);
+            (q1, r1 as u128)
+        };
+        let u_lo = un[j + N - 2] as u128;
+        while rhat < (1u128 << 64) && (qhat as u128) * (v_lo as u128) > ((rhat << 64) | u_lo) {
+            qhat -= 1;
+            rhat += v_hi as u128;
+        }
+
+        let mut borrow = 0u64;
+        for i in 0..N {
+            let p = (qhat as u128) * (vn[i] as u128) + (borrow as u128);
+            let (diff, under) = un[j + i].overflowing_sub(p as u64);
+            un[j + i] = diff;
+            borrow = (p >> 64) as u64 + u64::from(under);
+        }
+        let (diff_top, underflow) = un[j + N].overflowing_sub(borrow);
+        un[j + N] = diff_top;
+
+        if underflow {
+            let mut carry = 0u64;
+            for i in 0..N {
+                let sum = (un[j + i] as u128) + (vn[i] as u128) + (carry as u128);
+                un[j + i] = sum as u64;
+                carry = (sum >> 64) as u64;
+            }
+            un[j + N] = un[j + N].wrapping_add(carry);
+        }
+    }
+}
+
+/// Knuth Algorithm D core operating on normalized `u64` slices with precomputed `recip`.
+#[inline]
+fn knuth_d_u64_core_with_recip(
+    un: &mut [u64],
+    vn: &[u64],
+    recip: u64,
+    mut q_out: Option<&mut [u64]>,
+    m: usize,
+) {
+    let n = vn.len();
+    let v_hi = vn[n - 1];
+    let v_lo = vn[n - 2];
+
+    for j in (0..=m).rev() {
+        let u_top = un[j + n];
+        let u_mid = un[j + n - 1];
+        let (mut qhat, mut rhat) = if u_top >= v_hi {
+            (u64::MAX, (u_mid as u128) + (v_hi as u128))
+        } else {
+            let (q1, r1) = div_rem_2by1(u_top, u_mid, v_hi, recip);
+            (q1, r1 as u128)
+        };
+        let u_lo = un[j + n - 2] as u128;
+        while rhat < (1u128 << 64) && (qhat as u128) * (v_lo as u128) > ((rhat << 64) | u_lo) {
+            qhat -= 1;
+            rhat += v_hi as u128;
+        }
+
+        // D4: Multiply and subtract `qhat * vn[0..n]` from `un[j..=j+n]`
+        let mut borrow = 0u128;
+        for i in 0..n {
+            let p = (qhat as u128) * (vn[i] as u128) + borrow;
+            let p_lo = p as u64;
+            let p_hi = p >> 64;
+            let (diff, under) = un[j + i].overflowing_sub(p_lo);
+            un[j + i] = diff;
+            borrow = p_hi + u128::from(under);
+        }
+        let (diff_top, underflow) = (un[j + n] as u128).overflowing_sub(borrow);
+        un[j + n] = diff_top as u64;
+
+        // D5/D6: Add-back if trial quotient was 1 too large
+        if underflow {
+            qhat -= 1;
+            let mut carry = 0u128;
+            for i in 0..n {
+                let sum = (un[j + i] as u128) + (vn[i] as u128) + carry;
+                un[j + i] = sum as u64;
+                carry = sum >> 64;
+            }
+            un[j + n] = un[j + n].wrapping_add(carry as u64);
+        }
+
+        if let Some(ref mut q) = q_out {
+            q[j] = qhat;
+        }
+    }
+}
+
+/// Normalize `&[u32]` directly into `un[0..=nu]` with left shift `shift` (0..64), zero intermediate array.
+#[inline(always)]
+fn normalize_u32_into_u64(u: &[u32], un: &mut [u64], shift: u32) {
+    let full = u.len() / 2;
+    let nu = u.len().div_ceil(2);
+    if shift == 0 {
+        for i in 0..full {
+            un[i] = (u[2 * i] as u64) | ((u[2 * i + 1] as u64) << 32);
+        }
+        if (u.len() & 1) != 0 {
+            un[full] = u[u.len() - 1] as u64;
+        }
+        un[nu] = 0;
+    } else {
+        let rshift = 64 - shift;
+        let mut carry = 0u64;
+        for i in 0..full {
+            let w = (u[2 * i] as u64) | ((u[2 * i + 1] as u64) << 32);
+            un[i] = (w << shift) | carry;
+            carry = w >> rshift;
+        }
+        if (u.len() & 1) != 0 {
+            let w = u[u.len() - 1] as u64;
+            un[full] = (w << shift) | carry;
+            carry = w >> rshift;
+        }
+        un[nu] = carry;
+    }
+}
+
+/// Möller & Granlund (2010) Algorithm 4: exact 128-by-64 division `((u1 << 64) | u0) / d`
+/// using precomputed reciprocal `v`, requiring `d >= 2^63` and `u1 < d`.
+#[inline(always)]
+fn div_rem_2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    debug_assert!(d >= (1u64 << 63));
+    debug_assert!(u1 < d);
+    let q = (u1 as u128) * (v as u128) + (((u1 as u128) << 64) | (u0 as u128));
+    let mut q1 = ((q >> 64) as u64).wrapping_add(1);
+    let q0 = q as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Knuth Algorithm D core operating on normalized `u64` slices (`vn[n-1] >= 2^63`, `n >= 2`).
+/// Writes remainder into `un[0..n]` (still shifted by `shift`) and optional quotient into `q_out`.
+#[inline]
+fn knuth_d_u64_core(un: &mut [u64], vn: &[u64], mut q_out: Option<&mut [u64]>, m: usize) {
+    let n = vn.len();
+    let v_hi = vn[n - 1];
+    let v_lo = vn[n - 2];
+    let recip = reciprocal_2by1(v_hi);
+
+    for j in (0..=m).rev() {
+        let u_top = un[j + n];
+        let u_mid = un[j + n - 1];
+        let (mut qhat, mut rhat) = if u_top >= v_hi {
+            (u64::MAX, (u_mid as u128) + (v_hi as u128))
+        } else {
+            let (q1, r1) = div_rem_2by1(u_top, u_mid, v_hi, recip);
+            (q1, r1 as u128)
+        };
+        let u_lo = un[j + n - 2] as u128;
+        while rhat < (1u128 << 64) && (qhat as u128) * (v_lo as u128) > ((rhat << 64) | u_lo) {
+            qhat -= 1;
+            rhat += v_hi as u128;
+        }
+
+        // D4: Multiply and subtract `qhat * vn[0..n]` from `un[j..=j+n]`
+        let mut borrow = 0u128;
+        for i in 0..n {
+            let p = (qhat as u128) * (vn[i] as u128) + borrow;
+            let p_lo = p as u64;
+            let p_hi = p >> 64;
+            let (diff, under) = un[j + i].overflowing_sub(p_lo);
+            un[j + i] = diff;
+            borrow = p_hi + u128::from(under);
+        }
+        let (diff_top, underflow) = (un[j + n] as u128).overflowing_sub(borrow);
+        un[j + n] = diff_top as u64;
+
+        // D5/D6: Add-back if trial quotient was 1 too large
+        if underflow {
+            qhat -= 1;
+            let mut carry = 0u128;
+            for i in 0..n {
+                let sum = (un[j + i] as u128) + (vn[i] as u128) + carry;
+                un[j + i] = sum as u64;
+                carry = sum >> 64;
+            }
+            un[j + n] = un[j + n].wrapping_add(carry as u64);
+        }
+
+        if let Some(ref mut q) = q_out {
+            q[j] = qhat;
+        }
+    }
+}
+
+/// Unsigned magnitude division/remainder in base `2^64` (zero heap allocation up to 1024 ÷ 512 bits!).
+/// When `need_q` is `false` (`%` operator), skips quotient computation and allocation completely.
+fn div_rem_mag_impl(u: &[u32], v: &[u32], need_q: bool) -> (InlineLimbs, InlineLimbs) {
     debug_assert!(!v.is_empty());
     match BigIntVal::cmp_mag(u, v) {
-        Ordering::Less => return (Vec::new(), u.to_vec()),
-        Ordering::Equal => return (vec![1], Vec::new()),
+        Ordering::Less => return (InlineLimbs::new(), InlineLimbs::from_u32_slice(u)),
+        Ordering::Equal => {
+            return (
+                if need_q {
+                    InlineLimbs::from_single_u32(1)
+                } else {
+                    InlineLimbs::new()
+                },
+                InlineLimbs::new(),
+            );
+        }
         Ordering::Greater => {}
     }
 
-    // Fast path: single-limb divisor
-    if v.len() == 1 {
-        let d = v[0] as u64;
-        let mut q = vec![0u32; u.len()];
-        let mut rem = 0u64;
-        for i in (0..u.len()).rev() {
-            let cur = (rem << 32) | (u[i] as u64);
-            q[i] = (cur / d) as u32;
-            rem = cur % d;
+    let nu = u.len().div_ceil(2);
+    let nv = v.len().div_ceil(2);
+
+    // Fast path: single 64-bit limb divisor
+    if nv == 1 {
+        let d = read_u64_limb(v, 0);
+        let shift = d.leading_zeros();
+        let dn = d << shift;
+        let recip = reciprocal_2by1(dn);
+        if nu <= 16 {
+            let mut uw = [0u64; 16];
+            unpack_u64_stack(u, &mut uw);
+            let mut qw = [0u64; 16];
+            let mut rem = 0u64;
+            if shift == 0 {
+                for i in (0..nu).rev() {
+                    let (qi, ri) = div_rem_2by1(rem, uw[i], dn, recip);
+                    qw[i] = qi;
+                    rem = ri;
+                }
+            } else {
+                let rshift = 64 - shift;
+                rem = uw[nu - 1] >> rshift;
+                for i in (1..nu).rev() {
+                    let shifted = (uw[i] << shift) | (uw[i - 1] >> rshift);
+                    let (qi, ri) = div_rem_2by1(rem, shifted, dn, recip);
+                    qw[i] = qi;
+                    rem = ri;
+                }
+                let (q0, r0) = div_rem_2by1(rem, uw[0] << shift, dn, recip);
+                qw[0] = q0;
+                rem = r0 >> shift;
+            }
+            let q = if need_q {
+                InlineLimbs::from_u64_slice(&qw[..nu])
+            } else {
+                InlineLimbs::new()
+            };
+            let r = InlineLimbs::from_u64(rem);
+            return (q, r);
         }
-        trim_limbs(&mut q);
-        let r = if rem == 0 { Vec::new() } else { vec![rem as u32] };
+        let uw = unpack_u64_vec(u);
+        let mut qw = if need_q { vec![0u64; nu] } else { Vec::new() };
+        let mut rem = 0u64;
+        if shift == 0 {
+            for i in (0..nu).rev() {
+                let (qi, ri) = div_rem_2by1(rem, uw[i], dn, recip);
+                if need_q {
+                    qw[i] = qi;
+                }
+                rem = ri;
+            }
+        } else {
+            let rshift = 64 - shift;
+            rem = uw[nu - 1] >> rshift;
+            for i in (1..nu).rev() {
+                let shifted = (uw[i] << shift) | (uw[i - 1] >> rshift);
+                let (qi, ri) = div_rem_2by1(rem, shifted, dn, recip);
+                if need_q {
+                    qw[i] = qi;
+                }
+                rem = ri;
+            }
+            let (q0, r0) = div_rem_2by1(rem, uw[0] << shift, dn, recip);
+            if need_q {
+                qw[0] = q0;
+            }
+            rem = r0 >> shift;
+        }
+        let q = if need_q {
+            InlineLimbs::from_u64_slice(&qw)
+        } else {
+            InlineLimbs::new()
+        };
+        return (q, InlineLimbs::from_u64(rem));
+    }
+
+    // Multi-limb Knuth Algorithm D in base 2^64 (stack fast path up to 1024 ÷ 512 bits!)
+    let m = nu - nv;
+    if nu <= 16 && nv <= 8 {
+        let mut uw = [0u64; 16];
+        let mut vw = [0u64; 8];
+        unpack_u64_stack(u, &mut uw);
+        unpack_u64_stack(v, &mut vw);
+        let shift = vw[nv - 1].leading_zeros();
+
+        let mut vn = [0u64; 8];
+        let mut un = [0u64; 17];
+        if shift == 0 {
+            vn[..nv].copy_from_slice(&vw[..nv]);
+            un[..nu].copy_from_slice(&uw[..nu]);
+        } else {
+            let rshift = 64 - shift;
+            let mut carry = 0u64;
+            for i in 0..nv {
+                vn[i] = (vw[i] << shift) | carry;
+                carry = vw[i] >> rshift;
+            }
+            let mut ucarry = 0u64;
+            for i in 0..nu {
+                un[i] = (uw[i] << shift) | ucarry;
+                ucarry = uw[i] >> rshift;
+            }
+            un[nu] = ucarry;
+        }
+
+        let mut qw = [0u64; 16];
+        knuth_d_u64_core(
+            &mut un[..=nu],
+            &vn[..nv],
+            if need_q { Some(&mut qw[..=m]) } else { None },
+            m,
+        );
+
+        let mut rw = [0u64; 8];
+        if shift == 0 {
+            rw[..nv].copy_from_slice(&un[..nv]);
+        } else {
+            let lshift = 64 - shift;
+            for i in 0..(nv - 1) {
+                rw[i] = (un[i] >> shift) | (un[i + 1] << lshift);
+            }
+            rw[nv - 1] = un[nv - 1] >> shift;
+        }
+
+        let q = if need_q {
+            InlineLimbs::from_u64_slice(&qw[..=m])
+        } else {
+            InlineLimbs::new()
+        };
+        let r = InlineLimbs::from_u64_slice(&rw[..nv]);
         return (q, r);
     }
 
-    // Knuth Algorithm D (n >= 2, u.len() >= n)
-    let n = v.len();
-    let m = u.len() - n;
-    let shift = v[n - 1].leading_zeros();
-
-    // D1: Normalize divisor & dividend so MSB of vn[n - 1] is 1.
-    let mut vn = vec![0u32; n];
-    let mut un = vec![0u32; m + n + 1];
+    // Heap fallback for huge BigInts (> 1024 bits), still running base 2^64 Knuth D
+    let uw = unpack_u64_vec(u);
+    let vw = unpack_u64_vec(v);
+    let shift = vw[nv - 1].leading_zeros();
+    let mut vn = vec![0u64; nv];
+    let mut un = vec![0u64; nu + 1];
     if shift == 0 {
-        vn.copy_from_slice(v);
-        un[..m + n].copy_from_slice(u);
+        vn.copy_from_slice(&vw);
+        un[..nu].copy_from_slice(&uw);
     } else {
-        let rshift = 32 - shift;
-        let mut carry = 0u32;
-        for i in 0..n {
-            vn[i] = (v[i] << shift) | carry;
-            carry = v[i] >> rshift;
+        let rshift = 64 - shift;
+        let mut carry = 0u64;
+        for i in 0..nv {
+            vn[i] = (vw[i] << shift) | carry;
+            carry = vw[i] >> rshift;
         }
-        let mut ucarry = 0u32;
-        for i in 0..(m + n) {
-            un[i] = (u[i] << shift) | ucarry;
-            ucarry = u[i] >> rshift;
+        let mut ucarry = 0u64;
+        for i in 0..nu {
+            un[i] = (uw[i] << shift) | ucarry;
+            ucarry = uw[i] >> rshift;
         }
-        un[m + n] = ucarry;
+        un[nu] = ucarry;
     }
 
-    let v_hi = vn[n - 1] as u64;
-    let v_lo = vn[n - 2] as u64;
-    let mut q = vec![0u32; m + 1];
+    let mut qw = if need_q { vec![0u64; m + 1] } else { Vec::new() };
+    knuth_d_u64_core(
+        &mut un,
+        &vn,
+        if need_q { Some(&mut qw) } else { None },
+        m,
+    );
 
-    // D2: Main loop from j = m down to 0
-    for j in (0..=m).rev() {
-        // D3: Compute trial quotient digit qhat and remainder rhat
-        let u_hi = ((un[j + n] as u64) << 32) | (un[j + n - 1] as u64);
-        let (mut qhat, mut rhat) = if un[j + n] == vn[n - 1] {
-            ((1u64 << 32) - 1, (un[j + n - 1] as u64) + v_hi)
-        } else {
-            (u_hi / v_hi, u_hi % v_hi)
-        };
-        let u_lo = un[j + n - 2] as u64;
-        while rhat < (1u64 << 32) && qhat * v_lo > ((rhat << 32) | u_lo) {
-            qhat -= 1;
-            rhat += v_hi;
-        }
-
-        // D4: Multiply and subtract `qhat * vn` from `un[j..=j+n]`
-        let mut k = 0u64;
-        let mut borrow = 0i64;
-        for i in 0..n {
-            let p = qhat * (vn[i] as u64) + k;
-            k = p >> 32;
-            let diff = (un[j + i] as i64) - ((p as u32) as i64) - borrow;
-            if diff < 0 {
-                un[j + i] = (diff + (1i64 << 32)) as u32;
-                borrow = 1;
-            } else {
-                un[j + i] = diff as u32;
-                borrow = 0;
-            }
-        }
-        let diff_top = (un[j + n] as i64) - (k as i64) - borrow;
-        let underflow = diff_top < 0;
-        un[j + n] = diff_top as u32;
-
-        // D5/D6: If subtracted too much, decrement qhat and add vn back
-        if underflow {
-            qhat -= 1;
-            let mut carry = 0u64;
-            for i in 0..n {
-                let sum = (un[j + i] as u64) + (vn[i] as u64) + carry;
-                un[j + i] = sum as u32;
-                carry = sum >> 32;
-            }
-            un[j + n] = un[j + n].wrapping_add(carry as u32);
-        }
-
-        q[j] = qhat as u32;
-    }
-
-    // D8: Unnormalize remainder `un[0..n] >> shift`
-    let mut r = vec![0u32; n];
+    let mut rw = vec![0u64; nv];
     if shift == 0 {
-        r.copy_from_slice(&un[..n]);
+        rw.copy_from_slice(&un[..nv]);
     } else {
-        let lshift = 32 - shift;
-        for i in 0..(n - 1) {
-            r[i] = (un[i] >> shift) | (un[i + 1] << lshift);
+        let lshift = 64 - shift;
+        for i in 0..(nv - 1) {
+            rw[i] = (un[i] >> shift) | (un[i + 1] << lshift);
         }
-        r[n - 1] = un[n - 1] >> shift;
+        rw[nv - 1] = un[nv - 1] >> shift;
     }
+    let q = if need_q {
+        InlineLimbs::from_u64_slice(&qw)
+    } else {
+        InlineLimbs::new()
+    };
+    (q, InlineLimbs::from_u64_slice(&rw))
+}
 
-    trim_limbs(&mut q);
-    trim_limbs(&mut r);
-    (q, r)
+#[inline]
+fn div_rem_mag(u: &[u32], v: &[u32]) -> (InlineLimbs, InlineLimbs) {
+    div_rem_mag_impl(u, v, true)
+}
+
+#[inline]
+fn rem_mag(u: &[u32], v: &[u32]) -> InlineLimbs {
+    div_rem_mag_impl(u, v, false).1
 }
 
 /// Shift non-empty magnitude limbs left by `shift` bits.
-fn shl_mag(limbs: &[u32], shift: usize) -> Vec<u32> {
+fn shl_mag(limbs: &[u32], shift: usize) -> InlineLimbs {
     if limbs.is_empty() || shift == 0 {
-        return limbs.to_vec();
+        return InlineLimbs::from_u32_slice(limbs);
     }
     let word_shift = shift / 32;
     let bit_shift = (shift % 32) as u32;
-    let mut out = vec![0u32; limbs.len() + word_shift + usize::from(bit_shift != 0)];
+    let total = limbs.len() + word_shift + usize::from(bit_shift != 0);
+    if total <= INLINE_U32_CAP {
+        let mut data = [0u32; INLINE_U32_CAP];
+        if bit_shift == 0 {
+            data[word_shift..word_shift + limbs.len()].copy_from_slice(limbs);
+        } else {
+            let rshift = 32 - bit_shift;
+            let mut carry = 0u32;
+            for (i, &w) in limbs.iter().enumerate() {
+                data[word_shift + i] = (w << bit_shift) | carry;
+                carry = w >> rshift;
+            }
+            data[word_shift + limbs.len()] = carry;
+        }
+        let mut l = total;
+        while l > 0 && data[l - 1] == 0 {
+            l -= 1;
+        }
+        return InlineLimbs::Inline {
+            len: l as u8,
+            data,
+        };
+    }
+    let mut out = vec![0u32; total];
     if bit_shift == 0 {
         out[word_shift..word_shift + limbs.len()].copy_from_slice(limbs);
     } else {
@@ -305,30 +1231,45 @@ fn shl_mag(limbs: &[u32], shift: usize) -> Vec<u32> {
         }
         out[word_shift + limbs.len()] = carry;
     }
-    trim_limbs(&mut out);
-    out
+    InlineLimbs::from_vec(out)
 }
 
 /// Truncate magnitude limbs to lowest `bits` bits (where `bits > 0`).
-fn trunc_mag_bits(limbs: &[u32], bits: u64) -> Vec<u32> {
+fn trunc_mag_bits(limbs: &[u32], bits: u64) -> InlineLimbs {
     if limbs.is_empty() || bits == 0 {
-        return Vec::new();
+        return InlineLimbs::new();
     }
     let full_limbs = (bits / 32) as usize;
     let rem_bits = (bits % 32) as u32;
     let take_full = full_limbs.min(limbs.len());
-    let mut out = Vec::with_capacity(take_full + usize::from(rem_bits > 0));
+    let total = take_full + usize::from(rem_bits > 0 && full_limbs < limbs.len());
+    if total <= INLINE_U32_CAP {
+        let mut data = [0u32; INLINE_U32_CAP];
+        data[..take_full].copy_from_slice(&limbs[..take_full]);
+        if rem_bits > 0 && full_limbs < limbs.len() {
+            let mask = (1u32 << rem_bits) - 1;
+            data[take_full] = limbs[full_limbs] & mask;
+        }
+        let mut l = total;
+        while l > 0 && data[l - 1] == 0 {
+            l -= 1;
+        }
+        return InlineLimbs::Inline {
+            len: l as u8,
+            data,
+        };
+    }
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&limbs[..take_full]);
     if rem_bits > 0 && full_limbs < limbs.len() {
         let mask = (1u32 << rem_bits) - 1;
         out.push(limbs[full_limbs] & mask);
     }
-    trim_limbs(&mut out);
-    out
+    InlineLimbs::from_vec(out)
 }
 
 /// Compute `2^bits - m` for `0 < m < 2^bits` (requires `bits <= MAX_BIGINT_BITS`).
-fn two_complement_mag(m: &[u32], bits: u64) -> Vec<u32> {
+fn two_complement_mag(m: &[u32], bits: u64) -> InlineLimbs {
     debug_assert!(!m.is_empty() && bits > 0);
     let total_limbs = bits.div_ceil(32) as usize;
     let rem_bits = (bits % 32) as u32;
@@ -344,8 +1285,7 @@ fn two_complement_mag(m: &[u32], bits: u64) -> Vec<u32> {
         let mask = (1u32 << rem_bits) - 1;
         out[total_limbs - 1] &= mask;
     }
-    trim_limbs(&mut out);
-    out
+    InlineLimbs::from_vec(out)
 }
 
 /// ECMA-262 `WhiteSpace` | `LineTerminator` code points (exact spec table; excludes U+0085/U+180E, includes U+FEFF).
@@ -382,6 +1322,52 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
     if a.is_zero() && b.is_zero() {
         return Ok(BigIntVal::zero());
     }
+    // Ultra-fast non-negative path (zero two's-complement conversion, zero heap alloc <= 512 bits!)
+    if !a.neg && !b.neg {
+        let al = a.limbs.as_slice();
+        let bl = b.limbs.as_slice();
+        let len = match op {
+            BitOp::And => al.len().min(bl.len()),
+            BitOp::Or | BitOp::Xor => al.len().max(bl.len()),
+        };
+        if len <= INLINE_U32_CAP {
+            let mut data = [0u32; INLINE_U32_CAP];
+            for i in 0..len {
+                let la = if i < al.len() { al[i] } else { 0 };
+                let lb = if i < bl.len() { bl[i] } else { 0 };
+                data[i] = match op {
+                    BitOp::And => la & lb,
+                    BitOp::Or => la | lb,
+                    BitOp::Xor => la ^ lb,
+                };
+            }
+            let mut l = len;
+            while l > 0 && data[l - 1] == 0 {
+                l -= 1;
+            }
+            return Ok(BigIntVal {
+                neg: false,
+                limbs: InlineLimbs::Inline {
+                    len: l as u8,
+                    data,
+                },
+            });
+        }
+        let mut res = Vec::with_capacity(len);
+        for i in 0..len {
+            let la = al.get(i).copied().unwrap_or(0);
+            let lb = bl.get(i).copied().unwrap_or(0);
+            res.push(match op {
+                BitOp::And => la & lb,
+                BitOp::Or => la | lb,
+                BitOp::Xor => la ^ lb,
+            });
+        }
+        let limbs = InlineLimbs::from_vec(res);
+        check_bit_len(&limbs)?;
+        return Ok(BigIntVal { neg: false, limbs });
+    }
+
     let len = a.limbs.len().max(b.limbs.len());
     let sign_a = if a.neg { u32::MAX } else { 0u32 };
     let sign_b = if b.neg { u32::MAX } else { 0u32 };
@@ -431,20 +1417,29 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
         }
     }
 
-    trim_limbs(&mut res);
-    check_bit_len(&res)?;
-    let neg = if res.is_empty() { false } else { res_neg };
-    Ok(BigIntVal { neg, limbs: res })
+    let limbs = InlineLimbs::from_vec(res);
+    check_bit_len(&limbs)?;
+    let neg = if limbs.is_empty() { false } else { res_neg };
+    Ok(BigIntVal { neg, limbs })
 }
 
 /// Parse validated non-empty decimal digits (already stripped of leading zeros) into limbs.
-fn parse_decimal_digits_into_limbs(digits: &str, enforce_limit: bool) -> Result<Vec<u32>, ParseBigIntErr> {
+fn parse_decimal_digits_into_limbs(
+    digits: &str,
+    enforce_limit: bool,
+) -> Result<InlineLimbs, ParseBigIntErr> {
     if digits.is_empty() {
-        return Ok(Vec::new());
+        return Ok(InlineLimbs::new());
+    }
+    // Fast path for numbers fitting in u64 (<= 19 digits)
+    if digits.len() <= 19 {
+        let mut val = 0u64;
+        for &b in digits.as_bytes() {
+            val = val * 10 + (b - b'0') as u64;
+        }
+        return Ok(InlineLimbs::from_u64(val));
     }
     if enforce_limit {
-        // log2(10) ≈ 3.321928: if `(digits.len() - 1) * 3321928 / 1_000_000 >= MAX_BIGINT_BITS`
-        // then value >= 10^(len-1) >= 2^MAX_BIGINT_BITS, definitely > MAX_BIGINT_BITS bits.
         let min_bits = ((digits.len() - 1) as u128 * 3_321_928) / 1_000_000;
         if min_bits >= MAX_BIGINT_BITS as u128 {
             return Err(ParseBigIntErr::Range);
@@ -473,11 +1468,11 @@ fn parse_decimal_digits_into_limbs(digits: &str, enforce_limit: bool) -> Result<
             limbs.push(carry as u32);
         }
     }
-    trim_limbs(&mut limbs);
+    trim_limbs_vec(&mut limbs);
     if enforce_limit && limbs_bit_len(&limbs) > MAX_BIGINT_BITS {
         return Err(ParseBigIntErr::Range);
     }
-    Ok(limbs)
+    Ok(InlineLimbs::from_vec(limbs))
 }
 
 impl Ord for BigIntVal {
@@ -505,33 +1500,33 @@ impl PartialOrd for BigIntVal {
 }
 
 impl BigIntVal {
-    #[inline]
+    #[inline(always)]
     pub const fn zero() -> Self {
         Self {
             neg: false,
-            limbs: Vec::new(),
+            limbs: InlineLimbs::new(),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn normalize(&mut self) {
-        trim_limbs(&mut self.limbs);
+        self.limbs.trim();
         if self.limbs.is_empty() {
             self.neg = false;
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_zero(&self) -> bool {
         self.limbs.is_empty()
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bit_len(&self) -> usize {
         limbs_bit_len(&self.limbs)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn cmp_mag(a: &[u32], b: &[u32]) -> Ordering {
         match a.len().cmp(&b.len()) {
             Ordering::Equal => {
@@ -547,27 +1542,23 @@ impl BigIntVal {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_u64(v: u64) -> Self {
-        if v == 0 {
-            return Self::zero();
+        Self {
+            neg: false,
+            limbs: InlineLimbs::from_u64(v),
         }
-        let lo = v as u32;
-        let hi = (v >> 32) as u32;
-        let limbs = if hi == 0 { vec![lo] } else { vec![lo, hi] };
-        Self { neg: false, limbs }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_i64(v: i64) -> Self {
         if v == 0 {
             return Self::zero();
         }
-        let neg = v < 0;
-        let mag = v.unsigned_abs();
-        let mut bi = Self::from_u64(mag);
-        bi.neg = neg;
-        bi
+        Self {
+            neg: v < 0,
+            limbs: InlineLimbs::from_u64(v.unsigned_abs()),
+        }
     }
 
     #[inline]
@@ -576,12 +1567,14 @@ impl BigIntVal {
             return Self::zero();
         }
         let neg = v < 0;
-        let mut mag = v.unsigned_abs();
-        let mut limbs = Vec::with_capacity(4);
-        while mag != 0 {
-            limbs.push(mag as u32);
-            mag >>= 32;
-        }
+        let mag = v.unsigned_abs();
+        let lo = mag as u64;
+        let hi = (mag >> 64) as u64;
+        let limbs = if hi == 0 {
+            InlineLimbs::from_u64(lo)
+        } else {
+            InlineLimbs::from_u64_slice(&[lo, hi])
+        };
         Self { neg, limbs }
     }
 
@@ -690,8 +1683,10 @@ impl BigIntVal {
                     limbs[bit_pos / 32] |= 1u32 << (bit_pos % 32);
                 }
             }
-            trim_limbs(&mut limbs);
-            return Ok(Self { neg: false, limbs });
+            return Ok(Self {
+                neg: false,
+                limbs: InlineLimbs::from_vec(limbs),
+            });
         }
 
         if let Some(oct) = trimmed.strip_prefix("0o").or_else(|| trimmed.strip_prefix("0O")) {
@@ -733,8 +1728,10 @@ impl BigIntVal {
                     limbs.push(carry as u32);
                 }
             }
-            trim_limbs(&mut limbs);
-            return Ok(Self { neg: false, limbs });
+            return Ok(Self {
+                neg: false,
+                limbs: InlineLimbs::from_vec(limbs),
+            });
         }
 
         if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
@@ -769,8 +1766,10 @@ impl BigIntVal {
                 };
                 limbs[nib_pos / 8] |= d << ((nib_pos % 8) * 4);
             }
-            trim_limbs(&mut limbs);
-            return Ok(Self { neg: false, limbs });
+            return Ok(Self {
+                neg: false,
+                limbs: InlineLimbs::from_vec(limbs),
+            });
         }
 
         // Decimal with optional single '+' or '-' sign (no whitespace after sign)
@@ -802,30 +1801,50 @@ impl BigIntVal {
             return "0".to_owned();
         }
 
-        // Ultra-fast direct limb paths for radix 16 and radix 2
+        // Ultra-fast direct nibble/bit paths for radix 16 and radix 2 (zero `fmt::Write` overhead!)
         if radix == 16 {
-            let mut out = String::with_capacity(self.limbs.len() * 8 + usize::from(self.neg));
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let sl = self.limbs.as_slice();
+            let mut out = Vec::with_capacity(sl.len() * 8 + usize::from(self.neg));
             if self.neg {
-                out.push('-');
+                out.push(b'-');
             }
-            let top = *self.limbs.last().unwrap();
-            let _ = write!(out, "{top:x}");
-            for &w in self.limbs[..self.limbs.len() - 1].iter().rev() {
-                let _ = write!(out, "{w:08x}");
+            let top = *sl.last().unwrap();
+            let top_nibbles = (32 - top.leading_zeros()).div_ceil(4) as usize;
+            for shift in (0..top_nibbles).rev() {
+                out.push(HEX[((top >> (shift * 4)) & 0xF) as usize]);
             }
-            return out;
+            for &w in sl[..sl.len() - 1].iter().rev() {
+                out.push(HEX[((w >> 28) & 0xF) as usize]);
+                out.push(HEX[((w >> 24) & 0xF) as usize]);
+                out.push(HEX[((w >> 20) & 0xF) as usize]);
+                out.push(HEX[((w >> 16) & 0xF) as usize]);
+                out.push(HEX[((w >> 12) & 0xF) as usize]);
+                out.push(HEX[((w >> 8) & 0xF) as usize]);
+                out.push(HEX[((w >> 4) & 0xF) as usize]);
+                out.push(HEX[(w & 0xF) as usize]);
+            }
+            // SAFETY: all bytes pushed are ASCII hex digits or '-'.
+            return unsafe { String::from_utf8_unchecked(out) };
         }
         if radix == 2 {
-            let mut out = String::with_capacity(self.bit_len() + usize::from(self.neg));
+            let sl = self.limbs.as_slice();
+            let mut out = Vec::with_capacity(self.bit_len() + usize::from(self.neg));
             if self.neg {
-                out.push('-');
+                out.push(b'-');
             }
-            let top = *self.limbs.last().unwrap();
-            let _ = write!(out, "{top:b}");
-            for &w in self.limbs[..self.limbs.len() - 1].iter().rev() {
-                let _ = write!(out, "{w:032b}");
+            let top = *sl.last().unwrap();
+            let top_bits = (32 - top.leading_zeros()) as usize;
+            for shift in (0..top_bits).rev() {
+                out.push(b'0' + ((top >> shift) & 1) as u8);
             }
-            return out;
+            for &w in sl[..sl.len() - 1].iter().rev() {
+                for shift in (0..32).rev() {
+                    out.push(b'0' + ((w >> shift) & 1) as u8);
+                }
+            }
+            // SAFETY: all bytes pushed are '0', '1', or '-'.
+            return unsafe { String::from_utf8_unchecked(out) };
         }
 
         // Largest power `radix^chunk_digits <= u32::MAX` (strictly < 2^32 so u64 div never overflows)
@@ -837,7 +1856,7 @@ impl BigIntVal {
             chunk_digits += 1;
         }
 
-        let mut tmp = self.limbs.clone();
+        let mut tmp: Vec<u32> = self.limbs.as_slice().to_vec();
         let mut chunks: Vec<u32> = Vec::with_capacity(tmp.len() + 1);
         while !tmp.is_empty() {
             let mut rem = 0u64;
@@ -846,7 +1865,7 @@ impl BigIntVal {
                 *limb = (cur / base) as u32;
                 rem = cur % base;
             }
-            trim_limbs(&mut tmp);
+            trim_limbs_vec(&mut tmp);
             chunks.push(rem as u32);
         }
 
@@ -1052,6 +2071,18 @@ impl BigIntVal {
         })
     }
 
+    pub fn sqr_checked(&self) -> Result<Self, &'static str> {
+        if self.is_zero() {
+            return Ok(Self::zero());
+        }
+        if self.bit_len() * 2 - 1 > MAX_BIGINT_BITS {
+            return Err("Maximum BigInt size exceeded");
+        }
+        let limbs = sqr_mag(&self.limbs);
+        check_bit_len(&limbs)?;
+        Ok(Self { neg: false, limbs })
+    }
+
     /// Truncating division and remainder (`q` truncates toward zero, `r` has sign of `self`).
     pub fn div_rem(&self, rhs: &Self) -> Result<(Self, Self), &'static str> {
         if rhs.is_zero() {
@@ -1074,6 +2105,23 @@ impl BigIntVal {
         Ok((q, r))
     }
 
+    /// Truncating remainder only (`self % rhs`, sign of `self`), skipping quotient computation!
+    pub fn rem_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
+        if rhs.is_zero() {
+            return Err("Division by zero");
+        }
+        if self.is_zero() {
+            return Ok(Self::zero());
+        }
+        let r_limbs = rem_mag(&self.limbs, &rhs.limbs);
+        let mut r = Self {
+            neg: self.neg,
+            limbs: r_limbs,
+        };
+        r.normalize();
+        Ok(r)
+    }
+
     pub fn pow_checked(&self, exp: &Self) -> Result<Self, &'static str> {
         if exp.neg {
             return Err("Exponent must be positive");
@@ -1088,7 +2136,7 @@ impl BigIntVal {
             let neg = self.neg && (exp.limbs[0] & 1) != 0;
             return Ok(Self {
                 neg,
-                limbs: vec![1],
+                limbs: InlineLimbs::from_single_u32(1),
             });
         }
         // Now |self| >= 2 and exp >= 1.
@@ -1109,7 +2157,7 @@ impl BigIntVal {
             }
             p >>= 1;
             if p > 0 {
-                base = base.mul_checked(&base)?;
+                base = base.sqr_checked()?;
             }
         }
         Ok(result)
@@ -1167,26 +2215,48 @@ impl BigIntVal {
         let k = shift_mag[0] as usize;
         let word_shift = k / 32;
         let bit_shift = (k % 32) as u32;
+        let sl = self.limbs.as_slice();
+        let new_len = sl.len() - word_shift;
 
-        let new_len = self.limbs.len() - word_shift;
-        let mut mag = vec![0u32; new_len];
-        if bit_shift == 0 {
-            mag.copy_from_slice(&self.limbs[word_shift..]);
-        } else {
-            let lshift = 32 - bit_shift;
-            for i in 0..(new_len - 1) {
-                mag[i] = (self.limbs[word_shift + i] >> bit_shift)
-                    | (self.limbs[word_shift + i + 1] << lshift);
+        let mut mag = if new_len <= INLINE_U32_CAP {
+            let mut data = [0u32; INLINE_U32_CAP];
+            if bit_shift == 0 {
+                data[..new_len].copy_from_slice(&sl[word_shift..]);
+            } else {
+                let lshift = 32 - bit_shift;
+                for i in 0..(new_len - 1) {
+                    data[i] = (sl[word_shift + i] >> bit_shift)
+                        | (sl[word_shift + i + 1] << lshift);
+                }
+                data[new_len - 1] = sl[sl.len() - 1] >> bit_shift;
             }
-            mag[new_len - 1] = self.limbs[self.limbs.len() - 1] >> bit_shift;
-        }
-        trim_limbs(&mut mag);
+            let mut l = new_len;
+            while l > 0 && data[l - 1] == 0 {
+                l -= 1;
+            }
+            InlineLimbs::Inline {
+                len: l as u8,
+                data,
+            }
+        } else {
+            let mut v = vec![0u32; new_len];
+            if bit_shift == 0 {
+                v.copy_from_slice(&sl[word_shift..]);
+            } else {
+                let lshift = 32 - bit_shift;
+                for i in 0..(new_len - 1) {
+                    v[i] = (sl[word_shift + i] >> bit_shift) | (sl[word_shift + i + 1] << lshift);
+                }
+                v[new_len - 1] = sl[sl.len() - 1] >> bit_shift;
+            }
+            InlineLimbs::from_vec(v)
+        };
 
         if self.neg {
-            let mut has_rem = self.limbs[..word_shift].iter().any(|&w| w != 0);
+            let mut has_rem = sl[..word_shift].iter().any(|&w| w != 0);
             if !has_rem && bit_shift > 0 {
                 let mask = (1u32 << bit_shift) - 1;
-                has_rem = (self.limbs[word_shift] & mask) != 0;
+                has_rem = (sl[word_shift] & mask) != 0;
             }
             if has_rem {
                 mag = add_mag(&mag, &[1]);
@@ -1486,8 +2556,14 @@ fn to_index(vm: &mut Vm, val: Value) -> Result<u64, Value> {
     Ok(integer as u64)
 }
 
-#[inline]
+#[inline(always)]
 fn alloc_bigint_val(vm: &mut Vm, bi: BigIntVal) -> Value {
+    if bi.is_zero() {
+        return Value::from_bigint_id(vm.heap.bigint_zero_id);
+    }
+    if !bi.neg && bi.limbs.len() == 1 && bi.limbs[0] == 1 {
+        return Value::from_bigint_id(vm.heap.bigint_one_id);
+    }
     let id = vm.heap.alloc_bigint(bi);
     Value::from_bigint_id(id)
 }
@@ -1512,6 +2588,17 @@ fn bigint_ctor_fn(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
         }
     }
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(i) = arg.as_int() {
+        if i == 0 {
+            return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+        }
+        if i == 1 {
+            return Ok(Value::from_bigint_id(vm.heap.bigint_one_id));
+        }
+        return Ok(Value::from_bigint_id(
+            vm.heap.alloc_bigint(BigIntVal::from_i64(i as i64)),
+        ));
+    }
     let prim = to_primitive_with_hint(vm, arg, PrimHint::Number)?;
     if let Some(f) = prim.as_number() {
         return match BigIntVal::from_f64_exact(f) {
@@ -1623,11 +2710,6 @@ pub(crate) fn install_bigint_builtins(vm: &mut Vm) {
 
 // ---------- VM Runtime Hooks ----------
 
-pub(crate) fn parse_bigint_const(vm: &mut Vm, dec: &str) -> Value {
-    let bi = BigIntVal::from_decimal_str(dec).unwrap_or_default();
-    alloc_bigint_val(vm, bi)
-}
-
 #[inline]
 pub(crate) fn bigint_to_string(vm: &Vm, bid: u32) -> String {
     vm.heap.bigints[bid as usize].to_decimal_string()
@@ -1640,7 +2722,7 @@ pub(crate) fn bigint_is_truthy(vm: &Vm, bid: u32) -> bool {
 
 #[inline]
 pub(crate) fn bigint_strict_eq(vm: &Vm, a: u32, b: u32) -> bool {
-    vm.heap.bigints[a as usize] == vm.heap.bigints[b as usize]
+    a == b || vm.heap.bigints[a as usize] == vm.heap.bigints[b as usize]
 }
 
 pub(crate) fn bigint_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
@@ -1677,7 +2759,9 @@ pub(crate) fn bigint_hash_key(heap: &crate::heap::Heap, bid: u32) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     0x9e37_79b9_7f4a_7c15u64.hash(&mut h);
     heap.bigints[bid as usize].hash(&mut h);
-    h.finish() | 2
+    // Tag in `0xFFFF_...` sentinel space so BigInt Map/Set hashes never collide with
+    // finite/Inf `f64`, canonical `NaN`, `0xFFF8` long-string hashes, or `TAG_INT..=TAG_BIGINT`.
+    (h.finish() & 0x0000_FFFF_FFFF_FFFF) | 0xFFFF_0000_0000_0000
 }
 
 /// Owned snapshot of a primitive value for GC-safe two-operand evaluation.
@@ -1705,7 +2789,15 @@ fn owned_prim_to_string(vm: &mut Vm, p: OwnedPrim) -> Result<String, Value> {
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].add_checked(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let lprim_val = to_primitive_with_hint(vm, a, PrimHint::Default)?;
     let lprim = snap_prim(vm, lprim_val);
     let rprim_val = to_primitive_with_hint(vm, b, PrimHint::Default)?;
@@ -1739,7 +2831,15 @@ pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_sub(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].sub_checked(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.sub_checked(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1747,7 +2847,454 @@ pub(crate) fn bigint_sub(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+/// Write trimmed `u64` result directly into an in-place `Heap::bigints` slot (zero 72B copy, zero alloc for `0n`/`1n`).
+#[inline(always)]
+fn alloc_u64_result(vm: &mut Vm, neg: bool, words: &[u64]) -> Value {
+    let mut n = words.len();
+    while n > 0 && words[n - 1] == 0 {
+        n -= 1;
+    }
+    if n == 0 {
+        return Value::from_bigint_id(vm.heap.bigint_zero_id);
+    }
+    if n == 1 && !neg && words[0] == 1 {
+        return Value::from_bigint_id(vm.heap.bigint_one_id);
+    }
+    if n > (INLINE_U32_CAP / 2) {
+        vm.heap.has_heap_bigints = true;
+    }
+    let (id, slot) = vm.heap.alloc_bigint_slot();
+    slot.neg = neg;
+    slot.limbs.write_u64_trimmed(&words[..n]);
+    Value::from_bigint_id(id)
+}
+
+/// Populate `vm.bigint_div_cache` for divisor `bid` (`2 <= nv <= 8`).
+#[cold]
+fn fill_div_cache(vm: &mut Vm, bid: u32, nv: usize) {
+    let v_slice = vm.heap.bigints[bid as usize].limbs.as_slice();
+    let top = read_u64_limb(v_slice, nv - 1);
+    let shift = top.leading_zeros();
+    let mut vn = [0u64; 8];
+    if shift == 0 {
+        unpack_u64_stack(v_slice, &mut vn);
+    } else {
+        let rshift = 64 - shift;
+        let mut carry = 0u64;
+        let full = v_slice.len() / 2;
+        for i in 0..full {
+            let w = (v_slice[2 * i] as u64) | ((v_slice[2 * i + 1] as u64) << 32);
+            vn[i] = (w << shift) | carry;
+            carry = w >> rshift;
+        }
+        if (v_slice.len() & 1) != 0 {
+            let w = v_slice[v_slice.len() - 1] as u64;
+            vn[full] = (w << shift) | carry;
+        }
+    }
+    let recip = reciprocal_2by1(vn[nv - 1]);
+    vm.bigint_div_cache = BigIntDivCache {
+        bid,
+        shift: shift as u8,
+        recip,
+        vn,
+    };
+}
+
+/// Fused BigInt modular multiplication `(a * b) % m` on stack `u64` words:
+/// eliminates intermediate 512-bit heap allocation and `u64 -> u32 -> u64` round-trip!
+#[inline(never)]
+pub(crate) fn bigint_mul_mod_ids(
+    vm: &mut Vm,
+    aid: u32,
+    bid: u32,
+    mid: u32,
+) -> Result<Value, Value> {
+    let (a_neg, b_neg, a_len, b_len, m_len) = {
+        let ba = &vm.heap.bigints[aid as usize];
+        let bb = &vm.heap.bigints[bid as usize];
+        let bm = &vm.heap.bigints[mid as usize];
+        (ba.neg, bb.neg, ba.limbs.len(), bb.limbs.len(), bm.limbs.len())
+    };
+    if m_len == 0 {
+        return Err(vm.throw_range_error("Division by zero"));
+    }
+    if a_len == 0 || b_len == 0 {
+        return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+    }
+    if a_len <= 8 && b_len <= 8 && m_len <= 16 {
+        let prod_neg = a_neg ^ b_neg;
+        let prod = if aid == bid {
+            let mut aw = [0u64; 4];
+            unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut aw);
+            sqr_4_words(aw)
+        } else {
+            let mut aw = [0u64; 4];
+            let mut bw = [0u64; 4];
+            unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut aw);
+            unpack_u64_stack(vm.heap.bigints[bid as usize].limbs.as_slice(), &mut bw);
+            mul_4x4_words(aw, bw)
+        };
+        let mut nu = (a_len.div_ceil(2) + b_len.div_ceil(2)).min(8);
+        while nu > 0 && prod[nu - 1] == 0 {
+            nu -= 1;
+        }
+        if nu == 0 {
+            return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+        }
+        let nv = m_len.div_ceil(2);
+        // Compare `prod[..nu]` against `m` directly in `u64` words
+        let cmp = match nu.cmp(&nv) {
+            Ordering::Equal => {
+                let m_sl = vm.heap.bigints[mid as usize].limbs.as_slice();
+                let mut ord = Ordering::Equal;
+                for i in (0..nu).rev() {
+                    let mw = read_u64_limb(m_sl, i);
+                    match prod[i].cmp(&mw) {
+                        Ordering::Equal => continue,
+                        o => {
+                            ord = o;
+                            break;
+                        }
+                    }
+                }
+                ord
+            }
+            o => o,
+        };
+        match cmp {
+            Ordering::Less => return Ok(alloc_u64_result(vm, prod_neg, &prod[..nu])),
+            Ordering::Equal => return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id)),
+            Ordering::Greater => {}
+        }
+
+        if nv == 1 {
+            let d = read_u64_limb(vm.heap.bigints[mid as usize].limbs.as_slice(), 0);
+            let shift = d.leading_zeros();
+            let dn = d << shift;
+            let recip = reciprocal_2by1(dn);
+            let mut rem = 0u64;
+            if shift == 0 {
+                for i in (0..nu).rev() {
+                    rem = div_rem_2by1(rem, prod[i], dn, recip).1;
+                }
+            } else {
+                let rshift = 64 - shift;
+                rem = prod[nu - 1] >> rshift;
+                for i in (1..nu).rev() {
+                    let shifted = (prod[i] << shift) | (prod[i - 1] >> rshift);
+                    rem = div_rem_2by1(rem, shifted, dn, recip).1;
+                }
+                rem = div_rem_2by1(rem, prod[0] << shift, dn, recip).1 >> shift;
+            }
+            return Ok(alloc_u64_result(vm, prod_neg, &[rem]));
+        }
+
+        if vm.bigint_div_cache.bid != mid {
+            fill_div_cache(vm, mid, nv);
+        }
+        let cache = vm.bigint_div_cache;
+        let shift = cache.shift as u32;
+        let recip = cache.recip;
+        let m = nu - nv;
+
+        let mut un = [0u64; 9];
+        if shift == 0 {
+            un[..nu].copy_from_slice(&prod[..nu]);
+            un[nu] = 0;
+        } else {
+            let rshift = 64 - shift;
+            let mut carry = 0u64;
+            for i in 0..nu {
+                let w = prod[i];
+                un[i] = (w << shift) | carry;
+                carry = w >> rshift;
+            }
+            un[nu] = carry;
+        }
+
+        match nv {
+            2 => {
+                let vn2 = [cache.vn[0], cache.vn[1]];
+                knuth_d_rem_fixed::<2>(&mut un[..=nu], &vn2, recip, m);
+            }
+            3 => {
+                let vn3 = [cache.vn[0], cache.vn[1], cache.vn[2]];
+                knuth_d_rem_fixed::<3>(&mut un[..=nu], &vn3, recip, m);
+            }
+            4 => {
+                let vn4 = [cache.vn[0], cache.vn[1], cache.vn[2], cache.vn[3]];
+                knuth_d_rem_fixed::<4>(&mut un[..=nu], &vn4, recip, m);
+            }
+            _ => {
+                knuth_d_u64_core_with_recip(&mut un[..=nu], &cache.vn[..nv], recip, None, m);
+            }
+        }
+
+        if shift != 0 {
+            let lshift = 64 - shift;
+            for i in 0..(nv - 1) {
+                un[i] = (un[i] >> shift) | (un[i + 1] << lshift);
+            }
+            un[nv - 1] >>= shift;
+        }
+        return Ok(alloc_u64_result(vm, prod_neg, &un[..nv]));
+    }
+
+    let prod_val = bigint_mul_ids(vm, aid, bid)?;
+    let pid = prod_val.as_bigint_id().unwrap();
+    bigint_mod_ids(vm, pid, mid)
+}
+
+/// Fast direct BigInt multiplication for two already-unboxed BigInt IDs (in-place allocation + unrolled 4x4).
+#[inline(never)]
+pub(crate) fn bigint_mul_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, Value> {
+    let (a_neg, b_neg, a_len, b_len) = {
+        let ba = &vm.heap.bigints[aid as usize];
+        let bb = &vm.heap.bigints[bid as usize];
+        (ba.neg, bb.neg, ba.limbs.len(), bb.limbs.len())
+    };
+    if a_len == 0 || b_len == 0 {
+        return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+    }
+    if a_len <= 8 && b_len <= 8 {
+        if aid == bid {
+            let na = a_len.div_ceil(2);
+            if na == 1 {
+                let aw = read_u64_limb(&vm.heap.bigints[aid as usize].limbs, 0) as u128;
+                let p = aw * aw;
+                return Ok(alloc_u64_result(vm, false, &[p as u64, (p >> 64) as u64]));
+            }
+            let mut aw = [0u64; 4];
+            unpack_u64_stack(&vm.heap.bigints[aid as usize].limbs, &mut aw);
+            let out = sqr_4_words(aw);
+            return Ok(alloc_u64_result(vm, false, &out[..2 * na]));
+        }
+        let na = a_len.div_ceil(2);
+        let nb = b_len.div_ceil(2);
+        let neg = a_neg ^ b_neg;
+        if na == 1 && nb == 1 {
+            let p = (read_u64_limb(&vm.heap.bigints[aid as usize].limbs, 0) as u128)
+                * (read_u64_limb(&vm.heap.bigints[bid as usize].limbs, 0) as u128);
+            return Ok(alloc_u64_result(vm, neg, &[p as u64, (p >> 64) as u64]));
+        }
+        let mut aw = [0u64; 4];
+        let mut bw = [0u64; 4];
+        unpack_u64_stack(&vm.heap.bigints[aid as usize].limbs, &mut aw);
+        unpack_u64_stack(&vm.heap.bigints[bid as usize].limbs, &mut bw);
+        let out = mul_4x4_words(aw, bw);
+        return Ok(alloc_u64_result(vm, neg, &out[..na + nb]));
+    }
+    let res = if aid == bid {
+        vm.heap.bigints[aid as usize].sqr_checked()
+    } else {
+        vm.heap.bigints[aid as usize].mul_checked(&vm.heap.bigints[bid as usize])
+    };
+    match res {
+        Ok(v) => Ok(alloc_bigint_val(vm, v)),
+        Err(msg) => Err(vm.throw_range_error(msg)),
+    }
+}
+
+/// Fast direct BigInt remainder (`a % b`) for two already-unboxed BigInt IDs:
+/// uses 1-entry MRU divisor normalization cache, const-generic unrolled Knuth D (`nv = 2, 3, 4`),
+/// and in-place result writes with zero redundant stack arrays!
+#[inline(never)]
+pub(crate) fn bigint_mod_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, Value> {
+    let (u_neg, u_len, v_len) = {
+        let ba = &vm.heap.bigints[aid as usize];
+        let bb = &vm.heap.bigints[bid as usize];
+        (ba.neg, ba.limbs.len(), bb.limbs.len())
+    };
+    if v_len == 0 {
+        return Err(vm.throw_range_error("Division by zero"));
+    }
+    if u_len == 0 {
+        return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+    }
+    match BigIntVal::cmp_mag(&vm.heap.bigints[aid as usize].limbs, &vm.heap.bigints[bid as usize].limbs) {
+        Ordering::Less => return Ok(Value::from_bigint_id(aid)),
+        Ordering::Equal => return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id)),
+        Ordering::Greater => {}
+    }
+
+    let nu = u_len.div_ceil(2);
+    let nv = v_len.div_ceil(2);
+
+    if nv == 1 && nu <= 16 {
+        let d = read_u64_limb(&vm.heap.bigints[bid as usize].limbs, 0);
+        let shift = d.leading_zeros();
+        let dn = d << shift;
+        let recip = reciprocal_2by1(dn);
+        let mut uw = [0u64; 16];
+        unpack_u64_stack(&vm.heap.bigints[aid as usize].limbs, &mut uw);
+        let mut rem = 0u64;
+        if shift == 0 {
+            for i in (0..nu).rev() {
+                rem = div_rem_2by1(rem, uw[i], dn, recip).1;
+            }
+        } else {
+            let rshift = 64 - shift;
+            rem = uw[nu - 1] >> rshift;
+            for i in (1..nu).rev() {
+                let shifted = (uw[i] << shift) | (uw[i - 1] >> rshift);
+                rem = div_rem_2by1(rem, shifted, dn, recip).1;
+            }
+            rem = div_rem_2by1(rem, uw[0] << shift, dn, recip).1 >> shift;
+        }
+        return Ok(alloc_u64_result(vm, u_neg, &[rem]));
+    }
+
+    if (2..=8).contains(&nv) && nu <= 16 {
+        // Populate or reuse 1-entry MRU divisor cache (cleared on GC sweep).
+        if vm.bigint_div_cache.bid != bid {
+            fill_div_cache(vm, bid, nv);
+        }
+
+        let cache = vm.bigint_div_cache;
+        let shift = cache.shift as u32;
+        let recip = cache.recip;
+        let m = nu - nv;
+
+        if nu <= 8 {
+            let mut un = [0u64; 9];
+            normalize_u32_into_u64(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut un, shift);
+            match nv {
+                2 => {
+                    let vn2 = [cache.vn[0], cache.vn[1]];
+                    knuth_d_rem_fixed::<2>(&mut un[..=nu], &vn2, recip, m);
+                }
+                3 => {
+                    let vn3 = [cache.vn[0], cache.vn[1], cache.vn[2]];
+                    knuth_d_rem_fixed::<3>(&mut un[..=nu], &vn3, recip, m);
+                }
+                4 => {
+                    let vn4 = [cache.vn[0], cache.vn[1], cache.vn[2], cache.vn[3]];
+                    knuth_d_rem_fixed::<4>(&mut un[..=nu], &vn4, recip, m);
+                }
+                _ => {
+                    knuth_d_u64_core_with_recip(&mut un[..=nu], &cache.vn[..nv], recip, None, m);
+                }
+            }
+            if shift != 0 {
+                let lshift = 64 - shift;
+                for i in 0..(nv - 1) {
+                    un[i] = (un[i] >> shift) | (un[i + 1] << lshift);
+                }
+                un[nv - 1] >>= shift;
+            }
+            return Ok(alloc_u64_result(vm, u_neg, &un[..nv]));
+        }
+
+        let mut un = [0u64; 17];
+        normalize_u32_into_u64(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut un, shift);
+
+        match nv {
+            2 => {
+                let vn2 = [cache.vn[0], cache.vn[1]];
+                knuth_d_rem_fixed::<2>(&mut un[..=nu], &vn2, recip, m);
+            }
+            3 => {
+                let vn3 = [cache.vn[0], cache.vn[1], cache.vn[2]];
+                knuth_d_rem_fixed::<3>(&mut un[..=nu], &vn3, recip, m);
+            }
+            4 => {
+                let vn4 = [cache.vn[0], cache.vn[1], cache.vn[2], cache.vn[3]];
+                knuth_d_rem_fixed::<4>(&mut un[..=nu], &vn4, recip, m);
+            }
+            _ => {
+                knuth_d_u64_core_with_recip(&mut un[..=nu], &cache.vn[..nv], recip, None, m);
+            }
+        }
+
+        // Unshift remainder in-place inside `un[0..nv]`
+        if shift != 0 {
+            let lshift = 64 - shift;
+            for i in 0..(nv - 1) {
+                un[i] = (un[i] >> shift) | (un[i + 1] << lshift);
+            }
+            un[nv - 1] >>= shift;
+        }
+        return Ok(alloc_u64_result(vm, u_neg, &un[..nv]));
+    }
+
+    match vm.heap.bigints[aid as usize].rem_checked(&vm.heap.bigints[bid as usize]) {
+        Ok(r) => Ok(alloc_bigint_val(vm, r)),
+        Err(msg) => Err(vm.throw_range_error(msg)),
+    }
+}
+
+/// Fast direct BigInt right shift (`a >> b`) for two already-unboxed BigInt IDs.
+#[inline(never)]
+pub(crate) fn bigint_shr_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, Value> {
+    // Ultra-fast `x >> 1n` for non-negative inline BigInts (e.g. binary exponentiation loops!)
+    let is_shift_one = bid == vm.heap.bigint_one_id || {
+        let bb = &vm.heap.bigints[bid as usize];
+        !bb.neg && bb.limbs.len() == 1 && bb.limbs[0] == 1
+    };
+    if is_shift_one {
+        let (a_neg, a_len) = {
+            let ba = &vm.heap.bigints[aid as usize];
+            (ba.neg, ba.limbs.len())
+        };
+        if !a_neg && a_len <= INLINE_U32_CAP {
+            if a_len == 0 {
+                return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+            }
+            let na = a_len.div_ceil(2);
+            let mut out = [0u64; 8];
+            unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut out);
+            for i in 0..(na - 1) {
+                out[i] = (out[i] >> 1) | (out[i + 1] << 63);
+            }
+            out[na - 1] >>= 1;
+            return Ok(alloc_u64_result(vm, false, &out[..na]));
+        }
+    }
+    let res = vm.heap.bigints[aid as usize].shr_checked(&vm.heap.bigints[bid as usize]);
+    match res {
+        Ok(v) => Ok(alloc_bigint_val(vm, v)),
+        Err(msg) => Err(vm.throw_range_error(msg)),
+    }
+}
+
+/// Fast direct BigInt `<` for two already-unboxed BigInt IDs.
+#[inline(always)]
+pub(crate) fn bigint_lt_ids(vm: &Vm, aid: u32, bid: u32) -> bool {
+    if aid == bid {
+        return false;
+    }
+    if aid == vm.heap.bigint_zero_id {
+        let bb = &vm.heap.bigints[bid as usize];
+        return !bb.neg && !bb.is_zero();
+    }
+    if bid == vm.heap.bigint_zero_id {
+        return vm.heap.bigints[aid as usize].neg;
+    }
+    vm.heap.bigints[aid as usize].cmp(&vm.heap.bigints[bid as usize]) == Ordering::Less
+}
+
+/// Fast direct BigInt `<=` for two already-unboxed BigInt IDs.
+#[inline(always)]
+pub(crate) fn bigint_lte_ids(vm: &Vm, aid: u32, bid: u32) -> bool {
+    if aid == bid {
+        return true;
+    }
+    if aid == vm.heap.bigint_zero_id {
+        return !vm.heap.bigints[bid as usize].neg;
+    }
+    if bid == vm.heap.bigint_zero_id {
+        let ba = &vm.heap.bigints[aid as usize];
+        return ba.neg || ba.is_zero();
+    }
+    vm.heap.bigints[aid as usize].cmp(&vm.heap.bigints[bid as usize]) != Ordering::Greater
+}
+
+#[inline(never)]
 pub(crate) fn bigint_mul(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return bigint_mul_ids(vm, aid, bid);
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.mul_checked(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1755,7 +3302,15 @@ pub(crate) fn bigint_mul(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_div(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].div_rem(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok((q, _)) => Ok(alloc_bigint_val(vm, q)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.div_rem(&bb) {
         Ok((q, _)) => Ok(alloc_bigint_val(vm, q)),
@@ -1763,15 +3318,27 @@ pub(crate) fn bigint_div(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_mod(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return bigint_mod_ids(vm, aid, bid);
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.div_rem(&bb) {
-        Ok((_, r)) => Ok(alloc_bigint_val(vm, r)),
+    match ba.rem_checked(&bb) {
+        Ok(r) => Ok(alloc_bigint_val(vm, r)),
         Err(msg) => Err(vm.throw_range_error(msg)),
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_pow(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].pow_checked(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.pow_checked(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1779,7 +3346,35 @@ pub(crate) fn bigint_pow(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_bitand(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        // Ultra-fast parity mask (`x & 1n` / `1n & x`): mathematically exact for both positive
+        // and negative two's-complement integers (`(-x) & 1 == (~x + 1) & 1 == x & 1`)!
+        let ba = &vm.heap.bigints[aid as usize];
+        let bb = &vm.heap.bigints[bid as usize];
+        if bid == vm.heap.bigint_one_id || (!bb.neg && bb.limbs.len() == 1 && bb.limbs[0] == 1) {
+            let odd = !ba.is_zero() && (ba.limbs[0] & 1) != 0;
+            return Ok(Value::from_bigint_id(if odd {
+                vm.heap.bigint_one_id
+            } else {
+                vm.heap.bigint_zero_id
+            }));
+        }
+        if aid == vm.heap.bigint_one_id || (!ba.neg && ba.limbs.len() == 1 && ba.limbs[0] == 1) {
+            let odd = !bb.is_zero() && (bb.limbs[0] & 1) != 0;
+            return Ok(Value::from_bigint_id(if odd {
+                vm.heap.bigint_one_id
+            } else {
+                vm.heap.bigint_zero_id
+            }));
+        }
+        let res = ba.bitand(bb);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.bitand(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1787,7 +3382,15 @@ pub(crate) fn bigint_bitand(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Va
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_bitor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].bitor(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.bitor(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1795,7 +3398,15 @@ pub(crate) fn bigint_bitor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Val
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_bitxor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].bitxor(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.bitxor(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1803,7 +3414,15 @@ pub(crate) fn bigint_bitxor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Va
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_shl(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let res = vm.heap.bigints[aid as usize].shl_checked(&vm.heap.bigints[bid as usize]);
+        return match res {
+            Ok(v) => Ok(alloc_bigint_val(vm, v)),
+            Err(msg) => Err(vm.throw_range_error(msg)),
+        };
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.shl_checked(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1811,7 +3430,11 @@ pub(crate) fn bigint_shl(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_shr(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return bigint_shr_ids(vm, aid, bid);
+    }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
     match ba.shr_checked(&bb) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
@@ -1819,44 +3442,57 @@ pub(crate) fn bigint_shr(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_ushr(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
     // Evaluate `ToNumeric(a)` and `ToNumeric(b)` first per ECMA-262 §13.15.3.
     let _ = require_both_bigints(vm, a, b)?;
     Err(vm.throw_type_error("BigInts have no unsigned right shift, use >> instead"))
 }
 
+#[inline(never)]
 pub(crate) fn bigint_neg(vm: &mut Vm, a: Value) -> Result<Value, Value> {
     let bi = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].negate();
     Ok(alloc_bigint_val(vm, bi))
 }
 
+#[inline(never)]
 pub(crate) fn bigint_bitnot(vm: &mut Vm, a: Value) -> Result<Value, Value> {
-    let bi = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].clone();
-    match bi.bitnot() {
-        Ok(res) => Ok(alloc_bigint_val(vm, res)),
+    let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].bitnot();
+    match res {
+        Ok(v) => Ok(alloc_bigint_val(vm, v)),
         Err(msg) => Err(vm.throw_range_error(msg)),
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_inc(vm: &mut Vm, a: Value) -> Result<Value, Value> {
-    let bi = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].clone();
-    match bi.add_checked(&BigIntVal::from_u64(1)) {
-        Ok(res) => Ok(alloc_bigint_val(vm, res)),
+    let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize]
+        .add_checked(&BigIntVal::from_u64(1));
+    match res {
+        Ok(v) => Ok(alloc_bigint_val(vm, v)),
         Err(msg) => Err(vm.throw_range_error(msg)),
     }
 }
 
+#[inline(never)]
 pub(crate) fn bigint_dec(vm: &mut Vm, a: Value) -> Result<Value, Value> {
-    let bi = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].clone();
-    match bi.sub_checked(&BigIntVal::from_u64(1)) {
-        Ok(res) => Ok(alloc_bigint_val(vm, res)),
+    let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize]
+        .sub_checked(&BigIntVal::from_u64(1));
+    match res {
+        Ok(v) => Ok(alloc_bigint_val(vm, v)),
         Err(msg) => Err(vm.throw_range_error(msg)),
     }
 }
 
 /// ECMA-262 §7.2.13 `IsLessThan` ordering helper for mixed `BigInt`/`Number`/`String`/Object comparisons.
 /// Returns `Ok(None)` when the comparison is indeterminate (`NaN` or unparseable string).
+#[inline(never)]
 fn bigint_compare(vm: &mut Vm, a: Value, b: Value) -> Result<Option<Ordering>, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return Ok(Some(
+            vm.heap.bigints[aid as usize].cmp(&vm.heap.bigints[bid as usize]),
+        ));
+    }
     let px_val = to_primitive_with_hint(vm, a, PrimHint::Number)?;
     let px = snap_prim(vm, px_val);
     let py_val = to_primitive_with_hint(vm, b, PrimHint::Number)?;
@@ -1910,11 +3546,19 @@ fn bigint_compare(vm: &mut Vm, a: Value, b: Value) -> Result<Option<Ordering>, V
     }
 }
 
+#[inline]
 pub(crate) fn bigint_lt(vm: &mut Vm, a: Value, b: Value) -> Result<bool, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return Ok(bigint_lt_ids(vm, aid, bid));
+    }
     Ok(bigint_compare(vm, a, b)? == Some(Ordering::Less))
 }
 
+#[inline]
 pub(crate) fn bigint_lte(vm: &mut Vm, a: Value, b: Value) -> Result<bool, Value> {
+    if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return Ok(bigint_lte_ids(vm, aid, bid));
+    }
     Ok(matches!(
         bigint_compare(vm, a, b)?,
         Some(Ordering::Less | Ordering::Equal)
@@ -2019,5 +3663,86 @@ mod tests {
         assert_eq!(BigIntVal::as_uint_n(8, &bi("-1")).unwrap(), bi("255"));
         assert_eq!(BigIntVal::as_int_n(0, &bi("-1")).unwrap(), bi("0"));
         assert_eq!(BigIntVal::as_uint_n(0, &bi("-1")).unwrap(), bi("0"));
+    }
+
+    #[test]
+    fn div_rem_2by1_exhaustive_corners_and_fuzz() {
+        let ds: &[u64] = &[
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            (1u64 << 63) + 2,
+            0x8000_0000_ffff_ffff,
+            0x8000_0001_0000_0000,
+            0xabcd_ef01_2345_6789,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let u0s: &[u64] = &[
+            0,
+            1,
+            2,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &d in ds {
+            let v = reciprocal_2by1(d);
+            let u1s = [0u64, 1, 2, d / 2, d - 2, d - 1];
+            for &u1 in &u1s {
+                for &u0 in u0s {
+                    let (q, r) = div_rem_2by1(u1, u0, d, v);
+                    let num = ((u1 as u128) << 64) | (u0 as u128);
+                    let eq = (num / (d as u128)) as u64;
+                    let er = (num % (d as u128)) as u64;
+                    assert_eq!((q, r), (eq, er), "mismatch for d={d:#x} u1={u1:#x} u0={u0:#x}");
+                }
+            }
+        }
+        // Deterministic xorshift64 fuzz across 100,000 random triples
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..100_000 {
+            let d = next() | (1u64 << 63);
+            let u1 = next() % d;
+            let u0 = next();
+            let v = reciprocal_2by1(d);
+            let (q, r) = div_rem_2by1(u1, u0, d, v);
+            let num = ((u1 as u128) << 64) | (u0 as u128);
+            assert_eq!(q as u128, num / (d as u128));
+            assert_eq!(r as u128, num % (d as u128));
+        }
+    }
+
+    #[test]
+    fn u64_knuth_d_and_sqr_large_and_inline() {
+        // Test 256-bit, 512-bit, and >1024-bit (heap spill) squaring, multiplication, and div/rem
+        let p25519 = bi("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+        let a = bi("0x123456789abcdef0fedcba9876543210a5a5a5a55a5a5a5a0123456789abcdef");
+        let sq1 = a.sqr_checked().unwrap();
+        let sq2 = a.mul_checked(&a).unwrap();
+        assert_eq!(sq1, sq2);
+        let (q, r) = sq1.div_rem(&p25519).unwrap();
+        assert_eq!(r, sq1.rem_checked(&p25519).unwrap());
+        assert_eq!(q.mul_checked(&p25519).unwrap().add_checked(&r).unwrap(), sq1);
+
+        // > 1024-bit heap spill test (exercises Vec<u64> fallback of mul & Knuth D)
+        let big_u = bi("1").shl_checked(&bi("1200")).unwrap().sub_checked(&bi("17")).unwrap();
+        let big_v = bi("1").shl_checked(&bi("600")).unwrap().sub_checked(&bi("35")).unwrap();
+        let (bq, br) = big_u.div_rem(&big_v).unwrap();
+        assert_eq!(br, big_u.rem_checked(&big_v).unwrap());
+        assert_eq!(bq.mul_checked(&big_v).unwrap().add_checked(&br).unwrap(), big_u);
+        assert_eq!(big_v.sqr_checked().unwrap(), big_v.mul_checked(&big_v).unwrap());
+        // Radix 16 fast nibble formatting matches decimal roundtrip
+        let hex = sq1.to_str_radix(16);
+        assert_eq!(BigIntVal::from_js_string(&format!("0x{hex}")).unwrap(), sq1);
     }
 }
