@@ -1,5 +1,6 @@
 pub mod bigint;
 pub mod builtins;
+pub mod diag;
 pub mod gc;
 pub mod heap;
 pub mod json;
@@ -13,16 +14,23 @@ pub mod vm;
 pub use bigint::BigIntVal;
 pub use gc::{GcStats, INITIAL_GC_THRESHOLD};
 pub use heap::{
-    ArrayBufferData, ArrayHeader, DataViewData, GeneratorData, GeneratorState, Heap, JsObject,
-    ModuleNamespaceData, ObjKind, ProxyData, TypedArrayData, TypedArrayKind, WeakMapData,
-    WeakRefData, WeakSetData, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK,
-    FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
-    MAX_DENSE_ARRAY_LEN,
+    ArrayBufferData, ArrayHeader, DataViewData, ErrorData, GeneratorData, GeneratorState, Heap,
+    JsObject, ModuleNamespaceData, ObjKind, ProxyData, RawStackFrame, TypedArrayData,
+    TypedArrayKind, WeakMapData, WeakRefData, WeakSetData, FLAG_ARGUMENTS, FLAG_FROZEN,
+    FLAG_GC_FREE, FLAG_GC_MARK, FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE,
+    FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN,
 };
-pub use modules::{FileSystemModuleLoader, InMemoryModuleLoader, ModuleLoader, ModuleState};
+pub use modules::{
+    FileSystemModuleLoader, InMemoryModuleLoader, LoadedModule, ModuleLoadError,
+    ModuleLoadErrorKind, ModuleLoader, ModuleState, SourceTransform,
+};
 pub use shape::{Shape, ShapeId, ShapeTable};
 pub use value::{
     format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT, TAG_OBJ,
     TAG_PRIM, TAG_STR, TAG_SYM,
 };
-pub use vm::{jit_helpers, JitBackend, JitFn, RuntimeError, Vm};
+pub use kodra_diag::Phase;
+pub use vm::{
+    jit_helpers, CallFrame, EvalSource, JitBackend, JitCompileOutcome, JitFn, RuntimeError, Vm,
+    FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE, PC_UNKNOWN,
+};

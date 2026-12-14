@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 kodra-ast.workspace = true
+kodra-diag.workspace = true
 rustc-hash.workspace = true
+
+[dev-dependencies]
+kodra-parser.workspace = true

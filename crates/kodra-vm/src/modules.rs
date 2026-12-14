@@ -9,13 +9,167 @@ use crate::shape::INVALID_OBJ;
 use crate::value::Value;
 use crate::vm::{Microtask, RuntimeError, Vm};
 use kodra_ast::*;
+use kodra_bytecode::{ChunkKind, CompiledProgram};
+use kodra_diag::codes;
+use kodra_diag::suggest::find_best_match;
+use kodra_diag::{OffsetMap, Phase, SourceKind, SourceSpan};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Component, Path, PathBuf};
+
+/// Transformation applied to a module's source before JS parsing.
+///
+/// Encoding the transform as an enum makes invalid combinations (such as an `OffsetMap`
+/// without transformed executable JS) unrepresentable by construction.
+#[derive(Debug, Clone)]
+pub enum SourceTransform {
+    /// Original source is executed as-is (zero copy, zero overhead for `.js`/`.mjs`).
+    Identity,
+    /// 1:1 byte-preserving erasure (e.g., erasable TypeScript -> ASCII spaces preserving `\n`).
+    Erased { executable: String },
+    /// Non-1:1 lowering (e.g., `enum` or parameter properties) with explicit `OffsetMap`.
+    Lowered { executable: String, map: OffsetMap },
+}
+
+/// Module payload returned by [`ModuleLoader::load_module`].
+#[derive(Debug, Clone)]
+pub struct LoadedModule {
+    /// Original source text displayed in diagnostic snippets & stack traces (e.g. `.ts`).
+    pub original_source: String,
+    pub transform: SourceTransform,
+}
+
+impl LoadedModule {
+    pub fn js(source: String) -> Self {
+        Self {
+            original_source: source,
+            transform: SourceTransform::Identity,
+        }
+    }
+
+    pub fn erased(original_source: String, executable: String) -> Self {
+        Self {
+            original_source,
+            transform: SourceTransform::Erased { executable },
+        }
+    }
+
+    pub fn lowered(original_source: String, executable: String, map: OffsetMap) -> Self {
+        Self {
+            original_source,
+            transform: SourceTransform::Lowered { executable, map },
+        }
+    }
+
+    #[inline]
+    pub fn executable_str(&self) -> &str {
+        match &self.transform {
+            SourceTransform::Identity => &self.original_source,
+            SourceTransform::Erased { executable }
+            | SourceTransform::Lowered { executable, .. } => executable,
+        }
+    }
+
+    #[inline]
+    pub fn offset_map(&self) -> Option<OffsetMap> {
+        match &self.transform {
+            SourceTransform::Lowered { map, .. } if !map.is_empty() => Some(map.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleLoadErrorKind {
+    Resolve,
+    Io,
+    Syntax,
+    TypeScript,
+}
+
+/// Structured module resolution / loading / transform error with optional original source & span.
+#[derive(Debug, Clone)]
+pub struct ModuleLoadError {
+    pub message: String,
+    pub kind: ModuleLoadErrorKind,
+    pub code: Option<&'static str>,
+    pub filename: Option<String>,
+    pub original_source: Option<String>,
+    pub span: Option<Span>,
+    pub hint: Option<String>,
+}
+
+impl ModuleLoadError {
+    pub fn resolve(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ModuleLoadErrorKind::Resolve,
+            code: Some(codes::E4001_MODULE_NOT_FOUND),
+            filename: None,
+            original_source: None,
+            span: None,
+            hint: None,
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ModuleLoadErrorKind::Io,
+            code: Some(codes::E4002_MODULE_IO),
+            filename: None,
+            original_source: None,
+            span: None,
+            hint: None,
+        }
+    }
+
+    pub fn typescript(
+        message: impl Into<String>,
+        code: &'static str,
+        filename: String,
+        original_source: String,
+        span: Span,
+        hint: Option<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            kind: ModuleLoadErrorKind::TypeScript,
+            code: Some(code),
+            filename: Some(filename),
+            original_source: Some(original_source),
+            span: Some(span),
+            hint,
+        }
+    }
+}
+
+impl From<String> for ModuleLoadError {
+    fn from(message: String) -> Self {
+        Self::io(message)
+    }
+}
 
 /// Pluggable host module resolver & source loader (filesystem for CLI/Test262, in-memory for Convex W1).
 pub trait ModuleLoader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String>;
     fn load(&self, resolved_id: &str) -> Result<String, String>;
+
+    /// Structured resolution hook (defaults to [`ModuleLoader::resolve`]).
+    fn resolve_module(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+    ) -> Result<String, ModuleLoadError> {
+        self.resolve(specifier, referrer)
+            .map_err(ModuleLoadError::resolve)
+    }
+
+    /// Structured load + optional transform hook (defaults to zero-copy [`LoadedModule::js`]).
+    fn load_module(&self, resolved_id: &str) -> Result<LoadedModule, ModuleLoadError> {
+        self.load(resolved_id)
+            .map(LoadedModule::js)
+            .map_err(ModuleLoadError::io)
+    }
 }
 
 /// Normalize `.` and `..` path segments lexically without touching the filesystem.
@@ -340,7 +494,7 @@ fn native_dynamic_import_job(
         .map(|sid| vm.heap.str_ref(sid).to_owned());
 
     let resolved = resolve_with_vm_loader(vm, &spec_str, referrer.as_deref())
-        .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?;
+        .map_err(|err| throw_module_load_error(vm, err, None))?;
     let ns_oid = load_link_eval_entry(vm, &resolved, None, false)?;
     Ok(Value::from_obj_id(ns_oid))
 }
@@ -581,14 +735,12 @@ fn dynamic_import_with_referrer(
 /// Returns the module's namespace object (`ObjKind::ModuleNamespace`).
 pub fn eval_module(vm: &mut Vm, specifier: &str) -> Result<Value, RuntimeError> {
     let referrer = vm.module_state.active_stack.last().cloned();
-    let resolved = resolve_with_vm_loader(vm, specifier, referrer.as_deref()).map_err(|msg| {
-        let thrown = builtins::throw_error_kind(vm, "Error", msg.clone());
-        RuntimeError { message: msg, thrown }
+    let resolved = resolve_with_vm_loader(vm, specifier, referrer.as_deref()).map_err(|err| {
+        let thrown = throw_module_load_error(vm, err, None);
+        vm.runtime_error_from_thrown(thrown, Phase::Module)
     })?;
-    let ns_oid = load_link_eval_entry(vm, &resolved, None, true).map_err(|thrown| {
-        let message = vm.format_exception(thrown);
-        RuntimeError { message, thrown }
-    })?;
+    let ns_oid = load_link_eval_entry(vm, &resolved, None, true)
+        .map_err(|thrown| vm.runtime_error_from_thrown(thrown, Phase::Runtime))?;
     Ok(Value::from_obj_id(ns_oid))
 }
 
@@ -599,9 +751,136 @@ pub fn eval_module_source(
     module_id: &str,
     source: &str,
 ) -> Result<u32, RuntimeError> {
-    load_link_eval_entry(vm, module_id, Some(source), true).map_err(|thrown| {
-        let message = vm.format_exception(thrown);
-        RuntimeError { message, thrown }
+    eval_module_loaded(vm, module_id, LoadedModule::js(source.to_owned()))
+}
+
+/// Parse, link, instantiate, and evaluate an ES module from an already-loaded (and optionally
+/// TypeScript-transformed) [`LoadedModule`].
+pub fn eval_module_loaded(
+    vm: &mut Vm,
+    module_id: &str,
+    loaded: LoadedModule,
+) -> Result<u32, RuntimeError> {
+    load_link_eval_entry(vm, module_id, Some(loaded), true)
+        .map_err(|thrown| vm.runtime_error_from_thrown(thrown, Phase::Runtime))
+}
+
+/// Shared module preparation pipeline (`resolve -> load -> transform -> parse -> link -> lower -> compile`)
+/// WITHOUT executing any module body. Used by `kodra check` to validate real module graphs & exports.
+pub fn check_module_graph(
+    vm: &mut Vm,
+    entry_id: &str,
+    entry_loaded: Option<LoadedModule>,
+) -> Result<Vec<String>, RuntimeError> {
+    let mut batch: Vec<ParsedModule> = Vec::new();
+    let mut batch_index: FxHashMap<String, usize> = FxHashMap::default();
+    load_graph_dfs(vm, entry_id, entry_loaded, &mut batch, &mut batch_index)
+        .map_err(|thrown| vm.runtime_error_from_thrown(thrown, Phase::Module))?;
+
+    let helpers = ensure_native_helpers(vm);
+    let cell_mark = vm.module_state.cells.len();
+    let env_root_mark = vm.module_state.env_roots.len();
+    let link_infos = link_batch(vm, &batch, helpers).map_err(|thrown| {
+        vm.module_state.cells.truncate(cell_mark);
+        vm.module_state.env_roots.truncate(env_root_mark);
+        vm.runtime_error_from_thrown(thrown, Phase::Module)
+    })?;
+
+    let mut checked_ids = Vec::with_capacity(batch.len());
+    for (pm, info) in batch.into_iter().zip(link_infos.into_iter()) {
+        checked_ids.push(pm.id.clone());
+        let lowered = lower_module_program(
+            pm.program,
+            &info.local_env_names,
+            &info.import_names,
+            &mut vm.interner,
+        );
+        kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
+            let thrown = vm.alloc_rich_error(
+                "SyntaxError",
+                e.message,
+                Some(e.code),
+                e.hint,
+                None,
+                Some(SourceSpan::new(pm.source_id, e.span)),
+            );
+            vm.runtime_error_from_thrown(thrown, Phase::Compile)
+        })?;
+    }
+    // Roll back link state so `check_module_graph` has no side effects on cached module evaluation
+    for id in &checked_ids {
+        vm.module_state.records.remove(id);
+        vm.module_state.cache.remove(id);
+    }
+    vm.module_state.cells.truncate(cell_mark);
+    vm.module_state.env_roots.truncate(env_root_mark);
+    Ok(checked_ids)
+}
+
+/// Prepare and compile the entry module through the exact same lowering pipeline as `eval_module`
+/// (returning its lowered [`CompiledProgram`] with `source_id` stamped for `kodra disasm`).
+pub fn compile_module_for_disasm(
+    vm: &mut Vm,
+    entry_id: &str,
+    entry_loaded: Option<LoadedModule>,
+) -> Result<CompiledProgram, RuntimeError> {
+    let mut batch: Vec<ParsedModule> = Vec::new();
+    let mut batch_index: FxHashMap<String, usize> = FxHashMap::default();
+    load_graph_dfs(vm, entry_id, entry_loaded, &mut batch, &mut batch_index)
+        .map_err(|thrown| vm.runtime_error_from_thrown(thrown, Phase::Module))?;
+
+    let helpers = ensure_native_helpers(vm);
+    let cell_mark = vm.module_state.cells.len();
+    let env_root_mark = vm.module_state.env_roots.len();
+    let link_infos = link_batch(vm, &batch, helpers).map_err(|thrown| {
+        vm.module_state.cells.truncate(cell_mark);
+        vm.module_state.env_roots.truncate(env_root_mark);
+        vm.runtime_error_from_thrown(thrown, Phase::Module)
+    })?;
+
+    let mut entry_prog = None;
+    let mut ids = Vec::with_capacity(batch.len());
+    for (pm, info) in batch.into_iter().zip(link_infos.into_iter()) {
+        let is_entry = pm.id == entry_id;
+        ids.push(pm.id.clone());
+        if is_entry {
+            let lowered = lower_module_program(
+                pm.program,
+                &info.local_env_names,
+                &info.import_names,
+                &mut vm.interner,
+            );
+            let mut compiled = kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
+                let thrown = vm.alloc_rich_error(
+                    "SyntaxError",
+                    e.message,
+                    Some(e.code),
+                    e.hint,
+                    None,
+                    Some(SourceSpan::new(pm.source_id, e.span)),
+                );
+                vm.runtime_error_from_thrown(thrown, Phase::Compile)
+            })?;
+            compiled.set_source_id(pm.source_id);
+            if let Some(c0) = compiled.chunks.get_mut(0) {
+                c0.kind = ChunkKind::ModuleFactory;
+            }
+            if let Some(c1) = compiled.chunks.get_mut(1) {
+                c1.kind = ChunkKind::ModuleFactory;
+            }
+            entry_prog = Some(compiled);
+        }
+    }
+    for id in &ids {
+        vm.module_state.records.remove(id);
+        vm.module_state.cache.remove(id);
+    }
+    vm.module_state.cells.truncate(cell_mark);
+    vm.module_state.env_roots.truncate(env_root_mark);
+
+    entry_prog.ok_or_else(|| {
+        let thrown = vm.throw_syntax_error(format!("Module '{entry_id}' not found"));
+        vm.runtime_error_from_thrown(thrown, Phase::Module)
     })
 }
 
@@ -609,41 +888,77 @@ fn resolve_with_vm_loader(
     vm: &Vm,
     specifier: &str,
     referrer: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, ModuleLoadError> {
     if let Some(loader) = vm.module_state.loader.as_deref() {
-        loader.resolve(specifier, referrer)
+        loader.resolve_module(specifier, referrer)
     } else {
         let base = std::env::current_dir().unwrap_or_default();
-        FileSystemModuleLoader::new(base).resolve(specifier, referrer)
+        FileSystemModuleLoader::new(base).resolve_module(specifier, referrer)
     }
 }
 
-fn load_with_vm_loader(vm: &Vm, resolved_id: &str) -> Result<String, String> {
+fn load_with_vm_loader(vm: &Vm, resolved_id: &str) -> Result<LoadedModule, ModuleLoadError> {
     if let Some(loader) = vm.module_state.loader.as_deref() {
-        loader.load(resolved_id)
+        loader.load_module(resolved_id)
     } else {
         let base = std::env::current_dir().unwrap_or_default();
-        FileSystemModuleLoader::new(base).load(resolved_id)
+        FileSystemModuleLoader::new(base).load_module(resolved_id)
     }
+}
+
+fn source_kind_for_path(path: &str) -> SourceKind {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ts") => SourceKind::Ts,
+        Some("mts") => SourceKind::Mts,
+        Some("mjs") => SourceKind::Mjs,
+        _ => SourceKind::Js,
+    }
+}
+
+fn throw_module_load_error(
+    vm: &mut Vm,
+    err: ModuleLoadError,
+    referrer_span: Option<SourceSpan>,
+) -> Value {
+    let explicit_span = if let (Some(orig), Some(sp)) = (err.original_source, err.span) {
+        let fname = err.filename.unwrap_or_else(|| "<module>".to_owned());
+        let kind = source_kind_for_path(&fname);
+        let sid = vm.sources.register(fname, orig, kind, None);
+        Some(SourceSpan::new(sid, sp))
+    } else {
+        referrer_span
+    };
+    let name = match err.kind {
+        ModuleLoadErrorKind::Syntax | ModuleLoadErrorKind::TypeScript => "SyntaxError",
+        ModuleLoadErrorKind::Resolve | ModuleLoadErrorKind::Io => "Error",
+    };
+    vm.alloc_rich_error(name, err.message, err.code, err.hint, None, explicit_span)
 }
 
 // ---------- Graph Loading, Linking, Instantiation & Evaluation ----------
 
 struct ParsedModule {
     id: String,
+    source_id: SourceId,
     program: Program,
     deps: Vec<String>,
     dep_map: FxHashMap<String, String>,
 }
 
 enum RawImportEntry {
-    Default { local: Atom, dep_id: String },
-    Namespace { local: Atom, dep_id: String },
-    Named { local: Atom, dep_id: String, imported: Atom },
+    Default { local: Atom, dep_id: String, span: Span },
+    Namespace { local: Atom, dep_id: String, span: Span },
+    Named { local: Atom, dep_id: String, imported: Atom, span: Span },
 }
 
 struct ModuleLinkInfo {
     id: String,
+    source_id: SourceId,
     ns_oid: u32,
     env_oid: u32,
     init_oid: u32,
@@ -661,7 +976,7 @@ struct ModuleLinkInfo {
 fn load_link_eval_entry(
     vm: &mut Vm,
     entry_id: &str,
-    entry_source: Option<&str>,
+    entry_source: Option<LoadedModule>,
     drain: bool,
 ) -> Result<u32, Value> {
     // Fast path: already in graph
@@ -742,7 +1057,7 @@ fn load_link_eval_entry(
 fn load_graph_dfs(
     vm: &mut Vm,
     mod_id: &str,
-    inline_source: Option<&str>,
+    inline_loaded: Option<LoadedModule>,
     batch: &mut Vec<ParsedModule>,
     batch_index: &mut FxHashMap<String, usize>,
 ) -> Result<(), Value> {
@@ -750,38 +1065,55 @@ fn load_graph_dfs(
         return Ok(());
     }
 
-    let source = match inline_source {
-        Some(s) => s.to_owned(),
+    let loaded = match inline_loaded {
+        Some(l) => l,
         None => load_with_vm_loader(vm, mod_id)
-            .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?,
+            .map_err(|err| throw_module_load_error(vm, err, None))?,
     };
 
-    let program = kodra_parser::parse_module(&source, &mut vm.interner)
-        .map_err(|e| vm.throw_syntax_error(e.to_string()))?;
+    let kind = source_kind_for_path(mod_id);
+    let offset_map = loaded.offset_map();
+    let source_id = vm
+        .sources
+        .register(mod_id.to_owned(), loaded.original_source.clone(), kind, offset_map);
 
-    // Collect static module requests in source order
-    let mut raw_specs: Vec<String> = Vec::new();
+    let program = kodra_parser::parse_module(loaded.executable_str(), &mut vm.interner).map_err(
+        |e| {
+            vm.alloc_rich_error(
+                "SyntaxError",
+                e.message,
+                Some(e.code),
+                e.hint,
+                None,
+                Some(SourceSpan::new(source_id, e.span)),
+            )
+        },
+    )?;
+
+    // Collect static module requests in source order WITH their original AST spans!
+    let mut raw_specs: Vec<(String, Span)> = Vec::new();
     for stmt in &program.body {
         match &stmt.kind {
-            StmtKind::Import(decl) => raw_specs.push(decl.source.to_string()),
+            StmtKind::Import(decl) => raw_specs.push((decl.source.to_string(), decl.span)),
             StmtKind::ExportNamed(decl) => {
                 if let Some(src) = &decl.source {
-                    raw_specs.push(src.to_string());
+                    raw_specs.push((src.to_string(), decl.span));
                 }
             }
-            StmtKind::ExportAll(decl) => raw_specs.push(decl.source.to_string()),
+            StmtKind::ExportAll(decl) => raw_specs.push((decl.source.to_string(), decl.span)),
             _ => {}
         }
     }
 
     let mut deps: Vec<String> = Vec::new();
     let mut dep_map: FxHashMap<String, String> = FxHashMap::default();
-    for spec in raw_specs {
+    for (spec, spec_span) in raw_specs {
         let dep_id = if let Some(existing) = dep_map.get(&spec) {
             existing.clone()
         } else {
-            let resolved = resolve_with_vm_loader(vm, &spec, Some(mod_id))
-                .map_err(|msg| builtins::throw_error_kind(vm, "Error", msg))?;
+            let resolved = resolve_with_vm_loader(vm, &spec, Some(mod_id)).map_err(|err| {
+                throw_module_load_error(vm, err, Some(SourceSpan::new(source_id, spec_span)))
+            })?;
             dep_map.insert(spec, resolved.clone());
             resolved
         };
@@ -795,6 +1127,7 @@ fn load_graph_dfs(
     let deps_clone = deps.clone();
     batch.push(ParsedModule {
         id: mod_id.to_owned(),
+        source_id,
         program,
         deps,
         dep_map,
@@ -891,26 +1224,29 @@ fn link_batch(
                     let dep_id = pm.dep_map[&*decl.source].clone();
                     for spec in &decl.specifiers {
                         match *spec {
-                            ImportSpecifier::Default { local, .. } => {
+                            ImportSpecifier::Default { local, span } => {
                                 import_names.insert(local);
                                 imports.push(RawImportEntry::Default {
                                     local,
                                     dep_id: dep_id.clone(),
+                                    span,
                                 });
                             }
-                            ImportSpecifier::Namespace { local, .. } => {
+                            ImportSpecifier::Namespace { local, span } => {
                                 import_names.insert(local);
                                 imports.push(RawImportEntry::Namespace {
                                     local,
                                     dep_id: dep_id.clone(),
+                                    span,
                                 });
                             }
-                            ImportSpecifier::Named { imported, local, .. } => {
+                            ImportSpecifier::Named { imported, local, span } => {
                                 import_names.insert(local);
                                 imports.push(RawImportEntry::Named {
                                     local,
                                     dep_id: dep_id.clone(),
                                     imported,
+                                    span,
                                 });
                             }
                         }
@@ -1002,11 +1338,11 @@ fn link_batch(
                 // Must be a re-export of an imported binding!
                 for imp in &imports {
                     match imp {
-                        RawImportEntry::Default { local: l, dep_id } if *l == local => {
+                        RawImportEntry::Default { local: l, dep_id, .. } if *l == local => {
                             indirect_exports.insert(exported, (dep_id.clone(), atoms::DEFAULT));
                             break;
                         }
-                        RawImportEntry::Named { local: l, dep_id, imported } if *l == local => {
+                        RawImportEntry::Named { local: l, dep_id, imported, .. } if *l == local => {
                             indirect_exports.insert(exported, (dep_id.clone(), *imported));
                             break;
                         }
@@ -1023,6 +1359,7 @@ fn link_batch(
         info_idx_by_id.insert(pm.id.clone(), idx);
         infos.push(ModuleLinkInfo {
             id: pm.id.clone(),
+            source_id: pm.source_id,
             ns_oid,
             env_oid,
             init_oid,
@@ -1050,7 +1387,7 @@ fn link_batch(
                 if decl.source.is_none() {
                     for spec in &decl.specifiers {
                         for imp in &infos[idx].imports {
-                            if let RawImportEntry::Namespace { local, dep_id } = imp {
+                            if let RawImportEntry::Namespace { local, dep_id, .. } = imp {
                                 if *local == spec.local {
                                     star_as_items.push((spec.exported, dep_id.clone()));
                                 }
@@ -1095,15 +1432,22 @@ fn link_batch(
         // 2. Validate & wire every import onto `imp_oid`
         let imp_oid = infos[idx].imp_oid;
         let env_oid = infos[idx].env_oid;
+        let importer_source_id = infos[idx].source_id;
         let imp_err_val = Value::from_obj_id(helpers.imp_err_fn_oid);
         let num_imports = infos[idx].imports.len();
         for i in 0..num_imports {
             let entry = match &infos[idx].imports[i] {
-                RawImportEntry::Default { local, dep_id } => (0u8, *local, dep_id.clone(), atoms::DEFAULT),
-                RawImportEntry::Namespace { local, dep_id } => (1u8, *local, dep_id.clone(), atoms::EMPTY),
-                RawImportEntry::Named { local, dep_id, imported } => (2u8, *local, dep_id.clone(), *imported),
+                RawImportEntry::Default { local, dep_id, span } => {
+                    (0u8, *local, dep_id.clone(), atoms::DEFAULT, *span)
+                }
+                RawImportEntry::Namespace { local, dep_id, span } => {
+                    (1u8, *local, dep_id.clone(), atoms::EMPTY, *span)
+                }
+                RawImportEntry::Named { local, dep_id, imported, span } => {
+                    (2u8, *local, dep_id.clone(), *imported, *span)
+                }
             };
-            let (kind, local, dep_id, imported) = entry;
+            let (kind, local, dep_id, imported, imp_span) = entry;
             if kind == 1 {
                 // `import * as ns from "./dep"`
                 let dep_ns_oid = lookup_ns_oid(vm, &infos, &info_idx_by_id, &dep_id);
@@ -1129,15 +1473,55 @@ fn link_batch(
                     ExportResolution::Found(c) => c,
                     ExportResolution::NotFound => {
                         let name = vm.interner.resolve(imported).to_owned();
-                        return Err(vm.throw_syntax_error(format!(
-                            "The requested module '{dep_id}' does not provide an export named '{name}'"
-                        )));
+                        let mut avail_atoms = FxHashSet::default();
+                        let mut sv = FxHashSet::default();
+                        collect_exported_names_in_graph(
+                            vm,
+                            &infos,
+                            &info_idx_by_id,
+                            &dep_id,
+                            &mut sv,
+                            &mut avail_atoms,
+                        );
+                        let avail_strs: Vec<&str> = avail_atoms
+                            .iter()
+                            .map(|&a| vm.interner.resolve(a))
+                            .collect();
+                        let best = find_best_match(&name, avail_strs).map(str::to_owned);
+                        let hint = best.as_ref().map(|b| format!("Did you mean '{b}'?"));
+                        let span_opt = if importer_source_id.is_valid() && imp_span.is_valid() {
+                            Some(SourceSpan::new(importer_source_id, imp_span))
+                        } else {
+                            None
+                        };
+                        return Err(vm.alloc_rich_error(
+                            "SyntaxError",
+                            format!(
+                                "The requested module '{dep_id}' does not provide an export named '{name}'"
+                            ),
+                            Some(codes::E4003_MISSING_EXPORT),
+                            hint,
+                            best,
+                            span_opt,
+                        ));
                     }
                     ExportResolution::Ambiguous => {
                         let name = vm.interner.resolve(imported).to_owned();
-                        return Err(vm.throw_syntax_error(format!(
-                            "The requested module '{dep_id}' contains conflicting star exports for name '{name}'"
-                        )));
+                        let span_opt = if importer_source_id.is_valid() && imp_span.is_valid() {
+                            Some(SourceSpan::new(importer_source_id, imp_span))
+                        } else {
+                            None
+                        };
+                        return Err(vm.alloc_rich_error(
+                            "SyntaxError",
+                            format!(
+                                "The requested module '{dep_id}' contains conflicting star exports for name '{name}'"
+                            ),
+                            Some(codes::E4004_AMBIGUOUS_EXPORT),
+                            Some("Re-export the desired binding explicitly to disambiguate.".to_owned()),
+                            None,
+                            span_opt,
+                        ));
                     }
                 };
                 let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, target_cell);
@@ -1382,8 +1766,23 @@ fn instantiate_module(
         &info.import_names,
         &mut vm.interner,
     );
-    let compiled = kodra_bytecode::compile(&lowered, &mut vm.interner)
-        .map_err(|e| vm.throw_syntax_error(e.to_string()))?;
+    let mut compiled = kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
+        vm.alloc_rich_error(
+            "SyntaxError",
+            e.message,
+            Some(e.code),
+            e.hint,
+            None,
+            Some(SourceSpan::new(pm.source_id, e.span)),
+        )
+    })?;
+    compiled.set_source_id(pm.source_id);
+    if let Some(c0) = compiled.chunks.get_mut(0) {
+        c0.kind = ChunkKind::ModuleFactory;
+    }
+    if let Some(c1) = compiled.chunks.get_mut(1) {
+        c1.kind = ChunkKind::ModuleFactory;
+    }
 
     // Prevent `vm.run_program` from draining queued user microtasks mid-instantiation!
     let saved_microtasks = std::mem::take(&mut vm.microtasks);
@@ -1394,6 +1793,13 @@ fn instantiate_module(
     let Some(factory_oid) = factory_val.as_obj_id() else {
         return Err(vm.throw_type_error("Internal error: module factory is not a function"));
     };
+    if vm.heap.objects[factory_oid as usize].kind == ObjKind::Closure {
+        let fc_idx = vm.heap.closures[vm.heap.objects[factory_oid as usize].extra as usize]
+            .chunk_idx as usize;
+        if let Some(ch) = vm.program.chunks.get_mut(fc_idx) {
+            ch.kind = ChunkKind::ModuleFactory;
+        }
+    }
 
     let meta_oid = get_or_create_import_meta(vm, &pm.id);
     let id_str_val = Value::from_str_id(vm.heap.alloc_str(&pm.id));
@@ -1420,6 +1826,13 @@ fn instantiate_module(
     vm.temp_roots.truncate(root_mark);
     let body_thunk_val = body_thunk_res?;
     if let Some(thunk_oid) = body_thunk_val.as_obj_id() {
+        if vm.heap.objects[thunk_oid as usize].kind == ObjKind::Closure {
+            let bc_idx = vm.heap.closures[vm.heap.objects[thunk_oid as usize].extra as usize]
+                .chunk_idx as usize;
+            if let Some(ch) = vm.program.chunks.get_mut(bc_idx) {
+                ch.kind = ChunkKind::ModuleBody;
+            }
+        }
         vm.module_state.env_roots.push(thunk_oid);
         if let Some(rec) = vm.module_state.records.get_mut(&pm.id) {
             rec.body_thunk_oid = Some(thunk_oid);
@@ -1788,6 +2201,10 @@ fn lower_module_program(
     }
 
     factory_stmts.extend(hoisted_fn_inits);
+    let body_span = match (body_stmts.first(), body_stmts.last()) {
+        (Some(f), Some(l)) => f.span.merge(l.span),
+        _ => Span::NONE,
+    };
     let body_thunk = Expr {
         kind: ExprKind::Arrow(Box::new(Function {
             name: None,
@@ -1796,17 +2213,17 @@ fn lower_module_program(
             is_async: false,
             is_generator: false,
             is_arrow: true,
-            span: Span::default(),
+            span: body_span,
         })),
-        span: Span::default(),
+        span: Span::NONE,
     };
     factory_stmts.push(Stmt {
         kind: StmtKind::Return(Some(body_thunk)),
-        span: Span::default(),
+        span: Span::NONE,
     });
 
     let make_param = |atom: Atom| Param {
-        pattern: BindingPattern::Ident(atom, Span::default()),
+        pattern: BindingPattern::Ident(atom, Span::NONE),
         default: None,
         is_rest: false,
     };
@@ -1825,15 +2242,15 @@ fn lower_module_program(
             is_async: false,
             is_generator: false,
             is_arrow: true,
-            span: Span::default(),
+            span: Span::NONE,
         })),
-        span: Span::default(),
+        span: Span::NONE,
     };
 
     Program {
         body: vec![Stmt {
             kind: StmtKind::Expr(factory_fn),
-            span: Span::default(),
+            span: Span::NONE,
         }],
         is_module: false,
     }

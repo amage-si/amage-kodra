@@ -1,4 +1,8 @@
+pub mod diag;
+pub use diag::{classify_input, describe_token, InputCompleteness};
+
 use kodra_ast::*;
+use kodra_diag::codes;
 use kodra_lexer::{LexError, Lexer, Token, TokenKind};
 use std::collections::{HashMap, HashSet};
 
@@ -6,6 +10,33 @@ use std::collections::{HashMap, HashSet};
 pub struct ParseError {
     pub message: String,
     pub span: Span,
+    pub code: &'static str,
+    pub hint: Option<String>,
+    pub secondary_span: Option<(Span, String)>,
+}
+
+impl Default for ParseError {
+    fn default() -> Self {
+        Self {
+            message: String::new(),
+            span: Span::NONE,
+            code: codes::E1001_UNEXPECTED_TOKEN,
+            hint: None,
+            secondary_span: None,
+        }
+    }
+}
+
+impl ParseError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        Self {
+            message: message.into(),
+            span,
+            code: codes::E1001_UNEXPECTED_TOKEN,
+            hint: None,
+            secondary_span: None,
+        }
+    }
 }
 
 impl std::fmt::Display for ParseError {
@@ -21,18 +52,26 @@ impl From<LexError> for ParseError {
         Self {
             message: e.message,
             span: e.span,
+            code: codes::E1000_LEX_ERROR,
+            hint: None,
+            secondary_span: None,
         }
     }
 }
 
 pub fn parse(src: &str, interner: &mut Interner) -> Result<Program, ParseError> {
-    let mut parser = Parser::new(src, interner)?;
-    parser.parse_program()
+    let mut parser = Parser::new(src, interner).map_err(|e| diag::enrich_parse_error(src, e))?;
+    parser
+        .parse_program()
+        .map_err(|e| diag::enrich_parse_error(src, e))
 }
 
 pub fn parse_module(src: &str, interner: &mut Interner) -> Result<Program, ParseError> {
-    let mut parser = Parser::new_module(src, interner)?;
-    parser.parse_module_program()
+    let mut parser =
+        Parser::new_module(src, interner).map_err(|e| diag::enrich_parse_error(src, e))?;
+    parser
+        .parse_module_program()
+        .map_err(|e| diag::enrich_parse_error(src, e))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,10 +230,14 @@ impl<'a> Parser<'a> {
         if &self.cur.kind == kind {
             self.bump()
         } else {
-            Err(ParseError {
-                message: format!("Expected {:?}, got {:?}", kind, self.cur.kind),
-                span: self.cur.span,
-            })
+            Err(ParseError::new(
+                format!(
+                    "Expected {}, got {}",
+                    describe_token(kind, self.interner),
+                    describe_token(&self.cur.kind, self.interner)
+                ),
+                self.cur.span,
+            ))
         }
     }
 
@@ -208,10 +251,13 @@ impl<'a> Parser<'a> {
         {
             return Ok(());
         }
-        Err(ParseError {
-            message: format!("Expected ';' before {:?}", self.cur.kind),
-            span: self.cur.span,
-        })
+        Err(ParseError::new(
+            format!(
+                "Expected ';' before {}",
+                describe_token(&self.cur.kind, self.interner)
+            ),
+            self.cur.span,
+        ))
     }
 
     fn is_contextual(&self, name: &str) -> bool {
@@ -236,6 +282,7 @@ impl<'a> Parser<'a> {
                     self.interner.resolve(atom)
                 ),
                 span,
+                ..ParseError::default()
             })
         }
     }
@@ -251,18 +298,21 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: format!("Unexpected reserved word '{s}'"),
                 span,
+                ..ParseError::default()
             });
         }
         if s == "await" && (self.in_async || self.disallow_await_ident) {
             return Err(ParseError {
                 message: "Cannot use 'await' as identifier here".into(),
                 span,
+                ..ParseError::default()
             });
         }
         if s == "yield" && (self.in_generator || self.strict) {
             return Err(ParseError {
                 message: "Cannot use 'yield' as identifier in generator or strict mode".into(),
                 span,
+                ..ParseError::default()
             });
         }
         if self.strict {
@@ -270,12 +320,14 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: format!("Unexpected strict mode reserved word '{s}'"),
                     span,
+                    ..ParseError::default()
                 });
             }
             if is_binding && (s == "eval" || s == "arguments") {
                 return Err(ParseError {
                     message: format!("Unexpected '{s}' in strict mode"),
                     span,
+                    ..ParseError::default()
                 });
             }
         }
@@ -326,10 +378,13 @@ impl<'a> Parser<'a> {
             TokenKind::With => self.interner.intern("with"),
             TokenKind::Yield => self.interner.intern("yield"),
             other => {
-                return Err(ParseError {
-                    message: format!("Expected property name, got {:?}", other),
-                    span: tok.span,
-                });
+                return Err(ParseError::new(
+                    format!(
+                        "Expected property name, got {}",
+                        describe_token(&other, self.interner)
+                    ),
+                    tok.span,
+                ));
             }
         };
         Ok((atom, tok.span))
@@ -365,6 +420,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Unexpected strict mode reserved word 'let'".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok((self.interner.intern("let"), tok.span))
@@ -375,10 +431,13 @@ impl<'a> Parser<'a> {
             TokenKind::Yield if !self.in_generator && !self.strict => {
                 Ok((self.interner.intern("yield"), tok.span))
             }
-            other => Err(ParseError {
-                message: format!("Expected identifier, got {:?}", other),
-                span: tok.span,
-            }),
+            other => Err(ParseError::new(
+                format!(
+                    "Expected identifier, got {}",
+                    describe_token(&other, self.interner)
+                ),
+                tok.span,
+            )),
         }
     }
 
@@ -427,6 +486,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Octal escape sequences are not allowed in strict mode".into(),
                     span: sp,
+                    ..ParseError::default()
                 });
             }
             self.strict = true;
@@ -513,6 +573,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Lexical declaration cannot appear in a single-statement context".into(),
                     span: self.cur.span,
+                    ..ParseError::default()
                 });
             }
             TokenKind::Let => {
@@ -534,6 +595,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Lexical declaration cannot appear in a single-statement context".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 return self.parse_labeled_or_expr_stmt(false);
@@ -542,6 +604,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Class declaration cannot appear in a single-statement context".into(),
                     span: self.cur.span,
+                    ..ParseError::default()
                 });
             }
             TokenKind::Function => {
@@ -549,6 +612,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Function declaration cannot appear in a single-statement context".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 let cp = self.checkpoint();
@@ -559,6 +623,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Generator declaration cannot appear in a single-statement context".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
             }
@@ -571,6 +636,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Async function declaration cannot appear in a single-statement context".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 return self.parse_labeled_or_expr_stmt(false);
@@ -628,6 +694,7 @@ impl<'a> Parser<'a> {
             TokenKind::Export => Err(ParseError {
                 message: "export declaration may only appear at top level of a module".into(),
                 span: self.cur.span,
+                ..ParseError::default()
             }),
             TokenKind::Import => {
                 if self.is_import_expr_start()? {
@@ -636,6 +703,7 @@ impl<'a> Parser<'a> {
                     Err(ParseError {
                         message: "import declaration may only appear at top level of a module".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     })
                 }
             }
@@ -672,6 +740,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Strict mode code may not include a with statement".into(),
                 span: Span::new(start, self.prev_end),
+                ..ParseError::default()
             });
         }
         self.expect(&TokenKind::LParen)?;
@@ -697,6 +766,7 @@ impl<'a> Parser<'a> {
                                 self.interner.resolve(label)
                             ),
                             span: label_span,
+                            ..ParseError::default()
                         });
                     }
                     let is_iter = self.is_next_stmt_iteration()?;
@@ -749,12 +819,14 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Missing initializer in const declaration".into(),
                     span: d.span,
+                    ..ParseError::default()
                 });
             }
             if !matches!(d.pattern, BindingPattern::Ident(_, _)) && d.init.is_none() {
                 return Err(ParseError {
                     message: "Missing initializer in destructuring declaration".into(),
                     span: d.span,
+                    ..ParseError::default()
                 });
             }
             if kind != VarKind::Var {
@@ -815,6 +887,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "Rest element may not have a trailing comma".into(),
                                 span: self.cur.span,
+                                ..ParseError::default()
                             });
                         }
                         break;
@@ -849,6 +922,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "Rest element may not have a trailing comma".into(),
                                 span: self.cur.span,
+                                ..ParseError::default()
                             });
                         }
                         break;
@@ -874,6 +948,7 @@ impl<'a> Parser<'a> {
                                 return Err(ParseError {
                                     message: "Expected ':' after non-identifier destructuring key".into(),
                                     span: Span::new(prop_start, self.prev_end),
+                                    ..ParseError::default()
                                 });
                             }
                         };
@@ -917,6 +992,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal escape sequences are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(PropKey::Str(s))
@@ -927,6 +1003,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal literals are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(PropKey::Int(i))
@@ -937,6 +1014,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal literals are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(PropKey::Float(f))
@@ -1018,6 +1096,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "for-await-of is only valid in async functions".into(),
                 span: Span::new(start, self.prev_end),
+                ..ParseError::default()
             });
         }
         self.expect(&TokenKind::LParen)?;
@@ -1027,6 +1106,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Expected 'of' in for-await loop".into(),
                     span: Span::new(start, self.prev_end),
+                    ..ParseError::default()
                 });
             }
             return self.parse_for_tail(start, None);
@@ -1059,6 +1139,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "for-await cannot be used with 'in'".into(),
                             span: Span::new(start, self.prev_end),
+                            ..ParseError::default()
                         });
                     }
                     let rhs = self.parse_expr(true)?;
@@ -1107,6 +1188,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Expected 'of' in for-await loop".into(),
                     span: Span::new(start, self.prev_end),
+                    ..ParseError::default()
                 });
             }
             for d in &decls {
@@ -1114,12 +1196,14 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Missing initializer in const declaration".into(),
                         span: d.span,
+                        ..ParseError::default()
                     });
                 }
                 if !matches!(d.pattern, BindingPattern::Ident(_, _)) && d.init.is_none() {
                     return Err(ParseError {
                         message: "Missing initializer in destructuring declaration".into(),
                         span: d.span,
+                        ..ParseError::default()
                     });
                 }
             }
@@ -1134,6 +1218,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "for-await cannot be used with 'in'".into(),
                     span: Span::new(start, self.prev_end),
+                    ..ParseError::default()
                 });
             }
             self.validate_assign_target(&expr, false)?;
@@ -1159,6 +1244,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "The left-hand side of a for-of loop may not be 'async'".into(),
                             span: expr.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -1185,6 +1271,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Expected 'of' in for-await loop".into(),
                 span: Span::new(start, self.prev_end),
+                ..ParseError::default()
             });
         }
         self.expect(&TokenKind::Semi)?;
@@ -1240,16 +1327,20 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "More than one default clause in switch statement".into(),
                             span: Span::new(start, self.prev_end),
+                            ..ParseError::default()
                         });
                     }
                     has_default = true;
                     self.expect(&TokenKind::Colon)?;
                     None
                 } else {
-                    return Err(ParseError {
-                        message: format!("Expected 'case' or 'default', got {:?}", self.cur.kind),
-                        span: self.cur.span,
-                    });
+                    return Err(ParseError::new(
+                        format!(
+                            "Expected 'case' or 'default', got {}",
+                            describe_token(&self.cur.kind, self.interner)
+                        ),
+                        self.cur.span,
+                    ));
                 };
                 let mut consequent = Vec::new();
                 while !matches!(
@@ -1280,6 +1371,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Illegal return statement".into(),
                 span: tok.span,
+                ..ParseError::default()
             });
         }
         let start = tok.span.start;
@@ -1306,6 +1398,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: format!("Undefined label '{}'", self.interner.resolve(lbl)),
                     span: sp,
+                    ..ParseError::default()
                 });
             }
             Some(lbl)
@@ -1314,6 +1407,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Illegal break statement".into(),
                     span: tok.span,
+                    ..ParseError::default()
                 });
             }
             None
@@ -1337,6 +1431,7 @@ impl<'a> Parser<'a> {
                         self.interner.resolve(lbl)
                     ),
                     span: sp,
+                    ..ParseError::default()
                 });
             }
             Some(lbl)
@@ -1345,6 +1440,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Illegal continue statement".into(),
                     span: tok.span,
+                    ..ParseError::default()
                 });
             }
             None
@@ -1362,6 +1458,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Illegal newline after throw".into(),
                 span: self.cur.span,
+                ..ParseError::default()
             });
         }
         let arg = self.parse_expr(true)?;
@@ -1402,6 +1499,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Missing catch or finally after try".into(),
                 span: Span::new(start, self.prev_end),
+                ..ParseError::default()
             });
         }
         Ok(Stmt {
@@ -1417,12 +1515,14 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Octal escape sequences are not allowed in strict mode".into(),
                     span: tok.span,
+                    ..ParseError::default()
                 });
             }
             if tok.has_lone_surrogate {
                 return Err(ParseError {
                     message: "Module export name must be well-formed Unicode".into(),
                     span: tok.span,
+                    ..ParseError::default()
                 });
             }
             let atom = self.interner.intern(&s);
@@ -1439,14 +1539,18 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Octal escape sequences are not allowed in strict mode".into(),
                     span: tok.span,
+                    ..ParseError::default()
                 });
             }
             return Ok((s, tok.span));
         }
-        Err(ParseError {
-            message: format!("Expected module specifier string, got {:?}", self.cur.kind),
-            span: self.cur.span,
-        })
+        Err(ParseError::new(
+            format!(
+                "Expected module specifier string, got {}",
+                describe_token(&self.cur.kind, self.interner)
+            ),
+            self.cur.span,
+        ))
     }
 
     fn parse_import_attributes(&mut self) -> Result<Vec<ImportAttribute>, ParseError> {
@@ -1464,6 +1568,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal escape sequences are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 (s, tok.span)
@@ -1475,6 +1580,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: format!("Duplicate import attribute key '{key}'"),
                     span: key_span,
+                    ..ParseError::default()
                 });
             }
             self.expect(&TokenKind::Colon)?;
@@ -1499,10 +1605,13 @@ impl<'a> Parser<'a> {
                 None
             };
             if !self.is_contextual("from") {
-                return Err(ParseError {
-                    message: format!("Expected 'from' in export *, got {:?}", self.cur.kind),
-                    span: self.cur.span,
-                });
+                return Err(ParseError::new(
+                    format!(
+                        "Expected 'from' in export *, got {}",
+                        describe_token(&self.cur.kind, self.interner)
+                    ),
+                    self.cur.span,
+                ));
             }
             self.bump()?;
             let (source, _) = self.parse_module_specifier()?;
@@ -1595,6 +1704,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "String literal export name requires a 'from' clause".into(),
                             span: *local_span,
+                            ..ParseError::default()
                         });
                     }
                     self.check_ident_name(spec.local, *local_span, false)?;
@@ -1625,6 +1735,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Exported function declaration requires a name".into(),
                         span: func.span,
+                        ..ParseError::default()
                     });
                 }
                 let span = func.span;
@@ -1637,6 +1748,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Expected 'function' after 'export async'".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 let func = self.parse_function(true, false)?;
@@ -1644,6 +1756,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Exported async function declaration requires a name".into(),
                         span: func.span,
+                        ..ParseError::default()
                     });
                 }
                 let span = Span::new(fn_start, func.span.end);
@@ -1655,16 +1768,20 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Exported class declaration requires a name".into(),
                         span: cls.span,
+                        ..ParseError::default()
                     });
                 }
                 let span = cls.span;
                 Stmt { kind: StmtKind::ClassDecl(cls), span }
             }
             other => {
-                return Err(ParseError {
-                    message: format!("Unexpected token {:?} after 'export'", other),
-                    span: self.cur.span,
-                });
+                return Err(ParseError::new(
+                    format!(
+                        "Unexpected {} after 'export'",
+                        describe_token(&other, self.interner)
+                    ),
+                    self.cur.span,
+                ));
             }
         };
         let end = decl.span.end;
@@ -1707,22 +1824,25 @@ impl<'a> Parser<'a> {
                 } else if self.cur.kind == TokenKind::LBrace {
                     self.parse_named_imports(&mut specifiers)?;
                 } else {
-                    return Err(ParseError {
-                        message: format!(
-                            "Expected '*' or '{{' after ',' in import declaration, got {:?}",
-                            self.cur.kind
+                    return Err(ParseError::new(
+                        format!(
+                            "Expected '*' or '{{' after ',' in import declaration, got {}",
+                            describe_token(&self.cur.kind, self.interner)
                         ),
-                        span: self.cur.span,
-                    });
+                        self.cur.span,
+                    ));
                 }
             }
         }
 
         if !self.is_contextual("from") {
-            return Err(ParseError {
-                message: format!("Expected 'from' in import declaration, got {:?}", self.cur.kind),
-                span: self.cur.span,
-            });
+            return Err(ParseError::new(
+                format!(
+                    "Expected 'from' in import declaration, got {}",
+                    describe_token(&self.cur.kind, self.interner)
+                ),
+                self.cur.span,
+            ));
         }
         self.bump()?;
         let (source, _) = self.parse_module_specifier()?;
@@ -1743,10 +1863,13 @@ impl<'a> Parser<'a> {
     fn parse_namespace_import(&mut self, out: &mut Vec<ImportSpecifier>) -> Result<(), ParseError> {
         let start = self.expect(&TokenKind::Star)?.span.start;
         if !self.is_contextual("as") {
-            return Err(ParseError {
-                message: format!("Expected 'as' after '*' in import, got {:?}", self.cur.kind),
-                span: self.cur.span,
-            });
+            return Err(ParseError::new(
+                format!(
+                    "Expected 'as' after '*' in import, got {}",
+                    describe_token(&self.cur.kind, self.interner)
+                ),
+                self.cur.span,
+            ));
         }
         self.bump()?;
         let (local, lspan) = self.expect_binding_ident()?;
@@ -1775,6 +1898,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "String literal import specifier requires 'as <identifier>'".into(),
                         span: imp_span,
+                        ..ParseError::default()
                     });
                 }
                 self.check_ident_name(imported, imp_span, true)?;
@@ -1893,12 +2017,14 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Illegal 'use strict' directive in function with non-simple parameter list".into(),
                     span: Span::new(self.prev_end, self.prev_end),
+                    ..ParseError::default()
                 });
             }
             if let Some(sp) = octal_span {
                 return Err(ParseError {
                     message: "Octal escape sequences are not allowed in strict mode".into(),
                     span: sp,
+                    ..ParseError::default()
                 });
             }
         }
@@ -1944,6 +2070,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Rest parameter may not have a default initializer".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 params.push(Param { pattern, default: None, is_rest: true });
@@ -1951,6 +2078,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Rest parameter must be last formal parameter".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 break;
@@ -2010,6 +2138,7 @@ impl<'a> Parser<'a> {
                             self.interner.resolve(atom)
                         ),
                         span: sp,
+                        ..ParseError::default()
                     });
                 }
             }
@@ -2120,6 +2249,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Classes may not have a private element named '#constructor'".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 let decl_kind = if !is_method_elem {
@@ -2146,6 +2276,7 @@ impl<'a> Parser<'a> {
                                 self.interner.resolve(atom)
                             ),
                             span: key_span,
+                            ..ParseError::default()
                         });
                     }
                     scope.declared.insert(atom, (is_static, PrivDeclKind::GetterSetter));
@@ -2159,6 +2290,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Classes may not have a static property named 'prototype'".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 let is_ctor_key = !is_static && is_prop_key_named(&key, "constructor", self.interner);
@@ -2167,12 +2299,14 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Class constructor may not be an accessor, async, or generator".into(),
                             span: key_span,
+                            ..ParseError::default()
                         });
                     }
                     if constructor.is_some() {
                         return Err(ParseError {
                             message: "A class may only have one constructor".into(),
                             span: key_span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -2232,18 +2366,21 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Unexpected modifier on class field".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 if is_prop_key_named(&key, "constructor", self.interner) {
                     return Err(ParseError {
                         message: "Classes may not have a field named 'constructor'".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 if is_static && is_prop_key_named(&key, "prototype", self.interner) {
                     return Err(ParseError {
                         message: "Classes may not have a static property named 'prototype'".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 let init = if self.eat(&TokenKind::Assign)? {
@@ -2429,6 +2566,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Yield expression is not allowed in formal parameter".into(),
                     span: self.cur.span,
+                    ..ParseError::default()
                 });
             }
             let start = self.bump()?.span.start;
@@ -2540,6 +2678,7 @@ impl<'a> Parser<'a> {
                             self.interner.resolve(prop)
                         ),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 let rhs = self.parse_binary_expr(allow_in, 9)?;
@@ -2565,6 +2704,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Unary operator used immediately before exponentiation expression".into(),
                     span: op_tok.span,
+                    ..ParseError::default()
                 });
             }
             let next_min = if right_assoc { prec } else { prec + 1 };
@@ -2582,6 +2722,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Cannot mix '??' with '&&' or '||' without parentheses".into(),
                             span: op_tok.span,
+                            ..ParseError::default()
                         });
                     }
                     Expr {
@@ -2596,6 +2737,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Cannot mix '??' with '&&' or '||' without parentheses".into(),
                             span: op_tok.span,
+                            ..ParseError::default()
                         });
                     }
                     Expr {
@@ -2610,6 +2752,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Cannot mix '??' with '&&' or '||' without parentheses".into(),
                             span: op_tok.span,
+                            ..ParseError::default()
                         });
                     }
                     Expr {
@@ -2699,12 +2842,14 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Private fields can not be deleted".into(),
                         span: Span::new(start, arg.span.end),
+                        ..ParseError::default()
                     });
                 }
                 if self.strict && matches!(arg.kind, ExprKind::Ident(_)) {
                     return Err(ParseError {
                         message: "Delete of an unqualified identifier in strict mode".into(),
                         span: Span::new(start, arg.span.end),
+                        ..ParseError::default()
                     });
                 }
                 let span = Span::new(start, arg.span.end);
@@ -2715,6 +2860,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Await expression is not allowed in formal parameter".into(),
                         span: self.cur.span,
+                        ..ParseError::default()
                     });
                 }
                 self.bump()?;
@@ -2786,6 +2932,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "Private fields cannot be accessed on super".into(),
                                 span: self.cur.span,
+                                ..ParseError::default()
                             });
                         }
                         let tok = self.bump()?;
@@ -2804,6 +2951,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "'super' property access is not allowed here".into(),
                                 span: expr.span,
+                                ..ParseError::default()
                             });
                         }
                         let (prop, prop_span) = self.expect_prop_atom()?;
@@ -2819,6 +2967,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Optional chaining cannot be used with super".into(),
                             span: self.cur.span,
+                            ..ParseError::default()
                         });
                     }
                     self.bump()?;
@@ -2868,6 +3017,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "'super' property access is not allowed here".into(),
                             span: expr.span,
+                            ..ParseError::default()
                         });
                     }
                     self.bump()?;
@@ -2888,6 +3038,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "'super()' call is only allowed in derived class constructors".into(),
                             span: expr.span,
+                            ..ParseError::default()
                         });
                     }
                     let args = self.parse_call_args()?;
@@ -2902,12 +3053,14 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Unexpected 'super' before tagged template".into(),
                             span: expr.span,
+                            ..ParseError::default()
                         });
                     }
                     if is_optional_chain_expr(&expr) {
                         return Err(ParseError {
                             message: "Invalid tagged template on optional chain".into(),
                             span: self.cur.span,
+                            ..ParseError::default()
                         });
                     }
                     expr = self.parse_tagged_template(expr)?;
@@ -2919,6 +3072,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "'super' keyword unexpected here".into(),
                 span: expr.span,
+                ..ParseError::default()
             });
         }
         Ok(expr)
@@ -2946,13 +3100,13 @@ impl<'a> Parser<'a> {
                     let expr = self.parse_expr(true)?;
                     exprs.push(expr);
                     if self.cur.kind != TokenKind::RBrace {
-                        return Err(ParseError {
-                            message: format!(
-                                "Expected '}}' in template literal, got {:?}",
-                                self.cur.kind
+                        return Err(ParseError::new(
+                            format!(
+                                "Expected '}}' in template literal, got {}",
+                                describe_token(&self.cur.kind, self.interner)
                             ),
-                            span: self.cur.span,
-                        });
+                            self.cur.span,
+                        ));
                     }
                     let tail_tok = self.lexer.next_template_tail()?;
                     let seg_raw: Box<str> = self.lexer.last_template_raw().into();
@@ -3043,6 +3197,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "new.target expression is not allowed here".into(),
                         span: Span::new(start, prop_span.end),
+                        ..ParseError::default()
                     });
                 }
                 return Ok(Expr {
@@ -3056,6 +3211,7 @@ impl<'a> Parser<'a> {
                     self.interner.resolve(prop)
                 ),
                 span: prop_span,
+                ..ParseError::default()
             });
         }
         let mut callee = if self.cur.kind == TokenKind::New {
@@ -3068,6 +3224,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Cannot use 'new' with dynamic import()".into(),
                     span: Span::new(imp_start, self.cur.span.end),
+                    ..ParseError::default()
                 });
             }
         } else {
@@ -3082,6 +3239,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "Private fields cannot be accessed on super".into(),
                                 span: self.cur.span,
+                                ..ParseError::default()
                             });
                         }
                         let tok = self.bump()?;
@@ -3100,6 +3258,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "'super' property access is not allowed here".into(),
                                 span: callee.span,
+                                ..ParseError::default()
                             });
                         }
                         let (prop, prop_span) = self.expect_prop_atom()?;
@@ -3115,6 +3274,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "'super' property access is not allowed here".into(),
                             span: callee.span,
+                            ..ParseError::default()
                         });
                     }
                     self.bump()?;
@@ -3137,6 +3297,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "'super' cannot be used with 'new'".into(),
                 span: callee.span,
+                ..ParseError::default()
             });
         }
         let args = if self.cur.kind == TokenKind::LParen {
@@ -3202,6 +3363,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal literals are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(Expr { kind: ExprKind::Int(i), span: tok.span })
@@ -3212,6 +3374,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal literals are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(Expr { kind: ExprKind::Float(f), span: tok.span })
@@ -3226,6 +3389,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal escape sequences are not allowed in strict mode".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(Expr { kind: ExprKind::Str(s), span: tok.span })
@@ -3236,6 +3400,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Octal escape sequences are not allowed in template strings".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(Expr { kind: ExprKind::Str(s), span: tok.span })
@@ -3266,6 +3431,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "'arguments' is not allowed in class field initializer".into(),
                         span: tok.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(Expr { kind: ExprKind::Ident(atom), span: tok.span })
@@ -3324,12 +3490,14 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "Dynamic import() requires a module specifier argument".into(),
                             span: Span::new(imp_start, self.cur.span.end),
+                            ..ParseError::default()
                         });
                     }
                     if self.cur.kind == TokenKind::DotDotDot {
                         return Err(ParseError {
                             message: "Spread syntax is not allowed in dynamic import()".into(),
                             span: self.cur.span,
+                            ..ParseError::default()
                         });
                     }
                     let specifier = self.parse_assign_expr(true)?;
@@ -3340,6 +3508,7 @@ impl<'a> Parser<'a> {
                                 return Err(ParseError {
                                     message: "Spread syntax is not allowed in dynamic import()".into(),
                                     span: self.cur.span,
+                                    ..ParseError::default()
                                 });
                             }
                             options = Some(Box::new(self.parse_assign_expr(true)?));
@@ -3355,19 +3524,22 @@ impl<'a> Parser<'a> {
                         span: Span::new(imp_start, end),
                     })
                 } else {
-                    Err(ParseError {
-                        message: format!(
-                            "Unexpected token {:?} after 'import' in expression",
-                            self.cur.kind
+                    Err(ParseError::new(
+                        format!(
+                            "Unexpected {} after 'import' in expression",
+                            describe_token(&self.cur.kind, self.interner)
                         ),
-                        span: self.cur.span,
-                    })
+                        self.cur.span,
+                    ))
                 }
             }
-            other => Err(ParseError {
-                message: format!("Unexpected token {:?} in expression", other),
-                span: self.cur.span,
-            }),
+            other => Err(ParseError::new(
+                format!(
+                    "Unexpected {} in expression",
+                    describe_token(&other, self.interner)
+                ),
+                self.cur.span,
+            )),
         }
     }
 
@@ -3381,12 +3553,14 @@ impl<'a> Parser<'a> {
                     self.interner.resolve(prop)
                 ),
                 span: prop_span,
+                ..ParseError::default()
             });
         }
         if !self.is_module {
             return Err(ParseError {
                 message: "Cannot use 'import.meta' outside a module".into(),
                 span: Span::new(imp_start, prop_span.end),
+                ..ParseError::default()
             });
         }
         Ok(Expr {
@@ -3401,6 +3575,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 message: "Octal escape sequences are not allowed in template strings".into(),
                 span: head_tok.span,
+                ..ParseError::default()
             });
         }
         let mut quasis = vec![head];
@@ -3409,10 +3584,13 @@ impl<'a> Parser<'a> {
             let expr = self.parse_expr(true)?;
             exprs.push(expr);
             if self.cur.kind != TokenKind::RBrace {
-                return Err(ParseError {
-                    message: format!("Expected '}}' in template literal, got {:?}", self.cur.kind),
-                    span: self.cur.span,
-                });
+                return Err(ParseError::new(
+                    format!(
+                        "Expected '}}' in template literal, got {}",
+                        describe_token(&self.cur.kind, self.interner)
+                    ),
+                    self.cur.span,
+                ));
             }
             // Directly ask lexer for next template segment starting after `}`
             let tail_tok = self.lexer.next_template_tail()?;
@@ -3420,6 +3598,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Octal escape sequences are not allowed in template strings".into(),
                     span: tail_tok.span,
+                    ..ParseError::default()
                 });
             }
             self.prev_end = tail_tok.span.end;
@@ -3583,6 +3762,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Unexpected modifier on object property".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 let value = self.parse_assign_expr(true)?;
@@ -3592,6 +3772,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Unexpected modifier on shorthand property".into(),
                         span: key_span,
+                        ..ParseError::default()
                     });
                 }
                 self.check_ident_name(atom, key_span, false)?;
@@ -3607,6 +3788,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: "'arguments' is not allowed in class field initializer".into(),
                             span: key_span,
+                            ..ParseError::default()
                         });
                     }
                     props.push(ObjProp::KeyValue {
@@ -3622,6 +3804,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError {
                     message: "Expected ':' after property key".into(),
                     span: self.cur.span,
+                    ..ParseError::default()
                 });
             }
 
@@ -3645,6 +3828,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError {
                             message: format!("Assigning to '{s}' in strict mode"),
                             span: expr.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -3657,6 +3841,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         message: "Invalid left-hand side in assignment".into(),
                         span: expr.span,
+                        ..ParseError::default()
                     });
                 }
                 Ok(())
@@ -3677,18 +3862,21 @@ impl<'a> Parser<'a> {
                                 return Err(ParseError {
                                     message: "Rest element must be last element".into(),
                                     span: e.span,
+                                    ..ParseError::default()
                                 });
                             }
                             if *had_comma {
                                 return Err(ParseError {
                                     message: "Rest element may not have a trailing comma".into(),
                                     span: e.span,
+                                    ..ParseError::default()
                                 });
                             }
                             if matches!(e.kind, ExprKind::Assign { .. }) {
                                 return Err(ParseError {
                                     message: "Rest element may not have a default initializer".into(),
                                     span: e.span,
+                                    ..ParseError::default()
                                 });
                             }
                             self.validate_assign_target(e, false)?;
@@ -3714,6 +3902,7 @@ impl<'a> Parser<'a> {
                                     return Err(ParseError {
                                         message: format!("Assigning to '{s}' in strict mode"),
                                         span: *span,
+                                        ..ParseError::default()
                                     });
                                 }
                             }
@@ -3723,12 +3912,14 @@ impl<'a> Parser<'a> {
                                 return Err(ParseError {
                                     message: "Rest element must be last element".into(),
                                     span: e.span,
+                                    ..ParseError::default()
                                 });
                             }
                             if *had_comma {
                                 return Err(ParseError {
                                     message: "Rest element may not have a trailing comma".into(),
                                     span: e.span,
+                                    ..ParseError::default()
                                 });
                             }
                             // Object rest target must be a simple assignment target (not nested pattern)
@@ -3738,6 +3929,7 @@ impl<'a> Parser<'a> {
                             return Err(ParseError {
                                 message: "Invalid assignment target".into(),
                                 span: expr.span,
+                                ..ParseError::default()
                             });
                         }
                     }
@@ -3747,6 +3939,7 @@ impl<'a> Parser<'a> {
             _ => Err(ParseError {
                 message: "Invalid left-hand side in assignment".into(),
                 span: expr.span,
+                ..ParseError::default()
             }),
         }
     }
@@ -3834,6 +4027,7 @@ fn validate_accessor_params(kind: MethodKind, params: &[Param], span: Span) -> R
                 return Err(ParseError {
                     message: "Getter must not have any formal parameters".into(),
                     span,
+                    ..ParseError::default()
                 });
             }
         }
@@ -3842,6 +4036,7 @@ fn validate_accessor_params(kind: MethodKind, params: &[Param], span: Span) -> R
                 return Err(ParseError {
                     message: "Setter must have exactly one formal parameter".into(),
                     span,
+                    ..ParseError::default()
                 });
             }
         }
@@ -3880,6 +4075,7 @@ fn check_no_let_in_pattern(pat: &BindingPattern, interner: &Interner) -> Result<
             return Err(ParseError {
                 message: "'let' is disallowed as a lexically bound name".into(),
                 span,
+                ..ParseError::default()
             });
         }
     }
@@ -3902,6 +4098,7 @@ fn check_pattern_strict_bindings(
             return Err(ParseError {
                 message: format!("Unexpected '{s}' in strict mode"),
                 span,
+                ..ParseError::default()
             });
         }
     }
@@ -3923,6 +4120,7 @@ fn check_dup_names_in_pattern(
                     interner.resolve(atom)
                 ),
                 span,
+                ..ParseError::default()
             });
         }
     }
@@ -4021,6 +4219,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
                     interner.resolve(atom)
                 ),
                 span,
+                ..ParseError::default()
             });
         }
         Ok(())
@@ -4031,6 +4230,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
             return Err(ParseError {
                 message: format!("Duplicate export of '{}'", interner.resolve(atom)),
                 span,
+                ..ParseError::default()
             });
         }
         Ok(())
@@ -4146,6 +4346,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
                     interner.resolve(atom)
                 ),
                 span,
+                ..ParseError::default()
             });
         }
         var_set.insert(atom);
@@ -4156,6 +4357,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
             return Err(ParseError {
                 message: format!("Export '{}' is not defined", interner.resolve(local)),
                 span,
+                ..ParseError::default()
             });
         }
     }
@@ -4201,6 +4403,7 @@ fn check_block_redeclarations_refs(
                                     interner.resolve(atom)
                                 ),
                                 span,
+                                ..ParseError::default()
                             });
                         }
                     }
@@ -4215,6 +4418,7 @@ fn check_block_redeclarations_refs(
                                 interner.resolve(atom)
                             ),
                             span: cls.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -4230,6 +4434,7 @@ fn check_block_redeclarations_refs(
                                     interner.resolve(atom)
                                 ),
                                 span: func.span,
+                                ..ParseError::default()
                             });
                         }
                         var_names.push((atom, func.span));
@@ -4242,6 +4447,7 @@ fn check_block_redeclarations_refs(
                                     interner.resolve(atom)
                                 ),
                                 span: func.span,
+                                ..ParseError::default()
                             });
                         }
                         let is_strict_lex_fn = strict || func.is_async || func.is_generator;
@@ -4253,6 +4459,7 @@ fn check_block_redeclarations_refs(
                                         interner.resolve(atom)
                                     ),
                                     span: func.span,
+                                    ..ParseError::default()
                                 });
                             }
                         } else {
@@ -4275,6 +4482,7 @@ fn check_block_redeclarations_refs(
                     interner.resolve(atom)
                 ),
                 span,
+                ..ParseError::default()
             });
         }
     }
@@ -4311,6 +4519,7 @@ fn check_param_body_lex_collisions(
                                     interner.resolve(a)
                                 ),
                                 span: sp,
+                                ..ParseError::default()
                             });
                         }
                     }
@@ -4325,6 +4534,7 @@ fn check_param_body_lex_collisions(
                                 interner.resolve(a)
                             ),
                             span: cls.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -4367,6 +4577,7 @@ fn check_for_header_var_collision_refs(
                     interner.resolve(a)
                 ),
                 span: sp,
+                ..ParseError::default()
             });
         }
     }
@@ -4399,6 +4610,7 @@ fn check_catch_param_redeclaration(
                                     interner.resolve(a)
                                 ),
                                 span: sp,
+                                ..ParseError::default()
                             });
                         }
                     }
@@ -4413,6 +4625,7 @@ fn check_catch_param_redeclaration(
                                 interner.resolve(a)
                             ),
                             span: cls.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -4426,6 +4639,7 @@ fn check_catch_param_redeclaration(
                                 interner.resolve(a)
                             ),
                             span: func.span,
+                            ..ParseError::default()
                         });
                     }
                 }
@@ -4443,6 +4657,7 @@ fn check_catch_param_redeclaration(
                             interner.resolve(a)
                         ),
                         span: sp,
+                        ..ParseError::default()
                     });
                 }
             }

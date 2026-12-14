@@ -683,6 +683,8 @@ name = "kodra-bytecode"
 version = "0.1.0"
 dependencies = [
  "kodra-ast",
+ "kodra-diag",
+ "kodra-parser",
  "rustc-hash",
 ]
 
@@ -692,10 +694,20 @@ version = "0.1.0"
 dependencies = [
  "kodra-ast",
  "kodra-bytecode",
+ "kodra-diag",
  "kodra-jit",
  "kodra-lexer",
  "kodra-parser",
+ "kodra-ts",
  "kodra-vm",
+ "kodra-wasm-aot",
+]
+
+[[package]]
+name = "kodra-diag"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
 ]
 
 [[package]]
@@ -709,6 +721,7 @@ dependencies = [
  "cranelift-native",
  "kodra-ast",
  "kodra-bytecode",
+ "kodra-diag",
  "kodra-vm",
  "rustc-hash",
 ]
@@ -725,6 +738,7 @@ name = "kodra-parser"
 version = "0.1.0"
 dependencies = [
  "kodra-ast",
+ "kodra-diag",
  "kodra-lexer",
 ]
 
@@ -742,11 +756,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodra-ts"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-parser",
+ "kodra-vm",
+]
+
+[[package]]
 name = "kodra-vm"
 version = "0.1.0"
 dependencies = [
  "kodra-ast",
  "kodra-bytecode",
+ "kodra-diag",
  "kodra-lexer",
  "kodra-parser",
  "rustc-hash",

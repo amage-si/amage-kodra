@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 kodra-ast.workspace = true
+kodra-diag.workspace = true
 kodra-lexer.workspace = true
