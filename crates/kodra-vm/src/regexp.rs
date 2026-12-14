@@ -2076,7 +2076,26 @@ fn pick_rare_byte(needle: &[u8], ic: bool) -> (usize, u8, bool) {
 fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
     let mut i = 0usize;
-    if len >= 8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is guaranteed on every x86_64 CPU.
+            unsafe {
+                let ptr = haystack.as_ptr();
+                let vn = _mm_set1_epi8(needle as i8);
+                while i + 16 <= len {
+                    let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vn)) as u32;
+                    if mask != 0 {
+                        return Some(i + mask.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    if len - i >= 8 {
         let mask = (needle as u64).wrapping_mul(0x0101_0101_0101_0101u64);
         while i + 8 <= len {
             let chunk = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
@@ -2107,7 +2126,28 @@ fn find_byte_icase_swar(haystack: &[u8], lower_letter: u8) -> Option<usize> {
     // `lower_letter` and its ASCII uppercase counterpart and NO other ASCII byte!
     let len = haystack.len();
     let mut i = 0usize;
-    if len >= 8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is guaranteed on every x86_64 CPU.
+            unsafe {
+                let ptr = haystack.as_ptr();
+                let vn = _mm_set1_epi8(lower_letter as i8);
+                let v20 = _mm_set1_epi8(0x20);
+                while i + 16 <= len {
+                    let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let lowered = _mm_or_si128(chunk, v20);
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(lowered, vn)) as u32;
+                    if mask != 0 {
+                        return Some(i + mask.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    if len - i >= 8 {
         let mask = (lower_letter as u64).wrapping_mul(0x0101_0101_0101_0101u64);
         while i + 8 <= len {
             let chunk = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
@@ -2594,6 +2634,41 @@ fn scan_class_possessive(
     swar_excl: u8,
 ) -> usize {
     if swar_excl != 255 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if pos + 16 <= limit {
+                use std::arch::x86_64::*;
+                // SAFETY: SSE2 is baseline on every x86_64 CPU.
+                // Since `bytes` is ASCII (`0x00..=0x7F`), `_mm_cmpgt_epi8(c, 0x20)` is 0xFF
+                // for EVERY byte in `0x21..=0x7F` and 0x00 for `0x00..=0x20`.
+                unsafe {
+                    let ptr = bytes.as_ptr();
+                    let v20 = _mm_set1_epi8(0x20);
+                    if swar_excl == 0 {
+                        while pos + 16 <= limit {
+                            let c = _mm_loadu_si128(ptr.add(pos) as *const __m128i);
+                            let ok = _mm_movemask_epi8(_mm_cmpgt_epi8(c, v20)) as u32;
+                            if ok != 0xFFFF {
+                                return pos + ((!ok) & 0xFFFF).trailing_zeros() as usize;
+                            }
+                            pos += 16;
+                        }
+                    } else {
+                        let vex = _mm_set1_epi8(swar_excl as i8);
+                        while pos + 16 <= limit {
+                            let c = _mm_loadu_si128(ptr.add(pos) as *const __m128i);
+                            let gt20 = _mm_cmpgt_epi8(c, v20);
+                            let not_ex = _mm_andnot_si128(_mm_cmpeq_epi8(c, vex), gt20);
+                            let ok = _mm_movemask_epi8(not_ex) as u32;
+                            if ok != 0xFFFF {
+                                return pos + ((!ok) & 0xFFFF).trailing_zeros() as usize;
+                            }
+                            pos += 16;
+                        }
+                    }
+                }
+            }
+        }
         if swar_excl == 0 {
             while pos + 8 <= limit {
                 let c = u64::from_ne_bytes(bytes[pos..pos + 8].try_into().unwrap());
@@ -3996,6 +4071,18 @@ pub struct AsciiMatch {
 }
 
 impl AsciiMatch {
+    /// Lightweight placeholder for stack-owned output buffer passed to `find_ascii_into`.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            num_caps: 0,
+            inline_caps: [(u32::MAX, u32::MAX); INLINE_CAPS_MAX],
+            extra_caps: None,
+        }
+    }
+
     #[inline(always)]
     pub fn get_capture(&self, idx: usize) -> Option<(usize, usize)> {
         if idx < INLINE_CAPS_MAX {
@@ -4840,6 +4927,189 @@ impl CompiledRegexInner {
                 }
                 None
             }
+        }
+    }
+
+    /// Find full match writing directly into caller-owned `out: &mut AsciiMatch` (avoids copying
+    /// the 176-byte struct on return and only initializes `out.inline_caps[..num_caps]`).
+    #[inline]
+    pub fn find_ascii_into(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        let len = bytes.len();
+        if start_pos > len {
+            return false;
+        }
+        if self.ascii_deterministic {
+            return self.find_ascii_det_into(bytes, start_pos, sticky, out);
+        }
+        if let Some(m) = self.find_ascii_nfa(bytes, start_pos, sticky) {
+            *out = m;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn find_ascii_det_into(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        let len = bytes.len();
+        if sticky {
+            return self.exec_ascii_det_into(bytes, 0, start_pos, start_pos, out);
+        }
+        match self.prefilter {
+            Prefilter::AnchoredStart => {
+                if start_pos != 0 {
+                    return false;
+                }
+                self.exec_ascii_det_into(bytes, self.ascii_anchored_entry_pc, 0, 0, out)
+            }
+            Prefilter::WholeLiteralThenDigits {
+                off,
+                len: llen,
+                rare_idx,
+                rare_byte,
+                rare_exact,
+                min,
+            } => {
+                let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
+                let mut search = start_pos;
+                while let Some(hit) = find_literal_rare(
+                    bytes,
+                    search,
+                    needle,
+                    rare_idx as usize,
+                    rare_byte,
+                    rare_exact,
+                    false,
+                ) {
+                    let dstart = hit + llen as usize;
+                    let mut end = dstart;
+                    while end < len && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if end - dstart >= min as usize {
+                        out.start = hit;
+                        out.end = end;
+                        out.num_caps = 0;
+                        out.extra_caps = None;
+                        return true;
+                    }
+                    search = hit + 1;
+                }
+                false
+            }
+            Prefilter::LiteralPrefix {
+                off,
+                len: llen,
+                rare_idx,
+                rare_byte,
+                rare_exact,
+                ic,
+                resume_pc,
+                skip_bytes,
+            } => {
+                let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
+                let mut search = start_pos;
+                while let Some(hit) = find_literal_rare(
+                    bytes,
+                    search,
+                    needle,
+                    rare_idx as usize,
+                    rare_byte,
+                    rare_exact,
+                    ic,
+                ) {
+                    if self.exec_ascii_det_into(
+                        bytes,
+                        resume_pc as usize,
+                        hit + skip_bytes as usize,
+                        hit,
+                        out,
+                    ) {
+                        return true;
+                    }
+                    search = hit + 1;
+                }
+                false
+            }
+            Prefilter::SingleByte(b) => {
+                let mut search = start_pos;
+                while search < len {
+                    let Some(rel) = find_byte_swar(&bytes[search..], b) else {
+                        return false;
+                    };
+                    let hit = search + rel;
+                    if self.exec_ascii_det_into(bytes, 0, hit, hit, out) {
+                        return true;
+                    }
+                    search = hit + 1;
+                }
+                false
+            }
+            Prefilter::FirstBytes(set) => {
+                let mut pos = start_pos;
+                while pos < len {
+                    if set.contains(bytes[pos])
+                        && self.exec_ascii_det_into(bytes, 0, pos, pos, out)
+                    {
+                        return true;
+                    }
+                    pos += 1;
+                }
+                false
+            }
+            Prefilter::None => {
+                for pos in start_pos..=len {
+                    if self.exec_ascii_det_into(bytes, 0, pos, pos, out) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn exec_ascii_det_into(
+        &self,
+        bytes: &[u8],
+        start_pc: usize,
+        start_pos: usize,
+        match_start: usize,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        let num_caps = self.num_captures;
+        let inline_n = num_caps.min(INLINE_CAPS_MAX);
+        out.inline_caps[..inline_n].fill((u32::MAX, u32::MAX));
+        out.extra_caps = if num_caps > INLINE_CAPS_MAX {
+            Some(vec![None; num_caps - INLINE_CAPS_MAX])
+        } else {
+            None
+        };
+        if let Some(end) = self.run_ascii_det_inner(
+            bytes,
+            start_pc,
+            start_pos,
+            &mut out.inline_caps,
+            &mut out.extra_caps,
+        ) {
+            out.start = match_start;
+            out.end = end;
+            out.num_caps = num_caps;
+            true
+        } else {
+            false
         }
     }
 
