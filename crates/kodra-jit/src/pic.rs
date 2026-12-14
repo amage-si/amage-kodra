@@ -195,7 +195,12 @@ pub fn extract_upvalue_free_closure_chunk(vm: &Vm, val: Value) -> Option<usize> 
     }
     let cidx = cd.chunk_idx as usize;
     let ch = vm.program.chunks.get(cidx)?;
-    if ch.has_rest_param || ch.is_async || !ch.upvalues.is_empty() || ch.code.is_empty() {
+    if ch.has_rest_param
+        || ch.is_async
+        || ch.uses_arguments
+        || !ch.upvalues.is_empty()
+        || ch.code.is_empty()
+    {
         return None;
     }
     Some(cidx)
@@ -529,7 +534,9 @@ pub fn find_fused_method_calls(chunk: &Chunk, leaders: &FxHashSet<usize>) -> Fus
             }
             let kins = chunk.code[k];
             if kins.op == Op::CallThis && kins.a == fn_reg && kins.b == recv_reg {
-                if fn_reg == kins.dst || is_reg_dead_after(chunk, k, fn_reg) {
+                let fn_used_as_arg =
+                    fn_reg > kins.b && fn_reg <= kins.b.saturating_add(kins.flags as u16);
+                if !fn_used_as_arg && (fn_reg == kins.dst || is_reg_dead_after(chunk, k, fn_reg)) {
                     let info = FusedCallInfo {
                         get_pc: pc,
                         ic_idx,
