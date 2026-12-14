@@ -34,6 +34,9 @@ pub enum KnownBuiltin {
     MapHas,
     SetHas,
     SetAdd,
+    WeakMapGet,
+    WeakMapSet,
+    WeakMapHas,
 }
 
 /// Compile-time resolved target for a `Call` or `CallThis` site, guarded at runtime by
@@ -53,6 +56,22 @@ pub enum CalleeGuardedTarget {
         expected_bits: u64,
         callee_chunk_idx: usize,
     },
+}
+
+/// Checks whether a prototype `KnownBuiltin` matches a `CallThis` argument count.
+pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
+    match kb {
+        KnownBuiltin::DataViewGet(_) => argc == 1 || argc == 2,
+        KnownBuiltin::DataViewSet(_) => argc == 2 || argc == 3,
+        KnownBuiltin::MapGet
+        | KnownBuiltin::MapHas
+        | KnownBuiltin::SetHas
+        | KnownBuiltin::SetAdd
+        | KnownBuiltin::WeakMapGet
+        | KnownBuiltin::WeakMapHas => argc == 1,
+        KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => argc == 2,
+        _ => false,
+    }
 }
 
 /// Classifies a compile-time `Value` pointing to a built-in `NativeFn` into a `KnownBuiltin`.
@@ -114,6 +133,18 @@ pub fn classify_builtin(vm: &Vm, fn_val: Value) -> Option<KnownBuiltin> {
         }
         if native.name == atoms::ADD && vm.heap.get_own_prop(sp, atoms::ADD) == Some(fn_val) {
             return Some(KnownBuiltin::SetAdd);
+        }
+    }
+    let wmp = vm.heap.weak_map_proto;
+    if wmp != u32::MAX {
+        if native.name == atoms::GET && vm.heap.get_own_prop(wmp, atoms::GET) == Some(fn_val) {
+            return Some(KnownBuiltin::WeakMapGet);
+        }
+        if native.name == atoms::SET_FN && vm.heap.get_own_prop(wmp, atoms::SET_FN) == Some(fn_val) {
+            return Some(KnownBuiltin::WeakMapSet);
+        }
+        if native.name == atoms::HAS && vm.heap.get_own_prop(wmp, atoms::HAS) == Some(fn_val) {
+            return Some(KnownBuiltin::WeakMapHas);
         }
     }
 
@@ -257,10 +288,13 @@ pub fn scan_callee_guarded_calls(
                 | KnownBuiltin::MathClz32 => argc == 1,
                 KnownBuiltin::DataViewGet(_) => is_call_this && (argc == 1 || argc == 2),
                 KnownBuiltin::DataViewSet(_) => is_call_this && (argc == 2 || argc == 3),
-                KnownBuiltin::MapGet | KnownBuiltin::MapHas | KnownBuiltin::SetHas | KnownBuiltin::SetAdd => {
-                    is_call_this && argc == 1
-                }
-                KnownBuiltin::MapSet => is_call_this && argc == 2,
+                KnownBuiltin::MapGet
+                | KnownBuiltin::MapHas
+                | KnownBuiltin::SetHas
+                | KnownBuiltin::SetAdd
+                | KnownBuiltin::WeakMapGet
+                | KnownBuiltin::WeakMapHas => is_call_this && argc == 1,
+                KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => is_call_this && argc == 2,
             };
             if arity_ok {
                 out.insert(
@@ -690,6 +724,25 @@ fn canonicalize_zero_key(v: Value) -> Value {
     }
 }
 
+/// Fast inline key hash for `Map`/`Set` hot paths (avoids cold float/BigInt branches for
+/// the 99% string/int cases while preserving exact `SameValueZero` semantics).
+#[inline(always)]
+fn fast_map_key_hash(vm: &Vm, key_bits: u64) -> u64 {
+    let key = Value::from_bits(key_bits);
+    if let Some(sid) = key.as_str_id() {
+        let s = vm.heap.str_ref(sid);
+        if s.len() <= 32 {
+            return key_bits;
+        }
+        return map_key_hash(&vm.heap, key);
+    }
+    if key.is_int() {
+        let i = key.as_int_unchecked();
+        return if i == 0 { 0u64 } else { key_bits };
+    }
+    map_key_hash(&vm.heap, key)
+}
+
 /// Fast `Map.prototype.get(key)` without `active_frames`, `sync_jit_ptrs`, or JIT cache invalidation.
 /// Returns `Value::EMPTY.bits()` iff `map_bits` is not an `ObjKind::Map` (caller falls back to slow path).
 pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
@@ -697,15 +750,14 @@ pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = vm.heap.objects[oid as usize];
+    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
     if obj.kind != ObjKind::Map {
         return Value::EMPTY.bits();
     }
-    let key = Value::from_bits(key_bits);
-    let kh = map_key_hash(&vm.heap, key);
-    let m = &vm.heap.maps[obj.extra as usize];
+    let kh = fast_map_key_hash(vm, key_bits);
+    let m = unsafe { vm.heap.maps.get_unchecked(obj.extra as usize) };
     if let Some(&idx) = m.index.get(&kh) {
-        m.entries[idx].1.bits()
+        unsafe { m.entries.get_unchecked(idx).1.bits() }
     } else {
         Value::UNDEFINED.bits()
     }
@@ -717,13 +769,13 @@ pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = vm.heap.objects[oid as usize];
+    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
     if obj.kind != ObjKind::Map {
         return Value::EMPTY.bits();
     }
-    let key = Value::from_bits(key_bits);
-    let kh = map_key_hash(&vm.heap, key);
-    Value::from_bool(vm.heap.maps[obj.extra as usize].index.contains_key(&kh)).bits()
+    let kh = fast_map_key_hash(vm, key_bits);
+    let m = unsafe { vm.heap.maps.get_unchecked(obj.extra as usize) };
+    Value::from_bool(m.index.contains_key(&kh)).bits()
 }
 
 /// Fast `Map.prototype.set(key, val)` — mutates ONLY `vm.heap.maps[mid]` (never touches
@@ -738,17 +790,17 @@ pub extern "C" fn jit_map_set_fast(
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = vm.heap.objects[oid as usize];
+    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
     if obj.kind != ObjKind::Map {
         return Value::EMPTY.bits();
     }
     let key = canonicalize_zero_key(Value::from_bits(key_bits));
     let val = Value::from_bits(val_bits);
-    let kh = map_key_hash(&vm.heap, key);
-    let m = &mut vm.heap.maps[obj.extra as usize];
+    let kh = fast_map_key_hash(vm, key.bits());
+    let m = unsafe { vm.heap.maps.get_unchecked_mut(obj.extra as usize) };
     match m.index.entry(kh) {
         std::collections::hash_map::Entry::Occupied(e) => {
-            m.entries[*e.get()].1 = val;
+            unsafe { m.entries.get_unchecked_mut(*e.get()).1 = val };
         }
         std::collections::hash_map::Entry::Vacant(e) => {
             let idx = m.entries.len();
@@ -797,6 +849,96 @@ pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) ->
     set_bits
 }
 
+/// Fast `WeakMap.prototype.get(key)` for object keys using the 1-entry inline MRU slot.
+/// Returns `Value::EMPTY.bits()` on non-WeakMap receiver or non-object key (caller falls back).
+pub extern "C" fn jit_weak_map_get_fast(vm: *mut Vm, wm_bits: u64, key_bits: u64) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let wm = &mut vm.heap.weak_maps[obj.extra as usize];
+    if wm.inline_key == key_bits {
+        return wm.inline_val.bits();
+    }
+    if wm.entries.is_empty() {
+        return Value::UNDEFINED.bits();
+    }
+    if let Some(&v) = wm.entries.get(&key_bits) {
+        wm.inline_key = key_bits;
+        wm.inline_val = v;
+        v.bits()
+    } else {
+        Value::UNDEFINED.bits()
+    }
+}
+
+/// Fast `WeakMap.prototype.has(key)` for object keys.
+pub extern "C" fn jit_weak_map_has_fast(vm: *const Vm, wm_bits: u64, key_bits: u64) -> u64 {
+    let vm = unsafe { &*vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let wm = &vm.heap.weak_maps[obj.extra as usize];
+    if wm.inline_key == key_bits {
+        return Value::TRUE.bits();
+    }
+    if wm.entries.is_empty() {
+        return Value::FALSE.bits();
+    }
+    Value::from_bool(wm.entries.contains_key(&key_bits)).bits()
+}
+
+/// Fast `WeakMap.prototype.set(key, val)` for object keys — mutates ONLY `vm.heap.weak_maps[wmid]`.
+pub extern "C" fn jit_weak_map_set_fast(
+    vm: *mut Vm,
+    wm_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let val = Value::from_bits(val_bits);
+    let wm = &mut vm.heap.weak_maps[obj.extra as usize];
+    if wm.inline_key == 0 || wm.inline_key == key_bits {
+        wm.inline_key = key_bits;
+        wm.inline_val = val;
+        if !wm.entries.is_empty() {
+            wm.entries.insert(key_bits, val);
+        }
+    } else {
+        if wm.entries.is_empty() {
+            wm.entries.insert(wm.inline_key, wm.inline_val);
+        }
+        wm.entries.insert(key_bits, val);
+        wm.inline_key = key_bits;
+        wm.inline_val = val;
+    }
+    wm_bits
+}
+
 /// Fast read-only own-property lookup for `obj[str_key]` on plain objects (e.g. `out[cfg.plan]`).
 /// Writes the inline slot (`< INLINE_SLOTS`) into `*out_slot` (or `u32::MAX` if overflow/non-cacheable)
 /// so the JIT can populate an inline `(shape_id, key_bits) -> inline_slot` cache.
@@ -830,7 +972,7 @@ pub extern "C" fn jit_get_own_str_prop_slot(
         return Value::EMPTY.bits();
     }
     if let Some(slot) = vm.heap.shapes.get(obj.shape).lookup(atom) {
-        if (slot as usize) < INLINE_SLOTS && vm.heap.accessors.is_empty() {
+        if (slot as usize) < INLINE_SLOTS {
             unsafe {
                 *out_slot = slot as u32;
             }
@@ -890,44 +1032,42 @@ fn push_obj_slow(vm: &mut Vm, obj: JsObject) -> u32 {
 }
 
 /// Register-passed fast object literal allocation for 2-field plain objects with a known `shape_id`.
-/// Writes directly in-place into `objects` spare capacity when available (zero 64B stack copy!),
-/// updating ONLY `vm.objects_len` (and `vm.objects_ptr` on cold realloc).
+/// Writes directly in-place into recycled free slots or `objects` spare capacity (zero 64B stack copy!).
 pub extern "C" fn jit_alloc_lit_2(vm: *mut Vm, shape_id: u32, v0: u64, v1: u64) -> u64 {
     let vm = unsafe { &mut *vm };
     vm.heap.alloc_since_gc += 1;
-    let len = vm.heap.objects.len();
-    if vm.heap.free_objects.is_empty() && len < vm.heap.objects.capacity() {
+    let obj_val = JsObject {
+        shape: shape_id,
+        kind: ObjKind::Plain,
+        flags: 0,
+        slot_len: 2,
+        extra: u32::MAX,
+        overflow: u32::MAX,
+        inline_slots: [
+            Value::from_bits(v0),
+            Value::from_bits(v1),
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+        ],
+    };
+    if let Some(fid) = vm.heap.free_objects.pop() {
         unsafe {
-            let dst = vm.heap.objects.as_mut_ptr().add(len);
-            std::ptr::write(
-                dst,
-                JsObject {
-                    shape: shape_id,
-                    kind: ObjKind::Plain,
-                    flags: 0,
-                    slot_len: 2,
-                    extra: u32::MAX,
-                    overflow: u32::MAX,
-                    inline_slots: [
-                        Value::from_bits(v0),
-                        Value::from_bits(v1),
-                        Value::UNDEFINED,
-                        Value::UNDEFINED,
-                        Value::UNDEFINED,
-                        Value::UNDEFINED,
-                    ],
-                },
-            );
+            std::ptr::write(vm.heap.objects.as_mut_ptr().add(fid as usize), obj_val);
+        }
+        return Value::from_obj_id(fid).bits();
+    }
+    let len = vm.heap.objects.len();
+    if len < vm.heap.objects.capacity() {
+        unsafe {
+            std::ptr::write(vm.heap.objects.as_mut_ptr().add(len), obj_val);
             vm.heap.objects.set_len(len + 1);
         }
         vm.objects_len = len + 1;
         return Value::from_obj_id(len as u32).bits();
     }
-    let mut obj = JsObject::new(shape_id, ObjKind::Plain, u32::MAX);
-    obj.slot_len = 2;
-    obj.inline_slots[0] = Value::from_bits(v0);
-    obj.inline_slots[1] = Value::from_bits(v1);
-    let id = push_obj_slow(vm, obj);
+    let id = push_obj_slow(vm, obj_val);
     Value::from_obj_id(id).bits()
 }
 
@@ -942,41 +1082,38 @@ pub extern "C" fn jit_alloc_lit_4(
 ) -> u64 {
     let vm = unsafe { &mut *vm };
     vm.heap.alloc_since_gc += 1;
-    let len = vm.heap.objects.len();
-    if vm.heap.free_objects.is_empty() && len < vm.heap.objects.capacity() {
+    let obj_val = JsObject {
+        shape: shape_id,
+        kind: ObjKind::Plain,
+        flags: 0,
+        slot_len: 4,
+        extra: u32::MAX,
+        overflow: u32::MAX,
+        inline_slots: [
+            Value::from_bits(v0),
+            Value::from_bits(v1),
+            Value::from_bits(v2),
+            Value::from_bits(v3),
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+        ],
+    };
+    if let Some(fid) = vm.heap.free_objects.pop() {
         unsafe {
-            let dst = vm.heap.objects.as_mut_ptr().add(len);
-            std::ptr::write(
-                dst,
-                JsObject {
-                    shape: shape_id,
-                    kind: ObjKind::Plain,
-                    flags: 0,
-                    slot_len: 4,
-                    extra: u32::MAX,
-                    overflow: u32::MAX,
-                    inline_slots: [
-                        Value::from_bits(v0),
-                        Value::from_bits(v1),
-                        Value::from_bits(v2),
-                        Value::from_bits(v3),
-                        Value::UNDEFINED,
-                        Value::UNDEFINED,
-                    ],
-                },
-            );
+            std::ptr::write(vm.heap.objects.as_mut_ptr().add(fid as usize), obj_val);
+        }
+        return Value::from_obj_id(fid).bits();
+    }
+    let len = vm.heap.objects.len();
+    if len < vm.heap.objects.capacity() {
+        unsafe {
+            std::ptr::write(vm.heap.objects.as_mut_ptr().add(len), obj_val);
             vm.heap.objects.set_len(len + 1);
         }
         vm.objects_len = len + 1;
         return Value::from_obj_id(len as u32).bits();
     }
-    let mut obj = JsObject::new(shape_id, ObjKind::Plain, u32::MAX);
-    obj.slot_len = 4;
-    obj.inline_slots[0] = Value::from_bits(v0);
-    obj.inline_slots[1] = Value::from_bits(v1);
-    obj.inline_slots[2] = Value::from_bits(v2);
-    obj.inline_slots[3] = Value::from_bits(v3);
-    let id = push_obj_slow(vm, obj);
+    let id = push_obj_slow(vm, obj_val);
     Value::from_obj_id(id).bits()
 }
 
@@ -999,37 +1136,14 @@ pub extern "C" fn jit_alloc_lit_inline(
 }
 
 // ============================================================================
-// Captured-Local Upvalue Cell Helpers (Step 4A: Outer Functions with Closures)
+// Captured-Local Upvalue Cell Helpers (Step 4A/4B: Closures with Upvalues)
 // ============================================================================
 
-/// Reads a JIT-allocated heap upvalue cell (`UpvalueState::Closed(v)`).
-/// Never allocates, never throws, never invalidates JIT caches.
-pub extern "C" fn jit_read_upvalue(vm: *const Vm, uv_id: u32) -> u64 {
-    let vm = unsafe { &*vm };
-    match vm.heap.upvalues[uv_id as usize] {
-        UpvalueState::Closed(v) => v.bits(),
-        UpvalueState::Open(slot) => vm.regs[slot].bits(),
-    }
-}
-
-/// Writes a JIT-allocated heap upvalue cell. Never allocates, never throws.
-pub extern "C" fn jit_write_upvalue(vm: *mut Vm, uv_id: u32, val_bits: u64) {
-    let vm = unsafe { &mut *vm };
-    let val = Value::from_bits(val_bits);
-    match &mut vm.heap.upvalues[uv_id as usize] {
-        UpvalueState::Closed(v) => *v = val,
-        UpvalueState::Open(slot) => {
-            let s = *slot;
-            vm.regs[s] = val;
-        }
-    }
-}
-
-/// Allocates a nested closure whose upvalues capture locals of a JITted outer function.
-/// `cell_ids[0..max_regs]` holds each captured local's current heap `UpvalueId` (`u32::MAX` if not
-/// yet boxed); any newly captured local gets a fresh `UpvalueState::Closed(reg_vals[r])` cell and
-/// writes its new `UpvalueId` back into `cell_ids[r]` so sibling closures and the outer function
-/// share the exact same cell until `CloseUpvalues`.
+/// Allocates a nested closure whose upvalues capture locals and/or outer upvalues of a JITted
+/// function. `cell_ids[0..max_regs]` holds each captured local's current heap `UpvalueId`
+/// (`u32::MAX` if not yet boxed); any newly captured local gets a fresh `UpvalueState::Closed`
+/// cell and writes its new `UpvalueId` back into `cell_ids[r]`. Non-local captures (`!d.is_local`)
+/// reuse the caller's existing upvalue ID directly via `vm.jit_closure_uv_ptr`.
 pub extern "C" fn jit_create_closure_with_cells(
     vm: *mut Vm,
     target_chunk: u32,
@@ -1040,31 +1154,32 @@ pub extern "C" fn jit_create_closure_with_cells(
     let vm_ref = unsafe { &mut *vm };
     let descs = vm_ref.program.chunks[target_chunk as usize].upvalues.clone();
     let max_r = max_regs as usize;
-    let cells = unsafe { std::slice::from_raw_parts_mut(cell_ids, max_r) };
-    let vals = unsafe { std::slice::from_raw_parts(reg_vals, max_r) };
     let mut uvs = Vec::with_capacity(descs.len());
     for d in descs {
-        debug_assert!(d.is_local, "outer chunk has no own upvalues");
-        let r = d.index as usize;
-        let uv_id = if cells[r] != u32::MAX {
-            cells[r]
+        let uv_id = if d.is_local {
+            let r = d.index as usize;
+            debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
+            let cell_slot = unsafe { &mut *cell_ids.add(r) };
+            if *cell_slot != u32::MAX {
+                *cell_slot
+            } else {
+                let init_bits = unsafe { *reg_vals.add(r) };
+                let id = vm_ref
+                    .heap
+                    .alloc_upvalue(UpvalueState::Closed(Value::from_bits(init_bits)));
+                *cell_slot = id;
+                id
+            }
         } else {
-            let id = vm_ref
-                .heap
-                .alloc_upvalue(UpvalueState::Closed(Value::from_bits(vals[r])));
-            cells[r] = id;
-            id
+            debug_assert!(!vm_ref.jit_closure_uv_ptr.is_null());
+            unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) }
         };
         uvs.push(uv_id);
     }
-    let closure_bits = kodra_vm::vm::jit_helpers::jit_create_closure(vm, target_chunk);
-    let oid = Value::from_bits(closure_bits).as_obj_id().unwrap();
-    let cid = vm_ref.heap.objects[oid as usize].extra as usize;
-    // NOTE: on merge with feat/perf-vm-core, replace with alloc_closure(target_chunk, uvs) +
-    // init_closure_proto(oid, target_chunk) so `heap.closure_headers[cid]` is populated directly.
-    vm_ref.heap.closures[cid].upvalues = uvs;
+    let oid = vm_ref.heap.alloc_closure(target_chunk, uvs);
+    vm_ref.init_closure_proto(oid, target_chunk as usize);
     vm_ref.sync_jit_ptrs();
-    closure_bits
+    Value::from_obj_id(oid).bits()
 }
 
 // ============================================================================

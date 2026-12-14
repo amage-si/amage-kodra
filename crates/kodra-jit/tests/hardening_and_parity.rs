@@ -327,3 +327,140 @@ fn define_prop_and_jit_edge_case_parity() {
     "#;
     assert_jit_interp_parity("define_prop_and_edge_math", src);
 }
+
+#[test]
+fn step4b_upvalue_closures_and_exception_restoration_parity() {
+    // Exercises Step 4B inline GetUpvalue/SetUpvalue (open & closed), multi-level nested capture,
+    // direct JIT-to-JIT closure calls, and exception unwinding restoring `jit_closure_uv_ptr`.
+    let src = r#"
+        function makePipeline(rate, tax, fee) {
+          let calls = 0;
+          function discount(x) {
+            calls += 1;
+            return x * (1 - rate);
+          }
+          function applyTax(x) {
+            return x * (1 + tax);
+          }
+          function addFee(x) {
+            return x + fee + (calls & 3);
+          }
+          return (base) => {
+            if (base < 0) throw new Error("neg:" + calls);
+            return addFee(applyTax(discount(base)));
+          };
+        }
+
+        function makeSharedPair(init) {
+          let v = init;
+          const inc = (d) => { v += d; return v; };
+          const read = () => v;
+          return [inc, read];
+        }
+
+        const p1 = makePipeline(0.1, 0.2, 5);
+        const p2 = makePipeline(0.25, 0.05, 11);
+        const [incA, readA] = makeSharedPair(10);
+        const [incB, readB] = makeSharedPair(100);
+
+        let sum = 0;
+        let errs = [];
+        function driver(n) {
+          let acc = 0;
+          for (let i = 0; i < n; i++) {
+            const fn = (i & 1) === 0 ? p1 : p2;
+            acc += Math.floor(fn(100 + i));
+            acc += incA(1) + incB(2);
+          }
+          try {
+            p1(-1);
+          } catch (e) {
+            errs.push(e.message);
+          }
+          // Verify caller upvalue context & outer closures still intact after thrown closure call
+          acc += Math.floor(p2(50)) + readA() + readB();
+          return acc;
+        }
+        driver(5);
+        sum = driver(40);
+        console.log("step4b", sum, readA(), readB(), errs.join("|"));
+    "#;
+    assert_jit_interp_parity("step4b_upvalue_closures", src);
+}
+
+#[test]
+fn strict_eq_const_string_neg_cache_and_str_prop_cache_parity() {
+    // Exercises:
+    // 1. Per-site constant-string negative cache against BOTH interned literals and non-interned
+    //    RegExp capture strings (ensuring equal content matches even with distinct str_id!).
+    // 2. Plain-object `obj[strKey]` 3-entry LRU cache with shape transitions & accessor fallback.
+    // 3. Fused DataView (`const_le` true/false/dynamic) & Float64Array `bb_known_f64` edge cases.
+    let src = r#"
+        const re = /(credit|debit|refund|other):(\d+)/;
+        function classify(inputs, buckets) {
+          let score = 0;
+          for (let i = 0; i < inputs.length; i++) {
+            const m = re.exec(inputs[i]);
+            const kind = m ? m[1] : inputs[i];
+            const b = buckets[kind];
+            if (b === undefined) continue;
+            if (kind === "credit") {
+              score += b.weight * 2;
+            } else if (kind === "refund") {
+              score -= b.weight;
+            } else {
+              score += b.weight;
+            }
+          }
+          return score;
+        }
+        const inputs = [
+          "credit:10", "debit:20", "refund:30", "other:40",
+          "credit", "refund", "debit", "unknown"
+        ];
+        const buckets = {
+          credit: { weight: 7 },
+          debit: { weight: 3 },
+          refund: { weight: 5 },
+          other: { weight: 2 },
+        };
+        classify(inputs, buckets);
+        const s1 = classify(inputs, buckets);
+
+        // Mutate plain object property into an accessor getter -> cache MUST fall back cleanly!
+        let getterHits = 0;
+        Object.defineProperty(buckets, "credit", {
+          get() { getterHits += 1; return { weight: 100 }; },
+          configurable: true,
+        });
+        const s2 = classify(inputs, buckets);
+
+        // DataView const_le true/false/dynamic + Float64Array NaN / -0.0 / overflow checks
+        function dvAndFloat(flag) {
+          const buf = new ArrayBuffer(32);
+          const dv = new DataView(buf);
+          const f64 = new Float64Array(4);
+          dv.setUint32(0, 0x12345678, true);
+          dv.setUint32(4, 0x12345678, false);
+          dv.setUint16(8, 0xABCD, flag);
+          f64[0] = 2.5;
+          f64[1] = -0.0;
+          f64[2] = NaN;
+          const v0 = f64[0] * 0.5 + f64[1] * 0.25;
+          const v2 = f64[2] * 0.5;
+          f64[3] = v0;
+          return [
+            dv.getUint32(0, true),
+            dv.getUint32(4, false),
+            dv.getUint32(0, false),
+            dv.getUint16(8, flag),
+            f64[3],
+            Number.isNaN(v2),
+          ].join(",");
+        }
+        dvAndFloat(true);
+        dvAndFloat(false);
+        console.log("cache", s1, s2, getterHits, dvAndFloat(true), dvAndFloat(false));
+    "#;
+    assert_jit_interp_parity("strict_eq_and_str_prop_cache", src);
+}
