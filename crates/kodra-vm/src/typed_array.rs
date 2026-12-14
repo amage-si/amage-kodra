@@ -640,6 +640,116 @@ fn collect_from_iter_method(
 // Core TypedArray Buffer Inspection & Element Read/Write Primitives
 // ============================================================================
 
+/// Fast single-lookup raw view resolution for a `TypedArray` object (used by both VM and JIT).
+/// Returns `Some((data_ptr, elem_len, kind))` iff the view is attached and within buffer bounds.
+#[inline(always)]
+pub fn resolve_typed_array_raw(vm: &Vm, ta_oid: u32) -> Option<(*mut u8, usize, TypedArrayKind)> {
+    let obj = vm.heap.objects.get(ta_oid as usize)?;
+    if obj.kind != ObjKind::TypedArray {
+        return None;
+    }
+    let ta = *vm.heap.typed_arrays.get(obj.extra as usize)?;
+    let buf_obj = vm.heap.objects.get(ta.buffer_oid as usize)?;
+    let buf = vm.heap.array_buffers.get(buf_obj.extra as usize)?;
+    if buf.detached {
+        return None;
+    }
+    let buf_len = buf.data.len();
+    let elem_size = ta.kind.element_size();
+    let elem_len = match ta.byte_length {
+        Some(bl) => {
+            if ta.byte_offset.checked_add(bl).is_none_or(|end| end > buf_len) {
+                return None;
+            }
+            bl / elem_size
+        }
+        None => {
+            if ta.byte_offset > buf_len {
+                return None;
+            }
+            (buf_len - ta.byte_offset) / elem_size
+        }
+    };
+    // SAFETY: `ta.byte_offset <= buf_len` is verified above; raw pointer is valid until buffer
+    // reallocation/resize/detach.
+    let ptr = unsafe { (buf.data.as_ptr() as *mut u8).add(ta.byte_offset) };
+    Some((ptr, elem_len, ta.kind))
+}
+
+/// Fast single-lookup raw view resolution for a `DataView` object (used by both VM and JIT).
+/// Returns `Some((data_ptr, byte_len))` iff the view is attached and within buffer bounds.
+#[inline(always)]
+pub fn resolve_data_view_raw(vm: &Vm, dv_oid: u32) -> Option<(*mut u8, usize)> {
+    let obj = vm.heap.objects.get(dv_oid as usize)?;
+    if obj.kind != ObjKind::DataView {
+        return None;
+    }
+    let dv = *vm.heap.data_views.get(obj.extra as usize)?;
+    let buf_obj = vm.heap.objects.get(dv.buffer_oid as usize)?;
+    let buf = vm.heap.array_buffers.get(buf_obj.extra as usize)?;
+    if buf.detached {
+        return None;
+    }
+    let buf_len = buf.data.len();
+    let byte_len = match dv.byte_length {
+        Some(bl) => {
+            if dv.byte_offset.checked_add(bl).is_none_or(|end| end > buf_len) {
+                return None;
+            }
+            bl
+        }
+        None => {
+            if dv.byte_offset > buf_len {
+                return None;
+            }
+            buf_len - dv.byte_offset
+        }
+    };
+    let ptr = unsafe { (buf.data.as_ptr() as *mut u8).add(dv.byte_offset) };
+    Some((ptr, byte_len))
+}
+
+/// Identifies a built-in `DataView.prototype.get*/set*` native function pointer for JIT lowering.
+/// Returns `Some((kind, is_set))`.
+pub fn classify_dataview_method(func: NativeFnPtr) -> Option<(TypedArrayKind, bool)> {
+    let addr = func as *const () as usize;
+    if addr == dv_get_int8 as *const () as usize {
+        Some((TypedArrayKind::Int8, false))
+    } else if addr == dv_get_uint8 as *const () as usize {
+        Some((TypedArrayKind::Uint8, false))
+    } else if addr == dv_get_int16 as *const () as usize {
+        Some((TypedArrayKind::Int16, false))
+    } else if addr == dv_get_uint16 as *const () as usize {
+        Some((TypedArrayKind::Uint16, false))
+    } else if addr == dv_get_int32 as *const () as usize {
+        Some((TypedArrayKind::Int32, false))
+    } else if addr == dv_get_uint32 as *const () as usize {
+        Some((TypedArrayKind::Uint32, false))
+    } else if addr == dv_get_float32 as *const () as usize {
+        Some((TypedArrayKind::Float32, false))
+    } else if addr == dv_get_float64 as *const () as usize {
+        Some((TypedArrayKind::Float64, false))
+    } else if addr == dv_set_int8 as *const () as usize {
+        Some((TypedArrayKind::Int8, true))
+    } else if addr == dv_set_uint8 as *const () as usize {
+        Some((TypedArrayKind::Uint8, true))
+    } else if addr == dv_set_int16 as *const () as usize {
+        Some((TypedArrayKind::Int16, true))
+    } else if addr == dv_set_uint16 as *const () as usize {
+        Some((TypedArrayKind::Uint16, true))
+    } else if addr == dv_set_int32 as *const () as usize {
+        Some((TypedArrayKind::Int32, true))
+    } else if addr == dv_set_uint32 as *const () as usize {
+        Some((TypedArrayKind::Uint32, true))
+    } else if addr == dv_set_float32 as *const () as usize {
+        Some((TypedArrayKind::Float32, true))
+    } else if addr == dv_set_float64 as *const () as usize {
+        Some((TypedArrayKind::Float64, true))
+    } else {
+        None
+    }
+}
+
 /// Returns `true` if `ta_oid`'s backing buffer is detached or resized past the view's bounds.
 #[inline]
 pub(crate) fn is_typed_array_out_of_bounds(vm: &Vm, ta_oid: u32) -> bool {
@@ -973,11 +1083,70 @@ fn key_to_canonical_numeric(vm: &mut Vm, key: Value) -> Result<Option<f64>, Valu
     Ok(canonical_numeric_index_string(&s))
 }
 
+#[inline]
 pub(crate) fn get_typed_array_elem(
     vm: &mut Vm,
     ta_oid: u32,
     key: Value,
 ) -> Result<Option<Value>, Value> {
+    if let Some(i) = key.as_int() {
+        if i < 0 {
+            return Ok(Some(Value::UNDEFINED));
+        }
+        let idx = i as usize;
+        let Some((ptr, len, kind)) = resolve_typed_array_raw(vm, ta_oid) else {
+            return Ok(Some(Value::UNDEFINED));
+        };
+        if idx >= len {
+            return Ok(Some(Value::UNDEFINED));
+        }
+        let val = unsafe {
+            match kind {
+                TypedArrayKind::Int8 => Value::from_int(*(ptr.add(idx) as *const i8) as i32),
+                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+                    Value::from_int(*ptr.add(idx) as i32)
+                }
+                TypedArrayKind::Int16 => {
+                    Value::from_int((ptr.add(idx * 2) as *const i16).read_unaligned() as i32)
+                }
+                TypedArrayKind::Uint16 => {
+                    Value::from_int((ptr.add(idx * 2) as *const u16).read_unaligned() as i32)
+                }
+                TypedArrayKind::Int32 => {
+                    Value::from_int((ptr.add(idx * 4) as *const i32).read_unaligned())
+                }
+                TypedArrayKind::Uint32 => {
+                    let v = (ptr.add(idx * 4) as *const u32).read_unaligned();
+                    if v <= i32::MAX as u32 {
+                        Value::from_int(v as i32)
+                    } else {
+                        Value::from_f64(v as f64)
+                    }
+                }
+                TypedArrayKind::Float16 => {
+                    let bits = (ptr.add(idx * 2) as *const u16).read_unaligned();
+                    Value::from_number(f16_to_f64(bits))
+                }
+                TypedArrayKind::Float32 => {
+                    let v = (ptr.add(idx * 4) as *const f32).read_unaligned();
+                    Value::from_number(v as f64)
+                }
+                TypedArrayKind::Float64 => {
+                    let v = (ptr.add(idx * 8) as *const f64).read_unaligned();
+                    Value::from_number(v)
+                }
+                TypedArrayKind::BigInt64 => {
+                    let v = (ptr.add(idx * 8) as *const i64).read_unaligned();
+                    Value::from_bigint_id(vm.heap.alloc_bigint(BigIntVal::from_i64(v)))
+                }
+                TypedArrayKind::BigUint64 => {
+                    let v = (ptr.add(idx * 8) as *const u64).read_unaligned();
+                    Value::from_bigint_id(vm.heap.alloc_bigint(BigIntVal::from_u64(v)))
+                }
+            }
+        };
+        return Ok(Some(val));
+    }
     let Some(idx_f64) = key_to_canonical_numeric(vm, key)? else {
         return Ok(None);
     };
@@ -990,12 +1159,90 @@ pub(crate) fn get_typed_array_elem(
     }
 }
 
+#[inline]
 pub(crate) fn set_typed_array_elem(
     vm: &mut Vm,
     ta_oid: u32,
     key: Value,
     val: Value,
 ) -> Result<bool, Value> {
+    if let Some(i) = key.as_int() {
+        if val.is_number() {
+            let kind = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize].kind;
+            if !kind.is_bigint() {
+                if i < 0 {
+                    return Ok(true);
+                }
+                let idx = i as usize;
+                let Some((ptr, len, kind)) = resolve_typed_array_raw(vm, ta_oid) else {
+                    return Ok(true);
+                };
+                if idx >= len {
+                    return Ok(true);
+                }
+                unsafe {
+                    if let Some(iv) = val.as_int() {
+                        match kind {
+                            TypedArrayKind::Int8 | TypedArrayKind::Uint8 => {
+                                *ptr.add(idx) = iv as u8;
+                            }
+                            TypedArrayKind::Uint8Clamped => {
+                                *ptr.add(idx) = iv.clamp(0, 255) as u8;
+                            }
+                            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
+                                (ptr.add(idx * 2) as *mut u16).write_unaligned(iv as u16);
+                            }
+                            TypedArrayKind::Int32 | TypedArrayKind::Uint32 => {
+                                (ptr.add(idx * 4) as *mut u32).write_unaligned(iv as u32);
+                            }
+                            TypedArrayKind::Float16 => {
+                                (ptr.add(idx * 2) as *mut u16)
+                                    .write_unaligned(f64_to_f16(iv as f64));
+                            }
+                            TypedArrayKind::Float32 => {
+                                (ptr.add(idx * 4) as *mut f32).write_unaligned(iv as f32);
+                            }
+                            TypedArrayKind::Float64 => {
+                                (ptr.add(idx * 8) as *mut f64).write_unaligned(iv as f64);
+                            }
+                            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
+                        }
+                    } else {
+                        let f = val.as_number().unwrap();
+                        match kind {
+                            TypedArrayKind::Int8 | TypedArrayKind::Uint8 => {
+                                *ptr.add(idx) = to_u32_wrapping(f) as u8;
+                            }
+                            TypedArrayKind::Uint8Clamped => {
+                                *ptr.add(idx) = to_uint8_clamped(f);
+                            }
+                            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
+                                (ptr.add(idx * 2) as *mut u16)
+                                    .write_unaligned(to_u32_wrapping(f) as u16);
+                            }
+                            TypedArrayKind::Int32 | TypedArrayKind::Uint32 => {
+                                (ptr.add(idx * 4) as *mut u32)
+                                    .write_unaligned(to_u32_wrapping(f));
+                            }
+                            TypedArrayKind::Float16 => {
+                                (ptr.add(idx * 2) as *mut u16).write_unaligned(f64_to_f16(f));
+                            }
+                            TypedArrayKind::Float32 => {
+                                let v = if f.is_nan() { f32::NAN } else { f as f32 };
+                                (ptr.add(idx * 4) as *mut f32).write_unaligned(v);
+                            }
+                            TypedArrayKind::Float64 => {
+                                let v = if f.is_nan() { f64::NAN } else { f };
+                                (ptr.add(idx * 8) as *mut f64).write_unaligned(v);
+                            }
+                            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+        }
+    }
     let Some(idx_f64) = key_to_canonical_numeric(vm, key)? else {
         return Ok(false);
     };
