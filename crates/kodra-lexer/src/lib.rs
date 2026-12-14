@@ -130,6 +130,7 @@ pub struct Token {
     pub line_before: bool,
     pub escaped: bool,
     pub legacy_octal: bool,
+    pub has_lone_surrogate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -319,11 +320,13 @@ impl<'a> Lexer<'a> {
                 line_before,
                 escaped: false,
                 legacy_octal: false,
+                has_lone_surrogate: false,
             });
         };
 
         let mut escaped = false;
         let mut legacy_octal = false;
+        let mut has_lone_surrogate = false;
 
         let kind = match b {
             b'(' => { self.pos += 1; TokenKind::LParen }
@@ -500,9 +503,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'"' | b'\'' => {
-                let (k, esc, oct) = self.lex_string(b)?;
+                let (k, esc, oct, lone) = self.lex_string(b)?;
                 escaped = esc;
                 legacy_octal = oct;
+                has_lone_surrogate = lone;
                 k
             }
             b'`' => {
@@ -556,6 +560,7 @@ impl<'a> Lexer<'a> {
             line_before,
             escaped,
             legacy_octal,
+            has_lone_surrogate,
         })
     }
 
@@ -569,6 +574,7 @@ impl<'a> Lexer<'a> {
             line_before: false,
             escaped: false,
             legacy_octal,
+            has_lone_surrogate: false,
         })
     }
 
@@ -695,6 +701,7 @@ impl<'a> Lexer<'a> {
             line_before: false,
             escaped: false,
             legacy_octal: false,
+            has_lone_surrogate: false,
         })
     }
 
@@ -744,7 +751,8 @@ impl<'a> Lexer<'a> {
                         }
                         raw.push('\n');
                     } else {
-                        self.read_escape(&mut out, start, &mut legacy_octal)?;
+                        let mut lone = false;
+                        self.read_escape(&mut out, start, &mut legacy_octal, &mut lone)?;
                         raw.push_str(&self.src[esc_start..self.pos]);
                     }
                 }
@@ -770,7 +778,7 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn lex_string(&mut self, quote: u8) -> Result<(TokenKind, bool, bool), LexError> {
+    fn lex_string(&mut self, quote: u8) -> Result<(TokenKind, bool, bool, bool), LexError> {
         let start = self.pos as u32;
         self.pos += 1; // skip opening quote
         let content_start = self.pos;
@@ -780,7 +788,7 @@ impl<'a> Lexer<'a> {
             if b == quote {
                 let s: Box<str> = self.src[content_start..self.pos].into();
                 self.pos += 1;
-                return Ok((TokenKind::Str(s), false, false));
+                return Ok((TokenKind::Str(s), false, false, false));
             }
             if b == b'\\' {
                 break;
@@ -796,15 +804,21 @@ impl<'a> Lexer<'a> {
         // Slow path: string contains escape sequences.
         let mut out = String::from(&self.src[content_start..self.pos]);
         let mut legacy_octal = false;
+        let mut has_lone_surrogate = false;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == quote {
                 self.pos += 1;
-                return Ok((TokenKind::Str(out.into_boxed_str()), true, legacy_octal));
+                return Ok((
+                    TokenKind::Str(out.into_boxed_str()),
+                    true,
+                    legacy_octal,
+                    has_lone_surrogate,
+                ));
             }
             if b == b'\\' {
                 self.pos += 1;
-                self.read_escape(&mut out, start, &mut legacy_octal)?;
+                self.read_escape(&mut out, start, &mut legacy_octal, &mut has_lone_surrogate)?;
             } else if b == b'\n' || b == b'\r' {
                 return Err(LexError {
                     message: "Unterminated string literal".into(),
@@ -827,6 +841,7 @@ impl<'a> Lexer<'a> {
         out: &mut String,
         start: u32,
         legacy_octal: &mut bool,
+        has_lone_surrogate: &mut bool,
     ) -> Result<(), LexError> {
         let Some(e) = self.peek() else {
             return Err(LexError {
@@ -945,6 +960,9 @@ impl<'a> Lexer<'a> {
                             span: Span::new(start, self.pos as u32),
                         });
                     }
+                    if (0xD800..=0xDFFF).contains(&code) {
+                        *has_lone_surrogate = true;
+                    }
                     out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 } else {
                     let code = self.read_hex_digits(4, start)?;
@@ -962,6 +980,9 @@ impl<'a> Lexer<'a> {
                             }
                         }
                         self.pos = saved;
+                    }
+                    if (0xD800..=0xDFFF).contains(&code) {
+                        *has_lone_surrogate = true;
                     }
                     out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 }
