@@ -1,10 +1,12 @@
 pub mod builtins;
+pub mod gc;
 pub mod heap;
 pub mod json;
 pub mod shape;
 pub mod value;
 pub mod vm;
 
+pub use gc::{GcStats, INITIAL_GC_THRESHOLD};
 pub use heap::{
     ArrayHeader, Heap, JsObject, ObjKind, FLAG_GC_FREE, FLAG_GC_MARK, FLAG_IS_PROTO, INLINE_SLOTS,
 };
