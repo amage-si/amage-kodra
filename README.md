@@ -8,13 +8,13 @@
 
 `amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript/TypeScript engine engineered for native execution, AI coding-agent workflows, and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
 
-**Status:** **v0.4.2** — reaches **1.27× geomean faster than V8 (Node v24)** across **20 real-world JS/TS benchmarks** on desktop (**12/20 wins vs V8, 6/20 wins vs Bun at 0.83×**) and **1.12× geomean on real AMD EPYC Ubuntu 24.04 VPS** (Real-World 07..20 at **0.95×**), **15.7×–18.4× faster native TypeScript cold startup than Node** (**2.1×–6.6× faster than Bun**), passes **227/227** workspace tests (`0.53s`, 0 compiler warnings), and passes **34,210 / 38,909 (`87.92%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
+**Status:** **v0.4.3** — reaches **1.70× geomean faster than V8 (Node v24)** and **1.14× faster than Bun (JSC 1.4.4)** across **20 real-world JS/TS benchmarks** on desktop (**15/20 wins vs V8, 13/20 wins vs Bun**) and **1.59× geomean faster than V8 (17/20 wins, 1.48× Real-World) / 1.08× faster than Bun (10/20 wins)** on real AMD EPYC Ubuntu 24.04 VPS, **15.5×–19.7× faster native TypeScript cold startup than Node** (**2.4×–7.5× faster than Bun**), passes **243/243** workspace tests (`0.59s`, 0 compiler warnings), and passes **34,211 / 38,909 (`87.93%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
 
 ---
 
 ## Architecture
 
-11-crate Rust workspace (~130k LOC) with zero circular dependencies:
+11-crate Rust workspace (~140k LOC) with zero circular dependencies:
 
 | Crate | Role |
 |---|---|
@@ -44,38 +44,38 @@ Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `no
 
 Full desktop + real VPS (`amage-ci`, 32 vCPU AMD EPYC, Ubuntu 24.04 Native) report in [`benchmarks/RESULTS_V04.md`](benchmarks/RESULTS_V04.md).
 
-- **Desktop (Intel Core Ultra 9 290HX Plus · Arch WSL2, idle `loadavg 0.20`):** **12/20 wins, `1.27×` overall geomean vs V8** (**6/6 core wins at `2.73×` vs V8 / `1.34×` vs Bun**; Real-World 07..20 `0.91×`; **6/20 wins vs Bun at `0.83×`**), **20/20 Parity OK**.
-- **Real VPS (`amage-ci` · AMD EPYC · Ubuntu 24.04 Native, `loadavg 4.60`):** **10/20 wins + 1 tie, `1.12×` overall geomean vs V8** (Core 01..06 `1.65×`, Real-World 07..20 **`0.95×`**; **`0.77×` vs Bun**), **20/20 Parity OK**.
+- **Real VPS (`amage-ci` · AMD EPYC · Ubuntu 24.04 Native, `loadavg 5.04`):** **17/20 wins vs V8 (`1.59×` overall geomean, Core `6/6` at `1.89×`, Real-World `11/14` at `1.48×`)** and **10/20 wins vs Bun (`1.08×` overall geomean, Core `5/6` at `1.37×`, Real-World `0.98×`)**, **20/20 Parity OK**.
+- **Desktop (Intel Core Ultra 9 290HX Plus · Arch WSL2, idle `loadavg 0.27`):** **15/20 wins vs V8 (`1.70×` overall geomean, Core `3.02×`, Real-World `10/14` at `1.33×`)** and **13/20 wins vs Bun (`1.14×` overall geomean, Core `5/6` at `1.53×`, Real-World `8/14` at `1.00×`)**, **20/20 Parity OK**.
 
-| Benchmark | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | Desktop Kodra JIT | Desktop V8/Kodra | Parity |
-|---|---:|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` (50M i32 loop) | 31.55 ms | 26.85 ms | **13.21 ms** | **2.39×** | **3.78 ms** | **54.91×** | OK |
-| `02_fib_recursive` (`fib(36)`) | 215.05 ms | 148.04 ms | **127.81 ms** | **1.68×** | **39.19 ms** | **1.92×** | OK |
-| `03_sieve_primes` (primes 200k) | 10.05 ms | 8.50 ms | 10.43 ms | 0.96× | **2.83 ms** | **1.60×** | OK |
-| `04_resumo_cobranca` (20k × 25) | 9.44 ms | 2.24 ms | **3.91 ms** | **2.41×** | **1.37 ms** | **2.15×** | OK |
-| `05_convex_json_pipeline` | 18.77 ms | 12.24 ms | **12.70 ms** | **1.48×** | **5.07 ms** | **1.09×** | OK |
-| `06_shapes_polymorphic` | 9.50 ms | 15.66 ms | **6.53 ms** | **1.45×** | **2.42 ms** | **1.06×** | OK |
-| `07_json_large_payload` (1.4 MB) | 73.52 ms | 53.80 ms | **54.33 ms** | **1.35×** | **19.44 ms** | **1.24×** | OK |
-| `08_regexp_log_parser` (18k logs) | 23.98 ms | 16.53 ms | 32.32 ms | 0.74× | 9.52 ms | 0.64× | OK |
-| `09_typed_array_binary` (CRC32+f64) | 7.32 ms | 7.05 ms | 19.71 ms | 0.37× | 8.01 ms | 0.39× | OK |
-| `10_async_promise_pipeline` | 4.25 ms | 3.00 ms | **3.51 ms** | **1.21×** | **1.10 ms** | **1.71×** | OK |
-| `11_closures_higher_order` | 17.54 ms | 10.67 ms | 19.52 ms | 0.90× | 5.70 ms | 0.98× | OK |
-| `12_map_set_index_join` (50k×10k) | 45.31 ms | 47.33 ms | **37.71 ms** | **1.20×** | **13.03 ms** | **1.14×** | OK |
-| `13_string_template_builder` | 142.65 ms | 115.54 ms | 152.06 ms | 0.94× | **40.94 ms** | **1.14×** | OK |
-| `14_tree_ast_eval` (GC + AST) | 39.55 ms | 24.57 ms | 65.26 ms | 0.61× | 18.76 ms | 0.65× | OK |
-| `15_array_sort_objects` (30k × 4) | 52.27 ms | 45.60 ms | 69.07 ms | 0.76× | 28.15 ms | 0.74× | OK |
-| `16_bigint_crypto_math` (256-bit) | 33.01 ms | 10.65 ms | **16.45 ms** | **2.01×** | **5.97 ms** | **1.40×** | OK |
-| `17_proxy_reactive_state` | 34.28 ms | 12.70 ms | **14.92 ms** | **2.30×** | **4.10 ms** | **2.11×** | OK |
-| `18_date_billing_schedule` | 36.11 ms | 16.09 ms | 36.22 ms | 1.00× | 10.20 ms | 0.99× | OK |
-| `19_generator_stream_etl` (60k) | 16.35 ms | 13.91 ms | 21.28 ms | 0.77× | 7.52 ms | 0.59× | OK |
-| `20_typescript_real_service.ts` | 12.49 ms | 10.69 ms | 18.48 ms | 0.68× | 7.25 ms | 0.47× | OK |
+| Benchmark | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | VPS Bun/Kodra | Desktop Kodra JIT | Desktop V8/Kodra | Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `01_sum_loop` (50M i32 loop) | 30.44 ms | 25.69 ms | **13.47 ms** | **2.26×** | **1.91×** | **3.71 ms** | **56.02×** | OK |
+| `02_fib_recursive` (`fib(36)`) | 230.73 ms | 158.80 ms | **133.71 ms** | **1.73×** | **1.19×** | **40.05 ms** | **1.87×** | OK |
+| `03_sieve_primes` (primes 200k) | 12.74 ms | 10.21 ms | **9.33 ms** | **1.37×** | **1.09×** | **2.66 ms** | **1.75×** | OK |
+| `04_resumo_cobranca` (20k × 25) | 10.86 ms | 2.41 ms | **2.64 ms** | **4.11×** | 0.91× | **1.08 ms** | **2.56×** | OK |
+| `05_convex_json_pipeline` | 17.09 ms | 12.63 ms | **8.88 ms** | **1.92×** | **1.42×** | **3.07 ms** | **1.70×** | OK |
+| `06_shapes_polymorphic` | 9.65 ms | 18.43 ms | **8.80 ms** | **1.10×** | **2.09×** | 2.72 ms | 0.95× | OK |
+| `07_json_large_payload` (1.4 MB) | 73.23 ms | 59.34 ms | **39.87 ms** | **1.84×** | **1.49×** | **13.87 ms** | **1.67×** | OK |
+| `08_regexp_log_parser` (18k logs) | 22.69 ms | 19.75 ms | 28.43 ms | 0.80× | 0.69× | 7.66 ms | 0.82× | OK |
+| `09_typed_array_binary` (CRC32+f64) | 8.63 ms | 8.61 ms | **6.11 ms** | **1.41×** | **1.41×** | **2.62 ms** | **1.16×** | OK |
+| `10_async_promise_pipeline` | 4.67 ms | 3.02 ms | **3.49 ms** | **1.34×** | 0.87× | **1.01 ms** | **1.74×** | OK |
+| `11_closures_higher_order` | 21.33 ms | 11.91 ms | **14.08 ms** | **1.51×** | 0.85× | **4.93 ms** | **1.06×** | OK |
+| `12_map_set_index_join` (50k×10k) | 52.31 ms | 48.45 ms | **50.04 ms** | **1.05×** | 0.97× | **14.20 ms** | **1.07×** | OK |
+| `13_string_template_builder` | 166.08 ms | 154.47 ms | 175.27 ms | 0.95× | 0.88× | **39.75 ms** | **1.22×** | OK |
+| `14_tree_ast_eval` (GC + AST) | 64.09 ms | 30.82 ms | **26.98 ms** | **2.38×** | **1.14×** | **7.67 ms** | **1.57×** | OK |
+| `15_array_sort_objects` (30k × 4) | 87.99 ms | 54.33 ms | **61.84 ms** | **1.42×** | 0.88× | 26.89 ms | 0.77× | OK |
+| `16_bigint_crypto_math` (256-bit) | 39.50 ms | 12.77 ms | **14.04 ms** | **2.81×** | 0.91× | **3.82 ms** | **2.37×** | OK |
+| `17_proxy_reactive_state` | 42.10 ms | 16.24 ms | **21.16 ms** | **1.99×** | 0.77× | **3.26 ms** | **2.56×** | OK |
+| `18_date_billing_schedule` | 38.81 ms | 18.01 ms | **12.72 ms** | **3.05×** | **1.42×** | **3.75 ms** | **2.77×** | OK |
+| `19_generator_stream_etl` (60k) | 19.16 ms | 15.22 ms | 20.02 ms | 0.96× | 0.76× | 6.60 ms | 0.75× | OK |
+| `20_typescript_real_service.ts` | 12.40 ms | 12.51 ms | **11.70 ms** | **1.06×** | **1.07×** | 3.75 ms | 0.90× | OK |
 
 ### Cold Process Startup (median of 15 runs)
 
-| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | Desktop Kodra JIT | Desktop V8/Kodra |
-|---|---:|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 48.11 ms | 15.97 ms | **8.32 ms** | **5.78×** | **2.26 ms** | **8.47×** |
-| `run small.ts` (Native TS) | 110.58 ms | 15.06 ms | **7.05 ms** | **15.69×** | **2.26 ms** | **18.35×** |
+| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | VPS Bun/Kodra | Desktop Kodra JIT | Desktop V8/Kodra |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `eval "1+1"` (JS) | 50.06 ms | 17.38 ms | **8.39 ms** | **5.97×** | **2.07×** | **2.05 ms** | **9.29×** |
+| `run small.ts` (Native TS) | 125.56 ms | 19.29 ms | **8.09 ms** | **15.52×** | **2.38×** | **2.10 ms** | **19.70×** |
 
 ### Arena Mark-Sweep GC Stress Benchmarks (`kodra-vm::gc_stress`)
 
@@ -100,11 +100,11 @@ Full desktop + real VPS (`amage-ci`, 32 vCPU AMD EPYC, Ubuntu 24.04 Native) repo
 
 Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,909` tests total, **`0` skipped**, JIT enabled, `timeout=1500ms`):
 
-- **Overall (31 suites): `34,210 / 38,909` (`87.92%`)** — **`0` crashes, `0` panics**
-  - **Original 18 Core Suites:** **`30,404 / 34,362` (`88.48%`)** in **3.13s** (`10,981 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → `88.47%` (v0.3) → **`88.48%`** (v0.4); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
-  - **13 New v0.3 Pillar Suites:** **`3,806 / 4,547` (`83.70%`)** in **0.54s** (`8,453 tests/s`), `0` timeouts, `0` panics, `0` crashes
+- **Overall (31 suites): `34,211 / 38,909` (`87.93%`)** — **`0` crashes, `0` panics**
+  - **Original 18 Core Suites:** **`30,405 / 34,362` (`88.48%`)** in **2.83s** (`12,160 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → `88.47%` (v0.3) → **`88.48%`** (v0.4.3); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
+  - **13 New v0.3 Pillar Suites:** **`3,806 / 4,547` (`83.70%`)** in **0.74s** (`6,127 tests/s`), `0` timeouts, `0` panics, `0` crashes
 
-### Original 18 Core Suites (`30,404 / 34,362` = `88.48%`)
+### Original 18 Core Suites (`30,405 / 34,362` = `88.48%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -123,7 +123,7 @@ Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,
 | `built-ins/Boolean` | 51 | 44 | 7 | **86.27%** |
 | `language/types` | 113 | 96 | 17 | **84.96%** |
 | `built-ins/Error` | 93 | 78 | 15 | **83.87%** |
-| `built-ins/JSON` | 166 | 127 | 39 | **76.51%** |
+| `built-ins/JSON` | 166 | 128 | 38 | **77.11%** |
 | `built-ins/Function` | 509 | 342 | 167 | **67.19%** |
 | `built-ins/RegExp` | 1,883 | 1,118 | 764 | **59.37%** |
 
