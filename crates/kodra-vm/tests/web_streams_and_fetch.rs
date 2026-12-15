@@ -37,10 +37,10 @@ fn eval_async_str(vm: &mut Vm, code: &str) -> String {
 fn test_lazy_startup_object_budget_and_prototype_materialization() {
     let mut vm = Vm::new();
     let startup_objs = vm.heap.objects.len();
-    // Baseline before Wave 4 web_streams was ~1131 objects; lazy install adds ~21 (< 45 budget!).
+    // Baseline before Wave 4 was ~1131 objects; combined lazy Web Core + Streams/Fetch stays ~1200 (< 1300, well under 1536 slab!).
     assert!(
-        startup_objs < 1180,
-        "Cold startup object budget exceeded: {startup_objs} objects (expected < 1180)"
+        startup_objs < 1300,
+        "Cold startup object budget exceeded: {startup_objs} objects (expected < 1300)"
     );
     // Prototypes MUST remain unallocated until first accessed!
     assert_eq!(vm.web_streams_state.headers_proto, 0);

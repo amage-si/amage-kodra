@@ -1429,6 +1429,7 @@ impl Vm {
         }
         self.fuel_remaining = cfg.max_fuel.unwrap_or(u64::MAX);
         self.sandbox.fuel_limit = cfg.max_fuel.unwrap_or(0);
+        crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps);
         self.sandbox.config = cfg;
         self.sandbox.reset_invocation();
     }
@@ -1644,7 +1645,9 @@ impl Vm {
                 ));
             }
         }
-        // POST-MERGE HOOK (Onda4-2): if self.heap.max_heap_bytes != 0 { self.heap.sync_dynamic_collection_bytes(); }
+        if self.heap.max_heap_bytes != 0 {
+            self.heap.sync_dynamic_collection_bytes();
+        }
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
         }
@@ -1673,6 +1676,9 @@ impl Vm {
                 ));
             }
             self.fuel_remaining -= 1;
+        }
+        if self.heap.max_heap_bytes != 0 {
+            self.heap.sync_dynamic_collection_bytes();
         }
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
@@ -1710,7 +1716,11 @@ impl Vm {
     /// Fast inline guard after any `ObjKind::NativeFn` call (zero overhead when unrestricted).
     #[inline(always)]
     fn post_native_sandbox_check(&mut self, res: Result<Value, Value>) -> Result<Value, Value> {
-        if self.interrupt_word_fast() != 0 || self.sandbox.termination.is_some() {
+        if self.interrupt_word_fast() != 0
+            || self.sandbox.termination.is_some()
+            || self.heap.max_regexp_steps != 0
+            || self.heap.max_heap_bytes != 0
+        {
             return self.post_native_sandbox_check_cold(res);
         }
         res
@@ -1722,20 +1732,33 @@ impl Vm {
         &mut self,
         res: Result<Value, Value>,
     ) -> Result<Value, Value> {
-        // POST-MERGE HOOK (Onda4-2):
-        // if self.heap.max_regexp_steps != 0 {
-        //     if let Some(limit) = crate::regexp::take_regexp_step_limit_exceeded() {
-        //         return Err(self.trigger_termination(crate::sandbox::TerminationReason::RegExpStepLimit { limit }));
-        //     }
-        // }
-        // if self.heap.max_heap_bytes != 0 && crate::json::take_json_oom_exceeded().is_some() {
-        //     self.heap.oom_triggered = true;
-        // }
+        if self.heap.max_regexp_steps != 0 {
+            if let Err(err) = crate::regexp::check_regexp_step_limit(self) {
+                return Err(err);
+            }
+        }
+        if self.heap.max_heap_bytes != 0 {
+            if let Some((used_bytes, limit_bytes)) = crate::json::take_json_oom_exceeded() {
+                return Err(self.trigger_termination(
+                    crate::sandbox::TerminationReason::OutOfMemory {
+                        used_bytes,
+                        limit_bytes,
+                    },
+                ));
+            }
+            self.heap.sync_dynamic_collection_bytes();
+        }
         if self.is_sandbox_terminated() {
             return Err(self.termination_error_value());
         }
         if self.heap.max_heap_bytes != 0 && self.heap.oom_triggered {
-            if let Err(oom_err) = self.check_oom_with_rescue() {
+            let root_val = match res {
+                Ok(v) | Err(v) => v,
+            };
+            self.temp_roots.push(root_val);
+            let rescue = self.check_oom_with_rescue();
+            self.temp_roots.pop();
+            if let Err(oom_err) = rescue {
                 return Err(oom_err);
             }
         }
@@ -1947,7 +1970,14 @@ impl Vm {
                 }
             }
         }
-        // POST-MERGE HOOK (Onda4-2): RAII guard for `crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps)`
+        struct RegexpLimitGuard(u64);
+        impl Drop for RegexpLimitGuard {
+            fn drop(&mut self) {
+                crate::regexp::set_active_regexp_step_limit(self.0);
+            }
+        }
+        let _regexp_limit_guard =
+            RegexpLimitGuard(crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps));
         let script_closure = self.heap.alloc_closure(base_chunk as u32, Vec::new());
         let this_val = Value::from_obj_id(self.global_obj);
         let res = self.call_closure(script_closure, this_val, &[]);
@@ -12026,7 +12056,7 @@ pub mod jit_helpers {
                     vm.native_depth += 1;
                     let out = func(vm, this_v, args);
                     vm.native_depth -= 1;
-                    out
+                    vm.post_native_sandbox_check(out)
                 }
                 _ => vm.call_value(callee_v, this_v, args),
             };
