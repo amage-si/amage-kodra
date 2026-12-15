@@ -133,6 +133,17 @@ impl JsStr {
         unsafe { self.0.bytes[23] == JS_STR_HEAP_TAG }
     }
 
+    /// Heap backing buffer size in bytes (`0` for 0..=24B inline strings).
+    #[inline(always)]
+    pub fn heap_bytes(&self) -> usize {
+        if self.is_heap() {
+            // SAFETY: `is_heap()` guarantees the `heap` union variant is active.
+            unsafe { self.0.heap.cap as usize }
+        } else {
+            0
+        }
+    }
+
     #[inline(always)]
     pub fn len(&self) -> usize {
         unsafe {
@@ -1102,8 +1113,22 @@ pub struct Heap {
     pub free_bound_fns: Vec<u32>,
     pub free_native_fns: Vec<u32>,
 
-    // GC allocation & collection telemetry
+    // GC allocation & collection telemetry (hot cache line shared with `max_heap_bytes`!)
     pub alloc_since_gc: usize,
+    // Wave 4 sandbox memory & anti-DoS limits (`0` = unlimited -> zero hot-path overhead)
+    pub max_heap_bytes: usize,
+    pub max_string_bytes: usize,
+    pub max_regexp_steps: u64,
+    pub max_bigint_bits: usize,
+    pub allocated_bytes: usize,
+    pub peak_allocated_bytes: usize,
+    pub oom_triggered: bool,
+    /// Bytes charged since last GC cycle (used for proactive GC watermark under `max_heap_bytes`).
+    pub(crate) bytes_since_gc: usize,
+    /// Byte budget before triggering proactive GC when `max_heap_bytes != 0`.
+    pub(crate) gc_byte_budget: usize,
+    /// Last observed backing bytes of dynamic collections (`maps`, `sets`, `weak_maps`, `weak_sets`, `accessors`).
+    pub(crate) tracked_collection_bytes: usize,
     pub total_gc_runs: usize,
     pub total_freed_objects: usize,
     pub total_freed_strings: usize,
@@ -1118,15 +1143,6 @@ pub struct Heap {
     pub(crate) str_pool_demand_mask: u8,
     /// Reusable mark-sweep scratch buffers (empty on `Heap::new()` -> zero cold startup cost).
     pub(crate) gc_scratch: crate::gc::GcScratch,
-
-    // Wave 4 sandbox memory & anti-DoS limits (`0` = unlimited -> zero hot-path overhead)
-    pub max_heap_bytes: usize,
-    pub max_string_bytes: usize,
-    pub max_regexp_steps: u64,
-    pub max_bigint_bits: usize,
-    pub allocated_bytes: usize,
-    pub peak_allocated_bytes: usize,
-    pub oom_triggered: bool,
 }
 
 impl Default for Heap {
@@ -1265,13 +1281,6 @@ impl Heap {
             free_bound_fns: Vec::new(),
             free_native_fns: Vec::new(),
             alloc_since_gc: 0,
-            total_gc_runs: 0,
-            total_freed_objects: 0,
-            total_freed_strings: 0,
-            str_l1: [[0u64; 2]; 256],
-            str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            str_pool_demand_mask: 0,
-            gc_scratch: crate::gc::GcScratch::default(),
             max_heap_bytes: 0,
             max_string_bytes: 0,
             max_regexp_steps: 0,
@@ -1279,6 +1288,16 @@ impl Heap {
             allocated_bytes: 0,
             peak_allocated_bytes: 0,
             oom_triggered: false,
+            bytes_since_gc: 0,
+            gc_byte_budget: 0,
+            tracked_collection_bytes: 0,
+            total_gc_runs: 0,
+            total_freed_objects: 0,
+            total_freed_strings: 0,
+            str_l1: [[0u64; 2]; 256],
+            str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            str_pool_demand_mask: 0,
+            gc_scratch: crate::gc::GcScratch::default(),
         };
         // String 0 is always empty string ""
         heap.strings.push(JsStr::EMPTY);
@@ -1301,13 +1320,35 @@ impl Heap {
     #[inline(always)]
     pub fn charge_bytes(&mut self, bytes: usize) {
         if self.max_heap_bytes != 0 {
-            let next = self.allocated_bytes.saturating_add(bytes);
-            self.allocated_bytes = next;
-            if next > self.peak_allocated_bytes {
-                self.peak_allocated_bytes = next;
-            }
-            if next > self.max_heap_bytes {
+            self.charge_bytes_cold(bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn charge_bytes_cold(&mut self, bytes: usize) {
+        let next = self.allocated_bytes.saturating_add(bytes);
+        self.allocated_bytes = next;
+        if next > self.peak_allocated_bytes {
+            self.peak_allocated_bytes = next;
+        }
+        self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+        let limit = self.max_heap_bytes;
+        if next > limit {
+            if !self.oom_triggered {
                 self.oom_triggered = true;
+                if self.alloc_since_gc < (usize::MAX / 2) {
+                    self.alloc_since_gc = usize::MAX / 2;
+                }
+            }
+        } else {
+            let budget = if self.gc_byte_budget != 0 {
+                self.gc_byte_budget
+            } else {
+                (limit / 4).max(65_536)
+            };
+            if self.bytes_since_gc >= budget && self.alloc_since_gc < (usize::MAX / 2) {
+                self.alloc_since_gc = usize::MAX / 2;
             }
         }
     }
@@ -1318,6 +1359,61 @@ impl Heap {
         if self.max_heap_bytes != 0 {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
         }
+    }
+
+    /// Current backing bytes of dynamic collections (`maps`, `sets`, `weak_maps`, `weak_sets`, `accessors`).
+    pub fn live_collection_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for m in &self.maps {
+            total = total
+                .saturating_add(
+                    m.entries
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Value, Value)>()),
+                )
+                .saturating_add(m.index.capacity().saturating_mul(16));
+        }
+        for s in &self.sets {
+            total = total
+                .saturating_add(
+                    s.items
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                )
+                .saturating_add(s.index.capacity().saturating_mul(16));
+        }
+        for wm in &self.weak_maps {
+            total = total.saturating_add(wm.entries.capacity().saturating_mul(24));
+        }
+        for ws in &self.weak_sets {
+            total = total.saturating_add(ws.items.capacity().saturating_mul(16));
+        }
+        total = total.saturating_add(self.accessors.capacity().saturating_mul(32));
+        total
+    }
+
+    /// Reconcile dynamic collection growth (`Map.set`, `Set.add`, `WeakMap.set`, `WeakSet.add`)
+    /// into `allocated_bytes` when a sandbox memory limit is active. Returns `true` if OOM triggered.
+    #[inline(always)]
+    pub fn sync_dynamic_collection_bytes(&mut self) -> bool {
+        if self.max_heap_bytes == 0 {
+            return false;
+        }
+        self.sync_dynamic_collection_bytes_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_dynamic_collection_bytes_cold(&mut self) -> bool {
+        let cur = self.live_collection_bytes();
+        let prev = self.tracked_collection_bytes;
+        self.tracked_collection_bytes = cur;
+        if cur > prev {
+            self.charge_bytes_cold(cur - prev);
+        } else if prev > cur {
+            self.release_bytes(prev - cur);
+        }
+        self.oom_triggered
     }
 
     #[cold]
@@ -1345,6 +1441,9 @@ impl Heap {
     #[inline(always)]
     fn alloc_string_slot(&mut self, js: JsStr) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsStr>() + js.heap_bytes());
+        }
         if let Some(id) = self.free_strings.pop() {
             // SAFETY: every id pushed to `free_strings` came from `0..self.strings.len()`.
             unsafe {
@@ -1435,6 +1534,9 @@ impl Heap {
             (slot_js, key_js)
         };
         let id = self.alloc_string_slot(slot_js);
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + key_js.heap_bytes());
+        }
         self.str_intern.insert(key_js, id);
         self.insert_str_l1(l1_slot, l1_tag, id);
         id
@@ -1461,6 +1563,9 @@ impl Heap {
             (slot_js, key_js)
         };
         let id = self.alloc_string_slot(slot_js);
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + key_js.heap_bytes());
+        }
         self.str_intern.insert(key_js, id);
         self.insert_str_l1(l1_slot, l1_tag, id);
         id
@@ -1574,6 +1679,9 @@ impl Heap {
     #[inline(always)]
     pub fn alloc_obj(&mut self, shape: ShapeId, kind: ObjKind, extra: u32) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsObject>());
+        }
         let obj = JsObject::new(shape, kind, extra);
         if let Some(id) = self.free_objects.pop() {
             // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
@@ -1601,6 +1709,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_overflow(&mut self, mut ov: Vec<Value>) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + ov.capacity().saturating_mul(std::mem::size_of::<Value>()));
+        }
         if let Some(ov_id) = self.free_overflow.pop() {
             let idx = ov_id as usize;
             if ov.is_empty() && ov.capacity() == 0 {
@@ -1634,6 +1745,9 @@ impl Heap {
     /// Allocate an overflow property slot vector from a slice, reusing pooled `Vec` capacity with ZERO `malloc`!
     #[inline]
     pub fn alloc_overflow_from_slice(&mut self, elems: &[Value]) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + elems.len().saturating_mul(std::mem::size_of::<Value>()));
+        }
         if let Some(ov_id) = self.free_overflow.pop() {
             let idx = ov_id as usize;
             let slot = &mut self.overflow_slots[idx];
@@ -1659,6 +1773,9 @@ impl Heap {
 
     #[inline]
     fn alloc_overflow_with_cap(&mut self, cap: usize) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
+        }
         if let Some(ov_id) = self.free_overflow.pop() {
             let idx = ov_id as usize;
             let slot = &mut self.overflow_slots[idx];
@@ -1688,6 +1805,9 @@ impl Heap {
     #[inline(always)]
     pub fn alloc_literal_obj(&mut self, shape: ShapeId, vals: &[Value]) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsObject>());
+        }
         let len = vals.len();
         if len <= INLINE_SLOTS {
             return self.alloc_literal_obj_inline(shape, vals);
@@ -1796,6 +1916,9 @@ impl Heap {
     #[inline(always)]
     pub fn alloc_literal_obj_2(&mut self, shape: ShapeId, v0: Value, v1: Value) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsObject>());
+        }
         let obj = JsObject {
             shape,
             kind: ObjKind::Plain,
@@ -1841,6 +1964,9 @@ impl Heap {
         v3: Value,
     ) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsObject>());
+        }
         let obj = JsObject {
             shape,
             kind: ObjKind::Plain,
@@ -1870,11 +1996,20 @@ impl Heap {
 
     #[inline]
     pub fn sync_overflow_header(&mut self, ov_id: usize) {
+        let old_len = self.overflow_headers[ov_id].len;
         let ov = &mut self.overflow_slots[ov_id];
+        let new_len = ov.len();
         self.overflow_headers[ov_id] = ArrayHeader {
             ptr: ov.as_mut_ptr(),
-            len: ov.len(),
+            len: new_len,
         };
+        if self.max_heap_bytes != 0 && new_len != old_len {
+            if new_len > old_len {
+                self.charge_bytes_cold((new_len - old_len).saturating_mul(std::mem::size_of::<Value>()));
+            } else {
+                self.release_bytes((old_len - new_len).saturating_mul(std::mem::size_of::<Value>()));
+            }
+        }
     }
 
     #[inline]
@@ -1892,6 +2027,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_array(&mut self, mut elems: Vec<Value>) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + elems.capacity().saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
@@ -1937,6 +2075,9 @@ impl Heap {
     /// reusing pooled `Vec` buffers in `free_arrays` with ZERO `malloc`!
     #[inline]
     pub fn alloc_array_with_shape_from_slice(&mut self, shape: ShapeId, elems: &[Value]) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + elems.len().saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
@@ -1967,6 +2108,9 @@ impl Heap {
     /// Allocate a dense array of `len` copies of `fill`, reusing pooled `Vec` buffers in `free_arrays`.
     #[inline]
     pub fn alloc_array_with_len(&mut self, len: usize, fill: Value) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + len.saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
@@ -1997,6 +2141,9 @@ impl Heap {
     /// Allocate an empty dense array with at least `cap` reserved capacity, reusing pooled `Vec` buffers.
     #[inline]
     pub fn alloc_array_with_capacity(&mut self, cap: usize) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
@@ -2049,11 +2196,20 @@ impl Heap {
 
     #[inline]
     pub fn sync_array_header(&mut self, arr_id: usize) {
+        let old_len = self.array_headers[arr_id].len;
         let arr = &mut self.arrays[arr_id];
+        let new_len = arr.len();
         self.array_headers[arr_id] = ArrayHeader {
             ptr: arr.as_mut_ptr(),
-            len: arr.len(),
+            len: new_len,
         };
+        if self.max_heap_bytes != 0 && new_len != old_len {
+            if new_len > old_len {
+                self.charge_bytes_cold((new_len - old_len).saturating_mul(std::mem::size_of::<Value>()));
+            } else {
+                self.release_bytes((old_len - new_len).saturating_mul(std::mem::size_of::<Value>()));
+            }
+        }
     }
 
     pub fn sync_all_array_headers(&mut self) {
@@ -2067,6 +2223,13 @@ impl Heap {
 
     #[inline]
     pub fn alloc_closure(&mut self, chunk_idx: u32, upvalues: Vec<u32>) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<ClosureData>()
+                    + std::mem::size_of::<ClosureHeader>()
+                    + upvalues.capacity().saturating_mul(std::mem::size_of::<u32>()),
+            );
+        }
         let hdr = ClosureHeader {
             chunk_idx,
             uv_len: upvalues.len() as u32,
@@ -2093,6 +2256,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_upvalue(&mut self, state: UpvalueState) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<UpvalueState>());
+        }
         if let Some(id) = self.free_upvalues.pop() {
             self.upvalues[id as usize] = state;
             id
@@ -2105,6 +2271,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_native_fn(&mut self, name: Atom, func: NativeFnPtr) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<NativeFnData>());
+        }
         let data = NativeFnData { name, func };
         let nid = if let Some(id) = self.free_native_fns.pop() {
             self.native_fns[id as usize] = data;
@@ -2119,6 +2288,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_bound_fn(&mut self, data: BoundFnData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<BoundFnData>()
+                    + data
+                        .bound_args
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+            );
+        }
         let bid = if let Some(id) = self.free_bound_fns.pop() {
             self.bound_fns[id as usize] = data;
             id
@@ -2132,6 +2310,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_map(&mut self, data: MapData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            let dyn_b = data
+                .entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Value, Value)>())
+                .saturating_add(data.index.capacity().saturating_mul(16));
+            self.tracked_collection_bytes = self.tracked_collection_bytes.saturating_add(dyn_b);
+            self.charge_bytes_cold(std::mem::size_of::<MapData>().saturating_add(dyn_b));
+        }
         let mid = if let Some(id) = self.free_maps.pop() {
             self.maps[id as usize] = data;
             id
@@ -2145,6 +2332,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_set(&mut self, data: SetData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            let dyn_b = data
+                .items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(data.index.capacity().saturating_mul(16));
+            self.tracked_collection_bytes = self.tracked_collection_bytes.saturating_add(dyn_b);
+            self.charge_bytes_cold(std::mem::size_of::<SetData>().saturating_add(dyn_b));
+        }
         let sid = if let Some(id) = self.free_sets.pop() {
             self.sets[id as usize] = data;
             id
@@ -2158,6 +2354,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_date(&mut self, ms: f64) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<f64>());
+        }
         let did = if let Some(id) = self.free_dates.pop() {
             self.dates[id as usize] = ms;
             id
@@ -2171,6 +2370,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_regexp(&mut self, pattern: Box<str>, flags: Box<str>) -> u32 {
+        // Keep thread-local anti-ReDoS step limit synchronized with the active VM's Heap.
+        crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<RegExpData>()
+                    .saturating_add(pattern.len())
+                    .saturating_add(flags.len()),
+            );
+        }
         let data = RegExpData {
             pattern,
             flags,
@@ -2189,6 +2397,15 @@ impl Heap {
 
     #[inline]
     pub fn alloc_promise_data(&mut self, data: PromiseData) -> (u32, u32) {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<PromiseData>()
+                    + data
+                        .reactions
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PromiseReaction>()),
+            );
+        }
         let pid = if let Some(id) = self.free_promises.pop() {
             self.promises[id as usize] = data;
             id
@@ -2203,6 +2420,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_iter(&mut self, kind: IterKind) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<IterData>());
+        }
         let data = IterData { kind, index: 0 };
         let iid = if let Some(id) = self.free_iters.pop() {
             self.iters[id as usize] = data;
@@ -2222,6 +2442,23 @@ impl Heap {
 
     #[inline]
     pub fn alloc_generator(&mut self, proto: u32, data: GeneratorData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<GeneratorData>()
+                    .saturating_add(
+                        data.saved_regs
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Value>()),
+                    )
+                    .saturating_add(
+                        data.saved_args
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Value>()),
+                    )
+                    .saturating_add(data.saved_handlers.capacity().saturating_mul(6))
+                    .saturating_add(data.saved_upvalues.capacity().saturating_mul(16)),
+            );
+        }
         let gid = if let Some(id) = self.free_generators.pop() {
             self.generators[id as usize] = data;
             id
@@ -2248,6 +2485,9 @@ impl Heap {
     #[inline]
     pub fn alloc_bigint(&mut self, bi: BigIntVal) -> u32 {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<BigIntVal>().saturating_add(bi.heap_bytes()));
+        }
         if bi.is_heap_allocated() {
             self.has_heap_bigints = true;
         }
@@ -2265,6 +2505,9 @@ impl Heap {
     #[inline(always)]
     pub fn alloc_bigint_slot(&mut self) -> (u32, &mut BigIntVal) {
         self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<BigIntVal>());
+        }
         if let Some(id) = self.free_bigints.pop() {
             (id, &mut self.bigints[id as usize])
         } else {
@@ -2276,6 +2519,11 @@ impl Heap {
 
     #[inline]
     pub fn alloc_array_buffer(&mut self, data: ArrayBufferData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<ArrayBufferData>().saturating_add(data.data.capacity()),
+            );
+        }
         let shared = data.shared;
         let id = if let Some(fid) = self.free_array_buffers.pop() {
             self.array_buffers[fid as usize] = data;
@@ -2297,6 +2545,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_typed_array(&mut self, data: TypedArrayData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<TypedArrayData>());
+        }
         let kidx = data.kind as usize;
         let id = if let Some(fid) = self.free_typed_arrays.pop() {
             self.typed_arrays[fid as usize] = data;
@@ -2316,6 +2567,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_data_view(&mut self, data: DataViewData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<DataViewData>());
+        }
         let id = if let Some(fid) = self.free_data_views.pop() {
             self.data_views[fid as usize] = data;
             fid
@@ -2334,6 +2588,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_proxy(&mut self, target: u32, handler: u32) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<ProxyData>());
+        }
         let data = ProxyData {
             target,
             handler,
@@ -2353,6 +2610,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_weak_map(&mut self) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<WeakMapData>());
+        }
         let id = if let Some(fid) = self.free_weak_maps.pop() {
             self.weak_maps[fid as usize] = WeakMapData::default();
             fid
@@ -2371,6 +2631,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_weak_set(&mut self) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<WeakSetData>());
+        }
         let id = if let Some(fid) = self.free_weak_sets.pop() {
             self.weak_sets[fid as usize] = WeakSetData::default();
             fid
@@ -2389,6 +2652,9 @@ impl Heap {
 
     #[inline]
     pub fn alloc_weak_ref(&mut self, target_bits: u64) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<WeakRefData>());
+        }
         let data = WeakRefData {
             target: Some(target_bits),
         };
@@ -2410,6 +2676,12 @@ impl Heap {
 
     #[inline]
     pub fn alloc_module_namespace(&mut self, data: ModuleNamespaceData) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<ModuleNamespaceData>()
+                    .saturating_add(data.live_bindings.capacity().saturating_mul(12)),
+            );
+        }
         let id = if let Some(fid) = self.free_module_namespaces.pop() {
             self.module_namespaces[fid as usize] = data;
             fid
@@ -2430,6 +2702,18 @@ impl Heap {
 
     #[inline]
     pub fn alloc_error_with_data(&mut self, data: ErrorData, define_own_name_msg: bool) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<ErrorData>()
+                    .saturating_add(data.name.len())
+                    .saturating_add(data.message.len())
+                    .saturating_add(
+                        data.frames
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<RawStackFrame>()),
+                    ),
+            );
+        }
         let name_copy: Box<str> = data.name.clone();
         let msg_copy: Box<str> = data.message.clone();
         let shape = match &*name_copy {
@@ -2489,14 +2773,23 @@ impl Heap {
                 self.objects[obj_id as usize].overflow = ov_id;
             }
             let ov = &mut self.overflow_slots[ov_id as usize];
+            let mut grow_bytes = 0usize;
             if ov_idx >= ov.len() {
-                ov.resize(ov_idx + 1, Value::UNDEFINED);
+                let old_len = ov.len();
+                let new_len = ov_idx + 1;
+                ov.resize(new_len, Value::UNDEFINED);
                 self.overflow_headers[ov_id as usize] = ArrayHeader {
                     ptr: ov.as_mut_ptr(),
-                    len: ov.len(),
+                    len: new_len,
                 };
+                if self.max_heap_bytes != 0 {
+                    grow_bytes = (new_len - old_len).saturating_mul(std::mem::size_of::<Value>());
+                }
             }
             ov[ov_idx] = val;
+            if grow_bytes != 0 {
+                self.charge_bytes_cold(grow_bytes);
+            }
             if slot + 1 > self.objects[obj_id as usize].slot_len {
                 self.objects[obj_id as usize].slot_len = slot + 1;
             }

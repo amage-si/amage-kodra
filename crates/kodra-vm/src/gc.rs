@@ -1,10 +1,11 @@
 use crate::heap::{
     ArrayBufferData, ArrayHeader, BoundFnData, ClosureData, ClosureHeader, DataViewData, ErrorData,
-    GeneratorData, GeneratorState, Heap, IterData, IterKind, MapData, ModuleNamespaceData,
-    ObjKind, PromiseData, PromiseState, ProxyData, RegExpData, SetData, TypedArrayData,
-    TypedArrayKind, UpvalueState, WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, NO_EXTRA,
-    NO_OVERFLOW,
+    GeneratorData, GeneratorState, Heap, IterData, IterKind, JsObject, JsStr, MapData,
+    ModuleNamespaceData, NativeFnData, ObjKind, PromiseData, PromiseReaction, PromiseState,
+    ProxyData, RawStackFrame, RegExpData, SetData, TypedArrayData, TypedArrayKind, UpvalueState,
+    WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, NO_EXTRA, NO_OVERFLOW,
 };
+use crate::sandbox::TerminationReason;
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -102,6 +103,42 @@ impl BitSet {
         } else {
             *word |= mask;
             true
+        }
+    }
+
+    /// Count total set bits in `0..self.len` (word-at-a-time popcount).
+    #[inline]
+    fn count_ones(&self) -> usize {
+        let words = self.len.div_ceil(64);
+        let mut total = 0usize;
+        for w in 0..words {
+            // SAFETY: `reset(len)` ensures `self.words.len() >= len.div_ceil(64)`.
+            let mut word = unsafe { *self.words.get_unchecked(w) };
+            if (w + 1) * 64 > self.len {
+                let rem = self.len - w * 64;
+                word &= (1u64 << rem) - 1;
+            }
+            total += word.count_ones() as usize;
+        }
+        total
+    }
+
+    /// Invoke `f(idx)` for every set bit in `0..self.len` (word-at-a-time).
+    #[inline]
+    fn for_each_set(&self, mut f: impl FnMut(usize)) {
+        let words = self.len.div_ceil(64);
+        for w in 0..words {
+            // SAFETY: `reset(len)` ensures `self.words.len() >= len.div_ceil(64)`.
+            let mut word = unsafe { *self.words.get_unchecked(w) };
+            if (w + 1) * 64 > self.len {
+                let rem = self.len - w * 64;
+                word &= (1u64 << rem) - 1;
+            }
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                f((w << 6) | bit);
+                word &= word - 1;
+            }
         }
     }
 }
@@ -515,6 +552,296 @@ impl Vm {
     pub(crate) fn maybe_collect_garbage_cold(&mut self) {
         if self.can_collect_garbage() {
             let _ = self.collect_garbage();
+        }
+    }
+
+    /// Pre-check a large allocation (`extra_bytes`) against `heap.max_heap_bytes`.
+    ///
+    /// Fast path when `max_heap_bytes == 0` is a single predicted not-taken branch.
+    /// When the requested allocation would exceed the sandbox budget, attempts one rescue GC
+    /// if safe (`can_collect_garbage()`), and if still over budget triggers an uncatchable
+    /// `TerminationReason::OutOfMemory` (`KODRA_E8003`) BEFORE Rust allocates any memory.
+    #[inline(always)]
+    pub(crate) fn ensure_heap_budget_or_oom(&mut self, extra_bytes: usize) -> Result<(), Value> {
+        if self.heap.max_heap_bytes == 0 {
+            return Ok(());
+        }
+        if !self.heap.would_exceed_memory_limit(extra_bytes) && !self.heap.oom_triggered {
+            return Ok(());
+        }
+        self.ensure_heap_budget_or_oom_cold(extra_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_heap_budget_or_oom_cold(&mut self, extra_bytes: usize) -> Result<(), Value> {
+        if self.can_collect_garbage() {
+            let _ = self.collect_garbage();
+            if !self.heap.would_exceed_memory_limit(extra_bytes) && !self.heap.oom_triggered {
+                return Ok(());
+            }
+        }
+        self.heap.oom_triggered = true;
+        let used_bytes = self.heap.allocated_bytes.saturating_add(extra_bytes);
+        let limit_bytes = self.heap.max_heap_bytes;
+        Err(self.trigger_termination(TerminationReason::OutOfMemory {
+            used_bytes,
+            limit_bytes,
+        }))
+    }
+
+    /// Recompute exact live heap bytes across all arenas after a mark-sweep cycle when
+    /// `heap.max_heap_bytes != 0`, clearing or confirming `oom_triggered` and adapting
+    /// `gc_byte_budget` to the remaining headroom.
+    #[cold]
+    #[inline(never)]
+    fn reconcile_sandbox_memory_after_gc(
+        &mut self,
+        ms: &GcScratch,
+        live_objects: usize,
+        live_strings: usize,
+    ) {
+        let heap = &self.heap;
+        let mut live_bytes = 0usize;
+
+        // 1. Live objects (64B each)
+        live_bytes = live_bytes
+            .saturating_add(live_objects.saturating_mul(std::mem::size_of::<JsObject>()));
+
+        // 2. Live strings (24B header + heap capacity for non-inline strings + intern table)
+        live_bytes = live_bytes
+            .saturating_add(live_strings.saturating_mul(std::mem::size_of::<JsStr>()));
+        let mut str_heap_bytes = 0usize;
+        ms.marked_strings.for_each_set(|i| {
+            str_heap_bytes = str_heap_bytes.saturating_add(heap.strings[i].heap_bytes());
+        });
+        live_bytes = live_bytes.saturating_add(str_heap_bytes);
+        live_bytes = live_bytes.saturating_add(heap.str_intern.len().saturating_mul(32));
+
+        // 3. Live arrays & overflow property vectors (backing Vec capacity * 8B + headers)
+        let mut arr_bytes = 0usize;
+        ms.marked_arrays.for_each_set(|i| {
+            let cap_bytes = heap.arrays[i]
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>());
+            arr_bytes = arr_bytes
+                .saturating_add(std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<ArrayHeader>())
+                .saturating_add(cap_bytes);
+        });
+        live_bytes = live_bytes.saturating_add(arr_bytes);
+
+        let mut ov_bytes = 0usize;
+        ms.marked_overflow.for_each_set(|i| {
+            let cap_bytes = heap.overflow_slots[i]
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>());
+            ov_bytes = ov_bytes
+                .saturating_add(std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<ArrayHeader>())
+                .saturating_add(cap_bytes);
+        });
+        live_bytes = live_bytes.saturating_add(ov_bytes);
+
+        // 4. Live ArrayBuffers / SharedArrayBuffers
+        let mut ab_bytes = 0usize;
+        ms.marked_array_buffers.for_each_set(|i| {
+            ab_bytes = ab_bytes
+                .saturating_add(std::mem::size_of::<ArrayBufferData>())
+                .saturating_add(heap.array_buffers[i].data.capacity());
+        });
+        live_bytes = live_bytes.saturating_add(ab_bytes);
+
+        // 5. Live BigInts (slot + heap limbs when present)
+        live_bytes = live_bytes.saturating_add(
+            ms.marked_bigints
+                .count_ones()
+                .saturating_mul(std::mem::size_of::<crate::bigint::BigIntVal>()),
+        );
+        if heap.has_heap_bigints {
+            let mut bi_heap = 0usize;
+            ms.marked_bigints.for_each_set(|i| {
+                bi_heap = bi_heap.saturating_add(heap.bigints[i].heap_bytes());
+            });
+            live_bytes = live_bytes.saturating_add(bi_heap);
+        }
+
+        // 6. Live Maps / Sets / WeakMaps / WeakSets / Accessors (struct headers + dynamic backing)
+        live_bytes = live_bytes
+            .saturating_add(
+                ms.marked_maps
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<MapData>()),
+            )
+            .saturating_add(
+                ms.marked_sets
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<SetData>()),
+            )
+            .saturating_add(
+                ms.marked_weak_maps
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<WeakMapData>()),
+            )
+            .saturating_add(
+                ms.marked_weak_sets
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<WeakSetData>()),
+            );
+        let coll_bytes = heap.live_collection_bytes();
+        live_bytes = live_bytes.saturating_add(coll_bytes);
+
+        // 7. Live closures, upvalues, native/bound functions
+        let mut closure_bytes = 0usize;
+        ms.marked_closures.for_each_set(|i| {
+            closure_bytes = closure_bytes
+                .saturating_add(std::mem::size_of::<ClosureData>() + std::mem::size_of::<ClosureHeader>())
+                .saturating_add(heap.closures[i].upvalues.capacity().saturating_mul(4));
+        });
+        live_bytes = live_bytes
+            .saturating_add(closure_bytes)
+            .saturating_add(
+                ms.marked_upvalues
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<UpvalueState>()),
+            )
+            .saturating_add(
+                ms.marked_native_fns
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<NativeFnData>()),
+            );
+        let mut bound_bytes = 0usize;
+        ms.marked_bound_fns.for_each_set(|i| {
+            bound_bytes = bound_bytes
+                .saturating_add(std::mem::size_of::<BoundFnData>())
+                .saturating_add(
+                    heap.bound_fns[i]
+                        .bound_args
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                );
+        });
+        live_bytes = live_bytes.saturating_add(bound_bytes);
+
+        // 8. Live Dates, RegExps, Errors, Promises, Iterators, Generators
+        live_bytes = live_bytes
+            .saturating_add(
+                ms.marked_dates
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            )
+            .saturating_add(
+                ms.marked_iters
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<IterData>()),
+            );
+        let mut rx_bytes = 0usize;
+        ms.marked_regexps.for_each_set(|i| {
+            let rx = &heap.regexps[i];
+            rx_bytes = rx_bytes
+                .saturating_add(std::mem::size_of::<RegExpData>())
+                .saturating_add(rx.pattern.len())
+                .saturating_add(rx.flags.len());
+        });
+        live_bytes = live_bytes.saturating_add(rx_bytes);
+
+        let mut err_bytes = 0usize;
+        ms.marked_errors.for_each_set(|i| {
+            let e = &heap.errors[i];
+            err_bytes = err_bytes
+                .saturating_add(std::mem::size_of::<ErrorData>())
+                .saturating_add(e.name.len())
+                .saturating_add(e.message.len())
+                .saturating_add(
+                    e.frames
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RawStackFrame>()),
+                );
+        });
+        live_bytes = live_bytes.saturating_add(err_bytes);
+
+        let mut prom_bytes = 0usize;
+        ms.marked_promises.for_each_set(|i| {
+            prom_bytes = prom_bytes
+                .saturating_add(std::mem::size_of::<PromiseData>())
+                .saturating_add(
+                    heap.promises[i]
+                        .reactions
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PromiseReaction>()),
+                );
+        });
+        live_bytes = live_bytes.saturating_add(prom_bytes);
+
+        let mut gen_bytes = 0usize;
+        ms.marked_generators.for_each_set(|i| {
+            let g = &heap.generators[i];
+            gen_bytes = gen_bytes
+                .saturating_add(std::mem::size_of::<GeneratorData>())
+                .saturating_add(g.saved_regs.capacity().saturating_mul(8))
+                .saturating_add(g.saved_args.capacity().saturating_mul(8))
+                .saturating_add(g.saved_handlers.capacity().saturating_mul(6))
+                .saturating_add(g.saved_upvalues.capacity().saturating_mul(16));
+        });
+        live_bytes = live_bytes.saturating_add(gen_bytes);
+
+        // 9. TypedArrays, DataViews, Proxies, WeakRefs, ModuleNamespaces, Symbols
+        live_bytes = live_bytes
+            .saturating_add(
+                ms.marked_typed_arrays
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<TypedArrayData>()),
+            )
+            .saturating_add(
+                ms.marked_data_views
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<DataViewData>()),
+            )
+            .saturating_add(
+                ms.marked_proxies
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<ProxyData>()),
+            )
+            .saturating_add(
+                ms.marked_weak_refs
+                    .count_ones()
+                    .saturating_mul(std::mem::size_of::<WeakRefData>()),
+            );
+        let mut mod_bytes = 0usize;
+        ms.marked_module_namespaces.for_each_set(|i| {
+            mod_bytes = mod_bytes
+                .saturating_add(std::mem::size_of::<ModuleNamespaceData>())
+                .saturating_add(heap.module_namespaces[i].live_bindings.capacity().saturating_mul(12));
+        });
+        live_bytes = live_bytes.saturating_add(mod_bytes);
+
+        let mut sym_bytes = heap
+            .symbols
+            .len()
+            .saturating_mul(std::mem::size_of::<Option<Box<str>>>());
+        for s in &heap.symbols {
+            if let Some(desc) = s.as_deref() {
+                sym_bytes = sym_bytes.saturating_add(desc.len());
+            }
+        }
+        live_bytes = live_bytes.saturating_add(sym_bytes);
+
+        // Apply exact reconciled live usage and adapt proactive GC watermark.
+        let limit = self.heap.max_heap_bytes;
+        self.heap.tracked_collection_bytes = coll_bytes;
+        self.heap.allocated_bytes = live_bytes;
+        if live_bytes > self.heap.peak_allocated_bytes {
+            self.heap.peak_allocated_bytes = live_bytes;
+        }
+        self.heap.bytes_since_gc = 0;
+
+        if live_bytes > limit {
+            self.heap.oom_triggered = true;
+            self.sandbox.interrupt.trigger_oom();
+            self.heap.gc_byte_budget = 16_384.min(limit.max(1));
+        } else {
+            self.heap.oom_triggered = false;
+            let remaining = limit - live_bytes;
+            let quarter = (limit / 4).max(4_096);
+            self.heap.gc_byte_budget = (remaining / 2).min(quarter).max(1_024);
         }
     }
 
@@ -932,6 +1259,7 @@ impl Vm {
 
         // 3b. Strings & intern table: pre-reserve `free_strings`, reverse-push for ascending pop locality,
         // direct-remove `str_intern` when <= 32 internable strings died, and recycle demanded heap buffers.
+        let under_oom_pressure = self.heap.max_heap_bytes != 0 && self.heap.oom_triggered;
         let mut live_strings = 0usize;
         let mut freed_strings = 0usize;
         let mut freed_internable_strings = 0usize;
@@ -960,7 +1288,11 @@ impl Vm {
                     let strings = &mut self.heap.strings;
                     let free_strings = &mut self.heap.free_strings;
                     let str_buf_pool = &mut self.heap.str_buf_pool;
-                    let demand_mask = self.heap.str_pool_demand_mask;
+                    let demand_mask = if under_oom_pressure {
+                        0
+                    } else {
+                        self.heap.str_pool_demand_mask
+                    };
                     let str_intern = &mut self.heap.str_intern;
                     // When only a handful of strings died (e.g. `12_map`: 2 dead out of 11,003),
                     // remove directly from `str_intern` BEFORE clearing the string -> 0 table scan!
@@ -1045,12 +1377,19 @@ impl Vm {
             }
         }
 
+        if under_oom_pressure {
+            for bucket in &mut self.heap.str_buf_pool {
+                bucket.clear();
+                bucket.shrink_to_fit();
+            }
+        }
+
         // 3c. Dense arrays & ArrayHeaders (pool small Vec<Value> buffers <= 64 cap -> ZERO malloc/free!)
         let mut freed_arrays = 0usize;
         let has_sparse = !self.heap.array_sparse_lengths.is_empty();
         for_each_dead_slot!(self.heap.arrays.len(), ms.marked_arrays, &self.heap.free_arrays, |i| {
             let arr = &mut self.heap.arrays[i];
-            if arr.capacity() <= MAX_POOLED_VEC_CAP {
+            if !under_oom_pressure && arr.capacity() <= MAX_POOLED_VEC_CAP {
                 arr.clear();
             } else {
                 *arr = Vec::new();
@@ -1074,7 +1413,7 @@ impl Vm {
             &self.heap.free_overflow,
             |i| {
                 let ov = &mut self.heap.overflow_slots[i];
-                if ov.capacity() <= MAX_POOLED_VEC_CAP {
+                if !under_oom_pressure && ov.capacity() <= MAX_POOLED_VEC_CAP {
                     ov.clear();
                 } else {
                     *ov = Vec::new();
@@ -1351,6 +1690,11 @@ impl Vm {
             }
         );
 
+        // Reconcile exact live sandbox memory BEFORE moving `ms` back into `self.heap.gc_scratch`.
+        if self.heap.max_heap_bytes != 0 {
+            self.reconcile_sandbox_memory_after_gc(&ms, live_objects, live_strings);
+        }
+
         // Return reusable scratch buffers to Heap for zero-alloc subsequent GC cycles.
         self.heap.gc_scratch = ms;
 
@@ -1371,6 +1715,14 @@ impl Vm {
         // normal generational churn: 2x live set bounded by INITIAL_GC_THRESHOLD (~65k slots).
         let growth_mult = if total_freed * 4 < total_live { 3 } else { 2 };
         self.gc_threshold = (total_live * growth_mult).max(INITIAL_GC_THRESHOLD);
+        if self.heap.max_heap_bytes != 0 {
+            let remaining = self
+                .heap
+                .max_heap_bytes
+                .saturating_sub(self.heap.allocated_bytes);
+            let max_sandbox_threshold = (remaining / 128).clamp(512, INITIAL_GC_THRESHOLD);
+            self.gc_threshold = self.gc_threshold.min(max_sandbox_threshold);
+        }
 
         GcStats {
             live_objects,

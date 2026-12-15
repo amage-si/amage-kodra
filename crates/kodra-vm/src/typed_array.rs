@@ -1,7 +1,9 @@
 //! ES2025 `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray` (12 views), `DataView`,
 //! `TextEncoder`, and `TextDecoder` runtime & builtins.
 
-use crate::bigint::BigIntVal;
+use crate::bigint::{
+    bigint_bit_limit_err, effective_max_bigint_bits, BigIntVal, ParseBigIntErr,
+};
 use crate::builtins::{
     alloc_builtin_fn, def_accessor, def_accessor_atom, def_const_named, def_fn_len,
     def_fn_named_len, is_callable, make_iter_result, set_prop_attrs, sym_key_atom,
@@ -285,60 +287,7 @@ fn to_relative_index(vm: &mut Vm, val: Value, len: usize) -> Result<usize, Value
     }
 }
 
-/// Parse a JS `StringToBigInt` string (decimal with optional sign, or `0b`/`0o`/`0x` unsigned).
-fn parse_js_bigint_str(raw: &str) -> Option<BigIntVal> {
-    let s = raw.trim_matches(|c: char| {
-        matches!(
-            c,
-            '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' | '\u{00a0}' | '\u{feff}'
-        ) || c.is_whitespace()
-    });
-    if s.is_empty() {
-        return Some(BigIntVal::zero());
-    }
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return parse_bigint_radix(rest, 16);
-    }
-    if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        return parse_bigint_radix(rest, 8);
-    }
-    if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        return parse_bigint_radix(rest, 2);
-    }
-    BigIntVal::from_decimal_str(s)
-}
-
-fn parse_bigint_radix(digits: &str, radix: u32) -> Option<BigIntVal> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut bi = BigIntVal::zero();
-    let r = radix as u64;
-    for b in digits.bytes() {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' => (b - b'a' + 10) as u32,
-            b'A'..=b'F' => (b - b'A' + 10) as u32,
-            _ => return None,
-        };
-        if d >= radix {
-            return None;
-        }
-        let mut carry = d as u64;
-        for limb in &mut bi.limbs {
-            let prod = (*limb as u64) * r + carry;
-            *limb = prod as u32;
-            carry = prod >> 32;
-        }
-        if carry != 0 {
-            bi.limbs.push(carry as u32);
-        }
-    }
-    bi.normalize();
-    Some(bi)
-}
-
-/// ECMA-262 §7.1.13 `ToBigInt(argument)`.
+/// ECMA-262 §7.1.13 `ToBigInt(argument)` (respecting `vm.heap.max_bigint_bits`).
 fn to_bigint_checked(vm: &mut Vm, val: Value) -> Result<BigIntVal, Value> {
     if let Some(bid) = val.as_bigint_id() {
         return Ok(vm.heap.bigints[bid as usize].clone());
@@ -360,9 +309,24 @@ fn to_bigint_checked(vm: &mut Vm, val: Value) -> Result<BigIntVal, Value> {
     }
     if let Some(sid) = prim.as_str_id() {
         let s = vm.heap.str_ref(sid).to_owned();
-        return parse_js_bigint_str(&s).ok_or_else(|| {
-            throw_error_kind(vm, "SyntaxError", format!("Cannot convert {s} to a BigInt"))
-        });
+        let (max_bits, enforced) = effective_max_bigint_bits(vm);
+        return match BigIntVal::from_js_string_with_limit(&s, max_bits) {
+            Ok(bi) => Ok(bi),
+            Err(ParseBigIntErr::Syntax) => Err(throw_error_kind(
+                vm,
+                "SyntaxError",
+                format!("Cannot convert {s} to a BigInt"),
+            )),
+            Err(ParseBigIntErr::Range) => Err(bigint_bit_limit_err(
+                vm,
+                max_bits.saturating_add(1),
+                max_bits,
+                enforced,
+            )),
+            Err(ParseBigIntErr::BitLimit(bits)) => {
+                Err(bigint_bit_limit_err(vm, bits, max_bits, enforced))
+            }
+        };
     }
     Err(throw_error_kind(
         vm,
@@ -389,8 +353,10 @@ fn convert_value_for_kind(
     }
 }
 
-/// Allocate zero-filled `Vec<u8>` safely capped at `MAX_BUFFER_BYTES`.
+/// Allocate zero-filled `Vec<u8>` safely pre-checked against sandbox `max_heap_bytes`
+/// and capped at `MAX_BUFFER_BYTES` (never panicking Rust's allocator).
 fn alloc_zeroed_bytes(vm: &mut Vm, byte_len: u64) -> Result<Vec<u8>, Value> {
+    vm.ensure_heap_budget_or_oom(byte_len.min(usize::MAX as u64) as usize)?;
     if byte_len > MAX_BUFFER_BYTES as u64 {
         return Err(throw_error_kind(
             vm,
@@ -461,6 +427,8 @@ fn alloc_or_adopt_array_buffer(vm: &mut Vm, this: Value, data: ArrayBufferData) 
         vm.heap.array_buffer_proto
     };
     if let Some(oid) = can_adopt_subclass_this(vm, this, expected_proto) {
+        let charge = std::mem::size_of::<ArrayBufferData>().saturating_add(data.data.capacity());
+        vm.heap.charge_bytes(charge);
         let id = if let Some(fid) = vm.heap.free_array_buffers.pop() {
             vm.heap.array_buffers[fid as usize] = data;
             fid
@@ -479,6 +447,7 @@ fn alloc_or_adopt_array_buffer(vm: &mut Vm, this: Value, data: ArrayBufferData) 
 fn alloc_or_adopt_typed_array(vm: &mut Vm, this: Value, data: TypedArrayData) -> Value {
     let expected_proto = vm.heap.typed_array_protos[data.kind as usize];
     if let Some(oid) = can_adopt_subclass_this(vm, this, expected_proto) {
+        vm.heap.charge_bytes(std::mem::size_of::<TypedArrayData>());
         let id = if let Some(fid) = vm.heap.free_typed_arrays.pop() {
             vm.heap.typed_arrays[fid as usize] = data;
             fid
@@ -497,6 +466,7 @@ fn alloc_or_adopt_typed_array(vm: &mut Vm, this: Value, data: TypedArrayData) ->
 fn alloc_or_adopt_data_view(vm: &mut Vm, this: Value, data: DataViewData) -> Value {
     let expected_proto = vm.heap.data_view_proto;
     if let Some(oid) = can_adopt_subclass_this(vm, this, expected_proto) {
+        vm.heap.charge_bytes(std::mem::size_of::<DataViewData>());
         let id = if let Some(fid) = vm.heap.free_data_views.pop() {
             vm.heap.data_views[fid as usize] = data;
             fid
@@ -632,6 +602,11 @@ fn collect_from_iter_method(
         }
         let v = get_prop_str(vm, step, "value")?;
         out.push(v);
+        if (steps & 255) == 0 {
+            vm.ensure_heap_budget_or_oom(
+                out.capacity().saturating_mul(std::mem::size_of::<Value>()),
+            )?;
+        }
     }
     Ok(out)
 }
@@ -1475,11 +1450,25 @@ fn ab_slice_common(
     let cur_src_len = vm.heap.array_buffers[extra].data.len();
     let count = new_len.min(cur_src_len.saturating_sub(first));
     if count > 0 {
-        let slice_copy = vm.heap.array_buffers[extra].data[first..first + count].to_vec();
         let new_extra = vm.heap.objects[new_val.as_obj_id().unwrap() as usize].extra as usize;
-        let dst = &mut vm.heap.array_buffers[new_extra].data;
-        let actual = count.min(dst.len());
-        dst[..actual].copy_from_slice(&slice_copy[..actual]);
+        if extra < new_extra {
+            let (left, right) = vm.heap.array_buffers.split_at_mut(new_extra);
+            let src = &left[extra].data;
+            let dst = &mut right[0].data;
+            let actual = count.min(dst.len());
+            dst[..actual].copy_from_slice(&src[first..first + actual]);
+        } else if new_extra < extra {
+            let (left, right) = vm.heap.array_buffers.split_at_mut(extra);
+            let dst = &mut left[new_extra].data;
+            let src = &right[0].data;
+            let actual = count.min(dst.len());
+            dst[..actual].copy_from_slice(&src[first..first + actual]);
+        } else {
+            let slice_copy = vm.heap.array_buffers[extra].data[first..first + count].to_vec();
+            let dst = &mut vm.heap.array_buffers[new_extra].data;
+            let actual = count.min(dst.len());
+            dst[..actual].copy_from_slice(&slice_copy[..actual]);
+        }
     }
     Ok(new_val)
 }
@@ -1517,7 +1506,41 @@ fn ab_resize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             "ArrayBuffer resize exceeds maxByteLength",
         ));
     }
-    vm.heap.array_buffers[extra].data.resize(new_len as usize, 0);
+    let new_len_usize = new_len as usize;
+    let old_cap = vm.heap.array_buffers[extra].data.capacity();
+    if new_len_usize > old_cap {
+        let grow = new_len_usize - old_cap;
+        vm.ensure_heap_budget_or_oom(grow)?;
+        if new_len_usize > MAX_BUFFER_BYTES {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "Array buffer allocation failed",
+            ));
+        }
+        let cur_len = vm.heap.array_buffers[extra].data.len();
+        if vm.heap.array_buffers[extra]
+            .data
+            .try_reserve_exact(new_len_usize - cur_len)
+            .is_err()
+        {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "Array buffer allocation failed",
+            ));
+        }
+    }
+    vm.heap.array_buffers[extra].data.resize(new_len_usize, 0);
+    if vm.heap.max_heap_bytes != 0 && old_cap > 4096 && new_len_usize.saturating_mul(2) < old_cap {
+        vm.heap.array_buffers[extra].data.shrink_to_fit();
+    }
+    let new_cap = vm.heap.array_buffers[extra].data.capacity();
+    if new_cap > old_cap {
+        vm.heap.charge_bytes(new_cap - old_cap);
+    } else if old_cap > new_cap {
+        vm.heap.release_bytes(old_cap - new_cap);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -1561,11 +1584,13 @@ fn ab_transfer_common(
     }
     let mut new_data = alloc_zeroed_bytes(vm, new_byte_len)?;
     let old = &mut vm.heap.array_buffers[extra];
+    let old_cap = old.data.capacity();
     let copy_len = old.data.len().min(new_data.len());
     new_data[..copy_len].copy_from_slice(&old.data[..copy_len]);
     old.data.clear();
     old.data.shrink_to_fit();
     old.detached = true;
+    vm.heap.release_bytes(old_cap);
 
     let new_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
         data: new_data,
@@ -1625,7 +1650,35 @@ fn sab_grow(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             "SharedArrayBuffer grow length out of range",
         ));
     }
-    vm.heap.array_buffers[extra].data.resize(new_len as usize, 0);
+    let new_len_usize = new_len as usize;
+    let old_cap = vm.heap.array_buffers[extra].data.capacity();
+    if new_len_usize > old_cap {
+        let grow = new_len_usize - old_cap;
+        vm.ensure_heap_budget_or_oom(grow)?;
+        if new_len_usize > MAX_BUFFER_BYTES {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "Array buffer allocation failed",
+            ));
+        }
+        if vm.heap.array_buffers[extra]
+            .data
+            .try_reserve_exact(new_len_usize - (cur_len as usize))
+            .is_err()
+        {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "Array buffer allocation failed",
+            ));
+        }
+    }
+    vm.heap.array_buffers[extra].data.resize(new_len_usize, 0);
+    let new_cap = vm.heap.array_buffers[extra].data.capacity();
+    if new_cap > old_cap {
+        vm.heap.charge_bytes(new_cap - old_cap);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -2603,6 +2656,16 @@ fn ta_join(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
         _ => ",".to_owned(),
     };
+    if len > 0 {
+        let min_bytes = len
+            .saturating_sub(1)
+            .saturating_mul(sep.len())
+            .saturating_add(len);
+        if vm.heap.max_string_bytes != 0 && min_bytes > vm.heap.max_string_bytes {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+        }
+        vm.ensure_heap_budget_or_oom(min_bytes)?;
+    }
     let mut out = String::new();
     for k in 0..len {
         if k > 0 {
@@ -2612,7 +2675,17 @@ fn ta_join(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if !elem.is_undefined() {
             out.push_str(&vm.val_to_rust_string(elem));
         }
+        if (k & 255) == 255 {
+            if vm.heap.max_string_bytes != 0 && out.len() > vm.heap.max_string_bytes {
+                return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+            }
+            vm.ensure_heap_budget_or_oom(out.capacity())?;
+        }
     }
+    if vm.heap.max_string_bytes != 0 && out.len() > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    vm.ensure_heap_budget_or_oom(out.capacity())?;
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -2636,7 +2709,17 @@ fn ta_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value
             let s = vm.call_value(m, elem, args)?;
             out.push_str(&to_string_checked(vm, s)?);
         }
+        if (k & 255) == 255 {
+            if vm.heap.max_string_bytes != 0 && out.len() > vm.heap.max_string_bytes {
+                return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+            }
+            vm.ensure_heap_budget_or_oom(out.capacity())?;
+        }
     }
+    if vm.heap.max_string_bytes != 0 && out.len() > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    vm.ensure_heap_budget_or_oom(out.capacity())?;
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -2665,14 +2748,34 @@ fn ta_to_reversed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Va
     let src_buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
     let dst_ta = vm.heap.typed_arrays[vm.heap.objects[dst_oid as usize].extra as usize];
     let dst_buf_extra = vm.heap.objects[dst_ta.buffer_oid as usize].extra as usize;
-    let src_copy = vm.heap.array_buffers[src_buf_extra].data
-        [ta.byte_offset..ta.byte_offset + len * es]
-        .to_vec();
-    let dst_data = &mut vm.heap.array_buffers[dst_buf_extra].data;
-    for i in 0..len {
-        let src_pos = (len - 1 - i) * es;
-        let dst_pos = i * es;
-        dst_data[dst_pos..dst_pos + es].copy_from_slice(&src_copy[src_pos..src_pos + es]);
+    if src_buf_extra < dst_buf_extra {
+        let (left, right) = vm.heap.array_buffers.split_at_mut(dst_buf_extra);
+        let src_data = &left[src_buf_extra].data[ta.byte_offset..ta.byte_offset + len * es];
+        let dst_data = &mut right[0].data;
+        for i in 0..len {
+            let src_pos = (len - 1 - i) * es;
+            let dst_pos = i * es;
+            dst_data[dst_pos..dst_pos + es].copy_from_slice(&src_data[src_pos..src_pos + es]);
+        }
+    } else if dst_buf_extra < src_buf_extra {
+        let (left, right) = vm.heap.array_buffers.split_at_mut(src_buf_extra);
+        let dst_data = &mut left[dst_buf_extra].data;
+        let src_data = &right[0].data[ta.byte_offset..ta.byte_offset + len * es];
+        for i in 0..len {
+            let src_pos = (len - 1 - i) * es;
+            let dst_pos = i * es;
+            dst_data[dst_pos..dst_pos + es].copy_from_slice(&src_data[src_pos..src_pos + es]);
+        }
+    } else {
+        let src_copy = vm.heap.array_buffers[src_buf_extra].data
+            [ta.byte_offset..ta.byte_offset + len * es]
+            .to_vec();
+        let dst_data = &mut vm.heap.array_buffers[dst_buf_extra].data;
+        for i in 0..len {
+            let src_pos = (len - 1 - i) * es;
+            let dst_pos = i * es;
+            dst_data[dst_pos..dst_pos + es].copy_from_slice(&src_copy[src_pos..src_pos + es]);
+        }
     }
     Ok(Value::from_obj_id(dst_oid))
 }
@@ -2801,6 +2904,8 @@ fn ta_sort_elements(
     len: usize,
     comparefn: Value,
 ) -> Result<Vec<Value>, Value> {
+    let mult = if comparefn.is_undefined() { 1 } else { 2 };
+    vm.ensure_heap_budget_or_oom(len.saturating_mul(std::mem::size_of::<Value>() * mult))?;
     let mut items = Vec::with_capacity(len);
     for i in 0..len {
         items.push(read_ta_elem_unchecked(vm, oid, i));
@@ -3275,11 +3380,16 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn uint8_to_hex(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let (oid, len) = require_uint8_array(vm, this)?;
+    let out_len = len.saturating_mul(2);
+    if vm.heap.max_string_bytes != 0 && out_len > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    vm.ensure_heap_budget_or_oom(out_len)?;
     let ta = vm.heap.typed_arrays[vm.heap.objects[oid as usize].extra as usize];
     let buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
     let slice = &vm.heap.array_buffers[buf_extra].data[ta.byte_offset..ta.byte_offset + len];
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(len * 2);
+    let mut out = String::with_capacity(out_len);
     for &b in slice {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -3296,14 +3406,16 @@ fn uint8_from_hex(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
             "Uint8Array.fromHex argument must be a string",
         ));
     };
-    let raw = vm.heap.str_ref(sid).as_bytes();
-    if raw.len() % 2 != 0 {
+    let raw_len = vm.heap.str_ref(sid).len();
+    if raw_len % 2 != 0 {
         return Err(throw_error_kind(
             vm,
             "SyntaxError",
             "Hex string must have an even number of characters",
         ));
     }
+    vm.ensure_heap_budget_or_oom(raw_len / 2)?;
+    let raw = vm.heap.str_ref(sid).as_bytes();
     let mut bytes = Vec::with_capacity(raw.len() / 2);
     for chunk in raw.chunks_exact(2) {
         let Some(hi) = hex_nibble(chunk[0]) else {
@@ -3463,6 +3575,11 @@ fn uint8_to_base64(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
         ));
     }
     let len = typed_array_length(vm, oid);
+    let out_len = len.div_ceil(3).saturating_mul(4);
+    if vm.heap.max_string_bytes != 0 && out_len > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    vm.ensure_heap_budget_or_oom(out_len)?;
     let ta = vm.heap.typed_arrays[vm.heap.objects[oid as usize].extra as usize];
     let buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
     let slice = &vm.heap.array_buffers[buf_extra].data[ta.byte_offset..ta.byte_offset + len];
@@ -3475,7 +3592,7 @@ fn uint8_to_base64(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         }
     };
-    let mut out = String::with_capacity(len.div_ceil(3) * 4);
+    let mut out = String::with_capacity(out_len);
     let mut i = 0;
     while i + 3 <= len {
         let n = ((slice[i] as u32) << 16) | ((slice[i + 1] as u32) << 8) | (slice[i + 2] as u32);
@@ -3677,6 +3794,8 @@ fn uint8_from_base64(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
     let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let alpha = parse_b64_alphabet(vm, opts)?;
     let last_chunk = parse_b64_last_chunk(vm, opts)?;
+    let in_len = vm.heap.str_ref(sid).len();
+    vm.ensure_heap_budget_or_oom((in_len / 4).saturating_mul(3))?;
     let input = vm.heap.str_ref(sid).as_bytes().to_vec();
     let (bytes, _, err) = decode_base64_core(vm, &input, alpha, last_chunk, None);
     if let Some(e) = err {
@@ -4192,6 +4311,7 @@ fn te_encode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
         _ => String::new(),
     };
+    vm.ensure_heap_budget_or_oom(input.len())?;
     let bytes = input.into_bytes();
     let len = bytes.len();
     let buf_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
@@ -4409,6 +4529,10 @@ fn td_decode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         return Ok(Value::from_str_id(0));
     }
     let raw = extract_buffer_source_bytes(vm, input)?;
+    if vm.heap.max_string_bytes != 0 && raw.len() > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    vm.ensure_heap_budget_or_oom(raw.len())?;
     let decoded = match enc.as_str() {
         "utf-8" => {
             let slice = if !ignore_bom && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
