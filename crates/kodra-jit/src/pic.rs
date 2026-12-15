@@ -645,6 +645,33 @@ pub fn emit_store_slot_guarded(
     b.ins().brif(is_proto, fail_blk, &[], not_proto, &[]);
     b.switch_to_block(not_proto);
 
+    emit_store_slot_unchecked(
+        b,
+        ptr_ty,
+        mem_trusted,
+        obj_addr,
+        ov_hdrs_ptr,
+        slot,
+        val,
+        target_shape_opt,
+        fail_blk,
+    );
+}
+
+/// Stores `val` into `obj_addr`'s property `slot` (inline `< 6` or overflow `>= 6`)
+/// when the caller has ALREADY dominatingly verified `(obj.flags & restricted_mask) == 0`!
+#[allow(clippy::too_many_arguments)]
+pub fn emit_store_slot_unchecked(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    obj_addr: ClVal,
+    ov_hdrs_ptr: ClVal,
+    slot: u16,
+    val: ClVal,
+    target_shape_opt: Option<u32>,
+    fail_blk: Block,
+) {
     let idx = slot as usize;
     if idx < INLINE_SLOTS {
         if let Some(target_shape) = target_shape_opt {
@@ -765,36 +792,56 @@ pub fn emit_load_ic_given_obj(
             let all_overflow = entries.iter().all(|e| (e.slot as usize) >= INLINE_SLOTS);
 
             if all_own && all_inline {
-                // Branchless cmov offset selection: 0 mispredicted branches!
-                let mut off = b
-                    .ins()
-                    .iconst(ptr_ty, 16 + (entries[0].slot as i64) * 8);
-                if skip_shape_guard {
-                    for e in &entries[1..] {
-                        let m = b
+                let same_slot = entries.iter().all(|e| e.slot == entries[0].slot);
+                if same_slot {
+                    if !skip_shape_guard {
+                        let mut any = b
                             .ins()
-                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
-                        let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
-                        off = b.ins().select(m, eo, off);
+                            .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
+                        for e in &entries[1..] {
+                            let m = b
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                            any = b.ins().bor(any, m);
+                        }
+                        let hit = b.create_block();
+                        b.ins().brif(any, hit, &[], fail_blk, &[]);
+                        b.switch_to_block(hit);
                     }
+                    let off = 16 + (entries[0].slot as i32) * 8;
+                    b.ins().load(types::I64, mem_trusted, obj_addr, off)
                 } else {
-                    let mut any = b
+                    // Branchless cmov offset selection: 0 mispredicted branches!
+                    let mut off = b
                         .ins()
-                        .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
-                    for e in &entries[1..] {
-                        let m = b
+                        .iconst(ptr_ty, 16 + (entries[0].slot as i64) * 8);
+                    if skip_shape_guard {
+                        for e in &entries[1..] {
+                            let m = b
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                            let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
+                            off = b.ins().select(m, eo, off);
+                        }
+                    } else {
+                        let mut any = b
                             .ins()
-                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
-                        any = b.ins().bor(any, m);
-                        let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
-                        off = b.ins().select(m, eo, off);
+                            .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
+                        for e in &entries[1..] {
+                            let m = b
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                            any = b.ins().bor(any, m);
+                            let eo = b.ins().iconst(ptr_ty, 16 + (e.slot as i64) * 8);
+                            off = b.ins().select(m, eo, off);
+                        }
+                        let hit = b.create_block();
+                        b.ins().brif(any, hit, &[], fail_blk, &[]);
+                        b.switch_to_block(hit);
                     }
-                    let hit = b.create_block();
-                    b.ins().brif(any, hit, &[], fail_blk, &[]);
-                    b.switch_to_block(hit);
+                    let slot_addr = b.ins().iadd(obj_addr, off);
+                    b.ins().load(types::I64, mem_trusted, slot_addr, 0)
                 }
-                let slot_addr = b.ins().iadd(obj_addr, off);
-                b.ins().load(types::I64, mem_trusted, slot_addr, 0)
             } else if all_own && all_overflow {
                 // Branchless cmov overflow-index selection: 1 ov_id load, 1 bounds check!
                 let mut ov_idx = b

@@ -6,7 +6,7 @@ use cranelift_codegen::ir::{types, Block, InstBuilder, MemFlagsData, Value as Cl
 use cranelift_frontend::FunctionBuilder;
 use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Chunk, Op, PicEntry, PropIc, PIC_MAX};
-use kodra_vm::heap::{map_key_hash, JsObject, UpvalueState};
+use kodra_vm::heap::{map_key_hash, UpvalueState};
 use kodra_vm::value::CANONICAL_NAN;
 use kodra_vm::{
     ObjKind, TypedArrayKind, Value, Vm, FLAG_HAS_OWN_META, INLINE_SLOTS, JIT_EXCEPTION_BITS,
@@ -72,6 +72,70 @@ pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
         KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => argc == 2,
         _ => false,
     }
+}
+
+/// Checks whether a `Math.*` `KnownBuiltin` matches a `CallThis` argument count.
+pub fn is_math_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
+    match kb {
+        KnownBuiltin::MathImul | KnownBuiltin::MathMin | KnownBuiltin::MathMax => argc == 2,
+        KnownBuiltin::MathFloor
+        | KnownBuiltin::MathCeil
+        | KnownBuiltin::MathTrunc
+        | KnownBuiltin::MathRound
+        | KnownBuiltin::MathAbs
+        | KnownBuiltin::MathSqrt
+        | KnownBuiltin::MathClz32 => argc == 1,
+        _ => false,
+    }
+}
+
+/// Resolves a fused `GetGlobal 'Math'` + `GetProp` + `CallThis` site (even when `ic.state == 0`)
+/// to `(math_bits, math_oid, math_shape_id, slot, expected_fn_bits, KnownBuiltin)`.
+pub fn resolve_fused_math_own_builtin(
+    vm: &Vm,
+    chunk: &Chunk,
+    leaders: &FxHashSet<usize>,
+    get_pc: usize,
+    atom: Atom,
+    argc: usize,
+) -> Option<(u64, u32, u32, u16, u64, KnownBuiltin)> {
+    let recv_reg = chunk.code[get_pc].a;
+    let mut k = get_pc;
+    let mut is_math_global = false;
+    while k > 0 && !leaders.contains(&k) {
+        k -= 1;
+        let prev = chunk.code[k];
+        if pic::instr_writes_reg(prev) == Some(recv_reg) {
+            is_math_global = prev.op == Op::GetGlobal && Atom(prev.get_u32()) == atoms::MATH;
+            break;
+        }
+    }
+    if !is_math_global {
+        return None;
+    }
+    let math_val = vm.get_global(atoms::MATH)?;
+    let math_oid = math_val.as_obj_id()?;
+    let math_obj = vm.heap.objects.get(math_oid as usize)?;
+    if math_obj.kind != ObjKind::Plain {
+        return None;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(math_oid, atom)) {
+        return None;
+    }
+    let slot = vm.heap.shapes.get(math_obj.shape).lookup(atom)?;
+    let fn_val = vm.heap.get_slot(math_oid, slot);
+    let kb = classify_builtin(vm, fn_val)?;
+    if !is_math_builtin_arity_ok(kb, argc) {
+        return None;
+    }
+    Some((
+        math_val.bits(),
+        math_oid,
+        math_obj.shape,
+        slot,
+        fn_val.bits(),
+        kb,
+    ))
 }
 
 /// Classifies a compile-time `Value` pointing to a built-in `NativeFn` into a `KnownBuiltin`.
@@ -408,6 +472,61 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
         }
     }
 
+    // Infer known builtin root shapes from `GetGlobal("DataView"/"Map"/"Set"/"WeakMap") + Construct`
+    // (propagated through `Move`) so cold (`state == 0`) prototype method ICs work seamlessly on
+    // early Loop-1 OSR before later loops have ever run!
+    let mut ctor_root_shape: Vec<Option<u32>> = vec![None; max_regs];
+    let mut last_global: Vec<Option<Atom>> = vec![None; max_regs];
+    for ins in &chunk.code {
+        let dst = ins.dst as usize;
+        match ins.op {
+            Op::GetGlobal => {
+                if dst < max_regs {
+                    last_global[dst] = Some(Atom(ins.get_u32()));
+                }
+            }
+            Op::Construct => {
+                if dst < max_regs {
+                    let root = last_global
+                        .get(ins.a as usize)
+                        .copied()
+                        .flatten()
+                        .and_then(|atom| match vm.interner.resolve(atom) {
+                            "DataView" if vm.heap.data_view_proto != u32::MAX => {
+                                Some(vm.heap.data_view_root_shape)
+                            }
+                            "Map" if vm.heap.map_proto != u32::MAX => Some(vm.heap.map_root_shape),
+                            "Set" if vm.heap.set_proto != u32::MAX => Some(vm.heap.set_root_shape),
+                            "WeakMap" if vm.heap.weak_map_proto != u32::MAX => {
+                                Some(vm.heap.weak_map_root_shape)
+                            }
+                            _ => None,
+                        });
+                    if let Some(rs) = root {
+                        ctor_root_shape[dst] = Some(rs);
+                    }
+                    last_global[dst] = None;
+                }
+            }
+            Op::Move => {
+                let src = ins.a as usize;
+                if dst < max_regs && src < max_regs {
+                    if ctor_root_shape[dst].is_none() {
+                        ctor_root_shape[dst] = ctor_root_shape[src];
+                    }
+                    last_global[dst] = last_global[src];
+                }
+            }
+            _ => {
+                if let Some(w) = pic::instr_writes_reg(*ins) {
+                    if (w as usize) < max_regs {
+                        last_global[w as usize] = None;
+                    }
+                }
+            }
+        }
+    }
+
     // One pass of copy propagation across `Move` instructions (only when target has no shapes yet)
     for ins in &chunk.code {
         if ins.op == Op::Move {
@@ -420,7 +539,8 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
         }
     }
 
-    // Fill cold (`state == 0`) GetProp / SetProp ICs from observed shapes on the same register
+    // Fill cold (`state == 0`) GetProp / SetProp ICs from observed shapes on the same register,
+    // or synthesized builtin prototype ICs (`state == 3`) from constructor root shapes.
     for ins in &chunk.code {
         match ins.op {
             Op::GetProp => {
@@ -429,10 +549,22 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
                     continue;
                 }
                 let shapes = &reg_shapes[ins.a as usize];
+                let atom = ics[ic_idx].atom;
                 if shapes.is_empty() {
+                    if let Some(root_sid) = ctor_root_shape[ins.a as usize] {
+                        if let Some((proto_obj, slot, fn_val)) =
+                            pic::resolve_proto_prop_for_shape(vm, root_sid, atom)
+                        {
+                            if classify_builtin(vm, fn_val).is_some() {
+                                ics[ic_idx].state = 3;
+                                ics[ic_idx].shape_id = root_sid;
+                                ics[ic_idx].proto_obj = proto_obj;
+                                ics[ic_idx].slot = slot;
+                            }
+                        }
+                    }
                     continue;
                 }
-                let atom = ics[ic_idx].atom;
                 let mut resolved_entries: Vec<(u32, u16)> = Vec::with_capacity(shapes.len());
                 let mut all_ok = true;
                 for &sid in shapes {
@@ -1014,125 +1146,6 @@ pub extern "C" fn jit_set_own_str_prop(
         return 1;
     }
     0
-}
-
-#[cold]
-#[inline(never)]
-fn push_obj_slow(vm: &mut Vm, obj: JsObject) -> u32 {
-    if let Some(fid) = vm.heap.free_objects.pop() {
-        vm.heap.objects[fid as usize] = obj;
-        fid
-    } else {
-        let nid = vm.heap.objects.len() as u32;
-        vm.heap.objects.push(obj);
-        vm.objects_ptr = vm.heap.objects.as_ptr();
-        vm.objects_len = vm.heap.objects.len();
-        nid
-    }
-}
-
-/// Register-passed fast object literal allocation for 2-field plain objects with a known `shape_id`.
-/// Writes directly in-place into recycled free slots or `objects` spare capacity (zero 64B stack copy!).
-pub extern "C" fn jit_alloc_lit_2(vm: *mut Vm, shape_id: u32, v0: u64, v1: u64) -> u64 {
-    let vm = unsafe { &mut *vm };
-    vm.heap.alloc_since_gc += 1;
-    let obj_val = JsObject {
-        shape: shape_id,
-        kind: ObjKind::Plain,
-        flags: 0,
-        slot_len: 2,
-        extra: u32::MAX,
-        overflow: u32::MAX,
-        inline_slots: [
-            Value::from_bits(v0),
-            Value::from_bits(v1),
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-        ],
-    };
-    if let Some(fid) = vm.heap.free_objects.pop() {
-        unsafe {
-            std::ptr::write(vm.heap.objects.as_mut_ptr().add(fid as usize), obj_val);
-        }
-        return Value::from_obj_id(fid).bits();
-    }
-    let len = vm.heap.objects.len();
-    if len < vm.heap.objects.capacity() {
-        unsafe {
-            std::ptr::write(vm.heap.objects.as_mut_ptr().add(len), obj_val);
-            vm.heap.objects.set_len(len + 1);
-        }
-        vm.objects_len = len + 1;
-        return Value::from_obj_id(len as u32).bits();
-    }
-    let id = push_obj_slow(vm, obj_val);
-    Value::from_obj_id(id).bits()
-}
-
-/// Register-passed fast object literal allocation for 4-field plain objects with a known `shape_id`.
-pub extern "C" fn jit_alloc_lit_4(
-    vm: *mut Vm,
-    shape_id: u32,
-    v0: u64,
-    v1: u64,
-    v2: u64,
-    v3: u64,
-) -> u64 {
-    let vm = unsafe { &mut *vm };
-    vm.heap.alloc_since_gc += 1;
-    let obj_val = JsObject {
-        shape: shape_id,
-        kind: ObjKind::Plain,
-        flags: 0,
-        slot_len: 4,
-        extra: u32::MAX,
-        overflow: u32::MAX,
-        inline_slots: [
-            Value::from_bits(v0),
-            Value::from_bits(v1),
-            Value::from_bits(v2),
-            Value::from_bits(v3),
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-        ],
-    };
-    if let Some(fid) = vm.heap.free_objects.pop() {
-        unsafe {
-            std::ptr::write(vm.heap.objects.as_mut_ptr().add(fid as usize), obj_val);
-        }
-        return Value::from_obj_id(fid).bits();
-    }
-    let len = vm.heap.objects.len();
-    if len < vm.heap.objects.capacity() {
-        unsafe {
-            std::ptr::write(vm.heap.objects.as_mut_ptr().add(len), obj_val);
-            vm.heap.objects.set_len(len + 1);
-        }
-        vm.objects_len = len + 1;
-        return Value::from_obj_id(len as u32).bits();
-    }
-    let id = push_obj_slow(vm, obj_val);
-    Value::from_obj_id(id).bits()
-}
-
-/// Fast object literal allocation for `1..=INLINE_SLOTS` fields with a known `shape_id`.
-pub extern "C" fn jit_alloc_lit_inline(
-    vm: *mut Vm,
-    shape_id: u32,
-    vals_ptr: *const u64,
-    count: u32,
-) -> u64 {
-    let vm = unsafe { &mut *vm };
-    let n = (count as usize).min(INLINE_SLOTS);
-    let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, n) };
-    vm.heap.alloc_since_gc += 1;
-    let mut obj = JsObject::new(shape_id, ObjKind::Plain, u32::MAX);
-    obj.slot_len = n as u16;
-    obj.inline_slots[..n].copy_from_slice(slice);
-    let id = push_obj_slow(vm, obj);
-    Value::from_obj_id(id).bits()
 }
 
 // ============================================================================
