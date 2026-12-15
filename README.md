@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>A from-scratch JavaScript &amp; TypeScript engine written in Rust.</strong><br/>
-  Faster than V8 and Bun across real-world workloads &middot; ~2 ms cold startup &middot; Native TypeScript &middot; Direct JS/TS-to-WebAssembly AOT.
+  Faster than Node 26 LTS (V8 14.6) and Bun 1.4.5 across real-world workloads &middot; ~2 ms cold startup &middot; Native TypeScript &middot; Direct JS/TS-to-WebAssembly AOT.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-v0.4.3-1F2937?style=flat-square" alt="v0.4.3" />
-  <img src="https://img.shields.io/badge/vs%20V8%20(Node%2024)-1.59%C3%97%E2%80%931.70%C3%97-FF2E4D?style=flat-square" alt="1.59x-1.70x vs V8" />
-  <img src="https://img.shields.io/badge/vs%20Bun%20(JSC%201.4)-1.08%C3%97%E2%80%931.14%C3%97-FF7A18?style=flat-square" alt="1.08x-1.14x vs Bun" />
+  <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.40%C3%97%E2%80%931.50%C3%97-FF2E4D?style=flat-square" alt="1.40x-1.50x vs Node 26 LTS" />
+  <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.04%C3%97%E2%80%931.10%C3%97-FF7A18?style=flat-square" alt="1.04x-1.10x vs Bun 1.4.5" />
   <img src="https://img.shields.io/badge/Test262-87.93%25%20(34%2C211%2F38%2C909)-2EA043?style=flat-square" alt="Test262 87.93%" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
@@ -30,7 +30,7 @@
 <br/>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="amage-kodra v0.4.3 benchmark summary vs V8 and Bun" width="900" />
+  <img src="assets/benchmarks.svg" alt="amage-kodra v0.4.3 benchmark summary vs Node 26 LTS and Bun 1.4.5" width="900" />
 </p>
 
 ---
@@ -72,7 +72,7 @@ cargo build --release --bin kodra
 
 ## Benchmarks
 
-Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) comparing **Kodra JIT**, **Node v24 (V8)**, and **Bun 1.4.4 (JSC)**. Every run enforces **exact checksum parity (20/20 OK)** across all engines.
+Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) comparing **Kodra JIT**, **Node.js `v26.15.0` Active LTS (V8 `14.6.202.34`)**, and **Bun `1.4.5` (JSC)**. Every run enforces **exact checksum parity (20/20 OK)** across all engines.
 
 - **Execution time:** median of 5 alternating runs (in-script `performance.now()`, excluding warmup and startup).
 - **Cold startup:** median of 15 alternating cold process spawns (wall clock).
@@ -80,70 +80,70 @@ Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) co
 
 ### Production VPS — AMD EPYC 32 vCPU (Ubuntu 24.04 Native)
 
-> **vs V8 (Node v24.22.3):** **17 / 20 wins**, **`1.59×` overall geomean** (Core `6/6` at `1.89×` · Real-World `11/14` at **`1.48×`**)
-> **vs Bun (JSC 1.4.4):** **10 / 20 wins**, **`1.08×` overall geomean** (Core `5/6` at `1.37×` · Real-World `5/14` at `0.98×`)
+> **vs Node v26.15.0 LTS (V8 14.6):** **16 / 20 wins**, **`1.50×` overall geomean** (Core `6/6` at `1.65×` · Real-World `10/14` at **`1.44×`**)
+> **vs Bun 1.4.5 (JSC):** **10 / 20 wins**, **`1.04×` overall geomean** (Core `4/6` at `1.30×` · Real-World `6/14` at `0.95×`)
 
-| Benchmark | Node v24 (V8) | Bun 1.4.4 (JSC) | Kodra JIT | vs V8 | vs Bun |
+| Benchmark | Node v26.15.0 (V8) | Bun 1.4.5 (JSC) | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` — 50M i32 loop | 30.44 ms | 25.69 ms | **13.47 ms** | **2.26×** | **1.91×** |
-| `02_fib_recursive` — `fib(36)` | 230.73 ms | 158.80 ms | **133.71 ms** | **1.73×** | **1.19×** |
-| `03_sieve_primes` — sieve up to 200k | 12.74 ms | 10.21 ms | **9.33 ms** | **1.37×** | **1.09×** |
-| `04_resumo_cobranca` — 20k × 25 billing | 10.86 ms | 2.41 ms | **2.64 ms** | **4.11×** | 0.91× |
-| `05_convex_json_pipeline` — JSON map/filter | 17.09 ms | 12.63 ms | **8.88 ms** | **1.92×** | **1.42×** |
-| `06_shapes_polymorphic` — polymorphic IC | 9.65 ms | 18.43 ms | **8.80 ms** | **1.10×** | **2.09×** |
-| `07_json_large_payload` — 1.4 MB JSON | 73.23 ms | 59.34 ms | **39.87 ms** | **1.84×** | **1.49×** |
-| `08_regexp_log_parser` — 18k log lines | 22.69 ms | 19.75 ms | 28.43 ms | 0.80× | 0.69× |
-| `09_typed_array_binary` — CRC32 + `Float64Array` | 8.63 ms | 8.61 ms | **6.11 ms** | **1.41×** | **1.41×** |
-| `10_async_promise_pipeline` — async/await | 4.67 ms | 3.02 ms | **3.49 ms** | **1.34×** | 0.87× |
-| `11_closures_higher_order` — closures & HOFs | 21.33 ms | 11.91 ms | **14.08 ms** | **1.51×** | 0.85× |
-| `12_map_set_index_join` — 50k × 10k join | 52.31 ms | 48.45 ms | **50.04 ms** | **1.05×** | 0.97× |
-| `13_string_template_builder` — HTML templates | 166.08 ms | 154.47 ms | 175.27 ms | 0.95× | 0.88× |
-| `14_tree_ast_eval` — AST eval + GC stress | 64.09 ms | 30.82 ms | **26.98 ms** | **2.38×** | **1.14×** |
-| `15_array_sort_objects` — 30k × 4 object sort | 87.99 ms | 54.33 ms | **61.84 ms** | **1.42×** | 0.88× |
-| `16_bigint_crypto_math` — 256-bit `BigInt` | 39.50 ms | 12.77 ms | **14.04 ms** | **2.81×** | 0.91× |
-| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 42.10 ms | 16.24 ms | **21.16 ms** | **1.99×** | 0.77× |
-| `18_date_billing_schedule` — `Date` + ISO-8601 | 38.81 ms | 18.01 ms | **12.72 ms** | **3.05×** | **1.42×** |
-| `19_generator_stream_etl` — 60k generator ETL | 19.16 ms | 15.22 ms | 20.02 ms | 0.96× | 0.76× |
-| `20_typescript_real_service.ts` — native TS | 12.40 ms | 12.51 ms | **11.70 ms** | **1.06×** | **1.07×** |
+| `01_sum_loop` — 50M i32 loop | 30.19 ms | 25.66 ms | **12.41 ms** | **2.43×** | **2.07×** |
+| `02_fib_recursive` — `fib(36)` | 215.69 ms | 147.48 ms | **126.54 ms** | **1.70×** | **1.17×** |
+| `03_sieve_primes` — sieve up to 200k | 10.45 ms | 8.38 ms | **9.58 ms** | **1.09×** | 0.87× |
+| `04_resumo_cobranca` — 20k × 25 billing | 8.60 ms | 2.81 ms | **3.03 ms** | **2.84×** | 0.93× |
+| `05_convex_json_pipeline` — JSON map/filter | 13.27 ms | 12.48 ms | **10.05 ms** | **1.32×** | **1.24×** |
+| `06_shapes_polymorphic` — polymorphic IC | 9.07 ms | 15.45 ms | **7.66 ms** | **1.18×** | **2.02×** |
+| `07_json_large_payload` — 1.4 MB JSON | 74.17 ms | 63.58 ms | **44.78 ms** | **1.66×** | **1.42×** |
+| `08_regexp_log_parser` — 18k log lines | 22.67 ms | 17.42 ms | 28.07 ms | 0.81× | 0.62× |
+| `09_typed_array_binary` — CRC32 + `Float64Array` | 7.88 ms | 7.05 ms | **5.89 ms** | **1.34×** | **1.20×** |
+| `10_async_promise_pipeline` — async/await | 7.94 ms | 2.94 ms | **3.62 ms** | **2.19×** | 0.81× |
+| `11_closures_higher_order` — closures & HOFs | 16.06 ms | 9.83 ms | **13.69 ms** | **1.17×** | 0.72× |
+| `12_map_set_index_join` — 50k × 10k join | 37.44 ms | 46.66 ms | 46.78 ms | 0.80× | 1.00× |
+| `13_string_template_builder` — HTML templates | 126.63 ms | 125.41 ms | 141.20 ms | 0.90× | 0.89× |
+| `14_tree_ast_eval` — AST eval + GC stress | 36.62 ms | 23.48 ms | **24.41 ms** | **1.50×** | 0.96× |
+| `15_array_sort_objects` — 30k × 4 object sort | 66.96 ms | 48.57 ms | **59.79 ms** | **1.12×** | 0.81× |
+| `16_bigint_crypto_math` — 256-bit `BigInt` | 28.00 ms | 10.74 ms | **10.42 ms** | **2.69×** | **1.03×** |
+| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 33.23 ms | 13.26 ms | **13.10 ms** | **2.54×** | **1.01×** |
+| `18_date_billing_schedule` — `Date` + ISO-8601 | 41.57 ms | 15.37 ms | **12.15 ms** | **3.42×** | **1.27×** |
+| `19_generator_stream_etl` — 60k generator ETL | 18.62 ms | 15.41 ms | 18.72 ms | 0.99× | 0.82× |
+| `20_typescript_real_service.ts` — native TS | 13.99 ms | 11.06 ms | **10.77 ms** | **1.30×** | **1.03×** |
 
 ### Cold Process Startup (median of 15 runs)
 
-| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra | VPS Speedup | Desktop Kodra | Desktop Speedup |
+| Workload | VPS Node v26 | VPS Bun 1.4.5 | VPS Kodra | VPS Speedup | Desktop Kodra | Desktop Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 50.06 ms | 17.38 ms | **8.39 ms** | **5.97× V8 · 2.07× Bun** | **2.05 ms** | **9.29× V8 · 2.58× Bun** |
-| `run small.ts` (Native TS) | 125.56 ms | 19.29 ms | **8.09 ms** | **15.52× V8 · 2.38× Bun** | **2.10 ms** | **19.70× V8 · 7.47× Bun** |
+| `eval "1+1"` (JS) | 52.01 ms | 19.00 ms | **7.13 ms** | **7.29× V8 · 2.66× Bun** | **1.99 ms** | **8.88× V8 · 1.62× Bun** |
+| `run small.ts` (Native TS) | 100.84 ms | 20.34 ms | **7.54 ms** | **13.37× V8 · 2.70× Bun** | **2.03 ms** | **17.47× V8 · 6.34× Bun** |
 
 <details>
-<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 15/20 vs V8 (1.70×), 13/20 vs Bun (1.14×)</strong></summary>
+<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 14/20 vs Node 26 LTS (1.40×), 10/20 vs Bun 1.4.5 (1.10×)</strong></summary>
 
 <br/>
 
-Measured on Arch Linux (WSL2, idle `loadavg 0.27`), Node `v24.22.1`, Bun `1.4.4`:
-- **vs V8:** **15 / 20 wins**, **`1.70×` overall geomean** (Core `3.02×` · Real-World `10/14` at `1.33×`)
-- **vs Bun:** **13 / 20 wins**, **`1.14×` overall geomean** (Core `5/6` at `1.53×` · Real-World `8/14` at `1.00×`)
+Measured on Arch Linux (WSL2, idle `loadavg 0.12`), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
+- **vs V8 (Node 26 LTS):** **14 / 20 wins**, **`1.40×` overall geomean** (Core `6/6` at `1.77×` · Real-World `8/14` at `1.27×`)
+- **vs Bun 1.4.5:** **10 / 20 wins**, **`1.10×` overall geomean** (Core `5/6` at `1.56×` · Real-World `5/14` at `0.95×`)
 
-| Benchmark | Node v24.22.1 | Bun 1.4.4 | Kodra JIT | vs V8 | vs Bun |
+| Benchmark | Node v26.15.0 | Bun 1.4.5 | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` | 207.84 ms | 11.88 ms | **3.71 ms** | **56.02×** | **3.20×** |
-| `02_fib_recursive` | 74.96 ms | 46.56 ms | **40.05 ms** | **1.87×** | **1.16×** |
-| `03_sieve_primes` | 4.65 ms | 4.03 ms | **2.66 ms** | **1.75×** | **1.52×** |
-| `04_resumo_cobranca` | 2.76 ms | 0.84 ms | **1.08 ms** | **2.56×** | 0.78× |
-| `05_convex_json_pipeline` | 5.22 ms | 4.45 ms | **3.07 ms** | **1.70×** | **1.45×** |
-| `06_shapes_polymorphic` | 2.58 ms | 5.54 ms | 2.72 ms | 0.95× | **2.04×** |
-| `07_json_large_payload` | 23.10 ms | 18.70 ms | **13.87 ms** | **1.67×** | **1.35×** |
-| `08_regexp_log_parser` | 6.31 ms | 5.48 ms | 7.66 ms | 0.82× | 0.72× |
-| `09_typed_array_binary` | 3.03 ms | 3.32 ms | **2.62 ms** | **1.16×** | **1.27×** |
-| `10_async_promise_pipeline` | 1.76 ms | 1.07 ms | **1.01 ms** | **1.74×** | **1.06×** |
-| `11_closures_higher_order` | 5.22 ms | 3.73 ms | **4.93 ms** | **1.06×** | 0.76× |
-| `12_map_set_index_join` | 15.13 ms | 17.71 ms | **14.20 ms** | **1.07×** | **1.25×** |
-| `13_string_template_builder` | 48.55 ms | 36.80 ms | **39.75 ms** | **1.22×** | 0.93× |
-| `14_tree_ast_eval` | 12.08 ms | 8.15 ms | **7.67 ms** | **1.57×** | **1.06×** |
-| `15_array_sort_objects` | 20.82 ms | 19.17 ms | 26.89 ms | 0.77× | 0.71× |
-| `16_bigint_crypto_math` | 9.05 ms | 3.89 ms | **3.82 ms** | **2.37×** | **1.02×** |
-| `17_proxy_reactive_state` | 8.34 ms | 3.59 ms | **3.26 ms** | **2.56×** | **1.10×** |
-| `18_date_billing_schedule` | 10.40 ms | 6.13 ms | **3.75 ms** | **2.77×** | **1.63×** |
-| `19_generator_stream_etl` | 4.92 ms | 4.45 ms | 6.60 ms | 0.75× | 0.67× |
-| `20_typescript_real_service.ts` | 3.37 ms | 3.58 ms | 3.75 ms | 0.90× | 0.95× |
+| `01_sum_loop` | 11.24 ms | 11.02 ms | **3.70 ms** | **3.04×** | **2.98×** |
+| `02_fib_recursive` | 71.75 ms | 44.09 ms | **38.67 ms** | **1.86×** | **1.14×** |
+| `03_sieve_primes` | 4.58 ms | 4.19 ms | **2.72 ms** | **1.68×** | **1.54×** |
+| `04_resumo_cobranca` | 2.20 ms | 0.85 ms | **0.95 ms** | **2.32×** | 0.89× |
+| `05_convex_json_pipeline` | 3.54 ms | 4.68 ms | **3.11 ms** | **1.14×** | **1.50×** |
+| `06_shapes_polymorphic` | 3.00 ms | 5.03 ms | **2.48 ms** | **1.21×** | **2.03×** |
+| `07_json_large_payload` | 21.45 ms | 19.09 ms | **14.27 ms** | **1.50×** | **1.34×** |
+| `08_regexp_log_parser` | 6.66 ms | 5.09 ms | 7.92 ms | 0.84× | 0.64× |
+| `09_typed_array_binary` | 3.06 ms | 3.24 ms | **2.63 ms** | **1.16×** | **1.23×** |
+| `10_async_promise_pipeline` | 1.88 ms | 0.96 ms | **1.00 ms** | **1.88×** | 0.96× |
+| `11_closures_higher_order` | 6.14 ms | 3.80 ms | **4.89 ms** | **1.26×** | 0.78× |
+| `12_map_set_index_join` | 11.74 ms | 18.14 ms | 13.63 ms | 0.86× | **1.33×** |
+| `13_string_template_builder` | 36.26 ms | 35.16 ms | 38.93 ms | 0.93× | 0.90× |
+| `14_tree_ast_eval` | 12.42 ms | 6.80 ms | **7.46 ms** | **1.66×** | 0.91× |
+| `15_array_sort_objects` | 20.97 ms | 18.40 ms | 26.29 ms | 0.80× | 0.70× |
+| `16_bigint_crypto_math` | 8.26 ms | 3.25 ms | **3.81 ms** | **2.17×** | 0.85× |
+| `17_proxy_reactive_state` | 8.18 ms | 3.27 ms | **3.16 ms** | **2.59×** | **1.03×** |
+| `18_date_billing_schedule` | 9.53 ms | 5.26 ms | **3.78 ms** | **2.52×** | **1.39×** |
+| `19_generator_stream_etl` | 4.34 ms | 4.62 ms | 6.39 ms | 0.68× | 0.72× |
+| `20_typescript_real_service.ts` | 3.23 ms | 3.39 ms | 3.87 ms | 0.83× | 0.88× |
 
 </details>
 
@@ -293,7 +293,7 @@ cargo build --release --bin kodra-test262
 ## Roadmap
 
 - **Convex W1 production runtime adapter:** wire `kodra-vm` + `kodra-wasm-aot` into Convex's isolate/syscall layer (`fetch`, `crypto.subtle`, `URL`, `Headers`, `ReadableStream`, deterministic `Date`/`Math.random`, Convex `db`/`storage`/`scheduler`) with full sandbox hardening.
-- **Close the remaining 3 / 20 benchmarks vs V8:** push `08_regexp_log_parser`, `13_string_template_builder`, and `19_generator_stream_etl` past V8 for a clean **20 / 20** sweep.
+- **Close the remaining 4 / 20 benchmarks vs Node 26 (V8 14.6):** push `12_map_set_index_join`, `08_regexp_log_parser`, `13_string_template_builder`, and `19_generator_stream_etl` past V8 for a clean **20 / 20** sweep.
 - **ES2025/2026 completeness:** `FinalizationRegistry`, `Intl` (`DateTimeFormat`, `NumberFormat`, `Collator`), `RegExp` `v`-mode Unicode sets, and Stage 3 proposals (`using` / `await using`).
 
 ---
