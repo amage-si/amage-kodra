@@ -5,22 +5,22 @@
 <h1 align="center">amage-kodra</h1>
 
 <p align="center">
-  <strong>A from-scratch JavaScript &amp; TypeScript engine written in Rust.</strong><br/>
-  Faster than Node 26 LTS (V8 14.6) and Bun 1.4.5 across real-world workloads &middot; ~2 ms cold startup &middot; Native TypeScript &middot; Direct JS/TS-to-WebAssembly AOT.
+  <strong>A from-scratch, sandbox-hardened JavaScript &amp; TypeScript engine written in Rust.</strong><br/>
+  Faster than Node 26 LTS (V8 14.6) and Bun 1.4.5 &middot; ~2 ms cold startup &middot; Native TypeScript &middot; Full Web Platform &amp; Pure-Rust SubtleCrypto &middot; WebAssembly AOT.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.3-1F2937?style=flat-square" alt="v0.4.3" />
-  <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.40%C3%97%E2%80%931.50%C3%97-FF2E4D?style=flat-square" alt="1.40x-1.50x vs Node 26 LTS" />
-  <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.04%C3%97%E2%80%931.10%C3%97-FF7A18?style=flat-square" alt="1.04x-1.10x vs Bun 1.4.5" />
+  <img src="https://img.shields.io/badge/version-v0.4.4-1F2937?style=flat-square" alt="v0.4.4" />
+  <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.36%C3%97%E2%80%931.51%C3%97%20(18%2F20)-FF2E4D?style=flat-square" alt="1.36x-1.51x vs Node 26 LTS" />
+  <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.05%C3%97%E2%80%931.06%C3%97%20(11%2F20)-FF7A18?style=flat-square" alt="1.05x-1.06x vs Bun 1.4.5" />
   <img src="https://img.shields.io/badge/Test262-87.93%25%20(34%2C211%2F38%2C909)-2EA043?style=flat-square" alt="Test262 87.93%" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
 
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> &middot;
+  <a href="#production-sandbox--web-platform">Sandbox &amp; Web APIs</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
-  <a href="#why-amage-kodra">Why Kodra</a> &middot;
   <a href="#webassembly-aot">WebAssembly AOT</a> &middot;
   <a href="#standards-conformance-tc39-test262">Test262</a> &middot;
   <a href="#architecture">Architecture</a> &middot;
@@ -30,20 +30,20 @@
 <br/>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="amage-kodra v0.4.3 benchmark summary vs Node 26 LTS and Bun 1.4.5" width="900" />
+  <img src="assets/benchmarks.svg" alt="amage-kodra v0.4.4 benchmark summary vs Node 26 LTS and Bun 1.4.5" width="900" />
 </p>
 
 ---
 
 ## Why amage-kodra?
 
-Built by **AMAGE Systems Infrastructure (`amage-si`)** for native execution, AI coding-agent workflows, and WebAssembly serverless runtimes:
+Built by **AMAGE Systems Infrastructure (`amage-si`)** for multi-tenant serverless isolates, AI coding-agent workflows, and WebAssembly runtimes:
 
-- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. An 11-crate workspace (~140k LOC, 0 circular dependencies, 0 compiler warnings).
-- **Fast from millisecond one** — smart bytecode tier-up runs short scripts in **~2 ms** with zero JIT compile tax, while hot loops and functions compile on the fly with real **On-Stack Replacement (OSR)** and a **3-tier Cranelift JIT**.
-- **Zero-config native TypeScript** — built-in TypeScript stripper & lowerer (`< 1 ms` per 1,000 lines) preserving exact 1:1 line/column mappings. Run `.ts` and `.mts` files directly with zero build step.
-- **Direct JS/TS-to-WebAssembly AOT** — compile JavaScript or TypeScript straight into `.wasm` modules as small as **103 bytes** (standalone) or **~3 µs/query** serverless handlers on Wasmtime 51.
-- **Built for humans and AI agents** — structured `--json` diagnostics (`KODRA_E1xxx..E7xxx` codes, `explain`, `Did you mean?`), static module-graph checker (`kodra check`), and an isolated parallel test runner (`kodra test`).
+- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. An 11-crate workspace (~162k LOC, 0 circular dependencies, 0 compiler warnings, zero external crypto crates).
+- **Fast from millisecond one** — smart bytecode tier-up runs short scripts in **~2 ms** with zero JIT compile tax, while hot loops and functions compile on the fly with real **On-Stack Replacement (OSR)** and a **3-tier Cranelift JIT** (`18 / 20` wins vs Node 26 LTS on VPS).
+- **Hardened multi-tenant sandbox** — uncatchable cross-thread CPU interrupts (`< 10 ms` even inside JIT loops), CPU timeout excluding paused host I/O, deterministic fuel, hard heap memory caps with rescue GC, anti-ReDoS RegExp step caps, BigInt bit limits, and pluggable deterministic `HostClock` / `HostRng` / `HostFetch`.
+- **Zero-config native TypeScript & full Web Platform** — run `.ts`/`.mts` directly (`< 1 ms` per 1k LOC), with WHATWG `URL`, `structuredClone`, `Headers`, `Request`, `Response`, `fetch`, `Blob`/`File`, `ReadableStream`/`WritableStream`/`TransformStream`, `AbortController`, and pure-Rust `crypto.subtle` (SHA-1..512, HMAC, AES-GCM/CBC/CTR, PBKDF2, HKDF, Ed25519).
+- **Direct JS/TS-to-WebAssembly AOT** — compile JS/TS straight into `.wasm` modules as small as **103 bytes** (standalone) or **~3 µs/query** sandboxed Wasmtime 51 handlers (`StoreLimits` + `fuel` + `epoch_interruption`).
 
 ---
 
@@ -57,16 +57,30 @@ cargo build --release --bin kodra
 ./target/release/kodra app.ts
 ./target/release/kodra eval --ts "const add = (a: number, b: number): number => a + b; add(20, 22)"
 
-# Agent-grade JSON output, static check, parallel tests & Wasm AOT
+# Run untrusted code inside a hardened serverless sandbox (human or --json)
+./target/release/kodra eval --sandbox --timeout-ms 50 --max-heap-mb 32 --json "while (true) {}"
+./target/release/kodra eval --sandbox --seed 42 --fixed-now-ms 1700000000000 "Date.now() + ':' + crypto.randomUUID()"
+
+# Agent-grade static check, parallel tests, Wasm AOT, REPL & error docs
 ./target/release/kodra check src/ --json
 ./target/release/kodra test --timeout 5000 --json
 ./target/release/kodra wasm build handler.ts -o handler.wasm --mode dynamic --json
-
-# Interactive TypeScript REPL, source-annotated disassembler & error docs
-./target/release/kodra repl --ts
-./target/release/kodra disasm app.ts
-./target/release/kodra explain KODRA_E3001
+./target/release/kodra explain KODRA_E8001
 ```
+
+---
+
+## Production Sandbox & Web Platform
+
+Engineered to safely execute untrusted third-party JS/TS at server density (e.g. Convex-style queries, mutations, and HTTP actions) with **zero ambient OS/network access** and **zero overhead when unrestricted**:
+
+| Pillar | What's Built & Verified |
+|---|---|
+| **CPU & Fuel Control** | Uncatchable cross-thread `InterruptHandle`, CPU `timeout_ms` with `pause_cpu_timer()`/`resume_cpu_timer()` (excluding paused DB/network I/O waits), deterministic `max_fuel`, enforced across interpreter, generators, microtasks & Cranelift JIT (2-level 4,096-iter strip-mining = 0 extra inner-loop instructions). Codes `KODRA_E8001`, `KODRA_E8002`, `KODRA_E8004`. |
+| **Memory & Anti-DoS Fortress** | Hard `max_heap_bytes` cap (`KODRA_E8003`) accounting for objects, strings, arrays, `ArrayBuffer`/`TypedArray`/`SharedArrayBuffer`, `Map`/`Set`, `BigInt`, and `JSON.parse`/`JSON.stringify` DAG bombs — triggers rescue GC before OOM. Anti-ReDoS RegExp backtracking step cap (`KODRA_E8005`), BigInt bit-width cap (`KODRA_E8006`), and **1,200-program anti-crash chaos fuzzer** (0 panics in `96 ms`). |
+| **Determinism & Isolation** | Pluggable `HostClock` (`fixed_now_ms`), `HostRng` (`rng_seed`), `HostFetch` (zero ambient network by default), in-memory `console.*` capture with byte cap, optional `allow_eval: false`, and `Vm::reset_for_reuse()`. |
+| **Web Platform Core** | WHATWG `URL` & live-synced `URLSearchParams` (IPv6 + Punycode), `DOMException`, `atob`/`btoa`, full `structuredClone` (cycles, sparse arrays, 12 `TypedArray`s, atomic `{ transfer }` detach), `crypto.getRandomValues`/`randomUUID`, and **100% pure-Rust `crypto.subtle`** (SHA-1/256/384/512, HMAC, AES-128/192/256 GCM/CBC/CTR, PBKDF2, HKDF, Ed25519) verified **bit-for-bit against NIST/RFC vectors and Node v26.15.0**. |
+| **Fetch, Streams & Wasmtime** | `AbortController`/`AbortSignal` (`any`, `abort`, `timeout`), `Headers`, `Blob`/`File`, `Request`/`Response`, `fetch()` (via `HostFetch` with CPU-timer pause), `ReadableStream`/`WritableStream`/`TransformStream` (`tee`, `pipeTo`, `pipeThrough`, `for await`), `queueMicrotask`, and `WasmSandboxedRuntime` (`StoreLimits` + `fuel` + `epoch_interruption` in Wasmtime 51). |
 
 ---
 
@@ -80,70 +94,70 @@ Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) co
 
 ### Production VPS — AMD EPYC 32 vCPU (Ubuntu 24.04 Native)
 
-> **vs Node v26.15.0 LTS (V8 14.6):** **16 / 20 wins**, **`1.50×` overall geomean** (Core `6/6` at `1.65×` · Real-World `10/14` at **`1.44×`**)
-> **vs Bun 1.4.5 (JSC):** **10 / 20 wins**, **`1.04×` overall geomean** (Core `4/6` at `1.30×` · Real-World `6/14` at `0.95×`)
+> **vs Node v26.15.0 LTS (V8 14.6):** **18 / 20 wins**, **`1.51×` overall geomean** (Core `6/6` at `1.62×` · Real-World `12/14` at **`1.47×`**)
+> **vs Bun 1.4.5 (JSC):** **11 / 20 wins**, **`1.05×` overall geomean** (Core `4/6` at `1.27×` · Real-World `7/14` at `0.97×`)
 
 | Benchmark | Node v26.15.0 (V8) | Bun 1.4.5 (JSC) | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` — 50M i32 loop | 30.19 ms | 25.66 ms | **12.41 ms** | **2.43×** | **2.07×** |
-| `02_fib_recursive` — `fib(36)` | 215.69 ms | 147.48 ms | **126.54 ms** | **1.70×** | **1.17×** |
-| `03_sieve_primes` — sieve up to 200k | 10.45 ms | 8.38 ms | **9.58 ms** | **1.09×** | 0.87× |
-| `04_resumo_cobranca` — 20k × 25 billing | 8.60 ms | 2.81 ms | **3.03 ms** | **2.84×** | 0.93× |
-| `05_convex_json_pipeline` — JSON map/filter | 13.27 ms | 12.48 ms | **10.05 ms** | **1.32×** | **1.24×** |
-| `06_shapes_polymorphic` — polymorphic IC | 9.07 ms | 15.45 ms | **7.66 ms** | **1.18×** | **2.02×** |
-| `07_json_large_payload` — 1.4 MB JSON | 74.17 ms | 63.58 ms | **44.78 ms** | **1.66×** | **1.42×** |
-| `08_regexp_log_parser` — 18k log lines | 22.67 ms | 17.42 ms | 28.07 ms | 0.81× | 0.62× |
-| `09_typed_array_binary` — CRC32 + `Float64Array` | 7.88 ms | 7.05 ms | **5.89 ms** | **1.34×** | **1.20×** |
-| `10_async_promise_pipeline` — async/await | 7.94 ms | 2.94 ms | **3.62 ms** | **2.19×** | 0.81× |
-| `11_closures_higher_order` — closures & HOFs | 16.06 ms | 9.83 ms | **13.69 ms** | **1.17×** | 0.72× |
-| `12_map_set_index_join` — 50k × 10k join | 37.44 ms | 46.66 ms | 46.78 ms | 0.80× | 1.00× |
-| `13_string_template_builder` — HTML templates | 126.63 ms | 125.41 ms | 141.20 ms | 0.90× | 0.89× |
-| `14_tree_ast_eval` — AST eval + GC stress | 36.62 ms | 23.48 ms | **24.41 ms** | **1.50×** | 0.96× |
-| `15_array_sort_objects` — 30k × 4 object sort | 66.96 ms | 48.57 ms | **59.79 ms** | **1.12×** | 0.81× |
-| `16_bigint_crypto_math` — 256-bit `BigInt` | 28.00 ms | 10.74 ms | **10.42 ms** | **2.69×** | **1.03×** |
-| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 33.23 ms | 13.26 ms | **13.10 ms** | **2.54×** | **1.01×** |
-| `18_date_billing_schedule` — `Date` + ISO-8601 | 41.57 ms | 15.37 ms | **12.15 ms** | **3.42×** | **1.27×** |
-| `19_generator_stream_etl` — 60k generator ETL | 18.62 ms | 15.41 ms | 18.72 ms | 0.99× | 0.82× |
-| `20_typescript_real_service.ts` — native TS | 13.99 ms | 11.06 ms | **10.77 ms** | **1.30×** | **1.03×** |
+| `01_sum_loop` — 50M i32 loop | 30.54 ms | 25.31 ms | **12.66 ms** | **2.41×** | **2.00×** |
+| `02_fib_recursive` — `fib(36)` | 215.97 ms | 151.83 ms | **139.07 ms** | **1.55×** | **1.09×** |
+| `03_sieve_primes` — sieve up to 200k | 12.49 ms | 8.46 ms | **9.54 ms** | **1.31×** | 0.89× |
+| `04_resumo_cobranca` — 20k × 25 billing | 8.19 ms | 2.29 ms | **2.98 ms** | **2.75×** | 0.77× |
+| `05_convex_json_pipeline` — JSON map/filter | 12.92 ms | 13.33 ms | **10.08 ms** | **1.28×** | **1.32×** |
+| `06_shapes_polymorphic` — polymorphic IC | 7.75 ms | 15.80 ms | **7.48 ms** | **1.04×** | **2.11×** |
+| `07_json_large_payload` — 1.4 MB JSON | 71.55 ms | 60.17 ms | **42.63 ms** | **1.68×** | **1.41×** |
+| `08_regexp_log_parser` — 18k log lines | 26.34 ms | 19.76 ms | **26.02 ms** | **1.01×** | 0.76× |
+| `09_typed_array_binary` — CRC32 + `Float64Array` | 6.85 ms | 6.96 ms | **5.92 ms** | **1.16×** | **1.18×** |
+| `10_async_promise_pipeline` — async/await | 7.38 ms | 2.91 ms | **3.55 ms** | **2.08×** | 0.82× |
+| `11_closures_higher_order` — closures & HOFs | 19.18 ms | 10.04 ms | **13.86 ms** | **1.38×** | 0.72× |
+| `12_map_set_index_join` — 50k × 10k join | 37.06 ms | 45.93 ms | 43.06 ms | 0.86× | **1.07×** |
+| `13_string_template_builder` — HTML templates | 133.04 ms | 124.01 ms | 152.60 ms | 0.87× | 0.81× |
+| `14_tree_ast_eval` — AST eval + GC stress | 36.30 ms | 23.26 ms | **19.34 ms** | **1.88×** | **1.20×** |
+| `15_array_sort_objects` — 30k × 4 object sort | 54.83 ms | 45.60 ms | **52.51 ms** | **1.04×** | 0.87× |
+| `16_bigint_crypto_math` — 256-bit `BigInt` | 34.82 ms | 12.21 ms | **11.98 ms** | **2.91×** | **1.02×** |
+| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 35.70 ms | 13.05 ms | **15.26 ms** | **2.34×** | 0.86× |
+| `18_date_billing_schedule` — `Date` + ISO-8601 | 34.67 ms | 14.66 ms | **11.12 ms** | **3.12×** | **1.32×** |
+| `19_generator_stream_etl` — 60k generator ETL | 18.87 ms | 13.15 ms | **16.89 ms** | **1.12×** | 0.78× |
+| `20_typescript_real_service.ts` — native TS | 12.07 ms | 11.06 ms | **10.78 ms** | **1.12×** | **1.03×** |
 
 ### Cold Process Startup (median of 15 runs)
 
 | Workload | VPS Node v26 | VPS Bun 1.4.5 | VPS Kodra | VPS Speedup | Desktop Kodra | Desktop Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 52.01 ms | 19.00 ms | **7.13 ms** | **7.29× V8 · 2.66× Bun** | **1.99 ms** | **8.88× V8 · 1.62× Bun** |
-| `run small.ts` (Native TS) | 100.84 ms | 20.34 ms | **7.54 ms** | **13.37× V8 · 2.70× Bun** | **2.03 ms** | **17.47× V8 · 6.34× Bun** |
+| `eval "1+1"` (JS) | 55.66 ms | 19.13 ms | **7.86 ms** | **7.08× V8 · 2.43× Bun** | **2.17 ms** | **8.46× V8 · 1.86× Bun** |
+| `run small.ts` (Native TS) | 101.54 ms | 18.44 ms | **7.40 ms** | **13.72× V8 · 2.49× Bun** | **2.32 ms** | **15.47× V8 · 6.02× Bun** |
 
 <details>
-<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 14/20 vs Node 26 LTS (1.40×), 10/20 vs Bun 1.4.5 (1.10×)</strong></summary>
+<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 15/20 vs Node 26 LTS (1.36×), 11/20 vs Bun 1.4.5 (1.06×)</strong></summary>
 
 <br/>
 
-Measured on Arch Linux (WSL2, idle `loadavg 0.12`), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
-- **vs V8 (Node 26 LTS):** **14 / 20 wins**, **`1.40×` overall geomean** (Core `6/6` at `1.77×` · Real-World `8/14` at `1.27×`)
-- **vs Bun 1.4.5:** **10 / 20 wins**, **`1.10×` overall geomean** (Core `5/6` at `1.56×` · Real-World `5/14` at `0.95×`)
+Measured on Arch Linux (WSL2), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
+- **vs V8 (Node 26 LTS):** **15 / 20 wins**, **`1.36×` overall geomean** (Core `6/6` at `1.60×` · Real-World `9/14` at `1.27×`)
+- **vs Bun 1.4.5:** **11 / 20 wins**, **`1.06×` overall geomean** (Core `5/6` at `1.44×` · Real-World `6/14` at `0.93×`)
 
 | Benchmark | Node v26.15.0 | Bun 1.4.5 | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` | 11.24 ms | 11.02 ms | **3.70 ms** | **3.04×** | **2.98×** |
-| `02_fib_recursive` | 71.75 ms | 44.09 ms | **38.67 ms** | **1.86×** | **1.14×** |
-| `03_sieve_primes` | 4.58 ms | 4.19 ms | **2.72 ms** | **1.68×** | **1.54×** |
-| `04_resumo_cobranca` | 2.20 ms | 0.85 ms | **0.95 ms** | **2.32×** | 0.89× |
-| `05_convex_json_pipeline` | 3.54 ms | 4.68 ms | **3.11 ms** | **1.14×** | **1.50×** |
-| `06_shapes_polymorphic` | 3.00 ms | 5.03 ms | **2.48 ms** | **1.21×** | **2.03×** |
-| `07_json_large_payload` | 21.45 ms | 19.09 ms | **14.27 ms** | **1.50×** | **1.34×** |
-| `08_regexp_log_parser` | 6.66 ms | 5.09 ms | 7.92 ms | 0.84× | 0.64× |
-| `09_typed_array_binary` | 3.06 ms | 3.24 ms | **2.63 ms** | **1.16×** | **1.23×** |
-| `10_async_promise_pipeline` | 1.88 ms | 0.96 ms | **1.00 ms** | **1.88×** | 0.96× |
-| `11_closures_higher_order` | 6.14 ms | 3.80 ms | **4.89 ms** | **1.26×** | 0.78× |
-| `12_map_set_index_join` | 11.74 ms | 18.14 ms | 13.63 ms | 0.86× | **1.33×** |
-| `13_string_template_builder` | 36.26 ms | 35.16 ms | 38.93 ms | 0.93× | 0.90× |
-| `14_tree_ast_eval` | 12.42 ms | 6.80 ms | **7.46 ms** | **1.66×** | 0.91× |
-| `15_array_sort_objects` | 20.97 ms | 18.40 ms | 26.29 ms | 0.80× | 0.70× |
-| `16_bigint_crypto_math` | 8.26 ms | 3.25 ms | **3.81 ms** | **2.17×** | 0.85× |
-| `17_proxy_reactive_state` | 8.18 ms | 3.27 ms | **3.16 ms** | **2.59×** | **1.03×** |
-| `18_date_billing_schedule` | 9.53 ms | 5.26 ms | **3.78 ms** | **2.52×** | **1.39×** |
-| `19_generator_stream_etl` | 4.34 ms | 4.62 ms | 6.39 ms | 0.68× | 0.72× |
-| `20_typescript_real_service.ts` | 3.23 ms | 3.39 ms | 3.87 ms | 0.83× | 0.88× |
+| `01_sum_loop` | 11.20 ms | 11.35 ms | **3.94 ms** | **2.84×** | **2.88×** |
+| `02_fib_recursive` | 72.98 ms | 44.85 ms | **38.77 ms** | **1.88×** | **1.16×** |
+| `03_sieve_primes` | 3.78 ms | 3.77 ms | **2.77 ms** | **1.36×** | **1.36×** |
+| `04_resumo_cobranca` | 2.16 ms | 0.86 ms | **1.32 ms** | **1.64×** | 0.65× |
+| `05_convex_json_pipeline` | 3.57 ms | 4.27 ms | **3.12 ms** | **1.14×** | **1.37×** |
+| `06_shapes_polymorphic` | 3.03 ms | 5.29 ms | **2.44 ms** | **1.24×** | **2.17×** |
+| `07_json_large_payload` | 19.23 ms | 17.89 ms | **13.44 ms** | **1.43×** | **1.33×** |
+| `08_regexp_log_parser` | 6.01 ms | 5.01 ms | 7.48 ms | 0.80× | 0.67× |
+| `09_typed_array_binary` | 3.04 ms | 3.27 ms | **2.87 ms** | **1.06×** | **1.14×** |
+| `10_async_promise_pipeline` | 1.57 ms | 1.00 ms | **0.98 ms** | **1.60×** | **1.02×** |
+| `11_closures_higher_order` | 5.58 ms | 3.65 ms | **4.83 ms** | **1.16×** | 0.76× |
+| `12_map_set_index_join` | 11.42 ms | 16.82 ms | 13.26 ms | 0.86× | **1.27×** |
+| `13_string_template_builder` | 33.98 ms | 30.98 ms | 36.24 ms | 0.94× | 0.85× |
+| `14_tree_ast_eval` | 11.88 ms | 6.54 ms | **8.18 ms** | **1.45×** | 0.80× |
+| `15_array_sort_objects` | 20.45 ms | 18.69 ms | 26.87 ms | 0.76× | 0.70× |
+| `16_bigint_crypto_math` | 8.46 ms | 3.21 ms | **3.67 ms** | **2.31×** | 0.87× |
+| `17_proxy_reactive_state` | 8.03 ms | 3.26 ms | **3.12 ms** | **2.57×** | **1.04×** |
+| `18_date_billing_schedule` | 10.12 ms | 5.49 ms | **3.77 ms** | **2.68×** | **1.46×** |
+| `19_generator_stream_etl` | 8.11 ms | 4.89 ms | **7.18 ms** | **1.13×** | 0.68× |
+| `20_typescript_real_service.ts` | 3.27 ms | 3.68 ms | 4.14 ms | 0.79× | 0.89× |
 
 </details>
 
@@ -151,7 +165,7 @@ Measured on Arch Linux (WSL2, idle `loadavg 0.12`), Node `v26.15.0` (V8 `14.6.20
 
 ## WebAssembly AOT
 
-`kodra-wasm-aot` compiles JS/TS directly to `.wasm` in two modes: **Standalone** (zero imports) and **DynamicHost** (Wasmtime 51 host ABI for full objects, arrays, JSON, and database calls):
+`kodra-wasm-aot` compiles JS/TS directly to `.wasm` in two modes: **Standalone** (zero imports) and **DynamicHost** / **`WasmSandboxedRuntime`** (Wasmtime 51 host ABI with `StoreLimits`, `fuel`, `epoch_interruption`, and `SandboxConfig` propagation):
 
 | Workload | Mode | `.wasm` Size | `wasmtime 51.0.1` | Parity |
 |---|---|---:|---:|:---:|
@@ -169,12 +183,12 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 
 | Test Set | Suites | Passed / Total | Pass Rate | Wall Time |
 |---|---:|---:|---:|---:|
-| Core ES2025 Language & Built-ins | 18 | **30,405 / 34,362** | **88.48%** | 2.83 s (`12,160 tests/s`) |
+| Core ES2025 Language & Built-ins | 18 | **30,405 / 34,362** | **88.48%** | 2.95 s (`11,648 tests/s`) |
 | ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **3,806 / 4,547** | **83.70%** | 0.74 s (`6,127 tests/s`) |
-| **Total Official TC39 Test262** | **31** | **34,211 / 38,909** | **87.93%** | **3.57 s** |
+| **Total Official TC39 Test262** | **31** | **34,211 / 38,909** | **87.93%** | **3.69 s** |
 
 - Async (`$DONE`) conformance: **4,927 / 5,234 (`94.13%`)**.
-- Workspace test suite (`cargo nextest run --release --workspace`): **243 / 243 PASS** in **0.59 s** (V8 parity, GC stress, JIT PIC/OSR/inlining, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT).
+- Workspace test suite (`cargo nextest run --release --workspace`): **291 / 291 PASS** in **0.63 s** (V8 parity, GC stress, JIT PIC/OSR/inlining, sandbox CPU/fuel/JIT interrupt, memory fortress & 1,200-program chaos fuzz, NIST/RFC/Node-v26 Web Crypto parity, Fetch/Streams/Abort, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT & sandbox).
 
 <details>
 <summary><strong>View per-suite breakdown (all 31 TC39 Test262 suites)</strong></summary>
@@ -240,34 +254,34 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
          ▼
   kodra-bytecode      (fixed-width 8-byte register ISA, 4-way PICs, RLE spans)
          │
-         ├──▶ kodra-vm ──▶ Interpreter + Smart Tier-Up / OSR ──▶ kodra-jit (3-tier Cranelift)
+         ├──▶ kodra-vm ──▶ Sandbox + Web Platform + Interpreter/OSR ──▶ kodra-jit (3-tier Cranelift)
          │
-         └──▶ kodra-wasm-aot ──▶ Standalone .wasm / Wasmtime 51 DynamicHost
+         └──▶ kodra-wasm-aot ──▶ Standalone .wasm / Wasmtime 51 WasmSandboxedRuntime
 ```
 
 **Core engine highlights:**
 - **Compact data layout:** 8-byte NaN-boxed `Value`, cache-line-aligned 64-byte `JsObject` (6 inline slots + overflow), 96-byte hidden classes (`Shape`), and 24-byte `JsStr` storing up to **24 ASCII bytes inline with zero heap allocation** (ISO-8601 timestamps & 24-char IDs never call `malloc`).
-- **Fast, bounded GC:** L1-BitSet arena mark-sweep GC with real `WeakMap` ephemeron fixpoint marking and strict JIT/Wasm safepoint guards. Reclaims **2,000,000 objects + nested arrays in 166 ms** while bounding peak arena size at **65,943 slots**.
-- **3-Tier Cranelift JIT:** `fast` (`single_pass`), `mid`, and `opt` tiers with dual-entry OSR, ~10-instruction inline object slab allocation, dominator shape CSE, self-healing 2-way runtime ICs, direct register ABI (`JitFn1`/`JitCmp2Fn`) for `sort`/HOFs, 2-level closure/method inlining, and unboxed `i32`/`Float64Array` loops.
-- **Native SIMD & math fast paths:** Howard Hinnant O(1) `Date` calendar, adaptive TimSort, SSE2 `JSON`/String/`RegExp` scanners, zero-copy generator chain stepper, and Crandall/Barrett 256-bit `BigInt` modular reduction.
+- **Fast, bounded GC & sandbox:** L1-BitSet arena mark-sweep GC with real `WeakMap` ephemeron fixpoint marking, exact post-GC byte reconciliation under `max_heap_bytes`, and strict JIT/Wasm safepoint guards. Reclaims **2,000,000 objects + nested arrays in 166 ms** while bounding peak arena size at **65,943 slots**.
+- **3-Tier Cranelift JIT:** `fast` (`single_pass`), `mid`, and `opt` tiers with dual-entry OSR, ~10-instruction inline object slab allocation, 2-level strip-mined interrupt guards, dominator shape CSE, self-healing 2-way runtime ICs, direct register ABI (`JitFn1`/`JitCmp2Fn`) for `sort`/HOFs, 2-level closure/method inlining, and unboxed `i32`/`Float64Array` loops.
+- **Pure-Rust SIMD, math & Web Platform:** Howard Hinnant O(1) `Date` calendar, adaptive TimSort, SSE2 `JSON`/String/`RegExp` scanners, zero-copy generator chain stepper, Crandall/Barrett 256-bit `BigInt` modular reduction, lazy Web Platform (`URL`, `structuredClone`, `Fetch`, `Streams`, `AbortController`), and pure-Rust `SubtleCrypto` + `Ed25519`.
 
 <details>
-<summary><strong>Explore the 11-crate workspace</strong></summary>
+<summary><strong>Explore the 11-crate workspace (~162k LOC)</strong></summary>
 
 <br/>
 
 | Crate | Responsibility |
 |---|---|
 | `kodra-ast` | Full ES2025/2026 AST, spans, and pre-interned `Atom(u32)` string table |
-| `kodra-diag` | Zero-dependency diagnostics, UTF-16 source mapping, `KODRA_E1xxx..E7xxx` codes, `explain`, JSON v1 writer |
+| `kodra-diag` | Zero-dependency diagnostics, UTF-16 source mapping, `KODRA_E1xxx..E8xxx` codes, `explain`, JSON v1 writer |
 | `kodra-ts` | Native TypeScript stripper & `enum`/parameter-property lowerer with exact `OffsetMap` |
 | `kodra-lexer` | Byte-scanning JS lexer (Unicode escapes, templates, `#private`, BigInt, parse-time RegExp validation) |
 | `kodra-parser` | Recursive-descent + Pratt parser (ASI, strict early errors, ESM, classes, `async`/`await`, generators) |
 | `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, fused compare-and-branch ops, 4-way PICs, disassembler |
-| `kodra-vm` | NaN-boxed runtime, arena ephemeron GC, Hidden Classes, ES2025/2026 stdlib, ES Modules, sync/async generators |
-| `kodra-jit` | 3-tier Cranelift JIT (`0.138.1`) with OSR, inline object slab, dominator CSE, PICs, inlining & unboxed loops |
-| `kodra-wasm-aot` | JS/TS-to-WebAssembly AOT compiler (Standalone + Wasmtime 51 DynamicHost ABI) |
-| `kodra-cli` | `kodra` CLI (`run`, `eval`, `check`, `test`, `wasm build`, `repl`, `disasm`, `explain`, `--json`, `--stats`) |
+| `kodra-vm` | NaN-boxed runtime, arena ephemeron GC, Hidden Classes, multi-tenant Sandbox, ES2025/2026 stdlib, pure-Rust Web Platform (`URL`/`SubtleCrypto`/`Fetch`/`Streams`), ES Modules, sync/async generators |
+| `kodra-jit` | 3-tier Cranelift JIT (`0.138.1`) with OSR, strip-mined interrupt guards, inline object slab, dominator CSE, PICs, inlining & unboxed loops |
+| `kodra-wasm-aot` | JS/TS-to-WebAssembly AOT compiler (Standalone + Wasmtime 51 `WasmSandboxedRuntime`) |
+| `kodra-cli` | `kodra` CLI (`run`, `eval`, `check`, `test`, `wasm build`, `repl`, `disasm`, `explain`, `--sandbox`, `--timeout-ms`, `--max-fuel`, `--max-heap-mb`, `--json`, `--stats`) |
 | `kodra-test262` | Multi-process TC39 Test262 runner (~12k tests/s, `$DONE` async, ESM, crash/timeout isolation) |
 
 </details>
@@ -277,7 +291,7 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 ## Reproducing Benchmarks & Tests
 
 ```bash
-# Run all 243 workspace tests (0 warnings)
+# Run all 291 workspace tests (0 warnings)
 cargo nextest run --release --workspace
 
 # Run the full 20-benchmark suite against Node (V8) & Bun (JSC)
@@ -292,8 +306,8 @@ cargo build --release --bin kodra-test262
 
 ## Roadmap
 
-- **Convex W1 production runtime adapter:** wire `kodra-vm` + `kodra-wasm-aot` into Convex's isolate/syscall layer (`fetch`, `crypto.subtle`, `URL`, `Headers`, `ReadableStream`, deterministic `Date`/`Math.random`, Convex `db`/`storage`/`scheduler`) with full sandbox hardening.
-- **Close the remaining 4 / 20 benchmarks vs Node 26 (V8 14.6):** push `12_map_set_index_join`, `08_regexp_log_parser`, `13_string_template_builder`, and `19_generator_stream_etl` past V8 for a clean **20 / 20** sweep.
+- **Convex W1 / K1 production runtime integration:** plug `kodra-vm` + `kodra-wasm-aot` directly into Convex's isolate/syscall layer (`db`, `storage`, `scheduler`, `fetch`) and validate against the Convex runtime test suite.
+- **Close the final 2 / 20 benchmarks vs Node 26 (V8 14.6):** push `12_map_set_index_join` and `13_string_template_builder` past V8 for a clean **20 / 20** sweep.
 - **ES2025/2026 completeness:** `FinalizationRegistry`, `Intl` (`DateTimeFormat`, `NumberFormat`, `Collator`), `RegExp` `v`-mode Unicode sets, and Stage 3 proposals (`using` / `await using`).
 
 ---
