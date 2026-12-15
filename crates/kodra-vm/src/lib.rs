@@ -7,13 +7,21 @@ pub mod json;
 pub mod modules;
 pub mod proxy_reflect;
 pub mod regexp;
+pub mod sandbox;
 pub mod shape;
 pub mod typed_array;
 pub mod value;
 pub mod vm;
+pub mod web_apis;
+pub mod web_streams;
 
 pub use bigint::BigIntVal;
 pub use gc::{GcStats, INITIAL_GC_THRESHOLD};
+pub use sandbox::{
+    FetchRequest, FetchResponse, HostClock, HostFetch, HostRng, InterruptHandle, SandboxConfig,
+    SandboxState, TerminationReason, INTERRUPT_BUDGET_WATCH, INTERRUPT_CANCELLED, INTERRUPT_FUEL,
+    INTERRUPT_NONE, INTERRUPT_OOM, INTERRUPT_TERMINATE_MASK, INTERRUPT_TIMEOUT,
+};
 pub use heap::{
     ArrayBufferData, ArrayHeader, DataViewData, ErrorData, GeneratorData, GeneratorState, Heap,
     JsObject, ModuleNamespaceData, ObjKind, ProxyData, RawStackFrame, TypedArrayData,

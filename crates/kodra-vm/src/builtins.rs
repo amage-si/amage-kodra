@@ -11,7 +11,6 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::mem::MaybeUninit;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Object integrity & metadata flags stored in unused upper bits of `JsObject.flags`
 /// (bits 0..=2 are reserved by `heap.rs` for `FLAG_IS_PROTO`, `FLAG_GC_MARK`, `FLAG_GC_FREE`).
@@ -2088,10 +2087,12 @@ pub fn install_builtins(vm: &mut Vm) {
     def_global_fn_named(vm, global_obj, "decodeURIComponent", global_decode_uri_component);
     def_global_fn_named(vm, global_obj, "structuredClone", global_structured_clone);
 
-    // Modular ES2025/2026 builtin suites
+    // Modular ES2025/2026 & Web Platform builtin suites
     crate::typed_array::install_typed_array_builtins(vm);
     crate::bigint::install_bigint_builtins(vm);
     crate::proxy_reflect::install_proxy_reflect_weak_builtins(vm);
+    crate::web_apis::install_web_apis(vm);
+    crate::web_streams::install_web_streams_and_fetch(vm);
 }
 
 pub(crate) fn make_resolved_promise(vm: &mut Vm, value: Value) -> Value {
@@ -2414,8 +2415,7 @@ fn console_err(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
 }
 
 fn performance_now(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let ms = vm.start_instant.elapsed().as_secs_f64() * 1000.0;
-    Ok(Value::from_f64(ms))
+    Ok(Value::from_f64(vm.performance_now_ms()))
 }
 
 // ---------- Object ----------
@@ -4331,6 +4331,13 @@ fn object_group_by(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
 // ---------- Global eval & Function ----------
 
 fn global_eval(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !vm.sandbox.config.allow_eval {
+        return Err(throw_error_kind(
+            vm,
+            "EvalError",
+            "Code generation from strings disallowed by sandbox",
+        ));
+    }
     let Some(&arg) = args.first() else {
         return Ok(Value::UNDEFINED);
     };
@@ -4399,6 +4406,13 @@ fn fn_apply(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 }
 
 fn fn_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !vm.sandbox.config.allow_eval {
+        return Err(throw_error_kind(
+            vm,
+            "EvalError",
+            "Code generation from strings disallowed by sandbox",
+        ));
+    }
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else if args.len() == 1 {
@@ -4898,6 +4912,13 @@ fn array_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
         }
         let len = n as usize;
+        let est_bytes = len.saturating_mul(std::mem::size_of::<Value>());
+        if vm.heap.would_exceed_memory_limit(est_bytes) {
+            return Err(vm.trigger_termination(crate::sandbox::TerminationReason::OutOfMemory {
+                used_bytes: vm.heap.allocated_bytes.saturating_add(est_bytes),
+                limit_bytes: vm.heap.max_heap_bytes,
+            }));
+        }
         if len > MAX_DENSE_ARRAY_LEN {
             return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
         }
@@ -10206,16 +10227,35 @@ fn str_repeat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         }
         return Ok(this);
     }
+    let max_str = if vm.heap.max_string_bytes != 0 {
+        vm.heap.max_string_bytes
+    } else {
+        64 * 1024 * 1024
+    };
     if let Some(owned) = s_owned {
-        if owned.len().saturating_mul(count) > 64 * 1024 * 1024 {
+        let total = owned.len().saturating_mul(count);
+        if total > max_str || vm.heap.would_exceed_memory_limit(total) {
+            if vm.heap.would_exceed_memory_limit(total) {
+                return Err(vm.trigger_termination(crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: vm.heap.allocated_bytes.saturating_add(total),
+                    limit_bytes: vm.heap.max_heap_bytes,
+                }));
+            }
             return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
         }
         let out = owned.repeat(count);
         return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
     }
     let s = val_as_cow_str(vm, this);
-    if s.len().saturating_mul(count) > 64 * 1024 * 1024 {
+    let total = s.len().saturating_mul(count);
+    if total > max_str || vm.heap.would_exceed_memory_limit(total) {
         drop(s);
+        if vm.heap.would_exceed_memory_limit(total) {
+            return Err(vm.trigger_termination(crate::sandbox::TerminationReason::OutOfMemory {
+                used_bytes: vm.heap.allocated_bytes.saturating_add(total),
+                limit_bytes: vm.heap.max_heap_bytes,
+            }));
+        }
         return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
     }
     let out = s.repeat(count);
@@ -15178,13 +15218,6 @@ fn set_is_disjoint_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
 
 // ---------- Date ----------
 
-fn current_epoch_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0)
-}
-
 const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
 const MAX_DATE_MS_I64: i64 = 8_640_000_000_000_000;
 const MS_PER_DAY: f64 = 86_400_000.0;
@@ -15382,8 +15415,8 @@ fn date_adjust_two_digit_year(y: f64) -> f64 {
     y
 }
 
-fn date_now(_vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(current_epoch_ms()))
+fn date_now(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::from_f64(vm.current_now_ms()))
 }
 
 #[inline(always)]
@@ -15860,7 +15893,7 @@ fn date_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
             date_time_clip(to_number_checked(vm, arg)?)
         }
     } else if args.is_empty() {
-        current_epoch_ms()
+        vm.current_now_ms()
     } else {
         let y = to_number_checked(vm, args[0])?;
         let m = to_number_checked(vm, args[1])?;

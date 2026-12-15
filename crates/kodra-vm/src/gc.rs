@@ -704,6 +704,16 @@ impl Vm {
             }
         }
 
+        // Web Platform APIs & Streams/Fetch prototype/internal object roots
+        crate::web_apis::trace_web_apis_roots(&self.web_apis_state, &mut |oid| ms.mark_obj(oid));
+        crate::web_apis::trace_web_apis_values(&self.web_apis_state, &mut |v| ms.mark_value(v));
+        crate::web_streams::trace_web_streams_roots(&self.web_streams_state, &mut |oid| {
+            ms.mark_obj(oid)
+        });
+        crate::web_streams::trace_web_streams_values(&self.web_streams_state, &mut |v| {
+            ms.mark_value(v)
+        });
+
         // --- 2. Iterative worklist mark phase + WeakMap ephemeron fixpoint ---
         ms.drain_worklists(&self.heap);
         if !ms.live_weak_maps.is_empty() {

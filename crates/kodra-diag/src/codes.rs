@@ -57,6 +57,14 @@ pub const E7001_CLI_USAGE: &str = "KODRA_E7001";
 pub const E7002_IO_ERROR: &str = "KODRA_E7002";
 pub const E7003_INTERNAL_ERROR: &str = "KODRA_E7003";
 
+// E8xxx: Sandbox & Resource Limits
+pub const E8001_TIMEOUT: &str = "KODRA_E8001";
+pub const E8002_FUEL_EXHAUSTED: &str = "KODRA_E8002";
+pub const E8003_OUT_OF_MEMORY: &str = "KODRA_E8003";
+pub const E8004_INTERRUPTED: &str = "KODRA_E8004";
+pub const E8005_REGEXP_STEP_LIMIT: &str = "KODRA_E8005";
+pub const E8006_BIGINT_BIT_LIMIT: &str = "KODRA_E8006";
+
 // Wxxxx: Warnings / Lints
 pub const W0001_UNREACHABLE_CODE: &str = "KODRA_W0001";
 pub const W0002_UNUSED_IMPORT: &str = "KODRA_W0002";
@@ -310,6 +318,54 @@ pub const REGISTRY: &[CodeInfo] = &[
         explanation: "An unexpected internal failure occurred inside the engine or test runner infrastructure.",
         example: "// Internal invariant failure",
         fix: "Report a minimal reproduction to the AMAGE team.",
+    },
+    CodeInfo {
+        code: E8001_TIMEOUT,
+        title: "Sandbox CPU timeout exceeded",
+        phase: Phase::Runtime,
+        explanation: "Execution exceeded the configured CPU time budget (excluding paused host I/O waits) and was terminated cleanly by the sandbox.",
+        example: "while (true) {}",
+        fix: "Optimize the loop/recursion or raise the configured sandbox CPU timeout.",
+    },
+    CodeInfo {
+        code: E8002_FUEL_EXHAUSTED,
+        title: "Sandbox fuel budget exhausted",
+        phase: Phase::Runtime,
+        explanation: "Execution consumed all deterministic fuel ticks allowed by the sandbox policy.",
+        example: "for (let i = 0; i < 1e9; i++) {}",
+        fix: "Reduce the amount of work per invocation or increase the fuel limit.",
+    },
+    CodeInfo {
+        code: E8003_OUT_OF_MEMORY,
+        title: "Sandbox memory limit exceeded",
+        phase: Phase::Runtime,
+        explanation: "Heap allocations exceeded the configured isolate memory cap even after running garbage collection.",
+        example: "const arr = []; while (true) arr.push(new Array(1024));",
+        fix: "Bound working-set allocations or stream data in smaller chunks.",
+    },
+    CodeInfo {
+        code: E8004_INTERRUPTED,
+        title: "Execution interrupted by host",
+        phase: Phase::Runtime,
+        explanation: "The embedding host cancelled execution via `InterruptHandle` (for example, request cancellation or shutdown).",
+        example: "// Cancelled externally via InterruptHandle::interrupt()",
+        fix: "Retry the request if appropriate.",
+    },
+    CodeInfo {
+        code: E8005_REGEXP_STEP_LIMIT,
+        title: "RegExp backtracking step limit exceeded",
+        phase: Phase::Runtime,
+        explanation: "Regular expression matching exceeded the anti-ReDoS backtracking step limit.",
+        example: "/(a+)+$/.test('a'.repeat(40) + 'b')",
+        fix: "Rewrite the regular expression to eliminate catastrophic nested quantifiers.",
+    },
+    CodeInfo {
+        code: E8006_BIGINT_BIT_LIMIT,
+        title: "BigInt bit-length limit exceeded",
+        phase: Phase::Runtime,
+        explanation: "A BigInt operation would produce an integer larger than the sandbox bit-length limit.",
+        example: "1n << 10_000_000n",
+        fix: "Bound BigInt exponents and shift counts.",
     },
     CodeInfo {
         code: W0001_UNREACHABLE_CODE,

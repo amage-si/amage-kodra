@@ -127,6 +127,8 @@ pub struct RuntimeError {
     pub frames: Vec<RawStackFrame>,
     pub frames_truncated: bool,
     pub omitted_frames: u32,
+    /// Set when execution was forcibly stopped by a sandbox resource limit or interrupt.
+    pub termination: Option<crate::sandbox::TerminationReason>,
 }
 
 impl RuntimeError {
@@ -144,6 +146,7 @@ impl RuntimeError {
             frames: Vec::new(),
             frames_truncated: false,
             omitted_frames: 0,
+            termination: None,
         }
     }
 }
@@ -392,6 +395,15 @@ pub struct Vm {
     gen_fastmod_cache: [(u32, u64); 16],
     gen_child_cache: [GenChildCacheEntry; 4],
     gen_child_cache_epoch: u64,
+
+    // Wave 4 shared sandbox & Web Platform contracts (strictly after pinned offsets 0..=72)
+    /// Stable pointer to `sandbox.interrupt`'s `Arc<AtomicU32>` word for zero-indirection JIT polling.
+    pub interrupt_word_ptr: *const std::sync::atomic::AtomicU32,
+    /// Remaining deterministic fuel ticks (`u64::MAX` when unlimited).
+    pub fuel_remaining: u64,
+    pub sandbox: crate::sandbox::SandboxState,
+    pub web_apis_state: crate::web_apis::WebApisState,
+    pub web_streams_state: crate::web_streams::WebStreamsState,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -554,6 +566,8 @@ impl Default for Vm {
 
 impl Vm {
     pub fn new() -> Self {
+        let sandbox = crate::sandbox::SandboxState::new();
+        let interrupt_word_ptr = sandbox.interrupt.as_ptr();
         let mut vm = Self {
             objects_ptr: std::ptr::null(),
             objects_len: 0,
@@ -662,6 +676,11 @@ impl Vm {
             gen_fastmod_cache: [(0, 0); 16],
             gen_child_cache: [GenChildCacheEntry::EMPTY; 4],
             gen_child_cache_epoch: u64::MAX,
+            interrupt_word_ptr,
+            fuel_remaining: u64::MAX,
+            sandbox,
+            web_apis_state: crate::web_apis::WebApisState::default(),
+            web_streams_state: crate::web_streams::WebStreamsState::default(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1316,6 +1335,9 @@ impl Vm {
 
     #[inline]
     pub fn next_random(&mut self) -> f64 {
+        if let Some(rng) = self.sandbox.rng.as_mut() {
+            return rng.next_f64();
+        }
         // xorshift64*
         let mut x = self.rng_state;
         x ^= x >> 12;
@@ -1324,6 +1346,193 @@ impl Vm {
         self.rng_state = x;
         let bits = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
         ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Fill `dst` with random bytes (routes through `HostRng` when installed, or deterministic
+    /// seeded PRNG when `sandbox.config.rng_seed` is configured, else OS/fallback entropy).
+    pub fn fill_random_bytes(&mut self, dst: &mut [u8]) {
+        if let Some(rng) = self.sandbox.rng.as_mut() {
+            rng.fill_bytes(dst);
+            return;
+        }
+        let mut i = 0usize;
+        while i < dst.len() {
+            let mut x = self.rng_state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.rng_state = x;
+            let word = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            let take = (dst.len() - i).min(8);
+            dst[i..i + take].copy_from_slice(&word[..take]);
+            i += take;
+        }
+    }
+
+    /// Current wall clock milliseconds for `Date.now()` / `new Date()` (respects `HostClock` & `fixed_now_ms`).
+    #[inline]
+    pub fn current_now_ms(&self) -> f64 {
+        if let Some(clock) = self.sandbox.clock.as_deref() {
+            return clock.now_ms();
+        }
+        if let Some(fixed) = self.sandbox.config.fixed_now_ms {
+            return fixed;
+        }
+        crate::sandbox::SandboxState::system_now_ms()
+    }
+
+    /// Monotonic milliseconds for `performance.now()` (respects `HostClock` & `fixed_now_ms`).
+    #[inline]
+    pub fn performance_now_ms(&self) -> f64 {
+        if let Some(clock) = self.sandbox.clock.as_deref() {
+            return clock.performance_now_ms();
+        }
+        if self.sandbox.config.fixed_now_ms.is_some() {
+            return (self.sandbox.elapsed_cpu_ns() as f64) / 1_000_000.0;
+        }
+        self.start_instant.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Thread-safe handle allowing an external thread to interrupt/timeout this VM.
+    pub fn interrupt_handle(&self) -> crate::sandbox::InterruptHandle {
+        self.sandbox.interrupt.clone()
+    }
+
+    /// Apply a declarative [`crate::sandbox::SandboxConfig`] to this VM.
+    pub fn configure_sandbox(&mut self, cfg: crate::sandbox::SandboxConfig) {
+        self.capture_output = cfg.capture_console;
+        self.max_output_bytes = cfg.max_output_bytes;
+        self.heap.max_heap_bytes = cfg.max_heap_bytes.unwrap_or(0);
+        self.heap.max_string_bytes = cfg.max_string_bytes.unwrap_or(0);
+        self.heap.max_regexp_steps = cfg.max_regexp_steps.unwrap_or(0);
+        self.heap.max_bigint_bits = cfg.max_bigint_bits.unwrap_or(0);
+        self.heap.oom_triggered = false;
+        if let Some(seed) = cfg.rng_seed {
+            self.rng_state = if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            };
+        }
+        self.fuel_remaining = cfg.max_fuel.unwrap_or(u64::MAX);
+        self.sandbox.fuel_limit = cfg.max_fuel.unwrap_or(0);
+        let watch = cfg.max_fuel.is_some() || cfg.timeout_ms.is_some();
+        self.sandbox.termination = None;
+        self.sandbox.interrupt.clear_termination(watch);
+        self.sandbox.config = cfg;
+        self.sandbox.start_cpu_timer();
+    }
+
+    pub fn set_host_clock(&mut self, clock: Box<dyn crate::sandbox::HostClock>) {
+        self.sandbox.clock = Some(clock);
+    }
+
+    pub fn set_host_rng(&mut self, rng: Box<dyn crate::sandbox::HostRng>) {
+        self.sandbox.rng = Some(rng);
+    }
+
+    pub fn set_host_fetch(&mut self, fetch: Box<dyn crate::sandbox::HostFetch>) {
+        self.sandbox.fetch = Some(fetch);
+    }
+
+    pub fn pause_cpu_timer(&mut self) {
+        self.sandbox.pause_cpu_timer();
+    }
+
+    pub fn resume_cpu_timer(&mut self) {
+        self.sandbox.resume_cpu_timer();
+    }
+
+    pub fn termination_reason(&self) -> Option<&crate::sandbox::TerminationReason> {
+        self.sandbox.termination.as_ref()
+    }
+
+    /// Record an uncatchable sandbox termination and return a thrown Error `Value`.
+    #[cold]
+    #[inline(never)]
+    pub fn trigger_termination(&mut self, reason: crate::sandbox::TerminationReason) -> Value {
+        let code = reason.code();
+        let msg = reason.message();
+        match &reason {
+            crate::sandbox::TerminationReason::Timeout { .. } => {
+                self.sandbox.interrupt.trigger_timeout();
+            }
+            crate::sandbox::TerminationReason::FuelExhausted { .. } => {
+                self.sandbox.interrupt.trigger_fuel();
+            }
+            crate::sandbox::TerminationReason::OutOfMemory { .. } => {
+                self.sandbox.interrupt.trigger_oom();
+            }
+            crate::sandbox::TerminationReason::Interrupted => {
+                self.sandbox.interrupt.interrupt();
+            }
+            crate::sandbox::TerminationReason::RegExpStepLimit { .. }
+            | crate::sandbox::TerminationReason::BigIntBitLimit { .. } => {}
+        }
+        if self.sandbox.termination.is_none() {
+            self.sandbox.termination = Some(reason);
+        }
+        self.alloc_rich_error("RangeError", msg, Some(code), None, None, None)
+    }
+
+    /// Slow-path interrupt / fuel / CPU deadline check (called when `interrupt_word != 0`).
+    #[cold]
+    #[inline(never)]
+    pub fn check_interrupt_or_budget(&mut self, ticks: u64) -> Result<(), Value> {
+        let word = self.sandbox.interrupt.load();
+        if (word & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0 {
+            let reason = if let Some(existing) = self.sandbox.termination.clone() {
+                existing
+            } else if (word & crate::sandbox::INTERRUPT_OOM) != 0 {
+                crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: self.heap.allocated_bytes,
+                    limit_bytes: self.heap.max_heap_bytes,
+                }
+            } else if (word & crate::sandbox::INTERRUPT_TIMEOUT) != 0 {
+                crate::sandbox::TerminationReason::Timeout {
+                    elapsed_ms: self.sandbox.elapsed_cpu_ms(),
+                    limit_ms: self.sandbox.config.timeout_ms.unwrap_or(0),
+                }
+            } else if (word & crate::sandbox::INTERRUPT_FUEL) != 0 {
+                crate::sandbox::TerminationReason::FuelExhausted {
+                    limit: self.sandbox.fuel_limit,
+                }
+            } else {
+                crate::sandbox::TerminationReason::Interrupted
+            };
+            return Err(self.trigger_termination(reason));
+        }
+        if self.sandbox.config.max_fuel.is_some() {
+            if self.fuel_remaining <= ticks {
+                self.fuel_remaining = 0;
+                return Err(self.trigger_termination(
+                    crate::sandbox::TerminationReason::FuelExhausted {
+                        limit: self.sandbox.fuel_limit,
+                    },
+                ));
+            }
+            self.fuel_remaining -= ticks;
+        }
+        if let Some(limit_ms) = self.sandbox.config.timeout_ms {
+            let elapsed = self.sandbox.elapsed_cpu_ms();
+            if elapsed >= limit_ms {
+                return Err(self.trigger_termination(
+                    crate::sandbox::TerminationReason::Timeout {
+                        elapsed_ms: elapsed,
+                        limit_ms,
+                    },
+                ));
+            }
+        }
+        if self.heap.oom_triggered {
+            return Err(self.trigger_termination(
+                crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: self.heap.allocated_bytes,
+                    limit_bytes: self.heap.max_heap_bytes,
+                },
+            ));
+        }
+        Ok(())
     }
 
     /// Parse, compile, and execute a JavaScript source string (registered as `<eval>`).
@@ -1386,6 +1595,7 @@ impl Vm {
                     frames: Vec::new(),
                     frames_truncated: false,
                     omitted_frames: 0,
+                    termination: None,
                 });
             }
         };
@@ -1419,6 +1629,7 @@ impl Vm {
                     frames: Vec::new(),
                     frames_truncated: false,
                     omitted_frames: 0,
+                    termination: None,
                 });
             }
         };
@@ -1502,6 +1713,7 @@ impl Vm {
                     frames: ed.frames,
                     frames_truncated: ed.frames_truncated,
                     omitted_frames: ed.omitted_frames,
+                    termination: self.sandbox.termination.clone(),
                 };
             }
         }
@@ -1510,7 +1722,12 @@ impl Vm {
             thrown,
             kind: "Error".to_owned(),
             phase: default_phase,
-            code: Some(codes::E3007_UNCAUGHT_ERROR),
+            code: self
+                .sandbox
+                .termination
+                .as_ref()
+                .map(|t| t.code())
+                .or(Some(codes::E3007_UNCAUGHT_ERROR)),
             primary: None,
             secondary_labels: Vec::new(),
             hint: None,
@@ -1518,6 +1735,7 @@ impl Vm {
             frames: self.last_throw_frames.clone(),
             frames_truncated: self.last_throw_truncated,
             omitted_frames: self.last_throw_omitted,
+            termination: self.sandbox.termination.clone(),
         }
     }
 
@@ -10595,6 +10813,20 @@ pub mod jit_helpers {
     pub extern "C" fn jit_refill_obj_slab(vm: *mut Vm) -> u32 {
         let vm = unsafe { &mut *vm };
         vm.refill_jit_obj_slab()
+    }
+
+    /// Cold-path sandbox interrupt/fuel/timeout check invoked by Cranelift JIT code whenever
+    /// `*vm.interrupt_word_ptr != 0`. Returns `0` to continue or `1` if terminated (with
+    /// `vm.pending_exception_bits` populated).
+    pub extern "C" fn jit_check_interrupt(vm: *mut Vm, ticks: u64) -> u32 {
+        let vm = unsafe { &mut *vm };
+        match vm.check_interrupt_or_budget(ticks) {
+            Ok(()) => 0,
+            Err(exc) => {
+                vm.pending_exception_bits = exc.bits();
+                1
+            }
+        }
     }
 
     pub extern "C" fn jit_to_f64(vm: *mut Vm, a: u64) -> f64 {

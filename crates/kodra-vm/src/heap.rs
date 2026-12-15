@@ -1118,6 +1118,15 @@ pub struct Heap {
     pub(crate) str_pool_demand_mask: u8,
     /// Reusable mark-sweep scratch buffers (empty on `Heap::new()` -> zero cold startup cost).
     pub(crate) gc_scratch: crate::gc::GcScratch,
+
+    // Wave 4 sandbox memory & anti-DoS limits (`0` = unlimited -> zero hot-path overhead)
+    pub max_heap_bytes: usize,
+    pub max_string_bytes: usize,
+    pub max_regexp_steps: u64,
+    pub max_bigint_bits: usize,
+    pub allocated_bytes: usize,
+    pub peak_allocated_bytes: usize,
+    pub oom_triggered: bool,
 }
 
 impl Default for Heap {
@@ -1263,6 +1272,13 @@ impl Heap {
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             gc_scratch: crate::gc::GcScratch::default(),
+            max_heap_bytes: 0,
+            max_string_bytes: 0,
+            max_regexp_steps: 0,
+            max_bigint_bits: 0,
+            allocated_bytes: 0,
+            peak_allocated_bytes: 0,
+            oom_triggered: false,
         };
         // String 0 is always empty string ""
         heap.strings.push(JsStr::EMPTY);
@@ -1272,6 +1288,36 @@ impl Heap {
         heap.bigint_one_id = heap.alloc_bigint(BigIntVal::from_u64(1));
         heap.alloc_since_gc = 0;
         heap
+    }
+
+    /// Fast check whether adding `extra_bytes` would exceed `max_heap_bytes` (`0` = unlimited).
+    #[inline(always)]
+    pub fn would_exceed_memory_limit(&self, extra_bytes: usize) -> bool {
+        self.max_heap_bytes != 0
+            && self.allocated_bytes.saturating_add(extra_bytes) > self.max_heap_bytes
+    }
+
+    /// Record `bytes` allocated when a sandbox memory limit is active (`max_heap_bytes != 0`).
+    #[inline(always)]
+    pub fn charge_bytes(&mut self, bytes: usize) {
+        if self.max_heap_bytes != 0 {
+            let next = self.allocated_bytes.saturating_add(bytes);
+            self.allocated_bytes = next;
+            if next > self.peak_allocated_bytes {
+                self.peak_allocated_bytes = next;
+            }
+            if next > self.max_heap_bytes {
+                self.oom_triggered = true;
+            }
+        }
+    }
+
+    /// Release `bytes` reclaimed during GC sweep or buffer drop.
+    #[inline(always)]
+    pub fn release_bytes(&mut self, bytes: usize) {
+        if self.max_heap_bytes != 0 {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
+        }
     }
 
     #[cold]
