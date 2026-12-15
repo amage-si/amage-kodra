@@ -224,6 +224,40 @@ impl InlineLimbs {
         let u32_len = n * 2 - usize::from((top >> 32) == 0);
         if u32_len <= INLINE_U32_CAP {
             if let Self::Inline { len, data } = self {
+                #[cfg(target_endian = "little")]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr() as *const u32,
+                        data.as_mut_ptr(),
+                        u32_len,
+                    );
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    for i in 0..(n - 1) {
+                        let w = words[i];
+                        data[2 * i] = w as u32;
+                        data[2 * i + 1] = (w >> 32) as u32;
+                    }
+                    data[2 * (n - 1)] = top as u32;
+                    if (top >> 32) != 0 {
+                        data[2 * (n - 1) + 1] = (top >> 32) as u32;
+                    }
+                }
+                *len = u32_len as u8;
+                return;
+            }
+            let mut data = [0u32; INLINE_U32_CAP];
+            #[cfg(target_endian = "little")]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr() as *const u32,
+                    data.as_mut_ptr(),
+                    u32_len,
+                );
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
                 for i in 0..(n - 1) {
                     let w = words[i];
                     data[2 * i] = w as u32;
@@ -233,18 +267,6 @@ impl InlineLimbs {
                 if (top >> 32) != 0 {
                     data[2 * (n - 1) + 1] = (top >> 32) as u32;
                 }
-                *len = u32_len as u8;
-                return;
-            }
-            let mut data = [0u32; INLINE_U32_CAP];
-            for i in 0..(n - 1) {
-                let w = words[i];
-                data[2 * i] = w as u32;
-                data[2 * i + 1] = (w >> 32) as u32;
-            }
-            data[2 * (n - 1)] = top as u32;
-            if (top >> 32) != 0 {
-                data[2 * (n - 1) + 1] = (top >> 32) as u32;
             }
             *self = Self::Inline {
                 len: u32_len as u8,
@@ -347,14 +369,21 @@ impl std::fmt::Debug for InlineLimbs {
     }
 }
 
-/// 1-entry MRU divisor normalization cache for repeated modular arithmetic / division (`a % m`, `a / m`).
+/// 1-entry MRU divisor cache for repeated modular arithmetic / division (`a % m`, `a / m`).
+/// Stores normalized Knuth D divisor, optional generalized Crandall (`2^k - c`) parameters,
+/// and optional 256-bit Barrett reciprocal `mu = floor(2^512 / vn)` for branchless reduction.
 /// Invalidated whenever GC sweeps BigInts so recycled IDs can never alias.
 #[derive(Clone, Copy)]
 pub(crate) struct BigIntDivCache {
     pub bid: u32,
     pub shift: u8,
+    pub has_barrett: bool,
+    pub crandall_k: u16,
+    pub crandall_c: u64,
     pub recip: u64,
     pub vn: [u64; 8],
+    pub m_raw: [u64; 4],
+    pub barrett_mu: [u64; 5],
 }
 
 impl Default for BigIntDivCache {
@@ -363,8 +392,13 @@ impl Default for BigIntDivCache {
         Self {
             bid: u32::MAX,
             shift: 0,
+            has_barrett: false,
+            crandall_k: 0,
+            crandall_c: 0,
             recip: 0,
             vn: [0u64; 8],
+            m_raw: [0u64; 4],
+            barrett_mu: [0u64; 5],
         }
     }
 }
@@ -435,15 +469,27 @@ fn read_u64_limb(a: &[u32], idx: usize) -> u64 {
 
 #[inline(always)]
 fn unpack_u64_stack<const N: usize>(a: &[u32], out: &mut [u64; N]) -> usize {
-    let full = a.len() / 2;
-    for i in 0..full {
-        out[i] = (a[2 * i] as u64) | ((a[2 * i + 1] as u64) << 32);
+    #[cfg(target_endian = "little")]
+    {
+        let u32_len = a.len();
+        debug_assert!(u32_len <= N * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), out.as_mut_ptr() as *mut u32, u32_len);
+        }
+        u32_len.div_ceil(2)
     }
-    if (a.len() & 1) != 0 {
-        out[full] = a[a.len() - 1] as u64;
-        full + 1
-    } else {
-        full
+    #[cfg(not(target_endian = "little"))]
+    {
+        let full = a.len() / 2;
+        for i in 0..full {
+            out[i] = (a[2 * i] as u64) | ((a[2 * i + 1] as u64) << 32);
+        }
+        if (a.len() & 1) != 0 {
+            out[full] = a[a.len() - 1] as u64;
+            full + 1
+        } else {
+            full
+        }
     }
 }
 
@@ -2869,6 +2915,260 @@ fn alloc_u64_result(vm: &mut Vm, neg: bool, words: &[u64]) -> Value {
     Value::from_bigint_id(id)
 }
 
+#[inline(always)]
+fn cmp_4_words(a: [u64; 4], b: [u64; 4]) -> Ordering {
+    if a[3] != b[3] {
+        return a[3].cmp(&b[3]);
+    }
+    if a[2] != b[2] {
+        return a[2].cmp(&b[2]);
+    }
+    if a[1] != b[1] {
+        return a[1].cmp(&b[1]);
+    }
+    a[0].cmp(&b[0])
+}
+
+#[inline(always)]
+fn sub_4_words(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d0, b0) = a[0].overflowing_sub(b[0]);
+    let (d1a, b1a) = a[1].overflowing_sub(b[1]);
+    let (d1, b1b) = d1a.overflowing_sub(u64::from(b0));
+    let (d2a, b2a) = a[2].overflowing_sub(b[2]);
+    let (d2, b2b) = d2a.overflowing_sub(u64::from(b1a | b1b));
+    let d3 = a[3]
+        .wrapping_sub(b[3])
+        .wrapping_sub(u64::from(b2a | b2b));
+    [d0, d1, d2, d3]
+}
+
+/// Exact generalized Crandall / pseudo-Mersenne reduction for any 254..=256-bit modulus
+/// `m = 2^k - c` (`254 <= k <= 256`, `1 <= c < 2^60`), reducing any 512-bit unsigned `prod`
+/// into `[0, m - 1]` with zero divisions and only 4–5 `u128` multiplies!
+#[inline(always)]
+fn crandall_rem_4_words(prod: &[u64; 8], k: u16, c: u64, m_raw: [u64; 4]) -> [u64; 4] {
+    debug_assert!((254..=256).contains(&k) && c > 0 && c < (1u64 << 60));
+
+    // Ultra-fast shiftless path for all `m = 2^255 - c` with `1 <= c < 2^59` (e.g. Curve25519
+    // `2^255 - 19`): uses `2^256 ≡ 2*c (mod m)` -> ZERO 5-word bit shifts and only 4 muls in Fold 1!
+    if k == 255 && c < (1u64 << 59) {
+        let c2 = (c << 1) as u128;
+        let s0 = (prod[0] as u128) + (prod[4] as u128) * c2;
+        let mut r0 = s0 as u64;
+        let s1 = (prod[1] as u128) + (prod[5] as u128) * c2 + (s0 >> 64);
+        let mut r1 = s1 as u64;
+        let s2 = (prod[2] as u128) + (prod[6] as u128) * c2 + (s1 >> 64);
+        let mut r2 = s2 as u64;
+        let s3 = (prod[3] as u128) + (prod[7] as u128) * c2 + (s2 >> 64);
+        let mut r3 = s3 as u64;
+        let r4 = (s3 >> 64) as u64;
+
+        // Fold bits >= 255 (`top < 2 * (2*c + 1) < 2^61 < 2^64`)
+        let top = (r4 << 1) | (r3 >> 63);
+        r3 &= (1u64 << 63) - 1;
+        let prod2 = (top as u128) * (c as u128);
+        let a0 = (r0 as u128) + (prod2 as u64 as u128);
+        r0 = a0 as u64;
+        let a1 = (r1 as u128) + (prod2 >> 64) + (a0 >> 64);
+        r1 = a1 as u64;
+        let a2 = (r2 as u128) + (a1 >> 64);
+        r2 = a2 as u64;
+        r3 = r3.wrapping_add((a2 >> 64) as u64);
+
+        // At most bit 63 of `r3` can be set (since `prod2 < 2^120`!)
+        if (r3 >> 63) != 0 {
+            r3 &= (1u64 << 63) - 1;
+            let f0 = (r0 as u128) + (c as u128);
+            r0 = f0 as u64;
+            let f1 = (r1 as u128) + (f0 >> 64);
+            r1 = f1 as u64;
+            let f2 = (r2 as u128) + (f1 >> 64);
+            r2 = f2 as u64;
+            r3 = r3.wrapping_add((f2 >> 64) as u64);
+            return [r0, r1, r2, r3];
+        }
+        let r = [r0, r1, r2, r3];
+        return if cmp_4_words(r, m_raw) != Ordering::Less {
+            sub_4_words(r, m_raw)
+        } else {
+            r
+        };
+    }
+
+    let bit_k = (k & 63) as u32;
+    let (lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3, hi4) = if bit_k == 0 {
+        (
+            prod[0], prod[1], prod[2], prod[3], prod[4], prod[5], prod[6], prod[7], 0u64,
+        )
+    } else {
+        let mask = (1u64 << bit_k) - 1;
+        let lshift = 64 - bit_k;
+        (
+            prod[0],
+            prod[1],
+            prod[2],
+            prod[3] & mask,
+            (prod[3] >> bit_k) | (prod[4] << lshift),
+            (prod[4] >> bit_k) | (prod[5] << lshift),
+            (prod[5] >> bit_k) | (prod[6] << lshift),
+            (prod[6] >> bit_k) | (prod[7] << lshift),
+            prod[7] >> bit_k,
+        )
+    };
+
+    // Fold 1: `lo + hi * c` (mathematically guaranteed `s4 < 2^62`, so fits in 5 `u64`s!)
+    let c128 = c as u128;
+    let s0 = (lo0 as u128) + (hi0 as u128) * c128;
+    let mut r0 = s0 as u64;
+    let s1 = (lo1 as u128) + (hi1 as u128) * c128 + (s0 >> 64);
+    let mut r1 = s1 as u64;
+    let s2 = (lo2 as u128) + (hi2 as u128) * c128 + (s1 >> 64);
+    let mut r2 = s2 as u64;
+    let s3 = (lo3 as u128) + (hi3 as u128) * c128 + (s2 >> 64);
+    let mut r3 = s3 as u64;
+    let r4 = ((hi4 as u128) * c128 + (s3 >> 64)) as u64;
+
+    // Fold 2: fold bits >= k (`ov < 2^64` strictly guaranteed for k >= 254, c < 2^60!)
+    let ov: u64 = if bit_k == 0 {
+        r4
+    } else {
+        let top = (r4 << (64 - bit_k)) | (r3 >> bit_k);
+        r3 &= (1u64 << bit_k) - 1;
+        top
+    };
+    let prod2 = (ov as u128) * c128;
+    let a0 = (r0 as u128) + (prod2 as u64 as u128);
+    r0 = a0 as u64;
+    let a1 = (r1 as u128) + (prod2 >> 64) + (a0 >> 64);
+    r1 = a1 as u64;
+    let a2 = (r2 as u128) + (a1 >> 64);
+    r2 = a2 as u64;
+    let a3 = (r3 as u128) + (a2 >> 64);
+    r3 = a3 as u64;
+    let top_carry = (a3 >> 64) as u64;
+
+    // Final bit-k carry (at most 1!)
+    let ov2 = if bit_k == 0 {
+        top_carry
+    } else {
+        let t = (top_carry << (64 - bit_k)) | (r3 >> bit_k);
+        if t != 0 {
+            r3 &= (1u64 << bit_k) - 1;
+        }
+        t
+    };
+    if ov2 != 0 {
+        // After wrap around 2^k, adding `ov2 * c` is strictly `< m`!
+        let f0 = (r0 as u128) + (ov2 as u128) * c128;
+        r0 = f0 as u64;
+        let f1 = (r1 as u128) + (f0 >> 64);
+        r1 = f1 as u64;
+        let f2 = (r2 as u128) + (f1 >> 64);
+        r2 = f2 as u64;
+        r3 = r3.wrapping_add((f2 >> 64) as u64);
+        return [r0, r1, r2, r3];
+    }
+
+    let r = [r0, r1, r2, r3];
+    if cmp_4_words(r, m_raw) != Ordering::Less {
+        sub_4_words(r, m_raw)
+    } else {
+        r
+    }
+}
+
+/// Exact normalized 256-bit Barrett reduction for ANY 4-word modulus `vn` (`vn[3] >= 2^63`)
+/// with precomputed `mu = floor(2^512 / vn)` (`mu[4] in {1, 2}`), requiring `un[4..8] < vn`.
+/// Zero divisions, zero serial Knuth D loop, zero add-back!
+#[inline(always)]
+fn barrett_rem_4_words(un: &[u64; 8], vn: [u64; 4], mu: [u64; 5]) -> [u64; 4] {
+    let u_hi = [un[4], un[5], un[6], un[7]];
+    let p = mul_4x4_words(u_hi, [mu[0], mu[1], mu[2], mu[3]]);
+
+    // q_hat = floor(u_hi * mu / 2^256) = p[4..8] + u_hi * mu[4] (guaranteed < 2^256!)
+    let (mut q0, mut q1, mut q2, mut q3) = (p[4], p[5], p[6], p[7]);
+    let m4 = mu[4] as u128;
+    let s0 = (q0 as u128) + (u_hi[0] as u128) * m4;
+    q0 = s0 as u64;
+    let s1 = (q1 as u128) + (u_hi[1] as u128) * m4 + (s0 >> 64);
+    q1 = s1 as u64;
+    let s2 = (q2 as u128) + (u_hi[2] as u128) * m4 + (s1 >> 64);
+    q2 = s2 as u64;
+    q3 = ((q3 as u128) + (u_hi[3] as u128) * m4 + (s2 >> 64)) as u64;
+
+    // Low 5 words of `q_hat * vn` (13 muls, straight-line pipelined)
+    let v0 = vn[0] as u128;
+    let v1 = vn[1] as u128;
+    let v2 = vn[2] as u128;
+    let v3 = vn[3] as u128;
+
+    let q0_128 = q0 as u128;
+    let t = q0_128 * v0;
+    let m0 = t as u64;
+    let t = q0_128 * v1 + (t >> 64);
+    let mut m1 = t as u64;
+    let t = q0_128 * v2 + (t >> 64);
+    let mut m2 = t as u64;
+    let t = q0_128 * v3 + (t >> 64);
+    let mut m3 = t as u64;
+    let mut m4w = (t >> 64) as u64;
+
+    let q1_128 = q1 as u128;
+    let t = q1_128 * v0 + (m1 as u128);
+    m1 = t as u64;
+    let t = q1_128 * v1 + (m2 as u128) + (t >> 64);
+    m2 = t as u64;
+    let t = q1_128 * v2 + (m3 as u128) + (t >> 64);
+    m3 = t as u64;
+    m4w = m4w
+        .wrapping_add(q1.wrapping_mul(vn[3]))
+        .wrapping_add((t >> 64) as u64);
+
+    let q2_128 = q2 as u128;
+    let t = q2_128 * v0 + (m2 as u128);
+    m2 = t as u64;
+    let t = q2_128 * v1 + (m3 as u128) + (t >> 64);
+    m3 = t as u64;
+    m4w = m4w
+        .wrapping_add(q2.wrapping_mul(vn[2]))
+        .wrapping_add((t >> 64) as u64);
+
+    let q3_128 = q3 as u128;
+    let t = q3_128 * v0 + (m3 as u128);
+    m3 = t as u64;
+    m4w = m4w
+        .wrapping_add(q3.wrapping_mul(vn[1]))
+        .wrapping_add((t >> 64) as u64);
+
+    // r[0..5] = (un[0..5] - qm[0..5]) mod 2^320 (guaranteed `0 <= r < 3 * vn`!)
+    let (mut r0, b0) = un[0].overflowing_sub(m0);
+    let (r1a, b1a) = un[1].overflowing_sub(m1);
+    let (mut r1, b1b) = r1a.overflowing_sub(u64::from(b0));
+    let (r2a, b2a) = un[2].overflowing_sub(m2);
+    let (mut r2, b2b) = r2a.overflowing_sub(u64::from(b1a | b1b));
+    let (r3a, b3a) = un[3].overflowing_sub(m3);
+    let (mut r3, b3b) = r3a.overflowing_sub(u64::from(b2a | b2b));
+    let mut r4 = un[4]
+        .wrapping_sub(m4w)
+        .wrapping_sub(u64::from(b3a | b3b));
+
+    while r4 != 0 || cmp_4_words([r0, r1, r2, r3], vn) != Ordering::Less {
+        let (d0, sb0) = r0.overflowing_sub(vn[0]);
+        let (d1a, sb1a) = r1.overflowing_sub(vn[1]);
+        let (d1, sb1b) = d1a.overflowing_sub(u64::from(sb0));
+        let (d2a, sb2a) = r2.overflowing_sub(vn[2]);
+        let (d2, sb2b) = d2a.overflowing_sub(u64::from(sb1a | sb1b));
+        let (d3a, sb3a) = r3.overflowing_sub(vn[3]);
+        let (d3, sb3b) = d3a.overflowing_sub(u64::from(sb2a | sb2b));
+        r0 = d0;
+        r1 = d1;
+        r2 = d2;
+        r3 = d3;
+        r4 = r4.wrapping_sub(u64::from(sb3a | sb3b));
+    }
+    [r0, r1, r2, r3]
+}
+
 /// Populate `vm.bigint_div_cache` for divisor `bid` (`2 <= nv <= 8`).
 #[cold]
 fn fill_div_cache(vm: &mut Vm, bid: u32, nv: usize) {
@@ -2893,11 +3193,58 @@ fn fill_div_cache(vm: &mut Vm, bid: u32, nv: usize) {
         }
     }
     let recip = reciprocal_2by1(vn[nv - 1]);
+
+    // Detect generalized 254..=256-bit Crandall modulus `m = 2^k - c` (`1 <= c < 2^60`)
+    // or precompute exact 256-bit Barrett reciprocal `mu = floor(2^512 / vn)` for `nv == 4`.
+    let mut m_raw = [0u64; 4];
+    let mut crandall_k = 0u16;
+    let mut crandall_c = 0u64;
+    let mut has_barrett = false;
+    let mut barrett_mu = [0u64; 5];
+
+    if nv == 4 {
+        unpack_u64_stack(v_slice, &mut m_raw);
+        let k = 192 + (64 - m_raw[3].leading_zeros() as usize);
+        if k >= 254 {
+            let top_bits = k - 192;
+            let top_mask = if top_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << top_bits) - 1
+            };
+            if m_raw[3] == top_mask
+                && m_raw[2] == u64::MAX
+                && m_raw[1] == u64::MAX
+                && m_raw[0] != 0
+            {
+                let c = (!m_raw[0]).wrapping_add(1);
+                if c > 0 && c < (1u64 << 60) {
+                    crandall_k = k as u16;
+                    crandall_c = c;
+                }
+            }
+        }
+        if crandall_k == 0 {
+            // Compute exact `mu = floor(2^512 / vn[0..4])` via one-time Knuth D (`9 / 4` words).
+            let mut num = [0u64; 9];
+            num[8] = 1;
+            let mut q = [0u64; 5];
+            knuth_d_u64_core_with_recip(&mut num, &vn[..4], recip, Some(&mut q), 4);
+            barrett_mu = q;
+            has_barrett = true;
+        }
+    }
+
     vm.bigint_div_cache = BigIntDivCache {
         bid,
         shift: shift as u8,
+        has_barrett,
+        crandall_k,
+        crandall_c,
         recip,
         vn,
+        m_raw,
+        barrett_mu,
     };
 }
 
@@ -2935,6 +3282,16 @@ pub(crate) fn bigint_mul_mod_ids(
             unpack_u64_stack(vm.heap.bigints[bid as usize].limbs.as_slice(), &mut bw);
             mul_4x4_words(aw, bw)
         };
+        // Fast direct Crandall hit: skip `nu` trimming, `m` comparison, and 168B `BigIntDivCache` copy!
+        if vm.bigint_div_cache.bid == mid && vm.bigint_div_cache.crandall_k != 0 {
+            let r = crandall_rem_4_words(
+                &prod,
+                vm.bigint_div_cache.crandall_k,
+                vm.bigint_div_cache.crandall_c,
+                vm.bigint_div_cache.m_raw,
+            );
+            return Ok(alloc_u64_result(vm, prod_neg, &r));
+        }
         let mut nu = (a_len.div_ceil(2) + b_len.div_ceil(2)).min(8);
         while nu > 0 && prod[nu - 1] == 0 {
             nu -= 1;
@@ -2994,6 +3351,11 @@ pub(crate) fn bigint_mul_mod_ids(
             fill_div_cache(vm, mid, nv);
         }
         let cache = vm.bigint_div_cache;
+        if nv == 4 && cache.crandall_k != 0 {
+            let r = crandall_rem_4_words(&prod, cache.crandall_k, cache.crandall_c, cache.m_raw);
+            return Ok(alloc_u64_result(vm, prod_neg, &r));
+        }
+
         let shift = cache.shift as u32;
         let recip = cache.recip;
         let m = nu - nv;
@@ -3011,6 +3373,22 @@ pub(crate) fn bigint_mul_mod_ids(
                 carry = w >> rshift;
             }
             un[nu] = carry;
+        }
+
+        if nv == 4 && cache.has_barrett && un[8] == 0 {
+            let vn4 = [cache.vn[0], cache.vn[1], cache.vn[2], cache.vn[3]];
+            if cmp_4_words([un[4], un[5], un[6], un[7]], vn4) == Ordering::Less {
+                let un8 = [un[0], un[1], un[2], un[3], un[4], un[5], un[6], un[7]];
+                let mut r = barrett_rem_4_words(&un8, vn4, cache.barrett_mu);
+                if shift != 0 {
+                    let lshift = 64 - shift;
+                    r[0] = (r[0] >> shift) | (r[1] << lshift);
+                    r[1] = (r[1] >> shift) | (r[2] << lshift);
+                    r[2] = (r[2] >> shift) | (r[3] << lshift);
+                    r[3] >>= shift;
+                }
+                return Ok(alloc_u64_result(vm, prod_neg, &r));
+            }
         }
 
         match nv {
@@ -3157,8 +3535,29 @@ pub(crate) fn bigint_mod_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
         let m = nu - nv;
 
         if nu <= 8 {
+            if nv == 4 && cache.crandall_k != 0 {
+                let mut prod = [0u64; 8];
+                unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut prod);
+                let r = crandall_rem_4_words(&prod, cache.crandall_k, cache.crandall_c, cache.m_raw);
+                return Ok(alloc_u64_result(vm, u_neg, &r));
+            }
             let mut un = [0u64; 9];
             normalize_u32_into_u64(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut un, shift);
+            if nv == 4 && cache.has_barrett && un[8] == 0 {
+                let vn4 = [cache.vn[0], cache.vn[1], cache.vn[2], cache.vn[3]];
+                if cmp_4_words([un[4], un[5], un[6], un[7]], vn4) == Ordering::Less {
+                    let un8 = [un[0], un[1], un[2], un[3], un[4], un[5], un[6], un[7]];
+                    let mut r = barrett_rem_4_words(&un8, vn4, cache.barrett_mu);
+                    if shift != 0 {
+                        let lshift = 64 - shift;
+                        r[0] = (r[0] >> shift) | (r[1] << lshift);
+                        r[1] = (r[1] >> shift) | (r[2] << lshift);
+                        r[2] = (r[2] >> shift) | (r[3] << lshift);
+                        r[3] >>= shift;
+                    }
+                    return Ok(alloc_u64_result(vm, u_neg, &r));
+                }
+            }
             match nv {
                 2 => {
                     let vn2 = [cache.vn[0], cache.vn[1]];
@@ -3233,22 +3632,57 @@ pub(crate) fn bigint_shr_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
         !bb.neg && bb.limbs.len() == 1 && bb.limbs[0] == 1
     };
     if is_shift_one {
-        let (a_neg, a_len) = {
+        let (a_neg, a_len, low0) = {
             let ba = &vm.heap.bigints[aid as usize];
-            (ba.neg, ba.limbs.len())
+            let sl = ba.limbs.as_slice();
+            (ba.neg, sl.len(), sl.first().copied().unwrap_or(0))
         };
         if !a_neg && a_len <= INLINE_U32_CAP {
-            if a_len == 0 {
+            if a_len == 0 || (a_len == 1 && low0 <= 1) {
                 return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
             }
-            let na = a_len.div_ceil(2);
-            let mut out = [0u64; 8];
-            unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut out);
-            for i in 0..(na - 1) {
-                out[i] = (out[i] >> 1) | (out[i + 1] << 63);
+            if a_len == 1 && (low0 >> 1) == 1 {
+                return Ok(Value::from_bigint_id(vm.heap.bigint_one_id));
             }
-            out[na - 1] >>= 1;
-            return Ok(alloc_u64_result(vm, false, &out[..na]));
+            // Ultra-fast 256-bit (`<= 8` u32 limbs) `x >> 1n` in `u64` words: zero 64B stack memset!
+            if a_len <= 8 {
+                let mut aw = [0u64; 4];
+                unpack_u64_stack(vm.heap.bigints[aid as usize].limbs.as_slice(), &mut aw);
+                let out = [
+                    (aw[0] >> 1) | (aw[1] << 63),
+                    (aw[1] >> 1) | (aw[2] << 63),
+                    (aw[2] >> 1) | (aw[3] << 63),
+                    aw[3] >> 1,
+                ];
+                return Ok(alloc_u64_result(vm, false, &out));
+            }
+            // Shift `u32` limbs right by 1 directly into the destination slot (zero `[u64; 8]` round-trip!)
+            let mut data = [0u32; INLINE_U32_CAP];
+            {
+                let sl = vm.heap.bigints[aid as usize].limbs.as_slice();
+                for i in 0..(a_len - 1) {
+                    data[i] = (sl[i] >> 1) | (sl[i + 1] << 31);
+                }
+                data[a_len - 1] = sl[a_len - 1] >> 1;
+            }
+            let new_len = if data[a_len - 1] == 0 { a_len - 1 } else { a_len };
+            let (id, slot) = vm.heap.alloc_bigint_slot();
+            slot.neg = false;
+            match &mut slot.limbs {
+                InlineLimbs::Inline { len, data: dst } => {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), dst.as_mut_ptr(), new_len);
+                    }
+                    *len = new_len as u8;
+                }
+                InlineLimbs::Heap(_) => {
+                    slot.limbs = InlineLimbs::Inline {
+                        len: new_len as u8,
+                        data,
+                    };
+                }
+            }
+            return Ok(Value::from_bigint_id(id));
         }
     }
     let res = vm.heap.bigints[aid as usize].shr_checked(&vm.heap.bigints[bid as usize]);
@@ -3744,5 +4178,123 @@ mod tests {
         // Radix 16 fast nibble formatting matches decimal roundtrip
         let hex = sq1.to_str_radix(16);
         assert_eq!(BigIntVal::from_js_string(&format!("0x{hex}")).unwrap(), sq1);
+    }
+
+    #[test]
+    fn crandall_and_barrett_256bit_exact_parity_with_knuth_d() {
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        // 1. Generalized Crandall moduli: 2^255-19 (Curve25519), 2^256-2^32-977 (secp256k1), 2^254-1, 2^256-189, 2^255-(2^59-1)
+        let crandall_moduli = [
+            bi("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"),
+            bi("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"),
+            bi("0x3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            bi("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff43"),
+            bi("0x7ffffffffffffffffffffffffffffffffffffffffffffffff800000000000001"),
+            bi("0x7ffffffffffffffffffffffffffffffffffffffffffffffff7fffffffffffff9"),
+        ];
+        for m in &crandall_moduli {
+            let mut m_raw = [0u64; 4];
+            unpack_u64_stack(m.limbs.as_slice(), &mut m_raw);
+            let k = (192 + (64 - m_raw[3].leading_zeros() as usize)) as u16;
+            let c = (!m_raw[0]).wrapping_add(1);
+            // Extreme boundary test: all-1s 512-bit product, m-1, m, m+1, and 200 random 512-bit inputs
+            let mut cases = vec![
+                [u64::MAX; 8],
+                [m_raw[0], m_raw[1], m_raw[2], m_raw[3], 0, 0, 0, 0],
+                [m_raw[0].wrapping_add(1), m_raw[1], m_raw[2], m_raw[3], 0, 0, 0, 0],
+            ];
+            for _ in 0..200 {
+                cases.push([next(), next(), next(), next(), next(), next(), next(), next()]);
+            }
+            for prod in cases {
+                let fast = crandall_rem_4_words(&prod, k, c, m_raw);
+                let fast_bi = BigIntVal {
+                    neg: false,
+                    limbs: InlineLimbs::from_u64_slice(&fast),
+                };
+                let prod_bi = BigIntVal {
+                    neg: false,
+                    limbs: InlineLimbs::from_u64_slice(&prod),
+                };
+                let ref_bi = prod_bi.rem_checked(m).unwrap();
+                assert_eq!(fast_bi, ref_bi, "Crandall mismatch for k={k}, c={c}");
+            }
+        }
+
+        // 2. Arbitrary 256-bit non-Crandall moduli: Barrett vs Knuth D across 200 random moduli & products
+        for _ in 0..40 {
+            let m_words = [next() | 1, next(), next(), (next() >> (next() & 63)) | 1];
+            let m_bi = BigIntVal {
+                neg: false,
+                limbs: InlineLimbs::from_u64_slice(&m_words),
+            };
+            let shift = m_words[3].leading_zeros();
+            let mut vn = [0u64; 4];
+            if shift == 0 {
+                vn = m_words;
+            } else {
+                let rshift = 64 - shift;
+                vn[0] = m_words[0] << shift;
+                vn[1] = (m_words[1] << shift) | (m_words[0] >> rshift);
+                vn[2] = (m_words[2] << shift) | (m_words[1] >> rshift);
+                vn[3] = (m_words[3] << shift) | (m_words[2] >> rshift);
+            }
+            let recip = reciprocal_2by1(vn[3]);
+            let mut num = [0u64; 9];
+            num[8] = 1;
+            let mut mu = [0u64; 5];
+            knuth_d_u64_core_with_recip(&mut num, &vn, recip, Some(&mut mu), 4);
+
+            for _ in 0..20 {
+                // Generate `a < m` and `b < m` so `prod = a * b < m^2` -> `prod << shift < vn * 2^256`
+                let a = BigIntVal {
+                    neg: false,
+                    limbs: InlineLimbs::from_u64_slice(&[next(), next(), next(), next()]),
+                }
+                .rem_checked(&m_bi)
+                .unwrap();
+                let b = BigIntVal {
+                    neg: false,
+                    limbs: InlineLimbs::from_u64_slice(&[next(), next(), next(), next()]),
+                }
+                .rem_checked(&m_bi)
+                .unwrap();
+                let prod_bi = a.mul_checked(&b).unwrap();
+                let mut prod = [0u64; 8];
+                unpack_u64_stack(prod_bi.limbs.as_slice(), &mut prod);
+                let mut un = [0u64; 8];
+                if shift == 0 {
+                    un = prod;
+                } else {
+                    let rshift = 64 - shift;
+                    let mut carry = 0u64;
+                    for i in 0..8 {
+                        un[i] = (prod[i] << shift) | carry;
+                        carry = prod[i] >> rshift;
+                    }
+                    assert_eq!(carry, 0);
+                }
+                assert_eq!(cmp_4_words([un[4], un[5], un[6], un[7]], vn), Ordering::Less);
+                let mut r = barrett_rem_4_words(&un, vn, mu);
+                if shift != 0 {
+                    let lshift = 64 - shift;
+                    r[0] = (r[0] >> shift) | (r[1] << lshift);
+                    r[1] = (r[1] >> shift) | (r[2] << lshift);
+                    r[2] = (r[2] >> shift) | (r[3] << lshift);
+                    r[3] >>= shift;
+                }
+                let fast_bi = BigIntVal {
+                    neg: false,
+                    limbs: InlineLimbs::from_u64_slice(&r),
+                };
+                let ref_bi = prod_bi.rem_checked(&m_bi).unwrap();
+                assert_eq!(fast_bi, ref_bi, "Barrett mismatch for shift={shift}");
+            }
+        }
     }
 }

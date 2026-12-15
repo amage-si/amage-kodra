@@ -7,9 +7,11 @@ use crate::heap::{
     FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN, NO_EXTRA, NO_OVERFLOW,
 };
 use crate::shape::INVALID_OBJ;
-use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
+use crate::value::{format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS};
 use kodra_ast::{atoms, Atom, Interner};
-use kodra_bytecode::{CompiledProgram, Constant, Instr, Op, PicEntry, PropIc, PIC_MAX};
+use kodra_bytecode::{
+    ChunkKind, CompiledProgram, Constant, Instr, ObjectLiteralSite, Op, PicEntry, PropIc, PIC_MAX,
+};
 use kodra_diag::codes;
 use kodra_diag::{
     JitStats, JitTier, JitTraceOutcome, OffsetMap, OutputEvent, Phase, SourceKind, SourceSpan,
@@ -167,14 +169,42 @@ struct ExceptionHandler {
 struct GenChainFrame {
     gen_oid: u32,
     gid: u32,
+    chunk_idx: u32,
     pc: u32,
     iter_val_dst: u16,
     iter_done_dst: u16,
     code_ptr: *const Instr,
+    prop_ics_ptr: *const PropIc,
+    obj_sites_ptr: *const ObjectLiteralSite,
     regs_ptr: *mut Value,
 }
 
-const _: () = assert!(std::mem::size_of::<GenChainFrame>() == 32);
+#[derive(Clone, Copy)]
+struct GenChildCacheEntry {
+    parent_gid: u32,
+    child_oid: u32,
+    child_bits: u64,
+    child_gid: u32,
+    child_chunk: u32,
+    code_ptr: *const Instr,
+    prop_ics_ptr: *const PropIc,
+    obj_sites_ptr: *const ObjectLiteralSite,
+    regs_ptr: *mut Value,
+}
+
+impl GenChildCacheEntry {
+    const EMPTY: Self = Self {
+        parent_gid: u32::MAX,
+        child_oid: 0,
+        child_bits: 0,
+        child_gid: 0,
+        child_chunk: 0,
+        code_ptr: std::ptr::null(),
+        prop_ics_ptr: std::ptr::null(),
+        obj_sites_ptr: std::ptr::null(),
+        regs_ptr: std::ptr::null_mut(),
+    };
+}
 
 #[derive(Debug, Clone, Copy)]
 enum ExecOutcome {
@@ -347,7 +377,6 @@ pub struct Vm {
     orig_reflect_set_oid: u32,
     pub(crate) reflect_slot_cache: [(u32, u32, u32, u16); 16],
     pub(crate) proxy_handler_cache: [(u32, u16, u16, bool, u64); 4],
-    pub(crate) proxy_handler_cache_next: u8,
 
     // Wave 3 shared JIT ABI contracts (strictly after pinned offsets 0..=72)
     pub jit_fn1_entries: Vec<Option<JitFn1>>,
@@ -356,9 +385,33 @@ pub struct Vm {
     pub jit_free_buf_ptr: *mut u32,
     pub jit_free_buf_len: u32,
     pub(crate) jit_free_buf: Box<[u32; 256]>,
+
+    // Wave 3 VM smart tier-up & OSR tracking (strictly after shared ABI fields)
+    jit_osr_attempted: Vec<bool>,
+    chunk_jit_profile: Vec<u8>,
+    gen_fastmod_cache: [(u32, u64); 16],
+    gen_child_cache: [GenChildCacheEntry; 4],
+    gen_child_cache_epoch: u64,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
+const MAX_REENTRANT_JIT_DEPTH: usize = 1536;
+const OSR_BACKEDGE_THRESHOLD: u32 = 256;
+
+/// Cached 1-byte static JIT cost-model profile per bytecode chunk.
+const JIT_PROF_UNKNOWN: u8 = 0;
+/// Pure loop with empty `prop_ics` (compile on 1st call for immediate unboxed kernel).
+const JIT_PROF_IMMEDIATE_LOOP: u8 = 1;
+/// Compute/property/container loop: eligible for OSR at `OSR_BACKEDGE_THRESHOLD` on 1st call.
+const JIT_PROF_COMPUTE_LOOP: u8 = 2;
+/// Straight-line callback/method or recursive helper: compile at `jit_threshold`.
+const JIT_PROF_HOT_HELPER: u8 = 3;
+/// Builtin/generator/JSON/template orchestrator loop: defer JIT (prevents compile-latency waste & GC starvation).
+const JIT_PROF_DEFERRED_LOOP: u8 = 4;
+/// Non-loop, non-recursive zero-arg helper (e.g. `stats()`): defer JIT until called repeatedly.
+const JIT_PROF_DEFERRED_HELPER_8: u8 = 5;
+/// Non-loop, non-recursive closure factory (`CreateClosure`): defer JIT until called repeatedly.
+const JIT_PROF_DEFERRED_HELPER_16: u8 = 6;
 
 /// Conservative sound liveness check: returns `true` ONLY if `reg` is guaranteed to be overwritten
 /// (or the function returns) before any possible read along ALL reachable paths from `start_pc`.
@@ -598,13 +651,17 @@ impl Vm {
             orig_reflect_set_oid: INVALID_OBJ,
             reflect_slot_cache: [(u32::MAX, u32::MAX, u32::MAX, 0); 16],
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
-            proxy_handler_cache_next: 0,
             jit_fn1_entries: Vec::new(),
             jit_cmp2_entries: Vec::new(),
             jit_osr_entries: Vec::new(),
             jit_free_buf_ptr: std::ptr::null_mut(),
             jit_free_buf_len: 0,
             jit_free_buf: Box::new([0u32; 256]),
+            jit_osr_attempted: Vec::new(),
+            chunk_jit_profile: Vec::new(),
+            gen_fastmod_cache: [(0, 0); 16],
+            gen_child_cache: [GenChildCacheEntry::EMPTY; 4],
+            gen_child_cache_epoch: u64::MAX,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1058,9 +1115,12 @@ impl Vm {
     pub fn refill_jit_obj_slab(&mut self) -> u32 {
         let mut count = 0usize;
         let buf = &mut *self.jit_free_buf;
+        // Fill from `buf[255]` downward so JIT LIFO pop (`len - 1`) yields recycled IDs in the
+        // exact order `free_objects.pop()` produces them (strictly ascending after GC's reverse
+        // sweep) followed by fresh IDs `base+0..base+need-1` in strictly ascending order!
         while count < 256 {
             if let Some(id) = self.heap.free_objects.pop() {
-                buf[count] = id;
+                buf[255 - count] = id;
                 count += 1;
             } else {
                 break;
@@ -1069,19 +1129,25 @@ impl Vm {
         if count < 256 {
             let need = 256 - count;
             let base = self.heap.objects.len();
-            self.heap.objects.reserve(need);
-            let free_stub = JsObject {
-                shape: 0,
-                kind: ObjKind::Plain,
-                flags: FLAG_GC_FREE,
-                slot_len: 0,
-                extra: NO_EXTRA,
-                overflow: NO_OVERFLOW,
-                inline_slots: [Value::UNDEFINED; INLINE_SLOTS],
-            };
-            for i in 0..need {
-                self.heap.objects.push(free_stub);
-                buf[count + i] = (base + i) as u32;
+            while base + need > self.heap.objects.capacity() {
+                self.heap.grow_objects();
+            }
+            // Initialize only the 16-byte header (`FLAG_GC_FREE`, `Plain`, `slot_len=0`, `NO_EXTRA`,
+            // `NO_OVERFLOW`) — cuts refill write traffic 4x since JIT inline alloc overwrites all 64B
+            // on pop and GC sweep/mark only checks `flags & FLAG_GC_FREE` on unused slots.
+            unsafe {
+                let dst_base = self.heap.objects.as_mut_ptr().add(base);
+                for i in 0..need {
+                    let slot = dst_base.add(i);
+                    std::ptr::addr_of_mut!((*slot).shape).write(0);
+                    std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
+                    std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
+                    std::ptr::addr_of_mut!((*slot).slot_len).write(0);
+                    std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
+                    std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
+                    *buf.get_unchecked_mut(need - 1 - i) = (base + i) as u32;
+                }
+                self.heap.objects.set_len(base + need);
             }
             count = 256;
         }
@@ -1381,6 +1447,8 @@ impl Vm {
         self.jit_cmp2_entries.resize(self.program.chunks.len(), None);
         self.jit_osr_entries.resize(self.program.chunks.len(), None);
         self.jit_attempted.resize(self.program.chunks.len(), false);
+        self.jit_osr_attempted.resize(self.program.chunks.len(), false);
+        self.chunk_jit_profile.resize(self.program.chunks.len(), JIT_PROF_UNKNOWN);
         self.const_cache.resize(self.program.chunks.len(), Vec::new());
         self.mul_mod_fuse.resize(self.program.chunks.len(), None);
 
@@ -1834,12 +1902,15 @@ impl Vm {
                 return a;
             }
             let total = sa.len() + sb.len();
-            if total <= 32 {
-                let mut buf = [0u8; 32];
-                buf[..sa.len()].copy_from_slice(sa.as_bytes());
-                buf[sa.len()..total].copy_from_slice(sb.as_bytes());
-                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
-                return Value::from_str_id(self.heap.alloc_str(s));
+            if total <= 256 {
+                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                unsafe {
+                    let dst = buf.as_mut_ptr() as *mut u8;
+                    std::ptr::copy_nonoverlapping(sa.as_ptr(), dst, sa.len());
+                    std::ptr::copy_nonoverlapping(sb.as_ptr(), dst.add(sa.len()), sb.len());
+                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
+                    return Value::from_str_id(self.heap.alloc_str(s));
+                }
             }
             let mut out = String::with_capacity(total);
             out.push_str(sa);
@@ -1851,12 +1922,15 @@ impl Vm {
             let num_s = format_i32_stack(bi, &mut ibuf);
             let sa = self.heap.str_ref(ida);
             let total = sa.len() + num_s.len();
-            if total <= 32 {
-                let mut buf = [0u8; 32];
-                buf[..sa.len()].copy_from_slice(sa.as_bytes());
-                buf[sa.len()..total].copy_from_slice(num_s.as_bytes());
-                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
-                return Value::from_str_id(self.heap.alloc_str(s));
+            if total <= 256 {
+                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                unsafe {
+                    let dst = buf.as_mut_ptr() as *mut u8;
+                    std::ptr::copy_nonoverlapping(sa.as_ptr(), dst, sa.len());
+                    std::ptr::copy_nonoverlapping(num_s.as_ptr(), dst.add(sa.len()), num_s.len());
+                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
+                    return Value::from_str_id(self.heap.alloc_str(s));
+                }
             }
             let mut out = String::with_capacity(total);
             out.push_str(sa);
@@ -1868,12 +1942,15 @@ impl Vm {
             let num_s = format_i32_stack(ai, &mut ibuf);
             let sb = self.heap.str_ref(idb);
             let total = num_s.len() + sb.len();
-            if total <= 32 {
-                let mut buf = [0u8; 32];
-                buf[..num_s.len()].copy_from_slice(num_s.as_bytes());
-                buf[num_s.len()..total].copy_from_slice(sb.as_bytes());
-                let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
-                return Value::from_str_id(self.heap.alloc_str(s));
+            if total <= 256 {
+                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                unsafe {
+                    let dst = buf.as_mut_ptr() as *mut u8;
+                    std::ptr::copy_nonoverlapping(num_s.as_ptr(), dst, num_s.len());
+                    std::ptr::copy_nonoverlapping(sb.as_ptr(), dst.add(num_s.len()), sb.len());
+                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
+                    return Value::from_str_id(self.heap.alloc_str(s));
+                }
             }
             let mut out = String::with_capacity(total);
             out.push_str(num_s);
@@ -3303,14 +3380,241 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        let cid = self.heap.objects[closure_obj as usize].extra as usize;
-        let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
+        let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
+        let chunk_idx = unsafe { self.heap.closures.get_unchecked(cid).chunk_idx as usize };
         if self.jit_enabled {
+            if args.len() == 1 {
+                if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
+                    return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                }
+            } else if args.len() == 2 {
+                if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
+                    return self.invoke_jit_cmp2(
+                        cmp2,
+                        closure_obj,
+                        cid,
+                        chunk_idx,
+                        this_val,
+                        args[0],
+                        args[1],
+                    );
+                }
+            }
             if let Some(jit_fn) = self.jit_entries[chunk_idx] {
-                return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
+                return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+            }
+            if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
+                if let Some(res) =
+                    self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
+                {
+                    return res;
+                }
             }
         }
         self.call_closure_with_flags(closure_obj, this_val, args, 0)
+    }
+
+    #[inline(always)]
+    fn chunk_jit_profile(&mut self, chunk_idx: usize) -> u8 {
+        if chunk_idx < self.chunk_jit_profile.len() {
+            let p = self.chunk_jit_profile[chunk_idx];
+            if p != JIT_PROF_UNKNOWN {
+                return p;
+            }
+        }
+        self.classify_chunk_jit_profile_cold(chunk_idx)
+    }
+
+    /// Static bytecode cost-model classifier (1 byte cached per chunk, 0 allocations on hot path).
+    ///
+    /// Distinguishes:
+    /// - pure/compute loops (immediate compile or backedge OSR on call #1),
+    /// - builtin/generator/JSON/template orchestrators (deferred JIT so 1–2× calls stay in the
+    ///   fast interpreter with 0 ms Cranelift compile overhead and uninterrupted GC cycles),
+    /// - hot callbacks & recursive helpers (compile at `jit_threshold`),
+    /// - cold zero-arg helpers & closure factories (deferred until called repeatedly).
+    #[cold]
+    #[inline(never)]
+    fn classify_chunk_jit_profile_cold(&mut self, chunk_idx: usize) -> u8 {
+        if self.chunk_jit_profile.len() < self.program.chunks.len() {
+            self.chunk_jit_profile
+                .resize(self.program.chunks.len(), JIT_PROF_UNKNOWN);
+        }
+        let ch = &self.program.chunks[chunk_idx];
+        let code = &ch.code;
+
+        let mut loops: [(usize, usize); 16] = [(0, 0); 16];
+        let mut loop_count = 0usize;
+        let mut has_loop = false;
+        let mut has_create_closure = false;
+        let mut has_call_op = false;
+        let mut is_self_recursive = false;
+        let mut has_jit_container_global = false;
+        let self_name = ch.name;
+
+        for (pc, ins) in code.iter().enumerate() {
+            match ins.op {
+                Op::Jump | Op::JumpIfTrue | Op::JumpIfFalse => {
+                    let target = ins.get_u32() as usize;
+                    if target <= pc {
+                        has_loop = true;
+                        if loop_count < loops.len() {
+                            loops[loop_count] = (target, pc);
+                            loop_count += 1;
+                        }
+                    }
+                }
+                Op::CreateClosure => {
+                    has_create_closure = true;
+                }
+                Op::Call
+                | Op::CallThis
+                | Op::CallSpread
+                | Op::Construct
+                | Op::ConstructSpread => {
+                    has_call_op = true;
+                }
+                Op::GetGlobal => {
+                    let atom = Atom(ins.get_u32());
+                    if self_name == Some(atom) {
+                        is_self_recursive = true;
+                    }
+                    if !has_jit_container_global {
+                        let name = self.interner.resolve(atom);
+                        if matches!(
+                            name,
+                            "Map"
+                                | "Set"
+                                | "WeakMap"
+                                | "WeakSet"
+                                | "DataView"
+                                | "Int8Array"
+                                | "Uint8Array"
+                                | "Uint8ClampedArray"
+                                | "Int16Array"
+                                | "Uint16Array"
+                                | "Int32Array"
+                                | "Uint32Array"
+                                | "Float16Array"
+                                | "Float32Array"
+                                | "Float64Array"
+                                | "BigInt64Array"
+                                | "BigUint64Array"
+                        ) {
+                            has_jit_container_global = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let profile = if !has_loop {
+            if is_self_recursive {
+                JIT_PROF_HOT_HELPER
+            } else if has_create_closure {
+                JIT_PROF_DEFERRED_HELPER_16
+            } else if ch.param_count == 0 && has_call_op {
+                JIT_PROF_DEFERRED_HELPER_8
+            } else {
+                JIT_PROF_HOT_HELPER
+            }
+        } else {
+            let mut has_bulk_json = false;
+            let mut has_iter_in_loop = false;
+            let mut has_concat_in_loop = false;
+            let mut any_loop_calls = 0usize;
+
+            for (pc, ins) in code.iter().enumerate() {
+                let in_any_loop = loops[..loop_count].iter().any(|&(lo, hi)| pc >= lo && pc <= hi);
+                if !in_any_loop {
+                    continue;
+                }
+                match ins.op {
+                    Op::GetGlobal => {
+                        if self.interner.resolve(Atom(ins.get_u32())) == "JSON" {
+                            has_bulk_json = true;
+                        }
+                    }
+                    Op::IterInit | Op::IterNext | Op::ForInKeys => {
+                        has_iter_in_loop = true;
+                    }
+                    Op::ConcatStr => {
+                        has_concat_in_loop = true;
+                    }
+                    Op::Call | Op::CallThis | Op::CallSpread => {
+                        any_loop_calls += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Evaluate innermost loops: if every innermost loop is dominated by opaque calls/constructors,
+            // JIT compilation adds latency & holds `jit_depth > 0` (starving GC) for negligible gain.
+            let mut innermost_count = 0usize;
+            let mut call_dominated_innermost = 0usize;
+            for idx in 0..loop_count {
+                let (lo, hi) = loops[idx];
+                let contains_inner = (0..loop_count).any(|j| {
+                    j != idx && loops[j].0 >= lo && loops[j].1 <= hi && (loops[j].0 > lo || loops[j].1 < hi)
+                });
+                if contains_inner {
+                    continue;
+                }
+                innermost_count += 1;
+                let mut l_calls = 0usize;
+                let mut l_constructs = 0usize;
+                let mut l_compute = 0usize;
+                let mut l_props = 0usize;
+                for ins in &code[lo..=hi] {
+                    match ins.op {
+                        Op::Call | Op::CallThis | Op::CallSpread => l_calls += 1,
+                        Op::Construct | Op::ConstructSpread => l_constructs += 1,
+                        Op::Add
+                        | Op::Sub
+                        | Op::Mul
+                        | Op::Div
+                        | Op::Mod
+                        | Op::Pow
+                        | Op::AddIntImm
+                        | Op::Inc
+                        | Op::Dec
+                        | Op::BitAnd
+                        | Op::BitOr
+                        | Op::BitXor
+                        | Op::Shl
+                        | Op::Shr
+                        | Op::Ushr
+                        | Op::GetElem
+                        | Op::SetElem => l_compute += 1,
+                        Op::GetProp | Op::SetProp | Op::GetLength => l_props += 1,
+                        _ => {}
+                    }
+                }
+                let call_weight = l_calls + l_constructs * 2;
+                let non_method_props = l_props.saturating_sub(l_calls);
+                if call_weight >= 3 && (l_compute + non_method_props) < call_weight * 3 {
+                    call_dominated_innermost += 1;
+                }
+            }
+
+            let is_orchestrator = !has_jit_container_global
+                && (has_bulk_json
+                    || has_iter_in_loop
+                    || (has_concat_in_loop && any_loop_calls >= 3)
+                    || (innermost_count > 0 && call_dominated_innermost == innermost_count));
+
+            if is_orchestrator {
+                JIT_PROF_DEFERRED_LOOP
+            } else if ch.prop_ics.is_empty() && ch.kind == ChunkKind::Function {
+                JIT_PROF_IMMEDIATE_LOOP
+            } else {
+                JIT_PROF_COMPUTE_LOOP
+            }
+        };
+
+        self.chunk_jit_profile[chunk_idx] = profile;
+        profile
     }
 
     /// Invoke a JS closure, automatically using Cranelift JIT if hot & eligible!
@@ -3332,10 +3636,34 @@ impl Vm {
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
 
-        // Fast Cranelift JIT dispatch (supports upvalue closures when JIT backend compiles them)
+        // Fast Cranelift JIT dispatch (supports upvalue closures, direct register entries, & dual-entry OSR)
         if self.jit_enabled {
+            if args.len() == 1 {
+                if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
+                    return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                }
+            } else if args.len() == 2 {
+                if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
+                    return self.invoke_jit_cmp2(
+                        cmp2,
+                        closure_obj,
+                        cid,
+                        chunk_idx,
+                        this_val,
+                        args[0],
+                        args[1],
+                    );
+                }
+            }
             if let Some(jit_fn) = self.jit_entries[chunk_idx] {
-                return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
+                return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+            }
+            if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
+                if let Some(res) =
+                    self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
+                {
+                    return res;
+                }
             }
             if !self.jit_attempted[chunk_idx] {
                 let hc = {
@@ -3343,25 +3671,22 @@ impl Vm {
                     ch.hot_count = ch.hot_count.saturating_add(1);
                     ch.hot_count
                 };
-                let effective_threshold = if hc >= self.jit_threshold {
-                    self.jit_threshold
+                let effective_threshold = if self.jit_threshold == 0 {
+                    0
                 } else {
-                    let ch = &self.program.chunks[chunk_idx];
-                    if ch.prop_ics.is_empty()
-                        && ch
-                            .code
-                            .iter()
-                            .enumerate()
-                            .any(|(i, ins)| ins.op == Op::Jump && (ins.get_u32() as usize) < i)
-                    {
-                        1
-                    } else {
-                        self.jit_threshold
+                    match self.chunk_jit_profile(chunk_idx) {
+                        JIT_PROF_IMMEDIATE_LOOP => 1,
+                        JIT_PROF_COMPUTE_LOOP | JIT_PROF_HOT_HELPER => self.jit_threshold,
+                        JIT_PROF_DEFERRED_LOOP | JIT_PROF_DEFERRED_HELPER_8 => {
+                            self.jit_threshold.max(8)
+                        }
+                        JIT_PROF_DEFERRED_HELPER_16 => self.jit_threshold.max(16),
+                        _ => self.jit_threshold,
                     }
                 };
                 if hc >= effective_threshold {
                     if let Some(jit_fn) = self.try_compile_jit_cold(chunk_idx) {
-                        return self.invoke_jit(jit_fn, closure_obj, chunk_idx, this_val, args);
+                        return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
                     }
                 }
             }
@@ -3435,23 +3760,36 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
+    fn push_active_frame_fast(&mut self, frame: CallFrame) {
+        let len = self.active_frames.len();
+        if len < self.active_frames.capacity() {
+            unsafe {
+                self.active_frames.as_mut_ptr().add(len).write(frame);
+                self.active_frames.set_len(len + 1);
+            }
+        } else {
+            self.active_frames.push(frame);
+        }
+    }
+
     #[inline]
     fn invoke_jit(
         &mut self,
         jit_fn: JitFn,
         closure_obj: u32,
+        cid: usize,
         chunk_idx: usize,
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        const MAX_REENTRANT_JIT_DEPTH: usize = 1536;
         if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
-        self.active_frames.push(CallFrame {
+        self.push_active_frame_fast(CallFrame {
             this_val,
             closure_obj,
             chunk_idx: chunk_idx as u32,
@@ -3460,9 +3798,10 @@ impl Vm {
         });
         let prev_jit_closure_obj = self.jit_closure_obj;
         let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
-        let cid = self.heap.objects[closure_obj as usize].extra as usize;
         self.jit_closure_obj = closure_obj;
-        self.jit_closure_uv_ptr = self.heap.closures[cid].upvalues.as_ptr();
+        self.jit_closure_uv_ptr = unsafe {
+            self.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+        };
         self.pending_exception_bits = 0;
         if self.jit_depth == 1
             || self.objects_ptr != self.heap.objects.as_ptr()
@@ -3485,6 +3824,327 @@ impl Vm {
             return Err(err);
         }
         Ok(Value::from_bits(ret_bits))
+    }
+
+    #[inline]
+    fn invoke_jit_fn1(
+        &mut self,
+        fn1: JitFn1,
+        closure_obj: u32,
+        cid: usize,
+        chunk_idx: usize,
+        this_val: Value,
+        arg0: Value,
+    ) -> Result<Value, Value> {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+            return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+        self.call_depth += 1;
+        self.jit_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.push_active_frame_fast(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: PC_UNKNOWN,
+            flags: FRAME_JIT,
+        });
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = unsafe {
+            self.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+        };
+        self.pending_exception_bits = 0;
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
+        let ret_bits = fn1(self as *mut Vm, arg0.bits());
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.active_frames.pop();
+        self.jit_depth -= 1;
+        self.call_depth -= 1;
+        if ret_bits == JIT_EXCEPTION_BITS {
+            let err = Value::from_bits(self.pending_exception_bits);
+            self.pending_exception_bits = 0;
+            return Err(err);
+        }
+        Ok(Value::from_bits(ret_bits))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_jit_cmp2(
+        &mut self,
+        cmp2: JitCmp2Fn,
+        closure_obj: u32,
+        cid: usize,
+        chunk_idx: usize,
+        this_val: Value,
+        arg0: Value,
+        arg1: Value,
+    ) -> Result<Value, Value> {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+            return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+        self.call_depth += 1;
+        self.jit_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.push_active_frame_fast(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: PC_UNKNOWN,
+            flags: FRAME_JIT,
+        });
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = unsafe {
+            self.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+        };
+        self.pending_exception_bits = 0;
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
+        let ret_bits = cmp2(self as *mut Vm, arg0.bits(), arg1.bits());
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.active_frames.pop();
+        self.jit_depth -= 1;
+        self.call_depth -= 1;
+        if ret_bits == JIT_EXCEPTION_BITS {
+            let err = Value::from_bits(self.pending_exception_bits);
+            self.pending_exception_bits = 0;
+            return Err(err);
+        }
+        Ok(Value::from_bits(ret_bits))
+    }
+
+    /// Dual-entry invocation of an already-compiled OSR function at `entry_pc = 0` (zero recompile!).
+    /// Passes `regs_ptr[0..param_count]` and `regs_ptr[max_regs] = this_val.bits()`.
+    /// Returns `None` on `JIT_BAILOUT_BITS` so caller seamlessly falls back to interpreter.
+    #[inline]
+    fn invoke_jit_osr_entry0(
+        &mut self,
+        osr_fn: JitOsrFn,
+        closure_obj: u32,
+        cid: usize,
+        chunk_idx: usize,
+        this_val: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, Value>> {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+            return Some(Err(self.throw_range_error("Maximum call stack size exceeded")));
+        }
+        let (max_regs, param_count) = {
+            let ch = &self.program.chunks[chunk_idx];
+            (ch.max_regs as usize, ch.param_count as usize)
+        };
+        self.call_depth += 1;
+        self.jit_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.push_active_frame_fast(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: PC_UNKNOWN,
+            flags: FRAME_JIT,
+        });
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = unsafe {
+            self.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+        };
+        self.pending_exception_bits = 0;
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
+        let copy_n = param_count.min(args.len());
+        let ret_bits = if max_regs < 64 {
+            let mut buf = [Value::UNDEFINED.bits(); 64];
+            for i in 0..copy_n {
+                buf[i] = args[i].bits();
+            }
+            buf[max_regs] = this_val.bits();
+            osr_fn(self as *mut Vm, buf.as_mut_ptr(), 0)
+        } else {
+            let mut buf = vec![Value::UNDEFINED.bits(); max_regs + 1];
+            for i in 0..copy_n {
+                buf[i] = args[i].bits();
+            }
+            buf[max_regs] = this_val.bits();
+            osr_fn(self as *mut Vm, buf.as_mut_ptr(), 0)
+        };
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.active_frames.pop();
+        self.jit_depth -= 1;
+        self.call_depth -= 1;
+        if ret_bits == JIT_BAILOUT_BITS {
+            self.jit_stats.jit_deopts += 1;
+            return None;
+        }
+        if ret_bits == JIT_EXCEPTION_BITS {
+            let err = Value::from_bits(self.pending_exception_bits);
+            self.pending_exception_bits = 0;
+            return Some(Err(err));
+        }
+        Some(Ok(Value::from_bits(ret_bits)))
+    }
+
+    /// Cold OSR (On-Stack Replacement) tier-up helper invoked on hot loop backedges inside `exec_loop`.
+    /// Takes only 2 arguments (`base`, `target_pc`) and reads frame metadata from `active_frames.last()`
+    /// so `exec_loop`'s native stack frame stays strictly compact (~512 B).
+    #[cold]
+    #[inline(never)]
+    fn try_osr_enter_cold(
+        &mut self,
+        base: usize,
+        target_pc: usize,
+    ) -> Option<Result<ExecOutcome, Value>> {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+            return None;
+        }
+        if self
+            .handlers
+            .last()
+            .is_some_and(|h| h.frame_depth == self.call_depth)
+            || self.pending_finally_err.is_some()
+            || self.pending_finally_ret.is_some()
+        {
+            return None;
+        }
+        if !self.open_upvalues.is_empty()
+            && self.open_upvalues.iter().any(|&(slot, _)| slot >= base)
+        {
+            return None;
+        }
+        let frame_idx = self.active_frames.len().checked_sub(1)?;
+        let (closure_obj, chunk_idx, this_val) = {
+            let f = self.active_frames[frame_idx];
+            (f.closure_obj, f.chunk_idx as usize, f.this_val)
+        };
+        let (eligible_chunk, max_regs) = {
+            let ch = &self.program.chunks[chunk_idx];
+            (
+                ch.kind == ChunkKind::Function
+                    && !ch.is_generator
+                    && !ch.is_async
+                    && !ch.uses_arguments
+                    && !ch.has_rest_param,
+                ch.max_regs as usize,
+            )
+        };
+        if !eligible_chunk {
+            return None;
+        }
+        let prof = self.chunk_jit_profile(chunk_idx);
+        if prof != JIT_PROF_COMPUTE_LOOP && prof != JIT_PROF_IMMEDIATE_LOOP {
+            return None;
+        }
+        if self.jit_osr_attempted.len() < self.program.chunks.len() {
+            self.jit_osr_attempted
+                .resize(self.program.chunks.len(), false);
+        }
+        let osr_fn = if let Some((compiled_pc, f)) = self.jit_osr_entries[chunk_idx] {
+            if compiled_pc == target_pc {
+                f
+            } else {
+                return None;
+            }
+        } else {
+            if self.jit_osr_attempted[chunk_idx] {
+                return None;
+            }
+            self.jit_osr_attempted[chunk_idx] = true;
+            let mut backend = self.jit.take()?;
+            let t0 = Instant::now();
+            let compiled = backend.compile_chunk_osr(self, chunk_idx, target_pc);
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            self.jit = Some(backend);
+            let f = match compiled {
+                Some(f) => f,
+                None => {
+                    // Declined (e.g. SpecLoop/PureI32/TaI32 candidate or unsupported op):
+                    // leave `jit_attempted[chunk_idx] = false` so call #2 can compile the optimal entry!
+                    return None;
+                }
+            };
+            self.jit_stats.compile_attempts += 1;
+            self.jit_stats.compiled_chunks += 1;
+            self.jit_stats.compile_time_us += elapsed_us;
+            self.jit_osr_entries[chunk_idx] = Some((target_pc, f));
+            self.jit_attempted[chunk_idx] = true;
+            if self.trace_jit || self.trace_jit_stderr {
+                let ev = self.make_jit_trace_event(
+                    chunk_idx,
+                    elapsed_us,
+                    JitTraceOutcome::Compiled(JitTier::BoxedFast),
+                );
+                self.record_jit_trace(ev);
+            }
+            f
+        };
+
+        if base + max_regs >= self.regs.len() {
+            self.regs.resize(base + max_regs + 4, Value::UNDEFINED);
+        }
+        self.regs[base + max_regs] = this_val;
+
+        let prev_flags = self.active_frames[frame_idx].flags;
+        let prev_pc = self.active_frames[frame_idx].pc;
+        self.active_frames[frame_idx].flags |= FRAME_JIT;
+        self.active_frames[frame_idx].pc = PC_UNKNOWN;
+
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        let cid = self.heap.objects[closure_obj as usize].extra as usize;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = self.heap.closures[cid].upvalues.as_ptr();
+        self.pending_exception_bits = 0;
+        self.jit_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.sync_jit_ptrs();
+
+        let regs_ptr = unsafe { self.regs.as_mut_ptr().add(base) as *mut u64 };
+        let ret_bits = osr_fn(self as *mut Vm, regs_ptr, target_pc as u32);
+
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.jit_depth -= 1;
+
+        if ret_bits == JIT_BAILOUT_BITS {
+            self.active_frames[frame_idx].flags = prev_flags;
+            self.active_frames[frame_idx].pc = prev_pc;
+            self.jit_stats.jit_deopts += 1;
+            return None;
+        }
+        if ret_bits == JIT_EXCEPTION_BITS {
+            let err = Value::from_bits(self.pending_exception_bits);
+            self.pending_exception_bits = 0;
+            return Some(Err(err));
+        }
+        self.pending_finally_err = None;
+        self.pending_finally_ret = None;
+        Some(Ok(ExecOutcome::Returned(Value::from_bits(ret_bits))))
     }
 
     fn capture_upvalue(&mut self, stack_idx: usize) -> u32 {
@@ -3734,6 +4394,7 @@ impl Vm {
         initial_arguments: Option<u32>,
     ) -> Result<ExecOutcome, Value> {
         let mut pc: usize = start_pc;
+        let mut backedges: u32 = 0;
         let frame_idx = self.active_frames.len() - 1;
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let mut cached_arguments: Option<u32> = initial_arguments;
@@ -4306,8 +4967,19 @@ impl Vm {
                 }
                 Op::Jump => {
                     let target = ins.get_u32() as usize;
-                    if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                        self.maybe_collect_garbage_safe();
+                    if target < pc {
+                        if self.heap.alloc_since_gc >= self.gc_threshold {
+                            self.maybe_collect_garbage_safe();
+                        }
+                        backedges = backedges.wrapping_add(1);
+                        if backedges == OSR_BACKEDGE_THRESHOLD
+                            && self.jit_enabled
+                            && gen_oid.is_none()
+                        {
+                            if let Some(res) = self.try_osr_enter_cold(base, target) {
+                                return res;
+                            }
+                        }
                     }
                     pc = target;
                 }
@@ -5587,59 +6259,63 @@ impl Vm {
 
     #[inline(never)]
     fn exec_concat_str(&mut self, start: usize, count: usize) -> Result<Value, Value> {
-        let mut total_len = 0usize;
-        let mut all_fast = true;
+        const STACK_CAP: usize = 512;
+        if count == 0 {
+            return Ok(Value::from_str_id(0));
+        }
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
+        let dst_base = buf.as_mut_ptr() as *mut u8;
+        let mut pos = 0usize;
+        let mut ibuf = [0u8; 16];
         for i in 0..count {
             let v = self.regs[start + i];
-            if let Some(sid) = v.as_str_id() {
-                total_len += self.heap.str_ref(sid).len();
+            let pb: &[u8] = if let Some(sid) = v.as_str_id() {
+                self.heap.str_ref(sid).as_bytes()
             } else if v.is_int() {
-                total_len += 11;
+                format_i32_stack(v.as_int_unchecked(), &mut ibuf).as_bytes()
             } else if v == Value::TRUE {
-                total_len += 4;
+                b"true"
             } else if v == Value::FALSE {
-                total_len += 5;
+                b"false"
             } else if v == Value::NULL {
-                total_len += 4;
+                b"null"
             } else if v == Value::UNDEFINED {
-                total_len += 9;
+                b"undefined"
             } else if v.is_sym() {
                 return Err(self.throw_type_error("Cannot convert a Symbol value to a string"));
             } else {
-                all_fast = false;
-                total_len += 16;
+                let prefix = unsafe { std::slice::from_raw_parts(dst_base, pos) };
+                return self.exec_concat_str_spill(prefix, start + i, count - i);
+            };
+            let n = pb.len();
+            if pos + n <= STACK_CAP {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pb.as_ptr(), dst_base.add(pos), n);
+                }
+                pos += n;
+            } else {
+                let prefix = unsafe { std::slice::from_raw_parts(dst_base, pos) };
+                return self.exec_concat_str_spill(prefix, start + i, count - i);
             }
         }
-        if all_fast && total_len <= 32 {
-            let mut buf = [0u8; 32];
-            let mut pos = 0usize;
-            let mut ibuf = [0u8; 16];
-            for i in 0..count {
-                let v = self.regs[start + i];
-                let part: &str = if let Some(sid) = v.as_str_id() {
-                    self.heap.str_ref(sid)
-                } else if v.is_int() {
-                    format_i32_stack(v.as_int_unchecked(), &mut ibuf)
-                } else if v == Value::TRUE {
-                    "true"
-                } else if v == Value::FALSE {
-                    "false"
-                } else if v == Value::NULL {
-                    "null"
-                } else {
-                    "undefined"
-                };
-                let pb = part.as_bytes();
-                buf[pos..pos + pb.len()].copy_from_slice(pb);
-                pos += pb.len();
-            }
-            // SAFETY: all appended pieces are valid UTF-8.
-            let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
-            return Ok(Value::from_str_id(self.heap.alloc_str(s)));
-        }
-        let mut out = String::with_capacity(total_len);
+        // SAFETY: every appended piece is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst_base, pos)) };
+        Ok(Value::from_str_id(self.heap.alloc_str(s)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_concat_str_spill(
+        &mut self,
+        prefix: &[u8],
+        start: usize,
+        rem_count: usize,
+    ) -> Result<Value, Value> {
+        let mut out = String::with_capacity(prefix.len() + rem_count * 16);
+        // SAFETY: `prefix` consists solely of valid UTF-8 chunks.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(prefix) });
         let mut ibuf = [0u8; 16];
-        for i in 0..count {
+        for i in 0..rem_count {
             let v = self.regs[start + i];
             if let Some(sid) = v.as_str_id() {
                 out.push_str(self.heap.str_ref(sid));
@@ -5658,62 +6334,64 @@ impl Vm {
                 out.push_str(&part);
             }
         }
-        let sid = self.heap.alloc_string(out);
-        Ok(Value::from_str_id(sid))
+        Ok(Value::from_str_id(self.heap.alloc_string(out)))
     }
 
     #[inline(never)]
     pub(crate) fn concat_values_slice(&mut self, slice: &[Value]) -> Result<Value, Value> {
-        let mut total_len = 0usize;
-        let mut all_fast = true;
-        for &v in slice {
-            if let Some(sid) = v.as_str_id() {
-                total_len += self.heap.str_ref(sid).len();
+        const STACK_CAP: usize = 512;
+        if slice.is_empty() {
+            return Ok(Value::from_str_id(0));
+        }
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
+        let dst_base = buf.as_mut_ptr() as *mut u8;
+        let mut pos = 0usize;
+        let mut ibuf = [0u8; 16];
+        for (idx, &v) in slice.iter().enumerate() {
+            let pb: &[u8] = if let Some(sid) = v.as_str_id() {
+                self.heap.str_ref(sid).as_bytes()
             } else if v.is_int() {
-                total_len += 11;
+                format_i32_stack(v.as_int_unchecked(), &mut ibuf).as_bytes()
             } else if v == Value::TRUE {
-                total_len += 4;
+                b"true"
             } else if v == Value::FALSE {
-                total_len += 5;
+                b"false"
             } else if v == Value::NULL {
-                total_len += 4;
+                b"null"
             } else if v == Value::UNDEFINED {
-                total_len += 9;
+                b"undefined"
             } else if v.is_sym() {
                 return Err(self.throw_type_error("Cannot convert a Symbol value to a string"));
             } else {
-                all_fast = false;
-                total_len += 16;
+                let prefix = unsafe { std::slice::from_raw_parts(dst_base, pos) };
+                return self.concat_values_slice_spill(prefix, &slice[idx..]);
+            };
+            let n = pb.len();
+            if pos + n <= STACK_CAP {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pb.as_ptr(), dst_base.add(pos), n);
+                }
+                pos += n;
+            } else {
+                let prefix = unsafe { std::slice::from_raw_parts(dst_base, pos) };
+                return self.concat_values_slice_spill(prefix, &slice[idx..]);
             }
         }
-        if all_fast && total_len <= 32 {
-            let mut buf = [0u8; 32];
-            let mut pos = 0usize;
-            let mut ibuf = [0u8; 16];
-            for &v in slice {
-                let part: &str = if let Some(sid) = v.as_str_id() {
-                    self.heap.str_ref(sid)
-                } else if v.is_int() {
-                    format_i32_stack(v.as_int_unchecked(), &mut ibuf)
-                } else if v == Value::TRUE {
-                    "true"
-                } else if v == Value::FALSE {
-                    "false"
-                } else if v == Value::NULL {
-                    "null"
-                } else {
-                    "undefined"
-                };
-                let pb = part.as_bytes();
-                buf[pos..pos + pb.len()].copy_from_slice(pb);
-                pos += pb.len();
-            }
-            let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
-            return Ok(Value::from_str_id(self.heap.alloc_str(s)));
-        }
-        let mut out = String::with_capacity(total_len);
+        let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst_base, pos)) };
+        Ok(Value::from_str_id(self.heap.alloc_str(s)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn concat_values_slice_spill(
+        &mut self,
+        prefix: &[u8],
+        rest: &[Value],
+    ) -> Result<Value, Value> {
+        let mut out = String::with_capacity(prefix.len() + rest.len() * 16);
+        out.push_str(unsafe { std::str::from_utf8_unchecked(prefix) });
         let mut ibuf = [0u8; 16];
-        for &v in slice {
+        for &v in rest {
             if let Some(sid) = v.as_str_id() {
                 out.push_str(self.heap.str_ref(sid));
             } else if v.is_int() {
@@ -5731,8 +6409,7 @@ impl Vm {
                 out.push_str(&part);
             }
         }
-        let sid = self.heap.alloc_string(out);
-        Ok(Value::from_str_id(sid))
+        Ok(Value::from_str_id(self.heap.alloc_string(out)))
     }
 
     #[cold]
@@ -6759,10 +7436,10 @@ impl Vm {
         cur_gen_oid: u32,
         cur_gid: usize,
         cur_chunk_idx: usize,
-        pc: &mut usize,
-        ins: Instr,
-    ) -> Result<(), Value> {
-        let op_pc = (*pc - 1) as u32;
+        mut pc: usize,
+    ) -> Result<usize, Value> {
+        let op_pc = (pc - 1) as u32;
+        let ins = self.program.chunks[cur_chunk_idx].code[op_pc as usize];
         let saved_frames = self.materialize_gen_chain_frames(
             stack_base,
             cur_gen_oid,
@@ -7025,40 +7702,40 @@ impl Vm {
                 }
                 Op::JumpIfNullish => {
                     if cg_get!(ins.dst).is_nullish() {
-                        *pc = ins.get_u32() as usize;
+                        pc = ins.get_u32() as usize;
                     }
                 }
                 Op::JumpIfNotNullish => {
                     if !cg_get!(ins.dst).is_nullish() {
-                        *pc = ins.get_u32() as usize;
+                        pc = ins.get_u32() as usize;
                     }
                 }
                 Op::LteJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lte_values(l, r)? {
-                        *pc = ins.b as usize;
+                        pc = ins.b as usize;
                     }
                 }
                 Op::GtJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lt_values(r, l)? {
-                        *pc = ins.b as usize;
+                        pc = ins.b as usize;
                     }
                 }
                 Op::GteJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lte_values(r, l)? {
-                        *pc = ins.b as usize;
+                        pc = ins.b as usize;
                     }
                 }
                 Op::StrictNeqJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if self.strict_eq(l, r) {
-                        *pc = ins.b as usize;
+                        pc = ins.b as usize;
                     }
                 }
                 Op::Lt => {
@@ -7301,11 +7978,12 @@ impl Vm {
         })();
         self.active_direct_gens.pop();
         self.active_frames.truncate(saved_frames);
+        self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
         if let Err(e) = out {
             self.unwind_gen_chain_on_err(stack_base, cur_gid);
             return Err(e);
         }
-        Ok(())
+        Ok(pc)
     }
 
     #[cold]
@@ -7354,6 +8032,10 @@ impl Vm {
         self.active_direct_gens.push((cur_gen_oid, cur_gid as u32));
         self.maybe_collect_garbage_safe();
         self.active_direct_gens.pop();
+        self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
+        self.gen_child_cache_epoch = self
+            .proto_epoch
+            .wrapping_add((self.heap.total_gc_runs as u64).rotate_left(32));
         self.heap.generators[cur_gid].saved_regs.as_mut_ptr()
     }
 
@@ -7371,10 +8053,38 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn gen_push_obj_grow_cold(&mut self, obj: JsObject) -> u32 {
-        let id = self.heap.objects.len() as u32;
-        self.heap.objects.push(obj);
-        id
+    fn gen_alloc_obj_grow_cold(&mut self) -> u32 {
+        self.heap.grow_objects();
+        let len = self.heap.objects.len();
+        unsafe {
+            self.heap.objects.set_len(len + 1);
+        }
+        len as u32
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_fastmod_miss_cold(&mut self, a: u32, d: u32, slot: usize) -> u32 {
+        let c = (u64::MAX / (d as u64)).wrapping_add(1);
+        self.gen_fastmod_cache[slot] = (d, c);
+        let lowbits = c.wrapping_mul(a as u64);
+        (((lowbits as u128) * (d as u128)) >> 64) as u32
+    }
+
+    /// Exact Lemire (2019) `a % d` for `u32` (`d >= 1`) using a direct-mapped 16-entry reciprocal cache.
+    /// Replaces 15-cycle hardware `div` with 1 cache load + 2 pipelined multiplies (~4 cycles).
+    #[inline(always)]
+    fn gen_fastmod_u32(&mut self, a: u32, d: u32) -> u32 {
+        if (d & (d - 1)) == 0 {
+            return a & (d - 1);
+        }
+        let slot = ((d ^ (d >> 4)) & 15) as usize;
+        let (cd, cc) = unsafe { *self.gen_fastmod_cache.get_unchecked(slot) };
+        if cd == d {
+            let lowbits = cc.wrapping_mul(a as u64);
+            return (((lowbits as u128) * (d as u128)) >> 64) as u32;
+        }
+        self.gen_fastmod_miss_cold(a, d, slot)
     }
 
     #[cold]
@@ -7407,15 +8117,18 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn gen_array_push_grow_cold(&mut self, aid: usize, val: Value) -> Value {
+    fn gen_array_push_grow_cold(&mut self, aid: usize, val: Value) -> usize {
         let arr = &mut self.heap.arrays[aid];
+        if arr.capacity() == 0 {
+            arr.reserve(16);
+        }
         arr.push(val);
         let new_len = arr.len();
         self.heap.array_headers[aid] = ArrayHeader {
             ptr: arr.as_mut_ptr(),
             len: new_len,
         };
-        Value::from_int(new_len as i32)
+        new_len
     }
 
     #[cold]
@@ -7450,6 +8163,72 @@ impl Vm {
             && self.is_chunk_fast_gen(child_chunk)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn clear_gen_child_cache_cold(&mut self, cur_epoch: u64) {
+        self.gen_child_cache_epoch = cur_epoch;
+        self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gen_iter_next_cache_miss_cold(
+        &mut self,
+        cur_gid: usize,
+        iter_val: Value,
+    ) -> Option<GenChildCacheEntry> {
+        let child_oid = iter_val.as_obj_id()?;
+        let co = unsafe { self.heap.objects.get_unchecked(child_oid as usize) };
+        if co.kind != ObjKind::Generator
+            || co.extra == NO_EXTRA
+            || co.slot_len != 0
+            || (co.flags & FLAG_HAS_OWN_META) != 0
+        {
+            return None;
+        }
+        let child_gid = co.extra as usize;
+        let cg = unsafe { self.heap.generators.get_unchecked(child_gid) };
+        let child_chunk = cg.chunk_idx as usize;
+        let fast_ready = cg.cached_clean_shape == co.shape
+            && cg.cached_clean_epoch == self.proto_epoch
+            && cg.is_simple
+            && cg.state == GeneratorState::SuspendedYield
+            && child_chunk < self.chunk_fast_gen.len()
+            && unsafe { *self.chunk_fast_gen.get_unchecked(child_chunk) } == 1
+            && self.call_depth < MAX_CALL_DEPTH;
+        if !(fast_ready || self.gen_warmup_child_cold(child_oid, child_gid)) {
+            return None;
+        }
+        let (child_code_ptr, child_ics_ptr, child_sites_ptr) = {
+            let ch = unsafe { self.program.chunks.get_unchecked(child_chunk) };
+            (
+                ch.code.as_ptr(),
+                ch.prop_ics.as_ptr(),
+                ch.obj_sites.as_ptr(),
+            )
+        };
+        let child_rptr = unsafe {
+            self.heap
+                .generators
+                .get_unchecked_mut(child_gid)
+                .saved_regs
+                .as_mut_ptr()
+        };
+        let entry = GenChildCacheEntry {
+            parent_gid: cur_gid as u32,
+            child_oid,
+            child_bits: iter_val.bits(),
+            child_gid: child_gid as u32,
+            child_chunk: child_chunk as u32,
+            code_ptr: child_code_ptr,
+            prop_ics_ptr: child_ics_ptr,
+            obj_sites_ptr: child_sites_ptr,
+            regs_ptr: child_rptr,
+        };
+        self.gen_child_cache[cur_gid & 3] = entry;
+        Some(entry)
+    }
+
     /// Zero-copy, single-frame coroutine stepper for chained simple sync generators.
     ///
     /// Executes directly inside each generator's preallocated `saved_regs` buffer (zero
@@ -7480,8 +8259,21 @@ impl Vm {
             }
             (root_gen_oid, root_gid, g.chunk_idx as usize, g.pc, rptr)
         };
-        let mut code_ptr = unsafe { self.program.chunks.get_unchecked(cur_chunk_idx).code.as_ptr() };
+        let (mut code_ptr, mut prop_ics_ptr, mut obj_sites_ptr) = {
+            let ch = unsafe { self.program.chunks.get_unchecked(cur_chunk_idx) };
+            (
+                ch.code.as_ptr(),
+                ch.prop_ics.as_ptr(),
+                ch.obj_sites.as_ptr(),
+            )
+        };
         let array_push_bits = Value::from_obj_id(self.orig_array_push_oid).bits();
+        let cur_cache_epoch = self
+            .proto_epoch
+            .wrapping_add((self.heap.total_gc_runs as u64).rotate_left(32));
+        if self.gen_child_cache_epoch != cur_cache_epoch {
+            self.clear_gen_child_cache_cold(cur_cache_epoch);
+        }
 
         macro_rules! rget {
             ($r:expr) => {
@@ -7554,10 +8346,8 @@ impl Vm {
                                 if a.is_int() {
                                     let ai = a.as_int_unchecked();
                                     if ai >= 0 {
-                                        rset!(
-                                            next.dst,
-                                            Value::from_int(((ai as u32) % (imm as u32)) as i32)
-                                        );
+                                        let rem = self.gen_fastmod_u32(ai as u32, imm as u32);
+                                        rset!(next.dst, Value::from_int(rem as i32));
                                         pc += 1;
                                     }
                                 }
@@ -7670,14 +8460,15 @@ impl Vm {
                     let v = rget!(ins.dst);
                     if v.is_int() {
                         let i = v.as_int_unchecked();
+                        let next_int = i.checked_add(1);
                         rset!(
                             ins.dst,
-                            match i.checked_add(1) {
+                            match next_int {
                                 Some(n) => Value::from_int(n),
                                 None => Value::from_f64((i as f64) + 1.0),
                             }
                         );
-                        // Fuse loop-tail `Inc; Jump` (every JS `for (let i = 0; ...; i++)`!)
+                        // Fuse loop-tail `Inc; Jump -> LtJumpFalse` (every JS `for (let i = 0; i < n; i++)`!)
                         let next = unsafe { *code_ptr.add(pc) };
                         if next.op == Op::Jump {
                             let target = next.get_u32() as usize;
@@ -7685,6 +8476,19 @@ impl Vm {
                                 regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
                             }
                             pc = target;
+                            if let Some(n) = next_int {
+                                let head = unsafe { *code_ptr.add(pc) };
+                                if head.op == Op::LtJumpFalse && head.dst == ins.dst {
+                                    let r = rget!(head.a);
+                                    if r.is_int() {
+                                        if n < r.as_int_unchecked() {
+                                            pc += 1;
+                                        } else {
+                                            pc = head.b as usize;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7773,79 +8577,61 @@ impl Vm {
                 Op::NewObjectLiteral => {
                     let site_idx = ins.a as usize;
                     let count = ins.flags as usize;
-                    let shape = unsafe {
-                        self.program
-                            .chunks
-                            .get_unchecked(cur_chunk_idx)
-                            .obj_sites
-                            .get_unchecked(site_idx)
-                            .cached_shape_id
-                    };
+                    let shape = unsafe { (*obj_sites_ptr.add(site_idx)).cached_shape_id };
                     let src = ins.b as usize;
                     let id = if shape != u32::MAX && count <= INLINE_SLOTS {
-                        let mut slots = [Value::UNDEFINED; INLINE_SLOTS];
-                        let sp = unsafe { regs_ptr.add(src) };
-                        match count {
-                            0 => {}
-                            1 => unsafe {
-                                slots[0] = *sp;
-                            },
-                            2 => unsafe {
-                                slots[0] = *sp;
-                                slots[1] = *sp.add(1);
-                            },
-                            3 => unsafe {
-                                slots[0] = *sp;
-                                slots[1] = *sp.add(1);
-                                slots[2] = *sp.add(2);
-                            },
-                            4 => unsafe {
-                                slots[0] = *sp;
-                                slots[1] = *sp.add(1);
-                                slots[2] = *sp.add(2);
-                                slots[3] = *sp.add(3);
-                            },
-                            5 => unsafe {
-                                slots[0] = *sp;
-                                slots[1] = *sp.add(1);
-                                slots[2] = *sp.add(2);
-                                slots[3] = *sp.add(3);
-                                slots[4] = *sp.add(4);
-                            },
-                            _ => unsafe {
-                                slots[0] = *sp;
-                                slots[1] = *sp.add(1);
-                                slots[2] = *sp.add(2);
-                                slots[3] = *sp.add(3);
-                                slots[4] = *sp.add(4);
-                                slots[5] = *sp.add(5);
-                            },
-                        }
                         self.heap.alloc_since_gc += 1;
-                        let obj = JsObject {
-                            shape,
-                            kind: ObjKind::Plain,
-                            flags: 0,
-                            slot_len: count as u16,
-                            extra: NO_EXTRA,
-                            overflow: crate::heap::NO_OVERFLOW,
-                            inline_slots: slots,
-                        };
-                        if let Some(id) = self.heap.free_objects.pop() {
-                            unsafe {
-                                *self.heap.objects.get_unchecked_mut(id as usize) = obj;
-                            }
+                        let id = if let Some(id) = self.heap.free_objects.pop() {
                             id
                         } else if self.heap.objects.len() < self.heap.objects.capacity() {
                             let len = self.heap.objects.len();
                             unsafe {
-                                self.heap.objects.as_mut_ptr().add(len).write(obj);
                                 self.heap.objects.set_len(len + 1);
                             }
                             len as u32
                         } else {
-                            self.gen_push_obj_grow_cold(obj)
+                            self.gen_alloc_obj_grow_cold()
+                        };
+                        // Write 64B JsObject directly in-place (zero stack temporary & zero 64B memcpy!)
+                        unsafe {
+                            let dst = self.heap.objects.as_mut_ptr().add(id as usize);
+                            (*dst).shape = shape;
+                            (*dst).kind = ObjKind::Plain;
+                            (*dst).flags = 0;
+                            (*dst).slot_len = count as u16;
+                            (*dst).extra = NO_EXTRA;
+                            (*dst).overflow = crate::heap::NO_OVERFLOW;
+                            let sp = regs_ptr.add(src);
+                            let dp = (*dst).inline_slots.as_mut_ptr();
+                            match count {
+                                3 => {
+                                    *dp = *sp;
+                                    *dp.add(1) = *sp.add(1);
+                                    *dp.add(2) = *sp.add(2);
+                                    *dp.add(3) = Value::UNDEFINED;
+                                    *dp.add(4) = Value::UNDEFINED;
+                                    *dp.add(5) = Value::UNDEFINED;
+                                }
+                                4 => {
+                                    *dp = *sp;
+                                    *dp.add(1) = *sp.add(1);
+                                    *dp.add(2) = *sp.add(2);
+                                    *dp.add(3) = *sp.add(3);
+                                    *dp.add(4) = Value::UNDEFINED;
+                                    *dp.add(5) = Value::UNDEFINED;
+                                }
+                                _ => {
+                                    for i in 0..INLINE_SLOTS {
+                                        *dp.add(i) = if i < count {
+                                            *sp.add(i)
+                                        } else {
+                                            Value::UNDEFINED
+                                        };
+                                    }
+                                }
+                            }
                         }
+                        id
                     } else {
                         self.gen_new_obj_lit_cold(cur_chunk_idx, site_idx, regs_ptr, src, count)
                     };
@@ -7863,24 +8649,64 @@ impl Vm {
                     if let Some(oid) = obj.as_obj_id() {
                         let o = unsafe { self.heap.objects.get_unchecked(oid as usize) };
                         if o.kind != ObjKind::Proxy && o.kind != ObjKind::ModuleNamespace {
-                            let ic = unsafe {
-                                self.program
-                                    .chunks
-                                    .get_unchecked(cur_chunk_idx)
-                                    .prop_ics
-                                    .get_unchecked(ic_idx)
-                            };
-                            if ic.state == 1 && ic.shape_id == o.shape {
+                            let ic = unsafe { &*prop_ics_ptr.add(ic_idx) };
+                            let o_shape = o.shape;
+                            if ic.state == 1 && ic.shape_id == o_shape {
                                 let slot = ic.slot as usize;
-                                let v = if slot < INLINE_SLOTS {
+                                let mut last_val = if slot < INLINE_SLOTS {
                                     o.inline_slots[slot]
                                 } else {
                                     self.gen_overflow_slot_get_cold(o.overflow, slot)
                                 };
-                                rset!(ins.dst, v);
+                                let mut last_dst = ins.dst;
+                                rset!(last_dst, last_val);
+                                // Batch consecutive monomorphic `GetProp`s off the same loaded `JsObject`!
+                                if last_dst != ins.a {
+                                    loop {
+                                        let nxt = unsafe { *code_ptr.add(pc) };
+                                        if nxt.op == Op::GetProp && nxt.a == ins.a {
+                                            let ic2 = unsafe { &*prop_ics_ptr.add(nxt.b as usize) };
+                                            if ic2.state == 1
+                                                && ic2.shape_id == o_shape
+                                                && (ic2.slot as usize) < INLINE_SLOTS
+                                            {
+                                                last_val = o.inline_slots[ic2.slot as usize];
+                                                last_dst = nxt.dst;
+                                                rset!(last_dst, last_val);
+                                                pc += 1;
+                                                if last_dst == ins.a {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                // Fuse `GetProp + JumpIfFalse` (e.g. `if (ev.valid)` filter pipelines!)
+                                let nxt = unsafe { *code_ptr.add(pc) };
+                                if nxt.op == Op::JumpIfFalse && nxt.dst == last_dst {
+                                    if last_val == Value::TRUE {
+                                        pc += 1;
+                                    } else if last_val == Value::FALSE || last_val.is_nullish() {
+                                        let mut target = nxt.get_u32() as usize;
+                                        let t_ins = unsafe { *code_ptr.add(target) };
+                                        if t_ins.op == Op::Jump {
+                                            let jt = t_ins.get_u32() as usize;
+                                            if jt < target
+                                                && self.heap.alloc_since_gc >= self.gc_threshold
+                                            {
+                                                regs_ptr =
+                                                    self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                            }
+                                            target = jt;
+                                        }
+                                        pc = target;
+                                    }
+                                }
                                 continue;
                             }
-                            if ic.state == 3 && ic.shape_id == o.shape {
+                            if ic.state == 3 && ic.shape_id == o_shape {
                                 let po = unsafe {
                                     self.heap.objects.get_unchecked(ic.proto_obj as usize)
                                 };
@@ -7888,7 +8714,14 @@ impl Vm {
                                 let v = if slot < INLINE_SLOTS {
                                     po.inline_slots[slot]
                                 } else {
-                                    self.gen_overflow_slot_get_cold(po.overflow, slot)
+                                    unsafe {
+                                        *self
+                                            .heap
+                                            .overflow_headers
+                                            .get_unchecked(po.overflow as usize)
+                                            .ptr
+                                            .add(slot - INLINE_SLOTS)
+                                    }
                                 };
                                 rset!(ins.dst, v);
                                 continue;
@@ -7931,18 +8764,51 @@ impl Vm {
                                 let val = rget!(ins.b + 1);
                                 let arr = unsafe { self.heap.arrays.get_unchecked_mut(aid) };
                                 let len = arr.len();
-                                let res = if len < arr.capacity() {
+                                let new_len = if len < arr.capacity() {
                                     unsafe {
                                         arr.as_mut_ptr().add(len).write(val);
                                         arr.set_len(len + 1);
                                         self.heap.array_headers.get_unchecked_mut(aid).len =
                                             len + 1;
                                     }
-                                    Value::from_int((len + 1) as i32)
+                                    len + 1
                                 } else {
                                     self.gen_array_push_grow_cold(aid, val)
                                 };
-                                rset!(ins.dst, res);
+                                let len_val = Value::from_int(new_len as i32);
+                                rset!(ins.dst, len_val);
+                                // Fuse `arr.push(x); if (arr.length === limit)` (streaming batch loops!)
+                                let n1 = unsafe { *code_ptr.add(pc) };
+                                if n1.op == Op::GetLength && rget!(n1.a).bits() == this_arg.bits() {
+                                    rset!(n1.dst, len_val);
+                                    pc += 1;
+                                    let n2 = unsafe { *code_ptr.add(pc) };
+                                    if n2.op == Op::StrictEqJumpFalse && n2.dst == n1.dst {
+                                        let rhs = rget!(n2.a);
+                                        if rhs.is_int() {
+                                            if (new_len as i32) != rhs.as_int_unchecked() {
+                                                let mut target = n2.b as usize;
+                                                let t_ins = unsafe { *code_ptr.add(target) };
+                                                if t_ins.op == Op::Jump {
+                                                    let jt = t_ins.get_u32() as usize;
+                                                    if jt < target
+                                                        && self.heap.alloc_since_gc
+                                                            >= self.gc_threshold
+                                                    {
+                                                        regs_ptr = self.gen_backedge_gc_cold(
+                                                            cur_gen_oid,
+                                                            cur_gid,
+                                                        );
+                                                    }
+                                                    target = jt;
+                                                }
+                                                pc = target;
+                                            } else {
+                                                pc += 1;
+                                            }
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -7952,103 +8818,85 @@ impl Vm {
                     let mut switched = false;
                     'next_child: loop {
                         let iter_val = rget!(ins.a);
-                        rset!(ins.b, Value::TRUE);
-                        if ins.flags == 0 {
-                            if let Some(child_oid) = iter_val.as_obj_id() {
-                                let co =
-                                    unsafe { self.heap.objects.get_unchecked(child_oid as usize) };
-                                if co.kind == ObjKind::Generator
-                                    && co.extra != NO_EXTRA
-                                    && co.slot_len == 0
-                                    && (co.flags & FLAG_HAS_OWN_META) == 0
+                        if ins.flags == 0 && self.call_depth < MAX_CALL_DEPTH {
+                            // Ultra-fast 4-entry direct coroutine link cache (cold miss moved out of hot loop!)
+                            let cached = unsafe { *self.gen_child_cache.get_unchecked(cur_gid & 3) };
+                            let ce_opt = if cached.parent_gid == cur_gid as u32
+                                && cached.child_bits == iter_val.bits()
+                            {
+                                Some(cached)
+                            } else {
+                                self.gen_iter_next_cache_miss_cold(cur_gid, iter_val)
+                            };
+                            if let Some(ce) = ce_opt {
+                                let cg_mut = unsafe {
+                                    self.heap.generators.get_unchecked_mut(ce.child_gid as usize)
+                                };
+                                let st = cg_mut.state;
+                                if st == GeneratorState::SuspendedYield
+                                    || st == GeneratorState::SuspendedStart
                                 {
-                                    let child_gid = co.extra as usize;
-                                    let cg =
-                                        unsafe { self.heap.generators.get_unchecked(child_gid) };
-                                    let child_chunk = cg.chunk_idx as usize;
-                                    let fast_ready = cg.cached_clean_shape == co.shape
-                                        && cg.cached_clean_epoch == self.proto_epoch
-                                        && cg.is_simple
-                                        && cg.state == GeneratorState::SuspendedYield
-                                        && child_chunk < self.chunk_fast_gen.len()
-                                        && unsafe { *self.chunk_fast_gen.get_unchecked(child_chunk) }
-                                            == 1
-                                        && self.call_depth < MAX_CALL_DEPTH;
-                                    if fast_ready || self.gen_warmup_child_cold(child_oid, child_gid)
-                                    {
-                                        let frame = GenChainFrame {
-                                            gen_oid: cur_gen_oid,
-                                            gid: cur_gid as u32,
-                                            pc: pc as u32,
-                                            iter_val_dst: ins.dst,
-                                            iter_done_dst: ins.b,
-                                            code_ptr,
-                                            regs_ptr,
-                                        };
-                                        if self.gen_chain_stack.len()
-                                            < self.gen_chain_stack.capacity()
-                                        {
-                                            let slen = self.gen_chain_stack.len();
-                                            unsafe {
-                                                self.gen_chain_stack
-                                                    .as_mut_ptr()
-                                                    .add(slen)
-                                                    .write(frame);
-                                                self.gen_chain_stack.set_len(slen + 1);
-                                            }
-                                        } else {
-                                            self.gen_stack_push_cold(frame);
+                                    cg_mut.state = GeneratorState::Executing;
+                                    let mut child_pc = cg_mut.pc;
+                                    let child_ydst = cg_mut.yield_dst as usize;
+                                    let frame = GenChainFrame {
+                                        gen_oid: cur_gen_oid,
+                                        gid: cur_gid as u32,
+                                        chunk_idx: cur_chunk_idx as u32,
+                                        pc: pc as u32,
+                                        iter_val_dst: ins.dst,
+                                        iter_done_dst: ins.b,
+                                        code_ptr,
+                                        prop_ics_ptr,
+                                        obj_sites_ptr,
+                                        regs_ptr,
+                                    };
+                                    let slen = self.gen_chain_stack.len();
+                                    if slen < self.gen_chain_stack.capacity() {
+                                        unsafe {
+                                            self.gen_chain_stack
+                                                .as_mut_ptr()
+                                                .add(slen)
+                                                .write(frame);
+                                            self.gen_chain_stack.set_len(slen + 1);
                                         }
-                                        self.call_depth += 1;
-                                        let cg_mut = unsafe {
-                                            self.heap.generators.get_unchecked_mut(child_gid)
-                                        };
-                                        let was_yield =
-                                            cg_mut.state == GeneratorState::SuspendedYield;
-                                        cg_mut.state = GeneratorState::Executing;
-                                        let mut child_pc = cg_mut.pc;
-                                        let child_rptr = cg_mut.saved_regs.as_mut_ptr();
-                                        if was_yield {
-                                            unsafe {
-                                                *child_rptr.add(cg_mut.yield_dst as usize) =
-                                                    Value::UNDEFINED;
-                                            }
-                                        }
-                                        let child_code_ptr = unsafe {
-                                            self.program
-                                                .chunks
-                                                .get_unchecked(child_chunk)
-                                                .code
-                                                .as_ptr()
-                                        };
-                                        cur_gen_oid = child_oid;
-                                        cur_gid = child_gid;
-                                        cur_chunk_idx = child_chunk;
-                                        code_ptr = child_code_ptr;
-                                        regs_ptr = child_rptr;
-                                        // Pipeline tail-switch: in `for..of` generator pipelines,
-                                        // resuming after `Yield` immediately executes `Jump -> IterNext`.
-                                        let first_ins = unsafe { *code_ptr.add(child_pc) };
-                                        if first_ins.op == Op::Jump {
-                                            let target = first_ins.get_u32() as usize;
-                                            if target <= child_pc
-                                                && self.heap.alloc_since_gc >= self.gc_threshold
-                                            {
-                                                regs_ptr =
-                                                    self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
-                                            }
-                                            child_pc = target;
-                                        }
-                                        let next_ins = unsafe { *code_ptr.add(child_pc) };
-                                        if next_ins.op == Op::IterNext {
-                                            pc = child_pc + 1;
-                                            ins = next_ins;
-                                            continue 'next_child;
-                                        }
-                                        pc = child_pc;
-                                        switched = true;
-                                        break;
+                                    } else {
+                                        self.gen_stack_push_cold(frame);
                                     }
+                                    self.call_depth += 1;
+                                    let child_rptr = ce.regs_ptr;
+                                    if st == GeneratorState::SuspendedYield {
+                                        unsafe {
+                                            *child_rptr.add(child_ydst) = Value::UNDEFINED;
+                                        }
+                                    }
+                                    cur_gen_oid = ce.child_oid;
+                                    cur_gid = ce.child_gid as usize;
+                                    cur_chunk_idx = ce.child_chunk as usize;
+                                    code_ptr = ce.code_ptr;
+                                    prop_ics_ptr = ce.prop_ics_ptr;
+                                    obj_sites_ptr = ce.obj_sites_ptr;
+                                    regs_ptr = child_rptr;
+                                    let first_ins = unsafe { *code_ptr.add(child_pc) };
+                                    if first_ins.op == Op::Jump {
+                                        let target = first_ins.get_u32() as usize;
+                                        if target <= child_pc
+                                            && self.heap.alloc_since_gc >= self.gc_threshold
+                                        {
+                                            regs_ptr =
+                                                self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                        }
+                                        child_pc = target;
+                                    }
+                                    let next_ins = unsafe { *code_ptr.add(child_pc) };
+                                    if next_ins.op == Op::IterNext {
+                                        pc = child_pc + 1;
+                                        ins = next_ins;
+                                        continue 'next_child;
+                                    }
+                                    pc = child_pc;
+                                    switched = true;
+                                    break;
                                 }
                             }
                         }
@@ -8073,11 +8921,11 @@ impl Vm {
                         }
                         cur_gen_oid = parent.gen_oid;
                         cur_gid = parent.gid as usize;
-                        cur_chunk_idx = unsafe {
-                            self.heap.generators.get_unchecked(cur_gid).chunk_idx as usize
-                        };
+                        cur_chunk_idx = parent.chunk_idx as usize;
                         let mut next_pc = parent.pc as usize;
                         code_ptr = parent.code_ptr;
+                        prop_ics_ptr = parent.prop_ics_ptr;
+                        obj_sites_ptr = parent.obj_sites_ptr;
                         regs_ptr = parent.regs_ptr;
                         // Universal `for..of` post-IterNext fusion: since `done` is known `false`,
                         // skip `JumpIfTrue(done)` and absorb following `Move(loop_var, val)`!
@@ -8106,17 +8954,18 @@ impl Vm {
                     self.call_depth -= 1;
                     if self.gen_chain_stack.len() > stack_base {
                         let parent = unsafe { self.gen_chain_stack.pop().unwrap_unchecked() };
+                        self.gen_child_cache[parent.gid as usize & 3].parent_gid = u32::MAX;
                         unsafe {
                             *parent.regs_ptr.add(parent.iter_val_dst as usize) = Value::UNDEFINED;
                             *parent.regs_ptr.add(parent.iter_done_dst as usize) = Value::TRUE;
                         }
                         cur_gen_oid = parent.gen_oid;
                         cur_gid = parent.gid as usize;
-                        cur_chunk_idx = unsafe {
-                            self.heap.generators.get_unchecked(cur_gid).chunk_idx as usize
-                        };
+                        cur_chunk_idx = parent.chunk_idx as usize;
                         let mut next_pc = parent.pc as usize;
                         code_ptr = parent.code_ptr;
+                        prop_ics_ptr = parent.prop_ics_ptr;
+                        obj_sites_ptr = parent.obj_sites_ptr;
                         regs_ptr = parent.regs_ptr;
                         let n1 = unsafe { *code_ptr.add(next_pc) };
                         if n1.op == Op::JumpIfTrue && n1.dst == parent.iter_done_dst {
@@ -8130,13 +8979,13 @@ impl Vm {
                 _ => {}
             }
             // Single shared cold fallthrough for all infrequent opcodes & slow paths
-            self.step_simple_gen_cold_op(
+            // (`pc` passed by value and `ins` reloaded inside cold helper -> zero loop-header spills!)
+            pc = self.step_simple_gen_cold_op(
                 stack_base,
                 cur_gen_oid,
                 cur_gid,
                 cur_chunk_idx,
-                &mut pc,
-                ins,
+                pc,
             )?;
             regs_ptr = unsafe {
                 self.heap
@@ -10194,6 +11043,79 @@ pub mod jit_helpers {
         } else {
             unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
         };
+        // Zero-frame-overhead inline fast paths for pure non-throwing Reflect/WeakMap hits
+        // (on any miss or error, falls straight through to `enter_jit_logical_site` for exact PC!)
+        if let Some(oid) = callee_v.as_obj_id() {
+            if oid == vm.orig_weak_map_get_oid {
+                if let Some(wm_oid) = this_v.as_obj_id() {
+                    let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
+                    if wm_obj.kind == ObjKind::WeakMap {
+                        let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        if k.is_obj() {
+                            let wm = unsafe { vm.heap.weak_maps.get_unchecked(wm_obj.extra as usize) };
+                            if wm.inline_key == k.bits() {
+                                return wm.inline_val.bits();
+                            }
+                            if wm.entries.is_empty() {
+                                return Value::UNDEFINED.bits();
+                            }
+                        }
+                    }
+                }
+            } else if oid == vm.orig_weak_map_set_oid {
+                if let Some(wm_oid) = this_v.as_obj_id() {
+                    let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
+                    if wm_obj.kind == ObjKind::WeakMap {
+                        let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        if k.is_obj() {
+                            let kb = k.bits();
+                            let wm = unsafe {
+                                vm.heap.weak_maps.get_unchecked_mut(wm_obj.extra as usize)
+                            };
+                            if wm.entries.is_empty() && (wm.inline_key == 0 || wm.inline_key == kb) {
+                                wm.inline_key = kb;
+                                wm.inline_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                                return this_val;
+                            }
+                        }
+                    }
+                }
+            } else if oid == vm.orig_reflect_get_oid {
+                if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
+                    if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
+                        let obj = unsafe { vm.heap.objects.get_unchecked(t_oid as usize) };
+                        if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
+                            let shape = obj.shape;
+                            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                            let gc_gen = vm.heap.total_gc_runs as u32;
+                            let e = vm.reflect_slot_cache[idx];
+                            if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                                let slot = e.3 as usize;
+                                if slot < INLINE_SLOTS {
+                                    return obj.inline_slots[slot].bits();
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if oid == vm.orig_reflect_set_oid {
+                if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
+                    if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
+                        let val_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                        let recv = if args.len() < 4 {
+                            args[0]
+                        } else {
+                            args[3]
+                        };
+                        if let Some(r_bits) =
+                            crate::proxy_reflect::reflect_set_inline_hit(vm, t_oid, sid, val_v, recv)
+                        {
+                            return r_bits;
+                        }
+                    }
+                }
+            }
+        }
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
         if let Some(oid) = callee_v.as_obj_id() {
@@ -10369,14 +11291,28 @@ pub mod jit_helpers {
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
         if let Some(oid) = obj_val.as_obj_id() {
-            if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
-                let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+            if unsafe { vm.heap.objects.get_unchecked(oid as usize).kind } == ObjKind::Proxy {
+                let atom = unsafe {
+                    vm.program
+                        .chunks
+                        .get_unchecked(chunk_idx as usize)
+                        .prop_ics
+                        .get_unchecked(ic_idx as usize)
+                        .atom
+                };
                 let key_val = vm.atom_to_str_val(atom);
                 let res = crate::proxy_reflect::proxy_get_normalized(vm, oid, key_val, obj_val);
                 leave_jit_logical_site(vm, saved);
                 return match res {
                     Ok(v) => {
-                        vm.sync_jit_ptrs();
+                        if vm.objects_ptr != vm.heap.objects.as_ptr()
+                            || vm.objects_len != vm.heap.objects.len()
+                            || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
+                            || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
+                            || vm.regs_ptr != vm.regs.as_mut_ptr()
+                        {
+                            vm.sync_jit_ptrs();
+                        }
                         v.bits()
                     }
                     Err(e) => {
@@ -10413,15 +11349,29 @@ pub mod jit_helpers {
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
         if let Some(oid) = obj_val.as_obj_id() {
-            if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
-                let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+            if unsafe { vm.heap.objects.get_unchecked(oid as usize).kind } == ObjKind::Proxy {
+                let atom = unsafe {
+                    vm.program
+                        .chunks
+                        .get_unchecked(chunk_idx as usize)
+                        .prop_ics
+                        .get_unchecked(ic_idx as usize)
+                        .atom
+                };
                 let key_val = vm.atom_to_str_val(atom);
                 let res =
                     crate::proxy_reflect::proxy_set_normalized(vm, oid, key_val, val_v, obj_val);
                 leave_jit_logical_site(vm, saved);
                 return match res {
                     Ok(_) => {
-                        vm.sync_jit_ptrs();
+                        if vm.objects_ptr != vm.heap.objects.as_ptr()
+                            || vm.objects_len != vm.heap.objects.len()
+                            || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
+                            || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
+                            || vm.regs_ptr != vm.regs.as_mut_ptr()
+                        {
+                            vm.sync_jit_ptrs();
+                        }
                         0
                     }
                     Err(e) => {
@@ -10950,6 +11900,8 @@ mod vm_core_tests {
         vm.jit_cmp2_entries.push(None);
         vm.jit_osr_entries.push(None);
         vm.jit_attempted.push(false);
+        vm.jit_osr_attempted.push(false);
+        vm.chunk_jit_profile.push(JIT_PROF_UNKNOWN);
         let fn_oid = vm.heap.alloc_closure(cidx, Vec::new());
         let fn_atom = vm.interner.intern("argFn");
         vm.set_global(fn_atom, Value::from_obj_id(fn_oid));
@@ -11188,5 +12140,292 @@ mod vm_core_tests {
             0,
             "once `live` is cleared, array_sparse_lengths should be empty"
         );
+    }
+
+    #[test]
+    fn osr_tierup_bailout_exception_dual_entry_and_fast_abi() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static OSR_COMPILES: AtomicUsize = AtomicUsize::new(0);
+        static OSR_MID_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OSR_ENTRY0_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OSR_THIS_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static FN1_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CMP2_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OSR_MAX_REGS: AtomicUsize = AtomicUsize::new(0);
+
+        // Mode: 0 = complete sum + this.bias, 1 = bailout, 2 = throw exception
+        static OSR_MODE: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn mock_osr_fn(vm_ptr: *mut Vm, regs_ptr: *mut u64, entry_pc: u32) -> u64 {
+            let vm = unsafe { &mut *vm_ptr };
+            assert!(vm.jit_depth >= 1, "jit_depth must be >= 1 inside OSR");
+            let mode = OSR_MODE.load(Ordering::Relaxed);
+            if mode == 1 {
+                return JIT_BAILOUT_BITS;
+            }
+            if mode == 2 {
+                let err = vm.throw_type_error("osr-boom");
+                vm.pending_exception_bits = err.bits();
+                return JIT_EXCEPTION_BITS;
+            }
+            let max_regs = OSR_MAX_REGS.load(Ordering::Relaxed);
+            let this_bits = unsafe { *regs_ptr.add(max_regs) };
+            let this_val = Value::from_bits(this_bits);
+            if this_val.as_int() == Some(77) {
+                OSR_THIS_SEEN.fetch_add(1, Ordering::Relaxed);
+            }
+            let n = Value::from_bits(unsafe { *regs_ptr.add(0) })
+                .as_int()
+                .expect("r0 = n");
+            if entry_pc == 0 {
+                OSR_ENTRY0_CALLS.fetch_add(1, Ordering::Relaxed);
+                let mut acc: i32 = 0;
+                for i in 0..n {
+                    acc = acc.wrapping_add(i);
+                }
+                return Value::from_int(acc + this_val.as_int().unwrap_or(0)).bits();
+            }
+            OSR_MID_CALLS.fetch_add(1, Ordering::Relaxed);
+            // Read current interpreter register state: chunk has (r0=n, r1=acc, r2=i)
+            let mut acc = Value::from_bits(unsafe { *regs_ptr.add(1) })
+                .as_int()
+                .expect("r1 = acc");
+            let mut i = Value::from_bits(unsafe { *regs_ptr.add(2) })
+                .as_int()
+                .expect("r2 = i");
+            while i < n {
+                acc = acc.wrapping_add(i);
+                i += 1;
+            }
+            Value::from_int(acc + this_val.as_int().unwrap_or(0)).bits()
+        }
+
+        extern "C" fn mock_jit_fn(
+            _vm: *mut Vm,
+            _this: u64,
+            args: *const u64,
+            argc: u32,
+        ) -> u64 {
+            let a = if argc >= 1 {
+                Value::from_bits(unsafe { *args }).as_int().unwrap_or(0)
+            } else {
+                0
+            };
+            if argc == 1 {
+                return Value::from_int(a * 3 + 1).bits();
+            }
+            let b = if argc >= 2 {
+                Value::from_bits(unsafe { *args.add(1) })
+                    .as_int()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Value::from_int(a - b).bits()
+        }
+
+        extern "C" fn mock_fn1(_vm: *mut Vm, arg0: u64) -> u64 {
+            FN1_CALLS.fetch_add(1, Ordering::Relaxed);
+            let x = Value::from_bits(arg0).as_int().unwrap_or(0);
+            Value::from_int(x * 3 + 1).bits()
+        }
+
+        extern "C" fn mock_cmp2(_vm: *mut Vm, arg0: u64, arg1: u64) -> u64 {
+            CMP2_CALLS.fetch_add(1, Ordering::Relaxed);
+            let a = Value::from_bits(arg0).as_int().unwrap_or(0);
+            let b = Value::from_bits(arg1).as_int().unwrap_or(0);
+            Value::from_int(a - b).bits()
+        }
+
+        struct MockBackend {
+            target_osr_chunk: usize,
+            pending_fast: (Option<JitFn1>, Option<JitCmp2Fn>),
+        }
+
+        impl JitBackend for MockBackend {
+            fn compile_chunk(&mut self, _vm: &Vm, _chunk_idx: usize) -> Option<JitFn> {
+                Some(mock_jit_fn)
+            }
+
+            fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+                if vm.program.chunks[chunk_idx].kind != ChunkKind::Function {
+                    return JitCompileOutcome::Ineligible("non-function");
+                }
+                let pc = vm.program.chunks[chunk_idx].param_count;
+                self.pending_fast = if pc == 1 {
+                    (Some(mock_fn1), None)
+                } else if pc == 2 {
+                    (None, Some(mock_cmp2))
+                } else {
+                    (None, None)
+                };
+                JitCompileOutcome::Compiled {
+                    func: mock_jit_fn,
+                    tier: JitTier::BoxedFast,
+                }
+            }
+
+            fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
+                std::mem::take(&mut self.pending_fast)
+            }
+
+            fn compile_chunk_osr(
+                &mut self,
+                vm: &Vm,
+                chunk_idx: usize,
+                _osr_pc: usize,
+            ) -> Option<JitOsrFn> {
+                if chunk_idx != self.target_osr_chunk {
+                    return None;
+                }
+                OSR_COMPILES.fetch_add(1, Ordering::Relaxed);
+                OSR_MAX_REGS.store(vm.program.chunks[chunk_idx].max_regs as usize, Ordering::Relaxed);
+                Some(mock_osr_fn)
+            }
+        }
+
+        // Build a small compute-loop function chunk manually:
+        // fn sumWithThis(n) { let acc = 0; for (let i = 0; i < n; i++) acc += i; return acc + this; }
+        // Give it one PropIc so the cost model classifies it as `JIT_PROF_COMPUTE_LOOP`
+        // (waits for IC warmup on call #1 instead of immediate pre-call JIT, triggering OSR at backedge 256).
+        // regs: r0 = n, r1 = acc, r2 = i, r3 = this, r4 = tmp
+        let make_loop_chunk = |vm: &mut Vm| -> (usize, u32) {
+            let mut ch = Chunk::new(Some(vm.interner.intern("sumWithThis")));
+            ch.param_count = 1;
+            ch.max_regs = 5;
+            let dummy_atom = vm.interner.intern("bias");
+            ch.prop_ics.push(PropIc::new(dummy_atom));
+            ch.code.push(Instr::new(Op::LoadInt, 1, 0, 0)); // 0: acc = 0
+            ch.code.push(Instr::new(Op::LoadInt, 2, 0, 0)); // 1: i = 0
+            ch.code.push(Instr::new(Op::LtJumpFalse, 2, 0, 6)); // 2: if !(i < n) goto 6
+            ch.code.push(Instr::new(Op::Add, 1, 1, 2)); // 3: acc = acc + i
+            ch.code.push(Instr::new(Op::Inc, 2, 2, 0)); // 4: i++
+            ch.code.push(Instr::imm_u32(Op::Jump, 0, 2)); // 5: goto 2 (backedge -> 2)
+            ch.code.push(Instr::new(Op::LoadThis, 3, 0, 0)); // 6: r3 = this
+            ch.code.push(Instr::new(Op::Add, 1, 1, 3)); // 7: acc = acc + this
+            ch.code.push(Instr::new(Op::Return, 0, 1, 0)); // 8: return acc
+            let cidx = vm.program.chunks.len();
+            vm.program.chunks.push(ch);
+            vm.jit_entries.push(None);
+            vm.jit_fn1_entries.push(None);
+            vm.jit_cmp2_entries.push(None);
+            vm.jit_osr_entries.push(None);
+            vm.jit_attempted.push(false);
+            vm.jit_osr_attempted.push(false);
+            vm.chunk_jit_profile.push(JIT_PROF_UNKNOWN);
+            let fn_oid = vm.heap.alloc_closure(cidx as u32, Vec::new());
+            (cidx, fn_oid)
+        };
+
+        // 1) Normal OSR mid-loop entry + dual-entry (entry_pc = 0) reuse on call #2
+        OSR_COMPILES.store(0, Ordering::Relaxed);
+        OSR_MID_CALLS.store(0, Ordering::Relaxed);
+        OSR_ENTRY0_CALLS.store(0, Ordering::Relaxed);
+        OSR_THIS_SEEN.store(0, Ordering::Relaxed);
+        OSR_MODE.store(0, Ordering::Relaxed);
+        {
+            let mut vm = Vm::new();
+            let (cidx, fn_oid) = make_loop_chunk(&mut vm);
+            vm.set_jit_backend(Box::new(MockBackend {
+                target_osr_chunk: cidx,
+                pending_fast: (None, None),
+            }));
+            let expected = (0..500i32).sum::<i32>() + 77;
+            let r1 = vm
+                .call_value(
+                    Value::from_obj_id(fn_oid),
+                    Value::from_int(77),
+                    &[Value::from_int(500)],
+                )
+                .unwrap();
+            assert_eq!(r1.as_int(), Some(expected));
+            assert_eq!(vm.jit_depth, 0);
+            assert_eq!(OSR_COMPILES.load(Ordering::Relaxed), 1);
+            assert_eq!(OSR_MID_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(OSR_ENTRY0_CALLS.load(Ordering::Relaxed), 0);
+            assert!(vm.jit_attempted[cidx], "successful OSR must prevent duplicate recompile");
+
+            // Call #2 must hit dual-entry entry_pc == 0 with zero recompile
+            let expected2 = (0..400i32).sum::<i32>() + 77;
+            let r2 = vm
+                .call_value(
+                    Value::from_obj_id(fn_oid),
+                    Value::from_int(77),
+                    &[Value::from_int(400)],
+                )
+                .unwrap();
+            assert_eq!(r2.as_int(), Some(expected2));
+            assert_eq!(vm.jit_depth, 0);
+            assert_eq!(OSR_COMPILES.load(Ordering::Relaxed), 1);
+            assert_eq!(OSR_ENTRY0_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(OSR_THIS_SEEN.load(Ordering::Relaxed), 2);
+        }
+
+        // 2) OSR bailout seamlessly continues interpreter loop to exact result
+        OSR_MODE.store(1, Ordering::Relaxed);
+        {
+            let mut vm = Vm::new();
+            let (cidx, fn_oid) = make_loop_chunk(&mut vm);
+            vm.set_jit_backend(Box::new(MockBackend {
+                target_osr_chunk: cidx,
+                pending_fast: (None, None),
+            }));
+            let expected = (0..400i32).sum::<i32>() + 77;
+            let r = vm
+                .call_value(
+                    Value::from_obj_id(fn_oid),
+                    Value::from_int(77),
+                    &[Value::from_int(400)],
+                )
+                .unwrap();
+            assert_eq!(r.as_int(), Some(expected));
+            assert_eq!(vm.jit_depth, 0);
+            assert!(vm.jit_stats.jit_deopts >= 1);
+        }
+
+        // 3) OSR exception propagates cleanly with jit_depth restored to 0
+        OSR_MODE.store(2, Ordering::Relaxed);
+        {
+            let mut vm = Vm::new();
+            let (cidx, fn_oid) = make_loop_chunk(&mut vm);
+            vm.set_jit_backend(Box::new(MockBackend {
+                target_osr_chunk: cidx,
+                pending_fast: (None, None),
+            }));
+            let err = vm
+                .call_value(
+                    Value::from_obj_id(fn_oid),
+                    Value::from_int(77),
+                    &[Value::from_int(400)],
+                )
+                .unwrap_err();
+            assert_eq!(vm.jit_depth, 0);
+            assert!(vm.val_to_rust_string(err).contains("osr-boom"));
+        }
+
+        // 4) JitFn1 and JitCmp2Fn direct dispatch via call_closure_fast
+        FN1_CALLS.store(0, Ordering::Relaxed);
+        CMP2_CALLS.store(0, Ordering::Relaxed);
+        {
+            let mut vm = Vm::new();
+            vm.jit_threshold = 0;
+            vm.set_jit_backend(Box::new(MockBackend {
+                target_osr_chunk: usize::MAX,
+                pending_fast: (None, None),
+            }));
+            let out = vm
+                .eval(r#"
+                    function f1(x) { return x * 3 + 1; }
+                    function f2(a, b) { return a - b; }
+                    let s = 0;
+                    for (let i = 0; i < 4; i++) s += f1(i) + f2(10, i);
+                    s
+                "#)
+                .unwrap();
+            assert_eq!(out.as_int(), Some(56));
+            assert!(FN1_CALLS.load(Ordering::Relaxed) >= 3);
+            assert!(CMP2_CALLS.load(Ordering::Relaxed) >= 3);
+        }
     }
 }
