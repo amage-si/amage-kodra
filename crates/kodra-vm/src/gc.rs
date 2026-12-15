@@ -364,9 +364,12 @@ impl GcScratch {
             return;
         }
 
-        // Trace all 6 inline property slots
-        for &v in &obj.inline_slots {
-            self.mark_value(v);
+        // Trace ONLY populated inline property slots `0..slot_len.min(INLINE_SLOTS)`:
+        // dense Arrays/Dates/RegExps/Closures/Promises/Generators have `slot_len == 0` (skip all 6!),
+        // and 2-field objects (`{ kind, value }`, `{ value, done }`) trace 2 instead of 6!
+        let inline_n = (obj.slot_len as usize).min(crate::heap::INLINE_SLOTS);
+        for i in 0..inline_n {
+            self.mark_value(unsafe { *obj.inline_slots.get_unchecked(i) });
         }
 
         // Trace overflow property slots if allocated
@@ -813,14 +816,15 @@ impl Vm {
 
         // --- 3. Sweep phase ---
 
-        // Helper macro: word-at-a-time (64 slots per cycle via TZCNT) sweep over any arena table!
+        // Helper macro: word-at-a-time reverse sweep (64 slots/word, pushing highest indices first so
+        // `free_list.pop()` hands out lowest arena IDs in STRICTLY ASCENDING sequential cache-hot order!).
         macro_rules! for_each_dead_slot {
             ($len:expr, $marked:expr, $free_list:expr, |$idx:ident| $body:block) => {{
                 let n: usize = $len;
                 if n > 0 {
                     let has_free = ms.was_free_tmp.populate_from_free_list($free_list, n);
                     let words = n.div_ceil(64);
-                    for w in 0..words {
+                    for w in (0..words).rev() {
                         let marked_w = unsafe { *$marked.words.get_unchecked(w) };
                         let free_w = if has_free {
                             unsafe { *ms.was_free_tmp.words.get_unchecked(w) }
@@ -833,18 +837,20 @@ impl Vm {
                             dead_w &= (1u64 << rem) - 1;
                         }
                         while dead_w != 0 {
-                            let bit = dead_w.trailing_zeros() as usize;
+                            let bit = 63 - (dead_w.leading_zeros() as usize);
                             let $idx = (w << 6) | bit;
                             $body
-                            dead_w &= dead_w - 1;
+                            dead_w ^= 1u64 << bit;
                         }
                     }
                 }
             }};
         }
 
-        // 3a. Objects arena: 64-object word-at-a-time sweep with pre-reserved raw-pointer push
-        // and sequential `dead_w == u64::MAX` fast path. ZERO bytes touched when freed_objects == 0!
+        // 3a. Objects arena: 64-object reverse word-at-a-time sweep with pre-reserved raw-pointer push
+        // and sequential `dead_w == u64::MAX` fast path. Pushing high->low ensures `free_objects.pop()`
+        // allocates in strictly ASCENDING sequential addresses (hardware stream prefetcher friendly +
+        // compacts live working set into lowest cache-hot arena addresses!). ZERO bytes touched when freed == 0!
         let mut live_objects = 0usize;
         let mut freed_objects = 0usize;
         {
@@ -875,7 +881,7 @@ impl Vm {
                     free_objects.reserve(freed_objects);
                     let old_free_len = free_objects.len();
                     let mut dst = unsafe { free_objects.as_mut_ptr().add(old_free_len) };
-                    for w in 0..words {
+                    for w in (0..words).rev() {
                         let marked_w = unsafe { *m_ptr.add(w) };
                         let free_w = if has_free { unsafe { *f_ptr.add(w) } } else { 0 };
                         let valid_mask = if (w + 1) * 64 > obj_n {
@@ -886,7 +892,7 @@ impl Vm {
                         let mut dead_w = !(marked_w | free_w) & valid_mask;
                         if dead_w == u64::MAX {
                             let base = w << 6;
-                            for k in 0..64usize {
+                            for k in (0..64usize).rev() {
                                 unsafe {
                                     (*objects.add(base + k)).flags = FLAG_GC_FREE;
                                     *dst = (base + k) as u32;
@@ -895,14 +901,14 @@ impl Vm {
                             }
                         } else {
                             while dead_w != 0 {
-                                let bit = dead_w.trailing_zeros() as usize;
+                                let bit = 63 - (dead_w.leading_zeros() as usize);
                                 let idx = (w << 6) | bit;
                                 unsafe {
                                     (*objects.add(idx)).flags = FLAG_GC_FREE;
                                     *dst = idx as u32;
                                     dst = dst.add(1);
                                 }
-                                dead_w &= dead_w - 1;
+                                dead_w ^= 1u64 << bit;
                             }
                         }
                     }
@@ -914,8 +920,8 @@ impl Vm {
         }
         debug_assert_eq!(live_objects + self.heap.free_objects.len(), self.heap.objects.len());
 
-        // 3b. Strings & intern table: pre-reserve `free_strings`, direct-remove `str_intern` when
-        // <= 32 internable strings died (avoids full hash-table scan!), and recycle demanded heap buffers.
+        // 3b. Strings & intern table: pre-reserve `free_strings`, reverse-push for ascending pop locality,
+        // direct-remove `str_intern` when <= 32 internable strings died, and recycle demanded heap buffers.
         let mut live_strings = 0usize;
         let mut freed_strings = 0usize;
         let mut freed_internable_strings = 0usize;
@@ -952,7 +958,7 @@ impl Vm {
                     free_strings.reserve(freed_strings);
                     let old_free_len = free_strings.len();
                     let mut dst = unsafe { free_strings.as_mut_ptr().add(old_free_len) };
-                    for w in 0..words {
+                    for w in (0..words).rev() {
                         let marked_w = unsafe { *m_ptr.add(w) };
                         let free_w = if has_free { unsafe { *f_ptr.add(w) } } else { 0 };
                         let valid_mask = if (w + 1) * 64 > str_n {
@@ -962,7 +968,7 @@ impl Vm {
                         };
                         let mut dead_w = !(marked_w | free_w) & valid_mask;
                         while dead_w != 0 {
-                            let bit = dead_w.trailing_zeros() as usize;
+                            let bit = 63 - (dead_w.leading_zeros() as usize);
                             let idx = (w << 6) | bit;
                             let slot = unsafe { strings.get_unchecked_mut(idx) };
                             if direct_prune {
@@ -983,7 +989,7 @@ impl Vm {
                             if idx < str_atom_len {
                                 self.str_atom_cache[idx] = kodra_ast::Atom(u32::MAX);
                             }
-                            dead_w &= dead_w - 1;
+                            dead_w ^= 1u64 << bit;
                         }
                     }
                     unsafe {
@@ -1195,7 +1201,7 @@ impl Vm {
                     free_bigints.reserve(freed_bigints);
                     let old_len = free_bigints.len();
                     let mut dst = unsafe { free_bigints.as_mut_ptr().add(old_len) };
-                    for w in 0..words {
+                    for w in (0..words).rev() {
                         let marked_w = unsafe { *m_ptr.add(w) };
                         let free_w = if has_free { unsafe { *f_ptr.add(w) } } else { 0 };
                         let valid_mask = if (w + 1) * 64 > bi_n {
@@ -1206,7 +1212,7 @@ impl Vm {
                         let mut dead_w = !(marked_w | free_w) & valid_mask;
                         if dead_w == u64::MAX {
                             let base = w << 6;
-                            for k in 0..64usize {
+                            for k in (0..64usize).rev() {
                                 unsafe {
                                     *dst = (base + k) as u32;
                                     dst = dst.add(1);
@@ -1214,12 +1220,12 @@ impl Vm {
                             }
                         } else {
                             while dead_w != 0 {
-                                let bit = dead_w.trailing_zeros() as usize;
+                                let bit = 63 - (dead_w.leading_zeros() as usize);
                                 unsafe {
                                     *dst = ((w << 6) | bit) as u32;
                                     dst = dst.add(1);
                                 }
-                                dead_w &= dead_w - 1;
+                                dead_w ^= 1u64 << bit;
                             }
                         }
                     }
