@@ -404,6 +404,9 @@ pub struct Vm {
     pub sandbox: crate::sandbox::SandboxState,
     pub web_apis_state: crate::web_apis::WebApisState,
     pub web_streams_state: crate::web_streams::WebStreamsState,
+    /// Effective call-depth cap (`sandbox.config.max_call_depth.unwrap_or(MAX_CALL_DEPTH)`),
+    /// readable directly by Cranelift JIT wrappers via `offset_of!(Vm, effective_max_call_depth)`.
+    pub effective_max_call_depth: usize,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -681,6 +684,7 @@ impl Vm {
             sandbox,
             web_apis_state: crate::web_apis::WebApisState::default(),
             web_streams_state: crate::web_streams::WebStreamsState::default(),
+            effective_max_call_depth: MAX_CALL_DEPTH,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1171,6 +1175,10 @@ impl Vm {
             count = 256;
         }
         self.heap.alloc_since_gc += count;
+        if self.heap.max_heap_bytes != 0 {
+            self.heap
+                .charge_bytes(count.saturating_mul(std::mem::size_of::<JsObject>()));
+        }
         self.jit_free_buf_ptr = self.jit_free_buf.as_mut_ptr();
         self.jit_free_buf_len = count as u32;
         self.sync_jit_ptrs();
@@ -1401,12 +1409,17 @@ impl Vm {
     /// Apply a declarative [`crate::sandbox::SandboxConfig`] to this VM.
     pub fn configure_sandbox(&mut self, cfg: crate::sandbox::SandboxConfig) {
         self.capture_output = cfg.capture_console;
+        if cfg.capture_console {
+            self.separate_stderr = true;
+            self.record_output_events = true;
+        }
         self.max_output_bytes = cfg.max_output_bytes;
         self.heap.max_heap_bytes = cfg.max_heap_bytes.unwrap_or(0);
         self.heap.max_string_bytes = cfg.max_string_bytes.unwrap_or(0);
         self.heap.max_regexp_steps = cfg.max_regexp_steps.unwrap_or(0);
         self.heap.max_bigint_bits = cfg.max_bigint_bits.unwrap_or(0);
         self.heap.oom_triggered = false;
+        self.effective_max_call_depth = cfg.max_call_depth.unwrap_or(MAX_CALL_DEPTH).max(1);
         if let Some(seed) = cfg.rng_seed {
             self.rng_state = if seed == 0 {
                 0x9E37_79B9_7F4A_7C15
@@ -1416,11 +1429,46 @@ impl Vm {
         }
         self.fuel_remaining = cfg.max_fuel.unwrap_or(u64::MAX);
         self.sandbox.fuel_limit = cfg.max_fuel.unwrap_or(0);
-        let watch = cfg.max_fuel.is_some() || cfg.timeout_ms.is_some();
-        self.sandbox.termination = None;
-        self.sandbox.interrupt.clear_termination(watch);
         self.sandbox.config = cfg;
-        self.sandbox.start_cpu_timer();
+        self.sandbox.reset_invocation();
+    }
+
+    /// Reset per-invocation sandbox state (termination, CPU timer, fuel, OOM flag, queued
+    /// microtasks, and optionally captured console buffers) so a pooled VM isolate can be
+    /// cleanly reused across requests.
+    pub fn reset_sandbox_invocation(&mut self, clear_output: bool) {
+        self.heap.oom_triggered = false;
+        self.pending_exception_bits = 0;
+        self.microtasks.clear();
+        self.fuel_remaining = self.sandbox.config.max_fuel.unwrap_or(u64::MAX);
+        self.sandbox.fuel_limit = self.sandbox.config.max_fuel.unwrap_or(0);
+        self.effective_max_call_depth = self
+            .sandbox
+            .config
+            .max_call_depth
+            .unwrap_or(MAX_CALL_DEPTH)
+            .max(1);
+        if let Some(seed) = self.sandbox.config.rng_seed {
+            self.rng_state = if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            };
+        }
+        self.sandbox.reset_invocation();
+        if clear_output {
+            self.output_lines.clear();
+            self.stderr_lines.clear();
+            self.output_events.clear();
+            self.output_bytes_recorded = 0;
+            self.output_truncated = false;
+        }
+    }
+
+    /// Reset this VM's sandbox accounting and captured console output for clean reuse between
+    /// serverless isolate invocations.
+    pub fn reset_for_reuse(&mut self) {
+        self.reset_sandbox_invocation(true);
     }
 
     pub fn set_host_clock(&mut self, clock: Box<dyn crate::sandbox::HostClock>) {
@@ -1445,6 +1493,68 @@ impl Vm {
 
     pub fn termination_reason(&self) -> Option<&crate::sandbox::TerminationReason> {
         self.sandbox.termination.as_ref()
+    }
+
+    #[inline]
+    pub fn fuel_remaining(&self) -> u64 {
+        self.fuel_remaining
+    }
+
+    #[inline]
+    pub fn fuel_consumed(&self) -> u64 {
+        if self.sandbox.config.max_fuel.is_some() {
+            self.sandbox.fuel_limit.saturating_sub(self.fuel_remaining)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn elapsed_cpu_ms(&self) -> u64 {
+        self.sandbox.elapsed_cpu_ms()
+    }
+
+    /// Zero-indirection relaxed load of the sandbox interrupt/budget word (`0` when unrestricted).
+    #[inline(always)]
+    pub(crate) fn interrupt_word_fast(&self) -> u32 {
+        unsafe { (*self.interrupt_word_ptr).load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// Returns `true` when execution has been forcibly terminated by any sandbox limit or interrupt.
+    #[inline(always)]
+    pub fn is_sandbox_terminated(&self) -> bool {
+        self.sandbox.termination.is_some()
+            || (self.interrupt_word_fast() & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0
+    }
+
+    /// Materialize the Error `Value` representing the active sandbox termination (recording the
+    /// reason from `interrupt_word` if an external thread set it before the VM noticed).
+    #[cold]
+    #[inline(never)]
+    fn termination_error_value(&mut self) -> Value {
+        let reason = if let Some(existing) = self.sandbox.termination.clone() {
+            existing
+        } else {
+            let word = self.sandbox.interrupt.load();
+            if (word & crate::sandbox::INTERRUPT_OOM) != 0 {
+                crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: self.heap.allocated_bytes,
+                    limit_bytes: self.heap.max_heap_bytes,
+                }
+            } else if (word & crate::sandbox::INTERRUPT_TIMEOUT) != 0 {
+                crate::sandbox::TerminationReason::Timeout {
+                    elapsed_ms: self.sandbox.elapsed_cpu_ms(),
+                    limit_ms: self.sandbox.config.timeout_ms.unwrap_or(0),
+                }
+            } else if (word & crate::sandbox::INTERRUPT_FUEL) != 0 {
+                crate::sandbox::TerminationReason::FuelExhausted {
+                    limit: self.sandbox.fuel_limit,
+                }
+            } else {
+                crate::sandbox::TerminationReason::Interrupted
+            }
+        };
+        self.trigger_termination(reason)
     }
 
     /// Record an uncatchable sandbox termination and return a thrown Error `Value`.
@@ -1475,34 +1585,44 @@ impl Vm {
         self.alloc_rich_error("RangeError", msg, Some(code), None, None, None)
     }
 
-    /// Slow-path interrupt / fuel / CPU deadline check (called when `interrupt_word != 0`).
+    /// Attempt 1 rescue GC when `heap.oom_triggered` is active (strictly respecting
+    /// `can_collect_garbage()` -> `jit_depth == 0 && native_depth == 0`) before raising OOM.
+    #[cold]
+    #[inline(never)]
+    fn check_oom_with_rescue(&mut self) -> Result<(), Value> {
+        if !self.heap.oom_triggered {
+            return Ok(());
+        }
+        if self.can_collect_garbage() {
+            self.maybe_collect_garbage_safe();
+            if self.heap.max_heap_bytes == 0
+                || self.heap.allocated_bytes <= self.heap.max_heap_bytes
+            {
+                self.heap.oom_triggered = false;
+            }
+        }
+        if self.heap.oom_triggered {
+            return Err(self.trigger_termination(
+                crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: self.heap.allocated_bytes,
+                    limit_bytes: self.heap.max_heap_bytes,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Slow-path interrupt / fuel / CPU deadline / OOM check (called when `interrupt_word != 0`).
     #[cold]
     #[inline(never)]
     pub fn check_interrupt_or_budget(&mut self, ticks: u64) -> Result<(), Value> {
         let word = self.sandbox.interrupt.load();
-        if (word & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0 {
-            let reason = if let Some(existing) = self.sandbox.termination.clone() {
-                existing
-            } else if (word & crate::sandbox::INTERRUPT_OOM) != 0 {
-                crate::sandbox::TerminationReason::OutOfMemory {
-                    used_bytes: self.heap.allocated_bytes,
-                    limit_bytes: self.heap.max_heap_bytes,
-                }
-            } else if (word & crate::sandbox::INTERRUPT_TIMEOUT) != 0 {
-                crate::sandbox::TerminationReason::Timeout {
-                    elapsed_ms: self.sandbox.elapsed_cpu_ms(),
-                    limit_ms: self.sandbox.config.timeout_ms.unwrap_or(0),
-                }
-            } else if (word & crate::sandbox::INTERRUPT_FUEL) != 0 {
-                crate::sandbox::TerminationReason::FuelExhausted {
-                    limit: self.sandbox.fuel_limit,
-                }
-            } else {
-                crate::sandbox::TerminationReason::Interrupted
-            };
-            return Err(self.trigger_termination(reason));
+        if (word & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0
+            || self.sandbox.termination.is_some()
+        {
+            return Err(self.termination_error_value());
         }
-        if self.sandbox.config.max_fuel.is_some() {
+        if self.sandbox.config.max_fuel.is_some() && ticks > 0 {
             if self.fuel_remaining <= ticks {
                 self.fuel_remaining = 0;
                 return Err(self.trigger_termination(
@@ -1524,15 +1644,162 @@ impl Vm {
                 ));
             }
         }
+        // POST-MERGE HOOK (Onda4-2): if self.heap.max_heap_bytes != 0 { self.heap.sync_dynamic_collection_bytes(); }
         if self.heap.oom_triggered {
-            return Err(self.trigger_termination(
-                crate::sandbox::TerminationReason::OutOfMemory {
-                    used_bytes: self.heap.allocated_bytes,
-                    limit_bytes: self.heap.max_heap_bytes,
-                },
-            ));
+            self.check_oom_with_rescue()?;
         }
         Ok(())
+    }
+
+    /// Strided cold-path poll for interpreter / generator backedges and call entries.
+    /// Reacts immediately to external interrupts, OOM, and exact fuel ticks, while amortizing
+    /// `Instant::now()` CPU-clock reads across 64 backedges/calls.
+    #[cold]
+    #[inline(never)]
+    fn poll_budget_tick_cold(&mut self) -> Result<(), Value> {
+        let word = self.interrupt_word_fast();
+        if (word & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0
+            || self.sandbox.termination.is_some()
+        {
+            return Err(self.termination_error_value());
+        }
+        if self.sandbox.config.max_fuel.is_some() {
+            if self.fuel_remaining <= 1 {
+                self.fuel_remaining = 0;
+                return Err(self.trigger_termination(
+                    crate::sandbox::TerminationReason::FuelExhausted {
+                        limit: self.sandbox.fuel_limit,
+                    },
+                ));
+            }
+            self.fuel_remaining -= 1;
+        }
+        if self.heap.oom_triggered {
+            self.check_oom_with_rescue()?;
+        }
+        if let Some(limit_ms) = self.sandbox.config.timeout_ms {
+            let s = self.sandbox.budget_check_stride.wrapping_add(1);
+            self.sandbox.budget_check_stride = s;
+            if (s & 63) == 0 {
+                let elapsed = self.sandbox.elapsed_cpu_ms();
+                if elapsed >= limit_ms {
+                    return Err(self.trigger_termination(
+                        crate::sandbox::TerminationReason::Timeout {
+                            elapsed_ms: elapsed,
+                            limit_ms,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cold-path interrupt / budget poll invoked by Cranelift JIT helpers (`jit_check_interrupt`).
+    /// For `ticks >= 64` (strided counted loops), checks timeout immediately; for `ticks == 1`
+    /// (general loops), amortizes `Instant::now()` across 64 ticks while keeping fuel & interrupts exact.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn poll_jit_interrupt_ticks(&mut self, ticks: u64) -> Result<(), Value> {
+        if ticks == 1 {
+            return self.poll_budget_tick_cold();
+        }
+        self.check_interrupt_or_budget(ticks)
+    }
+
+    /// Fast inline guard after any `ObjKind::NativeFn` call (zero overhead when unrestricted).
+    #[inline(always)]
+    fn post_native_sandbox_check(&mut self, res: Result<Value, Value>) -> Result<Value, Value> {
+        if self.interrupt_word_fast() != 0 || self.sandbox.termination.is_some() {
+            return self.post_native_sandbox_check_cold(res);
+        }
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn post_native_sandbox_check_cold(
+        &mut self,
+        res: Result<Value, Value>,
+    ) -> Result<Value, Value> {
+        // POST-MERGE HOOK (Onda4-2):
+        // if self.heap.max_regexp_steps != 0 {
+        //     if let Some(limit) = crate::regexp::take_regexp_step_limit_exceeded() {
+        //         return Err(self.trigger_termination(crate::sandbox::TerminationReason::RegExpStepLimit { limit }));
+        //     }
+        // }
+        // if self.heap.max_heap_bytes != 0 && crate::json::take_json_oom_exceeded().is_some() {
+        //     self.heap.oom_triggered = true;
+        // }
+        if self.is_sandbox_terminated() {
+            return Err(self.termination_error_value());
+        }
+        if self.heap.max_heap_bytes != 0 && self.heap.oom_triggered {
+            if let Err(oom_err) = self.check_oom_with_rescue() {
+                return Err(oom_err);
+            }
+        }
+        res
+    }
+
+    /// When a hard heap limit is active (`max_heap_bytes != 0`), keep chunks whose loops allocate
+    /// heap objects in the interpreter (`jit_depth == 0`) so rescue GC can always collect transient
+    /// garbage without false OOMs, while pure compute/TypedArray loops stay in full Cranelift JIT.
+    #[inline(always)]
+    fn should_skip_jit_for_heap_limit(&self, chunk_idx: usize) -> bool {
+        self.heap.max_heap_bytes != 0 && self.chunk_allocates_in_loop_cold(chunk_idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn chunk_allocates_in_loop_cold(&self, chunk_idx: usize) -> bool {
+        let Some(ch) = self.program.chunks.get(chunk_idx) else {
+            return false;
+        };
+        let mut has_backedge = false;
+        let mut has_alloc = false;
+        for (pc, ins) in ch.code.iter().enumerate() {
+            match ins.op {
+                Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    if (ins.get_u32() as usize) <= pc {
+                        has_backedge = true;
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    if (ins.b as usize) <= pc {
+                        has_backedge = true;
+                    }
+                }
+                Op::NewObject
+                | Op::NewObjectLiteral
+                | Op::NewArray
+                | Op::ArrayPush
+                | Op::ArraySpread
+                | Op::ConcatStr
+                | Op::CreateClosure
+                | Op::Construct
+                | Op::ConstructSpread
+                | Op::Call
+                | Op::CallThis
+                | Op::CallSpread => {
+                    has_alloc = true;
+                }
+                _ => {}
+            }
+            if has_backedge && has_alloc {
+                return true;
+            }
+        }
+        false
     }
 
     /// Parse, compile, and execute a JavaScript source string (registered as `<eval>`).
@@ -1667,9 +1934,31 @@ impl Vm {
         self.last_throw_frames.clear();
         self.last_throw_truncated = false;
         self.last_throw_omitted = 0;
+        let is_top_level = self.call_depth == 0;
+        if is_top_level {
+            // Reset CPU timer for top-level invocation (never for nested eval/Function) without
+            // clearing external termination flags already fired via InterruptHandle!
+            if self.sandbox.config.timeout_ms.is_some() && !self.sandbox.cpu_timer_paused {
+                self.sandbox.start_cpu_timer();
+            }
+            if self.interrupt_word_fast() != 0 || self.sandbox.termination.is_some() {
+                if let Err(thrown) = self.check_interrupt_or_budget(0) {
+                    return Err(self.runtime_error_from_thrown(thrown, Phase::Runtime));
+                }
+            }
+        }
+        // POST-MERGE HOOK (Onda4-2): RAII guard for `crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps)`
         let script_closure = self.heap.alloc_closure(base_chunk as u32, Vec::new());
         let this_val = Value::from_obj_id(self.global_obj);
         let res = self.call_closure(script_closure, this_val, &[]);
+        if self.is_sandbox_terminated() {
+            self.microtasks.clear();
+            let thrown = match res {
+                Err(e) => e,
+                Ok(_) => self.termination_error_value(),
+            };
+            return Err(self.runtime_error_from_thrown(thrown, Phase::Runtime));
+        }
         // Root script result (or thrown exception) while draining microtasks, which may trigger GC
         let res_val = match res {
             Ok(v) | Err(v) => v,
@@ -1677,6 +1966,10 @@ impl Vm {
         self.temp_roots.push(res_val);
         self.drain_microtasks();
         self.temp_roots.pop();
+        if self.is_sandbox_terminated() {
+            let thrown = self.termination_error_value();
+            return Err(self.runtime_error_from_thrown(thrown, Phase::Runtime));
+        }
         res.map_err(|thrown| self.runtime_error_from_thrown(thrown, Phase::Runtime))
     }
 
@@ -3484,7 +3777,7 @@ impl Vm {
                 self.native_depth += 1;
                 let out = func(self, this_val, args);
                 self.native_depth -= 1;
-                out
+                self.post_native_sandbox_check(out)
             }
             ObjKind::BoundFn => {
                 let idx = extra as usize;
@@ -3500,7 +3793,7 @@ impl Vm {
                         self.native_depth += 1;
                         let out = func(self, bound_this, args);
                         self.native_depth -= 1;
-                        out
+                        self.post_native_sandbox_check(out)
                     } else {
                         self.call_value(Value::from_obj_id(target), bound_this, args)
                     }
@@ -3527,7 +3820,7 @@ impl Vm {
                 self.native_depth += 1;
                 let out = func(self, Value::UNDEFINED, args);
                 self.native_depth -= 1;
-                out
+                self.post_native_sandbox_check(out)
             }
             ObjKind::Closure => {
                 let cid = obj.extra as usize;
@@ -3598,9 +3891,15 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
+        if self.call_depth >= self.effective_max_call_depth {
+            return Err(self.throw_stack_overflow_cold());
+        }
+        if self.interrupt_word_fast() != 0 {
+            self.poll_budget_tick_cold()?;
+        }
         let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
         let chunk_idx = unsafe { self.heap.closures.get_unchecked(cid).chunk_idx as usize };
-        if self.jit_enabled {
+        if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
                     return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
@@ -3848,14 +4147,17 @@ impl Vm {
         args: &[Value],
         frame_flags: u32,
     ) -> Result<Value, Value> {
-        if self.call_depth >= MAX_CALL_DEPTH {
+        if self.call_depth >= self.effective_max_call_depth {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+        if self.interrupt_word_fast() != 0 {
+            self.poll_budget_tick_cold()?;
         }
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
 
         // Fast Cranelift JIT dispatch (supports upvalue closures, direct register entries, & dual-entry OSR)
-        if self.jit_enabled {
+        if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
                     return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
@@ -4001,7 +4303,9 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH
+            || self.call_depth >= self.effective_max_call_depth
+        {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
@@ -4054,7 +4358,9 @@ impl Vm {
         this_val: Value,
         arg0: Value,
     ) -> Result<Value, Value> {
-        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH
+            || self.call_depth >= self.effective_max_call_depth
+        {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
@@ -4108,7 +4414,9 @@ impl Vm {
         arg0: Value,
         arg1: Value,
     ) -> Result<Value, Value> {
-        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH
+            || self.call_depth >= self.effective_max_call_depth
+        {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
@@ -4163,7 +4471,9 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Option<Result<Value, Value>> {
-        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
+        if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH
+            || self.call_depth >= self.effective_max_call_depth
+        {
             return Some(Err(self.throw_range_error("Maximum call stack size exceeded")));
         }
         let (max_regs, param_count) = {
@@ -4271,7 +4581,7 @@ impl Vm {
                 ch.max_regs as usize,
             )
         };
-        if !eligible_chunk {
+        if !eligible_chunk || self.should_skip_jit_for_heap_limit(chunk_idx) {
             return None;
         }
         let prof = self.chunk_jit_profile(chunk_idx);
@@ -4559,6 +4869,7 @@ impl Vm {
             Err(e) => {
                 if self.program.chunks[chunk_idx].is_async
                     && !self.program.chunks[chunk_idx].is_generator
+                    && !self.is_sandbox_terminated()
                 {
                     Ok(self.alloc_rejected_promise(e))
                 } else {
@@ -4634,6 +4945,15 @@ impl Vm {
                         }
                         return Err(err_val);
                     }
+                }
+            };
+        }
+
+        macro_rules! check_backedge_interrupt {
+            ($target:expr) => {
+                if $target < pc && self.interrupt_word_fast() != 0 {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                    try_or_throw!(self.poll_budget_tick_cold());
                 }
             };
         }
@@ -5186,6 +5506,10 @@ impl Vm {
                 Op::Jump => {
                     let target = ins.get_u32() as usize;
                     if target < pc {
+                        if self.interrupt_word_fast() != 0 {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            try_or_throw!(self.poll_budget_tick_cold());
+                        }
                         if self.heap.alloc_since_gc >= self.gc_threshold {
                             self.maybe_collect_garbage_safe();
                         }
@@ -5204,6 +5528,7 @@ impl Vm {
                 Op::JumpIfFalse => {
                     if !self.is_truthy(self.regs[base + ins.dst as usize]) {
                         let target = ins.get_u32() as usize;
+                        check_backedge_interrupt!(target);
                         if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
                             self.maybe_collect_garbage_safe();
                         }
@@ -5213,6 +5538,7 @@ impl Vm {
                 Op::JumpIfTrue => {
                     if self.is_truthy(self.regs[base + ins.dst as usize]) {
                         let target = ins.get_u32() as usize;
+                        check_backedge_interrupt!(target);
                         if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
                             self.maybe_collect_garbage_safe();
                         }
@@ -5221,12 +5547,16 @@ impl Vm {
                 }
                 Op::JumpIfNullish => {
                     if self.regs[base + ins.dst as usize].is_nullish() {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::JumpIfNotNullish => {
                     if !self.regs[base + ins.dst as usize].is_nullish() {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::LtJumpFalse => {
@@ -5240,7 +5570,9 @@ impl Vm {
                         try_or_throw!(self.try_lt_values(l, r))
                     };
                     if !ok {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::LteJumpFalse => {
@@ -5254,7 +5586,9 @@ impl Vm {
                         try_or_throw!(self.try_lte_values(l, r))
                     };
                     if !ok {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::GtJumpFalse => {
@@ -5268,7 +5602,9 @@ impl Vm {
                         try_or_throw!(self.try_lt_values(r, l))
                     };
                     if !ok {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::GteJumpFalse => {
@@ -5282,21 +5618,27 @@ impl Vm {
                         try_or_throw!(self.try_lte_values(r, l))
                     };
                     if !ok {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::StrictEqJumpFalse => {
                     let l = self.regs[base + ins.dst as usize];
                     let r = self.regs[base + ins.a as usize];
                     if !self.strict_eq(l, r) {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::StrictNeqJumpFalse => {
                     let l = self.regs[base + ins.dst as usize];
                     let r = self.regs[base + ins.a as usize];
                     if self.strict_eq(l, r) {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        check_backedge_interrupt!(target);
+                        pc = target;
                     }
                 }
                 Op::NewObject => {
@@ -5330,7 +5672,14 @@ impl Vm {
                     let val = self.regs[base + ins.a as usize];
                     if let Some(oid) = arr_val.as_obj_id() {
                         let extra = self.heap.objects[oid as usize].extra as usize;
+                        let prev_cap = self.heap.arrays[extra].capacity();
                         self.heap.arrays[extra].push(val);
+                        let new_cap = self.heap.arrays[extra].capacity();
+                        if new_cap != prev_cap && self.heap.max_heap_bytes != 0 {
+                            self.heap.charge_bytes(
+                                (new_cap - prev_cap).saturating_mul(std::mem::size_of::<Value>()),
+                            );
+                        }
                         self.heap.sync_array_header(extra);
                     }
                 }
@@ -5578,12 +5927,20 @@ impl Vm {
                                     let aid = arr_obj.extra as usize;
                                     let val = self.regs[arg_start];
                                     let arr = &mut self.heap.arrays[aid];
+                                    let prev_cap = arr.capacity();
                                     arr.push(val);
+                                    let new_cap = arr.capacity();
                                     let new_len = arr.len();
                                     self.heap.array_headers[aid] = ArrayHeader {
                                         ptr: arr.as_mut_ptr(),
                                         len: new_len,
                                     };
+                                    if new_cap != prev_cap && self.heap.max_heap_bytes != 0 {
+                                        self.heap.charge_bytes(
+                                            (new_cap - prev_cap)
+                                                .saturating_mul(std::mem::size_of::<Value>()),
+                                        );
+                                    }
                                     self.regs[base + ins.dst as usize] =
                                         Value::from_int(new_len as i32);
                                     continue;
@@ -5616,6 +5973,7 @@ impl Vm {
                                 func(self, this_arg, &a[..argc])
                             };
                             self.native_depth -= 1;
+                            let res = self.post_native_sandbox_check(res);
                             self.regs[base + ins.dst as usize] = try_or_throw!(res);
                             continue;
                         }
@@ -6803,6 +7161,17 @@ impl Vm {
 
     fn unwind_local(&mut self, err_val: Value) -> Option<usize> {
         self.pending_finally_ret = None;
+        if self.is_sandbox_terminated() {
+            // Sandbox terminations are UNCATCHABLE by JS `try`/`catch`/`finally`!
+            while let Some(&h) = self.handlers.last() {
+                if h.frame_depth != self.call_depth {
+                    break;
+                }
+                self.handlers.pop();
+            }
+            self.pending_finally_err = None;
+            return None;
+        }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
                 return None;
@@ -6831,6 +7200,16 @@ impl Vm {
 
     fn unwind_return(&mut self, ret_val: Value) -> Option<usize> {
         self.pending_finally_err = None;
+        if self.is_sandbox_terminated() {
+            while let Some(&h) = self.handlers.last() {
+                if h.frame_depth != self.call_depth {
+                    break;
+                }
+                self.handlers.pop();
+            }
+            self.pending_finally_ret = None;
+            return None;
+        }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
                 return None;
@@ -6896,6 +7275,9 @@ impl Vm {
     fn await_value(&mut self, val: Value) -> Result<Value, Value> {
         if !self.microtasks.is_empty() {
             self.drain_microtasks();
+        }
+        if self.is_sandbox_terminated() {
+            return Err(self.termination_error_value());
         }
         let Some(oid) = val.as_obj_id() else {
             return Ok(val);
@@ -7464,6 +7846,11 @@ impl Vm {
         }
         if self.gen_chain_stack.is_empty() && self.active_direct_gens.is_empty() {
             let _ = self.collect_garbage();
+            if self.heap.max_heap_bytes != 0
+                && self.heap.allocated_bytes <= self.heap.max_heap_bytes
+            {
+                self.heap.oom_triggered = false;
+            }
             return;
         }
         let root_mark = self.temp_roots.len();
@@ -7486,6 +7873,9 @@ impl Vm {
             }
         }
         let _ = self.collect_garbage();
+        if self.heap.max_heap_bytes != 0 && self.heap.allocated_bytes <= self.heap.max_heap_bytes {
+            self.heap.oom_triggered = false;
+        }
         self.temp_roots.truncate(root_mark);
     }
 
@@ -7920,40 +8310,64 @@ impl Vm {
                 }
                 Op::JumpIfNullish => {
                     if cg_get!(ins.dst).is_nullish() {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::JumpIfNotNullish => {
                     if !cg_get!(ins.dst).is_nullish() {
-                        pc = ins.get_u32() as usize;
+                        let target = ins.get_u32() as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::LteJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lte_values(l, r)? {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::GtJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lt_values(r, l)? {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::GteJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if !self.try_lte_values(r, l)? {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::StrictNeqJumpFalse => {
                     let l = cg_get!(ins.dst);
                     let r = cg_get!(ins.a);
                     if self.strict_eq(l, r) {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            self.poll_budget_tick_cold()?;
+                        }
+                        pc = target;
                     }
                 }
                 Op::Lt => {
@@ -8259,6 +8673,33 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    fn gen_backedge_interrupt_cold(
+        &mut self,
+        stack_base: usize,
+        cur_gen_oid: u32,
+        cur_gid: usize,
+        cur_chunk_idx: usize,
+        op_pc: u32,
+    ) -> Result<*mut Value, Value> {
+        let saved_frames = self.materialize_gen_chain_frames(
+            stack_base,
+            cur_gen_oid,
+            cur_gid,
+            cur_chunk_idx,
+            op_pc,
+        );
+        let out = self.poll_budget_tick_cold();
+        self.active_direct_gens.pop();
+        self.active_frames.truncate(saved_frames);
+        if let Err(e) = out {
+            self.unwind_gen_chain_on_err(stack_base, cur_gid);
+            return Err(e);
+        }
+        Ok(self.heap.generators[cur_gid].saved_regs.as_mut_ptr())
+    }
+
+    #[cold]
+    #[inline(never)]
     fn gen_strict_eq_cold(&self, a: Value, b: Value) -> bool {
         self.strict_eq(a, b)
     }
@@ -8337,15 +8778,22 @@ impl Vm {
     #[inline(never)]
     fn gen_array_push_grow_cold(&mut self, aid: usize, val: Value) -> usize {
         let arr = &mut self.heap.arrays[aid];
-        if arr.capacity() == 0 {
+        let prev_cap = arr.capacity();
+        if prev_cap == 0 {
             arr.reserve(16);
         }
         arr.push(val);
+        let new_cap = arr.capacity();
         let new_len = arr.len();
         self.heap.array_headers[aid] = ArrayHeader {
             ptr: arr.as_mut_ptr(),
             len: new_len,
         };
+        if new_cap != prev_cap && self.heap.max_heap_bytes != 0 {
+            self.heap.charge_bytes(
+                (new_cap - prev_cap).saturating_mul(std::mem::size_of::<Value>()),
+            );
+        }
         new_len
     }
 
@@ -8373,7 +8821,7 @@ impl Vm {
                 state,
                 GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
             )
-            || self.call_depth >= MAX_CALL_DEPTH
+            || self.call_depth >= self.effective_max_call_depth
         {
             return false;
         }
@@ -8413,7 +8861,7 @@ impl Vm {
             && cg.state == GeneratorState::SuspendedYield
             && child_chunk < self.chunk_fast_gen.len()
             && unsafe { *self.chunk_fast_gen.get_unchecked(child_chunk) } == 1
-            && self.call_depth < MAX_CALL_DEPTH;
+            && self.call_depth < self.effective_max_call_depth;
         if !(fast_ready || self.gen_warmup_child_cold(child_oid, child_gid)) {
             return None;
         }
@@ -8459,8 +8907,11 @@ impl Vm {
         root_gen_oid: u32,
         root_gid: usize,
     ) -> Result<GenStepOut, Value> {
-        if self.call_depth >= MAX_CALL_DEPTH {
+        if self.call_depth >= self.effective_max_call_depth {
             return Err(self.throw_stack_overflow_cold());
+        }
+        if self.interrupt_word_fast() != 0 {
+            self.poll_budget_tick_cold()?;
         }
         let stack_base = self.gen_chain_stack.len();
         self.call_depth += 1;
@@ -8690,8 +9141,19 @@ impl Vm {
                         let next = unsafe { *code_ptr.add(pc) };
                         if next.op == Op::Jump {
                             let target = next.get_u32() as usize;
-                            if target <= pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            if target <= pc {
+                                if self.interrupt_word_fast() != 0 {
+                                    regs_ptr = self.gen_backedge_interrupt_cold(
+                                        stack_base,
+                                        cur_gen_oid,
+                                        cur_gid,
+                                        cur_chunk_idx,
+                                        pc as u32,
+                                    )?;
+                                }
+                                if self.heap.alloc_since_gc >= self.gc_threshold {
+                                    regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                }
                             }
                             pc = target;
                             if let Some(n) = next_int {
@@ -8713,8 +9175,19 @@ impl Vm {
                 }
                 Op::Jump => {
                     let target = ins.get_u32() as usize;
-                    if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                        regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                    if target < pc {
+                        if self.interrupt_word_fast() != 0 {
+                            regs_ptr = self.gen_backedge_interrupt_cold(
+                                stack_base,
+                                cur_gen_oid,
+                                cur_gid,
+                                cur_chunk_idx,
+                                (pc - 1) as u32,
+                            )?;
+                        }
+                        if self.heap.alloc_since_gc >= self.gc_threshold {
+                            regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                        }
                     }
                     pc = target;
                     continue;
@@ -8722,14 +9195,36 @@ impl Vm {
                 Op::JumpIfFalse => {
                     if !fast_is_truthy!(rget!(ins.dst)) {
                         let mut target = ins.get_u32() as usize;
-                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                            regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                        if target < pc {
+                            if self.interrupt_word_fast() != 0 {
+                                regs_ptr = self.gen_backedge_interrupt_cold(
+                                    stack_base,
+                                    cur_gen_oid,
+                                    cur_gid,
+                                    cur_chunk_idx,
+                                    (pc - 1) as u32,
+                                )?;
+                            }
+                            if self.heap.alloc_since_gc >= self.gc_threshold {
+                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            }
                         }
                         let t_ins = unsafe { *code_ptr.add(target) };
                         if t_ins.op == Op::Jump {
                             let jt = t_ins.get_u32() as usize;
-                            if jt < target && self.heap.alloc_since_gc >= self.gc_threshold {
-                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            if jt < target {
+                                if self.interrupt_word_fast() != 0 {
+                                    regs_ptr = self.gen_backedge_interrupt_cold(
+                                        stack_base,
+                                        cur_gen_oid,
+                                        cur_gid,
+                                        cur_chunk_idx,
+                                        target as u32,
+                                    )?;
+                                }
+                                if self.heap.alloc_since_gc >= self.gc_threshold {
+                                    regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                }
                             }
                             target = jt;
                         }
@@ -8740,8 +9235,19 @@ impl Vm {
                 Op::JumpIfTrue => {
                     if fast_is_truthy!(rget!(ins.dst)) {
                         let target = ins.get_u32() as usize;
-                        if target < pc && self.heap.alloc_since_gc >= self.gc_threshold {
-                            regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                        if target < pc {
+                            if self.interrupt_word_fast() != 0 {
+                                regs_ptr = self.gen_backedge_interrupt_cold(
+                                    stack_base,
+                                    cur_gen_oid,
+                                    cur_gid,
+                                    cur_chunk_idx,
+                                    (pc - 1) as u32,
+                                )?;
+                            }
+                            if self.heap.alloc_since_gc >= self.gc_threshold {
+                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            }
                         }
                         pc = target;
                     }
@@ -8773,18 +9279,48 @@ impl Vm {
                         res
                     };
                     if !ok {
-                        pc = ins.b as usize;
+                        let target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            regs_ptr = self.gen_backedge_interrupt_cold(
+                                stack_base,
+                                cur_gen_oid,
+                                cur_gid,
+                                cur_chunk_idx,
+                                (pc - 1) as u32,
+                            )?;
+                        }
+                        pc = target;
                     }
                     continue;
                 }
                 Op::StrictEqJumpFalse => {
                     if !fast_strict_eq!(rget!(ins.dst), rget!(ins.a)) {
                         let mut target = ins.b as usize;
+                        if target < pc && self.interrupt_word_fast() != 0 {
+                            regs_ptr = self.gen_backedge_interrupt_cold(
+                                stack_base,
+                                cur_gen_oid,
+                                cur_gid,
+                                cur_chunk_idx,
+                                (pc - 1) as u32,
+                            )?;
+                        }
                         let t_ins = unsafe { *code_ptr.add(target) };
                         if t_ins.op == Op::Jump {
                             let jt = t_ins.get_u32() as usize;
-                            if jt < target && self.heap.alloc_since_gc >= self.gc_threshold {
-                                regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                            if jt < target {
+                                if self.interrupt_word_fast() != 0 {
+                                    regs_ptr = self.gen_backedge_interrupt_cold(
+                                        stack_base,
+                                        cur_gen_oid,
+                                        cur_gid,
+                                        cur_chunk_idx,
+                                        target as u32,
+                                    )?;
+                                }
+                                if self.heap.alloc_since_gc >= self.gc_threshold {
+                                    regs_ptr = self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                }
                             }
                             target = jt;
                         }
@@ -8908,14 +9444,34 @@ impl Vm {
                                         pc += 1;
                                     } else if last_val == Value::FALSE || last_val.is_nullish() {
                                         let mut target = nxt.get_u32() as usize;
+                                        if target <= pc && self.interrupt_word_fast() != 0 {
+                                            regs_ptr = self.gen_backedge_interrupt_cold(
+                                                stack_base,
+                                                cur_gen_oid,
+                                                cur_gid,
+                                                cur_chunk_idx,
+                                                pc as u32,
+                                            )?;
+                                        }
                                         let t_ins = unsafe { *code_ptr.add(target) };
                                         if t_ins.op == Op::Jump {
                                             let jt = t_ins.get_u32() as usize;
-                                            if jt < target
-                                                && self.heap.alloc_since_gc >= self.gc_threshold
-                                            {
-                                                regs_ptr =
-                                                    self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                            if jt < target {
+                                                if self.interrupt_word_fast() != 0 {
+                                                    regs_ptr = self.gen_backedge_interrupt_cold(
+                                                        stack_base,
+                                                        cur_gen_oid,
+                                                        cur_gid,
+                                                        cur_chunk_idx,
+                                                        target as u32,
+                                                    )?;
+                                                }
+                                                if self.heap.alloc_since_gc >= self.gc_threshold {
+                                                    regs_ptr = self.gen_backedge_gc_cold(
+                                                        cur_gen_oid,
+                                                        cur_gid,
+                                                    );
+                                                }
                                             }
                                             target = jt;
                                         }
@@ -9006,17 +9562,37 @@ impl Vm {
                                         if rhs.is_int() {
                                             if (new_len as i32) != rhs.as_int_unchecked() {
                                                 let mut target = n2.b as usize;
+                                                if target <= pc && self.interrupt_word_fast() != 0 {
+                                                    regs_ptr = self.gen_backedge_interrupt_cold(
+                                                        stack_base,
+                                                        cur_gen_oid,
+                                                        cur_gid,
+                                                        cur_chunk_idx,
+                                                        pc as u32,
+                                                    )?;
+                                                }
                                                 let t_ins = unsafe { *code_ptr.add(target) };
                                                 if t_ins.op == Op::Jump {
                                                     let jt = t_ins.get_u32() as usize;
-                                                    if jt < target
-                                                        && self.heap.alloc_since_gc
+                                                    if jt < target {
+                                                        if self.interrupt_word_fast() != 0 {
+                                                            regs_ptr = self
+                                                                .gen_backedge_interrupt_cold(
+                                                                    stack_base,
+                                                                    cur_gen_oid,
+                                                                    cur_gid,
+                                                                    cur_chunk_idx,
+                                                                    target as u32,
+                                                                )?;
+                                                        }
+                                                        if self.heap.alloc_since_gc
                                                             >= self.gc_threshold
-                                                    {
-                                                        regs_ptr = self.gen_backedge_gc_cold(
-                                                            cur_gen_oid,
-                                                            cur_gid,
-                                                        );
+                                                        {
+                                                            regs_ptr = self.gen_backedge_gc_cold(
+                                                                cur_gen_oid,
+                                                                cur_gid,
+                                                            );
+                                                        }
                                                     }
                                                     target = jt;
                                                 }
@@ -9036,7 +9612,7 @@ impl Vm {
                     let mut switched = false;
                     'next_child: loop {
                         let iter_val = rget!(ins.a);
-                        if ins.flags == 0 && self.call_depth < MAX_CALL_DEPTH {
+                        if ins.flags == 0 && self.call_depth < self.effective_max_call_depth {
                             // Ultra-fast 4-entry direct coroutine link cache (cold miss moved out of hot loop!)
                             let cached = unsafe { *self.gen_child_cache.get_unchecked(cur_gid & 3) };
                             let ce_opt = if cached.parent_gid == cur_gid as u32
@@ -9098,11 +9674,20 @@ impl Vm {
                                     let first_ins = unsafe { *code_ptr.add(child_pc) };
                                     if first_ins.op == Op::Jump {
                                         let target = first_ins.get_u32() as usize;
-                                        if target <= child_pc
-                                            && self.heap.alloc_since_gc >= self.gc_threshold
-                                        {
-                                            regs_ptr =
-                                                self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                        if target <= child_pc {
+                                            if self.interrupt_word_fast() != 0 {
+                                                regs_ptr = self.gen_backedge_interrupt_cold(
+                                                    stack_base,
+                                                    cur_gen_oid,
+                                                    cur_gid,
+                                                    cur_chunk_idx,
+                                                    child_pc as u32,
+                                                )?;
+                                            }
+                                            if self.heap.alloc_since_gc >= self.gc_threshold {
+                                                regs_ptr =
+                                                    self.gen_backedge_gc_cold(cur_gen_oid, cur_gid);
+                                            }
                                         }
                                         child_pc = target;
                                     }
@@ -9218,8 +9803,11 @@ impl Vm {
     /// Ultra-lean resume path for simple sync generators (`SuspendedYield`, `is_simple == true`, `.next(undefined)`).
     #[inline(never)]
     fn resume_sync_gen_next_fast(&mut self, gen_oid: u32, gid: usize) -> Result<GenStepOut, Value> {
-        if self.call_depth >= MAX_CALL_DEPTH {
+        if self.call_depth >= self.effective_max_call_depth {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+        if self.interrupt_word_fast() != 0 {
+            self.poll_budget_tick_cold()?;
         }
         let (closure_obj, chunk_idx, this_val, start_pc, yield_dst, frame_regs) = {
             let g = &mut self.heap.generators[gid];
@@ -9356,8 +9944,11 @@ impl Vm {
         mut resume: GenResume,
         expect_async: bool,
     ) -> Result<GenStepOut, Value> {
-        if self.call_depth >= MAX_CALL_DEPTH {
+        if self.call_depth >= self.effective_max_call_depth {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
+        }
+        if self.interrupt_word_fast() != 0 {
+            self.poll_budget_tick_cold()?;
         }
 
         let state = self.heap.generators[gid].state;
@@ -10647,6 +11238,12 @@ impl Vm {
 
     pub fn drain_microtasks(&mut self) {
         while let Some(task) = self.microtasks.pop_front() {
+            if self.interrupt_word_fast() != 0 {
+                if self.poll_budget_tick_cold().is_err() {
+                    self.microtasks.clear();
+                    break;
+                }
+            }
             self.microtasks_drained += 1;
             self.active_microtask_promises.push(task.target_promise);
             let root_mark = self.temp_roots.len();
@@ -10654,6 +11251,11 @@ impl Vm {
             self.temp_roots.push(task.arg);
             let call_res = self.call_value(task.callback, Value::UNDEFINED, &[task.arg]);
             self.temp_roots.truncate(root_mark);
+            if self.is_sandbox_terminated() {
+                self.active_microtask_promises.pop();
+                self.microtasks.clear();
+                break;
+            }
             match call_res {
                 Ok(v) => {
                     if let Some(oid) = v.as_obj_id() {
@@ -10820,7 +11422,7 @@ pub mod jit_helpers {
     /// `vm.pending_exception_bits` populated).
     pub extern "C" fn jit_check_interrupt(vm: *mut Vm, ticks: u64) -> u32 {
         let vm = unsafe { &mut *vm };
-        match vm.check_interrupt_or_budget(ticks) {
+        match vm.poll_jit_interrupt_ticks(ticks) {
             Ok(()) => 0,
             Err(exc) => {
                 vm.pending_exception_bits = exc.bits();
@@ -11810,10 +12412,11 @@ fn async_generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
     if dec {
         vm.native_depth += 1;
     }
-    Ok(match res {
-        Ok(v) => vm.alloc_resolved_promise(v),
-        Err(e) => vm.alloc_rejected_promise(e),
-    })
+    match res {
+        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
+        Err(e) if vm.is_sandbox_terminated() => Err(e),
+        Err(e) => Ok(vm.alloc_rejected_promise(e)),
+    }
 }
 
 /// Native `%AsyncGeneratorPrototype%.return(value)`
@@ -11827,10 +12430,11 @@ fn async_generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Va
     if dec {
         vm.native_depth += 1;
     }
-    Ok(match res {
-        Ok(v) => vm.alloc_resolved_promise(v),
-        Err(e) => vm.alloc_rejected_promise(e),
-    })
+    match res {
+        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
+        Err(e) if vm.is_sandbox_terminated() => Err(e),
+        Err(e) => Ok(vm.alloc_rejected_promise(e)),
+    }
 }
 
 /// Native `%AsyncGeneratorPrototype%.throw(exception)`
@@ -11844,10 +12448,11 @@ fn async_generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
     if dec {
         vm.native_depth += 1;
     }
-    Ok(match res {
-        Ok(v) => vm.alloc_resolved_promise(v),
-        Err(e) => vm.alloc_rejected_promise(e),
-    })
+    match res {
+        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
+        Err(e) if vm.is_sandbox_terminated() => Err(e),
+        Err(e) => Ok(vm.alloc_rejected_promise(e)),
+    }
 }
 
 /// Native `%AsyncGeneratorFunction%` intrinsic constructor
@@ -11856,6 +12461,16 @@ fn async_generator_function_ctor(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    if !vm.sandbox.config.allow_eval {
+        return Err(vm.alloc_rich_error(
+            "EvalError",
+            "Code generation from strings disallowed by sandbox".to_owned(),
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
@@ -11879,6 +12494,16 @@ fn async_generator_function_ctor(
 
 /// Native `%GeneratorFunction%` intrinsic constructor: `GeneratorFunction(p1, ..., body)`
 fn generator_function_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !vm.sandbox.config.allow_eval {
+        return Err(vm.alloc_rich_error(
+            "EvalError",
+            "Code generation from strings disallowed by sandbox".to_owned(),
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {

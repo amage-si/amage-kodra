@@ -103,6 +103,7 @@ struct HelperIds {
     iter_next: FuncId,
     iter_close: FuncId,
     create_closure_with_cells: FuncId,
+    check_interrupt: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +161,7 @@ struct HelperRefs {
     iter_next: FuncRef,
     iter_close: FuncRef,
     create_closure_with_cells: FuncRef,
+    check_interrupt: FuncRef,
 }
 
 impl HelperIds {
@@ -218,6 +220,7 @@ impl HelperIds {
             iter_close: module.declare_func_in_func(self.iter_close, func),
             create_closure_with_cells: module
                 .declare_func_in_func(self.create_closure_with_cells, func),
+            check_interrupt: module.declare_func_in_func(self.check_interrupt, func),
         }
     }
 }
@@ -238,6 +241,9 @@ const VM_CLOSURE_HEADERS_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, closure_head
 const VM_REGS_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, regs_ptr) as i32;
 const VM_JIT_FREE_BUF_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, jit_free_buf_ptr) as i32;
 const VM_JIT_FREE_BUF_LEN_OFFSET: i32 = std::mem::offset_of!(Vm, jit_free_buf_len) as i32;
+const VM_INTERRUPT_WORD_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
+const VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET: i32 =
+    std::mem::offset_of!(Vm, effective_max_call_depth) as i32;
 
 /// Conservative depth limit for generic indirect JIT-to-JIT closure calls (falls back to `h.call`
 /// above this threshold so deep recursion still hits the exact `MAX_REENTRANT_JIT_DEPTH` check).
@@ -635,6 +641,10 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         "kodra_jit_create_closure_with_cells",
         intrinsics::jit_create_closure_with_cells as *const u8,
     );
+    jb.symbol(
+        "kodra_jit_check_interrupt",
+        jit_helpers::jit_check_interrupt as *const u8,
+    );
 
     let mut module = JITModule::new(jb);
     let ptr_ty = module.target_config().pointer_type();
@@ -812,6 +822,12 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
             "kodra_jit_create_closure_with_cells",
             &[ptr_ty, types::I32, ptr_ty, ptr_ty, types::I32],
             Some(types::I64),
+        )?,
+        check_interrupt: decl(
+            &mut module,
+            "kodra_jit_check_interrupt",
+            &[ptr_ty, types::I64],
+            Some(types::I32),
         )?,
     };
 
@@ -1439,18 +1455,30 @@ fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<Pu
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_pure_i32_kernel(
     module: &mut JITModule,
     builder_ctx: &mut FunctionBuilderContext,
     ctx: &mut cranelift_codegen::Context,
     func_id: FuncId,
+    check_interrupt_id: FuncId,
+    interrupt_word_addr: usize,
     chunk: &Chunk,
     plan: &PureI32Plan,
     bitwise_only_regs: &[bool],
 ) -> Option<()> {
     let target_config = module.target_config();
+    let ptr_ty = target_config.pointer_type();
+    let mem_trusted = MemFlagsData::trusted();
     let param_count = chunk.param_count as usize;
     let mut sig = module.make_signature();
+    // Non-recursive pure_i32 kernels receive `vm_ptr` as arg 0 (zero recursion spill cost!) so
+    // counted/general loops can call `jit_check_interrupt(vm, ticks)` directly on cold polls.
+    // Recursive pure_i32 kernels (`fib(36)`) keep their compact `(p0.., rem_depth)` signature
+    // and poll the pinned `Arc<AtomicU32>` address on `(rem_depth & 31) == 0`, returning `-3` on hit!
+    if !plan.is_recursive {
+        sig.params.push(AbiParam::new(ptr_ty));
+    }
     for _ in 0..param_count {
         sig.params.push(AbiParam::new(types::I32));
     }
@@ -1462,6 +1490,11 @@ fn compile_pure_i32_kernel(
     module.clear_context(ctx);
     ctx.func.signature = sig;
     let self_fref = module.declare_func_in_func(func_id, &mut ctx.func);
+    let f_check_int = if !plan.is_recursive {
+        Some(module.declare_func_in_func(check_interrupt_id, &mut ctx.func))
+    } else {
+        None
+    };
 
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1477,6 +1510,8 @@ fn compile_pure_i32_kernel(
             }
         }
         let bail_block = b.create_block();
+        let interrupt_block = b.create_block();
+        b.set_cold_block(interrupt_block);
         let stack_ovf_block = if plan.is_recursive {
             Some(b.create_block())
         } else {
@@ -1491,9 +1526,15 @@ fn compile_pure_i32_kernel(
         };
 
         b.switch_to_block(entry_block);
+        let (vm_ptr_opt, param_base) = if !plan.is_recursive {
+            let vp = b.block_params(entry_block)[0];
+            (Some(vp), 1usize)
+        } else {
+            (None, 0usize)
+        };
         let depth_var = if plan.is_recursive {
             let v = b.declare_var(types::I64);
-            let p = b.block_params(entry_block)[param_count];
+            let p = b.block_params(entry_block)[param_base + param_count];
             b.def_var(v, p);
             Some(v)
         } else {
@@ -1507,7 +1548,7 @@ fn compile_pure_i32_kernel(
             i32_vars.push(var);
         }
         for i in 0..param_count {
-            let p = b.block_params(entry_block)[i];
+            let p = b.block_params(entry_block)[param_base + i];
             b.def_var(i32_vars[i], p);
         }
         b.ins().jump(pc_blocks[&0], &[]);
@@ -1515,6 +1556,10 @@ fn compile_pure_i32_kernel(
         b.switch_to_block(bail_block);
         let neg1 = b.ins().iconst(types::I64, -1);
         b.ins().return_(&[neg1]);
+
+        b.switch_to_block(interrupt_block);
+        let neg3 = b.ins().iconst(types::I64, -3);
+        b.ins().return_(&[neg3]);
 
         if let Some(stk_blk) = stack_ovf_block {
             b.switch_to_block(stk_blk);
@@ -1529,19 +1574,37 @@ fn compile_pure_i32_kernel(
 
         let mut counted_loops: FxHashMap<usize, i32_loop::CountedI32Loop> = FxHashMap::default();
         let mut skip_loop_pcs = vec![false; chunk.code.len()];
-        for pc in 0..chunk.code.len() {
-            if skip_loop_pcs[pc] || plan.entry_states[pc].is_none() {
-                continue;
-            }
-            if let Some(lp) =
-                i32_loop::detect_counted_i32_loop(chunk, &leaders, bitwise_only_regs, pc)
-            {
-                for p in (lp.hdr_pc + 1)..=lp.back_pc {
-                    skip_loop_pcs[p] = true;
+        if !plan.is_recursive {
+            for pc in 0..chunk.code.len() {
+                if skip_loop_pcs[pc] || plan.entry_states[pc].is_none() {
+                    continue;
                 }
-                counted_loops.insert(pc, lp);
+                if let Some(lp) =
+                    i32_loop::detect_counted_i32_loop(chunk, &leaders, bitwise_only_regs, pc)
+                {
+                    for p in (lp.hdr_pc + 1)..=lp.back_pc {
+                        skip_loop_pcs[p] = true;
+                    }
+                    counted_loops.insert(pc, lp);
+                }
             }
         }
+
+        let emit_i32_backedge_poll = |b: &mut FunctionBuilder, target_blk: Block| {
+            if let (Some(vp), Some(fc)) = (vm_ptr_opt, f_check_int) {
+                let iwp = b
+                    .ins()
+                    .load(ptr_ty, mem_trusted, vp, VM_INTERRUPT_WORD_PTR_OFFSET);
+                pic::emit_interrupt_poll_to_block(b, vp, iwp, fc, 1, interrupt_block, target_blk);
+            } else {
+                let iptr = b.ins().iconst(ptr_ty, interrupt_word_addr as i64);
+                let w = b
+                    .ins()
+                    .load(types::I32, pic::mem_interrupt_volatile(), iptr, 0);
+                let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+                b.ins().brif(nz, interrupt_block, &[], target_blk, &[]);
+            }
+        };
 
         let mut terminated = true;
         // Within a basic block, once `depth_var > 0` has been verified and a recursive call
@@ -1577,6 +1640,11 @@ fn compile_pure_i32_kernel(
                     bail_block,
                     exit_blk,
                     lp,
+                    ptr_ty,
+                    vm_ptr_opt.unwrap(),
+                    VM_INTERRUPT_WORD_PTR_OFFSET,
+                    f_check_int.unwrap(),
+                    interrupt_block,
                 );
                 terminated = true;
                 continue;
@@ -1742,19 +1810,34 @@ fn compile_pure_i32_kernel(
                     b.def_var(i32_vars[ins.dst as usize], nv);
                 }
                 Op::Jump => {
-                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
-                    b.ins().jump(tgt, &[]);
+                    let tgt_pc = ins.get_u32() as usize;
+                    let tgt = pc_blocks[&tgt_pc];
+                    if tgt_pc <= pc {
+                        emit_i32_backedge_poll(&mut b, tgt);
+                    } else {
+                        b.ins().jump(tgt, &[]);
+                    }
                     terminated = true;
                 }
                 Op::JumpIfFalse | Op::JumpIfTrue => {
                     let v = b.use_var(i32_vars[ins.dst as usize]);
                     let nz = b.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
-                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
+                    let tgt_pc = ins.get_u32() as usize;
+                    let raw_tgt = pc_blocks[&tgt_pc];
+                    let tgt = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_tgt
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfFalse {
                         b.ins().brif(nz, fall, &[], tgt, &[]);
                     } else {
                         b.ins().brif(nz, tgt, &[], fall, &[]);
+                    }
+                    if tgt_pc <= pc {
+                        b.switch_to_block(tgt);
+                        emit_i32_backedge_poll(&mut b, raw_tgt);
                     }
                     terminated = true;
                 }
@@ -1776,9 +1859,19 @@ fn compile_pure_i32_kernel(
                         _ => unreachable!(),
                     };
                     let cond = b.ins().icmp(cc, lhs, rhs);
-                    let tgt = pc_blocks[&(ins.b as usize)];
+                    let tgt_pc = ins.b as usize;
+                    let raw_tgt = pc_blocks[&tgt_pc];
+                    let tgt = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_tgt
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     b.ins().brif(cond, fall, &[], tgt, &[]);
+                    if tgt_pc <= pc {
+                        b.switch_to_block(tgt);
+                        emit_i32_backedge_poll(&mut b, raw_tgt);
+                    }
                     terminated = true;
                 }
                 Op::Call => {
@@ -1798,6 +1891,21 @@ fn compile_pure_i32_kernel(
                             &[],
                         );
                         b.switch_to_block(do_call_blk);
+                        // Periodic zero-spill cross-thread interrupt poll on every 32nd recursion level.
+                        let rem_mask = b.ins().band_imm_u(rem_depth, 31);
+                        let do_poll = b.ins().icmp_imm_s(IntCC::Equal, rem_mask, 0);
+                        let poll_blk = b.create_block();
+                        b.set_cold_block(poll_blk);
+                        let after_poll = b.create_block();
+                        b.ins().brif(do_poll, poll_blk, &[], after_poll, &[]);
+                        b.switch_to_block(poll_blk);
+                        let iptr = b.ins().iconst(ptr_ty, interrupt_word_addr as i64);
+                        let w = b
+                            .ins()
+                            .load(types::I32, pic::mem_interrupt_volatile(), iptr, 0);
+                        let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+                        b.ins().brif(nz, interrupt_block, &[], after_poll, &[]);
+                        b.switch_to_block(after_poll);
                         b.ins().iadd_imm_s(rem_depth, -1)
                     };
 
@@ -3082,12 +3190,15 @@ struct SpecEmitCtx<'a> {
     mem_trusted: MemFlagsData,
     mem_plain: MemFlagsData,
     vm_ptr: ClVal,
+    int_word_ptr: ClVal,
     this_val: ClVal,
     objs_ptr: ClVal,
     ov_hdrs_ptr: ClVal,
     bail_block: Block,
+    exc_block: Block,
     scratch_slot: cranelift_codegen::ir::StackSlot,
     f_new_obj_lit: FuncRef,
+    f_check_int: FuncRef,
     i32_vars: &'a [Option<Variable>],
     f64_vars: &'a [Option<Variable>],
     dyn_vars: &'a [Option<Variable>],
@@ -3234,17 +3345,39 @@ fn emit_spec_range(
         }
     };
 
-    let emit_branch_with_coercion =
-        |b: &mut FunctionBuilder, cond: ClVal, out_s: &[SpecType], t_pc: usize, f_pc: usize| {
-            let t_in = ec.plan.entry_states[t_pc].as_ref().unwrap();
-            let f_in = ec.plan.entry_states[f_pc].as_ref().unwrap();
-            let nt = needs_spec_coercion(out_s, t_in);
-            let nf = needs_spec_coercion(out_s, f_in);
-            let t_blk = if nt { b.create_block() } else { pc_blocks[&t_pc] };
-            let f_blk = if nf { b.create_block() } else { pc_blocks[&f_pc] };
-            b.ins().brif(cond, t_blk, &[], f_blk, &[]);
-            if nt {
-                b.switch_to_block(t_blk);
+    let emit_spec_jump = |b: &mut FunctionBuilder, cur_pc: usize, tgt_pc: usize| {
+        let raw_tgt = pc_blocks[&tgt_pc];
+        if tgt_pc <= cur_pc {
+            pic::emit_interrupt_poll_to_block(
+                b,
+                ec.vm_ptr,
+                ec.int_word_ptr,
+                ec.f_check_int,
+                1,
+                ec.exc_block,
+                raw_tgt,
+            );
+        } else {
+            b.ins().jump(raw_tgt, &[]);
+        }
+    };
+
+    let emit_branch_with_coercion = |b: &mut FunctionBuilder,
+                                     cur_pc: usize,
+                                     cond: ClVal,
+                                     out_s: &[SpecType],
+                                     t_pc: usize,
+                                     f_pc: usize| {
+        let t_in = ec.plan.entry_states[t_pc].as_ref().unwrap();
+        let f_in = ec.plan.entry_states[f_pc].as_ref().unwrap();
+        let nt = needs_spec_coercion(out_s, t_in) || t_pc <= cur_pc;
+        let nf = needs_spec_coercion(out_s, f_in) || f_pc <= cur_pc;
+        let t_blk = if nt { b.create_block() } else { pc_blocks[&t_pc] };
+        let f_blk = if nf { b.create_block() } else { pc_blocks[&f_pc] };
+        b.ins().brif(cond, t_blk, &[], f_blk, &[]);
+        if nt {
+            b.switch_to_block(t_blk);
+            if needs_spec_coercion(out_s, t_in) {
                 inline_method::emit_opt_spec_coercions(
                     b,
                     out_s,
@@ -3254,10 +3387,12 @@ fn emit_spec_range(
                     ec.dyn_vars,
                     ec.mem_plain,
                 );
-                b.ins().jump(pc_blocks[&t_pc], &[]);
             }
-            if nf {
-                b.switch_to_block(f_blk);
+            emit_spec_jump(b, cur_pc, t_pc);
+        }
+        if nf {
+            b.switch_to_block(f_blk);
+            if needs_spec_coercion(out_s, f_in) {
                 inline_method::emit_opt_spec_coercions(
                     b,
                     out_s,
@@ -3267,9 +3402,10 @@ fn emit_spec_range(
                     ec.dyn_vars,
                     ec.mem_plain,
                 );
-                b.ins().jump(pc_blocks[&f_pc], &[]);
             }
-        };
+            emit_spec_jump(b, cur_pc, f_pc);
+        }
+    };
 
     for pc in start_pc..end_pc {
         let ins = ec.chunk.code[pc];
@@ -4435,7 +4571,7 @@ fn emit_spec_range(
                     ec.dyn_vars,
                     ec.mem_plain,
                 );
-                b.ins().jump(pc_blocks[&tgt], &[]);
+                emit_spec_jump(b, pc, tgt);
                 terminated = true;
                 in_dom_prefix = false;
             }
@@ -4475,7 +4611,7 @@ fn emit_spec_range(
                     b.ins().fcmp(fcc, lf, rf)
                 };
                 pic::flush_deferred_bail(b, &mut deferred_bail, ec.bail_block);
-                emit_branch_with_coercion(b, cond, out_s, pc + 1, ins.b as usize);
+                emit_branch_with_coercion(b, pc, cond, out_s, pc + 1, ins.b as usize);
                 terminated = true;
                 in_dom_prefix = false;
             }
@@ -4493,7 +4629,7 @@ fn emit_spec_range(
                         let li = b.use_var(ec.i32_vars[ins.dst as usize].unwrap());
                         let ri = b.use_var(ec.i32_vars[ins.a as usize].unwrap());
                         let eq = b.ins().icmp(IntCC::Equal, li, ri);
-                        emit_branch_with_coercion(b, eq, out_s, eq_pc, neq_pc);
+                        emit_branch_with_coercion(b, pc, eq, out_s, eq_pc, neq_pc);
                     }
                     (SpecType::Dyn, SpecType::Int) | (SpecType::Int, SpecType::Dyn) => {
                         pic::flush_deferred_bail(b, &mut deferred_bail, ec.bail_block);
@@ -4510,12 +4646,14 @@ fn emit_spec_range(
 
                         let eq_in = ec.plan.entry_states[eq_pc].as_ref().unwrap();
                         let neq_in = ec.plan.entry_states[neq_pc].as_ref().unwrap();
-                        let eq_blk = if needs_spec_coercion(out_s, eq_in) {
+                        let need_eq = needs_spec_coercion(out_s, eq_in) || eq_pc <= pc;
+                        let need_neq = needs_spec_coercion(out_s, neq_in) || neq_pc <= pc;
+                        let eq_blk = if need_eq {
                             b.create_block()
                         } else {
                             pc_blocks[&eq_pc]
                         };
-                        let neq_blk = if needs_spec_coercion(out_s, neq_in) {
+                        let neq_blk = if need_neq {
                             b.create_block()
                         } else {
                             pc_blocks[&neq_pc]
@@ -4538,31 +4676,35 @@ fn emit_spec_range(
                         let feq = b.ins().fcmp(FloatCC::Equal, df, rf);
                         b.ins().brif(feq, eq_blk, &[], neq_blk, &[]);
 
-                        if eq_blk != pc_blocks[&eq_pc] {
+                        if need_eq {
                             b.switch_to_block(eq_blk);
-                            inline_method::emit_opt_spec_coercions(
-                                b,
-                                out_s,
-                                eq_in,
-                                ec.i32_vars,
-                                ec.f64_vars,
-                                ec.dyn_vars,
-                                ec.mem_plain,
-                            );
-                            b.ins().jump(pc_blocks[&eq_pc], &[]);
+                            if needs_spec_coercion(out_s, eq_in) {
+                                inline_method::emit_opt_spec_coercions(
+                                    b,
+                                    out_s,
+                                    eq_in,
+                                    ec.i32_vars,
+                                    ec.f64_vars,
+                                    ec.dyn_vars,
+                                    ec.mem_plain,
+                                );
+                            }
+                            emit_spec_jump(b, pc, eq_pc);
                         }
-                        if neq_blk != pc_blocks[&neq_pc] {
+                        if need_neq {
                             b.switch_to_block(neq_blk);
-                            inline_method::emit_opt_spec_coercions(
-                                b,
-                                out_s,
-                                neq_in,
-                                ec.i32_vars,
-                                ec.f64_vars,
-                                ec.dyn_vars,
-                                ec.mem_plain,
-                            );
-                            b.ins().jump(pc_blocks[&neq_pc], &[]);
+                            if needs_spec_coercion(out_s, neq_in) {
+                                inline_method::emit_opt_spec_coercions(
+                                    b,
+                                    out_s,
+                                    neq_in,
+                                    ec.i32_vars,
+                                    ec.f64_vars,
+                                    ec.dyn_vars,
+                                    ec.mem_plain,
+                                );
+                            }
+                            emit_spec_jump(b, pc, neq_pc);
                         }
                     }
                     (SpecType::Float, _) | (_, SpecType::Float) => {
@@ -4579,7 +4721,7 @@ fn emit_spec_range(
                         );
                         pic::flush_deferred_bail(b, &mut deferred_bail, ec.bail_block);
                         let feq = b.ins().fcmp(FloatCC::Equal, lf, rf);
-                        emit_branch_with_coercion(b, feq, out_s, eq_pc, neq_pc);
+                        emit_branch_with_coercion(b, pc, feq, out_s, eq_pc, neq_pc);
                     }
                     (SpecType::Dyn, SpecType::Dyn) => {
                         pic::flush_deferred_bail(b, &mut deferred_bail, ec.bail_block);
@@ -4594,12 +4736,14 @@ fn emit_spec_range(
                         let not_same = b.create_block();
                         let eq_in = ec.plan.entry_states[eq_pc].as_ref().unwrap();
                         let neq_in = ec.plan.entry_states[neq_pc].as_ref().unwrap();
-                        let eq_blk = if needs_spec_coercion(out_s, eq_in) {
+                        let need_eq = needs_spec_coercion(out_s, eq_in) || eq_pc <= pc;
+                        let need_neq = needs_spec_coercion(out_s, neq_in) || neq_pc <= pc;
+                        let eq_blk = if need_eq {
                             b.create_block()
                         } else {
                             pc_blocks[&eq_pc]
                         };
-                        let neq_blk = if needs_spec_coercion(out_s, neq_in) {
+                        let neq_blk = if need_neq {
                             b.create_block()
                         } else {
                             pc_blocks[&neq_pc]
@@ -4614,31 +4758,35 @@ fn emit_spec_range(
                         let both_i = b.ins().icmp_imm_s(IntCC::Equal, sh, 0);
                         b.ins().brif(both_i, neq_blk, &[], ec.bail_block, &[]);
 
-                        if eq_blk != pc_blocks[&eq_pc] {
+                        if need_eq {
                             b.switch_to_block(eq_blk);
-                            inline_method::emit_opt_spec_coercions(
-                                b,
-                                out_s,
-                                eq_in,
-                                ec.i32_vars,
-                                ec.f64_vars,
-                                ec.dyn_vars,
-                                ec.mem_plain,
-                            );
-                            b.ins().jump(pc_blocks[&eq_pc], &[]);
+                            if needs_spec_coercion(out_s, eq_in) {
+                                inline_method::emit_opt_spec_coercions(
+                                    b,
+                                    out_s,
+                                    eq_in,
+                                    ec.i32_vars,
+                                    ec.f64_vars,
+                                    ec.dyn_vars,
+                                    ec.mem_plain,
+                                );
+                            }
+                            emit_spec_jump(b, pc, eq_pc);
                         }
-                        if neq_blk != pc_blocks[&neq_pc] {
+                        if need_neq {
                             b.switch_to_block(neq_blk);
-                            inline_method::emit_opt_spec_coercions(
-                                b,
-                                out_s,
-                                neq_in,
-                                ec.i32_vars,
-                                ec.f64_vars,
-                                ec.dyn_vars,
-                                ec.mem_plain,
-                            );
-                            b.ins().jump(pc_blocks[&neq_pc], &[]);
+                            if needs_spec_coercion(out_s, neq_in) {
+                                inline_method::emit_opt_spec_coercions(
+                                    b,
+                                    out_s,
+                                    neq_in,
+                                    ec.i32_vars,
+                                    ec.f64_vars,
+                                    ec.dyn_vars,
+                                    ec.mem_plain,
+                                );
+                            }
+                            emit_spec_jump(b, pc, neq_pc);
                         }
                     }
                     _ => unreachable!(),
@@ -4743,6 +4891,7 @@ fn compile_spec_loop_kernel(
 
     let f_deopt = module.declare_func_in_func(helpers.deopt_interp, &mut ctx.func);
     let f_new_obj_lit = module.declare_func_in_func(helpers.new_object_literal, &mut ctx.func);
+    let f_check_int = module.declare_func_in_func(helpers.check_interrupt, &mut ctx.func);
 
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -4763,6 +4912,8 @@ fn compile_spec_loop_kernel(
                 .or_insert_with(|| b.create_block());
         }
         let bail_block = b.create_block();
+        let exc_block = b.create_block();
+        b.set_cold_block(exc_block);
 
         let mut max_buf_vals = 1usize;
         for ins in &chunk.code {
@@ -4799,6 +4950,9 @@ fn compile_spec_loop_kernel(
 
         let objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
         let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+        let int_word_ptr =
+            b.ins()
+                .load(ptr_ty, mem_trusted, vm_ptr, VM_INTERRUPT_WORD_PTR_OFFSET);
 
         let max_regs = chunk.max_regs as usize;
         let (use_i, use_f, use_d) =
@@ -4878,6 +5032,11 @@ fn compile_spec_loop_kernel(
         let dres = b.inst_results(dcall)[0];
         b.ins().return_(&[dres]);
 
+        // Uncatchable sandbox-termination exit block!
+        b.switch_to_block(exc_block);
+        let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+        b.ins().return_(&[exc_ret]);
+
         let ec = SpecEmitCtx {
             vm,
             chunk,
@@ -4888,12 +5047,15 @@ fn compile_spec_loop_kernel(
             mem_trusted,
             mem_plain,
             vm_ptr,
+            int_word_ptr,
             this_val,
             objs_ptr,
             ov_hdrs_ptr,
             bail_block,
+            exc_block,
             scratch_slot,
             f_new_obj_lit,
+            f_check_int,
             i32_vars: &i32_vars,
             f64_vars: &f64_vars,
             dyn_vars: &dyn_vars,
@@ -6751,6 +6913,38 @@ fn compile_boxed_body(
         let objs_ptr_var = b.declare_var(ptr_ty);
         let init_objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
         b.def_var(objs_ptr_var, init_objs_ptr);
+        // Only hoist `int_word_ptr` in the prologue when the chunk has loop backedges;
+        // loopless functions (especially FastSelf recursive trees like `14_tree_ast_eval`)
+        // load `int_word_ptr` strictly on demand / inside cold poll blocks to avoid extra
+        // prologue loads and callee-saved register spills across recursive calls!
+        let has_backedge_jump = chunk.code.iter().enumerate().any(|(pc, ins)| match ins.op {
+            Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => (ins.get_u32() as usize) <= pc,
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => (ins.b as usize) <= pc,
+            _ => false,
+        });
+        let eager_int_word_ptr: Option<ClVal> = if has_backedge_jump {
+            Some(
+                b.ins()
+                    .load(ptr_ty, mem_trusted, vm_ptr, VM_INTERRUPT_WORD_PTR_OFFSET),
+            )
+        } else {
+            None
+        };
+        let load_int_word_ptr = |b: &mut FunctionBuilder| -> ClVal {
+            eager_int_word_ptr.unwrap_or_else(|| {
+                b.ins()
+                    .load(ptr_ty, mem_trusted, vm_ptr, VM_INTERRUPT_WORD_PTR_OFFSET)
+            })
+        };
         let ov_hdrs_ptr_var: Option<Variable> = if has_overflow_ic {
             let v = b.declare_var(ptr_ty);
             let init_ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
@@ -7187,15 +7381,37 @@ fn compile_boxed_body(
                         b.ins().return_(&[dres]);
                     }
                     b.switch_to_block(run_k_blk);
-                    let mut i32_args =
-                        Vec::with_capacity(param_count + usize::from(kinfo.is_recursive));
+                    if kinfo.is_recursive {
+                        // When sandbox fuel/timeout/OOM watch is active, route recursive pure_i32
+                        // through boxed execution (`vm_ptr` inline budget accounting) while
+                        // unrestricted execution stays 100% in the zero-spill pure_i32 kernel!
+                        let iwp = load_int_word_ptr(&mut b);
+                        let w = b
+                            .ins()
+                            .load(types::I32, pic::mem_interrupt_volatile(), iwp, 0);
+                        let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+                        let proceed_k = b.create_block();
+                        b.ins().brif(nz, fallback_blk, &[], proceed_k, &[]);
+                        b.switch_to_block(proceed_k);
+                    }
+                    let mut i32_args = Vec::with_capacity(param_count + 1);
+                    if !kinfo.is_recursive {
+                        i32_args.push(vm_ptr);
+                    }
                     for &pv in &unpacked {
                         i32_args.push(b.ins().ireduce(types::I32, pv));
                     }
                     if kinfo.is_recursive {
                         let cur_depth =
                             b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                        let max_d = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                        let max_d_const = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                        let vm_max_d = b.ins().load(
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                        );
+                        let max_d = b.ins().umin(max_d_const, vm_max_d);
                         let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                         let diff = b.ins().isub(max_d, cur_depth);
                         let rem_ptr = b.ins().select(has_room, diff, zero_ptr);
@@ -7210,12 +7426,27 @@ fn compile_boxed_body(
                     let kres = b.inst_results(kcall)[0];
                     let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
                     let ok_ret = b.create_block();
-                    if kinfo.is_recursive {
-                        let bail_chk = b.create_block();
-                        let stk_ovf_blk = b.create_block();
-                        b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
+                    let bail_chk = b.create_block();
+                    b.set_cold_block(bail_chk);
+                    b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
 
-                        b.switch_to_block(bail_chk);
+                    b.switch_to_block(bail_chk);
+                    let is_int = b.ins().icmp_imm_s(IntCC::Equal, kres, -3);
+                    if kinfo.is_recursive {
+                        let int_chk_blk = b.create_block();
+                        b.set_cold_block(int_chk_blk);
+                        let non_int_blk = b.create_block();
+                        let stk_ovf_blk = b.create_block();
+                        b.ins().brif(is_int, int_chk_blk, &[], non_int_blk, &[]);
+
+                        b.switch_to_block(int_chk_blk);
+                        let zero_t = b.ins().iconst(types::I64, 0);
+                        let icall = b.ins().call(h.check_interrupt, &[vm_ptr, zero_t]);
+                        let istop = b.inst_results(icall)[0];
+                        let is_term = b.ins().icmp_imm_s(IntCC::NotEqual, istop, 0);
+                        b.ins().brif(is_term, exc_block, &[], fallback_blk, &[]);
+
+                        b.switch_to_block(non_int_blk);
                         let is_stk = b.ins().icmp_imm_s(IntCC::Equal, kres, -2);
                         b.ins().brif(is_stk, stk_ovf_blk, &[], fallback_blk, &[]);
 
@@ -7224,7 +7455,9 @@ fn compile_boxed_body(
                         let ovf_ret = b.inst_results(ovf_call)[0];
                         b.ins().return_(&[ovf_ret]);
                     } else {
-                        b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                        // Non-recursive pure_i32 already called `jit_check_interrupt` and set
+                        // `vm.pending_exception_bits` before returning `-3`.
+                        b.ins().brif(is_int, exc_block, &[], fallback_blk, &[]);
                     }
                     b.switch_to_block(ok_ret);
                     let payload = if kinfo.is_recursive {
@@ -7243,6 +7476,11 @@ fn compile_boxed_body(
                     ta_args.extend_from_slice(&unpacked);
                     let tcall = b.ins().call(ta_fref, &ta_args);
                     let tres = b.inst_results(tcall)[0];
+                    let exc_c = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+                    let is_exc = b.ins().icmp(IntCC::Equal, tres, exc_c);
+                    let not_exc = b.create_block();
+                    b.ins().brif(is_exc, exc_block, &[], not_exc, &[]);
+                    b.switch_to_block(not_exc);
                     let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
                     let is_bail = b.ins().icmp(IntCC::Equal, tres, empty_c);
                     let ok_ret = b.create_block();
@@ -7832,6 +8070,7 @@ fn compile_boxed_body(
 
         // 2. Lower every bytecode instruction to Cranelift SSA IR
         let mut terminated = true;
+        let mut polled_fast_self_in_block = false;
         let mut bb_const_i32: Vec<Option<i32>> = vec![None; max_regs];
         let mut bb_const_f64: Vec<Option<f64>> = vec![None; max_regs];
         let mut bb_const_bool: Vec<Option<bool>> = vec![None; max_regs];
@@ -7853,6 +8092,7 @@ fn compile_boxed_body(
                 }
                 b.switch_to_block(blk);
                 terminated = false;
+                polled_fast_self_in_block = false;
                 bb_const_i32.fill(None);
                 bb_const_f64.fill(None);
                 bb_const_bool.fill(None);
@@ -7871,6 +8111,7 @@ fn compile_boxed_body(
                         mem_trusted,
                         mem_plain,
                         vm_ptr,
+                        h.check_interrupt,
                         h.resolve_ta_view,
                         ta_view_slot,
                         chunk,
@@ -7879,6 +8120,7 @@ fn compile_boxed_body(
                         &f64_ta_cache_lookup,
                         boxed_hdr,
                         pc_blocks[&lp.exit_pc],
+                        exc_block,
                         &invalidate_reg,
                     );
                     b.switch_to_block(boxed_hdr);
@@ -8970,22 +9212,55 @@ fn compile_boxed_body(
                     invalidate_reg(&mut b, ins.dst);
                 }
                 Op::Jump => {
+                    let tgt_pc = ins.get_u32() as usize;
                     let target = f64_boxed_hdrs
                         .get(&pc)
                         .copied()
-                        .unwrap_or_else(|| pc_blocks[&(ins.get_u32() as usize)]);
-                    b.ins().jump(target, &[]);
+                        .unwrap_or_else(|| pc_blocks[&tgt_pc]);
+                    if tgt_pc <= pc {
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            target,
+                        );
+                    } else {
+                        b.ins().jump(target, &[]);
+                    }
                     terminated = true;
                 }
                 Op::JumpIfFalse | Op::JumpIfTrue => {
                     let v = b.use_var(reg_vars[ins.dst as usize]);
                     let cond = emit_truthy_cond(&mut b, v);
-                    let target = pc_blocks[&(ins.get_u32() as usize)];
+                    let tgt_pc = ins.get_u32() as usize;
+                    let raw_target = pc_blocks[&tgt_pc];
+                    let target = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_target
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfFalse {
                         b.ins().brif(cond, fall, &[], target, &[]);
                     } else {
                         b.ins().brif(cond, target, &[], fall, &[]);
+                    }
+                    if tgt_pc <= pc {
+                        b.switch_to_block(target);
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            raw_target,
+                        );
                     }
                     terminated = true;
                 }
@@ -8996,12 +9271,31 @@ fn compile_boxed_body(
                     let is_u = b.ins().icmp(IntCC::Equal, v, u_c);
                     let is_n = b.ins().icmp(IntCC::Equal, v, n_c);
                     let is_nullish = b.ins().bor(is_u, is_n);
-                    let target = pc_blocks[&(ins.get_u32() as usize)];
+                    let tgt_pc = ins.get_u32() as usize;
+                    let raw_target = pc_blocks[&tgt_pc];
+                    let target = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_target
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfNullish {
                         b.ins().brif(is_nullish, target, &[], fall, &[]);
                     } else {
                         b.ins().brif(is_nullish, fall, &[], target, &[]);
+                    }
+                    if tgt_pc <= pc {
+                        b.switch_to_block(target);
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            raw_target,
+                        );
                     }
                     terminated = true;
                 }
@@ -9031,15 +9325,40 @@ fn compile_boxed_body(
                         &emit_both_num,
                         &emit_unbox_num_to_f64,
                     );
-                    let target = pc_blocks[&(ins.b as usize)];
+                    let tgt_pc = ins.b as usize;
+                    let raw_target = pc_blocks[&tgt_pc];
+                    let target = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_target
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     b.ins().brif(cond, fall, &[], target, &[]);
+                    if tgt_pc <= pc {
+                        b.switch_to_block(target);
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            raw_target,
+                        );
+                    }
                     terminated = true;
                 }
                 Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse => {
                     let lhs = b.use_var(reg_vars[ins.dst as usize]);
                     let rhs = b.use_var(reg_vars[ins.a as usize]);
-                    let target = pc_blocks[&(ins.b as usize)];
+                    let tgt_pc = ins.b as usize;
+                    let raw_target = pc_blocks[&tgt_pc];
+                    let target = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_target
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     let (on_eq, on_neq) = if ins.op == Op::StrictEqJumpFalse {
                         (fall, target)
@@ -9071,6 +9390,19 @@ fn compile_boxed_body(
                         on_eq,
                         on_neq,
                     );
+                    if tgt_pc <= pc {
+                        b.switch_to_block(target);
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            raw_target,
+                        );
+                    }
                     terminated = true;
                 }
                 Op::NewObject => {
@@ -11056,6 +11388,23 @@ fn compile_boxed_body(
                             b.ins().jump(exc_block, &[]);
 
                             b.switch_to_block(call_self_blk);
+                            // Strided sandbox poll ONCE per basic block on every 16th depth level:
+                            // `int_word_ptr` is loaded strictly inside the cold block (0 prologue
+                            // load, 0 callee-saved reg pressure, 0 double-check in binary trees!).
+                            if !polled_fast_self_in_block {
+                                pic::emit_strided_interrupt_poll_from_vm(
+                                    &mut b,
+                                    ptr_ty,
+                                    vm_ptr,
+                                    VM_INTERRUPT_WORD_PTR_OFFSET,
+                                    h.check_interrupt,
+                                    rem_d,
+                                    15,
+                                    exc_block,
+                                    |b| b.ins().iconst(types::I64, 16),
+                                );
+                                polled_fast_self_in_block = true;
+                            }
                             let next_rem = b.ins().iadd_imm_s(rem_d, -1);
                             let mut direct_args = Vec::with_capacity(3 + param_count);
                             direct_args.push(vm_ptr);
@@ -11077,7 +11426,14 @@ fn compile_boxed_body(
                             let cur_depth = b
                                 .ins()
                                 .load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                            let max_d = b.ins().iconst(ptr_ty, self_max_depth as i64);
+                            let max_d_const = b.ins().iconst(ptr_ty, self_max_depth as i64);
+                            let vm_max_d = b.ins().load(
+                                ptr_ty,
+                                mem_trusted,
+                                vm_ptr,
+                                VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                            );
+                            let max_d = b.ins().umin(max_d_const, vm_max_d);
                             let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                             let call_self_blk = b.create_block();
                             let ovf_blk = b.create_block();
@@ -11088,6 +11444,18 @@ fn compile_boxed_body(
                             b.ins().jump(exc_block, &[]);
 
                             b.switch_to_block(call_self_blk);
+                            let do_self_call = b.create_block();
+                            let iwp = load_int_word_ptr(&mut b);
+                            pic::emit_interrupt_poll_to_block(
+                                &mut b,
+                                vm_ptr,
+                                iwp,
+                                h.check_interrupt,
+                                1,
+                                exc_block,
+                                do_self_call,
+                            );
+                            b.switch_to_block(do_self_call);
                             let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
                             b.ins()
                                 .store(mem_trusted, next_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
@@ -11258,7 +11626,14 @@ fn compile_boxed_body(
                                     &vm.program.chunks[*callee_chunk_idx],
                                 );
                                 let eff_max = self_max_depth.min(callee_max);
-                                let max_d = b.ins().iconst(ptr_ty, eff_max as i64);
+                                let max_d_const = b.ins().iconst(ptr_ty, eff_max as i64);
+                                let vm_max_d = b.ins().load(
+                                    ptr_ty,
+                                    mem_trusted,
+                                    vm_ptr,
+                                    VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                                );
+                                let max_d = b.ins().umin(max_d_const, vm_max_d);
                                 let depth_ok =
                                     b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                                 let call_ok_blk = b.create_block();
@@ -11270,6 +11645,18 @@ fn compile_boxed_body(
                                 b.ins().jump(exc_block, &[]);
 
                                 b.switch_to_block(call_ok_blk);
+                                let proceed_blk = b.create_block();
+                                let iwp = load_int_word_ptr(&mut b);
+                                pic::emit_interrupt_poll_to_block(
+                                    &mut b,
+                                    vm_ptr,
+                                    iwp,
+                                    h.check_interrupt,
+                                    1,
+                                    exc_block,
+                                    proceed_blk,
+                                );
+                                b.switch_to_block(proceed_blk);
                                 let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
                                 b.ins().store(
                                     mem_trusted,
@@ -11391,11 +11778,30 @@ fn compile_boxed_body(
                         b.switch_to_block(chk_depth);
                         let cur_depth =
                             b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                        let max_d = b.ins().iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
+                        let max_d_const = b.ins().iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
+                        let vm_max_d = b.ins().load(
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                        );
+                        let max_d = b.ins().umin(max_d_const, vm_max_d);
                         let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                         b.ins().brif(depth_ok, do_direct, &[], slow_call, &[]);
 
                         b.switch_to_block(do_direct);
+                        let do_direct_go = b.create_block();
+                        let iwp = load_int_word_ptr(&mut b);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            do_direct_go,
+                        );
+                        b.switch_to_block(do_direct_go);
                         let prev_cobj =
                             b.ins()
                                 .load(types::I32, mem_trusted, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
@@ -11653,7 +12059,15 @@ fn compile_boxed_body(
                                                 &vm.program.chunks[*callee_chunk_idx],
                                             );
                                             let eff_max = self_max_depth.min(callee_max);
-                                            let max_d = b.ins().iconst(ptr_ty, eff_max as i64);
+                                            let max_d_const =
+                                                b.ins().iconst(ptr_ty, eff_max as i64);
+                                            let vm_max_d = b.ins().load(
+                                                ptr_ty,
+                                                mem_trusted,
+                                                vm_ptr,
+                                                VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                                            );
+                                            let max_d = b.ins().umin(max_d_const, vm_max_d);
                                             let depth_ok = b.ins().icmp(
                                                 IntCC::UnsignedLessThan,
                                                 cur_depth,
@@ -11674,6 +12088,18 @@ fn compile_boxed_body(
                                             b.ins().jump(exc_block, &[]);
 
                                             b.switch_to_block(call_ok_blk);
+                                            let m_proceed_blk = b.create_block();
+                                            let iwp = load_int_word_ptr(&mut b);
+                                            pic::emit_interrupt_poll_to_block(
+                                                &mut b,
+                                                vm_ptr,
+                                                iwp,
+                                                h.check_interrupt,
+                                                1,
+                                                exc_block,
+                                                m_proceed_blk,
+                                            );
+                                            b.switch_to_block(m_proceed_blk);
                                             let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
                                             b.ins().store(
                                                 mem_trusted,
@@ -11866,7 +12292,14 @@ fn compile_boxed_body(
                                     &vm.program.chunks[*callee_chunk_idx],
                                 );
                                 let eff_max = self_max_depth.min(callee_max);
-                                let max_d = b.ins().iconst(ptr_ty, eff_max as i64);
+                                let max_d_const = b.ins().iconst(ptr_ty, eff_max as i64);
+                                let vm_max_d = b.ins().load(
+                                    ptr_ty,
+                                    mem_trusted,
+                                    vm_ptr,
+                                    VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                                );
+                                let max_d = b.ins().umin(max_d_const, vm_max_d);
                                 let depth_ok =
                                     b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                                 let call_ok_blk = b.create_block();
@@ -11878,6 +12311,18 @@ fn compile_boxed_body(
                                 b.ins().jump(exc_block, &[]);
 
                                 b.switch_to_block(call_ok_blk);
+                                let proceed_blk = b.create_block();
+                                let iwp = load_int_word_ptr(&mut b);
+                                pic::emit_interrupt_poll_to_block(
+                                    &mut b,
+                                    vm_ptr,
+                                    iwp,
+                                    h.check_interrupt,
+                                    1,
+                                    exc_block,
+                                    proceed_blk,
+                                );
+                                b.switch_to_block(proceed_blk);
                                 let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
                                 b.ins().store(
                                     mem_trusted,
@@ -12551,6 +12996,7 @@ fn compile_fast_self_wrapper(
     wrapper_id: FuncId,
     fast_self_id: FuncId,
     throw_stack_overflow_id: FuncId,
+    check_interrupt_id: FuncId,
     i32_kernel: Option<I32KernelInfo>,
     self_global: (u32, u64),
     param_count: usize,
@@ -12581,6 +13027,9 @@ fn compile_fast_self_wrapper(
     let f_throw_stk = i32_kernel
         .filter(|info| info.is_recursive)
         .map(|_| module.declare_func_in_func(throw_stack_overflow_id, &mut ctx.func));
+    let f_check_int = i32_kernel
+        .filter(|info| info.is_recursive)
+        .map(|_| module.declare_func_in_func(check_interrupt_id, &mut ctx.func));
 
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -12612,6 +13061,8 @@ fn compile_fast_self_wrapper(
         let fallback_blk = b.create_block();
         if let Some((k_fref, kinfo)) = i32_fref {
             let run_k_blk = b.create_block();
+            let exc_ret_blk = b.create_block();
+            b.set_cold_block(exc_ret_blk);
             emit_i32_kernel_guard(
                 &mut b,
                 ptr_ty,
@@ -12626,15 +13077,43 @@ fn compile_fast_self_wrapper(
                 run_k_blk,
                 fallback_blk,
             );
+            b.switch_to_block(exc_ret_blk);
+            let exc_bits = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+            b.ins().return_(&[exc_bits]);
+
             b.switch_to_block(run_k_blk);
-            let mut i32_args =
-                Vec::with_capacity(param_count + usize::from(kinfo.is_recursive));
+            if kinfo.is_recursive {
+                // When sandbox budget watch is active, route recursive pure_i32 into `fast_self`
+                // (which carries `vm_ptr` for inline timeout/fuel accounting) while unrestricted
+                // calls stay in the zero-spill pure_i32 kernel!
+                let iwp =
+                    b.ins()
+                        .load(ptr_ty, mem_trusted, vm_ptr, VM_INTERRUPT_WORD_PTR_OFFSET);
+                let w = b
+                    .ins()
+                    .load(types::I32, pic::mem_interrupt_volatile(), iwp, 0);
+                let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+                let proceed_k = b.create_block();
+                b.ins().brif(nz, fallback_blk, &[], proceed_k, &[]);
+                b.switch_to_block(proceed_k);
+            }
+            let mut i32_args = Vec::with_capacity(param_count + 1);
+            if !kinfo.is_recursive {
+                i32_args.push(vm_ptr);
+            }
             for &pv in &unpacked {
                 i32_args.push(b.ins().ireduce(types::I32, pv));
             }
             if kinfo.is_recursive {
                 let cur_depth = b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                let max_d = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                let max_d_const = b.ins().iconst(ptr_ty, kinfo.max_depth as i64);
+                let vm_max_d = b.ins().load(
+                    ptr_ty,
+                    mem_trusted,
+                    vm_ptr,
+                    VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                );
+                let max_d = b.ins().umin(max_d_const, vm_max_d);
                 let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
                 let diff = b.ins().isub(max_d, cur_depth);
                 let zero_ptr = b.ins().iconst(ptr_ty, 0);
@@ -12650,12 +13129,27 @@ fn compile_fast_self_wrapper(
             let kres = b.inst_results(kcall)[0];
             let is_bail = b.ins().icmp_imm_s(IntCC::SignedLessThan, kres, 0);
             let ok_ret = b.create_block();
-            if kinfo.is_recursive {
-                let bail_chk = b.create_block();
-                let stk_ovf_blk = b.create_block();
-                b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
+            let bail_chk = b.create_block();
+            b.set_cold_block(bail_chk);
+            b.ins().brif(is_bail, bail_chk, &[], ok_ret, &[]);
 
-                b.switch_to_block(bail_chk);
+            b.switch_to_block(bail_chk);
+            let is_int = b.ins().icmp_imm_s(IntCC::Equal, kres, -3);
+            if kinfo.is_recursive {
+                let int_chk_blk = b.create_block();
+                b.set_cold_block(int_chk_blk);
+                let non_int_blk = b.create_block();
+                let stk_ovf_blk = b.create_block();
+                b.ins().brif(is_int, int_chk_blk, &[], non_int_blk, &[]);
+
+                b.switch_to_block(int_chk_blk);
+                let zero_t = b.ins().iconst(types::I64, 0);
+                let icall = b.ins().call(f_check_int.unwrap(), &[vm_ptr, zero_t]);
+                let istop = b.inst_results(icall)[0];
+                let is_term = b.ins().icmp_imm_s(IntCC::NotEqual, istop, 0);
+                b.ins().brif(is_term, exc_ret_blk, &[], fallback_blk, &[]);
+
+                b.switch_to_block(non_int_blk);
                 let is_stk = b.ins().icmp_imm_s(IntCC::Equal, kres, -2);
                 b.ins().brif(is_stk, stk_ovf_blk, &[], fallback_blk, &[]);
 
@@ -12664,7 +13158,7 @@ fn compile_fast_self_wrapper(
                 let ovf_ret = b.inst_results(ovf_call)[0];
                 b.ins().return_(&[ovf_ret]);
             } else {
-                b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                b.ins().brif(is_int, exc_ret_blk, &[], fallback_blk, &[]);
             }
             b.switch_to_block(ok_ret);
             let payload = if kinfo.is_recursive {
@@ -12682,7 +13176,14 @@ fn compile_fast_self_wrapper(
 
         b.switch_to_block(fallback_blk);
         let cur_depth = b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-        let max_d = b.ins().iconst(ptr_ty, self_max_depth as i64);
+        let max_d_const = b.ins().iconst(ptr_ty, self_max_depth as i64);
+        let vm_max_d = b.ins().load(
+            ptr_ty,
+            mem_trusted,
+            vm_ptr,
+            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+        );
+        let max_d = b.ins().umin(max_d_const, vm_max_d);
         let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
         let diff = b.ins().isub(max_d, cur_depth);
         let zero_p = b.ins().iconst(ptr_ty, 0);
@@ -12814,7 +13315,14 @@ fn compile_fast_self_reg_entry(
         let cur_depth = b
             .ins()
             .load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-        let max_d = b.ins().iconst(ptr_ty, self_max_depth as i64);
+        let max_d_const = b.ins().iconst(ptr_ty, self_max_depth as i64);
+        let vm_max_d = b.ins().load(
+            ptr_ty,
+            mem_trusted,
+            vm_ptr,
+            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+        );
+        let max_d = b.ins().umin(max_d_const, vm_max_d);
         let has_room = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
         let diff = b.ins().isub(max_d, cur_depth);
         let zero_p = b.ins().iconst(ptr_ty, 0);
@@ -13213,9 +13721,12 @@ impl CraneliftJit {
         let base_id = self.next_fn_id;
         self.next_fn_id += 1;
 
-        // 1. Optional unboxed `i32` kernel `(i32, ...[, rem_depth]) -> i64`
+        // 1. Optional unboxed `i32` kernel `([vm_ptr,] i32, ...[, rem_depth]) -> i64`
         let i32_kernel_info: Option<I32KernelInfo> = if let Some(ref plan) = pure_i32_plan {
             let mut ksig = module.make_signature();
+            if !plan.is_recursive {
+                ksig.params.push(AbiParam::new(ptr_ty));
+            }
             for _ in 0..param_count {
                 ksig.params.push(AbiParam::new(types::I32));
             }
@@ -13232,6 +13743,8 @@ impl CraneliftJit {
                 &mut self.builder_ctx,
                 &mut self.ctx,
                 kid,
+                helpers.check_interrupt,
+                vm.interrupt_word_ptr as usize,
                 chunk,
                 plan,
                 &bitwise_only_regs,
@@ -13266,6 +13779,7 @@ impl CraneliftJit {
                 &mut self.ctx,
                 tid,
                 helpers.resolve_ta_view,
+                helpers.check_interrupt,
                 chunk,
                 ta_plan,
                 &bitwise_only_regs,
@@ -13337,6 +13851,7 @@ impl CraneliftJit {
                 func_id,
                 fast_self_id,
                 helpers.throw_stack_overflow,
+                helpers.check_interrupt,
                 i32_kernel_info,
                 sg,
                 param_count,

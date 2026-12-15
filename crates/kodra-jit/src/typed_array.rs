@@ -10,8 +10,10 @@ use cranelift_module::{FuncId, Module};
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Constant, Op};
 use kodra_vm::value::CANONICAL_NAN;
-use kodra_vm::{TypedArrayKind, Value, Vm, TAG_INT, TAG_PRIM};
+use kodra_vm::{TypedArrayKind, Value, Vm, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+const VM_INTERRUPT_WORD_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
 
 /// Flat C-ABI descriptor filled by `jit_resolve_ta_view` on a cache miss.
 #[repr(C)]
@@ -1413,6 +1415,7 @@ pub fn compile_ta_i32_kernel(
     ctx: &mut cranelift_codegen::Context,
     func_id: FuncId,
     resolve_ta_view_id: FuncId,
+    check_interrupt_id: FuncId,
     chunk: &Chunk,
     plan: &TaI32KernelPlan,
     bitwise_only_regs: &[bool],
@@ -1427,11 +1430,12 @@ pub fn compile_ta_i32_kernel(
     for _ in 0..plan.param_count {
         sig.params.push(AbiParam::new(types::I64)); // boxed param
     }
-    sig.returns.push(AbiParam::new(types::I64)); // boxed Value or Value::EMPTY.bits()
+    sig.returns.push(AbiParam::new(types::I64)); // boxed Value, Value::EMPTY.bits(), or JIT_EXCEPTION_BITS
 
     module.clear_context(ctx);
     ctx.func.signature = sig;
     let resolve_ta_fref: FuncRef = module.declare_func_in_func(resolve_ta_view_id, &mut ctx.func);
+    let check_int_fref: FuncRef = module.declare_func_in_func(check_interrupt_id, &mut ctx.func);
 
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1439,6 +1443,8 @@ pub fn compile_ta_i32_kernel(
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
         let bail_block = b.create_block();
+        let exc_block = b.create_block();
+        b.set_cold_block(exc_block);
 
         let mut pc_blocks: FxHashMap<usize, Block> = FxHashMap::default();
         for &pc in &leaders {
@@ -1456,6 +1462,9 @@ pub fn compile_ta_i32_kernel(
         // Entry block MUST be switched to FIRST so Cranelift lays it out as the function entry!
         b.switch_to_block(entry_block);
         let vm_ptr = b.block_params(entry_block)[0];
+        let int_word_ptr =
+            b.ins()
+                .load(ptr_ty, mem_trusted, vm_ptr, VM_INTERRUPT_WORD_PTR_OFFSET);
         let zero_i32 = b.ins().iconst(types::I32, 0);
         let max_i32_ptr = b.ins().iconst(ptr_ty, i32::MAX as i64);
         let view_addr = b.ins().stack_addr(ptr_ty, view_slot, 0);
@@ -1885,18 +1894,34 @@ pub fn compile_ta_i32_kernel(
             if let Some(lp) = plan.unroll_loop.filter(|lp| lp.hdr_pc == pc) {
                 let lim_v = b.use_var(i32_vars[lp.lim_reg as usize]);
                 let lim4 = b.ins().iadd_imm_s(lim_v, -3);
+                let outer_hdr = b.create_block();
+                let outer_setup = b.create_block();
                 let main_hdr = b.create_block();
                 let main_body = b.create_block();
+                let outer_check = b.create_block();
                 let tail_hdr = b.create_block();
                 let tail_body = b.create_block();
                 let exit_blk = pc_blocks[&lp.exit_pc];
 
+                b.ins().jump(outer_hdr, &[]);
+
+                // 2-level strip-mining (4096 iterations per strip) -> ZERO added instructions inside `main_body`!
+                b.switch_to_block(outer_hdr);
+                let chunk_start = b.use_var(i32_vars[lp.idx_reg as usize]);
+                let has_outer = b.ins().icmp(IntCC::SignedLessThan, chunk_start, lim4);
+                b.ins().brif(has_outer, outer_setup, &[], tail_hdr, &[]);
+
+                b.switch_to_block(outer_setup);
+                let rem_u = b.ins().isub(lim4, chunk_start);
+                let max_step = b.ins().iconst(types::I32, 4096);
+                let step = b.ins().umin(rem_u, max_step);
+                let chunk_end = b.ins().iadd(chunk_start, step);
                 b.ins().jump(main_hdr, &[]);
 
                 b.switch_to_block(main_hdr);
                 let cur_i = b.use_var(i32_vars[lp.idx_reg as usize]);
-                let has4 = b.ins().icmp(IntCC::SignedLessThan, cur_i, lim4);
-                b.ins().brif(has4, main_body, &[], tail_hdr, &[]);
+                let has4 = b.ins().icmp(IntCC::SignedLessThan, cur_i, chunk_end);
+                b.ins().brif(has4, main_body, &[], outer_check, &[]);
 
                 b.switch_to_block(main_body);
                 for lane in 0..4i32 {
@@ -1912,6 +1937,22 @@ pub fn compile_ta_i32_kernel(
                 let next_i4 = b.ins().iadd_imm_s(cur_i, 4);
                 b.def_var(i32_vars[lp.idx_reg as usize], next_i4);
                 b.ins().jump(main_hdr, &[]);
+
+                b.switch_to_block(outer_check);
+                let chunk_done_i = b.use_var(i32_vars[lp.idx_reg as usize]);
+                pic::emit_chunk_interrupt_poll_from_vm(
+                    &mut b,
+                    ptr_ty,
+                    vm_ptr,
+                    std::mem::offset_of!(Vm, interrupt_word_ptr) as i32,
+                    check_int_fref,
+                    exc_block,
+                    |b| {
+                        let done32 = b.ins().isub(chunk_done_i, chunk_start);
+                        b.ins().uextend(types::I64, done32)
+                    },
+                );
+                b.ins().jump(outer_hdr, &[]);
 
                 b.switch_to_block(tail_hdr);
                 let tail_i = b.use_var(i32_vars[lp.idx_reg as usize]);
@@ -1934,19 +1975,50 @@ pub fn compile_ta_i32_kernel(
             let ins = chunk.code[pc];
             match ins.op {
                 Op::Jump => {
-                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
-                    b.ins().jump(tgt, &[]);
+                    let tgt_pc = ins.get_u32() as usize;
+                    let tgt = pc_blocks[&tgt_pc];
+                    if tgt_pc <= pc {
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            int_word_ptr,
+                            check_int_fref,
+                            1,
+                            exc_block,
+                            tgt,
+                        );
+                    } else {
+                        b.ins().jump(tgt, &[]);
+                    }
                     terminated = true;
                 }
                 Op::JumpIfFalse | Op::JumpIfTrue => {
                     let v = b.use_var(i32_vars[ins.dst as usize]);
                     let nz = b.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
-                    let tgt = pc_blocks[&(ins.get_u32() as usize)];
+                    let tgt_pc = ins.get_u32() as usize;
+                    let raw_tgt = pc_blocks[&tgt_pc];
+                    let tgt = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_tgt
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfFalse {
                         b.ins().brif(nz, fall, &[], tgt, &[]);
                     } else {
                         b.ins().brif(nz, tgt, &[], fall, &[]);
+                    }
+                    if tgt_pc <= pc {
+                        b.switch_to_block(tgt);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            int_word_ptr,
+                            check_int_fref,
+                            1,
+                            exc_block,
+                            raw_tgt,
+                        );
                     }
                     terminated = true;
                 }
@@ -1968,9 +2040,27 @@ pub fn compile_ta_i32_kernel(
                         _ => unreachable!(),
                     };
                     let cond = b.ins().icmp(cc, lhs, rhs);
-                    let tgt = pc_blocks[&(ins.b as usize)];
+                    let tgt_pc = ins.b as usize;
+                    let raw_tgt = pc_blocks[&tgt_pc];
+                    let tgt = if tgt_pc <= pc {
+                        b.create_block()
+                    } else {
+                        raw_tgt
+                    };
                     let fall = pc_blocks[&(pc + 1)];
                     b.ins().brif(cond, fall, &[], tgt, &[]);
+                    if tgt_pc <= pc {
+                        b.switch_to_block(tgt);
+                        pic::emit_interrupt_poll_to_block(
+                            &mut b,
+                            vm_ptr,
+                            int_word_ptr,
+                            check_int_fref,
+                            1,
+                            exc_block,
+                            raw_tgt,
+                        );
+                    }
                     terminated = true;
                 }
                 Op::Return => {
@@ -2004,6 +2094,11 @@ pub fn compile_ta_i32_kernel(
         b.switch_to_block(bail_block);
         let empty_ret = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
         b.ins().return_(&[empty_ret]);
+
+        // Exception / sandbox-termination block: return JIT_EXCEPTION_BITS
+        b.switch_to_block(exc_block);
+        let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+        b.ins().return_(&[exc_ret]);
 
         b.seal_all_blocks();
         b.finalize(module.target_config());
@@ -2615,6 +2710,7 @@ pub fn emit_counted_f64_ta_loop(
     mem_trusted: MemFlagsData,
     mem_plain: MemFlagsData,
     vm_ptr: ClVal,
+    check_int_fref: FuncRef,
     resolve_ta_fref: FuncRef,
     ta_view_slot: StackSlot,
     chunk: &Chunk,
@@ -2623,6 +2719,7 @@ pub fn emit_counted_f64_ta_loop(
     f64_ta_cache: &[(u16, Variable, Variable, Variable)],
     boxed_hdr: Block,
     exit_blk: Block,
+    exc_block: Block,
     invalidate_reg: &impl Fn(&mut FunctionBuilder, u16),
 ) {
     let mem_ta = mem_unaligned_notrap();
@@ -2784,8 +2881,18 @@ pub fn emit_counted_f64_ta_loop(
     let lim_bytes = b.ins().ishl_imm_u(lim64, 3);
     b.def_var(byte_off_var, init_off);
 
+    let outer_chunk = b.create_block();
     let unboxed_body = b.create_block();
+    let outer_check = b.create_block();
     let unboxed_exit = b.create_block();
+    b.ins().jump(outer_chunk, &[]);
+
+    // 2-level strip-mining (4096 elements = 32768 = 0x8000 bytes per strip) ->
+    // ZERO sandbox instructions inside `unboxed_body`!
+    b.switch_to_block(outer_chunk);
+    let chunk_start = b.use_var(byte_off_var);
+    let chunk_cap = b.ins().iadd_imm_s(chunk_start, 0x8000);
+    let chunk_end = b.ins().smin(chunk_cap, lim_bytes);
     b.ins().jump(unboxed_body, &[]);
 
     b.switch_to_block(unboxed_body);
@@ -2923,9 +3030,26 @@ pub fn emit_counted_f64_ta_loop(
 
     let next_off = b.ins().iadd_imm_s(cur_off, 8);
     b.def_var(byte_off_var, next_off);
-    let keep_going = b.ins().icmp(IntCC::SignedLessThan, next_off, lim_bytes);
+    let inner_more = b.ins().icmp(IntCC::SignedLessThan, next_off, chunk_end);
     b.ins()
-        .brif(keep_going, unboxed_body, &[], unboxed_exit, &[]);
+        .brif(inner_more, unboxed_body, &[], outer_check, &[]);
+
+    b.switch_to_block(outer_check);
+    pic::emit_chunk_interrupt_poll_from_vm(
+        b,
+        ptr_ty,
+        vm_ptr,
+        std::mem::offset_of!(Vm, interrupt_word_ptr) as i32,
+        check_int_fref,
+        exc_block,
+        |b| {
+            let diff_bytes = b.ins().isub(chunk_end, chunk_start);
+            b.ins().ushr_imm_u(diff_bytes, 3)
+        },
+    );
+    let outer_more = b.ins().icmp(IntCC::SignedLessThan, chunk_end, lim_bytes);
+    b.ins()
+        .brif(outer_more, outer_chunk, &[], unboxed_exit, &[]);
 
     // 6. Box final `idx_reg`, `f64_accs`, and `f64_live_outs`, then jump to `exit_blk`.
     b.switch_to_block(unboxed_exit);

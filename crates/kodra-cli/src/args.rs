@@ -11,8 +11,30 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_CODE_ERROR: i32 = 1;
 pub const EXIT_CLI_ERROR: i32 = 2;
 pub const EXIT_INTERNAL_ERROR: i32 = 3;
-#[allow(dead_code)]
 pub const EXIT_TIMEOUT: i32 = 124;
+
+#[derive(Debug, Clone, Default)]
+pub struct SandboxCliOpts {
+    pub sandbox: bool,
+    pub timeout_ms: Option<u64>,
+    pub max_fuel: Option<u64>,
+    pub max_heap_mb: Option<usize>,
+    pub no_eval: bool,
+    pub seed: Option<u64>,
+    pub fixed_now_ms: Option<f64>,
+}
+
+impl SandboxCliOpts {
+    pub fn is_active(&self) -> bool {
+        self.sandbox
+            || self.timeout_ms.is_some()
+            || self.max_fuel.is_some()
+            || self.max_heap_mb.is_some()
+            || self.no_eval
+            || self.seed.is_some()
+            || self.fixed_now_ms.is_some()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -40,6 +62,7 @@ pub struct RunOpts {
     pub trace_jit: bool,
     pub json: bool,
     pub color: bool,
+    pub sandbox: SandboxCliOpts,
     #[allow(dead_code)]
     pub script_args: Vec<String>,
 }
@@ -57,6 +80,7 @@ pub struct EvalOpts {
     pub trace_jit: bool,
     pub json: bool,
     pub color: bool,
+    pub sandbox: SandboxCliOpts,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +242,126 @@ pub fn parse_cli(raw_args: &[String]) -> Result<Command, CliArgError> {
     }
 }
 
+fn try_parse_sandbox_flag(
+    cmd: &str,
+    args: &[String],
+    i: &mut usize,
+    want_json: bool,
+    out: &mut SandboxCliOpts,
+) -> Result<bool, CliArgError> {
+    let raw = args[*i].as_str();
+    let (flag, inline_val) = match raw.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (raw, None),
+    };
+    let take_val = |args: &[String],
+                    i: &mut usize,
+                    inline_val: Option<&str>,
+                    flag_name: &str|
+     -> Result<String, CliArgError> {
+        if let Some(v) = inline_val {
+            *i += 1;
+            return Ok(v.to_owned());
+        }
+        *i += 1;
+        let Some(v) = args.get(*i) else {
+            return Err(CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Missing value for `{flag_name}`"),
+                hint: None,
+                json: want_json,
+            });
+        };
+        *i += 1;
+        Ok(v.clone())
+    };
+
+    match flag {
+        "--sandbox" => {
+            if inline_val.is_some() {
+                return Err(CliArgError {
+                    command: cmd.to_owned(),
+                    message: "`--sandbox` does not accept a value".to_owned(),
+                    hint: None,
+                    json: want_json,
+                });
+            }
+            out.sandbox = true;
+            *i += 1;
+            Ok(true)
+        }
+        "--no-eval" => {
+            if inline_val.is_some() {
+                return Err(CliArgError {
+                    command: cmd.to_owned(),
+                    message: "`--no-eval` does not accept a value".to_owned(),
+                    hint: None,
+                    json: want_json,
+                });
+            }
+            out.no_eval = true;
+            *i += 1;
+            Ok(true)
+        }
+        "--timeout-ms" => {
+            let v = take_val(args, i, inline_val, "--timeout-ms")?;
+            let ms = v.parse::<u64>().map_err(|_| CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Invalid `--timeout-ms` value '{v}'"),
+                hint: Some("Provide a non-negative integer in milliseconds (e.g. --timeout-ms 100).".to_owned()),
+                json: want_json,
+            })?;
+            out.timeout_ms = Some(ms);
+            Ok(true)
+        }
+        "--max-fuel" => {
+            let v = take_val(args, i, inline_val, "--max-fuel")?;
+            let fuel = v.parse::<u64>().map_err(|_| CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Invalid `--max-fuel` value '{v}'"),
+                hint: Some("Provide a non-negative integer fuel budget (e.g. --max-fuel 100000).".to_owned()),
+                json: want_json,
+            })?;
+            out.max_fuel = Some(fuel);
+            Ok(true)
+        }
+        "--max-heap-mb" => {
+            let v = take_val(args, i, inline_val, "--max-heap-mb")?;
+            let mb = v.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Invalid `--max-heap-mb` value '{v}'"),
+                hint: Some("Provide a positive integer >= 1 (megabytes).".to_owned()),
+                json: want_json,
+            })?;
+            out.max_heap_mb = Some(mb);
+            Ok(true)
+        }
+        "--seed" => {
+            let v = take_val(args, i, inline_val, "--seed")?;
+            let seed = v.parse::<u64>().map_err(|_| CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Invalid `--seed` value '{v}'"),
+                hint: Some("Provide an unsigned 64-bit integer PRNG seed (e.g. --seed 42).".to_owned()),
+                json: want_json,
+            })?;
+            out.seed = Some(seed);
+            Ok(true)
+        }
+        "--fixed-now-ms" => {
+            let v = take_val(args, i, inline_val, "--fixed-now-ms")?;
+            let now = v.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| CliArgError {
+                command: cmd.to_owned(),
+                message: format!("Invalid `--fixed-now-ms` value '{v}'"),
+                hint: Some("Provide a finite epoch timestamp in milliseconds (e.g. --fixed-now-ms 1700000000000).".to_owned()),
+                json: want_json,
+            })?;
+            out.fixed_now_ms = Some(now);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn parse_run(args: &[String], shorthand: bool) -> Result<Command, CliArgError> {
     let want_json = args.iter().any(|a| a == "--json");
     let mut force_ts = false;
@@ -228,21 +372,30 @@ fn parse_run(args: &[String], shorthand: bool) -> Result<Command, CliArgError> {
     let mut trace_jit = false;
     let mut json = false;
     let mut no_color = false;
+    let mut sandbox = SandboxCliOpts::default();
     let mut file: Option<String> = None;
     let mut script_args = Vec::new();
     let mut after_dd = false;
 
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if after_dd {
             script_args.push(a.clone());
+            i += 1;
             continue;
         }
         if a == "--" {
             after_dd = true;
+            i += 1;
             continue;
         }
         if file.is_some() && !a.starts_with('-') {
             script_args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if try_parse_sandbox_flag("run", args, &mut i, want_json, &mut sandbox)? {
             continue;
         }
         match a.as_str() {
@@ -281,6 +434,7 @@ fn parse_run(args: &[String], shorthand: bool) -> Result<Command, CliArgError> {
                 }
             }
         }
+        i += 1;
     }
 
     let Some(file) = file else {
@@ -302,6 +456,7 @@ fn parse_run(args: &[String], shorthand: bool) -> Result<Command, CliArgError> {
         trace_jit,
         json,
         color: default_color(no_color, json),
+        sandbox,
         script_args,
     }))
 }
@@ -316,6 +471,7 @@ fn parse_eval(args: &[String]) -> Result<Command, CliArgError> {
     let mut trace_jit = false;
     let mut json = false;
     let mut no_color = false;
+    let mut sandbox = SandboxCliOpts::default();
     let mut from_stdin = false;
     let mut stdin_filename: Option<String> = None;
     let mut code: Option<String> = None;
@@ -325,12 +481,15 @@ fn parse_eval(args: &[String]) -> Result<Command, CliArgError> {
     while i < args.len() {
         let a = args[i].as_str();
         if !after_dd {
+            if a == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if try_parse_sandbox_flag("eval", args, &mut i, want_json, &mut sandbox)? {
+                continue;
+            }
             match a {
-                "--" => {
-                    after_dd = true;
-                    i += 1;
-                    continue;
-                }
                 "--help" | "-h" => {
                     return Ok(Command::Help {
                         topic: Some("eval".to_owned()),
@@ -456,6 +615,7 @@ fn parse_eval(args: &[String]) -> Result<Command, CliArgError> {
         trace_jit,
         json,
         color: default_color(no_color, json),
+        sandbox,
     }))
 }
 
@@ -1134,14 +1294,21 @@ pub fn print_help(topic: Option<&str>, json: bool) {
              kodra run [OPTIONS] <file.js|mjs|ts|mts> [-- script-args...]\n  \
              kodra [OPTIONS] <file.js|mjs|ts|mts>\n\n\
              OPTIONS:\n  \
-             --ts              Strip/lower TypeScript regardless of extension\n  \
-             --module, --esm   Force ES module mode (automatic for .mjs/.mts)\n  \
-             --no-jit          Run in interpreter-only mode\n  \
-             --time            Print elapsed execution time to stderr\n  \
-             --stats           Print VM, GC, and JIT statistics\n  \
-             --trace-jit       Trace JIT compilation and deopt events\n  \
-             --json            Emit strict single-JSON agent output on stdout\n  \
-             --no-color        Disable ANSI colors"
+             --ts                     Strip/lower TypeScript regardless of extension\n  \
+             --module, --esm          Force ES module mode (automatic for .mjs/.mts)\n  \
+             --no-jit                 Run in interpreter-only mode\n  \
+             --sandbox                Enable production Convex-default sandbox limits\n  \
+             --timeout-ms <N>         CPU execution timeout in milliseconds (KODRA_E8001)\n  \
+             --max-fuel <N>           Deterministic fuel tick budget (KODRA_E8002)\n  \
+             --max-heap-mb <N>        Hard isolate heap limit in MiB (KODRA_E8003)\n  \
+             --no-eval                Disallow eval() and Function constructors\n  \
+             --seed <N>               Deterministic PRNG seed for Math.random() / crypto\n  \
+             --fixed-now-ms <N>       Fixed epoch timestamp (ms) for Date.now() / new Date()\n  \
+             --time                   Print elapsed execution time to stderr\n  \
+             --stats                  Print VM, GC, and JIT statistics\n  \
+             --trace-jit              Trace JIT compilation and deopt events\n  \
+             --json                   Emit strict single-JSON agent output on stdout\n  \
+             --no-color               Disable ANSI colors"
         ),
         Some("eval") => println!(
             "kodra eval — Evaluate inline code or stdin\n\n\
@@ -1154,6 +1321,13 @@ pub fn print_help(topic: Option<&str>, json: bool) {
              --stdin, -               Read code from stdin\n  \
              --stdin-filename <path>  Virtual filename for diagnostics & relative imports\n  \
              --no-jit                 Disable Cranelift JIT\n  \
+             --sandbox                Enable production Convex-default sandbox limits\n  \
+             --timeout-ms <N>         CPU execution timeout in milliseconds (KODRA_E8001)\n  \
+             --max-fuel <N>           Deterministic fuel tick budget (KODRA_E8002)\n  \
+             --max-heap-mb <N>        Hard isolate heap limit in MiB (KODRA_E8003)\n  \
+             --no-eval                Disallow eval() and Function constructors\n  \
+             --seed <N>               Deterministic PRNG seed for Math.random() / crypto\n  \
+             --fixed-now-ms <N>       Fixed epoch timestamp (ms) for Date.now() / new Date()\n  \
              --time                   Print elapsed time\n  \
              --stats                  Print VM/GC/JIT stats\n  \
              --trace-jit              Trace JIT compilation events\n  \

@@ -2,10 +2,14 @@
 //! wired end-to-end into Pilar 1 (`kodra-diag`, `LazyCraneliftJit`, `LoadedModule`,
 //! `EvalSource`, `VmStats`, `TraceBuffer`, and `disassemble_program_with_sources`).
 
-use crate::args::{DisasmOpts, EvalOpts, RunOpts, EXIT_CLI_ERROR, EXIT_CODE_ERROR, EXIT_OK};
+use crate::args::{
+    DisasmOpts, EvalOpts, RunOpts, SandboxCliOpts, EXIT_CLI_ERROR, EXIT_CODE_ERROR, EXIT_OK,
+    EXIT_TIMEOUT,
+};
 use crate::diag_bridge::{
-    diag_cli_error, diag_from_compile_error, diag_from_parse_error, diag_from_ts_error,
-    diag_io_error, format_vm_stats_human, render_human, source_kind_for_path, ts_offset_map,
+    diag_cli_error, diag_from_compile_error, diag_from_parse_error, diag_from_runtime_error,
+    diag_from_ts_error, diag_io_error, format_vm_stats_human, render_human, source_kind_for_path,
+    ts_offset_map,
 };
 use crate::loader::{build_loaded_module, is_module_path, source_looks_like_esm, CliModuleLoader};
 use kodra_ast::Interner;
@@ -17,7 +21,7 @@ use kodra_diag::json::{
 use kodra_diag::{Diagnostic, SourceTable};
 use kodra_jit::LazyCraneliftJit;
 use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
-use kodra_vm::{EvalSource, LoadedModule, Vm};
+use kodra_vm::{EvalSource, LoadedModule, SandboxConfig, TerminationReason, Vm};
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -40,6 +44,48 @@ pub fn make_vm(use_jit: bool, capture_output: bool) -> Vm {
         vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
     }
     vm
+}
+
+fn apply_sandbox_cli_opts(vm: &mut Vm, opts: &SandboxCliOpts, json_mode: bool) {
+    if !opts.is_active() {
+        return;
+    }
+    let mut cfg = if opts.sandbox {
+        SandboxConfig::convex_default()
+    } else {
+        SandboxConfig::unrestricted()
+    };
+    if let Some(ms) = opts.timeout_ms {
+        cfg.timeout_ms = Some(ms);
+    }
+    if let Some(fuel) = opts.max_fuel {
+        cfg.max_fuel = Some(fuel);
+    }
+    if let Some(mb) = opts.max_heap_mb {
+        cfg.max_heap_bytes = Some(mb.saturating_mul(1024 * 1024));
+    }
+    if opts.no_eval {
+        cfg.allow_eval = false;
+    }
+    if let Some(seed) = opts.seed {
+        cfg.rng_seed = Some(seed);
+    }
+    if let Some(now) = opts.fixed_now_ms {
+        cfg.fixed_now_ms = Some(now);
+    }
+    // Keep `--json` machine streams captured inside JSON; allow human CLI stdout otherwise.
+    cfg.capture_console = json_mode;
+    if json_mode {
+        vm.record_output_events = true;
+    }
+    vm.configure_sandbox(cfg);
+}
+
+fn exit_code_for_runtime_error(err: &kodra_vm::RuntimeError) -> i32 {
+    match err.termination {
+        Some(TerminationReason::Timeout { .. }) => EXIT_TIMEOUT,
+        _ => EXIT_CODE_ERROR,
+    }
 }
 
 pub fn configure_cli_loader(vm: &mut Vm, file_path: Option<&str>, force_ts: bool) {
@@ -78,6 +124,7 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
     };
 
     let mut vm = make_vm(opts.use_jit, opts.json);
+    apply_sandbox_cli_opts(&mut vm, &opts.sandbox, opts.json);
     vm.trace_jit = opts.trace_jit;
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, Some(&opts.file), opts.force_ts);
@@ -197,7 +244,8 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
             EXIT_OK
         }
         Err(e) => {
-            let diag = vm.runtime_error_to_diagnostic(&e);
+            let diag = diag_from_runtime_error(&vm, &e);
+            let exit_code = exit_code_for_runtime_error(&e);
             emit_run_error(
                 "run",
                 opts.json,
@@ -208,7 +256,7 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
                 opts.show_stats,
                 opts.trace_jit,
                 started,
-                EXIT_CODE_ERROR,
+                exit_code,
             )
         }
     }
@@ -250,6 +298,7 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
             .is_some_and(|f| is_ts_path(f) || is_dts_path(f) || is_tsx_path(f));
 
     let mut vm = make_vm(opts.use_jit, opts.json);
+    apply_sandbox_cli_opts(&mut vm, &opts.sandbox, opts.json);
     vm.trace_jit = opts.trace_jit;
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, opts.stdin_filename.as_deref(), is_ts);
@@ -374,7 +423,8 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
             EXIT_OK
         }
         Err(e) => {
-            let diag = vm.runtime_error_to_diagnostic(&e);
+            let diag = diag_from_runtime_error(&vm, &e);
+            let exit_code = exit_code_for_runtime_error(&e);
             emit_run_error(
                 "eval",
                 opts.json,
@@ -385,7 +435,7 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
                 opts.show_stats,
                 opts.trace_jit,
                 started,
-                EXIT_CODE_ERROR,
+                exit_code,
             )
         }
     }
@@ -626,4 +676,184 @@ fn emit_run_error(
         eprint!("{}", render_human(diag, sources, color));
     }
     exit_code
+}
+
+#[cfg(test)]
+mod sandbox_cli_tests {
+    use super::*;
+    use crate::args::{parse_cli, Command, EXIT_CODE_ERROR, EXIT_OK, EXIT_TIMEOUT};
+    use kodra_diag::codes;
+    use kodra_diag::json::write_diagnostic_json;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_sandbox_flags_for_eval_and_run() {
+        let cmd = parse_cli(&args(&[
+            "eval",
+            "--sandbox",
+            "--timeout-ms",
+            "50",
+            "--max-fuel=10000",
+            "--max-heap-mb",
+            "32",
+            "--no-eval",
+            "--seed",
+            "42",
+            "--fixed-now-ms",
+            "1700000000000",
+            "--json",
+            "1 + 1",
+        ]))
+        .expect("parse eval sandbox flags");
+        let Command::Eval(opts) = cmd else {
+            panic!("expected Eval command");
+        };
+        assert!(opts.sandbox.sandbox);
+        assert_eq!(opts.sandbox.timeout_ms, Some(50));
+        assert_eq!(opts.sandbox.max_fuel, Some(10_000));
+        assert_eq!(opts.sandbox.max_heap_mb, Some(32));
+        assert!(opts.sandbox.no_eval);
+        assert_eq!(opts.sandbox.seed, Some(42));
+        assert_eq!(opts.sandbox.fixed_now_ms, Some(1_700_000_000_000.0));
+        assert!(opts.json);
+
+        let rcmd = parse_cli(&args(&[
+            "run",
+            "--sandbox",
+            "--timeout-ms=25",
+            "--max-fuel",
+            "500",
+            "--max-heap-mb=16",
+            "--no-eval",
+            "--seed=7",
+            "--fixed-now-ms=1000",
+            "script.ts",
+        ]))
+        .expect("parse run sandbox flags");
+        let Command::Run(ropts) = rcmd else {
+            panic!("expected Run command");
+        };
+        assert_eq!(ropts.file, "script.ts");
+        assert!(ropts.sandbox.sandbox);
+        assert_eq!(ropts.sandbox.timeout_ms, Some(25));
+        assert_eq!(ropts.sandbox.max_fuel, Some(500));
+        assert_eq!(ropts.sandbox.max_heap_mb, Some(16));
+        assert!(ropts.sandbox.no_eval);
+        assert_eq!(ropts.sandbox.seed, Some(7));
+        assert_eq!(ropts.sandbox.fixed_now_ms, Some(1000.0));
+    }
+
+    #[test]
+    fn diag_from_runtime_error_maps_all_sandbox_codes_in_human_and_json() {
+        let vm = Vm::new();
+        let cases = [
+            (
+                TerminationReason::Timeout {
+                    elapsed_ms: 55,
+                    limit_ms: 50,
+                },
+                codes::E8001_TIMEOUT,
+                "SandboxTimeoutError",
+            ),
+            (
+                TerminationReason::FuelExhausted { limit: 1000 },
+                codes::E8002_FUEL_EXHAUSTED,
+                "SandboxFuelError",
+            ),
+            (
+                TerminationReason::OutOfMemory {
+                    used_bytes: 2_000_000,
+                    limit_bytes: 1_000_000,
+                },
+                codes::E8003_OUT_OF_MEMORY,
+                "SandboxMemoryError",
+            ),
+            (
+                TerminationReason::Interrupted,
+                codes::E8004_INTERRUPTED,
+                "SandboxInterruptError",
+            ),
+            (
+                TerminationReason::RegExpStepLimit { limit: 10_000 },
+                codes::E8005_REGEXP_STEP_LIMIT,
+                "SandboxRegExpError",
+            ),
+            (
+                TerminationReason::BigIntBitLimit {
+                    bits: 2_000_000,
+                    limit_bits: 1_048_576,
+                },
+                codes::E8006_BIGINT_BIT_LIMIT,
+                "SandboxBigIntError",
+            ),
+        ];
+        for (reason, expected_code, expected_kind) in cases {
+            let mut err =
+                kodra_vm::RuntimeError::simple(reason.message(), kodra_vm::Value::UNDEFINED);
+            err.termination = Some(reason);
+            let diag = diag_from_runtime_error(&vm, &err);
+            assert_eq!(diag.code, Some(expected_code));
+            assert_eq!(diag.kind, expected_kind);
+            assert!(diag.hint.is_some(), "expected fix hint for {expected_code}");
+
+            let human = render_human(&diag, &vm.sources, false);
+            assert!(human.contains(expected_code), "human missing {expected_code}: {human}");
+            assert!(human.contains(expected_kind), "human missing {expected_kind}: {human}");
+
+            let mut w = JsonWriter::new();
+            write_diagnostic_json(&mut w, &diag, &vm.sources);
+            let json = w.finish();
+            assert!(json.contains(expected_code), "json missing {expected_code}: {json}");
+            assert!(json.contains(expected_kind), "json missing {expected_kind}: {json}");
+        }
+    }
+
+    #[test]
+    fn cli_eval_sandbox_timeout_fuel_no_eval_and_determinism() {
+        // Timeout returns EXIT_TIMEOUT (124)
+        let Command::Eval(opts_to) =
+            parse_cli(&args(&["eval", "--timeout-ms", "25", "--json", "while (true) {}"]))
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(cmd_eval(opts_to), EXIT_TIMEOUT);
+
+        // Fuel exhaustion returns EXIT_CODE_ERROR (1)
+        let Command::Eval(opts_fuel) =
+            parse_cli(&args(&["eval", "--max-fuel", "200", "--json", "while (true) {}"]))
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(cmd_eval(opts_fuel), EXIT_CODE_ERROR);
+
+        // `--no-eval` blocks `eval('1+1')`
+        let Command::Eval(opts_ne) =
+            parse_cli(&args(&["eval", "--no-eval", "--json", "eval('1+1')"])).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(cmd_eval(opts_ne), EXIT_CODE_ERROR);
+
+        // `--sandbox --seed --fixed-now-ms` succeeds cleanly
+        let Command::Eval(opts_ok) = parse_cli(&args(&[
+            "eval",
+            "--sandbox",
+            "--seed",
+            "99",
+            "--fixed-now-ms",
+            "1700000000000",
+            "--json",
+            "Date.now() + (Math.random() > 0 ? 1 : 0)",
+        ]))
+        .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(cmd_eval(opts_ok), EXIT_OK);
+    }
 }

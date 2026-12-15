@@ -112,6 +112,32 @@ pub fn diag_io_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("IoError", Phase::Cli, Some(codes::E7002_IO_ERROR), message)
 }
 
+/// Convert a VM [`kodra_vm::RuntimeError`] into a structured [`Diagnostic`], mapping any
+/// sandbox [`kodra_vm::TerminationReason`] onto `KODRA_E8001..E8006` with rich kind & fix hint.
+pub fn diag_from_runtime_error(vm: &kodra_vm::Vm, err: &kodra_vm::RuntimeError) -> Diagnostic {
+    let mut diag = vm.runtime_error_to_diagnostic(err);
+    if let Some(ref reason) = err.termination {
+        let code = reason.code();
+        diag.code = Some(code);
+        diag.kind = match reason {
+            kodra_vm::TerminationReason::Timeout { .. } => "SandboxTimeoutError",
+            kodra_vm::TerminationReason::FuelExhausted { .. } => "SandboxFuelError",
+            kodra_vm::TerminationReason::OutOfMemory { .. } => "SandboxMemoryError",
+            kodra_vm::TerminationReason::Interrupted => "SandboxInterruptError",
+            kodra_vm::TerminationReason::RegExpStepLimit { .. } => "SandboxRegExpError",
+            kodra_vm::TerminationReason::BigIntBitLimit { .. } => "SandboxBigIntError",
+        }
+        .to_owned();
+        diag.message = reason.message();
+        if diag.hint.is_none() {
+            if let Some(info) = codes::explain(code) {
+                diag.hint = Some(info.fix.to_owned());
+            }
+        }
+    }
+    diag
+}
+
 pub fn render_human(diag: &Diagnostic, sources: &SourceTable, color: bool) -> String {
     render_diagnostic(
         diag,
