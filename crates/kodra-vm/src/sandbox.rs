@@ -98,15 +98,12 @@ impl InterruptHandle {
         }
     }
 
-    /// Clear all termination flags (preserving `INTERRUPT_BUDGET_WATCH` if `keep_watch` is true).
+    /// Clear all termination flags and set `INTERRUPT_BUDGET_WATCH` according to `keep_watch`.
     #[inline]
     pub fn clear_termination(&self, keep_watch: bool) {
-        let mask = if keep_watch {
-            INTERRUPT_BUDGET_WATCH
-        } else {
-            INTERRUPT_NONE
-        };
-        self.word.fetch_and(mask, Ordering::Release);
+        self.word
+            .fetch_and(!INTERRUPT_TERMINATE_MASK, Ordering::Release);
+        self.set_budget_watch(keep_watch);
     }
 }
 
@@ -311,6 +308,24 @@ impl SandboxState {
         }
     }
 
+    /// Whether any inline execution budget (fuel, CPU timeout, or heap cap) requires backedge polling.
+    #[inline]
+    pub fn needs_budget_watch(&self) -> bool {
+        self.config.max_fuel.is_some()
+            || self.config.timeout_ms.is_some()
+            || self.config.max_heap_bytes.is_some()
+    }
+
+    /// Reset per-invocation sandbox accounting (termination, CPU timer, stride, and interrupt bits)
+    /// while preserving the active `SandboxConfig` and installed host hooks (`clock`, `rng`, `fetch`).
+    pub fn reset_invocation(&mut self) {
+        self.termination = None;
+        self.budget_check_stride = 0;
+        let watch = self.needs_budget_watch();
+        self.interrupt.clear_termination(watch);
+        self.start_cpu_timer();
+    }
+
     /// Begin or reset the active CPU execution timer for a new invocation.
     pub fn start_cpu_timer(&mut self) {
         self.cpu_elapsed_ns = 0;
@@ -351,8 +366,20 @@ impl SandboxState {
     }
 
     #[inline]
+    pub fn elapsed_cpu_us(&self) -> u64 {
+        self.elapsed_cpu_ns() / 1_000
+    }
+
+    #[inline]
     pub fn elapsed_cpu_ms(&self) -> u64 {
         self.elapsed_cpu_ns() / 1_000_000
+    }
+
+    #[inline]
+    pub fn remaining_cpu_ms(&self) -> Option<u64> {
+        self.config
+            .timeout_ms
+            .map(|limit| limit.saturating_sub(self.elapsed_cpu_ms()))
     }
 
     /// System wall clock fallback (whole milliseconds since UNIX epoch, per ECMA-262 `Date.now()`).

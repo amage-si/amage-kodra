@@ -1,5 +1,5 @@
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, Block, InstBuilder, MemFlagsData, Value as ClVal};
+use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, MemFlagsData, Value as ClVal};
 use cranelift_frontend::FunctionBuilder;
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Op, PropIc};
@@ -8,6 +8,122 @@ use kodra_vm::{
     FLAG_NON_EXTENSIBLE, INLINE_SLOTS, TAG_INT, TAG_OBJ, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Non-hoistable volatile load flags for cross-thread `AtomicU32` interrupt-word polling.
+/// Compiles to a plain aligned load on x86-64/ARM64 (no barrier, no trap) while preventing
+/// Cranelift LICM/GVN from hoisting the check out of `while (true) {}` loops.
+#[inline]
+pub fn mem_interrupt_volatile() -> MemFlagsData {
+    MemFlagsData::trusted().with_volatile(true)
+}
+
+/// Emit a backedge interrupt poll branching directly to `cont_block` on the zero-overhead fast
+/// path (`*int_word_ptr == 0`) or via a cold helper call `f_check_int(vm_ptr, ticks)` to
+/// `exc_block` on termination.
+pub fn emit_interrupt_poll_to_block(
+    b: &mut FunctionBuilder,
+    vm_ptr: ClVal,
+    int_word_ptr: ClVal,
+    f_check_int: FuncRef,
+    ticks: u64,
+    exc_block: Block,
+    cont_block: Block,
+) {
+    let w = b
+        .ins()
+        .load(types::I32, mem_interrupt_volatile(), int_word_ptr, 0);
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+    let cold_blk = b.create_block();
+    b.set_cold_block(cold_blk);
+    b.ins().brif(nz, cold_blk, &[], cont_block, &[]);
+
+    b.switch_to_block(cold_blk);
+    let ticks_c = b.ins().iconst(types::I64, ticks as i64);
+    let call = b.ins().call(f_check_int, &[vm_ptr, ticks_c]);
+    let stop = b.inst_results(call)[0];
+    let is_stop = b.ins().icmp_imm_s(IntCC::NotEqual, stop, 0);
+    b.ins().brif(is_stop, exc_block, &[], cont_block, &[]);
+}
+
+/// Emit an inline strided interrupt poll for fast self-recursion:
+/// hot path executes ONLY `(counter & mask) == 0`; `int_word_ptr` load, volatile interrupt
+/// load, and `compute_ticks` live strictly in cold blocks so unrestricted functions pay zero
+/// prologue load and zero callee-saved register pressure across recursive calls.
+/// Leaves `b` positioned in a fresh continuation block.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_strided_interrupt_poll_from_vm(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    vm_ptr: ClVal,
+    int_word_ptr_offset: i32,
+    f_check_int: FuncRef,
+    counter: ClVal,
+    mask: i64,
+    exc_block: Block,
+    compute_ticks: impl FnOnce(&mut FunctionBuilder) -> ClVal,
+) {
+    let masked = b.ins().band_imm_u(counter, mask);
+    let hit = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+    let stride_blk = b.create_block();
+    b.set_cold_block(stride_blk);
+    let cont_blk = b.create_block();
+    b.ins().brif(hit, stride_blk, &[], cont_blk, &[]);
+
+    b.switch_to_block(stride_blk);
+    let int_word_ptr = b
+        .ins()
+        .load(ptr_ty, MemFlagsData::trusted(), vm_ptr, int_word_ptr_offset);
+    let w = b
+        .ins()
+        .load(types::I32, mem_interrupt_volatile(), int_word_ptr, 0);
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+    let call_blk = b.create_block();
+    b.set_cold_block(call_blk);
+    b.ins().brif(nz, call_blk, &[], cont_blk, &[]);
+
+    b.switch_to_block(call_blk);
+    let ticks_v = compute_ticks(b);
+    let call = b.ins().call(f_check_int, &[vm_ptr, ticks_v]);
+    let stop = b.inst_results(call)[0];
+    let is_stop = b.ins().icmp_imm_s(IntCC::NotEqual, stop, 0);
+    b.ins().brif(is_stop, exc_block, &[], cont_blk, &[]);
+
+    b.switch_to_block(cont_blk);
+}
+
+/// Emit an outer-chunk interrupt poll for 2-level strip-mined loops (executed once per ~4096
+/// iterations, keeping the inner loop 100% free of interrupt instructions and live `int_word_ptr`).
+/// Leaves `b` positioned in a fresh continuation block.
+pub fn emit_chunk_interrupt_poll_from_vm(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    vm_ptr: ClVal,
+    int_word_ptr_offset: i32,
+    f_check_int: FuncRef,
+    exc_block: Block,
+    compute_ticks: impl FnOnce(&mut FunctionBuilder) -> ClVal,
+) {
+    let int_word_ptr = b
+        .ins()
+        .load(ptr_ty, MemFlagsData::trusted(), vm_ptr, int_word_ptr_offset);
+    let w = b
+        .ins()
+        .load(types::I32, mem_interrupt_volatile(), int_word_ptr, 0);
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+    let call_blk = b.create_block();
+    b.set_cold_block(call_blk);
+    let cont_blk = b.create_block();
+    b.ins().brif(nz, call_blk, &[], cont_blk, &[]);
+
+    b.switch_to_block(call_blk);
+    let ticks_v = compute_ticks(b);
+    let call = b.ins().call(f_check_int, &[vm_ptr, ticks_v]);
+    let stop = b.inst_results(call)[0];
+    let is_stop = b.ins().icmp_imm_s(IntCC::NotEqual, stop, 0);
+    b.ins().brif(is_stop, exc_block, &[], cont_blk, &[]);
+
+    b.switch_to_block(cont_blk);
+}
 
 const _: () = assert!(std::mem::size_of::<Option<JitFn>>() == std::mem::size_of::<usize>());
 

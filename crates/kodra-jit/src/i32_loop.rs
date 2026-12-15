@@ -1,6 +1,6 @@
 use crate::pic;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, Block, InstBuilder, Value as ClVal};
+use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, Value as ClVal};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use kodra_bytecode::{Chunk, Instr, Op};
 use rustc_hash::FxHashSet;
@@ -587,7 +587,10 @@ fn emit_i32_body_instr(
 }
 
 /// Emits a 4x unrolled counted `i32` loop with optional 4-lane wrapping associative reduction
-/// splitting and an overflow-free 0..3 remainder tail loop.
+/// splitting, an overflow-free 0..3 remainder tail loop, and 2-level strip-mining (4096 JS
+/// iterations per chunk) so the inner loop has ZERO added sandbox instructions while polling
+/// interrupts/fuel once per chunk with exact tick accounting.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_counted_i32_loop_unrolled4(
     b: &mut FunctionBuilder,
     chunk: &Chunk,
@@ -596,6 +599,11 @@ pub(crate) fn emit_counted_i32_loop_unrolled4(
     bail_block: Block,
     exit_block: Block,
     lp: &CountedI32Loop,
+    ptr_ty: types::Type,
+    vm_ptr: ClVal,
+    int_word_ptr_offset: i32,
+    f_check_int: FuncRef,
+    interrupt_block: Block,
 ) {
     let idx_var = i32_vars[lp.idx_reg as usize];
     let limit_var = i32_vars[lp.limit_reg as usize];
@@ -605,7 +613,9 @@ pub(crate) fn emit_counted_i32_loop_unrolled4(
     let has_any = b.ins().icmp(IntCC::SignedLessThan, idx0, limit0);
 
     let preheader = b.create_block();
+    let outer_blk = b.create_block();
     let loop4_blk = b.create_block();
+    let outer_check = b.create_block();
     let loop4_reduce = b.create_block();
     let tail_hdr = b.create_block();
     let tail_body = b.create_block();
@@ -617,8 +627,9 @@ pub(crate) fn emit_counted_i32_loop_unrolled4(
     let chunks4 = b.ins().ushr_imm_u(rem_u, 2);
     let has_chunks = b.ins().icmp_imm_s(IntCC::NotEqual, chunks4, 0);
 
-    let k_var = b.declare_var(types::I32);
-    b.def_var(k_var, chunks4);
+    let k_rem_var = b.declare_var(types::I32);
+    b.def_var(k_rem_var, chunks4);
+    let chunk_k_var = b.declare_var(types::I32);
 
     let mut lane_vars: Vec<[Variable; 4]> = Vec::with_capacity(lp.reductions.len());
     for red in &lp.reductions {
@@ -634,9 +645,19 @@ pub(crate) fn emit_counted_i32_loop_unrolled4(
         b.def_var(v3, id_c);
         lane_vars.push([v0, v1, v2, v3]);
     }
-    b.ins().brif(has_chunks, loop4_blk, &[], tail_hdr, &[]);
+    b.ins().brif(has_chunks, outer_blk, &[], tail_hdr, &[]);
 
-    // 4x unrolled main loop body
+    // Strip-mining outer header: slice remaining 4x steps into strips of at most 1024 (4096 JS iters).
+    b.switch_to_block(outer_blk);
+    let k_rem = b.use_var(k_rem_var);
+    let max_strip = b.ins().iconst(types::I32, 1024);
+    let strip_k = b.ins().umin(k_rem, max_strip);
+    let k_rem_next = b.ins().isub(k_rem, strip_k);
+    b.def_var(k_rem_var, k_rem_next);
+    b.def_var(chunk_k_var, strip_k);
+    b.ins().jump(loop4_blk, &[]);
+
+    // 4x unrolled inner loop body — ZERO sandbox instructions inside!
     b.switch_to_block(loop4_blk);
     let base_idx = b.use_var(idx_var);
     for lane in 0..4usize {
@@ -679,11 +700,29 @@ pub(crate) fn emit_counted_i32_loop_unrolled4(
     }
     let next_idx4 = b.ins().iadd_imm_s(base_idx, 4);
     b.def_var(idx_var, next_idx4);
-    let k_cur = b.use_var(k_var);
-    let k_next = b.ins().iadd_imm_s(k_cur, -1);
-    b.def_var(k_var, k_next);
-    let k_more = b.ins().icmp_imm_s(IntCC::NotEqual, k_next, 0);
-    b.ins().brif(k_more, loop4_blk, &[], loop4_reduce, &[]);
+    let ck_cur = b.use_var(chunk_k_var);
+    let ck_next = b.ins().iadd_imm_s(ck_cur, -1);
+    b.def_var(chunk_k_var, ck_next);
+    let ck_more = b.ins().icmp_imm_s(IntCC::NotEqual, ck_next, 0);
+    b.ins().brif(ck_more, loop4_blk, &[], outer_check, &[]);
+
+    // Outer strip boundary: poll interrupt once per 4096 JS iterations (or exact final strip).
+    b.switch_to_block(outer_check);
+    pic::emit_chunk_interrupt_poll_from_vm(
+        b,
+        ptr_ty,
+        vm_ptr,
+        int_word_ptr_offset,
+        f_check_int,
+        interrupt_block,
+        |b| {
+            let sk64 = b.ins().uextend(types::I64, strip_k);
+            b.ins().ishl_imm_u(sk64, 2)
+        },
+    );
+    let rem_cur = b.use_var(k_rem_var);
+    let rem_more = b.ins().icmp_imm_s(IntCC::NotEqual, rem_cur, 0);
+    b.ins().brif(rem_more, outer_blk, &[], loop4_reduce, &[]);
 
     // Balanced tree combine for 4 parallel reduction lanes
     b.switch_to_block(loop4_reduce);
