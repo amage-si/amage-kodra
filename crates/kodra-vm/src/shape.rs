@@ -1,38 +1,79 @@
 use kodra_ast::Atom;
 use rustc_hash::FxHashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 pub type ShapeId = u32;
 pub const INVALID_OBJ: u32 = u32::MAX;
 
-/// Shapes with `<= SMALL_SHAPE_THRESHOLD` properties use linear scan over `prop_order`
-/// (`u32` compares inside a single cache line) and skip allocating/cloning `prop_index`.
-const SMALL_SHAPE_THRESHOLD: usize = 8;
+/// Shapes with `<= SMALL_SHAPE_THRESHOLD` properties fit in a single 64-byte cache line
+/// (`16 × 4B = 64B`), scan in ~2–4 cycles via auto-vectorized `u32` compares, and never
+/// allocate a `prop_index` hash map.
+const SMALL_SHAPE_THRESHOLD: usize = 16;
+
+/// For large shapes (`> 16` properties), materialize `prop_index` lazily only after this many
+/// `lookup()` calls on that shape. Intermediate shapes created linearly while building built-in
+/// prototypes during cold startup are looked up only once and incur ZERO `FxHashMap` allocations!
+const LAZY_INDEX_MIN_LOOKUPS: u8 = 2;
 
 /// Hidden class (V8 `Map` / SpiderMonkey `Shape`) describing object layout and prototype.
 ///
 /// Objects created with the same property insertion order share a single `ShapeId`.
 /// Inline caches compare `obj.shape == ic.shape_id` in 1 instruction and index `inline_slots[slot]`.
-#[derive(Debug, Clone)]
+/// Cold spill maps are boxed/lazy so `Shape` shrinks from 160B -> 96B (better L1/L2 density and
+/// keeps `ShapeTable::new()` under glibc's 128 KB `mmap` threshold on cold startup!).
 pub struct Shape {
     pub proto: u32,
-    pub prop_order: Vec<Atom>,
-    pub prop_index: FxHashMap<Atom, u16>,
-    pub transitions: FxHashMap<Atom, ShapeId>,
-    pub proto_transitions: FxHashMap<u32, ShapeId>,
-    fast_transitions: [(Atom, ShapeId); 4],
     fast_len: u8,
+    lookup_hits: AtomicU8,
+    pub prop_order: Vec<Atom>,
+    fast_transitions: [(Atom, ShapeId); 4],
+    prop_index: OnceLock<Box<FxHashMap<Atom, u16>>>,
+    transitions: Option<Box<FxHashMap<Atom, ShapeId>>>,
+    proto_transitions: Option<Box<FxHashMap<u32, ShapeId>>>,
+}
+
+const _: () = assert!(std::mem::size_of::<Shape>() <= 96);
+
+impl fmt::Debug for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shape")
+            .field("proto", &self.proto)
+            .field("prop_order", &self.prop_order)
+            .field("fast_len", &self.fast_len)
+            .field("has_prop_index", &self.prop_index.get().is_some())
+            .finish()
+    }
+}
+
+impl Clone for Shape {
+    fn clone(&self) -> Self {
+        Self {
+            proto: self.proto,
+            fast_len: self.fast_len,
+            lookup_hits: AtomicU8::new(0),
+            prop_order: self.prop_order.clone(),
+            fast_transitions: self.fast_transitions,
+            prop_index: OnceLock::new(),
+            transitions: self.transitions.clone(),
+            proto_transitions: self.proto_transitions.clone(),
+        }
+    }
 }
 
 impl Shape {
+    #[inline]
     fn new(proto: u32) -> Self {
         Self {
             proto,
-            prop_order: Vec::new(),
-            prop_index: FxHashMap::default(),
-            transitions: FxHashMap::default(),
-            proto_transitions: FxHashMap::default(),
-            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             fast_len: 0,
+            lookup_hits: AtomicU8::new(0),
+            prop_order: Vec::new(),
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            prop_index: OnceLock::new(),
+            transitions: None,
+            proto_transitions: None,
         }
     }
 
@@ -43,21 +84,50 @@ impl Shape {
             self.fast_transitions[len] = (key, next);
             self.fast_len = (len + 1) as u8;
         } else {
-            self.transitions.insert(key, next);
+            self.transitions
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .insert(key, next);
         }
+    }
+
+    #[inline(always)]
+    fn lookup_linear(&self, key: Atom) -> Option<u16> {
+        let raw = key.0;
+        for (i, &k) in self.prop_order.iter().enumerate() {
+            if k.0 == raw {
+                return Some(i as u16);
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn lookup_large(&self, key: Atom) -> Option<u16> {
+        if let Some(map) = self.prop_index.get() {
+            return map.get(&key).copied();
+        }
+        let hits = self.lookup_hits.load(Ordering::Relaxed);
+        if hits < LAZY_INDEX_MIN_LOOKUPS {
+            self.lookup_hits.store(hits + 1, Ordering::Relaxed);
+            return self.lookup_linear(key);
+        }
+        let map = self.prop_index.get_or_init(|| {
+            let mut m =
+                FxHashMap::with_capacity_and_hasher(self.prop_order.len(), Default::default());
+            for (i, &k) in self.prop_order.iter().enumerate() {
+                m.insert(k, i as u16);
+            }
+            Box::new(m)
+        });
+        map.get(&key).copied()
     }
 
     #[inline(always)]
     pub fn lookup(&self, key: Atom) -> Option<u16> {
         if self.prop_order.len() <= SMALL_SHAPE_THRESHOLD {
-            for (i, &k) in self.prop_order.iter().enumerate() {
-                if k == key {
-                    return Some(i as u16);
-                }
-            }
-            None
+            self.lookup_linear(key)
         } else {
-            self.prop_index.get(&key).copied()
+            self.lookup_large(key)
         }
     }
 
@@ -96,6 +166,13 @@ impl ShapeTable {
         &self.shapes[id as usize]
     }
 
+    /// Iterate over all unique prototype object IDs referenced by any `Shape` in this table.
+    /// Every shape inherits its `proto` from a `root_for_proto(proto)` entry (~35 protos vs 1,200+ shapes).
+    #[inline]
+    pub fn root_protos(&self) -> impl Iterator<Item = u32> + '_ {
+        self.root_by_proto.keys().copied()
+    }
+
     #[inline]
     pub fn root_for_proto(&mut self, proto: u32) -> ShapeId {
         if let Some(&id) = self.root_by_proto.get(&proto) {
@@ -124,41 +201,31 @@ impl ShapeTable {
             return (from, slot);
         }
         // Fast path 3: cached outgoing transition in spill map (only allocated if > 4 children)
-        if fast_len == 4 && !parent.transitions.is_empty() {
-            if let Some(&next) = parent.transitions.get(&key) {
-                return (next, parent.prop_order.len() as u16);
+        if fast_len == 4 {
+            if let Some(ref map) = parent.transitions {
+                if let Some(&next) = map.get(&key) {
+                    return (next, parent.prop_order.len() as u16);
+                }
             }
         }
-        // Cold path: create a new child Shape
+        // Cold path: create a new child Shape (ZERO eager `prop_index` alloc/clone!)
         let parent_len = parent.prop_order.len();
         let new_len = parent_len + 1;
         let slot = parent_len as u16;
         let mut prop_order = Vec::with_capacity(new_len);
         prop_order.extend_from_slice(&parent.prop_order);
         prop_order.push(key);
-        let prop_index = if new_len <= SMALL_SHAPE_THRESHOLD {
-            FxHashMap::default()
-        } else if new_len == SMALL_SHAPE_THRESHOLD + 1 {
-            let mut map = FxHashMap::with_capacity_and_hasher(new_len, Default::default());
-            for (i, &k) in prop_order.iter().enumerate() {
-                map.insert(k, i as u16);
-            }
-            map
-        } else {
-            let mut map = parent.prop_index.clone();
-            map.insert(key, slot);
-            map
-        };
         let proto = parent.proto;
         let next_id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape {
             proto,
-            prop_order,
-            prop_index,
-            transitions: FxHashMap::default(),
-            proto_transitions: FxHashMap::default(),
-            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             fast_len: 0,
+            lookup_hits: AtomicU8::new(0),
+            prop_order,
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            prop_index: OnceLock::new(),
+            transitions: None,
+            proto_transitions: None,
         });
         self.shapes[from as usize].record_transition(key, next_id);
         (next_id, slot)
@@ -179,12 +246,21 @@ impl ShapeTable {
         if self.shapes[from as usize].proto == new_proto {
             return from;
         }
-        if let Some(&cached) = self.shapes[from as usize].proto_transitions.get(&new_proto) {
-            return cached;
+        if let Some(ref map) = self.shapes[from as usize].proto_transitions {
+            if let Some(&cached) = map.get(&new_proto) {
+                return cached;
+            }
         }
-        let keys = self.shapes[from as usize].prop_order.clone();
-        let next = self.shape_for_keys(new_proto, &keys);
-        self.shapes[from as usize].proto_transitions.insert(new_proto, next);
+        let next = if self.shapes[from as usize].prop_order.is_empty() {
+            self.root_for_proto(new_proto)
+        } else {
+            let keys = self.shapes[from as usize].prop_order.clone();
+            self.shape_for_keys(new_proto, &keys)
+        };
+        self.shapes[from as usize]
+            .proto_transitions
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
+            .insert(new_proto, next);
         next
     }
 
@@ -211,23 +287,29 @@ mod tests {
 
     #[test]
     fn small_and_large_shape_lookup_transitions_and_delete() {
+        assert!(std::mem::size_of::<Shape>() <= 96);
         let mut table = ShapeTable::new();
         let root = table.root_for_proto(42);
         let mut s = root;
-        // Grow from 0 -> 12 properties (crossing SMALL_SHAPE_THRESHOLD = 8)
-        for i in 0..12u32 {
+        // Grow from 0 -> 24 properties (crossing SMALL_SHAPE_THRESHOLD = 16)
+        for i in 0..24u32 {
             let (next, slot) = table.transition_add(s, Atom(100 + i));
             assert_eq!(slot, i as u16);
             s = next;
             let sh = table.get(s);
             assert_eq!(sh.prop_count(), (i + 1) as usize);
             if sh.prop_count() <= SMALL_SHAPE_THRESHOLD {
-                assert!(sh.prop_index.is_empty());
+                assert!(sh.prop_index.get().is_none());
             } else {
-                assert_eq!(sh.prop_index.len(), sh.prop_count());
+                // Lazy index is not eagerly built during `transition_add`!
+                assert!(sh.prop_index.get().is_none());
             }
             for j in 0..=i {
                 assert_eq!(sh.lookup(Atom(100 + j)), Some(j as u16));
+            }
+            if sh.prop_count() > SMALL_SHAPE_THRESHOLD {
+                // After > LAZY_INDEX_MIN_LOOKUPS lookups, lazy `prop_index` is materialized
+                assert_eq!(sh.prop_index.get().map(|m| m.len()), Some(sh.prop_count()));
             }
             assert_eq!(sh.lookup(Atom(999)), None);
         }
@@ -238,7 +320,7 @@ mod tests {
         assert_eq!(slot, 3);
 
         // Repeat same transition path from root hits fast_transition MRU cache
-        let s2 = table.shape_for_keys(42, &(0..12u32).map(|i| Atom(100 + i)).collect::<Vec<_>>());
+        let s2 = table.shape_for_keys(42, &(0..24u32).map(|i| Atom(100 + i)).collect::<Vec<_>>());
         assert_eq!(s2, s);
 
         // Polymorphic branch from root preserves both transitions
@@ -247,10 +329,10 @@ mod tests {
         assert_ne!(alt, table.transition_add(root, Atom(100)).0);
         assert_eq!(table.transition_add(root, Atom(500)), (alt, 0));
 
-        // Delete from large shape (> 8) and from small shape (<= 8)
+        // Delete from large shape (> 16) and from small shape (<= 16)
         let (s_del_large, rem) = table.without_key(s, Atom(105));
         assert_eq!(rem, Some(5));
-        assert_eq!(table.get(s_del_large).prop_count(), 11);
+        assert_eq!(table.get(s_del_large).prop_count(), 23);
         assert_eq!(table.get(s_del_large).lookup(Atom(105)), None);
         assert_eq!(table.get(s_del_large).lookup(Atom(106)), Some(5));
 
