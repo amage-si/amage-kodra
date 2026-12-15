@@ -946,21 +946,29 @@ fn obj_get_slow(vm: &mut Vm, oid: u32, key: Value, receiver: Value) -> Result<Va
     Ok(Value::UNDEFINED)
 }
 
-/// Epoch-guarded 4-entry cache mapping a plain Proxy handler's `ShapeId` to
+/// Epoch-guarded 4-entry MRU cache mapping a plain Proxy handler's `ShapeId` to
 /// `(get_slot, set_slot, lacks_define_traps)` (`u16::MAX` = absent).
 #[inline(always)]
 fn lookup_plain_handler_cache(vm: &mut Vm, handler_oid: u32) -> Option<(u16, u16, bool)> {
     let (h_kind, h_flags, h_shape) = {
-        let h_obj = &vm.heap.objects[handler_oid as usize];
+        let h_obj = unsafe { vm.heap.objects.get_unchecked(handler_oid as usize) };
         (h_obj.kind, h_obj.flags, h_obj.shape)
     };
     if h_kind != ObjKind::Plain || (h_flags & FLAG_HAS_OWN_META) != 0 {
         return None;
     }
     let epoch = vm.proto_epoch;
-    for &(cs, g_slot, s_slot, lacks_def, ce) in &vm.proxy_handler_cache {
-        if cs == h_shape && ce == epoch {
-            return Some((g_slot, s_slot, lacks_def));
+    let c0 = vm.proxy_handler_cache[0];
+    if c0.0 == h_shape && c0.4 == epoch {
+        return Some((c0.1, c0.2, c0.3));
+    }
+    for i in 1..4 {
+        let e = vm.proxy_handler_cache[i];
+        if e.0 == h_shape && e.4 == epoch {
+            // Promote to slot 0 (MRU) so repeated monomorphic traps hit in 1 compare!
+            vm.proxy_handler_cache[i] = c0;
+            vm.proxy_handler_cache[0] = e;
+            return Some((e.1, e.2, e.3));
         }
     }
     populate_plain_handler_cache_cold(vm, h_shape)
@@ -980,9 +988,11 @@ fn populate_plain_handler_cache_cold(vm: &mut Vm, shape: u32) -> Option<(u16, u1
     let g_slot = h_shape.lookup(atoms::GET).unwrap_or(u16::MAX);
     let s_slot = h_shape.lookup(atoms::SET_FN).unwrap_or(u16::MAX);
     let lacks_def = h_shape.lookup(a_gopd).is_none() && h_shape.lookup(atoms::DEFINE_PROPERTY).is_none();
-    let idx = (vm.proxy_handler_cache_next & 3) as usize;
-    vm.proxy_handler_cache[idx] = (shape, g_slot, s_slot, lacks_def, vm.proto_epoch);
-    vm.proxy_handler_cache_next = vm.proxy_handler_cache_next.wrapping_add(1);
+    // Insert at slot 0 (MRU), shifting older entries down
+    vm.proxy_handler_cache[3] = vm.proxy_handler_cache[2];
+    vm.proxy_handler_cache[2] = vm.proxy_handler_cache[1];
+    vm.proxy_handler_cache[1] = vm.proxy_handler_cache[0];
+    vm.proxy_handler_cache[0] = (shape, g_slot, s_slot, lacks_def, vm.proto_epoch);
     Some((g_slot, s_slot, lacks_def))
 }
 
@@ -1720,8 +1730,8 @@ fn construct_with_new_target_inner(
 
 #[inline(always)]
 fn get_proxy_parts(vm: &mut Vm, proxy_oid: u32, trap_name: &str) -> Result<(u32, u32), Value> {
-    let extra = vm.heap.objects[proxy_oid as usize].extra as usize;
-    let p = vm.heap.proxies[extra];
+    let extra = unsafe { vm.heap.objects.get_unchecked(proxy_oid as usize).extra as usize };
+    let p = unsafe { *vm.heap.proxies.get_unchecked(extra) };
     if p.revoked || p.target == INVALID_OBJ || p.handler == INVALID_OBJ {
         return Err(throw_proxy_revoked_err(vm, trap_name));
     }
@@ -1978,38 +1988,48 @@ fn proxy_get_inner(
             Value::from_obj_id(handler),
         ]);
     }
-    let trap_opt = if let Some((g_slot, _, _)) = lookup_plain_handler_cache(vm, handler) {
-        if g_slot == u16::MAX {
-            Ok(None)
-        } else {
-            let slot = g_slot as usize;
-            let t = if slot < INLINE_SLOTS {
-                unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+    // Single-pass trap lookup: returns `Ok((Some(trap), closure_oid_or_invalid))` to avoid redundant
+    // `objects[toid].kind == ObjKind::Closure` lookup on hot Proxy `get` traps!
+    let trap_opt: Result<(Option<Value>, u32), Value> =
+        if let Some((g_slot, _, _)) = lookup_plain_handler_cache(vm, handler) {
+            if g_slot == u16::MAX {
+                Ok((None, INVALID_OBJ))
             } else {
-                vm.heap.get_slot(handler, g_slot)
-            };
-            if t.is_nullish() {
-                Ok(None)
-            } else if t
-                .as_obj_id()
-                .is_some_and(|toid| unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure)
-                || is_callable(vm, t)
-            {
-                Ok(Some(t))
-            } else {
-                Err(throw_proxy_trap_not_fn(vm, "get"))
+                let slot = g_slot as usize;
+                let t = if slot < INLINE_SLOTS {
+                    unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+                } else {
+                    vm.heap.get_slot(handler, g_slot)
+                };
+                if t.is_nullish() {
+                    Ok((None, INVALID_OBJ))
+                } else if let Some(toid) = t.as_obj_id() {
+                    if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind }
+                        == ObjKind::Closure
+                    {
+                        Ok((Some(t), toid))
+                    } else if is_callable(vm, t) {
+                        Ok((Some(t), INVALID_OBJ))
+                    } else {
+                        Err(throw_proxy_trap_not_fn(vm, "get"))
+                    }
+                } else {
+                    Err(throw_proxy_trap_not_fn(vm, "get"))
+                }
             }
-        }
-    } else {
-        proxy_get_trap_fallback(vm, target, handler, key, receiver)
-    };
+        } else {
+            proxy_get_trap_fallback(vm, target, handler, key, receiver).map(|opt| (opt, INVALID_OBJ))
+        };
     let res = match trap_opt {
         Err(e) => Err(e),
-        Ok(None) => obj_get(vm, target, key, receiver),
-        Ok(Some(trap)) => {
+        Ok((None, _)) => obj_get(vm, target, key, receiver),
+        Ok((Some(trap), closure_oid)) => {
             let trap_args = [Value::from_obj_id(target), key, receiver];
-            let call_res = if let Some(toid) = trap.as_obj_id() {
-                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure {
+            let call_res = if closure_oid != INVALID_OBJ {
+                vm.call_closure_fast(closure_oid, Value::from_obj_id(handler), &trap_args)
+            } else if let Some(toid) = trap.as_obj_id() {
+                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure
+                {
                     vm.call_closure_fast(toid, Value::from_obj_id(handler), &trap_args)
                 } else {
                     vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
@@ -2116,38 +2136,46 @@ fn proxy_set_inner(
             Value::from_obj_id(handler),
         ]);
     }
-    let trap_opt = if let Some((_, s_slot, _)) = lookup_plain_handler_cache(vm, handler) {
-        if s_slot == u16::MAX {
-            Ok(None)
-        } else {
-            let slot = s_slot as usize;
-            let t = if slot < INLINE_SLOTS {
-                unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+    let trap_opt: Result<(Option<Value>, u32), Value> =
+        if let Some((_, s_slot, _)) = lookup_plain_handler_cache(vm, handler) {
+            if s_slot == u16::MAX {
+                Ok((None, INVALID_OBJ))
             } else {
-                vm.heap.get_slot(handler, s_slot)
-            };
-            if t.is_nullish() {
-                Ok(None)
-            } else if t
-                .as_obj_id()
-                .is_some_and(|toid| unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure)
-                || is_callable(vm, t)
-            {
-                Ok(Some(t))
-            } else {
-                Err(throw_proxy_trap_not_fn(vm, "set"))
+                let slot = s_slot as usize;
+                let t = if slot < INLINE_SLOTS {
+                    unsafe { vm.heap.objects.get_unchecked(handler as usize).inline_slots[slot] }
+                } else {
+                    vm.heap.get_slot(handler, s_slot)
+                };
+                if t.is_nullish() {
+                    Ok((None, INVALID_OBJ))
+                } else if let Some(toid) = t.as_obj_id() {
+                    if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind }
+                        == ObjKind::Closure
+                    {
+                        Ok((Some(t), toid))
+                    } else if is_callable(vm, t) {
+                        Ok((Some(t), INVALID_OBJ))
+                    } else {
+                        Err(throw_proxy_trap_not_fn(vm, "set"))
+                    }
+                } else {
+                    Err(throw_proxy_trap_not_fn(vm, "set"))
+                }
             }
-        }
-    } else {
-        proxy_set_trap_fallback(vm, target, handler, key, receiver)
-    };
+        } else {
+            proxy_set_trap_fallback(vm, target, handler, key, receiver).map(|opt| (opt, INVALID_OBJ))
+        };
     let res = match trap_opt {
         Err(e) => Err(e),
-        Ok(None) => obj_set(vm, target, key, val, receiver),
-        Ok(Some(trap)) => {
+        Ok((None, _)) => obj_set(vm, target, key, val, receiver),
+        Ok((Some(trap), closure_oid)) => {
             let trap_args = [Value::from_obj_id(target), key, val, receiver];
-            let call_res = if let Some(toid) = trap.as_obj_id() {
-                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure {
+            let call_res = if closure_oid != INVALID_OBJ {
+                vm.call_closure_fast(closure_oid, Value::from_obj_id(handler), &trap_args)
+            } else if let Some(toid) = trap.as_obj_id() {
+                if unsafe { vm.heap.objects.get_unchecked(toid as usize).kind } == ObjKind::Closure
+                {
                     vm.call_closure_fast(toid, Value::from_obj_id(handler), &trap_args)
                 } else {
                     vm.call_value(trap, Value::from_obj_id(handler), &trap_args)
@@ -3055,6 +3083,69 @@ fn reflect_set_slow(
     }
     let key = to_property_key(vm, raw_key)?;
     Ok((Value::from_bool(obj_set(vm, oid, key, val, receiver)?), false))
+}
+
+/// Zero-frame-overhead inline fast path for `Reflect.set(target, str_key, val, receiver)`
+/// called from `jit_call_at` before `enter_jit_logical_site`. Returns `Some(Value::TRUE.bits())`
+/// on pure non-throwing cache hit, or `None` to fall back to `reflect_set_fast`.
+#[inline(always)]
+pub(crate) fn reflect_set_inline_hit(
+    vm: &mut Vm,
+    oid: u32,
+    sid: u32,
+    val: Value,
+    receiver: Value,
+) -> Option<u64> {
+    let (kind, flags, shape) = {
+        let obj = unsafe { vm.heap.objects.get_unchecked(oid as usize) };
+        (obj.kind, obj.flags, obj.shape)
+    };
+    if kind != ObjKind::Plain
+        || (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) != 0
+    {
+        return None;
+    }
+    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+    let gc_gen = vm.heap.total_gc_runs as u32;
+    let e = vm.reflect_slot_cache[idx];
+    if e.0 != shape || e.1 != sid || e.2 != gc_gen {
+        return None;
+    }
+    let slot = e.3 as usize;
+    if slot >= INLINE_SLOTS {
+        return None;
+    }
+    let roid = receiver.as_obj_id()?;
+    if roid == oid {
+        unsafe {
+            vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
+        }
+        if (flags & FLAG_IS_PROTO) != 0 {
+            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+        }
+        return Some(Value::TRUE.bits());
+    }
+    let (r_kind, r_extra) = {
+        let r_obj = unsafe { vm.heap.objects.get_unchecked(roid as usize) };
+        (r_obj.kind, r_obj.extra)
+    };
+    if r_kind == ObjKind::Proxy && vm.proxy_depth + 2 <= MAX_PROXY_DEPTH {
+        let p = unsafe { *vm.heap.proxies.get_unchecked(r_extra as usize) };
+        if !p.revoked
+            && p.target == oid
+            && p.handler != INVALID_OBJ
+            && matches!(lookup_plain_handler_cache(vm, p.handler), Some((_, _, true)))
+        {
+            unsafe {
+                vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
+            }
+            if (flags & FLAG_IS_PROTO) != 0 {
+                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+            }
+            return Some(Value::TRUE.bits());
+        }
+    }
+    None
 }
 
 /// Fast non-allocating `Reflect.set(target, key, val, receiver)` entry for `Op::CallThis` & `jit_call_at`.
