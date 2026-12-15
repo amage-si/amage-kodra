@@ -443,7 +443,11 @@ extern "C" fn jit_deopt_interp(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { &mut *vm };
-    let saved = vm.jit_entries[chunk_idx as usize].take();
+    let idx = chunk_idx as usize;
+    let saved = vm.jit_entries[idx].take();
+    let saved_fn1 = vm.jit_fn1_entries.get_mut(idx).and_then(Option::take);
+    let saved_cmp2 = vm.jit_cmp2_entries.get_mut(idx).and_then(Option::take);
+    let saved_osr = vm.jit_osr_entries.get_mut(idx).and_then(Option::take);
     let closure = vm.heap.alloc_closure(chunk_idx, Vec::new());
     let args = if argc == 0 {
         &[]
@@ -452,12 +456,21 @@ extern "C" fn jit_deopt_interp(
     };
     let res = vm.deopt_run_closure(
         closure,
-        chunk_idx as usize,
+        idx,
         Value::from_bits(this_bits),
         args,
         "speculative_guard",
     );
-    vm.jit_entries[chunk_idx as usize] = saved;
+    vm.jit_entries[idx] = saved;
+    if let Some(slot) = vm.jit_fn1_entries.get_mut(idx) {
+        *slot = saved_fn1;
+    }
+    if let Some(slot) = vm.jit_cmp2_entries.get_mut(idx) {
+        *slot = saved_cmp2;
+    }
+    if let Some(slot) = vm.jit_osr_entries.get_mut(idx) {
+        *slot = saved_osr;
+    }
     vm.sync_jit_ptrs();
     match res {
         Ok(v) => v.bits(),
