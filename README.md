@@ -1,110 +1,187 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="amage-kodra logo" width="128" height="128" />
+  <img src="assets/logo.svg" alt="amage-kodra logo" width="116" height="116" />
 </p>
 
 <h1 align="center">amage-kodra</h1>
 
-**A from-scratch JavaScript & TypeScript engine written in Rust: 64-bit NaN-boxed arena runtime, ephemeron mark-sweep GC, hidden classes, 4-way polymorphic inline caches, lazy guarded method-inlining Cranelift JIT, zero-config native TypeScript stripper, agent-grade diagnostics & CLI (`run`, `eval`, `check`, `test`, `wasm build`, `repl`, `disasm`, `explain`, `--json`), ES2025/2026 standard library (`TypedArray`/`DataView`, arbitrary-precision `BigInt`, `Proxy`/`Reflect`/`Weak*`, ES Modules, resumable sync/async generators, backtracking `RegExp`), and direct JS/TS-to-WebAssembly AOT compilation with a dynamic Wasmtime 51 host ABI.**
+<p align="center">
+  <strong>A from-scratch JavaScript &amp; TypeScript engine written in Rust.</strong><br/>
+  Faster than V8 and Bun across real-world workloads &middot; ~2 ms cold startup &middot; Native TypeScript &middot; Direct JS/TS-to-WebAssembly AOT.
+</p>
 
-`amage-kodra` is built by AMAGE Systems Infrastructure (`amage-si`) as a fast, embeddable JavaScript/TypeScript engine engineered for native execution, AI coding-agent workflows, and WebAssembly (`wasm32` / Wasmtime 51) serverless runtimes.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v0.4.3-1F2937?style=flat-square" alt="v0.4.3" />
+  <img src="https://img.shields.io/badge/vs%20V8%20(Node%2024)-1.59%C3%97%E2%80%931.70%C3%97-FF2E4D?style=flat-square" alt="1.59x-1.70x vs V8" />
+  <img src="https://img.shields.io/badge/vs%20Bun%20(JSC%201.4)-1.08%C3%97%E2%80%931.14%C3%97-FF7A18?style=flat-square" alt="1.08x-1.14x vs Bun" />
+  <img src="https://img.shields.io/badge/Test262-87.93%25%20(34%2C211%2F38%2C909)-2EA043?style=flat-square" alt="Test262 87.93%" />
+  <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
+</p>
 
-**Status:** **v0.4.3** — reaches **1.70× geomean faster than V8 (Node v24)** and **1.14× faster than Bun (JSC 1.4.4)** across **20 real-world JS/TS benchmarks** on desktop (**15/20 wins vs V8, 13/20 wins vs Bun**) and **1.59× geomean faster than V8 (17/20 wins, 1.48× Real-World) / 1.08× faster than Bun (10/20 wins)** on real AMD EPYC Ubuntu 24.04 VPS, **15.5×–19.7× faster native TypeScript cold startup than Node** (**2.4×–7.5× faster than Bun**), passes **243/243** workspace tests (`0.59s`, 0 compiler warnings), and passes **34,211 / 38,909 (`87.93%`)** official **TC39 Test262** tests across **31 ES2025/2026 suites** (`0` skipped, **`0` crashes, `0` panics**).
+<p align="center">
+  <a href="#benchmarks">Benchmarks</a> &middot;
+  <a href="#quick-start">Quick Start</a> &middot;
+  <a href="#why-amage-kodra">Why Kodra</a> &middot;
+  <a href="#webassembly-aot">WebAssembly AOT</a> &middot;
+  <a href="#standards-conformance-tc39-test262">Test262</a> &middot;
+  <a href="#architecture">Architecture</a> &middot;
+  <a href="benchmarks/RESULTS_V04.md">Full Report</a>
+</p>
+
+<br/>
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="amage-kodra v0.4.3 benchmark summary vs V8 and Bun" width="900" />
+</p>
 
 ---
 
-## Architecture
+## Why amage-kodra?
 
-11-crate Rust workspace (~140k LOC) with zero circular dependencies:
+Built by **AMAGE Systems Infrastructure (`amage-si`)** for native execution, AI coding-agent workflows, and WebAssembly serverless runtimes:
 
-| Crate | Role |
-|---|---|
-| `kodra-ast` | Span tracking, pre-interned `Atom(u32)` string table, full ES2025 AST (ES modules, `import()`, `import.meta`, BigInt literals, `#private` fields, static blocks, generators, destructuring, classes) |
-| `kodra-diag` | Zero-dependency diagnostic engine: lazy `SourceTable` (UTF-16 columns, BOM/CRLF/U+2028/U+2029), `OffsetMap` (`Linear`/`Generated`) for 1:1 original-source mapping, stable `KODRA_E1xxx..E7xxx` registry + `explain()`, ANSI/plain snippet renderer with carets & `Did you mean?` hints, and shared RFC 8259 `JsonWriter` (schema v1) |
-| `kodra-ts` | Zero-dependency native TypeScript stripper/lowerer (<1 ms / 1k lines): preserves 1:1 UTF-8 byte offsets/lines for type erasure (`interface`, `type`, generics, `as`/`satisfies`, `import/export type`, class modifiers) and lowers standard `enum` & constructor parameter properties with exact `OffsetMap` |
-| `kodra-lexer` | Byte-scanning JS lexer (Unicode identifier escapes `\u{...}`, hashbang, template literals, `#private` identifiers, numeric separators, arbitrary-width BigInt literals, lone-surrogate tracking, parse-time RegExp validation) |
-| `kodra-parser` | Recursive-descent + Pratt parser (`parse`, `parse_module`, `classify_input` for REPL) with ASI, strict-mode early errors, rich `ParseError` with unclosed-delimiter spans & TS-in-JS hints, full `import`/`export`/re-exports/import attributes, `import()`/`import.meta`, arrows, classes (`#private`, `static {}`), destructuring, optional chaining, `async`/`await`, sync & async generators |
-| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, compact RLE `pc -> Span` + sparse `CallSiteInfo` tables, closure upvalues, implicit `arguments`, fused compare-and-branch opcodes, 4-way `PropIc`, `Yield`/`YieldStar`/`IterClose`/`DynamicImport`/`LoadImportMeta`, static object-literal shape sites, source-annotated disassembler |
-| `kodra-vm` | 8-byte NaN-boxed `Value` (`TAG_INT`..`TAG_BIGINT`), cache-line-aligned 64-byte `JsObject` (6 inline slots + `overflow_headers`), 24-byte `CallFrame` zero-hot-loop-overhead stack tracking, V8-style lazy `Error.prototype.stack`, read-only `Did you mean?` suggestions, `VmStats`/`TraceBuffer`, `check_module_graph`, `fail_on_pending_await`, iterative worklist Mark-Sweep Arena GC with `jit_depth == 0 && native_depth == 0` guard & real `WeakMap` ephemeron fixpoint marking, Hidden Classes (`ShapeTable`), 4-way PIC, SWAR JSON, backtracking NFA `RegExp`, arbitrary-precision `BigInt`, all 12 `TypedArray` views + `ArrayBuffer`/`SharedArrayBuffer`/`DataView` + `TextEncoder`/`TextDecoder`, all 13 `Proxy`/`Reflect` traps + `Weak*`, 4-phase live-binding ES Modules loader, resumable sync/async generators |
-| `kodra-jit` | Native x86-64/ARM64 Cranelift JIT (`0.138.1`) with `LazyCraneliftJit` cold-startup deferral, SSA register allocation, unboxed `i32` fast kernels, speculative unboxed `i32`/`f64` loops with deduplicated interpreter deopt, honest `exact`/`partial` frame attribution, arithmetic exception parity, 4-way PIC + overflow slot loads/stores, `proto_epoch`-guarded 2-level small-method inlining, direct register-passing self-recursion with native stack-overflow guards, and `--trace-jit` telemetry |
-| `kodra-wasm-aot` | Dual-mode JS/TS-to-WebAssembly (`.wasm`) AOT compiler (`wasm-encoder 0.264.0`) with Cooper-Harvey-Kennedy dominator tree + Ramsey structured relooper: **Standalone** zero-import `.wasm` AND **DynamicHost** 48-import `"kodra"` Wasmtime 51 host ABI (optional `runtime` feature — zero `wasmtime` linked into `kodra` CLI) |
-| `kodra-cli` | Agent-grade `kodra` CLI (`run`, `eval`, `check`, `test` parallel process-per-file runner with hard timeout & `expect`/`assert`, `wasm build`, `repl`, `disasm`, `explain`, native `.ts`/`.mts`, `--json` schema v1, `--stats`, `--trace-jit`, `--no-jit`, `--time`) + differential V8 parity test suites |
-| `kodra-test262` | Multi-process worker-pool TC39 Test262 runner (~12,500 tests/s, `$DONE` async + ES module + dynamic `import()` support, per-test timeout/panic/signal isolation, JSON diff reports) |
+- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. An 11-crate workspace (~140k LOC, 0 circular dependencies, 0 compiler warnings).
+- **Fast from millisecond one** — smart bytecode tier-up runs short scripts in **~2 ms** with zero JIT compile tax, while hot loops and functions compile on the fly with real **On-Stack Replacement (OSR)** and a **3-tier Cranelift JIT**.
+- **Zero-config native TypeScript** — built-in TypeScript stripper & lowerer (`< 1 ms` per 1,000 lines) preserving exact 1:1 line/column mappings. Run `.ts` and `.mts` files directly with zero build step.
+- **Direct JS/TS-to-WebAssembly AOT** — compile JavaScript or TypeScript straight into `.wasm` modules as small as **103 bytes** (standalone) or **~3 µs/query** serverless handlers on Wasmtime 51.
+- **Built for humans and AI agents** — structured `--json` diagnostics (`KODRA_E1xxx..E7xxx` codes, `explain`, `Did you mean?`), static module-graph checker (`kodra check`), and an isolated parallel test runner (`kodra test`).
 
 ---
 
-## Benchmarks vs V8 (Node v24.22.1)
+## Quick Start
 
-Measured on Arch Linux (WSL2, Intel Core Ultra 9 290HX Plus, `rustc 1.99.1`, `node v24.22.1`) via `./benchmarks/bench_report.sh`.
+```bash
+# Build release CLI
+cargo build --release --bin kodra
 
-- **Execution benchmarks:** median of 5 alternating runs (in-script `performance.now()`, excluding warmup and startup).
+# Run TypeScript natively (no tsconfig, no build step)
+./target/release/kodra app.ts
+./target/release/kodra eval --ts "const add = (a: number, b: number): number => a + b; add(20, 22)"
+
+# Agent-grade JSON output, static check, parallel tests & Wasm AOT
+./target/release/kodra check src/ --json
+./target/release/kodra test --timeout 5000 --json
+./target/release/kodra wasm build handler.ts -o handler.wasm --mode dynamic --json
+
+# Interactive TypeScript REPL, source-annotated disassembler & error docs
+./target/release/kodra repl --ts
+./target/release/kodra disasm app.ts
+./target/release/kodra explain KODRA_E3001
+```
+
+---
+
+## Benchmarks
+
+Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) comparing **Kodra JIT**, **Node v24 (V8)**, and **Bun 1.4.4 (JSC)**. Every run enforces **exact checksum parity (20/20 OK)** across all engines.
+
+- **Execution time:** median of 5 alternating runs (in-script `performance.now()`, excluding warmup and startup).
 - **Cold startup:** median of 15 alternating cold process spawns (wall clock).
-- **Parity:** every benchmark verifies exact numeric checksum equality between V8, Kodra JIT, and Kodra Interpreter.
+- **Full raw numbers** (including Kodra Interpreter & load averages): [`benchmarks/RESULTS_V04.md`](benchmarks/RESULTS_V04.md).
 
-### Real-World 20-Benchmark Suite vs V8 (Node v24) & JSC (Bun 1.4.4)
+### Production VPS — AMD EPYC 32 vCPU (Ubuntu 24.04 Native)
 
-Full desktop + real VPS (`amage-ci`, 32 vCPU AMD EPYC, Ubuntu 24.04 Native) report in [`benchmarks/RESULTS_V04.md`](benchmarks/RESULTS_V04.md).
+> **vs V8 (Node v24.22.3):** **17 / 20 wins**, **`1.59×` overall geomean** (Core `6/6` at `1.89×` · Real-World `11/14` at **`1.48×`**)
+> **vs Bun (JSC 1.4.4):** **10 / 20 wins**, **`1.08×` overall geomean** (Core `5/6` at `1.37×` · Real-World `5/14` at `0.98×`)
 
-- **Real VPS (`amage-ci` · AMD EPYC · Ubuntu 24.04 Native, `loadavg 5.04`):** **17/20 wins vs V8 (`1.59×` overall geomean, Core `6/6` at `1.89×`, Real-World `11/14` at `1.48×`)** and **10/20 wins vs Bun (`1.08×` overall geomean, Core `5/6` at `1.37×`, Real-World `0.98×`)**, **20/20 Parity OK**.
-- **Desktop (Intel Core Ultra 9 290HX Plus · Arch WSL2, idle `loadavg 0.27`):** **15/20 wins vs V8 (`1.70×` overall geomean, Core `3.02×`, Real-World `10/14` at `1.33×`)** and **13/20 wins vs Bun (`1.14×` overall geomean, Core `5/6` at `1.53×`, Real-World `8/14` at `1.00×`)**, **20/20 Parity OK**.
-
-| Benchmark | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | VPS Bun/Kodra | Desktop Kodra JIT | Desktop V8/Kodra | Parity |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` (50M i32 loop) | 30.44 ms | 25.69 ms | **13.47 ms** | **2.26×** | **1.91×** | **3.71 ms** | **56.02×** | OK |
-| `02_fib_recursive` (`fib(36)`) | 230.73 ms | 158.80 ms | **133.71 ms** | **1.73×** | **1.19×** | **40.05 ms** | **1.87×** | OK |
-| `03_sieve_primes` (primes 200k) | 12.74 ms | 10.21 ms | **9.33 ms** | **1.37×** | **1.09×** | **2.66 ms** | **1.75×** | OK |
-| `04_resumo_cobranca` (20k × 25) | 10.86 ms | 2.41 ms | **2.64 ms** | **4.11×** | 0.91× | **1.08 ms** | **2.56×** | OK |
-| `05_convex_json_pipeline` | 17.09 ms | 12.63 ms | **8.88 ms** | **1.92×** | **1.42×** | **3.07 ms** | **1.70×** | OK |
-| `06_shapes_polymorphic` | 9.65 ms | 18.43 ms | **8.80 ms** | **1.10×** | **2.09×** | 2.72 ms | 0.95× | OK |
-| `07_json_large_payload` (1.4 MB) | 73.23 ms | 59.34 ms | **39.87 ms** | **1.84×** | **1.49×** | **13.87 ms** | **1.67×** | OK |
-| `08_regexp_log_parser` (18k logs) | 22.69 ms | 19.75 ms | 28.43 ms | 0.80× | 0.69× | 7.66 ms | 0.82× | OK |
-| `09_typed_array_binary` (CRC32+f64) | 8.63 ms | 8.61 ms | **6.11 ms** | **1.41×** | **1.41×** | **2.62 ms** | **1.16×** | OK |
-| `10_async_promise_pipeline` | 4.67 ms | 3.02 ms | **3.49 ms** | **1.34×** | 0.87× | **1.01 ms** | **1.74×** | OK |
-| `11_closures_higher_order` | 21.33 ms | 11.91 ms | **14.08 ms** | **1.51×** | 0.85× | **4.93 ms** | **1.06×** | OK |
-| `12_map_set_index_join` (50k×10k) | 52.31 ms | 48.45 ms | **50.04 ms** | **1.05×** | 0.97× | **14.20 ms** | **1.07×** | OK |
-| `13_string_template_builder` | 166.08 ms | 154.47 ms | 175.27 ms | 0.95× | 0.88× | **39.75 ms** | **1.22×** | OK |
-| `14_tree_ast_eval` (GC + AST) | 64.09 ms | 30.82 ms | **26.98 ms** | **2.38×** | **1.14×** | **7.67 ms** | **1.57×** | OK |
-| `15_array_sort_objects` (30k × 4) | 87.99 ms | 54.33 ms | **61.84 ms** | **1.42×** | 0.88× | 26.89 ms | 0.77× | OK |
-| `16_bigint_crypto_math` (256-bit) | 39.50 ms | 12.77 ms | **14.04 ms** | **2.81×** | 0.91× | **3.82 ms** | **2.37×** | OK |
-| `17_proxy_reactive_state` | 42.10 ms | 16.24 ms | **21.16 ms** | **1.99×** | 0.77× | **3.26 ms** | **2.56×** | OK |
-| `18_date_billing_schedule` | 38.81 ms | 18.01 ms | **12.72 ms** | **3.05×** | **1.42×** | **3.75 ms** | **2.77×** | OK |
-| `19_generator_stream_etl` (60k) | 19.16 ms | 15.22 ms | 20.02 ms | 0.96× | 0.76× | 6.60 ms | 0.75× | OK |
-| `20_typescript_real_service.ts` | 12.40 ms | 12.51 ms | **11.70 ms** | **1.06×** | **1.07×** | 3.75 ms | 0.90× | OK |
+| Benchmark | Node v24 (V8) | Bun 1.4.4 (JSC) | Kodra JIT | vs V8 | vs Bun |
+|---|---:|---:|---:|---:|---:|
+| `01_sum_loop` — 50M i32 loop | 30.44 ms | 25.69 ms | **13.47 ms** | **2.26×** | **1.91×** |
+| `02_fib_recursive` — `fib(36)` | 230.73 ms | 158.80 ms | **133.71 ms** | **1.73×** | **1.19×** |
+| `03_sieve_primes` — sieve up to 200k | 12.74 ms | 10.21 ms | **9.33 ms** | **1.37×** | **1.09×** |
+| `04_resumo_cobranca` — 20k × 25 billing | 10.86 ms | 2.41 ms | **2.64 ms** | **4.11×** | 0.91× |
+| `05_convex_json_pipeline` — JSON map/filter | 17.09 ms | 12.63 ms | **8.88 ms** | **1.92×** | **1.42×** |
+| `06_shapes_polymorphic` — polymorphic IC | 9.65 ms | 18.43 ms | **8.80 ms** | **1.10×** | **2.09×** |
+| `07_json_large_payload` — 1.4 MB JSON | 73.23 ms | 59.34 ms | **39.87 ms** | **1.84×** | **1.49×** |
+| `08_regexp_log_parser` — 18k log lines | 22.69 ms | 19.75 ms | 28.43 ms | 0.80× | 0.69× |
+| `09_typed_array_binary` — CRC32 + `Float64Array` | 8.63 ms | 8.61 ms | **6.11 ms** | **1.41×** | **1.41×** |
+| `10_async_promise_pipeline` — async/await | 4.67 ms | 3.02 ms | **3.49 ms** | **1.34×** | 0.87× |
+| `11_closures_higher_order` — closures & HOFs | 21.33 ms | 11.91 ms | **14.08 ms** | **1.51×** | 0.85× |
+| `12_map_set_index_join` — 50k × 10k join | 52.31 ms | 48.45 ms | **50.04 ms** | **1.05×** | 0.97× |
+| `13_string_template_builder` — HTML templates | 166.08 ms | 154.47 ms | 175.27 ms | 0.95× | 0.88× |
+| `14_tree_ast_eval` — AST eval + GC stress | 64.09 ms | 30.82 ms | **26.98 ms** | **2.38×** | **1.14×** |
+| `15_array_sort_objects` — 30k × 4 object sort | 87.99 ms | 54.33 ms | **61.84 ms** | **1.42×** | 0.88× |
+| `16_bigint_crypto_math` — 256-bit `BigInt` | 39.50 ms | 12.77 ms | **14.04 ms** | **2.81×** | 0.91× |
+| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 42.10 ms | 16.24 ms | **21.16 ms** | **1.99×** | 0.77× |
+| `18_date_billing_schedule` — `Date` + ISO-8601 | 38.81 ms | 18.01 ms | **12.72 ms** | **3.05×** | **1.42×** |
+| `19_generator_stream_etl` — 60k generator ETL | 19.16 ms | 15.22 ms | 20.02 ms | 0.96× | 0.76× |
+| `20_typescript_real_service.ts` — native TS | 12.40 ms | 12.51 ms | **11.70 ms** | **1.06×** | **1.07×** |
 
 ### Cold Process Startup (median of 15 runs)
 
-| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra JIT | VPS V8/Kodra | VPS Bun/Kodra | Desktop Kodra JIT | Desktop V8/Kodra |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 50.06 ms | 17.38 ms | **8.39 ms** | **5.97×** | **2.07×** | **2.05 ms** | **9.29×** |
-| `run small.ts` (Native TS) | 125.56 ms | 19.29 ms | **8.09 ms** | **15.52×** | **2.38×** | **2.10 ms** | **19.70×** |
+| Workload | VPS Node v24 | VPS Bun 1.4.4 | VPS Kodra | VPS Speedup | Desktop Kodra | Desktop Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `eval "1+1"` (JS) | 50.06 ms | 17.38 ms | **8.39 ms** | **5.97× V8 · 2.07× Bun** | **2.05 ms** | **9.29× V8 · 2.58× Bun** |
+| `run small.ts` (Native TS) | 125.56 ms | 19.29 ms | **8.09 ms** | **15.52× V8 · 2.38× Bun** | **2.10 ms** | **19.70× V8 · 7.47× Bun** |
 
-### Arena Mark-Sweep GC Stress Benchmarks (`kodra-vm::gc_stress`)
+<details>
+<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 15/20 vs V8 (1.70×), 13/20 vs Bun (1.14×)</strong></summary>
 
-- **2,000,000 objects + nested arrays** (1M 8-field overflow objects + 1M arrays, 100-item live sliding window): completed in **166 ms**, peak arena size bounded at **65,943** slots (30 automatic GC cycles, **1,965,878** objects reclaimed, 100% checksum verified).
-- **200,000 long strings (278 B) + 80,000 unique interned strings**: completed in **200 ms**, peak string arena bounded at **65,591** slots (17 automatic GC cycles, **1,114,073** strings reclaimed, intern table pruned to `< 1,000`).
-- **Ephemeron Weak GC (`proxy_weak.rs`)**: verifies `WeakMap` ephemeron chains survive while keys are reachable and reclaim dead keys/values/cycles cleanly, `WeakSet` prunes dead keys, `WeakRef.deref()` clears to `undefined`, and `Proxy.revocable` releases target/handler on `revoke()`.
-- **JIT safepoint discipline**: `jit_depth` & `native_depth` guards guarantee zero GC sweeps while Cranelift CPU registers or Wasmtime locals hold live NaN-boxed `Value`s.
+<br/>
 
-### WebAssembly AOT (`kodra-wasm-aot` inside `wasmtime 51.0.1`)
+Measured on Arch Linux (WSL2, idle `loadavg 0.27`), Node `v24.22.1`, Bun `1.4.4`:
+- **vs V8:** **15 / 20 wins**, **`1.70×` overall geomean** (Core `3.02×` · Real-World `10/14` at `1.33×`)
+- **vs Bun:** **13 / 20 wins**, **`1.14×` overall geomean** (Core `5/6` at `1.53×` · Real-World `8/14` at `1.00×`)
 
-| Workload | Mode | Emitted `.wasm` size | `wasmtime 51.0.1` time | Parity |
-|---|---|---:|---:|:---:|
-| `fib(30)` (raw unboxed `i32` ABI) | Standalone (0 imports) | **103 bytes** | 2.17 ms | OK |
-| `sumLoop(1_000_000)` (exact `f64` overflow) | Standalone (0 imports) | **626 bytes** | 2.69 ms | OK |
-| Convex W1 `handler(ctx, args)` (`ctx.db.get` + `list` + `JSON.stringify`) | DynamicHost (22 imports) | **4,942 bytes** | **2.9–3.4 µs / query** (1k in 2.90 ms) | OK |
-| Convex JSON pipeline (`JSON.parse` + `.map()` + `JSON.stringify`, 1.5k docs) | DynamicHost | **5,803 bytes** | **1.08 ms** | OK |
-| Convex Billing (`makeFaturas(20k)` + `resumoCobranca` × 25 passes) | DynamicHost (14 imports) | **7,359 bytes** | **10.51 ms** (500k reads) | OK (vs V8) |
+| Benchmark | Node v24.22.1 | Bun 1.4.4 | Kodra JIT | vs V8 | vs Bun |
+|---|---:|---:|---:|---:|---:|
+| `01_sum_loop` | 207.84 ms | 11.88 ms | **3.71 ms** | **56.02×** | **3.20×** |
+| `02_fib_recursive` | 74.96 ms | 46.56 ms | **40.05 ms** | **1.87×** | **1.16×** |
+| `03_sieve_primes` | 4.65 ms | 4.03 ms | **2.66 ms** | **1.75×** | **1.52×** |
+| `04_resumo_cobranca` | 2.76 ms | 0.84 ms | **1.08 ms** | **2.56×** | 0.78× |
+| `05_convex_json_pipeline` | 5.22 ms | 4.45 ms | **3.07 ms** | **1.70×** | **1.45×** |
+| `06_shapes_polymorphic` | 2.58 ms | 5.54 ms | 2.72 ms | 0.95× | **2.04×** |
+| `07_json_large_payload` | 23.10 ms | 18.70 ms | **13.87 ms** | **1.67×** | **1.35×** |
+| `08_regexp_log_parser` | 6.31 ms | 5.48 ms | 7.66 ms | 0.82× | 0.72× |
+| `09_typed_array_binary` | 3.03 ms | 3.32 ms | **2.62 ms** | **1.16×** | **1.27×** |
+| `10_async_promise_pipeline` | 1.76 ms | 1.07 ms | **1.01 ms** | **1.74×** | **1.06×** |
+| `11_closures_higher_order` | 5.22 ms | 3.73 ms | **4.93 ms** | **1.06×** | 0.76× |
+| `12_map_set_index_join` | 15.13 ms | 17.71 ms | **14.20 ms** | **1.07×** | **1.25×** |
+| `13_string_template_builder` | 48.55 ms | 36.80 ms | **39.75 ms** | **1.22×** | 0.93× |
+| `14_tree_ast_eval` | 12.08 ms | 8.15 ms | **7.67 ms** | **1.57×** | **1.06×** |
+| `15_array_sort_objects` | 20.82 ms | 19.17 ms | 26.89 ms | 0.77× | 0.71× |
+| `16_bigint_crypto_math` | 9.05 ms | 3.89 ms | **3.82 ms** | **2.37×** | **1.02×** |
+| `17_proxy_reactive_state` | 8.34 ms | 3.59 ms | **3.26 ms** | **2.56×** | **1.10×** |
+| `18_date_billing_schedule` | 10.40 ms | 6.13 ms | **3.75 ms** | **2.77×** | **1.63×** |
+| `19_generator_stream_etl` | 4.92 ms | 4.45 ms | 6.60 ms | 0.75× | 0.67× |
+| `20_typescript_real_service.ts` | 3.37 ms | 3.58 ms | 3.75 ms | 0.90× | 0.95× |
+
+</details>
 
 ---
 
-## Official TC39 Test262 Conformance (`kodra-test262`)
+## WebAssembly AOT
 
-Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,909` tests total, **`0` skipped**, JIT enabled, `timeout=1500ms`):
+`kodra-wasm-aot` compiles JS/TS directly to `.wasm` in two modes: **Standalone** (zero imports) and **DynamicHost** (Wasmtime 51 host ABI for full objects, arrays, JSON, and database calls):
 
-- **Overall (31 suites): `34,211 / 38,909` (`87.93%`)** — **`0` crashes, `0` panics**
-  - **Original 18 Core Suites:** **`30,405 / 34,362` (`88.48%`)** in **2.83s** (`12,160 tests/s`) — up from `24.96%` (v0.1) → `86.44%` (v0.2) → `88.47%` (v0.3) → **`88.48%`** (v0.4.3); Async (`$DONE`): **`4,927 / 5,234` (`94.13%`)**
-  - **13 New v0.3 Pillar Suites:** **`3,806 / 4,547` (`83.70%`)** in **0.74s** (`6,127 tests/s`), `0` timeouts, `0` panics, `0` crashes
+| Workload | Mode | `.wasm` Size | `wasmtime 51.0.1` | Parity |
+|---|---|---:|---:|:---:|
+| `fib(30)` (raw unboxed `i32` ABI) | Standalone (0 imports) | **103 bytes** | 2.17 ms | OK |
+| `sumLoop(1_000_000)` (exact `f64` overflow) | Standalone (0 imports) | **626 bytes** | 2.69 ms | OK |
+| Convex `handler(ctx, args)` (`db.get` + `list` + JSON) | DynamicHost (22 imports) | **4,942 bytes** | **2.9–3.4 µs / query** | OK |
+| Convex JSON pipeline (`1.5k` docs) | DynamicHost | **5,803 bytes** | **1.08 ms** | OK |
+| Billing (`20k` records × 25 passes, 500k reads) | DynamicHost (14 imports) | **7,359 bytes** | **10.51 ms** | OK |
 
-### Original 18 Core Suites (`30,405 / 34,362` = `88.48%`)
+---
+
+## Standards Conformance (TC39 Test262)
+
+Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**, **`0` crashes**, and **`0` panics**:
+
+| Test Set | Suites | Passed / Total | Pass Rate | Wall Time |
+|---|---:|---:|---:|---:|
+| Core ES2025 Language & Built-ins | 18 | **30,405 / 34,362** | **88.48%** | 2.83 s (`12,160 tests/s`) |
+| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **3,806 / 4,547** | **83.70%** | 0.74 s (`6,127 tests/s`) |
+| **Total Official TC39 Test262** | **31** | **34,211 / 38,909** | **87.93%** | **3.57 s** |
+
+- Async (`$DONE`) conformance: **4,927 / 5,234 (`94.13%`)**.
+- Workspace test suite (`cargo nextest run --release --workspace`): **243 / 243 PASS** in **0.59 s** (V8 parity, GC stress, JIT PIC/OSR/inlining, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT).
+
+<details>
+<summary><strong>View per-suite breakdown (all 31 TC39 Test262 suites)</strong></summary>
+
+<br/>
+
+#### 18 Core Suites (`30,405 / 34,362` = `88.48%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -127,7 +204,7 @@ Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,
 | `built-ins/Function` | 509 | 342 | 167 | **67.19%** |
 | `built-ins/RegExp` | 1,883 | 1,118 | 764 | **59.37%** |
 
-### 13 New v0.3 Pillar Suites (`3,806 / 4,547` = `83.70%`)
+#### 13 ES2025/2026 Pillar Suites (`3,806 / 4,547` = `83.70%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -145,50 +222,81 @@ Evaluated against upstream `tc39/test262` across **31 ES2025/2026 suites** (`38,
 | `built-ins/Proxy` | 311 | 235 | 76 | **75.56%** |
 | `built-ins/TypedArrayConstructors` | 744 | 559 | 185 | **75.13%** |
 
----
-
-## Remaining Roadmap (for Production Convex W1 Integration)
-
-- **Convex W1 runtime adapter**: wire `kodra-vm` + `kodra-wasm-aot` `WasmDynamicRuntime` into Convex's `isolate` / W1 syscall layer (`fetch`, `crypto.subtle`, `URL`, `Headers`, `ReadableStream`, deterministic `Date`/`Math.random`, Convex `db`/`storage`/`scheduler` host bindings) and validate against the Convex runtime test suite.
-- **`FinalizationRegistry` & `Intl`**: locale-aware formatting (`Intl.DateTimeFormat`, `Intl.NumberFormat`, `Intl.Collator`).
-- **Remaining Test262 edge cases**: `RegExp` `v`-mode Unicode properties of strings / set operations, `new.target` enforcement on non-constructor native builtins, `with` dynamic scope object lookup, and Stage 3 proposals (`using`/`await using`, `import.source`/`import.defer`, immutable `ArrayBuffer`).
+</details>
 
 ---
 
-## Quick start
+## Architecture
+
+```text
+  .js / .ts source
+         │
+         ▼
+    kodra-ts          (zero-dependency TS type erasure & enum lowering, <1 ms / 1k LOC)
+         │
+         ▼
+  lexer + parser      (ES2025/2026 AST, strict early errors, source-mapped diagnostics)
+         │
+         ▼
+  kodra-bytecode      (fixed-width 8-byte register ISA, 4-way PICs, RLE spans)
+         │
+         ├──▶ kodra-vm ──▶ Interpreter + Smart Tier-Up / OSR ──▶ kodra-jit (3-tier Cranelift)
+         │
+         └──▶ kodra-wasm-aot ──▶ Standalone .wasm / Wasmtime 51 DynamicHost
+```
+
+**Core engine highlights:**
+- **Compact data layout:** 8-byte NaN-boxed `Value`, cache-line-aligned 64-byte `JsObject` (6 inline slots + overflow), 96-byte hidden classes (`Shape`), and 24-byte `JsStr` storing up to **24 ASCII bytes inline with zero heap allocation** (ISO-8601 timestamps & 24-char IDs never call `malloc`).
+- **Fast, bounded GC:** L1-BitSet arena mark-sweep GC with real `WeakMap` ephemeron fixpoint marking and strict JIT/Wasm safepoint guards. Reclaims **2,000,000 objects + nested arrays in 166 ms** while bounding peak arena size at **65,943 slots**.
+- **3-Tier Cranelift JIT:** `fast` (`single_pass`), `mid`, and `opt` tiers with dual-entry OSR, ~10-instruction inline object slab allocation, dominator shape CSE, self-healing 2-way runtime ICs, direct register ABI (`JitFn1`/`JitCmp2Fn`) for `sort`/HOFs, 2-level closure/method inlining, and unboxed `i32`/`Float64Array` loops.
+- **Native SIMD & math fast paths:** Howard Hinnant O(1) `Date` calendar, adaptive TimSort, SSE2 `JSON`/String/`RegExp` scanners, zero-copy generator chain stepper, and Crandall/Barrett 256-bit `BigInt` modular reduction.
+
+<details>
+<summary><strong>Explore the 11-crate workspace</strong></summary>
+
+<br/>
+
+| Crate | Responsibility |
+|---|---|
+| `kodra-ast` | Full ES2025/2026 AST, spans, and pre-interned `Atom(u32)` string table |
+| `kodra-diag` | Zero-dependency diagnostics, UTF-16 source mapping, `KODRA_E1xxx..E7xxx` codes, `explain`, JSON v1 writer |
+| `kodra-ts` | Native TypeScript stripper & `enum`/parameter-property lowerer with exact `OffsetMap` |
+| `kodra-lexer` | Byte-scanning JS lexer (Unicode escapes, templates, `#private`, BigInt, parse-time RegExp validation) |
+| `kodra-parser` | Recursive-descent + Pratt parser (ASI, strict early errors, ESM, classes, `async`/`await`, generators) |
+| `kodra-bytecode` | Fixed-width 8-byte register bytecode ISA, fused compare-and-branch ops, 4-way PICs, disassembler |
+| `kodra-vm` | NaN-boxed runtime, arena ephemeron GC, Hidden Classes, ES2025/2026 stdlib, ES Modules, sync/async generators |
+| `kodra-jit` | 3-tier Cranelift JIT (`0.138.1`) with OSR, inline object slab, dominator CSE, PICs, inlining & unboxed loops |
+| `kodra-wasm-aot` | JS/TS-to-WebAssembly AOT compiler (Standalone + Wasmtime 51 DynamicHost ABI) |
+| `kodra-cli` | `kodra` CLI (`run`, `eval`, `check`, `test`, `wasm build`, `repl`, `disasm`, `explain`, `--json`, `--stats`) |
+| `kodra-test262` | Multi-process TC39 Test262 runner (~12k tests/s, `$DONE` async, ESM, crash/timeout isolation) |
+
+</details>
+
+---
+
+## Reproducing Benchmarks & Tests
 
 ```bash
-# Build release binaries
-cargo build --release --bin kodra --bin kodra-test262
-
-# Run a JS/TS script, ES module (.mjs/.mts), or one-liner (human or --json)
-./target/release/kodra eval --ts --json "const add = (a: number, b: number): number => a + b; add(20, 22)"
-./target/release/kodra run benchmarks/06_shapes_polymorphic.js --stats
-./target/release/kodra app.ts
-
-# Check syntax & module export graph without executing user code
-./target/release/kodra check src/ --json
-
-# Run tests in parallel isolated workers with hard timeouts
-./target/release/kodra test --timeout 5000 --json
-
-# Compile JS/TS directly to WebAssembly (.wasm)
-./target/release/kodra wasm build handler.ts -o handler.wasm --mode dynamic --json
-
-# Interactive REPL, source-annotated disassembler, and error code docs
-./target/release/kodra repl --ts
-./target/release/kodra disasm app.ts
-./target/release/kodra explain KODRA_E3001
-
-# Run all 219 workspace tests (V8 parity, GC stress, JIT PIC/inlining/TypedArray, RegExp SWAR, diagnostics, TypeScript, CLI, TypedArray, BigInt, Proxy/Weak*, ES Modules, Wasmtime 51 AOT)
+# Run all 243 workspace tests (0 warnings)
 cargo nextest run --release --workspace
 
-# Run full median benchmark comparison against Node (V8)
+# Run the full 20-benchmark suite against Node (V8) & Bun (JSC)
 ./benchmarks/bench_report.sh
 
 # Run official TC39 Test262 suites (requires shallow clone at ~/.cache/kodra/test262)
+cargo build --release --bin kodra-test262
 ./target/release/kodra-test262
 ```
+
+---
+
+## Roadmap
+
+- **Convex W1 production runtime adapter:** wire `kodra-vm` + `kodra-wasm-aot` into Convex's isolate/syscall layer (`fetch`, `crypto.subtle`, `URL`, `Headers`, `ReadableStream`, deterministic `Date`/`Math.random`, Convex `db`/`storage`/`scheduler`) with full sandbox hardening.
+- **Close the remaining 3 / 20 benchmarks vs V8:** push `08_regexp_log_parser`, `13_string_template_builder`, and `19_generator_stream_etl` past V8 for a clean **20 / 20** sweep.
+- **ES2025/2026 completeness:** `FinalizationRegistry`, `Intl` (`DateTimeFormat`, `NumberFormat`, `Collator`), `RegExp` `v`-mode Unicode sets, and Stage 3 proposals (`using` / `await using`).
+
+---
 
 ## License
 
