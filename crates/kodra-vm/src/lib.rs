@@ -32,6 +32,6 @@ pub use value::{
 };
 pub use kodra_diag::Phase;
 pub use vm::{
-    jit_helpers, CallFrame, EvalSource, JitBackend, JitCompileOutcome, JitFn, RuntimeError, Vm,
-    FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE, PC_UNKNOWN,
+    jit_helpers, CallFrame, EvalSource, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1,
+    JitOsrFn, RuntimeError, Vm, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE, PC_UNKNOWN,
 };

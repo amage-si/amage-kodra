@@ -3,8 +3,8 @@ use crate::gc::INITIAL_GC_THRESHOLD;
 use crate::heap::{
     map_key_hash, ArrayHeader, ClosureHeader, ErrorData, GeneratorData, GeneratorState, Heap,
     IterKind, JsObject, NativeFnPtr, ObjKind, PromiseData, PromiseState, RawStackFrame,
-    UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
-    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN, NO_EXTRA,
+    UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
+    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN, NO_EXTRA, NO_OVERFLOW,
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value, JIT_EXCEPTION_BITS};
@@ -22,6 +22,18 @@ use std::time::Instant;
 ///
 /// Arguments: `(vm_ptr, this_bits, args_ptr, argc) -> result_bits` (or `JIT_EXCEPTION_BITS`).
 pub type JitFn = extern "C" fn(*mut Vm, u64, *const u64, u32) -> u64;
+
+/// Direct 1-argument register-passed JIT entry for hot callbacks (`map`, `filter`, closures):
+/// `(vm_ptr, arg0_bits) -> result_bits` (or `JIT_EXCEPTION_BITS`).
+pub type JitFn1 = extern "C" fn(*mut Vm, u64) -> u64;
+
+/// Direct 2-argument register-passed JIT entry for comparators & reducers (`sort`, `reduce`):
+/// `(vm_ptr, arg0_bits, arg1_bits) -> result_bits` (or `JIT_EXCEPTION_BITS`).
+pub type JitCmp2Fn = extern "C" fn(*mut Vm, u64, u64) -> u64;
+
+/// OSR (On-Stack Replacement) entry for transferring a hot loop from interpreter to JIT mid-call:
+/// `(vm_ptr, regs_ptr, entry_pc) -> result_bits` (or `JIT_BAILOUT_BITS` / `JIT_EXCEPTION_BITS`).
+pub type JitOsrFn = extern "C" fn(*mut Vm, *mut u64, u32) -> u64;
 
 /// Detailed result returned by a JIT compiler backend for observability (`VmStats` / `--trace-jit`).
 #[derive(Debug, Clone)]
@@ -43,6 +55,17 @@ pub trait JitBackend {
             },
             None => JitCompileOutcome::Ineligible("ineligible"),
         }
+    }
+
+    /// Optional register-passed direct entries emitted alongside the last `compile_chunk_detailed`:
+    /// `(1-arg callback, 2-arg comparator/reducer)`.
+    fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
+        (None, None)
+    }
+
+    /// Optional OSR entry for jumping from interpreter loop backedge `osr_pc` directly into native code.
+    fn compile_chunk_osr(&mut self, _vm: &Vm, _chunk_idx: usize, _osr_pc: usize) -> Option<JitOsrFn> {
+        None
     }
 }
 
@@ -325,6 +348,14 @@ pub struct Vm {
     pub(crate) reflect_slot_cache: [(u32, u32, u32, u16); 16],
     pub(crate) proxy_handler_cache: [(u32, u16, u16, bool, u64); 4],
     pub(crate) proxy_handler_cache_next: u8,
+
+    // Wave 3 shared JIT ABI contracts (strictly after pinned offsets 0..=72)
+    pub jit_fn1_entries: Vec<Option<JitFn1>>,
+    pub jit_cmp2_entries: Vec<Option<JitCmp2Fn>>,
+    pub jit_osr_entries: Vec<Option<(usize, JitOsrFn)>>,
+    pub jit_free_buf_ptr: *mut u32,
+    pub jit_free_buf_len: u32,
+    pub(crate) jit_free_buf: Box<[u32; 256]>,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -568,7 +599,14 @@ impl Vm {
             reflect_slot_cache: [(u32::MAX, u32::MAX, u32::MAX, 0); 16],
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
             proxy_handler_cache_next: 0,
+            jit_fn1_entries: Vec::new(),
+            jit_cmp2_entries: Vec::new(),
+            jit_osr_entries: Vec::new(),
+            jit_free_buf_ptr: std::ptr::null_mut(),
+            jit_free_buf_len: 0,
+            jit_free_buf: Box::new([0u32; 256]),
         };
+        vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
         if vm.heap.array_proto != INVALID_OBJ {
             let push_atom = vm.interner.intern("push");
@@ -1012,6 +1050,48 @@ impl Vm {
         if v != Value::EMPTY { Some(v) } else { None }
     }
 
+    /// Refill the pre-allocated 256-object JIT free-ID slab (recycling `heap.free_objects` first,
+    /// then extending `heap.objects` with `FLAG_GC_FREE` stubs so `heap.objects.len()` stays 100%
+    /// sound and GC-safe at all times). Returns the new `jit_free_buf_len`.
+    #[cold]
+    #[inline(never)]
+    pub fn refill_jit_obj_slab(&mut self) -> u32 {
+        let mut count = 0usize;
+        let buf = &mut *self.jit_free_buf;
+        while count < 256 {
+            if let Some(id) = self.heap.free_objects.pop() {
+                buf[count] = id;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count < 256 {
+            let need = 256 - count;
+            let base = self.heap.objects.len();
+            self.heap.objects.reserve(need);
+            let free_stub = JsObject {
+                shape: 0,
+                kind: ObjKind::Plain,
+                flags: FLAG_GC_FREE,
+                slot_len: 0,
+                extra: NO_EXTRA,
+                overflow: NO_OVERFLOW,
+                inline_slots: [Value::UNDEFINED; INLINE_SLOTS],
+            };
+            for i in 0..need {
+                self.heap.objects.push(free_stub);
+                buf[count + i] = (base + i) as u32;
+            }
+            count = 256;
+        }
+        self.heap.alloc_since_gc += count;
+        self.jit_free_buf_ptr = self.jit_free_buf.as_mut_ptr();
+        self.jit_free_buf_len = count as u32;
+        self.sync_jit_ptrs();
+        count as u32
+    }
+
     #[inline(always)]
     pub fn sync_jit_ptrs(&mut self) {
         self.objects_ptr = self.heap.objects.as_ptr();
@@ -1297,6 +1377,9 @@ impl Vm {
         }
         self.program.chunks.extend(chunks);
         self.jit_entries.resize(self.program.chunks.len(), None);
+        self.jit_fn1_entries.resize(self.program.chunks.len(), None);
+        self.jit_cmp2_entries.resize(self.program.chunks.len(), None);
+        self.jit_osr_entries.resize(self.program.chunks.len(), None);
         self.jit_attempted.resize(self.program.chunks.len(), false);
         self.const_cache.resize(self.program.chunks.len(), Vec::new());
         self.mul_mod_fuse.resize(self.program.chunks.len(), None);
@@ -3295,6 +3378,7 @@ impl Vm {
         self.jit_stats.compile_attempts += 1;
         let t0 = Instant::now();
         let outcome = backend.compile_chunk_detailed(self, chunk_idx);
+        let (fast1, cmp2) = backend.take_last_fast_entries();
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
@@ -3316,6 +3400,12 @@ impl Vm {
                     self.record_jit_trace(ev);
                 }
                 self.jit_entries[chunk_idx] = Some(jit_fn);
+                if chunk_idx < self.jit_fn1_entries.len() {
+                    self.jit_fn1_entries[chunk_idx] = fast1;
+                }
+                if chunk_idx < self.jit_cmp2_entries.len() {
+                    self.jit_cmp2_entries[chunk_idx] = cmp2;
+                }
                 Some(jit_fn)
             }
             JitCompileOutcome::Ineligible(reason) => {
@@ -9653,6 +9743,11 @@ pub mod jit_helpers {
         vm.to_i32(Value::from_bits(a))
     }
 
+    pub extern "C" fn jit_refill_obj_slab(vm: *mut Vm) -> u32 {
+        let vm = unsafe { &mut *vm };
+        vm.refill_jit_obj_slab()
+    }
+
     pub extern "C" fn jit_to_f64(vm: *mut Vm, a: u64) -> f64 {
         let vm = unsafe { &*vm };
         vm.to_number(Value::from_bits(a))
@@ -10851,6 +10946,9 @@ mod vm_core_tests {
         let cidx = vm.program.chunks.len() as u32;
         vm.program.chunks.push(chunk);
         vm.jit_entries.push(None);
+        vm.jit_fn1_entries.push(None);
+        vm.jit_cmp2_entries.push(None);
+        vm.jit_osr_entries.push(None);
         vm.jit_attempted.push(false);
         let fn_oid = vm.heap.alloc_closure(cidx, Vec::new());
         let fn_atom = vm.interner.intern("argFn");

@@ -11037,6 +11037,22 @@ impl JitBackend for LazyCraneliftJit {
             Err(e) => JitCompileOutcome::Failed(e),
         }
     }
+
+    fn take_last_fast_entries(&mut self) -> (Option<kodra_vm::JitFn1>, Option<kodra_vm::JitCmp2Fn>) {
+        match self.inner.as_mut() {
+            Some(jit) => jit.take_last_fast_entries(),
+            None => (None, None),
+        }
+    }
+
+    fn compile_chunk_osr(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+        osr_pc: usize,
+    ) -> Option<kodra_vm::JitOsrFn> {
+        self.ensure_init().ok()?.compile_chunk_osr(vm, chunk_idx, osr_pc)
+    }
 }
 
 impl JitBackend for CraneliftJit {

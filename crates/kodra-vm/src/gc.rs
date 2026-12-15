@@ -528,6 +528,12 @@ impl Vm {
         if !self.can_collect_garbage() {
             return GcStats::default();
         }
+        // Return any unused pre-allocated JIT slab IDs back to `heap.free_objects` before marking/sweeping.
+        if self.jit_free_buf_len > 0 {
+            let n = self.jit_free_buf_len as usize;
+            self.heap.free_objects.extend_from_slice(&self.jit_free_buf[..n]);
+            self.jit_free_buf_len = 0;
+        }
         let gc_started = std::time::Instant::now();
 
         let mut ms = std::mem::take(&mut self.heap.gc_scratch);
