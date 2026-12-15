@@ -1,8 +1,12 @@
-use crate::heap::{Heap, ObjKind, INLINE_SLOTS};
+use crate::heap::{Heap, ObjKind, FLAG_HAS_OWN_META, INLINE_SLOTS};
 use crate::shape::ShapeId;
 use crate::value::Value;
 use kodra_ast::{Atom, Interner};
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
+
+/// Bit 6 of `JsObject.flags`: object is a JS Iterator (must match `builtins::FLAG_IS_ITERATOR`).
+const FLAG_IS_ITERATOR: u8 = 1 << 6;
 
 const INVALID_ATOM: Atom = Atom(u32::MAX);
 const INVALID_STR: u32 = u32::MAX;
@@ -10,9 +14,10 @@ const KEY_CACHE_SIZE: usize = 64;
 const SHORT4_CACHE_SIZE: usize = 32;
 const STR_CACHE_SMALL: usize = 64;
 const STR_CACHE_MEDIUM: usize = 256;
-const STR_CACHE_LARGE: usize = 4096;
+const JSON_STR_L1_MASK: usize = 4095; // 4096 4-way buckets = 16384 canonical short-string entries (128 KB)
 const TEMPLATE_MAX_PROPS: usize = 16;
 const TEMPLATE_MAX_DEPTH: usize = 4;
+const ARR_INLINE_CAP: usize = 16;
 const ARR_HINT_MAX_DEPTH: usize = 8;
 const MAX_PARSE_DEPTH: usize = 512;
 const MAX_STRINGIFY_DEPTH: usize = 256;
@@ -54,41 +59,106 @@ fn swar_special_mask(w: u64) -> u64 {
 
 /// Find the index of the first byte in `bytes` that is `< 0x20`, `b'"'`, or `b'\\'`,
 /// or `bytes.len()` if the entire slice is clean.
-/// Checks the first 8 bytes immediately (fast path for short keys/values) before 32-byte unrolled SWAR.
+/// Uses SSE2 16B/32B SIMD on x86_64 (`_mm_subs_epu8` + `_mm_cmpeq_epi8`) with 8B SWAR fallback.
 #[inline(always)]
 fn find_first_special(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let mut i = 0usize;
-    if len >= 8 {
-        let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let m0 = swar_special_mask(w0);
-        if m0 != 0 {
-            return (m0.trailing_zeros() >> 3) as usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is baseline on every x86_64 CPU.
+            // `_mm_subs_epu8(v, 0x1F) == 0` iff unsigned byte `v <= 0x1F` (`v < 0x20`),
+            // completely exact across all 256 byte values including UTF-8 `0x80..=0xFF`!
+            unsafe {
+                let ptr = bytes.as_ptr();
+                let v1f = _mm_set1_epi8(0x1F);
+                let vzero = _mm_setzero_si128();
+                let vq = _mm_set1_epi8(b'"' as i8);
+                let vb = _mm_set1_epi8(b'\\' as i8);
+
+                // First 16B immediate check: handles short/medium JSON keys & values in 1 load!
+                let c0 = _mm_loadu_si128(ptr as *const __m128i);
+                let sp0 = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(c0, vq), _mm_cmpeq_epi8(c0, vb)),
+                    _mm_cmpeq_epi8(_mm_subs_epu8(c0, v1f), vzero),
+                );
+                let m0 = _mm_movemask_epi8(sp0) as u32;
+                if m0 != 0 {
+                    return m0.trailing_zeros() as usize;
+                }
+                i = 16;
+
+                while i + 32 <= len {
+                    let c1 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let sp1 = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c1, vq), _mm_cmpeq_epi8(c1, vb)),
+                        _mm_cmpeq_epi8(_mm_subs_epu8(c1, v1f), vzero),
+                    );
+                    let m1 = _mm_movemask_epi8(sp1) as u32;
+                    if m1 != 0 {
+                        return i + m1.trailing_zeros() as usize;
+                    }
+                    let c2 = _mm_loadu_si128(ptr.add(i + 16) as *const __m128i);
+                    let sp2 = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c2, vq), _mm_cmpeq_epi8(c2, vb)),
+                        _mm_cmpeq_epi8(_mm_subs_epu8(c2, v1f), vzero),
+                    );
+                    let m2 = _mm_movemask_epi8(sp2) as u32;
+                    if m2 != 0 {
+                        return i + 16 + m2.trailing_zeros() as usize;
+                    }
+                    i += 32;
+                }
+                if i + 16 <= len {
+                    let c = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let sp = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c, vq), _mm_cmpeq_epi8(c, vb)),
+                        _mm_cmpeq_epi8(_mm_subs_epu8(c, v1f), vzero),
+                    );
+                    let m = _mm_movemask_epi8(sp) as u32;
+                    if m != 0 {
+                        return i + m.trailing_zeros() as usize;
+                    }
+                    i += 16;
+                }
+            }
         }
-        i = 8;
     }
-    while i + 32 <= len {
-        let w0 = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let m0 = swar_special_mask(w0);
-        if m0 != 0 {
-            return i + (m0.trailing_zeros() >> 3) as usize;
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if len >= 8 {
+            let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let m0 = swar_special_mask(w0);
+            if m0 != 0 {
+                return (m0.trailing_zeros() >> 3) as usize;
+            }
+            i = 8;
         }
-        let w1 = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
-        let m1 = swar_special_mask(w1);
-        if m1 != 0 {
-            return i + 8 + (m1.trailing_zeros() >> 3) as usize;
+        while i + 32 <= len {
+            let w0 = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            let m0 = swar_special_mask(w0);
+            if m0 != 0 {
+                return i + (m0.trailing_zeros() >> 3) as usize;
+            }
+            let w1 = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+            let m1 = swar_special_mask(w1);
+            if m1 != 0 {
+                return i + 8 + (m1.trailing_zeros() >> 3) as usize;
+            }
+            let w2 = u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap());
+            let m2 = swar_special_mask(w2);
+            if m2 != 0 {
+                return i + 16 + (m2.trailing_zeros() >> 3) as usize;
+            }
+            let w3 = u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap());
+            let m3 = swar_special_mask(w3);
+            if m3 != 0 {
+                return i + 24 + (m3.trailing_zeros() >> 3) as usize;
+            }
+            i += 32;
         }
-        let w2 = u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap());
-        let m2 = swar_special_mask(w2);
-        if m2 != 0 {
-            return i + 16 + (m2.trailing_zeros() >> 3) as usize;
-        }
-        let w3 = u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap());
-        let m3 = swar_special_mask(w3);
-        if m3 != 0 {
-            return i + 24 + (m3.trailing_zeros() >> 3) as usize;
-        }
-        i += 32;
     }
     while i + 8 <= len {
         let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
@@ -108,28 +178,81 @@ fn find_first_special(bytes: &[u8]) -> usize {
     len
 }
 
-/// Fast O(1) 64-bit hash for short/medium byte slices.
+/// Branch-light inline byte-slice equality optimized for short JSON `"key":` headers and
+/// `<= 32B` string values without calling `bcmp`/`memcmp`.
+#[inline(always)]
+fn eq_short_bytes(a: &[u8], b: &[u8]) -> bool {
+    let len = b.len();
+    if a.len() != len {
+        return false;
+    }
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    unsafe {
+        if len >= 8 {
+            if len <= 16 {
+                let a0 = (pa as *const u64).read_unaligned();
+                let b0 = (pb as *const u64).read_unaligned();
+                let a1 = (pa.add(len - 8) as *const u64).read_unaligned();
+                let b1 = (pb.add(len - 8) as *const u64).read_unaligned();
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            if len <= 32 {
+                let a0 = (pa as *const u64).read_unaligned();
+                let b0 = (pb as *const u64).read_unaligned();
+                let a1 = (pa.add(8) as *const u64).read_unaligned();
+                let b1 = (pb.add(8) as *const u64).read_unaligned();
+                let a2 = (pa.add(len - 16) as *const u64).read_unaligned();
+                let b2 = (pb.add(len - 16) as *const u64).read_unaligned();
+                let a3 = (pa.add(len - 8) as *const u64).read_unaligned();
+                let b3 = (pb.add(len - 8) as *const u64).read_unaligned();
+                return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
+            }
+            return a == b;
+        }
+        if len >= 4 {
+            let a0 = (pa as *const u32).read_unaligned();
+            let b0 = (pb as *const u32).read_unaligned();
+            let a1 = (pa.add(len - 4) as *const u32).read_unaligned();
+            let b1 = (pb.add(len - 4) as *const u32).read_unaligned();
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if len >= 2 {
+            let a0 = (pa as *const u16).read_unaligned();
+            let b0 = (pb as *const u16).read_unaligned();
+            return a0 == b0 && *pa.add(len - 1) == *pb.add(len - 1);
+        }
+        len == 0 || *pa == *pb
+    }
+}
+
+/// Fast O(1) 64-bit hash for short/medium byte slices (zero panic branches via unaligned loads).
 #[inline(always)]
 fn hash_bytes_u64(b: &[u8]) -> u64 {
     let len = b.len();
+    let ptr = b.as_ptr();
     let mut h = (len as u64).wrapping_mul(0x517cc1b727220a95);
-    if len >= 8 {
-        let first = u64::from_ne_bytes(b[0..8].try_into().unwrap());
-        let last = u64::from_ne_bytes(b[len - 8..len].try_into().unwrap());
-        h = (h ^ first).wrapping_mul(0x517cc1b727220a95);
-        if len > 16 {
-            let mid_start = (len >> 1) - 4;
-            let mid = u64::from_ne_bytes(b[mid_start..mid_start + 8].try_into().unwrap());
-            h = (h ^ mid).wrapping_mul(0x517cc1b727220a95);
+    unsafe {
+        if len >= 8 {
+            let first = (ptr as *const u64).read_unaligned();
+            let last = (ptr.add(len - 8) as *const u64).read_unaligned();
+            h = (h ^ first).wrapping_mul(0x517cc1b727220a95);
+            if len > 16 {
+                let mid_start = (len >> 1) - 4;
+                let mid = (ptr.add(mid_start) as *const u64).read_unaligned();
+                h = (h ^ mid).wrapping_mul(0x517cc1b727220a95);
+            }
+            h ^= last;
+        } else if len >= 4 {
+            let first = (ptr as *const u32).read_unaligned() as u64;
+            let last = (ptr.add(len - 4) as *const u32).read_unaligned() as u64;
+            h ^= first | (last << 32);
+        } else if len > 0 {
+            let v = (*ptr as u64)
+                | ((*ptr.add(len >> 1) as u64) << 8)
+                | ((*ptr.add(len - 1) as u64) << 16);
+            h ^= v;
         }
-        h ^= last;
-    } else if len >= 4 {
-        let first = u32::from_ne_bytes(b[0..4].try_into().unwrap()) as u64;
-        let last = u32::from_ne_bytes(b[len - 4..len].try_into().unwrap()) as u64;
-        h ^= first | (last << 32);
-    } else if len > 0 {
-        let v = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
-        h ^= v;
     }
     (h ^ (h >> 32)).wrapping_mul(0x9e3779b97f4a7c15)
 }
@@ -139,7 +262,8 @@ fn hash_bytes_64(b: &[u8]) -> usize {
     (hash_bytes_u64(b) >> 58) as usize
 }
 
-/// Compact 12-byte string deduplication slot referencing the input buffer directly.
+/// Compact 16-byte string deduplication slot referencing the input buffer directly (for `> 32B`
+/// strings or tiny JSON inputs).
 #[derive(Clone, Copy)]
 struct StrCacheEntry {
     start: u32,
@@ -155,10 +279,35 @@ impl StrCacheEntry {
     };
 }
 
+struct JsonParsePool {
+    /// Cross-call 4-way tagged L1 cache of canonical `5..=32B` interned `str_id`s (128 KB).
+    /// Every hit validates `(id as usize) < heap.strings.len() && eq_short_bytes(strings[id], sb)`
+    /// (`gc.rs` clears swept slots to `""`, so surviving strings stay hot across GC cycles without
+    /// wiping the table!) and resets on `heap_ptr` change or `strings_len` shrink.
+    short_l1: Vec<[u64; 4]>,
+    l1_heap_ptr: usize,
+    l1_last_strings_len: usize,
+    escaped_buf: Vec<u8>,
+}
+
+impl JsonParsePool {
+    const fn new() -> Self {
+        Self {
+            short_l1: Vec::new(),
+            l1_heap_ptr: 0,
+            l1_last_strings_len: 0,
+            escaped_buf: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static JSON_PARSE_POOL: RefCell<JsonParsePool> = const { RefCell::new(JsonParsePool::new()) };
+}
+
 enum StrCache {
     Small([StrCacheEntry; STR_CACHE_SMALL]),
     Medium([StrCacheEntry; STR_CACHE_MEDIUM]),
-    Large(Vec<StrCacheEntry>),
 }
 
 impl StrCache {
@@ -166,10 +315,8 @@ impl StrCache {
     fn for_input_len(len: usize) -> Self {
         if len < 4096 {
             Self::Small([StrCacheEntry::EMPTY; STR_CACHE_SMALL])
-        } else if len < 65536 {
-            Self::Medium([StrCacheEntry::EMPTY; STR_CACHE_MEDIUM])
         } else {
-            Self::Large(vec![StrCacheEntry::EMPTY; STR_CACHE_LARGE])
+            Self::Medium([StrCacheEntry::EMPTY; STR_CACHE_MEDIUM])
         }
     }
 
@@ -178,9 +325,76 @@ impl StrCache {
         match self {
             Self::Small(a) => a,
             Self::Medium(a) => a,
-            Self::Large(v) => v,
         }
     }
+}
+
+#[inline(always)]
+fn lookup_json_short_l1<S: AsRef<str>>(
+    l1: &[[u64; 4]],
+    strings: &[S],
+    strings_len: usize,
+    slot: usize,
+    tag: u32,
+    sb: &[u8],
+) -> Option<u32> {
+    let bucket = unsafe { *l1.get_unchecked(slot) };
+    let e0 = bucket[0];
+    if e0 == 0 {
+        return None;
+    }
+    if (e0 >> 32) as u32 == tag {
+        let id = e0 as u32;
+        if (id as usize) < strings_len
+            && eq_short_bytes(unsafe { strings.get_unchecked(id as usize) }.as_ref().as_bytes(), sb)
+        {
+            return Some(id);
+        }
+    }
+    let e1 = bucket[1];
+    if e1 == 0 {
+        return None;
+    }
+    if (e1 >> 32) as u32 == tag {
+        let id = e1 as u32;
+        if (id as usize) < strings_len
+            && eq_short_bytes(unsafe { strings.get_unchecked(id as usize) }.as_ref().as_bytes(), sb)
+        {
+            return Some(id);
+        }
+    }
+    let e2 = bucket[2];
+    if e2 == 0 {
+        return None;
+    }
+    if (e2 >> 32) as u32 == tag {
+        let id = e2 as u32;
+        if (id as usize) < strings_len
+            && eq_short_bytes(unsafe { strings.get_unchecked(id as usize) }.as_ref().as_bytes(), sb)
+        {
+            return Some(id);
+        }
+    }
+    let e3 = bucket[3];
+    if (e3 >> 32) as u32 == tag {
+        let id = e3 as u32;
+        if (id as usize) < strings_len
+            && eq_short_bytes(unsafe { strings.get_unchecked(id as usize) }.as_ref().as_bytes(), sb)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn insert_json_short_l1(l1: &mut [[u64; 4]], slot: usize, tag: u32, id: u32) {
+    let entry = ((tag as u64) << 32) | (id as u64);
+    let b = unsafe { l1.get_unchecked_mut(slot) };
+    b[3] = b[2];
+    b[2] = b[1];
+    b[1] = b[0];
+    b[0] = entry;
 }
 
 /// Cached shape + unescaped raw key sequence (and compact `"key":` bytes) for speculative homogeneous object parsing.
@@ -203,6 +417,27 @@ impl<'a> ObjTemplate<'a> {
 
 /// Fast direct byte-slice JSON.parse writing straight into Kodra's arena heap and Shape tree.
 pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result<Value, String> {
+    let use_short_l1 = src.len() >= 1024;
+    let heap_ptr = heap as *const Heap as usize;
+    let strings_len = heap.strings.len();
+    let (short_l1, escaped_buf) = JSON_PARSE_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let l1 = if use_short_l1 {
+            let mut v = std::mem::take(&mut pool.short_l1);
+            if v.len() != JSON_STR_L1_MASK + 1 {
+                v = vec![[0u64; 4]; JSON_STR_L1_MASK + 1];
+            } else if pool.l1_heap_ptr != heap_ptr || strings_len < pool.l1_last_strings_len {
+                v.fill([0u64; 4]);
+            }
+            pool.l1_heap_ptr = heap_ptr;
+            pool.l1_last_strings_len = strings_len;
+            v
+        } else {
+            Vec::new()
+        };
+        let eb = std::mem::take(&mut pool.escaped_buf);
+        (l1, eb)
+    });
     let mut p = JsonParser {
         src,
         bytes: src.as_bytes(),
@@ -211,18 +446,44 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         interner,
         key_cache: [("", INVALID_ATOM); KEY_CACHE_SIZE],
         short4_cache: [(0u64, INVALID_STR); SHORT4_CACHE_SIZE],
+        short_l1,
         str_cache: StrCache::for_input_len(src.len()),
         templates: [ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH],
         arr_len_hints: [0; ARR_HINT_MAX_DEPTH],
-        escaped_buf: Vec::new(),
+        escaped_buf,
     };
     p.skip_ws();
-    let val = p.parse_value(0, 0)?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err(format!("Unexpected token in JSON at position {}", p.pos));
-    }
-    Ok(val)
+    let res = match p.parse_value(0, 0) {
+        Ok(val) => {
+            p.skip_ws();
+            if p.pos != p.bytes.len() {
+                Err(format!("Unexpected token in JSON at position {}", p.pos))
+            } else {
+                Ok(val)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let final_strings_len = p.heap.strings.len();
+    // Return pooled buffers (preserves warm `short_l1` across `JSON.parse` calls!)
+    let JsonParser {
+        short_l1,
+        mut escaped_buf,
+        ..
+    } = p;
+    JSON_PARSE_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if short_l1.len() == JSON_STR_L1_MASK + 1 && pool.short_l1.is_empty() {
+            pool.short_l1 = short_l1;
+            pool.l1_heap_ptr = heap_ptr;
+            pool.l1_last_strings_len = final_strings_len;
+        }
+        if escaped_buf.capacity() <= 65536 && escaped_buf.capacity() > pool.escaped_buf.capacity() {
+            escaped_buf.clear();
+            pool.escaped_buf = escaped_buf;
+        }
+    });
+    res
 }
 
 struct JsonParser<'a> {
@@ -233,6 +494,7 @@ struct JsonParser<'a> {
     interner: &'a mut Interner,
     key_cache: [(&'a str, Atom); KEY_CACHE_SIZE],
     short4_cache: [(u64, u32); SHORT4_CACHE_SIZE],
+    short_l1: Vec<[u64; 4]>,
     str_cache: StrCache,
     templates: [ObjTemplate<'a>; TEMPLATE_MAX_DEPTH],
     arr_len_hints: [usize; ARR_HINT_MAX_DEPTH],
@@ -325,14 +587,35 @@ impl<'a> JsonParser<'a> {
             return id;
         }
         let s = &self.src[start..end];
+        let s_bytes = &self.bytes[start..end];
+        // Cross-call 4-way tagged L1 cache for `5..=32B` strings (e.g. IDs, SKUs, names, enums):
+        // hits across repeated `JSON.parse` calls with ZERO `FxHashMap` probe and ZERO `bcmp`!
+        if len <= 32 && !self.short_l1.is_empty() {
+            let h = hash_bytes_u64(s_bytes);
+            let slot = (h as usize) & JSON_STR_L1_MASK;
+            let tag = (((h >> 32) as u32) & 0xFFFF_FF00) | (len as u32);
+            let strings = &self.heap.strings;
+            if let Some(id) = lookup_json_short_l1(
+                &self.short_l1,
+                strings,
+                strings.len(),
+                slot,
+                tag,
+                s_bytes,
+            ) {
+                return id;
+            }
+            let id = self.heap.alloc_str(s);
+            insert_json_short_l1(&mut self.short_l1, slot, tag, id);
+            return id;
+        }
         if end > u32::MAX as usize {
             return self.heap.alloc_str(s);
         }
-        let s_bytes = &self.bytes[start..end];
         let h = hash_bytes_u64(s_bytes);
         let cache = self.str_cache.as_mut_slice();
         let slot = ((h >> 48) as usize) & (cache.len() - 1);
-        let entry = cache[slot];
+        let entry = unsafe { *cache.get_unchecked(slot) };
         if entry.id != INVALID_STR && entry.len == len as u32 {
             let es = entry.start as usize;
             if &self.bytes[es..es + len] == s_bytes {
@@ -340,11 +623,13 @@ impl<'a> JsonParser<'a> {
             }
         }
         let id = self.heap.alloc_str(s);
-        cache[slot] = StrCacheEntry {
-            start: start as u32,
-            len: len as u32,
-            id,
-        };
+        unsafe {
+            *cache.get_unchecked_mut(slot) = StrCacheEntry {
+                start: start as u32,
+                len: len as u32,
+                id,
+            };
+        }
         id
     }
 
@@ -411,18 +696,82 @@ impl<'a> JsonParser<'a> {
         } else {
             0
         };
-        let init_cap = if hint > 0 {
-            hint.min(4096)
-        } else {
-            let rem = self.bytes.len() - self.pos;
-            if depth <= 1 && rem > 1024 {
-                32
-            } else if rem > 64 {
-                8
-            } else {
-                4
+        // Stack-buffered fast path for small arrays (`len <= 16`, e.g. tags/tuples/small lists):
+        // ZERO intermediate `Vec` malloc/free via `Heap::alloc_array_from_slice`!
+        if hint <= ARR_INLINE_CAP {
+            let mut stack: [MaybeUninit<Value>; ARR_INLINE_CAP] =
+                [MaybeUninit::uninit(); ARR_INLINE_CAP];
+            let mut count = 0usize;
+            loop {
+                let v = self.parse_value(depth + 1, obj_depth)?;
+                if count < ARR_INLINE_CAP {
+                    stack[count].write(v);
+                    count += 1;
+                } else {
+                    let mut elems = Vec::with_capacity(ARR_INLINE_CAP * 2);
+                    // SAFETY: all `ARR_INLINE_CAP` elements were initialized sequentially above.
+                    let init = unsafe {
+                        std::slice::from_raw_parts(stack.as_ptr() as *const Value, ARR_INLINE_CAP)
+                    };
+                    elems.extend_from_slice(init);
+                    elems.push(v);
+                    loop {
+                        let delim = match self.bytes.get(self.pos) {
+                            Some(&b) if b > b' ' => Some(b),
+                            _ => {
+                                self.skip_ws_slow();
+                                self.bytes.get(self.pos).copied()
+                            }
+                        };
+                        match delim {
+                            Some(b',') => {
+                                self.pos += 1;
+                                let nv = self.parse_value(depth + 1, obj_depth)?;
+                                elems.push(nv);
+                            }
+                            Some(b']') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "Expected ',' or ']' in JSON array at {}",
+                                    self.pos
+                                ))
+                            }
+                        }
+                    }
+                    if depth < ARR_HINT_MAX_DEPTH {
+                        self.arr_len_hints[depth] = elems.len();
+                    }
+                    return Ok(Value::from_obj_id(self.heap.alloc_array(elems)));
+                }
+                let delim = match self.bytes.get(self.pos) {
+                    Some(&b) if b > b' ' => Some(b),
+                    _ => {
+                        self.skip_ws_slow();
+                        self.bytes.get(self.pos).copied()
+                    }
+                };
+                match delim {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err(format!("Expected ',' or ']' in JSON array at {}", self.pos)),
+                }
             }
-        };
+            if depth < ARR_HINT_MAX_DEPTH {
+                self.arr_len_hints[depth] = count;
+            }
+            // SAFETY: slots `0..count` were initialized sequentially in this loop.
+            let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const Value, count) };
+            return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(slice)));
+        }
+        let init_cap = hint.min(4096);
         let mut elems = Vec::with_capacity(init_cap);
         loop {
             let v = self.parse_value(depth + 1, obj_depth)?;
@@ -482,7 +831,7 @@ impl<'a> JsonParser<'a> {
                     let p = self.pos;
                     if !exp_kc.is_empty()
                         && p + exp_kc.len() <= self.bytes.len()
-                        && &self.bytes[p..p + exp_kc.len()] == exp_kc
+                        && eq_short_bytes(&self.bytes[p..p + exp_kc.len()], exp_kc)
                     {
                         self.pos = p + exp_kc.len();
                     } else {
@@ -686,14 +1035,16 @@ impl<'a> JsonParser<'a> {
         Err(format!("Unescaped control character in JSON string at {i}"))
     }
 
-    /// Fast stack-buffered escaped string decoder for strings <= 256 bytes (zero Vec capacity checks!).
+    /// Fast escaped string decoder:
+    /// - `prefix_len < 24`: stack `[u8; 64]` buffer -> `alloc_str` (zero malloc for `<= 24B` inline `JsStr`!)
+    /// - `prefix_len >= 24`: writes directly into exact-ish `Vec<u8>` -> `alloc_string` (steals Vec, ZERO double copy!)
     fn parse_string_escaped_val(&mut self, start: usize) -> Result<Value, String> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = self.pos;
         let prefix_len = pos - start;
-        if prefix_len <= 200 {
-            let mut stack = MaybeUninit::<[u8; 256]>::uninit();
+        if prefix_len < 24 {
+            let mut stack = MaybeUninit::<[u8; 64]>::uninit();
             let dst = stack.as_mut_ptr() as *mut u8;
             let mut wp = prefix_len;
             unsafe {
@@ -730,7 +1081,7 @@ impl<'a> JsonParser<'a> {
                         b'f' => 0x0C,
                         _ => break, // `\u` or invalid escape -> fall back to general decoder
                     };
-                    if wp >= 256 {
+                    if wp >= 64 {
                         break;
                     }
                     unsafe {
@@ -749,7 +1100,7 @@ impl<'a> JsonParser<'a> {
                         }
                         if nb >= 0x20 && nb != b'\\' {
                             let span = find_first_special(&bytes[pos..]);
-                            if wp + span > 256 {
+                            if wp + span > 64 {
                                 break;
                             }
                             unsafe {
@@ -768,13 +1119,70 @@ impl<'a> JsonParser<'a> {
                     return Err(format!("Unescaped control character in JSON string at {pos}"));
                 } else {
                     let span = find_first_special(&bytes[pos..]);
-                    if wp + span > 256 {
+                    if wp + span > 64 {
                         break;
                     }
                     unsafe {
                         std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), dst.add(wp), span);
                     }
                     wp += span;
+                    pos += span;
+                }
+            }
+        } else {
+            // `prefix_len >= 24`: final string is guaranteed > 24B (heap `JsStr`), so build directly
+            // into an owned `Vec<u8>` and steal it into `heap.alloc_string` with ZERO double copy!
+            let mut out = Vec::<u8>::with_capacity(prefix_len + 32);
+            out.extend_from_slice(&bytes[start..pos]);
+            loop {
+                if pos >= len {
+                    self.pos = pos;
+                    return Err("Unterminated JSON string".into());
+                }
+                let b = bytes[pos];
+                if b == b'"' {
+                    self.pos = pos + 1;
+                    let s = unsafe { String::from_utf8_unchecked(out) };
+                    return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                }
+                if b == b'\\' {
+                    if pos + 1 >= len {
+                        self.pos = len;
+                        return Err("Unterminated escape in JSON string".into());
+                    }
+                    let e = bytes[pos + 1];
+                    let unesc = match e {
+                        b'"' => b'"',
+                        b'\\' => b'\\',
+                        b'/' => b'/',
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        _ => break,
+                    };
+                    out.push(unesc);
+                    pos += 2;
+                    if pos < len {
+                        let nb = bytes[pos];
+                        if nb == b'"' {
+                            self.pos = pos + 1;
+                            let s = unsafe { String::from_utf8_unchecked(out) };
+                            return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                        }
+                        if nb >= 0x20 && nb != b'\\' {
+                            let span = find_first_special(&bytes[pos..]);
+                            out.extend_from_slice(&bytes[pos..pos + span]);
+                            pos += span;
+                        }
+                    }
+                } else if b < 0x20 {
+                    self.pos = pos;
+                    return Err(format!("Unescaped control character in JSON string at {pos}"));
+                } else {
+                    let span = find_first_special(&bytes[pos..]);
+                    out.extend_from_slice(&bytes[pos..pos + span]);
                     pos += span;
                 }
             }
@@ -926,6 +1334,36 @@ impl<'a> JsonParser<'a> {
             if !nb.is_ascii_digit() && nb != b'.' && nb != b'e' && nb != b'E' {
                 self.pos = p;
                 return Ok(Value::from_int(0));
+            }
+        } else if b0 == b'-' && start + 1 < len {
+            let b1 = bytes[start + 1];
+            if (b'1'..=b'9').contains(&b1) {
+                let mut v = (b1 - b'0') as u32;
+                let mut p = start + 2;
+                let limit = len.min(start + 10);
+                while p < limit {
+                    let d = bytes[p].wrapping_sub(b'0');
+                    if d <= 9 {
+                        v = v * 10 + d as u32;
+                        p += 1;
+                    } else {
+                        let nb = bytes[p];
+                        if nb != b'.' && nb != b'e' && nb != b'E' {
+                            self.pos = p;
+                            return Ok(Value::from_int(-(v as i32)));
+                        }
+                        return self.parse_number_slow(start);
+                    }
+                }
+                if p == len {
+                    self.pos = p;
+                    return Ok(Value::from_int(-(v as i32)));
+                }
+                let nb = bytes[p];
+                if !nb.is_ascii_digit() && nb != b'.' && nb != b'e' && nb != b'E' {
+                    self.pos = p;
+                    return Ok(Value::from_int(-(v as i32)));
+                }
             }
         }
         self.parse_number_slow(start)
@@ -1234,6 +1672,267 @@ fn estimate_json_capacity(val: Value, heap: &Heap, interner: &Interner, depth: u
     6
 }
 
+/// Bailout reason for checked fast-path `JSON.stringify` (`json_stringify_checked`).
+pub enum JsonStringifyFastErr {
+    /// Value requires general ECMA-262 path (custom `.toJSON()`, BigInt, Proxy, TypedArray,
+    /// non-default descriptors/accessors, sparse array, or custom prototype).
+    Fallback,
+    /// Circular reference exceeded `MAX_STRINGIFY_DEPTH`.
+    Circular(String),
+}
+
+struct FastCheckCtx<'a> {
+    to_json_atom: Atom,
+    date_proto_default_to_json: bool,
+    clean_shapes: [ShapeId; 16],
+    interner: &'a Interner,
+}
+
+impl<'a> FastCheckCtx<'a> {
+    #[inline]
+    fn new(to_json_atom: Atom, date_proto_default_to_json: bool, interner: &'a Interner) -> Self {
+        Self {
+            to_json_atom,
+            date_proto_default_to_json,
+            clean_shapes: [u32::MAX; 16],
+            interner,
+        }
+    }
+
+    #[inline(always)]
+    fn verify_plain_shape(&mut self, heap: &Heap, shape_id: ShapeId) -> bool {
+        let slot = (shape_id as usize) & 15;
+        if unsafe { *self.clean_shapes.get_unchecked(slot) } == shape_id {
+            return true;
+        }
+        self.verify_plain_shape_miss(heap, shape_id, slot)
+    }
+
+    #[cold]
+    fn verify_plain_shape_miss(&mut self, heap: &Heap, shape_id: ShapeId, slot: usize) -> bool {
+        let shape = heap.shapes.get(shape_id);
+        if shape.proto != heap.object_proto {
+            return false;
+        }
+        if shape.lookup(self.to_json_atom).is_some() {
+            return false;
+        }
+        for &atom in &shape.prop_order {
+            if self.interner.resolve(atom).starts_with('\x01') {
+                return false;
+            }
+        }
+        unsafe { *self.clean_shapes.get_unchecked_mut(slot) = shape_id };
+        true
+    }
+}
+
+/// Single-pass spec-checked `JSON.stringify`: eliminates the separate `has_custom_to_json`
+/// pre-pass completely by validating `ShapeId`s (16-entry cache) and object flags inline!
+pub fn json_stringify_checked(
+    val: Value,
+    heap: &Heap,
+    interner: &Interner,
+    to_json_atom: Atom,
+    date_proto_default_to_json: bool,
+) -> Result<Option<String>, JsonStringifyFastErr> {
+    if val.is_bigint() {
+        return Err(JsonStringifyFastErr::Fallback);
+    }
+    if val.is_undefined() || val.is_sym() {
+        return Ok(None);
+    }
+    if let Some(oid) = val.as_obj_id() {
+        let obj = heap.objects[oid as usize];
+        if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0 {
+            return Err(JsonStringifyFastErr::Fallback);
+        }
+        match obj.kind {
+            ObjKind::Proxy | ObjKind::TypedArray => return Err(JsonStringifyFastErr::Fallback),
+            ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => {
+                // Check if function has own `.toJSON()`
+                if heap.shapes.get(obj.shape).lookup(to_json_atom).is_some() {
+                    return Err(JsonStringifyFastErr::Fallback);
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+    let est = estimate_json_capacity(val, heap, interner, 0);
+    let cap = est
+        .saturating_add(est >> 5)
+        .saturating_add(32)
+        .clamp(256, MAX_STRINGIFY_CAP);
+    let mut out = Vec::with_capacity(cap);
+    let mut keys = StringifyKeyCache::new();
+    let mut ctx = FastCheckCtx::new(to_json_atom, date_proto_default_to_json, interner);
+    write_json_value_checked(val, heap, interner, &mut keys, &mut ctx, &mut out, 0)?;
+    Ok(Some(unsafe { String::from_utf8_unchecked(out) }))
+}
+
+#[inline(always)]
+fn write_json_value_checked(
+    val: Value,
+    heap: &Heap,
+    interner: &Interner,
+    keys: &mut StringifyKeyCache,
+    ctx: &mut FastCheckCtx<'_>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), JsonStringifyFastErr> {
+    if let Some(sid) = val.as_str_id() {
+        write_json_string(heap.str_ref(sid), out);
+        return Ok(());
+    }
+    if let Some(i) = val.as_int() {
+        write_i32(out, i);
+        return Ok(());
+    }
+    if let Some(f) = val.as_f64() {
+        write_js_f64(out, f);
+        return Ok(());
+    }
+    if let Some(oid) = val.as_obj_id() {
+        return write_json_obj_checked(oid, heap, interner, keys, ctx, out, depth);
+    }
+    if let Some(b) = val.as_bool() {
+        out.extend_from_slice(if b { b"true" } else { b"false" });
+        return Ok(());
+    }
+    if val.is_bigint() {
+        return Err(JsonStringifyFastErr::Fallback);
+    }
+    out.extend_from_slice(b"null");
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_json_object_prop_checked(
+    atom: Atom,
+    v: Value,
+    heap: &Heap,
+    interner: &Interner,
+    keys: &mut StringifyKeyCache,
+    ctx: &mut FastCheckCtx<'_>,
+    out: &mut Vec<u8>,
+    depth: usize,
+    first: &mut bool,
+) -> Result<(), JsonStringifyFastErr> {
+    if v.is_undefined() || v.is_sym() {
+        return Ok(());
+    }
+    if let Some(void) = v.as_obj_id() {
+        let vo = heap.objects[void as usize];
+        if matches!(vo.kind, ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn) {
+            if (vo.flags & FLAG_HAS_OWN_META) != 0
+                || heap.shapes.get(vo.shape).lookup(ctx.to_json_atom).is_some()
+            {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            return Ok(());
+        }
+    }
+    keys.write_key(atom, interner, out, *first);
+    *first = false;
+    write_json_value_checked(v, heap, interner, keys, ctx, out, depth + 1)
+}
+
+fn write_json_obj_checked(
+    oid: u32,
+    heap: &Heap,
+    interner: &Interner,
+    keys: &mut StringifyKeyCache,
+    ctx: &mut FastCheckCtx<'_>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), JsonStringifyFastErr> {
+    if depth > MAX_STRINGIFY_DEPTH {
+        return Err(JsonStringifyFastErr::Circular(
+            "Converting circular structure to JSON".into(),
+        ));
+    }
+    let obj = &heap.objects[oid as usize];
+    if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0 {
+        return Err(JsonStringifyFastErr::Fallback);
+    }
+    match obj.kind {
+        ObjKind::Array => {
+            if obj.shape != heap.array_root_shape {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            if !heap.array_sparse_lengths.is_empty()
+                && heap.array_sparse_lengths.contains_key(&obj.extra)
+            {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            let arr = &heap.arrays[obj.extra as usize];
+            if arr.is_empty() {
+                out.extend_from_slice(b"[]");
+                return Ok(());
+            }
+            out.push(b'[');
+            write_json_value_checked(arr[0], heap, interner, keys, ctx, out, depth + 1)?;
+            for &elem in &arr[1..] {
+                out.push(b',');
+                write_json_value_checked(elem, heap, interner, keys, ctx, out, depth + 1)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        ObjKind::Date => {
+            if !ctx.date_proto_default_to_json || obj.shape != heap.date_root_shape {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            let ms = heap.dates[obj.extra as usize];
+            let mut iso_buf = [0u8; 32];
+            if let Some(iso) = crate::builtins::format_iso_date_into(ms, &mut iso_buf) {
+                write_clean_quoted(out, iso.as_bytes(), false);
+            } else {
+                out.extend_from_slice(b"null");
+            }
+            Ok(())
+        }
+        ObjKind::Proxy | ObjKind::TypedArray => Err(JsonStringifyFastErr::Fallback),
+        ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => {
+            if heap.shapes.get(obj.shape).lookup(ctx.to_json_atom).is_some() {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        ObjKind::Plain => {
+            if !ctx.verify_plain_shape(heap, obj.shape) {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
+            let prop_order = &heap.shapes.get(obj.shape).prop_order;
+            let n = prop_order.len();
+            if n == 0 {
+                out.extend_from_slice(b"{}");
+                return Ok(());
+            }
+            out.push(b'{');
+            let mut first = true;
+            let inline_n = n.min(INLINE_SLOTS);
+            for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+                let v = obj.inline_slots[slot_idx];
+                write_json_object_prop_checked(atom, v, heap, interner, keys, ctx, out, depth, &mut first)?;
+            }
+            if n > INLINE_SLOTS {
+                let ov = &heap.overflow_slots[obj.overflow as usize];
+                for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                    let v = ov[ov_idx];
+                    write_json_object_prop_checked(atom, v, heap, interner, keys, ctx, out, depth, &mut first)?;
+                }
+            }
+            out.push(b'}');
+            Ok(())
+        }
+        _ => Err(JsonStringifyFastErr::Fallback),
+    }
+}
+
 /// Fast direct `JSON.stringify` into a single pre-sized `String` buffer.
 pub fn json_stringify(val: Value, heap: &Heap, interner: &Interner) -> Result<Option<String>, String> {
     if val.is_undefined() || val.is_sym() {
@@ -1523,9 +2222,9 @@ fn write_json_obj(
         }
         ObjKind::Date => {
             let ms = heap.dates[obj.extra as usize];
-            if ms.is_finite() {
-                let iso = crate::builtins::format_iso_date(ms);
-                write_json_string(&iso, out);
+            let mut iso_buf = [0u8; 32];
+            if let Some(iso) = crate::builtins::format_iso_date_into(ms, &mut iso_buf) {
+                write_clean_quoted(out, iso.as_bytes(), false);
             } else {
                 out.extend_from_slice(b"null");
             }
@@ -1906,5 +2605,51 @@ mod tests {
         let self_atom = interner.intern("self");
         heap.set_own_prop(cyc, self_atom, Value::from_obj_id(cyc));
         assert!(json_stringify(Value::from_obj_id(cyc), &heap, &interner).is_err());
+    }
+
+    #[test]
+    fn wave3_sse2_find_first_special_exhaustive_bytes_and_offsets() {
+        // Test every byte 0..=255 at every offset 0..=70 (covers SSE2 16B/32B, SWAR 8B, and scalar tail)
+        for offset in 0..=70usize {
+            let mut buf = vec![b'A'; offset + 19];
+            for b in 0u8..=255u8 {
+                buf[offset] = b;
+                let expected = if b < 0x20 || b == b'"' || b == b'\\' {
+                    offset
+                } else {
+                    buf.len()
+                };
+                assert_eq!(
+                    find_first_special(&buf),
+                    expected,
+                    "find_first_special failed for byte 0x{b:02x} at offset {offset}"
+                );
+            }
+            buf[offset] = b'A';
+        }
+    }
+
+    #[test]
+    fn wave3_json_negative_ints_utf8_escapes_and_cross_call_short_l1() {
+        let mut heap = Heap::new();
+        let mut interner = Interner::new();
+        // Negative integer fast-path edge cases + floats + large payload exercising `short_l1` (>= 1024B)
+        let mut items = Vec::new();
+        for i in 0..40 {
+            items.push(format!(
+                r#"{{"id":"ord_{i}_long","neg":{neg},"zero":-0,"big":-2147483648,"f":-12.5,"note":"São Paulo — \"rápida\" \\ linha\n{i}"}}"#,
+                neg = -(i + 1)
+            ));
+        }
+        let payload = format!("[{}]", items.join(","));
+        assert!(payload.len() >= 1024);
+
+        let v1 = json_parse(&payload, &mut heap, &mut interner).unwrap();
+        let v2 = json_parse(&payload, &mut heap, &mut interner).unwrap();
+        let s1 = json_stringify(v1, &heap, &interner).unwrap().unwrap();
+        let s2 = json_stringify(v2, &heap, &interner).unwrap().unwrap();
+        assert_eq!(s1, s2);
+        assert!(s1.contains(r#""neg":-1,"zero":0,"big":-2147483648,"f":-12.5"#));
+        assert!(s1.contains(r#"São Paulo — \"rápida\" \\ linha\n0"#));
     }
 }

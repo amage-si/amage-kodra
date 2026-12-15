@@ -2052,24 +2052,45 @@ fn ascii_rarity(b: u8) -> u8 {
     }
 }
 
-fn pick_rare_byte(needle: &[u8], ic: bool) -> (usize, u8, bool) {
+fn pick_rare_pair(needle: &[u8], ic: bool) -> (usize, u8, bool, usize, u8, bool) {
     let mut best_idx = 0usize;
     let mut best_score = 255u8;
+    let mut second_idx = if needle.len() > 1 { needle.len() - 1 } else { 0 };
+    let mut second_score = 255u8;
     for (i, &b) in needle.iter().enumerate() {
         let is_letter = b.is_ascii_alphabetic();
         let mut score = ascii_rarity(b);
         if ic && is_letter {
-            // Prefer non-letter anchor when case-insensitive so we can use exact SWAR scan
+            // Prefer non-letter anchor when case-insensitive so we can use exact SSE2/SWAR scan
             score = score.saturating_add(20);
         }
         if score < best_score {
-            best_score = score;
+            if best_score < 255 && needle[best_idx] != b {
+                second_idx = best_idx;
+                second_score = best_score;
+            }
             best_idx = i;
+            best_score = score;
+        } else if i != best_idx && score < second_score && needle[best_idx] != b {
+            second_idx = i;
+            second_score = score;
         }
     }
-    let b = needle[best_idx];
-    let exact = !ic || !b.is_ascii_alphabetic();
-    (best_idx, if exact { b } else { b.to_ascii_lowercase() }, exact)
+    if second_idx == best_idx && needle.len() > 1 {
+        second_idx = if best_idx == 0 { needle.len() - 1 } else { 0 };
+    }
+    let b1 = needle[best_idx];
+    let exact1 = !ic || !b1.is_ascii_alphabetic();
+    let b2 = needle[second_idx];
+    let exact2 = !ic || !b2.is_ascii_alphabetic();
+    (
+        best_idx,
+        if exact1 { b1 } else { b1.to_ascii_lowercase() },
+        exact1,
+        second_idx,
+        if exact2 { b2 } else { b2.to_ascii_lowercase() },
+        exact2,
+    )
 }
 
 #[inline(always)]
@@ -2186,6 +2207,7 @@ fn eq_literal_icase(hay: &[u8], lower_lit: &[u8]) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn find_literal_rare(
     haystack: &[u8],
     start: usize,
@@ -2193,6 +2215,9 @@ fn find_literal_rare(
     rare_idx: usize,
     rare_byte: u8,
     rare_exact: bool,
+    rare2_idx: usize,
+    rare2_byte: u8,
+    rare2_exact: bool,
     ic: bool,
 ) -> Option<usize> {
     let nlen = needle.len();
@@ -2214,9 +2239,47 @@ fn find_literal_rare(
         };
         return Some(start + rel);
     }
+    let limit = haystack.len() - nlen + 1;
+    let mut i = start;
+
+    // Dual-rare-byte SSE2 filter on x86_64: rejects false single-byte hits (e.g. `=` in URLs/logs)
+    // at 16 bytes/cycle before ever touching the full literal compare!
+    #[cfg(target_arch = "x86_64")]
+    if rare_exact && rare2_exact && i + 16 <= limit {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on every x86_64 CPU.
+        // Invariant `i + 16 <= limit = haystack.len() - nlen + 1` guarantees
+        // `i + idx + 16 <= haystack.len()` for any `idx < nlen`.
+        unsafe {
+            let ptr = haystack.as_ptr();
+            let v1 = _mm_set1_epi8(rare_byte as i8);
+            let v2 = _mm_set1_epi8(rare2_byte as i8);
+            while i + 16 <= limit {
+                let c1 = _mm_loadu_si128(ptr.add(i + rare_idx) as *const __m128i);
+                let c2 = _mm_loadu_si128(ptr.add(i + rare2_idx) as *const __m128i);
+                let eq = _mm_and_si128(_mm_cmpeq_epi8(c1, v1), _mm_cmpeq_epi8(c2, v2));
+                let mut mask = _mm_movemask_epi8(eq) as u32;
+                while mask != 0 {
+                    let off = mask.trailing_zeros() as usize;
+                    let cand = i + off;
+                    let ok = if !ic {
+                        &haystack[cand..cand + nlen] == needle
+                    } else {
+                        eq_literal_icase(&haystack[cand..cand + nlen], needle)
+                    };
+                    if ok {
+                        return Some(cand);
+                    }
+                    mask &= mask - 1;
+                }
+                i += 16;
+            }
+        }
+    }
+
     let tail = nlen - 1 - rare_idx;
     let end = haystack.len() - tail;
-    let mut pos = start + rare_idx;
+    let mut pos = i + rare_idx;
     while pos < end {
         let rel = if rare_exact {
             find_byte_swar(&haystack[pos..end], rare_byte)?
@@ -2226,7 +2289,7 @@ fn find_literal_rare(
         let hit = pos + rel;
         let cand = hit - rare_idx;
         let ok = if !ic {
-            &haystack[cand..cand + nlen] == needle
+            haystack[cand + rare2_idx] == rare2_byte && &haystack[cand..cand + nlen] == needle
         } else {
             eq_literal_icase(&haystack[cand..cand + nlen], needle)
         };
@@ -2925,6 +2988,9 @@ enum Prefilter {
         rare_idx: u16,
         rare_byte: u8,
         rare_exact: bool,
+        rare2_idx: u16,
+        rare2_byte: u8,
+        rare2_exact: bool,
         min: u32,
     },
     /// Leading exact/icase literal at start of pattern; `resume_pc` can skip re-matching it
@@ -2935,6 +3001,9 @@ enum Prefilter {
         rare_idx: u16,
         rare_byte: u8,
         rare_exact: bool,
+        rare2_idx: u16,
+        rare2_byte: u8,
+        rare2_exact: bool,
         ic: bool,
         resume_pc: u32,
         skip_bytes: u16,
@@ -3962,13 +4031,17 @@ impl AsciiCompiler {
             {
                 if len >= 1 {
                     let slice = &self.literals[off as usize..off as usize + len as usize];
-                    let (rare_idx, rare_byte, rare_exact) = pick_rare_byte(slice, false);
+                    let (rare_idx, rare_byte, rare_exact, rare2_idx, rare2_byte, rare2_exact) =
+                        pick_rare_pair(slice, false);
                     return Prefilter::WholeLiteralThenDigits {
                         off,
                         len,
                         rare_idx: rare_idx as u16,
                         rare_byte,
                         rare_exact,
+                        rare2_idx: rare2_idx as u16,
+                        rare2_byte,
+                        rare2_exact,
                         min,
                     };
                 }
@@ -3978,13 +4051,17 @@ impl AsciiCompiler {
         match self.code.first() {
             Some(&AsciiInst::Literal { off, len }) if len >= 1 => {
                 let slice = &self.literals[off as usize..off as usize + len as usize];
-                let (rare_idx, rare_byte, rare_exact) = pick_rare_byte(slice, false);
+                let (rare_idx, rare_byte, rare_exact, rare2_idx, rare2_byte, rare2_exact) =
+                    pick_rare_pair(slice, false);
                 return Prefilter::LiteralPrefix {
                     off,
                     len,
                     rare_idx: rare_idx as u16,
                     rare_byte,
                     rare_exact,
+                    rare2_idx: rare2_idx as u16,
+                    rare2_byte,
+                    rare2_exact,
                     ic: false,
                     resume_pc: 1,
                     skip_bytes: len,
@@ -3992,13 +4069,17 @@ impl AsciiCompiler {
             }
             Some(&AsciiInst::LiteralIcase { off, len }) if len >= 1 => {
                 let slice = &self.literals[off as usize..off as usize + len as usize];
-                let (rare_idx, rare_byte, rare_exact) = pick_rare_byte(slice, true);
+                let (rare_idx, rare_byte, rare_exact, rare2_idx, rare2_byte, rare2_exact) =
+                    pick_rare_pair(slice, true);
                 return Prefilter::LiteralPrefix {
                     off,
                     len,
                     rare_idx: rare_idx as u16,
                     rare_byte,
                     rare_exact,
+                    rare2_idx: rare2_idx as u16,
+                    rare2_byte,
+                    rare2_exact,
                     ic: true,
                     resume_pc: 1,
                     skip_bytes: len,
@@ -4015,13 +4096,17 @@ impl AsciiCompiler {
             match *second {
                 AsciiInst::Literal { off, len } if len >= 2 => {
                     let slice = &self.literals[off as usize..off as usize + len as usize];
-                    let (rare_idx, rare_byte, rare_exact) = pick_rare_byte(slice, false);
+                    let (rare_idx, rare_byte, rare_exact, rare2_idx, rare2_byte, rare2_exact) =
+                        pick_rare_pair(slice, false);
                     return Prefilter::LiteralPrefix {
                         off,
                         len,
                         rare_idx: rare_idx as u16,
                         rare_byte,
                         rare_exact,
+                        rare2_idx: rare2_idx as u16,
+                        rare2_byte,
+                        rare2_exact,
                         ic: false,
                         resume_pc: 0,
                         skip_bytes: 0,
@@ -4029,13 +4114,17 @@ impl AsciiCompiler {
                 }
                 AsciiInst::LiteralIcase { off, len } if len >= 2 => {
                     let slice = &self.literals[off as usize..off as usize + len as usize];
-                    let (rare_idx, rare_byte, rare_exact) = pick_rare_byte(slice, true);
+                    let (rare_idx, rare_byte, rare_exact, rare2_idx, rare2_byte, rare2_exact) =
+                        pick_rare_pair(slice, true);
                     return Prefilter::LiteralPrefix {
                         off,
                         len,
                         rare_idx: rare_idx as u16,
                         rare_byte,
                         rare_exact,
+                        rare2_idx: rare2_idx as u16,
+                        rare2_byte,
+                        rare2_exact,
                         ic: true,
                         resume_pc: 0,
                         skip_bytes: 0,
@@ -4838,6 +4927,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 min,
             } => {
                 let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
@@ -4849,6 +4941,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     false,
                 ) {
                     let dstart = hit + llen as usize;
@@ -4869,6 +4964,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 ic,
                 resume_pc,
                 skip_bytes,
@@ -4882,6 +4980,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     ic,
                 ) {
                     if let Some(end) = self.run_ascii_det_no_caps(
@@ -4980,6 +5081,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 min,
             } => {
                 let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
@@ -4991,6 +5095,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     false,
                 ) {
                     let dstart = hit + llen as usize;
@@ -5015,6 +5122,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 ic,
                 resume_pc,
                 skip_bytes,
@@ -5028,6 +5138,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     ic,
                 ) {
                     if self.exec_ascii_det_into(
@@ -5155,6 +5268,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 min,
             } => {
                 let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
@@ -5166,6 +5282,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     false,
                 ) {
                     let dstart = hit + llen as usize;
@@ -5192,6 +5311,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 ic,
                 resume_pc,
                 skip_bytes,
@@ -5205,6 +5327,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     ic,
                 ) {
                     if let Some(m) = self.exec_ascii_det(
@@ -6763,6 +6888,9 @@ impl CompiledRegexInner {
                 rare_idx,
                 rare_byte,
                 rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
                 ic,
                 resume_pc,
                 skip_bytes,
@@ -6776,6 +6904,9 @@ impl CompiledRegexInner {
                     rare_idx as usize,
                     rare_byte,
                     rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
                     ic,
                 ) {
                     if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
@@ -8649,5 +8780,30 @@ mod tests {
         assert!(is_js_whitespace('\u{FEFF}'));
         assert!(is_js_whitespace(' '));
         assert!(is_js_whitespace('\t'));
+    }
+
+    #[test]
+    fn wave3_dual_rare_byte_sse2_literal_boundaries() {
+        let re_exact = CompiledRegex::compile(r"token=tok_\d+", "g").unwrap();
+        let re_icase = CompiledRegex::compile(r"Token=Tok_\d+", "gi").unwrap();
+        for prefix_len in 0..=48usize {
+            // Fill prefix with false single-byte `=` hits to exercise dual-rare-byte rejection
+            let prefix: String = (0..prefix_len)
+                .map(|i| if i % 5 == 0 { '=' } else { 'a' })
+                .collect();
+            let hay = format!("{prefix}token=tok_98765_tail");
+            assert_eq!(
+                re_exact.find_ascii_bounds(hay.as_bytes(), 0, false),
+                Some((prefix_len, prefix_len + 15)),
+                "exact failed at prefix_len={prefix_len}"
+            );
+            assert_eq!(
+                re_icase.find_ascii_bounds(hay.as_bytes(), 0, false),
+                Some((prefix_len, prefix_len + 15)),
+                "icase failed at prefix_len={prefix_len}"
+            );
+            let miss = format!("{prefix}token=nop_98765_tail");
+            assert_eq!(re_exact.find_ascii_bounds(miss.as_bytes(), 0, false), None);
+        }
     }
 }
