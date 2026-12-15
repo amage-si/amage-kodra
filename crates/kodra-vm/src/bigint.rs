@@ -24,11 +24,31 @@ const STORE_PRIM: &str = "\x01store:prim";
 /// Covers both 256-bit operands AND their 512-bit intermediate products (e.g. Curve25519 `b * b`).
 const INLINE_U32_CAP: usize = 16;
 
-/// Error kind returned by `BigIntVal::from_js_string`.
+/// Error kind returned by `BigIntVal::from_js_string` / `from_js_string_with_limit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseBigIntErr {
     Syntax,
     Range,
+    BitLimit(usize),
+}
+
+/// Structured error for limit-checked BigInt arithmetic/bitwise/shift operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BigIntOpErr {
+    BitLimit(usize),
+    DivByZero,
+    NegExp,
+}
+
+impl BigIntOpErr {
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BitLimit(_) => "Maximum BigInt size exceeded",
+            Self::DivByZero => "Division by zero",
+            Self::NegExp => "Exponent must be positive",
+        }
+    }
 }
 
 /// Small-buffer-optimized little-endian `u32` limb storage (100% API-compatible with `Vec<u32>`).
@@ -420,6 +440,15 @@ impl BigIntVal {
         matches!(self.limbs, InlineLimbs::Heap(_))
     }
 
+    /// Heap-allocated backing bytes (`0` when stored inline up to 512 bits).
+    #[inline(always)]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.limbs {
+            InlineLimbs::Inline { .. } => 0,
+            InlineLimbs::Heap(v) => v.capacity().saturating_mul(std::mem::size_of::<u32>()),
+        }
+    }
+
     /// Fast GC sweep reset: avoids zeroing the 64-byte inline buffer when already inline.
     #[inline(always)]
     pub fn clear_for_gc(&mut self) {
@@ -447,9 +476,10 @@ fn limbs_bit_len(limbs: &[u32]) -> usize {
 }
 
 #[inline(always)]
-fn check_bit_len(limbs: &[u32]) -> Result<(), &'static str> {
-    if limbs_bit_len(limbs) > MAX_BIGINT_BITS {
-        Err("Maximum BigInt size exceeded")
+fn check_bit_len_limit(limbs: &[u32], max_bits: usize) -> Result<(), BigIntOpErr> {
+    let bits = limbs_bit_len(limbs);
+    if bits > max_bits {
+        Err(BigIntOpErr::BitLimit(bits))
     } else {
         Ok(())
     }
@@ -570,40 +600,49 @@ fn sub_mag(a: &[u32], b: &[u32]) -> InlineLimbs {
     InlineLimbs::from_u64_slice(&out)
 }
 
-/// Signed addition helper avoiding clones on negation.
-fn add_signed(
+/// Signed addition helper avoiding clones on negation, enforcing `max_bits`.
+fn add_signed_limit(
     a_neg: bool,
     a_limbs: &[u32],
     b_neg: bool,
     b_limbs: &[u32],
-) -> Result<BigIntVal, &'static str> {
+    max_bits: usize,
+) -> Result<BigIntVal, BigIntOpErr> {
     if a_limbs.is_empty() {
+        check_bit_len_limit(b_limbs, max_bits)?;
         return Ok(BigIntVal {
             neg: if b_limbs.is_empty() { false } else { b_neg },
             limbs: InlineLimbs::from_u32_slice(b_limbs),
         });
     }
     if b_limbs.is_empty() {
+        check_bit_len_limit(a_limbs, max_bits)?;
         return Ok(BigIntVal {
             neg: a_neg,
             limbs: InlineLimbs::from_u32_slice(a_limbs),
         });
     }
     if a_neg == b_neg {
+        let pre_bits = limbs_bit_len(a_limbs).max(limbs_bit_len(b_limbs));
+        if pre_bits > max_bits {
+            return Err(BigIntOpErr::BitLimit(pre_bits));
+        }
         let limbs = add_mag(a_limbs, b_limbs);
-        check_bit_len(&limbs)?;
+        check_bit_len_limit(&limbs, max_bits)?;
         Ok(BigIntVal { neg: a_neg, limbs })
     } else {
         match BigIntVal::cmp_mag(a_limbs, b_limbs) {
             Ordering::Equal => Ok(BigIntVal::zero()),
-            Ordering::Greater => Ok(BigIntVal {
-                neg: a_neg,
-                limbs: sub_mag(a_limbs, b_limbs),
-            }),
-            Ordering::Less => Ok(BigIntVal {
-                neg: b_neg,
-                limbs: sub_mag(b_limbs, a_limbs),
-            }),
+            Ordering::Greater => {
+                let limbs = sub_mag(a_limbs, b_limbs);
+                check_bit_len_limit(&limbs, max_bits)?;
+                Ok(BigIntVal { neg: a_neg, limbs })
+            }
+            Ordering::Less => {
+                let limbs = sub_mag(b_limbs, a_limbs);
+                check_bit_len_limit(&limbs, max_bits)?;
+                Ok(BigIntVal { neg: b_neg, limbs })
+            }
         }
     }
 }
@@ -1364,7 +1403,12 @@ enum BitOp {
     Xor,
 }
 
-fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'static str> {
+fn bitwise_op_limit(
+    a: &BigIntVal,
+    b: &BigIntVal,
+    op: BitOp,
+    max_bits: usize,
+) -> Result<BigIntVal, BigIntOpErr> {
     if a.is_zero() && b.is_zero() {
         return Ok(BigIntVal::zero());
     }
@@ -1391,13 +1435,14 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
             while l > 0 && data[l - 1] == 0 {
                 l -= 1;
             }
-            return Ok(BigIntVal {
-                neg: false,
-                limbs: InlineLimbs::Inline {
-                    len: l as u8,
-                    data,
-                },
-            });
+            let limbs = InlineLimbs::Inline {
+                len: l as u8,
+                data,
+            };
+            if max_bits < INLINE_U32_CAP * 32 {
+                check_bit_len_limit(&limbs, max_bits)?;
+            }
+            return Ok(BigIntVal { neg: false, limbs });
         }
         let mut res = Vec::with_capacity(len);
         for i in 0..len {
@@ -1410,7 +1455,7 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
             });
         }
         let limbs = InlineLimbs::from_vec(res);
-        check_bit_len(&limbs)?;
+        check_bit_len_limit(&limbs, max_bits)?;
         return Ok(BigIntVal { neg: false, limbs });
     }
 
@@ -1464,7 +1509,7 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
     }
 
     let limbs = InlineLimbs::from_vec(res);
-    check_bit_len(&limbs)?;
+    check_bit_len_limit(&limbs, max_bits)?;
     let neg = if limbs.is_empty() { false } else { res_neg };
     Ok(BigIntVal { neg, limbs })
 }
@@ -1472,7 +1517,7 @@ fn bitwise_op(a: &BigIntVal, b: &BigIntVal, op: BitOp) -> Result<BigIntVal, &'st
 /// Parse validated non-empty decimal digits (already stripped of leading zeros) into limbs.
 fn parse_decimal_digits_into_limbs(
     digits: &str,
-    enforce_limit: bool,
+    max_bits: Option<usize>,
 ) -> Result<InlineLimbs, ParseBigIntErr> {
     if digits.is_empty() {
         return Ok(InlineLimbs::new());
@@ -1483,12 +1528,22 @@ fn parse_decimal_digits_into_limbs(
         for &b in digits.as_bytes() {
             val = val * 10 + (b - b'0') as u64;
         }
-        return Ok(InlineLimbs::from_u64(val));
+        let limbs = InlineLimbs::from_u64(val);
+        if let Some(lim) = max_bits {
+            let bits = limbs_bit_len(&limbs);
+            if bits > lim {
+                return Err(ParseBigIntErr::BitLimit(bits));
+            }
+        }
+        return Ok(limbs);
     }
-    if enforce_limit {
-        let min_bits = ((digits.len() - 1) as u128 * 3_321_928) / 1_000_000;
-        if min_bits >= MAX_BIGINT_BITS as u128 {
-            return Err(ParseBigIntErr::Range);
+    if let Some(lim) = max_bits {
+        // Exact lower bound: 10^(L-1) has floor((L-1)*log2(10)) + 1 bits.
+        let min_bits = ((digits.len() - 1) as u128 * 3_321_928) / 1_000_000 + 1;
+        if min_bits > lim as u128 {
+            return Err(ParseBigIntErr::BitLimit(
+                min_bits.min(usize::MAX as u128) as usize,
+            ));
         }
     }
     let bytes = digits.as_bytes();
@@ -1515,8 +1570,11 @@ fn parse_decimal_digits_into_limbs(
         }
     }
     trim_limbs_vec(&mut limbs);
-    if enforce_limit && limbs_bit_len(&limbs) > MAX_BIGINT_BITS {
-        return Err(ParseBigIntErr::Range);
+    if let Some(lim) = max_bits {
+        let bits = limbs_bit_len(&limbs);
+        if bits > lim {
+            return Err(ParseBigIntErr::BitLimit(bits));
+        }
     }
     Ok(InlineLimbs::from_vec(limbs))
 }
@@ -1692,7 +1750,7 @@ impl BigIntVal {
             return None;
         }
         let stripped = digits.trim_start_matches('0');
-        let limbs = parse_decimal_digits_into_limbs(stripped, false).ok()?;
+        let limbs = parse_decimal_digits_into_limbs(stripped, None).ok()?;
         let mut bi = Self { neg, limbs };
         bi.normalize();
         Some(bi)
@@ -1704,6 +1762,15 @@ impl BigIntVal {
     /// and unsigned `0b`/`0B`, `0o`/`0O`, `0x`/`0X` prefixed literals. Rejects signed radix
     /// strings, underscores, decimal points, exponents, and trailing `n` with `Syntax`.
     pub fn from_js_string(s: &str) -> Result<Self, ParseBigIntErr> {
+        Self::from_js_string_with_limit(s, MAX_BIGINT_BITS).map_err(|e| match e {
+            ParseBigIntErr::BitLimit(_) => ParseBigIntErr::Range,
+            other => other,
+        })
+    }
+
+    /// Same as [`Self::from_js_string`], enforcing an explicit `max_bits` cap and returning
+    /// `Err(ParseBigIntErr::BitLimit(actual_or_lower_bound_bits))` before allocating limbs.
+    pub fn from_js_string_with_limit(s: &str, max_bits: usize) -> Result<Self, ParseBigIntErr> {
         let trimmed = s.trim_matches(is_js_whitespace);
         if trimmed.is_empty() {
             return Ok(Self::zero());
@@ -1718,8 +1785,8 @@ impl BigIntVal {
             if stripped.is_empty() {
                 return Ok(Self::zero());
             }
-            if stripped.len() > MAX_BIGINT_BITS {
-                return Err(ParseBigIntErr::Range);
+            if stripped.len() > max_bits {
+                return Err(ParseBigIntErr::BitLimit(stripped.len()));
             }
             let nlimbs = stripped.len().div_ceil(32);
             let mut limbs = vec![0u32; nlimbs];
@@ -1749,8 +1816,8 @@ impl BigIntVal {
             let exact_bits = (stripped.len() - 1)
                 .saturating_mul(3)
                 .saturating_add((32 - d0.leading_zeros()) as usize);
-            if exact_bits > MAX_BIGINT_BITS {
-                return Err(ParseBigIntErr::Range);
+            if exact_bits > max_bits {
+                return Err(ParseBigIntErr::BitLimit(exact_bits));
             }
             let mut limbs: Vec<u32> = Vec::with_capacity(exact_bits.div_ceil(32));
             let bytes = stripped.as_bytes();
@@ -1797,8 +1864,8 @@ impl BigIntVal {
             let exact_bits = (stripped.len() - 1)
                 .saturating_mul(4)
                 .saturating_add((32 - d0.leading_zeros()) as usize);
-            if exact_bits > MAX_BIGINT_BITS {
-                return Err(ParseBigIntErr::Range);
+            if exact_bits > max_bits {
+                return Err(ParseBigIntErr::BitLimit(exact_bits));
             }
             let nlimbs = stripped.len().div_ceil(8);
             let mut limbs = vec![0u32; nlimbs];
@@ -1830,7 +1897,7 @@ impl BigIntVal {
             return Err(ParseBigIntErr::Syntax);
         }
         let stripped = digits.trim_start_matches('0');
-        let limbs = parse_decimal_digits_into_limbs(stripped, true)?;
+        let limbs = parse_decimal_digits_into_limbs(stripped, Some(max_bits))?;
         let mut bi = Self { neg, limbs };
         bi.normalize();
         Ok(bi)
@@ -2094,23 +2161,42 @@ impl BigIntVal {
     }
 
     pub fn add_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
-        add_signed(self.neg, &self.limbs, rhs.neg, &rhs.limbs)
+        self.add_checked_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn add_checked_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
+        add_signed_limit(self.neg, &self.limbs, rhs.neg, &rhs.limbs, max_bits)
     }
 
     pub fn sub_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
+        self.sub_checked_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn sub_checked_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         let rhs_neg = if rhs.is_zero() { false } else { !rhs.neg };
-        add_signed(self.neg, &self.limbs, rhs_neg, &rhs.limbs)
+        add_signed_limit(self.neg, &self.limbs, rhs_neg, &rhs.limbs, max_bits)
     }
 
     pub fn mul_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
+        self.mul_checked_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn mul_checked_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if self.is_zero() || rhs.is_zero() {
             return Ok(Self::zero());
         }
-        if self.bit_len() + rhs.bit_len() - 1 > MAX_BIGINT_BITS {
-            return Err("Maximum BigInt size exceeded");
+        let min_bits = self
+            .bit_len()
+            .saturating_add(rhs.bit_len())
+            .saturating_sub(1);
+        if min_bits > max_bits {
+            return Err(BigIntOpErr::BitLimit(min_bits));
         }
         let limbs = mul_mag(&self.limbs, &rhs.limbs);
-        check_bit_len(&limbs)?;
+        check_bit_len_limit(&limbs, max_bits)?;
         Ok(Self {
             neg: self.neg ^ rhs.neg,
             limbs,
@@ -2118,14 +2204,20 @@ impl BigIntVal {
     }
 
     pub fn sqr_checked(&self) -> Result<Self, &'static str> {
+        self.sqr_checked_limit(MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn sqr_checked_limit(&self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if self.is_zero() {
             return Ok(Self::zero());
         }
-        if self.bit_len() * 2 - 1 > MAX_BIGINT_BITS {
-            return Err("Maximum BigInt size exceeded");
+        let min_bits = self.bit_len().saturating_mul(2).saturating_sub(1);
+        if min_bits > max_bits {
+            return Err(BigIntOpErr::BitLimit(min_bits));
         }
         let limbs = sqr_mag(&self.limbs);
-        check_bit_len(&limbs)?;
+        check_bit_len_limit(&limbs, max_bits)?;
         Ok(Self { neg: false, limbs })
     }
 
@@ -2169,8 +2261,13 @@ impl BigIntVal {
     }
 
     pub fn pow_checked(&self, exp: &Self) -> Result<Self, &'static str> {
+        self.pow_checked_limit(exp, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn pow_checked_limit(&self, exp: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if exp.neg {
-            return Err("Exponent must be positive");
+            return Err(BigIntOpErr::NegExp);
         }
         if exp.is_zero() {
             return Ok(Self::from_u64(1));
@@ -2186,12 +2283,32 @@ impl BigIntVal {
             });
         }
         // Now |self| >= 2 and exp >= 1.
-        if exp.limbs.len() > 1 || exp.limbs[0] as usize > MAX_BIGINT_BITS {
-            return Err("Maximum BigInt size exceeded");
+        if exp.limbs.len() > 1 {
+            return Err(BigIntOpErr::BitLimit(usize::MAX));
         }
         let e = exp.limbs[0] as u64;
-        if ((self.bit_len() - 1) as u64).saturating_mul(e) >= MAX_BIGINT_BITS as u64 {
-            return Err("Maximum BigInt size exceeded");
+        let min_bits_int = ((self.bit_len() - 1) as u64)
+            .saturating_mul(e)
+            .saturating_add(1);
+        if min_bits_int > max_bits as u64 {
+            return Err(BigIntOpErr::BitLimit(
+                min_bits_int.min(usize::MAX as u64) as usize,
+            ));
+        }
+        // Tight O(1) lower bound using top limb (`|self| >= top * 2^((len-1)*32)`):
+        // rejects attacks like `3n ** 700_000n` instantly without wasted squaring!
+        if e > 1 {
+            let top = *self.limbs.last().unwrap() as f64;
+            let low_log2 = (((self.limbs.len() - 1) * 32) as f64 + top.log2() - 1e-12).max(1.0);
+            let est_min_bits = (low_log2 * (e as f64)).floor() + 1.0;
+            if est_min_bits > max_bits as f64 {
+                let bits = if est_min_bits >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    est_min_bits as usize
+                };
+                return Err(BigIntOpErr::BitLimit(bits));
+            }
         }
 
         let mut result = Self::from_u64(1);
@@ -2199,44 +2316,66 @@ impl BigIntVal {
         let mut p = e;
         while p > 0 {
             if (p & 1) != 0 {
-                result = result.mul_checked(&base)?;
+                result = result.mul_checked_limit(&base, max_bits)?;
             }
             p >>= 1;
             if p > 0 {
-                base = base.sqr_checked()?;
+                base = base.sqr_checked_limit(max_bits)?;
             }
         }
         Ok(result)
     }
 
     pub fn bitand(&self, rhs: &Self) -> Result<Self, &'static str> {
-        bitwise_op(self, rhs, BitOp::And)
+        self.bitand_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn bitand_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
+        bitwise_op_limit(self, rhs, BitOp::And, max_bits)
     }
 
     pub fn bitor(&self, rhs: &Self) -> Result<Self, &'static str> {
-        bitwise_op(self, rhs, BitOp::Or)
+        self.bitor_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn bitor_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
+        bitwise_op_limit(self, rhs, BitOp::Or, max_bits)
     }
 
     pub fn bitxor(&self, rhs: &Self) -> Result<Self, &'static str> {
-        bitwise_op(self, rhs, BitOp::Xor)
+        self.bitxor_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn bitxor_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
+        bitwise_op_limit(self, rhs, BitOp::Xor, max_bits)
     }
 
     /// Two's-complement bitwise NOT: `~x == -(x + 1)`.
     pub fn bitnot(&self) -> Result<Self, &'static str> {
-        let plus_one = self.add_checked(&Self::from_u64(1))?;
+        self.bitnot_limit(MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn bitnot_limit(&self, max_bits: usize) -> Result<Self, BigIntOpErr> {
+        let plus_one = self.add_checked_limit(&Self::from_u64(1), max_bits)?;
         Ok(plus_one.negate())
     }
 
-    fn shl_pos(&self, shift_mag: &[u32]) -> Result<Self, &'static str> {
+    fn shl_pos_limit(&self, shift_mag: &[u32], max_bits: usize) -> Result<Self, BigIntOpErr> {
         if self.is_zero() || shift_mag.is_empty() {
+            check_bit_len_limit(&self.limbs, max_bits)?;
             return Ok(self.clone());
         }
         if shift_mag.len() > 1 {
-            return Err("Maximum BigInt size exceeded");
+            return Err(BigIntOpErr::BitLimit(usize::MAX));
         }
         let k = shift_mag[0] as usize;
-        if self.bit_len().saturating_add(k) > MAX_BIGINT_BITS {
-            return Err("Maximum BigInt size exceeded");
+        let res_bits = self.bit_len().saturating_add(k);
+        if res_bits > max_bits {
+            return Err(BigIntOpErr::BitLimit(res_bits));
         }
         let limbs = shl_mag(&self.limbs, k);
         Ok(Self {
@@ -2318,43 +2457,63 @@ impl BigIntVal {
     }
 
     pub fn shl_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
+        self.shl_checked_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn shl_checked_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if rhs.is_zero() {
+            check_bit_len_limit(&self.limbs, max_bits)?;
             return Ok(self.clone());
         }
         if rhs.neg {
-            Ok(self.shr_pos(&rhs.limbs))
+            let res = self.shr_pos(&rhs.limbs);
+            check_bit_len_limit(&res.limbs, max_bits)?;
+            Ok(res)
         } else {
-            self.shl_pos(&rhs.limbs)
+            self.shl_pos_limit(&rhs.limbs, max_bits)
         }
     }
 
     pub fn shr_checked(&self, rhs: &Self) -> Result<Self, &'static str> {
+        self.shr_checked_limit(rhs, MAX_BIGINT_BITS)
+            .map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn shr_checked_limit(&self, rhs: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if rhs.is_zero() {
+            check_bit_len_limit(&self.limbs, max_bits)?;
             return Ok(self.clone());
         }
         if rhs.neg {
-            self.shl_pos(&rhs.limbs)
+            self.shl_pos_limit(&rhs.limbs, max_bits)
         } else {
-            Ok(self.shr_pos(&rhs.limbs))
+            let res = self.shr_pos(&rhs.limbs);
+            check_bit_len_limit(&res.limbs, max_bits)?;
+            Ok(res)
         }
     }
 
     /// `BigInt.asUintN(bits, x)`: `x mod 2^bits` in `[0, 2^bits - 1]`.
     pub fn as_uint_n(bits: u64, x: &Self) -> Result<Self, &'static str> {
+        Self::as_uint_n_limit(bits, x, MAX_BIGINT_BITS).map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn as_uint_n_limit(bits: u64, x: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if bits == 0 || x.is_zero() {
             return Ok(Self::zero());
         }
         if !x.neg {
             if bits >= x.bit_len() as u64 {
+                check_bit_len_limit(&x.limbs, max_bits)?;
                 return Ok(x.clone());
             }
-            return Ok(Self {
-                neg: false,
-                limbs: trunc_mag_bits(&x.limbs, bits),
-            });
+            let limbs = trunc_mag_bits(&x.limbs, bits);
+            check_bit_len_limit(&limbs, max_bits)?;
+            return Ok(Self { neg: false, limbs });
         }
-        if bits > MAX_BIGINT_BITS as u64 {
-            return Err("Maximum BigInt size exceeded");
+        if bits > max_bits as u64 {
+            return Err(BigIntOpErr::BitLimit(bits.min(usize::MAX as u64) as usize));
         }
         let m = trunc_mag_bits(&x.limbs, bits);
         if m.is_empty() {
@@ -2368,15 +2527,20 @@ impl BigIntVal {
 
     /// `BigInt.asIntN(bits, x)`: signed `bits`-bit two's-complement wrap in `[-2^(bits-1), 2^(bits-1) - 1]`.
     pub fn as_int_n(bits: u64, x: &Self) -> Result<Self, &'static str> {
+        Self::as_int_n_limit(bits, x, MAX_BIGINT_BITS).map_err(BigIntOpErr::as_str)
+    }
+
+    pub fn as_int_n_limit(bits: u64, x: &Self, max_bits: usize) -> Result<Self, BigIntOpErr> {
         if bits == 0 || x.is_zero() {
             return Ok(Self::zero());
         }
         // If `bits > x.bit_len()`, `x` already strictly fits inside `(-2^(bits-1), 2^(bits-1))`.
         // Handles huge `bits` like `2^53 - 1` with zero allocation!
         if bits > x.bit_len() as u64 {
+            check_bit_len_limit(&x.limbs, max_bits)?;
             return Ok(x.clone());
         }
-        let u = Self::as_uint_n(bits, x)?;
+        let u = Self::as_uint_n_limit(bits, x, max_bits)?;
         if u.is_zero() {
             return Ok(Self::zero());
         }
@@ -2548,6 +2712,47 @@ fn to_numeric(vm: &mut Vm, val: Value) -> Result<NumericVal, Value> {
     Ok(NumericVal::Number)
 }
 
+/// Effective BigInt bit-length cap `(limit_bits, enforced_as_termination)`.
+/// When `vm.heap.max_bigint_bits != 0`, breaching the cap triggers uncatchable
+/// `TerminationReason::BigIntBitLimit` (`KODRA_E8006`); otherwise throws standard `RangeError`.
+#[inline(always)]
+pub(crate) fn effective_max_bigint_bits(vm: &Vm) -> (usize, bool) {
+    let lim = vm.heap.max_bigint_bits;
+    if lim != 0 {
+        (lim.min(16 * 1024 * 1024), true)
+    } else {
+        (MAX_BIGINT_BITS, false)
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn bigint_bit_limit_err(
+    vm: &mut Vm,
+    bits: usize,
+    limit_bits: usize,
+    enforced: bool,
+) -> Value {
+    if enforced {
+        vm.trigger_termination(crate::sandbox::TerminationReason::BigIntBitLimit {
+            bits,
+            limit_bits,
+        })
+    } else {
+        vm.throw_range_error("Maximum BigInt size exceeded")
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_bigint_op_err(vm: &mut Vm, err: BigIntOpErr, limit_bits: usize, enforced: bool) -> Value {
+    match err {
+        BigIntOpErr::BitLimit(bits) => bigint_bit_limit_err(vm, bits, limit_bits, enforced),
+        BigIntOpErr::DivByZero => vm.throw_range_error("Division by zero"),
+        BigIntOpErr::NegExp => vm.throw_range_error("Exponent must be positive"),
+    }
+}
+
 /// Convert a primitive value (already produced by `ToPrimitive(val, Number)`) to `BigIntVal`
 /// per ECMA-262 §7.1.13 `ToBigInt`.
 fn to_bigint_from_prim(vm: &mut Vm, prim: Value) -> Result<BigIntVal, Value> {
@@ -2563,12 +2768,25 @@ fn to_bigint_from_prim(vm: &mut Vm, prim: Value) -> Result<BigIntVal, Value> {
     }
     if let Some(sid) = prim.as_str_id() {
         let s = vm.heap.str_ref(sid).to_owned();
-        return match BigIntVal::from_js_string(&s) {
+        let (max_bits, enforced) = effective_max_bigint_bits(vm);
+        if vm.heap.max_heap_bytes != 0 && s.len() > 256 {
+            let est_bytes = (s.len() / 2).min(max_bits.div_ceil(8));
+            vm.ensure_heap_budget_or_oom(est_bytes)?;
+        }
+        return match BigIntVal::from_js_string_with_limit(&s, max_bits) {
             Ok(bi) => Ok(bi),
             Err(ParseBigIntErr::Syntax) => {
                 Err(vm.throw_syntax_error(format!("Cannot convert {s} to a BigInt")))
             }
-            Err(ParseBigIntErr::Range) => Err(vm.throw_range_error("Maximum BigInt size exceeded")),
+            Err(ParseBigIntErr::Range) => Err(bigint_bit_limit_err(
+                vm,
+                max_bits.saturating_add(1),
+                max_bits,
+                enforced,
+            )),
+            Err(ParseBigIntErr::BitLimit(bits)) => {
+                Err(bigint_bit_limit_err(vm, bits, max_bits, enforced))
+            }
         };
     }
     if prim.is_undefined() {
@@ -2648,7 +2866,14 @@ fn bigint_ctor_fn(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     let prim = to_primitive_with_hint(vm, arg, PrimHint::Number)?;
     if let Some(f) = prim.as_number() {
         return match BigIntVal::from_f64_exact(f) {
-            Some(bi) => Ok(alloc_bigint_val(vm, bi)),
+            Some(bi) => {
+                let (max_bits, enforced) = effective_max_bigint_bits(vm);
+                let bits = bi.bit_len();
+                if enforced && bits > max_bits {
+                    return Err(bigint_bit_limit_err(vm, bits, max_bits, true));
+                }
+                Ok(alloc_bigint_val(vm, bi))
+            }
             None => Err(vm.throw_range_error(format!(
                 "The number {f} cannot be converted to a BigInt because it is not an integer"
             ))),
@@ -2663,9 +2888,10 @@ fn bigint_as_int_n(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
     let bigint_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let bits = to_index(vm, bits_val)?;
     let bi = to_bigint(vm, bigint_val)?;
-    match BigIntVal::as_int_n(bits, &bi) {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    match BigIntVal::as_int_n_limit(bits, &bi, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -2674,10 +2900,36 @@ fn bigint_as_uint_n(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
     let bigint_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let bits = to_index(vm, bits_val)?;
     let bi = to_bigint(vm, bigint_val)?;
-    match BigIntVal::as_uint_n(bits, &bi) {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    match BigIntVal::as_uint_n_limit(bits, &bi, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
+}
+
+#[inline]
+fn check_bigint_to_string_limits(vm: &mut Vm, bi: &BigIntVal, radix: u32) -> Result<(), Value> {
+    let bits = bi.bit_len();
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    if enforced && bits > max_bits {
+        return Err(bigint_bit_limit_err(vm, bits, max_bits, true));
+    }
+    if vm.heap.max_heap_bytes != 0 || vm.heap.max_string_bytes != 0 {
+        let est_chars = if bits == 0 {
+            1
+        } else if radix == 2 {
+            bits + 2
+        } else if radix == 16 {
+            bits.div_ceil(4) + 2
+        } else {
+            ((bits as f64) / (radix as f64).log2()).ceil() as usize + 2
+        };
+        if vm.heap.max_string_bytes != 0 && est_chars > vm.heap.max_string_bytes {
+            return Err(vm.throw_range_error("Invalid string length"));
+        }
+        vm.ensure_heap_budget_or_oom(est_chars)?;
+    }
+    Ok(())
 }
 
 fn bigint_proto_to_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2695,6 +2947,7 @@ fn bigint_proto_to_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Va
         }
         r as u32
     };
+    check_bigint_to_string_limits(vm, &bi, radix)?;
     let s = bi.to_str_radix(radix);
     Ok(Value::from_str_id(vm.heap.alloc_string(s)))
 }
@@ -2705,7 +2958,9 @@ fn bigint_proto_to_locale_string(
     _args: &[Value],
 ) -> Result<Value, Value> {
     let bid = this_bigint_value(vm, this, "toLocaleString")?;
-    let s = vm.heap.bigints[bid as usize].to_decimal_string();
+    let bi = vm.heap.bigints[bid as usize].clone();
+    check_bigint_to_string_limits(vm, &bi, 10)?;
+    let s = bi.to_decimal_string();
     Ok(Value::from_str_id(vm.heap.alloc_string(s)))
 }
 
@@ -2837,11 +3092,13 @@ fn owned_prim_to_string(vm: &mut Vm, p: OwnedPrim) -> Result<String, Value> {
 
 #[inline(never)]
 pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].add_checked(&vm.heap.bigints[bid as usize]);
+        let res = vm.heap.bigints[aid as usize]
+            .add_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let lprim_val = to_primitive_with_hint(vm, a, PrimHint::Default)?;
@@ -2851,15 +3108,23 @@ pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
 
     if matches!(lprim, OwnedPrim::Str(_)) || matches!(rprim, OwnedPrim::Str(_)) {
         let mut s = owned_prim_to_string(vm, lprim)?;
-        s.push_str(&owned_prim_to_string(vm, rprim)?);
+        let rhs_s = owned_prim_to_string(vm, rprim)?;
+        let total = s.len().saturating_add(rhs_s.len());
+        if vm.heap.max_string_bytes != 0 && total > vm.heap.max_string_bytes {
+            return Err(vm.throw_range_error("Invalid string length"));
+        }
+        vm.ensure_heap_budget_or_oom(total)?;
+        s.push_str(&rhs_s);
         return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
     }
 
     match (lprim, rprim) {
-        (OwnedPrim::BigInt(ba), OwnedPrim::BigInt(bb)) => match ba.add_checked(&bb) {
-            Ok(res) => Ok(alloc_bigint_val(vm, res)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
-        },
+        (OwnedPrim::BigInt(ba), OwnedPrim::BigInt(bb)) => {
+            match ba.add_checked_limit(&bb, max_bits) {
+                Ok(res) => Ok(alloc_bigint_val(vm, res)),
+                Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
+            }
+        }
         (OwnedPrim::BigInt(_), OwnedPrim::Other(v))
         | (OwnedPrim::Other(v), OwnedPrim::BigInt(_)) => {
             // Run `ToNumber` first so Symbol throws its standard TypeError
@@ -2879,17 +3144,19 @@ pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
 
 #[inline(never)]
 pub(crate) fn bigint_sub(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].sub_checked(&vm.heap.bigints[bid as usize]);
+        let res = vm.heap.bigints[aid as usize]
+            .sub_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.sub_checked(&bb) {
+    match ba.sub_checked_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -2906,12 +3173,17 @@ fn alloc_u64_result(vm: &mut Vm, neg: bool, words: &[u64]) -> Value {
     if n == 1 && !neg && words[0] == 1 {
         return Value::from_bigint_id(vm.heap.bigint_one_id);
     }
-    if n > (INLINE_U32_CAP / 2) {
+    let spilled = n > (INLINE_U32_CAP / 2);
+    if spilled {
         vm.heap.has_heap_bigints = true;
     }
     let (id, slot) = vm.heap.alloc_bigint_slot();
     slot.neg = neg;
     slot.limbs.write_u64_trimmed(&words[..n]);
+    let extra = if spilled { slot.heap_bytes() } else { 0 };
+    if extra != 0 {
+        vm.heap.charge_bytes(extra);
+    }
     Value::from_bigint_id(id)
 }
 
@@ -3269,7 +3541,11 @@ pub(crate) fn bigint_mul_mod_ids(
     if a_len == 0 || b_len == 0 {
         return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
     }
-    if a_len <= 8 && b_len <= 8 && m_len <= 16 {
+    if a_len <= 8
+        && b_len <= 8
+        && m_len <= 16
+        && (vm.heap.max_bigint_bits == 0 || vm.heap.max_bigint_bits >= 512)
+    {
         let prod_neg = a_neg ^ b_neg;
         let prod = if aid == bid {
             let mut aw = [0u64; 4];
@@ -3435,7 +3711,10 @@ pub(crate) fn bigint_mul_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
     if a_len == 0 || b_len == 0 {
         return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
     }
-    if a_len <= 8 && b_len <= 8 {
+    if a_len <= 8
+        && b_len <= 8
+        && (vm.heap.max_bigint_bits == 0 || vm.heap.max_bigint_bits >= 512)
+    {
         if aid == bid {
             let na = a_len.div_ceil(2);
             if na == 1 {
@@ -3463,14 +3742,21 @@ pub(crate) fn bigint_mul_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
         let out = mul_4x4_words(aw, bw);
         return Ok(alloc_u64_result(vm, neg, &out[..na + nb]));
     }
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    if vm.heap.max_heap_bytes != 0 {
+        let est_bytes = (a_len.saturating_add(b_len)).saturating_mul(4);
+        if est_bytes > 64 {
+            vm.ensure_heap_budget_or_oom(est_bytes)?;
+        }
+    }
     let res = if aid == bid {
-        vm.heap.bigints[aid as usize].sqr_checked()
+        vm.heap.bigints[aid as usize].sqr_checked_limit(max_bits)
     } else {
-        vm.heap.bigints[aid as usize].mul_checked(&vm.heap.bigints[bid as usize])
+        vm.heap.bigints[aid as usize].mul_checked_limit(&vm.heap.bigints[bid as usize], max_bits)
     };
     match res {
         Ok(v) => Ok(alloc_bigint_val(vm, v)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3685,10 +3971,23 @@ pub(crate) fn bigint_shr_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
             return Ok(Value::from_bigint_id(id));
         }
     }
-    let res = vm.heap.bigints[aid as usize].shr_checked(&vm.heap.bigints[bid as usize]);
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    if vm.heap.max_heap_bytes != 0 {
+        let ba = &vm.heap.bigints[aid as usize];
+        let bb = &vm.heap.bigints[bid as usize];
+        if bb.neg && !ba.is_zero() && bb.limbs.len() == 1 {
+            let est_bits = ba.bit_len().saturating_add(bb.limbs[0] as usize).min(max_bits);
+            let est_bytes = est_bits.div_ceil(8);
+            if est_bytes > 64 {
+                vm.ensure_heap_budget_or_oom(est_bytes)?;
+            }
+        }
+    }
+    let res = vm.heap.bigints[aid as usize]
+        .shr_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
     match res {
         Ok(v) => Ok(alloc_bigint_val(vm, v)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3730,9 +4029,10 @@ pub(crate) fn bigint_mul(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
         return bigint_mul_ids(vm, aid, bid);
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.mul_checked(&bb) {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    match ba.mul_checked_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3766,22 +4066,40 @@ pub(crate) fn bigint_mod(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
 
 #[inline(never)]
 pub(crate) fn bigint_pow(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].pow_checked(&vm.heap.bigints[bid as usize]);
+        if vm.heap.max_heap_bytes != 0 {
+            let ba = &vm.heap.bigints[aid as usize];
+            let bb = &vm.heap.bigints[bid as usize];
+            if !bb.neg && !ba.is_zero() && ba.bit_len() >= 2 && bb.limbs.len() == 1 {
+                let est_bits = (ba.bit_len() - 1)
+                    .saturating_mul(bb.limbs[0] as usize)
+                    .saturating_add(1);
+                if est_bits <= max_bits {
+                    let est_bytes = est_bits.div_ceil(8);
+                    if est_bytes > 64 {
+                        vm.ensure_heap_budget_or_oom(est_bytes)?;
+                    }
+                }
+            }
+        }
+        let res = vm.heap.bigints[aid as usize]
+            .pow_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.pow_checked(&bb) {
+    match ba.pow_checked_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_bitand(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
         // Ultra-fast parity mask (`x & 1n` / `1n & x`): mathematically exact for both positive
         // and negative two's-complement integers (`(-x) & 1 == (~x + 1) & 1 == x & 1`)!
@@ -3803,64 +4121,83 @@ pub(crate) fn bigint_bitand(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Va
                 vm.heap.bigint_zero_id
             }));
         }
-        let res = ba.bitand(bb);
+        let res = ba.bitand_limit(bb, max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.bitand(&bb) {
+    match ba.bitand_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_bitor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].bitor(&vm.heap.bigints[bid as usize]);
+        let res = vm.heap.bigints[aid as usize]
+            .bitor_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.bitor(&bb) {
+    match ba.bitor_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_bitxor(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].bitxor(&vm.heap.bigints[bid as usize]);
+        let res = vm.heap.bigints[aid as usize]
+            .bitxor_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.bitxor(&bb) {
+    match ba.bitxor_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_shl(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
-        let res = vm.heap.bigints[aid as usize].shl_checked(&vm.heap.bigints[bid as usize]);
+        if vm.heap.max_heap_bytes != 0 {
+            let ba = &vm.heap.bigints[aid as usize];
+            let bb = &vm.heap.bigints[bid as usize];
+            if !bb.neg && !ba.is_zero() && bb.limbs.len() == 1 {
+                let est_bits = ba.bit_len().saturating_add(bb.limbs[0] as usize);
+                if est_bits <= max_bits {
+                    let est_bytes = est_bits.div_ceil(8);
+                    if est_bytes > 64 {
+                        vm.ensure_heap_budget_or_oom(est_bytes)?;
+                    }
+                }
+            }
+        }
+        let res = vm.heap.bigints[aid as usize]
+            .shl_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
             Ok(v) => Ok(alloc_bigint_val(vm, v)),
-            Err(msg) => Err(vm.throw_range_error(msg)),
+            Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
         };
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.shl_checked(&bb) {
+    match ba.shl_checked_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3870,9 +4207,10 @@ pub(crate) fn bigint_shr(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
         return bigint_shr_ids(vm, aid, bid);
     }
     let (ba, bb) = require_both_bigints(vm, a, b)?;
-    match ba.shr_checked(&bb) {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    match ba.shr_checked_limit(&bb, max_bits) {
         Ok(res) => Ok(alloc_bigint_val(vm, res)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3891,30 +4229,33 @@ pub(crate) fn bigint_neg(vm: &mut Vm, a: Value) -> Result<Value, Value> {
 
 #[inline(never)]
 pub(crate) fn bigint_bitnot(vm: &mut Vm, a: Value) -> Result<Value, Value> {
-    let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].bitnot();
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
+    let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize].bitnot_limit(max_bits);
     match res {
         Ok(v) => Ok(alloc_bigint_val(vm, v)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_inc(vm: &mut Vm, a: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize]
-        .add_checked(&BigIntVal::from_u64(1));
+        .add_checked_limit(&BigIntVal::from_u64(1), max_bits);
     match res {
         Ok(v) => Ok(alloc_bigint_val(vm, v)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
 #[inline(never)]
 pub(crate) fn bigint_dec(vm: &mut Vm, a: Value) -> Result<Value, Value> {
+    let (max_bits, enforced) = effective_max_bigint_bits(vm);
     let res = vm.heap.bigints[a.as_bigint_id().unwrap() as usize]
-        .sub_checked(&BigIntVal::from_u64(1));
+        .sub_checked_limit(&BigIntVal::from_u64(1), max_bits);
     match res {
         Ok(v) => Ok(alloc_bigint_val(vm, v)),
-        Err(msg) => Err(vm.throw_range_error(msg)),
+        Err(err) => Err(map_bigint_op_err(vm, err, max_bits, enforced)),
     }
 }
 
@@ -3937,7 +4278,7 @@ fn bigint_compare(vm: &mut Vm, a: Value, b: Value) -> Result<Option<Ordering>, V
         (OwnedPrim::BigInt(ba), OwnedPrim::Str(sb)) => match BigIntVal::from_js_string(&sb) {
             Ok(bb) => Ok(Some(ba.cmp(&bb))),
             Err(ParseBigIntErr::Syntax) => Ok(None),
-            Err(ParseBigIntErr::Range) => {
+            Err(ParseBigIntErr::Range | ParseBigIntErr::BitLimit(_)) => {
                 // Valid huge integer string exceeding MAX_BIGINT_BITS: compare by its sign.
                 let s_neg = sb.trim_matches(is_js_whitespace).starts_with('-');
                 Ok(Some(if s_neg { Ordering::Greater } else { Ordering::Less }))
@@ -3946,7 +4287,7 @@ fn bigint_compare(vm: &mut Vm, a: Value, b: Value) -> Result<Option<Ordering>, V
         (OwnedPrim::Str(sa), OwnedPrim::BigInt(bb)) => match BigIntVal::from_js_string(&sa) {
             Ok(ba) => Ok(Some(ba.cmp(&bb))),
             Err(ParseBigIntErr::Syntax) => Ok(None),
-            Err(ParseBigIntErr::Range) => {
+            Err(ParseBigIntErr::Range | ParseBigIntErr::BitLimit(_)) => {
                 let s_neg = sa.trim_matches(is_js_whitespace).starts_with('-');
                 Ok(Some(if s_neg { Ordering::Less } else { Ordering::Greater }))
             }

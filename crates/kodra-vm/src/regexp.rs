@@ -21,15 +21,92 @@
 //!      `^C+$` patterns and full `\p{...}` / lookaround / backreference / ES2025 modifier support)
 
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
 const MAX_BACKTRACK_STEPS: usize = 20_000_000;
 const MAX_BACKTRACK_POPS: usize = 500_000;
+const MAX_REGEXP_PATTERN_CHARS: usize = 256 * 1024;
+const MAX_REGEXP_NESTING: usize = 256;
+const MAX_REGEXP_CAPTURES: usize = 4096;
+const MAX_REGEXP_LOOPS: usize = 4096;
+const MAX_REGEXP_CODE: usize = 65_536;
+const MAX_CACHEABLE_PATTERN_BYTES: usize = 8192;
+const MAX_SCRATCH_RETAIN_CAP: usize = 65_536;
 const INLINE_CAPS_MAX: usize = 16;
 const L1_CACHE_SIZE: usize = 64; // power of 2
 const L2_CACHE_MAX: usize = 512;
+
+thread_local! {
+    /// Active sandbox per-match RegExp step limit (`0` = engine default unlimited / 20M safety cap).
+    static ACTIVE_MAX_REGEXP_STEPS: Cell<u64> = const { Cell::new(0) };
+    /// Non-zero (`configured_limit`) when a RegExp execution aborted due to `ACTIVE_MAX_REGEXP_STEPS`.
+    static REGEXP_STEP_LIMIT_HIT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Set the active thread-local anti-ReDoS RegExp step limit (`0` = unrestricted).
+/// Clears any prior hit latch and returns the previous limit.
+#[inline]
+pub fn set_active_regexp_step_limit(limit: u64) -> u64 {
+    REGEXP_STEP_LIMIT_HIT.with(|c| c.set(0));
+    ACTIVE_MAX_REGEXP_STEPS.with(|c| {
+        let prev = c.get();
+        c.set(limit);
+        prev
+    })
+}
+
+/// Read the active thread-local anti-ReDoS RegExp step limit (`0` = unrestricted).
+#[inline(always)]
+pub fn active_regexp_step_limit() -> u64 {
+    ACTIVE_MAX_REGEXP_STEPS.with(|c| c.get())
+}
+
+/// Consume and return `Some(limit)` if a RegExp match aborted due to `max_regexp_steps`.
+#[inline]
+pub fn take_regexp_step_limit_exceeded() -> Option<u64> {
+    REGEXP_STEP_LIMIT_HIT.with(|c| {
+        let v = c.get();
+        if v != 0 {
+            c.set(0);
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+/// Trigger uncatchable `TerminationReason::RegExpStepLimit` (`KODRA_E8005`) on `vm` if the
+/// most recent RegExp execution exceeded `max_regexp_steps`.
+#[inline]
+pub fn check_regexp_step_limit(vm: &mut crate::vm::Vm) -> Result<(), crate::value::Value> {
+    if let Some(limit) = take_regexp_step_limit_exceeded() {
+        return Err(vm.trigger_termination(crate::sandbox::TerminationReason::RegExpStepLimit {
+            limit,
+        }));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn mark_regexp_step_limit_exceeded(enforced_limit: u64) {
+    if enforced_limit != 0 {
+        REGEXP_STEP_LIMIT_HIT.with(|c| c.set(enforced_limit));
+    }
+}
+
+#[inline(always)]
+fn effective_regexp_limits() -> (usize, usize, u64) {
+    let lim = active_regexp_step_limit();
+    if lim != 0 {
+        let s = (lim as usize).min(MAX_BACKTRACK_STEPS);
+        (s, s.min(MAX_BACKTRACK_POPS), lim)
+    } else {
+        (MAX_BACKTRACK_STEPS, MAX_BACKTRACK_POPS, 0)
+    }
+}
 
 // ============================================================================
 // Unicode Properties (ECMA-262 \p{...} / \P{...})
@@ -1154,6 +1231,7 @@ struct RxParser {
     flags: RegExpFlags,
     capture_count: usize,
     group_names: Vec<Option<String>>,
+    depth: usize,
 }
 
 impl RxParser {
@@ -1164,6 +1242,7 @@ impl RxParser {
             flags,
             capture_count: 0,
             group_names: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -1280,6 +1359,16 @@ impl RxParser {
     }
 
     fn parse_group(&mut self) -> Result<(Node, bool), String> {
+        if self.depth >= MAX_REGEXP_NESTING {
+            return Err("Regular expression nesting too deep".into());
+        }
+        self.depth += 1;
+        let res = self.parse_group_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_group_inner(&mut self) -> Result<(Node, bool), String> {
         let (node, quantifiable) = if self.peek() == Some('?') {
             self.pos += 1;
             match self.bump() {
@@ -1357,6 +1446,9 @@ impl RxParser {
                             .any(|n| n.as_deref() == Some(name.as_str()))
                         {
                             return Err(format!("Duplicate capture group name '{name}'"));
+                        }
+                        if self.capture_count >= MAX_REGEXP_CAPTURES {
+                            return Err("Too many capture groups in regular expression".into());
                         }
                         self.capture_count += 1;
                         let idx = self.capture_count;
@@ -1471,6 +1563,9 @@ impl RxParser {
                 _ => return Err("Invalid group in regular expression".into()),
             }
         } else {
+            if self.capture_count >= MAX_REGEXP_CAPTURES {
+                return Err("Too many capture groups in regular expression".into());
+            }
             self.capture_count += 1;
             let idx = self.capture_count;
             self.group_names.push(None);
@@ -3083,6 +3178,9 @@ impl AsciiCompiler {
     }
 
     fn emit_node(&mut self, node: &Node, flags: (bool, bool, bool), follow: FollowSet) {
+        if self.code.len() > MAX_REGEXP_CODE || self.num_loops > MAX_REGEXP_LOOPS {
+            return;
+        }
         let (ic, ml, dot_all) = flags;
         match node {
             Node::Empty => {}
@@ -4249,6 +4347,22 @@ impl ExecScratch {
             failed_memo: Vec::new(),
         }
     }
+
+    #[inline]
+    fn shrink_if_oversized(&mut self) {
+        if self.bt_stack.capacity() > MAX_SCRATCH_RETAIN_CAP {
+            self.bt_stack = Vec::with_capacity(64);
+        }
+        if self.cap_undo.capacity() > MAX_SCRATCH_RETAIN_CAP {
+            self.cap_undo = Vec::with_capacity(64);
+        }
+        if self.loop_undo.capacity() > MAX_SCRATCH_RETAIN_CAP {
+            self.loop_undo = Vec::with_capacity(32);
+        }
+        if self.failed_memo.capacity() > MAX_SCRATCH_RETAIN_CAP / 8 {
+            self.failed_memo = Vec::new();
+        }
+    }
 }
 
 thread_local! {
@@ -4325,6 +4439,9 @@ struct RxCompiler {
 
 impl RxCompiler {
     fn emit_node(&mut self, node: &Node, cur_flags: (bool, bool, bool)) {
+        if self.code.len() > MAX_REGEXP_CODE || self.num_loops > MAX_REGEXP_LOOPS {
+            return;
+        }
         match node {
             Node::Empty => {}
             Node::Seq(xs) => {
@@ -4687,9 +4804,11 @@ impl CompiledRegex {
         }
         let compiled = Self::compile_uncached(pattern, flags_str)?;
         let res = (f_opt.take().unwrap())(&compiled.0);
-        REGEX_CACHE.with(|cell| {
-            cell.borrow_mut().insert(pattern, flags_str, compiled);
-        });
+        if pattern.len() <= MAX_CACHEABLE_PATTERN_BYTES {
+            REGEX_CACHE.with(|cell| {
+                cell.borrow_mut().insert(pattern, flags_str, compiled);
+            });
+        }
         Ok(res)
     }
 
@@ -4718,14 +4837,21 @@ impl CompiledRegex {
             return Ok(c);
         }
         let compiled = Self::compile_uncached(pattern, flags_str)?;
-        REGEX_CACHE.with(|cell| {
-            cell.borrow_mut()
-                .insert(pattern, flags_str, compiled.clone());
-        });
+        if pattern.len() <= MAX_CACHEABLE_PATTERN_BYTES {
+            REGEX_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .insert(pattern, flags_str, compiled.clone());
+            });
+        }
         Ok(compiled)
     }
 
     fn compile_uncached(pattern: &str, flags_str: &str) -> Result<Self, String> {
+        if pattern.len() > MAX_REGEXP_PATTERN_CHARS * 4
+            || pattern.chars().count() > MAX_REGEXP_PATTERN_CHARS
+        {
+            return Err("Regular expression pattern too large".into());
+        }
         let flags = RegExpFlags::parse(flags_str)?;
         let (ast, num_captures, group_names) = RxParser::new(pattern, flags).parse()?;
         let has_named = group_names.iter().any(|n| n.is_some());
@@ -4735,6 +4861,9 @@ impl CompiledRegex {
         // 1. Compile ASCII fast bytecode + peephole superinstruction fusion
         let mut ascii_comp = AsciiCompiler::new();
         ascii_comp.emit_node(&ast, init_flags, FollowSet::END_OF_MATCH);
+        if ascii_comp.code.len() > MAX_REGEXP_CODE || ascii_comp.num_loops > MAX_REGEXP_LOOPS {
+            return Err("Regular expression too complex".into());
+        }
         ascii_comp.code.push(AsciiInst::Match);
         ascii_comp.optimize_peephole(anchored_start_unicode);
         let prefilter = ascii_comp.build_prefilter(&ast, init_flags);
@@ -4749,6 +4878,9 @@ impl CompiledRegex {
             num_loops: 0,
         };
         uni_comp.emit_node(&ast, init_flags);
+        if uni_comp.code.len() > MAX_REGEXP_CODE || uni_comp.num_loops > MAX_REGEXP_LOOPS {
+            return Err("Regular expression too complex".into());
+        }
         uni_comp.code.push(RxInst::Match);
 
         let fast_path = if num_captures == 0 && !flags.multiline {
@@ -4905,21 +5037,54 @@ impl CompiledRegexInner {
         start_pos: usize,
         sticky: bool,
     ) -> Option<(usize, usize)> {
+        let enforced_limit = active_regexp_step_limit();
+        if enforced_limit != 0 {
+            return self.find_ascii_bounds_det_impl::<true>(bytes, start_pos, sticky, enforced_limit);
+        }
+        self.find_ascii_bounds_det_impl::<false>(bytes, start_pos, sticky, 0)
+    }
+
+    #[inline]
+    fn find_ascii_bounds_det_impl<const TRACKED: bool>(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        enforced_limit: u64,
+    ) -> Option<(usize, usize)> {
         let len = bytes.len();
         if start_pos > len {
             return None;
         }
+        let step_limit = if TRACKED {
+            (enforced_limit as usize).min(MAX_BACKTRACK_STEPS)
+        } else {
+            usize::MAX
+        };
+        let mut steps = 0usize;
         if sticky {
-            let end = self.run_ascii_det_no_caps(bytes, 0, start_pos)?;
-            return Some((start_pos, end));
+            let res = self.run_ascii_det_no_caps::<TRACKED>(bytes, 0, start_pos, &mut steps, step_limit);
+            if TRACKED && res.is_none() && steps > step_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
+            }
+            return res.map(|end| (start_pos, end));
         }
         match self.prefilter {
             Prefilter::AnchoredStart => {
                 if start_pos != 0 {
                     return None;
                 }
-                let end = self.run_ascii_det_no_caps(bytes, self.ascii_anchored_entry_pc, 0)?;
-                Some((0, end))
+                let res = self.run_ascii_det_no_caps::<TRACKED>(
+                    bytes,
+                    self.ascii_anchored_entry_pc,
+                    0,
+                    &mut steps,
+                    step_limit,
+                );
+                if TRACKED && res.is_none() && steps > step_limit {
+                    mark_regexp_step_limit_exceeded(enforced_limit);
+                }
+                res.map(|end| (0, end))
             }
             Prefilter::WholeLiteralThenDigits {
                 off,
@@ -4954,6 +5119,13 @@ impl CompiledRegexInner {
                     if end - dstart >= min as usize {
                         return Some((hit, end));
                     }
+                    if TRACKED {
+                        steps = steps.saturating_add(1 + ((end - dstart) >> 2));
+                        if steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
+                        }
+                    }
                     search = hit + 1;
                 }
                 None
@@ -4985,12 +5157,18 @@ impl CompiledRegexInner {
                     rare2_exact,
                     ic,
                 ) {
-                    if let Some(end) = self.run_ascii_det_no_caps(
+                    if let Some(end) = self.run_ascii_det_no_caps::<TRACKED>(
                         bytes,
                         resume_pc as usize,
                         hit + skip_bytes as usize,
+                        &mut steps,
+                        step_limit,
                     ) {
                         return Some((hit, end));
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                     search = hit + 1;
                 }
@@ -5001,8 +5179,14 @@ impl CompiledRegexInner {
                 while search < len {
                     let rel = find_byte_swar(&bytes[search..], b)?;
                     let hit = search + rel;
-                    if let Some(end) = self.run_ascii_det_no_caps(bytes, 0, hit) {
+                    if let Some(end) =
+                        self.run_ascii_det_no_caps::<TRACKED>(bytes, 0, hit, &mut steps, step_limit)
+                    {
                         return Some((hit, end));
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                     search = hit + 1;
                 }
@@ -5012,8 +5196,18 @@ impl CompiledRegexInner {
                 let mut pos = start_pos;
                 while pos < len {
                     if set.contains(bytes[pos]) {
-                        if let Some(end) = self.run_ascii_det_no_caps(bytes, 0, pos) {
+                        if let Some(end) = self.run_ascii_det_no_caps::<TRACKED>(
+                            bytes,
+                            0,
+                            pos,
+                            &mut steps,
+                            step_limit,
+                        ) {
                             return Some((pos, end));
+                        }
+                        if TRACKED && steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
                         }
                     }
                     pos += 1;
@@ -5022,8 +5216,14 @@ impl CompiledRegexInner {
             }
             Prefilter::None => {
                 for pos in start_pos..=len {
-                    if let Some(end) = self.run_ascii_det_no_caps(bytes, 0, pos) {
+                    if let Some(end) =
+                        self.run_ascii_det_no_caps::<TRACKED>(bytes, 0, pos, &mut steps, step_limit)
+                    {
                         return Some((pos, end));
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                 }
                 None
@@ -5064,16 +5264,62 @@ impl CompiledRegexInner {
         sticky: bool,
         out: &mut AsciiMatch,
     ) -> bool {
+        let enforced_limit = active_regexp_step_limit();
+        if enforced_limit != 0 {
+            return self.find_ascii_det_into_impl::<true>(bytes, start_pos, sticky, out, enforced_limit);
+        }
+        self.find_ascii_det_into_impl::<false>(bytes, start_pos, sticky, out, 0)
+    }
+
+    #[inline]
+    fn find_ascii_det_into_impl<const TRACKED: bool>(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+        enforced_limit: u64,
+    ) -> bool {
         let len = bytes.len();
+        let step_limit = if TRACKED {
+            (enforced_limit as usize).min(MAX_BACKTRACK_STEPS)
+        } else {
+            usize::MAX
+        };
+        let mut steps = 0usize;
         if sticky {
-            return self.exec_ascii_det_into(bytes, 0, start_pos, start_pos, out);
+            let ok = self.exec_ascii_det_into::<TRACKED>(
+                bytes,
+                0,
+                start_pos,
+                start_pos,
+                out,
+                &mut steps,
+                step_limit,
+            );
+            if TRACKED && !ok && steps > step_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
+            }
+            return ok;
         }
         match self.prefilter {
             Prefilter::AnchoredStart => {
                 if start_pos != 0 {
                     return false;
                 }
-                self.exec_ascii_det_into(bytes, self.ascii_anchored_entry_pc, 0, 0, out)
+                let ok = self.exec_ascii_det_into::<TRACKED>(
+                    bytes,
+                    self.ascii_anchored_entry_pc,
+                    0,
+                    0,
+                    out,
+                    &mut steps,
+                    step_limit,
+                );
+                if TRACKED && !ok && steps > step_limit {
+                    mark_regexp_step_limit_exceeded(enforced_limit);
+                }
+                ok
             }
             Prefilter::WholeLiteralThenDigits {
                 off,
@@ -5112,6 +5358,13 @@ impl CompiledRegexInner {
                         out.extra_caps = None;
                         return true;
                     }
+                    if TRACKED {
+                        steps = steps.saturating_add(1 + ((end - dstart) >> 2));
+                        if steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return false;
+                        }
+                    }
                     search = hit + 1;
                 }
                 false
@@ -5143,14 +5396,20 @@ impl CompiledRegexInner {
                     rare2_exact,
                     ic,
                 ) {
-                    if self.exec_ascii_det_into(
+                    if self.exec_ascii_det_into::<TRACKED>(
                         bytes,
                         resume_pc as usize,
                         hit + skip_bytes as usize,
                         hit,
                         out,
+                        &mut steps,
+                        step_limit,
                     ) {
                         return true;
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return false;
                     }
                     search = hit + 1;
                 }
@@ -5163,8 +5422,20 @@ impl CompiledRegexInner {
                         return false;
                     };
                     let hit = search + rel;
-                    if self.exec_ascii_det_into(bytes, 0, hit, hit, out) {
+                    if self.exec_ascii_det_into::<TRACKED>(
+                        bytes,
+                        0,
+                        hit,
+                        hit,
+                        out,
+                        &mut steps,
+                        step_limit,
+                    ) {
                         return true;
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return false;
                     }
                     search = hit + 1;
                 }
@@ -5173,10 +5444,22 @@ impl CompiledRegexInner {
             Prefilter::FirstBytes(set) => {
                 let mut pos = start_pos;
                 while pos < len {
-                    if set.contains(bytes[pos])
-                        && self.exec_ascii_det_into(bytes, 0, pos, pos, out)
-                    {
-                        return true;
+                    if set.contains(bytes[pos]) {
+                        if self.exec_ascii_det_into::<TRACKED>(
+                            bytes,
+                            0,
+                            pos,
+                            pos,
+                            out,
+                            &mut steps,
+                            step_limit,
+                        ) {
+                            return true;
+                        }
+                        if TRACKED && steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return false;
+                        }
                     }
                     pos += 1;
                 }
@@ -5184,8 +5467,20 @@ impl CompiledRegexInner {
             }
             Prefilter::None => {
                 for pos in start_pos..=len {
-                    if self.exec_ascii_det_into(bytes, 0, pos, pos, out) {
+                    if self.exec_ascii_det_into::<TRACKED>(
+                        bytes,
+                        0,
+                        pos,
+                        pos,
+                        out,
+                        &mut steps,
+                        step_limit,
+                    ) {
                         return true;
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return false;
                     }
                 }
                 false
@@ -5194,13 +5489,16 @@ impl CompiledRegexInner {
     }
 
     #[inline(always)]
-    fn exec_ascii_det_into(
+    #[allow(clippy::too_many_arguments)]
+    fn exec_ascii_det_into<const TRACKED: bool>(
         &self,
         bytes: &[u8],
         start_pc: usize,
         start_pos: usize,
         match_start: usize,
         out: &mut AsciiMatch,
+        steps: &mut usize,
+        step_limit: usize,
     ) -> bool {
         let num_caps = self.num_captures;
         let inline_n = num_caps.min(INLINE_CAPS_MAX);
@@ -5210,12 +5508,14 @@ impl CompiledRegexInner {
         } else {
             None
         };
-        if let Some(end) = self.run_ascii_det_inner(
+        if let Some(end) = self.run_ascii_det_inner::<TRACKED>(
             bytes,
             start_pc,
             start_pos,
             &mut out.inline_caps,
             &mut out.extra_caps,
+            steps,
+            step_limit,
         ) {
             out.start = match_start;
             out.end = end;
@@ -5251,16 +5551,59 @@ impl CompiledRegexInner {
         start_pos: usize,
         sticky: bool,
     ) -> Option<AsciiMatch> {
+        let enforced_limit = active_regexp_step_limit();
+        if enforced_limit != 0 {
+            return self.find_ascii_det_impl::<true>(bytes, start_pos, sticky, enforced_limit);
+        }
+        self.find_ascii_det_impl::<false>(bytes, start_pos, sticky, 0)
+    }
+
+    #[inline]
+    fn find_ascii_det_impl<const TRACKED: bool>(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        enforced_limit: u64,
+    ) -> Option<AsciiMatch> {
         let len = bytes.len();
+        let step_limit = if TRACKED {
+            (enforced_limit as usize).min(MAX_BACKTRACK_STEPS)
+        } else {
+            usize::MAX
+        };
+        let mut steps = 0usize;
         if sticky {
-            return self.exec_ascii_det(bytes, 0, start_pos, start_pos);
+            let res = self.exec_ascii_det::<TRACKED>(
+                bytes,
+                0,
+                start_pos,
+                start_pos,
+                &mut steps,
+                step_limit,
+            );
+            if TRACKED && res.is_none() && steps > step_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
+            }
+            return res;
         }
         match self.prefilter {
             Prefilter::AnchoredStart => {
                 if start_pos != 0 {
                     return None;
                 }
-                self.exec_ascii_det(bytes, self.ascii_anchored_entry_pc, 0, 0)
+                let res = self.exec_ascii_det::<TRACKED>(
+                    bytes,
+                    self.ascii_anchored_entry_pc,
+                    0,
+                    0,
+                    &mut steps,
+                    step_limit,
+                );
+                if TRACKED && res.is_none() && steps > step_limit {
+                    mark_regexp_step_limit_exceeded(enforced_limit);
+                }
+                res
             }
             Prefilter::WholeLiteralThenDigits {
                 off,
@@ -5301,6 +5644,13 @@ impl CompiledRegexInner {
                             extra_caps: None,
                         });
                     }
+                    if TRACKED {
+                        steps = steps.saturating_add(1 + ((end - dstart) >> 2));
+                        if steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
+                        }
+                    }
                     search = hit + 1;
                 }
                 None
@@ -5332,13 +5682,19 @@ impl CompiledRegexInner {
                     rare2_exact,
                     ic,
                 ) {
-                    if let Some(m) = self.exec_ascii_det(
+                    if let Some(m) = self.exec_ascii_det::<TRACKED>(
                         bytes,
                         resume_pc as usize,
                         hit + skip_bytes as usize,
                         hit,
+                        &mut steps,
+                        step_limit,
                     ) {
                         return Some(m);
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                     search = hit + 1;
                 }
@@ -5349,8 +5705,14 @@ impl CompiledRegexInner {
                 while search < len {
                     let rel = find_byte_swar(&bytes[search..], b)?;
                     let hit = search + rel;
-                    if let Some(m) = self.exec_ascii_det(bytes, 0, hit, hit) {
+                    if let Some(m) =
+                        self.exec_ascii_det::<TRACKED>(bytes, 0, hit, hit, &mut steps, step_limit)
+                    {
                         return Some(m);
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                     search = hit + 1;
                 }
@@ -5360,8 +5722,19 @@ impl CompiledRegexInner {
                 let mut pos = start_pos;
                 while pos < len {
                     if set.contains(bytes[pos]) {
-                        if let Some(m) = self.exec_ascii_det(bytes, 0, pos, pos) {
+                        if let Some(m) = self.exec_ascii_det::<TRACKED>(
+                            bytes,
+                            0,
+                            pos,
+                            pos,
+                            &mut steps,
+                            step_limit,
+                        ) {
                             return Some(m);
+                        }
+                        if TRACKED && steps > step_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
                         }
                     }
                     pos += 1;
@@ -5370,8 +5743,14 @@ impl CompiledRegexInner {
             }
             Prefilter::None => {
                 for pos in start_pos..=len {
-                    if let Some(m) = self.exec_ascii_det(bytes, 0, pos, pos) {
+                    if let Some(m) =
+                        self.exec_ascii_det::<TRACKED>(bytes, 0, pos, pos, &mut steps, step_limit)
+                    {
                         return Some(m);
+                    }
+                    if TRACKED && steps > step_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
                     }
                 }
                 None
@@ -5380,12 +5759,14 @@ impl CompiledRegexInner {
     }
 
     #[inline(always)]
-    fn exec_ascii_det(
+    fn exec_ascii_det<const TRACKED: bool>(
         &self,
         bytes: &[u8],
         start_pc: usize,
         start_pos: usize,
         match_start: usize,
+        steps: &mut usize,
+        step_limit: usize,
     ) -> Option<AsciiMatch> {
         let num_caps = self.num_captures;
         let mut inline_caps = [(u32::MAX, u32::MAX); INLINE_CAPS_MAX];
@@ -5394,12 +5775,14 @@ impl CompiledRegexInner {
         } else {
             None
         };
-        let end = self.run_ascii_det_inner(
+        let end = self.run_ascii_det_inner::<TRACKED>(
             bytes,
             start_pc,
             start_pos,
             &mut inline_caps,
             &mut extra_caps,
+            steps,
+            step_limit,
         )?;
         Some(AsciiMatch {
             start: match_start,
@@ -5411,15 +5794,18 @@ impl CompiledRegexInner {
     }
 
     /// Ultra-tight straight-line bytecode runner for deterministic ASCII programs (ZERO backtracking,
-    /// ZERO heap allocations, ZERO `steps` overhead).
+    /// ZERO heap allocations, ZERO `steps` overhead when `TRACKED == false`).
     #[inline]
-    fn run_ascii_det_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn run_ascii_det_inner<const TRACKED: bool>(
         &self,
         bytes: &[u8],
         mut pc: usize,
         mut pos: usize,
         inline_caps: &mut [(u32, u32); INLINE_CAPS_MAX],
         extra_caps: &mut Option<Vec<Option<(usize, usize)>>>,
+        steps: &mut usize,
+        step_limit: usize,
     ) -> Option<usize> {
         #[inline(always)]
         fn save_cap_det(
@@ -5445,6 +5831,12 @@ impl CompiledRegexInner {
         let templates = &self.ascii_templates;
         let swar_blocks = &self.ascii_swar_blocks;
         loop {
+            if TRACKED {
+                *steps = steps.saturating_add(1);
+                if *steps > step_limit {
+                    return None;
+                }
+            }
             match code[pc] {
                 AsciiInst::SwarTemplate {
                     blk_off,
@@ -5907,6 +6299,12 @@ impl CompiledRegexInner {
                     while pos < limit && bytes[pos].is_ascii_digit() {
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start < min as usize {
                         return None;
                     }
@@ -5914,11 +6312,18 @@ impl CompiledRegexInner {
                 }
                 AsciiInst::RepeatSpacePossessive { min, max } => {
                     if min == 1 && max == u32::MAX && pos < len && bytes[pos] == b' ' {
+                        let start = pos;
                         pos += 1;
                         if pos < len && is_ascii_ws(bytes[pos]) {
                             pos += 1;
                             while pos < len && is_ascii_ws(bytes[pos]) {
                                 pos += 1;
+                            }
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
                             }
                         }
                         pc += 1;
@@ -5931,6 +6336,12 @@ impl CompiledRegexInner {
                         };
                         while pos < limit && is_ascii_ws(bytes[pos]) {
                             pos += 1;
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
+                            }
                         }
                         if pos - start < min as usize {
                             return None;
@@ -5956,6 +6367,12 @@ impl CompiledRegexInner {
                         }
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start < min as usize {
                         return None;
                     }
@@ -5966,6 +6383,12 @@ impl CompiledRegexInner {
                     while pos < len && bytes[pos].is_ascii_digit() {
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
                         pc += 1;
@@ -5975,6 +6398,7 @@ impl CompiledRegexInner {
                 }
                 AsciiInst::RepeatSpaceUntilByte { min, byte } => {
                     if min == 1 && pos < len && bytes[pos] == b' ' {
+                        let start = pos;
                         pos += 1;
                         if pos < len && bytes[pos] == byte {
                             pos += 1;
@@ -5983,6 +6407,12 @@ impl CompiledRegexInner {
                         }
                         while pos < len && is_ascii_ws(bytes[pos]) {
                             pos += 1;
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
+                            }
                         }
                         if pos < len && bytes[pos] == byte {
                             pos += 1;
@@ -5994,6 +6424,12 @@ impl CompiledRegexInner {
                     let start = pos;
                     while pos < len && is_ascii_ws(bytes[pos]) {
                         pos += 1;
+                    }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
                     }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
@@ -6014,6 +6450,12 @@ impl CompiledRegexInner {
                             break;
                         }
                         pos += 1;
+                    }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
                     }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
@@ -6180,13 +6622,18 @@ impl CompiledRegexInner {
                 } => {
                     let mut sub_inline = *inline_caps;
                     let mut sub_extra = extra_caps.clone();
-                    let sub_res = self.run_ascii_det_inner(
+                    let sub_res = self.run_ascii_det_inner::<TRACKED>(
                         bytes,
                         sub_pc as usize,
                         pos,
                         &mut sub_inline,
                         &mut sub_extra,
+                        steps,
+                        step_limit,
                     );
+                    if TRACKED && *steps > step_limit {
+                        return None;
+                    }
                     match (positive, sub_res) {
                         (true, Some(_)) => {
                             *inline_caps = sub_inline;
@@ -6212,7 +6659,14 @@ impl CompiledRegexInner {
     /// Even tighter deterministic runner for `.test()` / literal `.replace()` when no captures or
     /// backrefs need to be saved!
     #[inline]
-    fn run_ascii_det_no_caps(&self, bytes: &[u8], mut pc: usize, mut pos: usize) -> Option<usize> {
+    fn run_ascii_det_no_caps<const TRACKED: bool>(
+        &self,
+        bytes: &[u8],
+        mut pc: usize,
+        mut pos: usize,
+        steps: &mut usize,
+        step_limit: usize,
+    ) -> Option<usize> {
         let len = bytes.len();
         let code = &self.ascii_code;
         let classes = &self.ascii_classes;
@@ -6221,6 +6675,12 @@ impl CompiledRegexInner {
         let templates = &self.ascii_templates;
         let swar_blocks = &self.ascii_swar_blocks;
         loop {
+            if TRACKED {
+                *steps = steps.saturating_add(1);
+                if *steps > step_limit {
+                    return None;
+                }
+            }
             match code[pc] {
                 AsciiInst::SwarTemplate {
                     blk_off,
@@ -6630,6 +7090,12 @@ impl CompiledRegexInner {
                     while pos < limit && bytes[pos].is_ascii_digit() {
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start < min as usize {
                         return None;
                     }
@@ -6637,11 +7103,18 @@ impl CompiledRegexInner {
                 }
                 AsciiInst::RepeatSpacePossessive { min, max } => {
                     if min == 1 && max == u32::MAX && pos < len && bytes[pos] == b' ' {
+                        let start = pos;
                         pos += 1;
                         if pos < len && is_ascii_ws(bytes[pos]) {
                             pos += 1;
                             while pos < len && is_ascii_ws(bytes[pos]) {
                                 pos += 1;
+                            }
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
                             }
                         }
                         pc += 1;
@@ -6654,6 +7127,12 @@ impl CompiledRegexInner {
                         };
                         while pos < limit && is_ascii_ws(bytes[pos]) {
                             pos += 1;
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
+                            }
                         }
                         if pos - start < min as usize {
                             return None;
@@ -6679,6 +7158,12 @@ impl CompiledRegexInner {
                         }
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start < min as usize {
                         return None;
                     }
@@ -6689,6 +7174,12 @@ impl CompiledRegexInner {
                     while pos < len && bytes[pos].is_ascii_digit() {
                         pos += 1;
                     }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
+                    }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
                         pc += 1;
@@ -6698,6 +7189,7 @@ impl CompiledRegexInner {
                 }
                 AsciiInst::RepeatSpaceUntilByte { min, byte } => {
                     if min == 1 && pos < len && bytes[pos] == b' ' {
+                        let start = pos;
                         pos += 1;
                         if pos < len && bytes[pos] == byte {
                             pos += 1;
@@ -6706,6 +7198,12 @@ impl CompiledRegexInner {
                         }
                         while pos < len && is_ascii_ws(bytes[pos]) {
                             pos += 1;
+                        }
+                        if TRACKED {
+                            *steps = steps.saturating_add((pos - start) >> 2);
+                            if *steps > step_limit {
+                                return None;
+                            }
                         }
                         if pos < len && bytes[pos] == byte {
                             pos += 1;
@@ -6717,6 +7215,12 @@ impl CompiledRegexInner {
                     let start = pos;
                     while pos < len && is_ascii_ws(bytes[pos]) {
                         pos += 1;
+                    }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
                     }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
@@ -6737,6 +7241,12 @@ impl CompiledRegexInner {
                             break;
                         }
                         pos += 1;
+                    }
+                    if TRACKED {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                        if *steps > step_limit {
+                            return None;
+                        }
                     }
                     if pos - start >= min as usize && pos < len && bytes[pos] == byte {
                         pos += 1;
@@ -6848,7 +7358,18 @@ impl CompiledRegexInner {
                     sub_pc,
                     after_pc,
                 } => {
-                    let hit = self.run_ascii_det_no_caps(bytes, sub_pc as usize, pos).is_some();
+                    let hit = self
+                        .run_ascii_det_no_caps::<TRACKED>(
+                            bytes,
+                            sub_pc as usize,
+                            pos,
+                            steps,
+                            step_limit,
+                        )
+                        .is_some();
+                    if TRACKED && *steps > step_limit {
+                        return None;
+                    }
                     if hit == positive {
                         pc = after_pc as usize;
                     } else {
@@ -6869,17 +7390,38 @@ impl CompiledRegexInner {
 
     fn find_ascii_nfa(&self, bytes: &[u8], start_pos: usize, sticky: bool) -> Option<AsciiMatch> {
         let len = bytes.len();
+        let (step_limit, bt_limit, enforced_limit) = effective_regexp_limits();
         let mut steps = 0usize;
         let mut backtracks = 0usize;
         if sticky {
-            return self.exec_ascii_nfa(bytes, 0, start_pos, start_pos, &mut steps, &mut backtracks);
+            return self.exec_ascii_nfa(
+                bytes,
+                0,
+                start_pos,
+                start_pos,
+                &mut steps,
+                &mut backtracks,
+                step_limit,
+                bt_limit,
+                enforced_limit,
+            );
         }
         match self.prefilter {
             Prefilter::AnchoredStart => {
                 if start_pos != 0 {
                     return None;
                 }
-                self.exec_ascii_nfa(bytes, 0, 0, 0, &mut steps, &mut backtracks)
+                self.exec_ascii_nfa(
+                    bytes,
+                    0,
+                    0,
+                    0,
+                    &mut steps,
+                    &mut backtracks,
+                    step_limit,
+                    bt_limit,
+                    enforced_limit,
+                )
             }
             Prefilter::WholeLiteralThenDigits { .. } => unreachable!(),
             Prefilter::LiteralPrefix {
@@ -6909,7 +7451,8 @@ impl CompiledRegexInner {
                     rare2_exact,
                     ic,
                 ) {
-                    if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
+                    if steps >= step_limit || backtracks >= bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
                     if let Some(m) = self.exec_ascii_nfa(
@@ -6919,6 +7462,9 @@ impl CompiledRegexInner {
                         hit,
                         &mut steps,
                         &mut backtracks,
+                        step_limit,
+                        bt_limit,
+                        enforced_limit,
                     ) {
                         return Some(m);
                     }
@@ -6929,14 +7475,23 @@ impl CompiledRegexInner {
             Prefilter::SingleByte(b) => {
                 let mut search = start_pos;
                 while search < len {
-                    if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
+                    if steps >= step_limit || backtracks >= bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
                     let rel = find_byte_swar(&bytes[search..], b)?;
                     let hit = search + rel;
-                    if let Some(m) =
-                        self.exec_ascii_nfa(bytes, 0, hit, hit, &mut steps, &mut backtracks)
-                    {
+                    if let Some(m) = self.exec_ascii_nfa(
+                        bytes,
+                        0,
+                        hit,
+                        hit,
+                        &mut steps,
+                        &mut backtracks,
+                        step_limit,
+                        bt_limit,
+                        enforced_limit,
+                    ) {
                         return Some(m);
                     }
                     search = hit + 1;
@@ -6946,13 +7501,22 @@ impl CompiledRegexInner {
             Prefilter::FirstBytes(set) => {
                 let mut pos = start_pos;
                 while pos < len {
-                    if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
+                    if steps >= step_limit || backtracks >= bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
                     if set.contains(bytes[pos]) {
-                        if let Some(m) =
-                            self.exec_ascii_nfa(bytes, 0, pos, pos, &mut steps, &mut backtracks)
-                        {
+                        if let Some(m) = self.exec_ascii_nfa(
+                            bytes,
+                            0,
+                            pos,
+                            pos,
+                            &mut steps,
+                            &mut backtracks,
+                            step_limit,
+                            bt_limit,
+                            enforced_limit,
+                        ) {
                             return Some(m);
                         }
                     }
@@ -6962,12 +7526,21 @@ impl CompiledRegexInner {
             }
             Prefilter::None => {
                 for pos in start_pos..=len {
-                    if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
+                    if steps >= step_limit || backtracks >= bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
-                    if let Some(m) =
-                        self.exec_ascii_nfa(bytes, 0, pos, pos, &mut steps, &mut backtracks)
-                    {
+                    if let Some(m) = self.exec_ascii_nfa(
+                        bytes,
+                        0,
+                        pos,
+                        pos,
+                        &mut steps,
+                        &mut backtracks,
+                        step_limit,
+                        bt_limit,
+                        enforced_limit,
+                    ) {
                         return Some(m);
                     }
                 }
@@ -6976,6 +7549,7 @@ impl CompiledRegexInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_ascii_nfa(
         &self,
         bytes: &[u8],
@@ -6984,6 +7558,9 @@ impl CompiledRegexInner {
         match_start: usize,
         steps: &mut usize,
         backtracks: &mut usize,
+        step_limit: usize,
+        bt_limit: usize,
+        enforced_limit: u64,
     ) -> Option<AsciiMatch> {
         let num_caps = self.num_captures;
         let mut caps_inline = [u32::MAX; INLINE_CAPS_MAX * 2];
@@ -7000,7 +7577,7 @@ impl CompiledRegexInner {
 
         let end_opt = EXEC_SCRATCH.with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
-                self.run_ascii_nfa(
+                let res = self.run_ascii_nfa(
                     bytes,
                     start_pc,
                     start_pos,
@@ -7009,7 +7586,12 @@ impl CompiledRegexInner {
                     &mut scratch,
                     steps,
                     backtracks,
-                )
+                    step_limit,
+                    bt_limit,
+                    enforced_limit,
+                );
+                scratch.shrink_if_oversized();
+                res
             } else {
                 let mut local = ExecScratch::new();
                 self.run_ascii_nfa(
@@ -7021,6 +7603,9 @@ impl CompiledRegexInner {
                     &mut local,
                     steps,
                     backtracks,
+                    step_limit,
+                    bt_limit,
+                    enforced_limit,
                 )
             }
         });
@@ -7066,6 +7651,9 @@ impl CompiledRegexInner {
         scratch: &mut ExecScratch,
         steps: &mut usize,
         backtracks: &mut usize,
+        step_limit: usize,
+        bt_limit: usize,
+        enforced_limit: u64,
     ) -> Option<usize> {
         let len = bytes.len();
         let code = &self.ascii_code;
@@ -7131,7 +7719,8 @@ impl CompiledRegexInner {
 
         loop {
             *steps += 1;
-            if *steps > MAX_BACKTRACK_STEPS {
+            if *steps > step_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
                 return None;
             }
 
@@ -7433,6 +8022,9 @@ impl CompiledRegexInner {
                     while pos < limit && bytes[pos].is_ascii_digit() {
                         pos += 1;
                     }
+                    if enforced_limit != 0 {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                    }
                     if pos - start >= min as usize {
                         pc += 1;
                         false
@@ -7449,6 +8041,9 @@ impl CompiledRegexInner {
                     };
                     while pos < limit && is_ascii_ws(bytes[pos]) {
                         pos += 1;
+                    }
+                    if enforced_limit != 0 {
+                        *steps = steps.saturating_add((pos - start) >> 2);
                     }
                     if pos - start >= min as usize {
                         pc += 1;
@@ -7468,6 +8063,9 @@ impl CompiledRegexInner {
                     while pos < limit && set.contains(bytes[pos]) {
                         pos += 1;
                     }
+                    if enforced_limit != 0 {
+                        *steps = steps.saturating_add((pos - start) >> 2);
+                    }
                     if pos - start >= min as usize {
                         pc += 1;
                         false
@@ -7486,6 +8084,9 @@ impl CompiledRegexInner {
                     let mut p = start;
                     while p < limit && set.contains(bytes[p]) {
                         p += 1;
+                    }
+                    if enforced_limit != 0 {
+                        *steps = steps.saturating_add((p - start) >> 2);
                     }
                     let min_pos = start + min as usize;
                     if p < min_pos {
@@ -7805,7 +8406,14 @@ impl CompiledRegexInner {
                         &mut sub_scratch,
                         steps,
                         backtracks,
+                        step_limit,
+                        bt_limit,
+                        enforced_limit,
                     );
+                    if *steps > step_limit || *backtracks > bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
+                    }
                     match (positive, sub) {
                         (true, Some(_)) => {
                             let has_bt = !scratch.bt_stack.is_empty();
@@ -7830,7 +8438,8 @@ impl CompiledRegexInner {
                     let mut matched_caps: Option<Vec<u32>> = None;
                     let mut sub_scratch = ExecScratch::new();
                     for s_pos in 0..=pos {
-                        if *steps >= MAX_BACKTRACK_STEPS || *backtracks >= MAX_BACKTRACK_POPS {
+                        if *steps >= step_limit || *backtracks >= bt_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
                             return None;
                         }
                         let mut sub_caps = caps.to_vec();
@@ -7844,11 +8453,18 @@ impl CompiledRegexInner {
                                 &mut sub_scratch,
                                 steps,
                                 backtracks,
+                                step_limit,
+                                bt_limit,
+                                enforced_limit,
                             )
                             .is_some()
                         {
                             matched_caps = Some(sub_caps);
                             break;
+                        }
+                        if *steps > step_limit || *backtracks > bt_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
                         }
                     }
                     match (positive, matched_caps) {
@@ -7893,7 +8509,8 @@ impl CompiledRegexInner {
                 let mut resumed = false;
                 while let Some(entry) = scratch.bt_stack.pop() {
                     *backtracks += 1;
-                    if *backtracks > MAX_BACKTRACK_POPS {
+                    if *backtracks > bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
                     match entry {
@@ -8149,35 +8766,65 @@ impl CompiledRegexInner {
             FastPath::None => {}
         }
 
+        let (step_limit, bt_limit, enforced_limit) = effective_regexp_limits();
         let mut steps = 0usize;
         let mut backtracks = 0usize;
         if sticky {
-            return self.exec_at_with_steps(input, start_pos, &mut steps, &mut backtracks);
+            return self.exec_at_with_steps(
+                input,
+                start_pos,
+                &mut steps,
+                &mut backtracks,
+                step_limit,
+                bt_limit,
+                enforced_limit,
+            );
         }
         if self.anchored_start_unicode {
             if start_pos != 0 {
                 return None;
             }
-            return self.exec_at_with_steps(input, 0, &mut steps, &mut backtracks);
+            return self.exec_at_with_steps(
+                input,
+                0,
+                &mut steps,
+                &mut backtracks,
+                step_limit,
+                bt_limit,
+                enforced_limit,
+            );
         }
         let len = input.chars.len();
         for pos in start_pos..=len {
-            if steps >= MAX_BACKTRACK_STEPS || backtracks >= MAX_BACKTRACK_POPS {
+            if steps >= step_limit || backtracks >= bt_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
                 return None;
             }
-            if let Some(m) = self.exec_at_with_steps(input, pos, &mut steps, &mut backtracks) {
+            if let Some(m) = self.exec_at_with_steps(
+                input,
+                pos,
+                &mut steps,
+                &mut backtracks,
+                step_limit,
+                bt_limit,
+                enforced_limit,
+            ) {
                 return Some(m);
             }
         }
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_at_with_steps(
         &self,
         input: &InputText<'_>,
         start_pos: usize,
         steps: &mut usize,
         backtracks: &mut usize,
+        step_limit: usize,
+        bt_limit: usize,
+        enforced_limit: u64,
     ) -> Option<RxMatch> {
         let init_caps = vec![None; self.num_captures];
         let init_flags = (
@@ -8194,6 +8841,9 @@ impl CompiledRegexInner {
             init_flags,
             steps,
             backtracks,
+            step_limit,
+            bt_limit,
+            enforced_limit,
         )?;
         Some(RxMatch {
             start: start_pos,
@@ -8213,6 +8863,9 @@ impl CompiledRegexInner {
         init_flags: (bool, bool, bool),
         steps: &mut usize,
         backtracks: &mut usize,
+        step_limit: usize,
+        bt_limit: usize,
+        enforced_limit: u64,
     ) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
         struct Frame {
             pc: usize,
@@ -8243,7 +8896,8 @@ impl CompiledRegexInner {
 
         loop {
             *steps += 1;
-            if *steps > MAX_BACKTRACK_STEPS {
+            if *steps > step_limit {
+                mark_regexp_step_limit_exceeded(enforced_limit);
                 return None;
             }
 
@@ -8449,7 +9103,14 @@ impl CompiledRegexInner {
                         (ic, ml, dot_all),
                         steps,
                         backtracks,
+                        step_limit,
+                        bt_limit,
+                        enforced_limit,
                     );
+                    if *steps > step_limit || *backtracks > bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
+                        return None;
+                    }
                     match (*positive, sub) {
                         (true, Some((_, new_caps))) => {
                             caps = new_caps;
@@ -8470,7 +9131,8 @@ impl CompiledRegexInner {
                 } => {
                     let mut matched_caps = None;
                     for s_pos in 0..=pos {
-                        if *steps >= MAX_BACKTRACK_STEPS || *backtracks >= MAX_BACKTRACK_POPS {
+                        if *steps >= step_limit || *backtracks >= bt_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
                             return None;
                         }
                         if let Some((_, new_caps)) = self.run_vm(
@@ -8482,9 +9144,16 @@ impl CompiledRegexInner {
                             (ic, ml, dot_all),
                             steps,
                             backtracks,
+                            step_limit,
+                            bt_limit,
+                            enforced_limit,
                         ) {
                             matched_caps = Some(new_caps);
                             break;
+                        }
+                        if *steps > step_limit || *backtracks > bt_limit {
+                            mark_regexp_step_limit_exceeded(enforced_limit);
+                            return None;
                         }
                     }
                     match (*positive, matched_caps) {
@@ -8527,7 +9196,8 @@ impl CompiledRegexInner {
             if failed {
                 if let Some(frame) = stack.pop() {
                     *backtracks += 1;
-                    if *backtracks > MAX_BACKTRACK_POPS {
+                    if *backtracks > bt_limit {
+                        mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
                     }
                     pc = frame.pc;

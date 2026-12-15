@@ -2,7 +2,7 @@ use crate::heap::{Heap, ObjKind, FLAG_HAS_OWN_META, INLINE_SLOTS};
 use crate::shape::ShapeId;
 use crate::value::Value;
 use kodra_ast::{Atom, Interner};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::MaybeUninit;
 
 /// Bit 6 of `JsObject.flags`: object is a JS Iterator (must match `builtins::FLAG_IS_ITERATOR`).
@@ -22,6 +22,7 @@ const ARR_HINT_MAX_DEPTH: usize = 8;
 const MAX_PARSE_DEPTH: usize = 512;
 const MAX_STRINGIFY_DEPTH: usize = 256;
 const MAX_STRINGIFY_CAP: usize = 4 << 20;
+const DEFAULT_MAX_STRINGIFY_BYTES: usize = 256 * 1024 * 1024;
 const STRINGIFY_KEY_CACHE_SIZE: usize = 64;
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
@@ -303,6 +304,56 @@ impl JsonParsePool {
 
 thread_local! {
     static JSON_PARSE_POOL: RefCell<JsonParsePool> = const { RefCell::new(JsonParsePool::new()) };
+    /// Records `(used_bytes, limit_bytes)` if the most recent `json_parse` or `json_stringify`
+    /// aborted due to a sandbox memory limit (`max_heap_bytes != 0`).
+    static JSON_OOM_EXCEEDED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Consume and return `(used_bytes, limit_bytes)` if the last JSON operation aborted due to
+/// `heap.max_heap_bytes`, allowing the VM to escalate it to uncatchable `TerminationReason::OutOfMemory`.
+#[inline]
+pub fn take_json_oom_exceeded() -> Option<(usize, usize)> {
+    JSON_OOM_EXCEEDED.with(|c| c.take())
+}
+
+#[inline]
+fn stringify_output_limit(heap: &Heap) -> (usize, bool) {
+    let mut limit = DEFAULT_MAX_STRINGIFY_BYTES;
+    let mut is_heap_oom = false;
+    if heap.max_string_bytes != 0 && heap.max_string_bytes < limit {
+        limit = heap.max_string_bytes;
+    }
+    if heap.max_heap_bytes != 0 {
+        let remaining = heap.max_heap_bytes.saturating_sub(heap.allocated_bytes);
+        if remaining <= limit {
+            limit = remaining;
+            is_heap_oom = true;
+        }
+    }
+    (limit, is_heap_oom)
+}
+
+#[cold]
+#[inline(never)]
+fn json_oom_err(heap: &mut Heap, pending_bytes: usize) -> String {
+    heap.oom_triggered = true;
+    let used = heap.allocated_bytes.saturating_add(pending_bytes);
+    let limit = heap.max_heap_bytes;
+    JSON_OOM_EXCEEDED.with(|c| c.set(Some((used, limit))));
+    format!("Sandbox memory limit exceeded ({used} bytes > {limit} bytes limit)")
+}
+
+#[cold]
+#[inline(never)]
+fn stringify_limit_err_msg(heap: &Heap, projected_out: usize, is_heap_oom: bool) -> String {
+    if is_heap_oom && heap.max_heap_bytes != 0 {
+        let used = heap.allocated_bytes.saturating_add(projected_out);
+        let limit = heap.max_heap_bytes;
+        JSON_OOM_EXCEEDED.with(|c| c.set(Some((used, limit))));
+        format!("Sandbox memory limit exceeded ({used} bytes > {limit} bytes limit)")
+    } else {
+        "Invalid string length".into()
+    }
 }
 
 enum StrCache {
@@ -417,6 +468,20 @@ impl<'a> ObjTemplate<'a> {
 
 /// Fast direct byte-slice JSON.parse writing straight into Kodra's arena heap and Shape tree.
 pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result<Value, String> {
+    let mem_limited = heap.max_heap_bytes != 0;
+    let max_str_bytes = heap.max_string_bytes;
+    if mem_limited {
+        JSON_OOM_EXCEEDED.with(|c| c.set(None));
+        if heap.oom_triggered || heap.allocated_bytes > heap.max_heap_bytes {
+            heap.oom_triggered = true;
+            let used = heap.allocated_bytes;
+            let limit = heap.max_heap_bytes;
+            JSON_OOM_EXCEEDED.with(|c| c.set(Some((used, limit))));
+            return Err(format!(
+                "Sandbox memory limit exceeded ({used} bytes > {limit} bytes limit)"
+            ));
+        }
+    }
     let use_short_l1 = src.len() >= 1024;
     let heap_ptr = heap as *const Heap as usize;
     let strings_len = heap.strings.len();
@@ -451,6 +516,8 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         templates: [ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH],
         arr_len_hints: [0; ARR_HINT_MAX_DEPTH],
         escaped_buf,
+        mem_limited,
+        max_str_bytes,
     };
     p.skip_ws();
     let res = match p.parse_value(0, 0) {
@@ -499,6 +566,8 @@ struct JsonParser<'a> {
     templates: [ObjTemplate<'a>; TEMPLATE_MAX_DEPTH],
     arr_len_hints: [usize; ARR_HINT_MAX_DEPTH],
     escaped_buf: Vec<u8>,
+    mem_limited: bool,
+    max_str_bytes: usize,
 }
 
 #[inline(always)]
@@ -526,6 +595,29 @@ fn push_obj_val(
 }
 
 impl<'a> JsonParser<'a> {
+    #[inline(always)]
+    fn check_mem(&mut self, pending_bytes: usize) -> Result<(), String> {
+        if !self.mem_limited {
+            return Ok(());
+        }
+        self.check_mem_cold(pending_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_mem_cold(&mut self, pending_bytes: usize) -> Result<(), String> {
+        if self.heap.oom_triggered || self.heap.would_exceed_memory_limit(pending_bytes) {
+            self.heap.oom_triggered = true;
+            let used = self.heap.allocated_bytes.saturating_add(pending_bytes);
+            let limit = self.heap.max_heap_bytes;
+            JSON_OOM_EXCEEDED.with(|c| c.set(Some((used, limit))));
+            return Err(format!(
+                "Sandbox memory limit exceeded ({used} bytes > {limit} bytes limit)"
+            ));
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn skip_ws(&mut self) {
         if let Some(&b) = self.bytes.get(self.pos) {
@@ -683,13 +775,18 @@ impl<'a> JsonParser<'a> {
         if depth > MAX_PARSE_DEPTH {
             return Err("JSON nesting too deep".into());
         }
+        self.check_mem(64)?;
         self.pos += 1; // '['
         if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
             self.skip_ws_slow();
         }
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
-            return Ok(Value::from_obj_id(self.heap.alloc_array(Vec::new())));
+            let oid = self.heap.alloc_array(Vec::new());
+            if self.mem_limited && self.heap.oom_triggered {
+                self.check_mem_cold(0)?;
+            }
+            return Ok(Value::from_obj_id(oid));
         }
         let hint = if depth < ARR_HINT_MAX_DEPTH {
             self.arr_len_hints[depth]
@@ -708,6 +805,7 @@ impl<'a> JsonParser<'a> {
                     stack[count].write(v);
                     count += 1;
                 } else {
+                    self.check_mem(ARR_INLINE_CAP * 2 * std::mem::size_of::<Value>())?;
                     let mut elems = Vec::with_capacity(ARR_INLINE_CAP * 2);
                     // SAFETY: all `ARR_INLINE_CAP` elements were initialized sequentially above.
                     let init = unsafe {
@@ -728,6 +826,11 @@ impl<'a> JsonParser<'a> {
                                 self.pos += 1;
                                 let nv = self.parse_value(depth + 1, obj_depth)?;
                                 elems.push(nv);
+                                if self.mem_limited && (elems.len() & 255) == 0 {
+                                    self.check_mem_cold(
+                                        elems.capacity().saturating_mul(std::mem::size_of::<Value>()),
+                                    )?;
+                                }
                             }
                             Some(b']') => {
                                 self.pos += 1;
@@ -744,7 +847,11 @@ impl<'a> JsonParser<'a> {
                     if depth < ARR_HINT_MAX_DEPTH {
                         self.arr_len_hints[depth] = elems.len();
                     }
-                    return Ok(Value::from_obj_id(self.heap.alloc_array(elems)));
+                    let oid = self.heap.alloc_array(elems);
+                    if self.mem_limited && self.heap.oom_triggered {
+                        self.check_mem_cold(0)?;
+                    }
+                    return Ok(Value::from_obj_id(oid));
                 }
                 let delim = match self.bytes.get(self.pos) {
                     Some(&b) if b > b' ' => Some(b),
@@ -769,13 +876,23 @@ impl<'a> JsonParser<'a> {
             }
             // SAFETY: slots `0..count` were initialized sequentially in this loop.
             let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const Value, count) };
-            return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(slice)));
+            let oid = self.heap.alloc_array_from_slice(slice);
+            if self.mem_limited && self.heap.oom_triggered {
+                self.check_mem_cold(0)?;
+            }
+            return Ok(Value::from_obj_id(oid));
         }
         let init_cap = hint.min(4096);
+        self.check_mem(init_cap.saturating_mul(std::mem::size_of::<Value>()))?;
         let mut elems = Vec::with_capacity(init_cap);
         loop {
             let v = self.parse_value(depth + 1, obj_depth)?;
             elems.push(v);
+            if self.mem_limited && (elems.len() & 255) == 0 {
+                self.check_mem_cold(
+                    elems.capacity().saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+            }
             let delim = match self.bytes.get(self.pos) {
                 Some(&b) if b > b' ' => Some(b),
                 _ => {
@@ -797,7 +914,11 @@ impl<'a> JsonParser<'a> {
         if depth < ARR_HINT_MAX_DEPTH {
             self.arr_len_hints[depth] = elems.len();
         }
-        Ok(Value::from_obj_id(self.heap.alloc_array(elems)))
+        let oid = self.heap.alloc_array(elems);
+        if self.mem_limited && self.heap.oom_triggered {
+            self.check_mem_cold(0)?;
+        }
+        Ok(Value::from_obj_id(oid))
     }
 
     #[inline(never)]
@@ -805,13 +926,18 @@ impl<'a> JsonParser<'a> {
         if depth > MAX_PARSE_DEPTH {
             return Err("JSON nesting too deep".into());
         }
+        self.check_mem(64)?;
         self.pos += 1; // '{'
         if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
             self.skip_ws_slow();
         }
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
-            return Ok(Value::from_obj_id(self.heap.alloc_plain_obj()));
+            let oid = self.heap.alloc_plain_obj();
+            if self.mem_limited && self.heap.oom_triggered {
+                self.check_mem_cold(0)?;
+            }
+            return Ok(Value::from_obj_id(oid));
         }
 
         let mut inline_vals: [MaybeUninit<Value>; TEMPLATE_MAX_PROPS] =
@@ -866,6 +992,9 @@ impl<'a> JsonParser<'a> {
                                 )
                             };
                             let obj = self.heap.alloc_literal_obj(final_shape, vals);
+                            if self.mem_limited && self.heap.oom_triggered {
+                                self.check_mem_cold(0)?;
+                            }
                             return Ok(Value::from_obj_id(obj));
                         }
                         _ => {
@@ -942,6 +1071,9 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 push_obj_val(&mut inline_vals, &mut overflow_vals, &mut count, val);
+                if self.mem_limited && (count & 63) == 0 {
+                    self.check_mem_cold(count.saturating_mul(std::mem::size_of::<Value>()))?;
+                }
             }
 
             let delim = match self.bytes.get(self.pos) {
@@ -972,6 +1104,9 @@ impl<'a> JsonParser<'a> {
             };
             self.heap.alloc_literal_obj(cur_shape, vals)
         };
+        if self.mem_limited && self.heap.oom_triggered {
+            self.check_mem_cold(0)?;
+        }
 
         if can_template && count > 0 {
             self.templates[obj_depth] = ObjTemplate {
@@ -1025,7 +1160,17 @@ impl<'a> JsonParser<'a> {
         let b = self.bytes[i];
         if b == b'"' {
             self.pos = i + 1;
+            let slen = i - start;
+            if self.max_str_bytes != 0 && slen > self.max_str_bytes {
+                return Err("Invalid string length".into());
+            }
+            if self.mem_limited && slen > 24 {
+                self.check_mem_cold(slen.saturating_add(24))?;
+            }
             let id = self.alloc_borrowed_str(start, i);
+            if self.mem_limited && self.heap.oom_triggered {
+                self.check_mem_cold(0)?;
+            }
             return Ok(Value::from_str_id(id));
         }
         if b == b'\\' {
@@ -1132,6 +1277,10 @@ impl<'a> JsonParser<'a> {
         } else {
             // `prefix_len >= 24`: final string is guaranteed > 24B (heap `JsStr`), so build directly
             // into an owned `Vec<u8>` and steal it into `heap.alloc_string` with ZERO double copy!
+            if self.max_str_bytes != 0 && prefix_len > self.max_str_bytes {
+                return Err("Invalid string length".into());
+            }
+            self.check_mem(prefix_len.saturating_add(64))?;
             let mut out = Vec::<u8>::with_capacity(prefix_len + 32);
             out.extend_from_slice(&bytes[start..pos]);
             loop {
@@ -1142,8 +1291,16 @@ impl<'a> JsonParser<'a> {
                 let b = bytes[pos];
                 if b == b'"' {
                     self.pos = pos + 1;
+                    if self.max_str_bytes != 0 && out.len() > self.max_str_bytes {
+                        return Err("Invalid string length".into());
+                    }
+                    self.check_mem(out.capacity().saturating_add(24))?;
                     let s = unsafe { String::from_utf8_unchecked(out) };
-                    return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                    let id = self.heap.alloc_string(s);
+                    if self.mem_limited && self.heap.oom_triggered {
+                        self.check_mem_cold(0)?;
+                    }
+                    return Ok(Value::from_str_id(id));
                 }
                 if b == b'\\' {
                     if pos + 1 >= len {
@@ -1168,11 +1325,26 @@ impl<'a> JsonParser<'a> {
                         let nb = bytes[pos];
                         if nb == b'"' {
                             self.pos = pos + 1;
+                            if self.max_str_bytes != 0 && out.len() > self.max_str_bytes {
+                                return Err("Invalid string length".into());
+                            }
+                            self.check_mem(out.capacity().saturating_add(24))?;
                             let s = unsafe { String::from_utf8_unchecked(out) };
-                            return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                            let id = self.heap.alloc_string(s);
+                            if self.mem_limited && self.heap.oom_triggered {
+                                self.check_mem_cold(0)?;
+                            }
+                            return Ok(Value::from_str_id(id));
                         }
                         if nb >= 0x20 && nb != b'\\' {
                             let span = find_first_special(&bytes[pos..]);
+                            let next_len = out.len().saturating_add(span);
+                            if self.max_str_bytes != 0 && next_len > self.max_str_bytes {
+                                return Err("Invalid string length".into());
+                            }
+                            if self.mem_limited && span > 4096 {
+                                self.check_mem_cold(next_len.saturating_add(24))?;
+                            }
                             out.extend_from_slice(&bytes[pos..pos + span]);
                             pos += span;
                         }
@@ -1182,14 +1354,34 @@ impl<'a> JsonParser<'a> {
                     return Err(format!("Unescaped control character in JSON string at {pos}"));
                 } else {
                     let span = find_first_special(&bytes[pos..]);
+                    let next_len = out.len().saturating_add(span);
+                    if self.max_str_bytes != 0 && next_len > self.max_str_bytes {
+                        return Err("Invalid string length".into());
+                    }
+                    if self.mem_limited && span > 4096 {
+                        self.check_mem_cold(next_len.saturating_add(24))?;
+                    }
                     out.extend_from_slice(&bytes[pos..pos + span]);
                     pos += span;
+                }
+                if self.mem_limited && out.len() > 4096 {
+                    self.check_mem_cold(out.capacity().saturating_add(24))?;
                 }
             }
         }
         self.decode_escaped_into_buf(start)?;
+        if self.max_str_bytes != 0 && self.escaped_buf.len() > self.max_str_bytes {
+            return Err("Invalid string length".into());
+        }
+        if self.mem_limited && self.escaped_buf.len() > 24 {
+            let need = self.escaped_buf.len().saturating_add(24);
+            self.check_mem_cold(need)?;
+        }
         let s = unsafe { std::str::from_utf8_unchecked(&self.escaped_buf) };
         let id = self.heap.alloc_str(s);
+        if self.mem_limited && self.heap.oom_triggered {
+            self.check_mem_cold(0)?;
+        }
         Ok(Value::from_str_id(id))
     }
 
@@ -1224,9 +1416,30 @@ impl<'a> JsonParser<'a> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = self.pos;
+        let prefix_len = pos - start;
+        if self.max_str_bytes != 0 && prefix_len > self.max_str_bytes {
+            return Err("Invalid string length".into());
+        }
+        self.check_mem(prefix_len.saturating_add(64))?;
+        let hard_buf_limit = if self.mem_limited {
+            let rem = self
+                .heap
+                .max_heap_bytes
+                .saturating_sub(self.heap.allocated_bytes);
+            if self.max_str_bytes != 0 {
+                rem.min(self.max_str_bytes)
+            } else {
+                rem
+            }
+        } else if self.max_str_bytes != 0 {
+            self.max_str_bytes
+        } else {
+            usize::MAX
+        };
+        let max_str_bytes = self.max_str_bytes;
+        let heap = &mut *self.heap;
         let buf = &mut self.escaped_buf;
         buf.clear();
-        let prefix_len = pos - start;
         if buf.capacity() < prefix_len + 64 {
             buf.reserve(prefix_len + 64);
         }
@@ -1256,6 +1469,14 @@ impl<'a> JsonParser<'a> {
                     b'f' => 0x0C,
                     b'u' => {
                         pos = decode_unicode_escape_slow(bytes, pos, buf)?;
+                        if buf.len() > hard_buf_limit {
+                            let need = buf.len();
+                            self.pos = pos;
+                            if max_str_bytes != 0 && need > max_str_bytes {
+                                return Err("Invalid string length".into());
+                            }
+                            return Err(json_oom_err(heap, need));
+                        }
                         continue;
                     }
                     _ => {
@@ -1273,6 +1494,14 @@ impl<'a> JsonParser<'a> {
                     }
                     if nb >= 0x20 && nb != b'\\' {
                         let span_len = find_first_special(&bytes[pos..]);
+                        if buf.len().saturating_add(span_len) > hard_buf_limit {
+                            let need = buf.len().saturating_add(span_len);
+                            self.pos = pos;
+                            if max_str_bytes != 0 && need > max_str_bytes {
+                                return Err("Invalid string length".into());
+                            }
+                            return Err(json_oom_err(heap, need));
+                        }
                         buf.extend_from_slice(&bytes[pos..pos + span_len]);
                         pos += span_len;
                     }
@@ -1282,8 +1511,24 @@ impl<'a> JsonParser<'a> {
                 return Err(format!("Unescaped control character in JSON string at {pos}"));
             } else {
                 let span_len = find_first_special(&bytes[pos..]);
+                if buf.len().saturating_add(span_len) > hard_buf_limit {
+                    let need = buf.len().saturating_add(span_len);
+                    self.pos = pos;
+                    if max_str_bytes != 0 && need > max_str_bytes {
+                        return Err("Invalid string length".into());
+                    }
+                    return Err(json_oom_err(heap, need));
+                }
                 buf.extend_from_slice(&bytes[pos..pos + span_len]);
                 pos += span_len;
+            }
+            if buf.len() > hard_buf_limit {
+                let need = buf.len();
+                self.pos = pos;
+                if max_str_bytes != 0 && need > max_str_bytes {
+                    return Err("Invalid string length".into());
+                }
+                return Err(json_oom_err(heap, need));
             }
         }
         self.pos = pos;
@@ -1686,16 +1931,26 @@ struct FastCheckCtx<'a> {
     date_proto_default_to_json: bool,
     clean_shapes: [ShapeId; 16],
     interner: &'a Interner,
+    out_limit: usize,
+    is_heap_oom: bool,
 }
 
 impl<'a> FastCheckCtx<'a> {
     #[inline]
-    fn new(to_json_atom: Atom, date_proto_default_to_json: bool, interner: &'a Interner) -> Self {
+    fn new(
+        to_json_atom: Atom,
+        date_proto_default_to_json: bool,
+        interner: &'a Interner,
+        out_limit: usize,
+        is_heap_oom: bool,
+    ) -> Self {
         Self {
             to_json_atom,
             date_proto_default_to_json,
             clean_shapes: [u32::MAX; 16],
             interner,
+            out_limit,
+            is_heap_oom,
         }
     }
 
@@ -1759,15 +2014,33 @@ pub fn json_stringify_checked(
             _ => {}
         }
     }
+    let (out_limit, is_heap_oom) = stringify_output_limit(heap);
+    if is_heap_oom {
+        JSON_OOM_EXCEEDED.with(|c| c.set(None));
+    }
     let est = estimate_json_capacity(val, heap, interner, 0);
     let cap = est
         .saturating_add(est >> 5)
         .saturating_add(32)
-        .clamp(256, MAX_STRINGIFY_CAP);
+        .clamp(256, MAX_STRINGIFY_CAP)
+        .min(out_limit.saturating_add(64));
     let mut out = Vec::with_capacity(cap);
     let mut keys = StringifyKeyCache::new();
-    let mut ctx = FastCheckCtx::new(to_json_atom, date_proto_default_to_json, interner);
+    let mut ctx = FastCheckCtx::new(
+        to_json_atom,
+        date_proto_default_to_json,
+        interner,
+        out_limit,
+        is_heap_oom,
+    );
     write_json_value_checked(val, heap, interner, &mut keys, &mut ctx, &mut out, 0)?;
+    if out.len() > out_limit {
+        return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+            heap,
+            out.len(),
+            is_heap_oom,
+        )));
+    }
     Ok(Some(unsafe { String::from_utf8_unchecked(out) }))
 }
 
@@ -1782,7 +2055,22 @@ fn write_json_value_checked(
     depth: usize,
 ) -> Result<(), JsonStringifyFastErr> {
     if let Some(sid) = val.as_str_id() {
-        write_json_string(heap.str_ref(sid), out);
+        let s = heap.str_ref(sid);
+        if s.len() > 1024 && out.len().saturating_add(s.len()).saturating_add(2) > ctx.out_limit {
+            return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+                heap,
+                out.len().saturating_add(s.len() + 2),
+                ctx.is_heap_oom,
+            )));
+        }
+        write_json_string(s, out);
+        if s.len() > 1024 && out.len() > ctx.out_limit {
+            return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+                heap,
+                out.len(),
+                ctx.is_heap_oom,
+            )));
+        }
         return Ok(());
     }
     if let Some(i) = val.as_int() {
@@ -1853,6 +2141,13 @@ fn write_json_obj_checked(
             "Converting circular structure to JSON".into(),
         ));
     }
+    if out.len() > ctx.out_limit {
+        return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+            heap,
+            out.len(),
+            ctx.is_heap_oom,
+        )));
+    }
     let obj = &heap.objects[oid as usize];
     if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0 {
         return Err(JsonStringifyFastErr::Fallback);
@@ -1874,7 +2169,14 @@ fn write_json_obj_checked(
             }
             out.push(b'[');
             write_json_value_checked(arr[0], heap, interner, keys, ctx, out, depth + 1)?;
-            for &elem in &arr[1..] {
+            for (idx, &elem) in arr[1..].iter().enumerate() {
+                if (idx & 255) == 255 && out.len() > ctx.out_limit {
+                    return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+                        heap,
+                        out.len(),
+                        ctx.is_heap_oom,
+                    )));
+                }
                 out.push(b',');
                 write_json_value_checked(elem, heap, interner, keys, ctx, out, depth + 1)?;
             }
@@ -1922,6 +2224,13 @@ fn write_json_obj_checked(
             if n > INLINE_SLOTS {
                 let ov = &heap.overflow_slots[obj.overflow as usize];
                 for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                    if (ov_idx & 63) == 63 && out.len() > ctx.out_limit {
+                        return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
+                            heap,
+                            out.len(),
+                            ctx.is_heap_oom,
+                        )));
+                    }
                     let v = ov[ov_idx];
                     write_json_object_prop_checked(atom, v, heap, interner, keys, ctx, out, depth, &mut first)?;
                 }
@@ -1946,14 +2255,31 @@ pub fn json_stringify(val: Value, heap: &Heap, interner: &Interner) -> Result<Op
             return Ok(None);
         }
     }
+    let (out_limit, is_heap_oom) = stringify_output_limit(heap);
+    if is_heap_oom {
+        JSON_OOM_EXCEEDED.with(|c| c.set(None));
+    }
     let est = estimate_json_capacity(val, heap, interner, 0);
     let cap = est
         .saturating_add(est >> 5)
         .saturating_add(32)
-        .clamp(256, MAX_STRINGIFY_CAP);
+        .clamp(256, MAX_STRINGIFY_CAP)
+        .min(out_limit.saturating_add(64));
     let mut out = Vec::with_capacity(cap);
     let mut keys = StringifyKeyCache::new();
-    write_json_value(val, heap, interner, &mut keys, &mut out, 0)?;
+    write_json_value(
+        val,
+        heap,
+        interner,
+        &mut keys,
+        &mut out,
+        0,
+        out_limit,
+        is_heap_oom,
+    )?;
+    if out.len() > out_limit {
+        return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+    }
     // SAFETY: every byte appended to `out` is either ASCII JSON syntax/numbers/escapes
     // or copied verbatim from valid UTF-8 `&str` values.
     Ok(Some(unsafe { String::from_utf8_unchecked(out) }))
@@ -2134,6 +2460,7 @@ fn write_expanded_decimal(out: &mut Vec<u8>, mant: &str, exp: i32) {
 
 /// Inline leaf dispatcher: strings, ints, floats, bools, and null serialize without recursive calls.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn write_json_value(
     val: Value,
     heap: &Heap,
@@ -2141,9 +2468,22 @@ fn write_json_value(
     keys: &mut StringifyKeyCache,
     out: &mut Vec<u8>,
     depth: usize,
+    out_limit: usize,
+    is_heap_oom: bool,
 ) -> Result<(), String> {
     if let Some(sid) = val.as_str_id() {
-        write_json_string(heap.str_ref(sid), out);
+        let s = heap.str_ref(sid);
+        if s.len() > 1024 && out.len().saturating_add(s.len()).saturating_add(2) > out_limit {
+            return Err(stringify_limit_err_msg(
+                heap,
+                out.len().saturating_add(s.len() + 2),
+                is_heap_oom,
+            ));
+        }
+        write_json_string(s, out);
+        if s.len() > 1024 && out.len() > out_limit {
+            return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+        }
         return Ok(());
     }
     if let Some(i) = val.as_int() {
@@ -2155,7 +2495,7 @@ fn write_json_value(
         return Ok(());
     }
     if let Some(oid) = val.as_obj_id() {
-        return write_json_obj(oid, heap, interner, keys, out, depth);
+        return write_json_obj(oid, heap, interner, keys, out, depth, out_limit, is_heap_oom);
     }
     if let Some(b) = val.as_bool() {
         out.extend_from_slice(if b { b"true" } else { b"false" });
@@ -2166,6 +2506,7 @@ fn write_json_value(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn write_json_object_prop(
     atom: Atom,
     v: Value,
@@ -2175,6 +2516,8 @@ fn write_json_object_prop(
     out: &mut Vec<u8>,
     depth: usize,
     first: &mut bool,
+    out_limit: usize,
+    is_heap_oom: bool,
 ) -> Result<(), String> {
     if v.is_undefined() || v.is_sym() {
         return Ok(());
@@ -2189,9 +2532,10 @@ fn write_json_object_prop(
     }
     keys.write_key(atom, interner, out, *first);
     *first = false;
-    write_json_value(v, heap, interner, keys, out, depth + 1)
+    write_json_value(v, heap, interner, keys, out, depth + 1, out_limit, is_heap_oom)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_json_obj(
     oid: u32,
     heap: &Heap,
@@ -2199,9 +2543,14 @@ fn write_json_obj(
     keys: &mut StringifyKeyCache,
     out: &mut Vec<u8>,
     depth: usize,
+    out_limit: usize,
+    is_heap_oom: bool,
 ) -> Result<(), String> {
     if depth > MAX_STRINGIFY_DEPTH {
         return Err("Converting circular structure to JSON".into());
+    }
+    if out.len() > out_limit {
+        return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
     }
     let obj = &heap.objects[oid as usize];
     match obj.kind {
@@ -2212,10 +2561,13 @@ fn write_json_obj(
                 return Ok(());
             }
             out.push(b'[');
-            write_json_value(arr[0], heap, interner, keys, out, depth + 1)?;
-            for &elem in &arr[1..] {
+            write_json_value(arr[0], heap, interner, keys, out, depth + 1, out_limit, is_heap_oom)?;
+            for (idx, &elem) in arr[1..].iter().enumerate() {
+                if (idx & 255) == 255 && out.len() > out_limit {
+                    return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+                }
                 out.push(b',');
-                write_json_value(elem, heap, interner, keys, out, depth + 1)?;
+                write_json_value(elem, heap, interner, keys, out, depth + 1, out_limit, is_heap_oom)?;
             }
             out.push(b']');
             Ok(())
@@ -2246,13 +2598,38 @@ fn write_json_obj(
             let inline_n = n.min(INLINE_SLOTS);
             for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
                 let v = obj.inline_slots[slot_idx];
-                write_json_object_prop(atom, v, heap, interner, keys, out, depth, &mut first)?;
+                write_json_object_prop(
+                    atom,
+                    v,
+                    heap,
+                    interner,
+                    keys,
+                    out,
+                    depth,
+                    &mut first,
+                    out_limit,
+                    is_heap_oom,
+                )?;
             }
             if n > INLINE_SLOTS {
                 let ov = &heap.overflow_slots[obj.overflow as usize];
                 for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                    if (ov_idx & 63) == 63 && out.len() > out_limit {
+                        return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+                    }
                     let v = ov[ov_idx];
-                    write_json_object_prop(atom, v, heap, interner, keys, out, depth, &mut first)?;
+                    write_json_object_prop(
+                        atom,
+                        v,
+                        heap,
+                        interner,
+                        keys,
+                        out,
+                        depth,
+                        &mut first,
+                        out_limit,
+                        is_heap_oom,
+                    )?;
                 }
             }
             out.push(b'}');
