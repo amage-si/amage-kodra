@@ -691,3 +691,60 @@ fn parity_regexp_jit_hot_loops_and_tricky_edge_cases() {
         "##,
     );
 }
+
+#[test]
+fn parity_regexp_unicode_properties_v_flag_modifiers_lookbehind_and_dup_names() {
+    assert_v8_parity(
+        "regexp_unicode_v_modifiers_lookbehind_dupnames",
+        r#"
+        const out = [];
+
+        // Unicode property escapes: General_Category, Binary, Script, Script_Extensions
+        out.push(/^\p{Lu}+$/u.test("ABCΩД"), /^\p{Lu}+$/u.test("ABc"));
+        out.push(/^\p{gc=LC}+$/u.test("AaǅΩω"), /^\p{AHex}+$/u.test("09afAF"));
+        out.push(/^\p{sc=Grek}+$/u.test("Αλφα"), /\p{scx=Deva}/u.test("\u0964"));
+        out.push(/\p{Emoji_Presentation}/u.test("hi 😀!"), /\P{ASCII}/u.test("café"));
+
+        // ES2024 `v` flag (unicodeSets): set subtraction, intersection, \q{} string disjunction, RGI_Emoji
+        out.push(/^[\p{ASCII}--[0-9]]+$/v.test("abcXYZ_-"), /^[\p{ASCII}--[0-9]]+$/v.test("abc1"));
+        out.push(/^[\p{Script=Greek}&&\p{Lu}]+$/v.test("ΑΒΓΩ"), /^[\p{Script=Greek}&&\p{Lu}]+$/v.test("αβγ"));
+        out.push(/^[\q{abc|ab|a}]c$/v.test("abc"), /^[\q{abc|ab|a}]c$/v.test("abcc"), /^[\q{abc|ab|a}]c$/v.test("c"));
+        out.push(/^\p{RGI_Emoji}$/v.test("😀"), /^\p{RGI_Emoji}$/v.test("\u{1F1E7}\u{1F1F7}"));
+        out.push(/^\p{RGI_Emoji}$/v.test("1\uFE0F\u20E3"), /^\p{RGI_Emoji}$/v.test("\u{1F468}\u200D\u{1F4BB}"));
+        out.push(/[^[\p{ASCII}&&\p{RGI_Emoji}]]/v.test("a"));
+
+        // u-mode vs v-mode \P{Ll} under /i & Kelvin/long-s folding
+        out.push(/\P{Ll}/iu.test("a"), /\P{Ll}/iv.test("a"), /\P{Ll}/iv.test("1"));
+        out.push(/^\w+$/iv.test("k\u212As\u017F"), /^\w+$/iu.test("k\u212As\u017F"));
+
+        // ES2025 modifiers: (?i:...), (?-s:...), (?m:...) + non-Unicode UTF-16 dot
+        out.push(/^(?i:abc)def$/.test("ABCdef"), /^(?i:abc)def$/.test("ABCDEF"));
+        out.push(/^(?-s:.)+$/s.test("a\nb"), /^(?s:.)+$/.test("a\nb"));
+        out.push(/^..$/.test("😀"), /^.$/u.test("😀"));
+
+        // True backward lookbehind (alternations, captures, backreferences inside lookbehind)
+        const lb1 = /(?<=(ab|b))c/.exec("abc");
+        out.push(lb1[0], lb1[1]);
+        const lb2 = /(?<=\1(\w))x/.exec("aax");
+        out.push(lb2[0], lb2[1]);
+        const lb3 = /(?<=(a+))b/.exec("aaab");
+        out.push(lb3[0], lb3[1]);
+
+        // ES2025 duplicate named capture groups across branches (backref + replace $<name>)
+        out.push(/(?:(?<x>a)|(?<x>b))\k<x>/.test("aa"), /(?:(?<x>a)|(?<x>b))\k<x>/.test("bb"));
+        out.push(/(?:(?<x>a)|(?<x>b))\k<x>/.test("ab"));
+        out.push("2026-12".replace(/(?<v>\d{4})-(?<m>\d{2})|(?<m>\d{2})\/(?<v>\d{4})/, "$<v>:$<m>"));
+        out.push("12/2026".replace(/(?<v>\d{4})-(?<m>\d{2})|(?<m>\d{2})\/(?<v>\d{4})/, "$<v>:$<m>"));
+
+        console.log(out.join("|"));
+        "#,
+    );
+
+    // ES2024 `v`-flag early syntax error parity
+    assert_syntax_error_parity("v_flag_with_u", "/a/uv");
+    assert_syntax_error_parity("v_negated_string_prop", r"/[^\p{RGI_Emoji}]/v");
+    assert_syntax_error_parity("v_negated_q_string", r"/[^[\q{ab}]]/v");
+    assert_syntax_error_parity("v_triple_amp", "/[a&&&b]/v");
+    assert_syntax_error_parity("v_mixed_range_sub", "/[a-z--b]/v");
+    assert_syntax_error_parity("dup_named_same_branch", "/(?<x>a)(?<x>b)/");
+}
