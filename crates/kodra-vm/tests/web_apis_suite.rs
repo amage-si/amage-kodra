@@ -1053,3 +1053,332 @@ fn subtle_crypto_edge_cases_generate_key_and_error_rejections() {
         r#"{"ckCtorErr":"TypeError","hMeta":[true,"secret",true,"HMAC","SHA-256",512,"sign,verify"],"cbcMeta":["AES-CBC",192,false,"encrypt"],"cbcUsageErr":"InvalidAccessError","ctrOkLen":64,"ctrOverflowErr":"OperationError","pbkExtErr":"SyntaxError","pbkZeroIterErr":"OperationError","pbkBadLenErr":"OperationError","hkdfZeroLen":0,"hkdfTooBigErr":"OperationError","edLens":[32,44,48,64],"edVer":[true,false],"badDigestErr":"NotSupportedError","badAesLenErr":"OperationError"}"#
     );
 }
+
+#[test]
+fn subtle_crypto_aes_gcm_non96_iv_and_all_tag_lengths_node_v26_parity() {
+    let body = r#"
+        const enc = new TextEncoder();
+        const hex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+        const fromHex = (h) => {
+            const out = new Uint8Array(h.length / 2);
+            for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(2 * i, 2 * i + 2), 16);
+            return out;
+        };
+        async function errName(p) {
+            try { await p; return "NO_ERR"; }
+            catch (e) { return e.name; }
+        }
+
+        const keys = [
+            await crypto.subtle.importKey("raw", fromHex("000102030405060708090a0b0c0d0e0f"), "AES-GCM", false, ["encrypt", "decrypt"]),
+            await crypto.subtle.importKey("raw", fromHex("000102030405060708090a0b0c0d0e0f1011121314151617"), "AES-GCM", false, ["encrypt", "decrypt"]),
+            await crypto.subtle.importKey("raw", fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "AES-GCM", false, ["encrypt", "decrypt"]),
+        ];
+
+        // Non-96-bit IVs (1B, 7B, 8B, 13B, 16B, 32B, 64B) + standard 12B IV
+        const ivLens = [1, 7, 8, 12, 13, 16, 32, 64];
+        const tagLens = [32, 64, 96, 104, 112, 120, 128];
+        const pt = enc.encode("AES-GCM arbitrary IV & tagLength matrix — constant-time RustCrypto!");
+        const aad = enc.encode("authenticated-header-v05");
+
+        const ivResults = [];
+        for (let ki = 0; ki < keys.length; ki++) {
+            for (const ivLen of ivLens) {
+                const iv = new Uint8Array(ivLen);
+                for (let i = 0; i < ivLen; i++) iv[i] = (ki * 37 + ivLen * 13 + i * 7) & 0xff;
+                const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, keys[ki], pt);
+                const dec = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, keys[ki], ct);
+                const badCt = new Uint8Array(ct.slice(0));
+                badCt[0] ^= 0x01;
+                const badErr = await errName(crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, keys[ki], badCt));
+                ivResults.push([ki, ivLen, hex(ct), hex(dec) === hex(pt), badErr]);
+            }
+        }
+
+        // All 7 Web Crypto tagLength values across both 12-byte IV and 16-byte non-96-bit IV,
+        // plus empty plaintext (0 bytes)
+        const tagResults = [];
+        const iv12 = fromHex("0102030405060708090a0b0c");
+        const iv16 = fromHex("0102030405060708090a0b0c0d0e0f10");
+        for (const tagLength of tagLens) {
+            for (const [ivTag, iv] of [["12B", iv12], ["16B", iv16]]) {
+                const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength }, keys[2], pt);
+                const dec = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength }, keys[2], ct);
+                const ctEmpty = await crypto.subtle.encrypt({ name: "AES-GCM", iv, tagLength }, keys[0], new Uint8Array(0));
+                const decEmpty = await crypto.subtle.decrypt({ name: "AES-GCM", iv, tagLength }, keys[0], ctEmpty);
+                const badTag = new Uint8Array(ct.slice(0));
+                badTag[badTag.length - 1] ^= 0x80;
+                const tamperErr = await errName(crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength }, keys[2], badTag));
+                tagResults.push([tagLength, ivTag, hex(ct), hex(dec) === hex(pt), hex(ctEmpty), decEmpty.byteLength, tamperErr]);
+            }
+        }
+
+        // Reject empty IV and invalid tagLengths
+        const emptyIvErr = await errName(crypto.subtle.encrypt({ name: "AES-GCM", iv: new Uint8Array(0) }, keys[0], pt));
+        const badTagLenErr = await errName(crypto.subtle.encrypt({ name: "AES-GCM", iv: iv12, tagLength: 40 }, keys[0], pt));
+
+        return JSON.stringify({ ivResults, tagResults, emptyIvErr, badTagLenErr });
+    "#;
+
+    let kodra_out = eval_async(body);
+    assert!(kodra_out.contains(r#""emptyIvErr":"OperationError""#));
+    assert!(kodra_out.contains(r#""badTagLenErr":"OperationError""#));
+
+    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
+    if Path::new(NODE_BIN).exists() {
+        let node_script = format!("(async () => {{ const r = await (async () => {{ {body} }})(); process.stdout.write(r); }})().catch(e => {{ console.error(e); process.exit(1); }});");
+        let output = Command::new(NODE_BIN)
+            .arg("-e")
+            .arg(&node_script)
+            .output()
+            .expect("failed to spawn node v26");
+        assert!(
+            output.status.success(),
+            "Node v26 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let node_out = String::from_utf8(output.stdout).expect("node stdout utf8");
+        assert_eq!(
+            kodra_out, node_out,
+            "AES-GCM non-96-bit IV / tagLength matrix diverged from Node v26.15.0!"
+        );
+    }
+}
+
+#[test]
+fn subtle_crypto_cbc_padding_ctr_wrap_and_ed25519_rfc8032_node_v26_parity() {
+    let body = r#"
+        const enc = new TextEncoder();
+        const hex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+        const fromHex = (h) => {
+            const out = new Uint8Array(h.length / 2);
+            for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(2 * i, 2 * i + 2), 16);
+            return out;
+        };
+        async function errName(p) {
+            try { await p; return "NO_ERR"; }
+            catch (e) { return e.name; }
+        }
+
+        // 1. AES-CBC (128/192/256): exact padding across lengths 0, 1, 15, 16, 31, 32 + strict invalid-padding rejections
+        const cbcIv = fromHex("000102030405060708090a0b0c0d0e0f");
+        const cbcKey128 = await crypto.subtle.importKey("raw", fromHex("2b7e151628aed2a6abf7158809cf4f3c"), "AES-CBC", false, ["encrypt", "decrypt"]);
+        const cbcKey192 = await crypto.subtle.importKey("raw", fromHex("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b"), "AES-CBC", false, ["encrypt", "decrypt"]);
+        const cbcKey256 = await crypto.subtle.importKey("raw", fromHex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"), "AES-CBC", false, ["encrypt", "decrypt"]);
+
+        const cbcLens = [0, 1, 15, 16, 31, 32];
+        const cbcChecks = [];
+        for (const [label, key] of [["128", cbcKey128], ["192", cbcKey192], ["256", cbcKey256]]) {
+            for (const len of cbcLens) {
+                const pt = new Uint8Array(len);
+                for (let i = 0; i < len; i++) pt[i] = (i * 19 + 3) & 0xff;
+                const ct = await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, key, pt);
+                const dec = await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, key, ct);
+                cbcChecks.push([label, len, hex(ct), hex(dec) === hex(pt)]);
+            }
+        }
+        // Corrupt CBC padding in multiple distinct failure modes (pad=0, pad=17, middle pad byte corrupted)
+        // Use a 2-block ciphertext of 16-byte plaintext (second block decrypts to 16×0x10) so flipping C0[i] flips P1[i]!
+        const cbc2Blk = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, new Uint8Array(16).fill(0x55)));
+        const padZero = cbc2Blk.slice(0);
+        padZero[15] ^= 0x10; // P1[15] becomes 0x00 (invalid pad=0)
+        const padGt16 = cbc2Blk.slice(0);
+        padGt16[15] ^= 0x01; // P1[15] becomes 0x11 = 17 (invalid pad>16)
+        const padFirstBad = cbc2Blk.slice(0);
+        padFirstBad[0] ^= 0x01; // P1[0] becomes 0x11 while P1[1..15] == 0x10
+        const padMidBad = cbc2Blk.slice(0);
+        padMidBad[8] ^= 0x04; // P1[8] becomes 0x14 while rest == 0x10
+        const cbcPadErrors = [
+            await errName(crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, padZero)),
+            await errName(crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, padGt16)),
+            await errName(crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, padFirstBad)),
+            await errName(crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, padMidBad)),
+            await errName(crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey256, new Uint8Array(15))),
+        ];
+
+        // 2. AES-CTR counter wraparound across 32/64/128-bit fast paths AND non-standard widths (7, 17, 96 bits, > 8 blocks)
+        const ctrKey = await crypto.subtle.importKey(
+            "raw", fromHex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"), "AES-CTR", false, ["encrypt", "decrypt"]
+        );
+        const ctrWrapBase = fromHex("0102030405060708ffffffffffffffff");
+        const ctrAllOnes = new Uint8Array(16).fill(0xff);
+        const ctrMsg = new Uint8Array(165); // 11 blocks (> 8-block batch)
+        for (let i = 0; i < ctrMsg.length; i++) ctrMsg[i] = (i * 29 + 5) & 0xff;
+        const ctrResults = [];
+        for (const [length, counter] of [[7, ctrAllOnes], [17, ctrAllOnes], [32, ctrWrapBase], [64, ctrWrapBase], [96, ctrAllOnes], [128, ctrAllOnes]]) {
+            const ct = await crypto.subtle.encrypt({ name: "AES-CTR", counter, length }, ctrKey, ctrMsg);
+            const dec = await crypto.subtle.decrypt({ name: "AES-CTR", counter, length }, ctrKey, ct);
+            ctrResults.push([length, hex(ct), hex(dec) === hex(ctrMsg)]);
+        }
+
+        // 3. RFC 8032 §7.1 Ed25519 Test Vectors 1, 2, 3, and SHA(abc) + invalid/malleable signature checks
+        const pkcs8Prefix = fromHex("302e020100300506032b657004220420");
+        const edVectors = [
+            {
+                name: "v1_empty",
+                sk: "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                pk: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                msg: "",
+                sig: "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            },
+            {
+                name: "v2_1byte",
+                sk: "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                pk: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                msg: "72",
+                sig: "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            },
+            {
+                name: "v3_2bytes",
+                sk: "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                pk: "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                msg: "af82",
+                sig: "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            },
+            {
+                name: "v_sha_abc",
+                sk: "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42",
+                pk: "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+                msg: "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                sig: "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+            },
+        ];
+
+        const edResults = [];
+        for (const v of edVectors) {
+            const pkcs8 = new Uint8Array(48);
+            pkcs8.set(pkcs8Prefix, 0);
+            pkcs8.set(fromHex(v.sk), 16);
+            const privKey = await crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", true, ["sign"]);
+            const pubKey = await crypto.subtle.importKey("raw", fromHex(v.pk), "Ed25519", true, ["verify"]);
+            const msgBytes = fromHex(v.msg);
+            const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", privKey, msgBytes));
+            const verOk = await crypto.subtle.verify("Ed25519", pubKey, sig, msgBytes);
+            const badR = sig.slice(0);
+            badR[0] ^= 0x01;
+            const verBadR = await crypto.subtle.verify("Ed25519", pubKey, badR, msgBytes);
+            // Non-canonical S >= L (set top nibble of S[31] so S >= 2^255 > L)
+            const nonCanonS = sig.slice(0);
+            nonCanonS[63] |= 0xf0;
+            const verNonCanonS = await crypto.subtle.verify("Ed25519", pubKey, nonCanonS, msgBytes);
+            const verShortSig = await crypto.subtle.verify("Ed25519", pubKey, sig.slice(0, 63), msgBytes);
+            edResults.push([v.name, hex(sig) === v.sig, verOk, verBadR, verNonCanonS, verShortSig]);
+        }
+
+        return JSON.stringify({ cbcChecks, cbcPadErrors, ctrResults, edResults });
+    "#;
+
+    let kodra_out = eval_async(body);
+    assert!(
+        kodra_out.contains(r#""cbcPadErrors":["OperationError","OperationError","OperationError","OperationError","OperationError"]"#),
+        "All invalid CBC padding variants must reject with OperationError: {kodra_out}"
+    );
+    assert!(
+        kodra_out.contains(r#"["v1_empty",true,true,false,false,false]"#)
+            && kodra_out.contains(r#"["v2_1byte",true,true,false,false,false]"#)
+            && kodra_out.contains(r#"["v3_2bytes",true,true,false,false,false]"#)
+            && kodra_out.contains(r#"["v_sha_abc",true,true,false,false,false]"#),
+        "All RFC 8032 Ed25519 vectors must pass exactly: {kodra_out}"
+    );
+
+    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
+    if Path::new(NODE_BIN).exists() {
+        let node_script = format!("(async () => {{ const r = await (async () => {{ {body} }})(); process.stdout.write(r); }})().catch(e => {{ console.error(e); process.exit(1); }});");
+        let output = Command::new(NODE_BIN)
+            .arg("-e")
+            .arg(&node_script)
+            .output()
+            .expect("failed to spawn node v26");
+        assert!(
+            output.status.success(),
+            "Node v26 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let node_out = String::from_utf8(output.stdout).expect("node stdout utf8");
+        assert_eq!(
+            kodra_out, node_out,
+            "AES-CBC/CTR/Ed25519 parity matrix diverged from Node v26.15.0!"
+        );
+    }
+}
+
+#[test]
+fn subtle_crypto_zeroize_and_non_extractable_key_lifecycle() {
+    use zeroize::{Zeroize, Zeroizing};
+
+    // 1. Direct memory-scrub verification for `Zeroize` / `Zeroizing` key buffers
+    let mut secret_vec = vec![0x5Au8; 64];
+    let ptr = secret_vec.as_ptr();
+    assert!(secret_vec.capacity() >= 64);
+    secret_vec.zeroize();
+    assert!(secret_vec.is_empty());
+    // SAFETY: `secret_vec` still owns its heap allocation of at least 64 bytes; `Vec::zeroize`
+    // zeroes the full capacity before setting `len = 0`.
+    let scrubbed = unsafe { std::slice::from_raw_parts(ptr, 64) };
+    assert!(
+        scrubbed.iter().all(|&b| b == 0),
+        "zeroize must scrub all 64 bytes of secret key buffer"
+    );
+
+    let mut stack_key = Zeroizing::new([0xA5u8; 32]);
+    assert!(stack_key.iter().all(|&b| b == 0xA5));
+    stack_key.zeroize();
+    assert!(stack_key.iter().all(|&b| b == 0));
+
+    // 2. End-to-end VM lifecycle with non-extractable keys across all algorithms,
+    //    structuredClone, operations, and clean VM drop (triggering `CryptoKeyData::drop` ZeroizeOnDrop).
+    let out = eval_async(
+        r#"
+        const enc = new TextEncoder();
+        async function errName(p) {
+            try { await p; return "NO_ERR"; }
+            catch (e) { return e.name; }
+        }
+
+        const aesGcm = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+        const aesCbc = await crypto.subtle.generateKey({ name: "AES-CBC", length: 192 }, false, ["encrypt", "decrypt"]);
+        const aesCtr = await crypto.subtle.generateKey({ name: "AES-CTR", length: 128 }, false, ["encrypt", "decrypt"]);
+        const hmacK = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+        const edPair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+        const pbkK = await crypto.subtle.importKey("raw", enc.encode("secret-pass"), "PBKDF2", false, ["deriveKey"]);
+        const derived = await crypto.subtle.deriveKey(
+            { name: "PBKDF2", salt: new Uint8Array(16), iterations: 100, hash: "SHA-256" },
+            pbkK,
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+        );
+
+        // Cloned non-extractable keys must remain non-extractable and functional
+        const clonedAes = structuredClone(aesGcm);
+        const clonedEdPriv = structuredClone(edPair.privateKey);
+        const iv = new Uint8Array(12);
+        const pt = enc.encode("zeroize-lifecycle-test");
+        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, clonedAes, pt);
+        const dec = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesGcm, ct));
+        const sig = await crypto.subtle.sign("Ed25519", clonedEdPriv, pt);
+        const ver = await crypto.subtle.verify("Ed25519", edPair.publicKey, sig, pt);
+
+        return JSON.stringify({
+            nonExtErrors: [
+                await errName(crypto.subtle.exportKey("raw", aesGcm)),
+                await errName(crypto.subtle.exportKey("jwk", aesCbc)),
+                await errName(crypto.subtle.exportKey("raw", aesCtr)),
+                await errName(crypto.subtle.exportKey("raw", hmacK)),
+                await errName(crypto.subtle.exportKey("pkcs8", edPair.privateKey)),
+                await errName(crypto.subtle.exportKey("jwk", edPair.privateKey)),
+                await errName(crypto.subtle.exportKey("raw", derived)),
+                await errName(crypto.subtle.exportKey("raw", clonedAes)),
+                await errName(crypto.subtle.exportKey("pkcs8", clonedEdPriv)),
+            ],
+            pubExtractable: edPair.publicKey.extractable,
+            decMatch: dec === "zeroize-lifecycle-test",
+            ver,
+        });
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"nonExtErrors":["InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError","InvalidAccessError"],"pubExtractable":true,"decMatch":true,"ver":true}"#
+    );
+}

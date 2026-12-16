@@ -13,7 +13,7 @@ use crate::vm::Vm;
 use crate::web_apis::crypto_primitives::{
     aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_crypt, aes_gcm_decrypt, aes_gcm_encrypt,
     base64url_decode, base64url_encode, ct_eq, ed25519_public_from_seed, ed25519_sign,
-    ed25519_verify, hkdf, hmac, pbkdf2, HashAlg,
+    ed25519_verify, hkdf, hmac, hmac_verify, pbkdf2, HashAlg,
 };
 use crate::web_apis::dom_exception::throw_dom_exception;
 use crate::web_apis::{
@@ -21,6 +21,7 @@ use crate::web_apis::{
     read_buffer_source, register_global_ctor,
 };
 use kodra_ast::atoms;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const PROP_CK_ID: &str = "\x01ckid";
 
@@ -91,13 +92,29 @@ impl KeyType {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, ZeroizeOnDrop)]
 pub(crate) struct CryptoKeyData {
+    #[zeroize(skip)]
     pub(crate) key_type: KeyType,
+    #[zeroize(skip)]
     pub(crate) extractable: bool,
+    #[zeroize(skip)]
     pub(crate) algorithm: KeyAlgorithm,
+    #[zeroize(skip)]
     pub(crate) usages: Vec<&'static str>,
     pub(crate) raw_bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for CryptoKeyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CryptoKeyData")
+            .field("key_type", &self.key_type)
+            .field("extractable", &self.extractable)
+            .field("algorithm", &self.algorithm)
+            .field("usages", &self.usages)
+            .field("raw_bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -241,7 +258,7 @@ fn crypto_get_random_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result
         ));
     }
     if byte_len > 0 {
-        let mut tmp = vec![0u8; byte_len];
+        let mut tmp = Zeroizing::new(vec![0u8; byte_len]);
         vm.fill_random_bytes(&mut tmp);
         let buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
         let offset = ta.byte_offset;
@@ -597,8 +614,8 @@ fn subtle_generate_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Valu
                     "Ed25519 key pair requires 'sign' usage for privateKey",
                 ));
             }
-            let mut seed = [0u8; 32];
-            vm.fill_random_bytes(&mut seed);
+            let mut seed = Zeroizing::new([0u8; 32]);
+            vm.fill_random_bytes(&mut *seed);
             let pk = ed25519_public_from_seed(&seed);
             let pub_key = alloc_crypto_key(
                 vm,
@@ -718,7 +735,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
             }
             let hash_val = get_prop_str(vm, alg_val, "hash")?;
             let hash = parse_hash_alg(vm, hash_val)?;
-            let raw = match format.as_str() {
+            let mut raw = Zeroizing::new(match format.as_str() {
                 "raw" => read_buffer_source(vm, key_data)?,
                 "jwk" => {
                     if !key_data.is_obj() {
@@ -752,7 +769,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                         &format!("Unsupported key format '{format}' for HMAC"),
                     ));
                 }
-            };
+            });
             if raw.is_empty() {
                 return Err(throw_dom_exception(
                     vm,
@@ -782,7 +799,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                     extractable,
                     algorithm: KeyAlgorithm::Hmac { hash, length_bits },
                     usages,
-                    raw_bytes: raw,
+                    raw_bytes: std::mem::take(&mut *raw),
                 },
             ));
         }
@@ -804,7 +821,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                     "AES importKey usages cannot be empty",
                 ));
             }
-            let raw = match format.as_str() {
+            let mut raw = Zeroizing::new(match format.as_str() {
                 "raw" => read_buffer_source(vm, key_data)?,
                 "jwk" => {
                     if !key_data.is_obj() {
@@ -821,8 +838,10 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                     let k = read_jwk_str_field(vm, key_data, "k")?.ok_or_else(|| {
                         throw_dom_exception(vm, "DataError", "AES JWK missing 'k' field")
                     })?;
-                    let bytes = base64url_decode(&k)
-                        .map_err(|m| throw_dom_exception(vm, "DataError", m))?;
+                    let mut bytes = Zeroizing::new(
+                        base64url_decode(&k)
+                            .map_err(|m| throw_dom_exception(vm, "DataError", m))?,
+                    );
                     let bits = bytes.len() * 8;
                     if !matches!(bits, 128 | 192 | 256) {
                         return Err(throw_dom_exception(
@@ -839,7 +858,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                         KeyAlgorithm::AesCtr { length_bits: bits }
                     };
                     validate_jwk_common(vm, key_data, tmp_alg.jwk_alg(), extractable, &usages)?;
-                    bytes
+                    std::mem::take(&mut *bytes)
                 }
                 _ => {
                     return Err(throw_dom_exception(
@@ -848,7 +867,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                         &format!("Unsupported key format '{format}' for AES"),
                     ));
                 }
-            };
+            });
             let bits = raw.len() * 8;
             if !matches!(bits, 128 | 192 | 256) {
                 return Err(throw_dom_exception(
@@ -871,7 +890,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                     extractable,
                     algorithm,
                     usages,
-                    raw_bytes: raw,
+                    raw_bytes: std::mem::take(&mut *raw),
                 },
             ));
         }
@@ -972,7 +991,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                             "Ed25519 private key requires 'sign' usage",
                         ));
                     }
-                    let der = read_buffer_source(vm, key_data)?;
+                    let der = Zeroizing::new(read_buffer_source(vm, key_data)?);
                     if der.len() != 48 || !der.starts_with(&ED25519_PKCS8_PREFIX) {
                         return Err(throw_dom_exception(
                             vm,
@@ -1026,8 +1045,10 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                             ));
                         }
                         validate_jwk_common(vm, key_data, None, extractable, &usages)?;
-                        let d_bytes = base64url_decode(&d_str)
-                            .map_err(|m| throw_dom_exception(vm, "DataError", m))?;
+                        let mut d_bytes = Zeroizing::new(
+                            base64url_decode(&d_str)
+                                .map_err(|m| throw_dom_exception(vm, "DataError", m))?,
+                        );
                         if d_bytes.len() != 32 {
                             return Err(throw_dom_exception(
                                 vm,
@@ -1035,7 +1056,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                                 "Ed25519 JWK 'd' must decode to 32 bytes",
                             ));
                         }
-                        let seed: [u8; 32] = d_bytes.as_slice().try_into().unwrap();
+                        let seed = Zeroizing::new(<[u8; 32]>::try_from(d_bytes.as_slice()).unwrap());
                         let expected_pk = ed25519_public_from_seed(&seed);
                         if !ct_eq(&expected_pk, &x_bytes) {
                             return Err(throw_dom_exception(
@@ -1051,7 +1072,7 @@ fn subtle_import_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                                 extractable,
                                 algorithm: KeyAlgorithm::Ed25519,
                                 usages,
-                                raw_bytes: d_bytes,
+                                raw_bytes: std::mem::take(&mut *d_bytes),
                             },
                         ));
                     } else {
@@ -1110,7 +1131,7 @@ fn subtle_export_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                 | KeyAlgorithm::AesCbc { .. }
                 | KeyAlgorithm::AesCtr { .. },
                 "raw",
-            ) => alloc_array_buffer_from_vec(vm, key.raw_bytes),
+            ) => alloc_array_buffer_from_vec(vm, key.raw_bytes.clone()),
 
             (
                 KeyAlgorithm::Hmac { .. }
@@ -1148,7 +1169,7 @@ fn subtle_export_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
             }
 
             (KeyAlgorithm::Ed25519, "raw") if key.key_type == KeyType::Public => {
-                alloc_array_buffer_from_vec(vm, key.raw_bytes)
+                alloc_array_buffer_from_vec(vm, key.raw_bytes.clone())
             }
             (KeyAlgorithm::Ed25519, "spki") if key.key_type == KeyType::Public => {
                 let mut der = Vec::with_capacity(44);
@@ -1172,10 +1193,11 @@ fn subtle_export_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
                 set_s(vm, "kty", "OKP");
                 set_s(vm, "crv", "Ed25519");
                 if key.key_type == KeyType::Private {
-                    let seed: [u8; 32] = key.raw_bytes.as_slice().try_into().unwrap();
+                    let seed =
+                        Zeroizing::new(<[u8; 32]>::try_from(key.raw_bytes.as_slice()).unwrap());
                     let pk = ed25519_public_from_seed(&seed);
                     let x_b64 = base64url_encode(&pk);
-                    let d_b64 = base64url_encode(&seed);
+                    let d_b64 = base64url_encode(seed.as_slice());
                     let a_x = vm.interner.intern("x");
                     let v_x = Value::from_str_id(vm.heap.alloc_string(x_b64));
                     vm.heap.set_own_prop(obj, a_x, v_x);
@@ -1238,9 +1260,11 @@ fn subtle_sign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
             (KeyAlgorithm::Ed25519, s)
                 if s.eq_ignore_ascii_case("Ed25519") && key.key_type == KeyType::Private =>
             {
-                let seed: [u8; 32] = key.raw_bytes.as_slice().try_into().map_err(|_| {
-                    throw_dom_exception(vm, "OperationError", "Invalid Ed25519 private key")
-                })?;
+                let seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(key.raw_bytes.as_slice()).map_err(|_| {
+                        throw_dom_exception(vm, "OperationError", "Invalid Ed25519 private key")
+                    })?,
+                );
                 let sig = ed25519_sign(&seed, &data);
                 alloc_array_buffer_from_vec(vm, sig.to_vec())
             }
@@ -1270,8 +1294,12 @@ fn subtle_verify(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
 
         match (&key.algorithm, name.as_str()) {
             (KeyAlgorithm::Hmac { hash, .. }, s) if s.eq_ignore_ascii_case("HMAC") => {
-                let expected = hmac(*hash, &key.raw_bytes, &data);
-                Ok(Value::from_bool(ct_eq(&sig, &expected)))
+                Ok(Value::from_bool(hmac_verify(
+                    *hash,
+                    &key.raw_bytes,
+                    &data,
+                    &sig,
+                )))
             }
             (KeyAlgorithm::Ed25519, s)
                 if s.eq_ignore_ascii_case("Ed25519") && key.key_type == KeyType::Public =>
@@ -1304,7 +1332,7 @@ fn subtle_encrypt(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         let idx = require_crypto_key(vm, args[1])?;
         let key = vm.web_apis_state.crypto_keys[idx].clone();
         require_key_usage(vm, &key, "encrypt")?;
-        let data = read_buffer_source(vm, args[2])?;
+        let data = Zeroizing::new(read_buffer_source(vm, args[2])?);
 
         match (&key.algorithm, name.as_str()) {
             (KeyAlgorithm::AesGcm { .. }, s) if s.eq_ignore_ascii_case("AES-GCM") => {
@@ -1584,4 +1612,37 @@ fn subtle_derive_key(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
             &format!("Unsupported derivedKeyType '{target_name}'"),
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroize;
+
+    #[test]
+    fn crypto_key_data_debug_redacts_secret_and_drop_zeroizes() {
+        let secret = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99, 0x11, 0x77];
+        let mut key = CryptoKeyData {
+            key_type: KeyType::Secret,
+            extractable: false,
+            algorithm: KeyAlgorithm::AesGcm { length_bits: 256 },
+            usages: vec!["encrypt", "decrypt"],
+            raw_bytes: secret,
+        };
+
+        let dbg = format!("{key:?}");
+        assert!(dbg.contains("[REDACTED]"), "Debug must redact raw_bytes: {dbg}");
+        assert!(!dbg.contains("222"), "Debug must not leak key byte values: {dbg}");
+
+        // Exercise zeroize on `raw_bytes` and verify the backing allocation is scrubbed
+        // (same operation generated by `#[derive(ZeroizeOnDrop)]` in `Drop::drop`).
+        key.raw_bytes.zeroize();
+        assert!(key.raw_bytes.is_empty());
+        assert!(key.raw_bytes.capacity() >= 8);
+        let scrubbed = unsafe { std::slice::from_raw_parts(key.raw_bytes.as_ptr(), 8) };
+        assert!(
+            scrubbed.iter().all(|&b| b == 0),
+            "raw_bytes backing memory must be zeroed"
+        );
+    }
 }
