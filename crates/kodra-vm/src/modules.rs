@@ -465,10 +465,11 @@ fn native_module_dynamic_import(
 ) -> Result<Value, Value> {
     let spec_val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let opts_val = args.get(1).copied();
+    let phase = args.get(2).and_then(|v| v.as_int()).unwrap_or(0) as u8;
     let referrer = this_referrer
         .as_str_id()
         .map(|sid| vm.heap.str_ref(sid).to_owned());
-    dynamic_import_with_referrer(vm, spec_val, opts_val, referrer.as_deref())
+    dynamic_import_with_referrer(vm, spec_val, opts_val, referrer.as_deref(), phase)
 }
 
 fn native_dynamic_import_job(
@@ -481,6 +482,7 @@ fn native_dynamic_import_job(
     };
     let a_spec = vm.interner.intern("spec");
     let a_ref = vm.interner.intern("ref");
+    let a_phase = vm.interner.intern("phase");
     let spec_str = vm
         .heap
         .get_own_prop(payload_oid, a_spec)
@@ -492,9 +494,20 @@ fn native_dynamic_import_job(
         .get_own_prop(payload_oid, a_ref)
         .and_then(|v| v.as_str_id())
         .map(|sid| vm.heap.str_ref(sid).to_owned());
+    let phase = vm
+        .heap
+        .get_own_prop(payload_oid, a_phase)
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as u8;
 
     let resolved = resolve_with_vm_loader(vm, &spec_str, referrer.as_deref())
         .map_err(|err| throw_module_load_error(vm, err, None))?;
+    if phase == 1 {
+        // ECMA-262 Source Phase Imports §16.2.1.7.2 GetModuleSource on SourceTextModule throws SyntaxError
+        return Err(vm.throw_syntax_error(
+            "Source phase import is not supported for source text modules",
+        ));
+    }
     let ns_oid = load_link_eval_entry(vm, &resolved, None, false)?;
     Ok(Value::from_obj_id(ns_oid))
 }
@@ -635,6 +648,15 @@ pub(crate) fn load_import_meta(vm: &mut Vm) -> Value {
     Value::from_obj_id(oid)
 }
 
+pub(crate) fn module_ns_has(vm: &Vm, ns_oid: u32, atom: Atom) -> bool {
+    let extra = vm.heap.objects[ns_oid as usize].extra as usize;
+    vm.heap.module_namespaces[extra]
+        .live_bindings
+        .iter()
+        .any(|&(export_name, _, _)| export_name == atom)
+        || vm.heap.get_own_prop(ns_oid, atom).is_some()
+}
+
 pub(crate) fn module_ns_get(vm: &mut Vm, ns_oid: u32, atom: Atom) -> Result<Value, Value> {
     let extra = vm.heap.objects[ns_oid as usize].extra as usize;
     let found = {
@@ -662,9 +684,14 @@ pub(crate) fn module_ns_get(vm: &mut Vm, ns_oid: u32, atom: Atom) -> Result<Valu
 
 // ---------- Dynamic import() ----------
 
-pub(crate) fn dynamic_import(vm: &mut Vm, specifier: Value) -> Result<Value, Value> {
+pub(crate) fn dynamic_import_with_phase(
+    vm: &mut Vm,
+    specifier: Value,
+    options: Option<Value>,
+    phase: u8,
+) -> Result<Value, Value> {
     let referrer = vm.module_state.active_stack.last().cloned();
-    dynamic_import_with_referrer(vm, specifier, None, referrer.as_deref())
+    dynamic_import_with_referrer(vm, specifier, options, referrer.as_deref(), phase)
 }
 
 fn dynamic_import_with_referrer(
@@ -672,6 +699,7 @@ fn dynamic_import_with_referrer(
     specifier: Value,
     options: Option<Value>,
     referrer: Option<&str>,
+    phase: u8,
 ) -> Result<Value, Value> {
     // ECMA-262 §13.3.10.1 steps 5-6: ToString(specifier), IfAbruptRejectPromise!
     let spec_str = match builtins::to_string_checked(vm, specifier) {
@@ -683,6 +711,14 @@ fn dynamic_import_with_referrer(
         if let Err(err) = validate_import_options(vm, opts) {
             return Ok(builtins::make_rejected_promise(vm, err));
         }
+    }
+
+    if phase == 1 {
+        // Source phase import of a SourceTextModule always rejects with SyntaxError!
+        let err = vm.throw_syntax_error(
+            "Source phase import is not supported for source text modules",
+        );
+        return Ok(builtins::make_rejected_promise(vm, err));
     }
 
     // Fast path: if already resolved & evaluated cleanly, return a fresh fulfilled Promise directly!
@@ -715,8 +751,10 @@ fn dynamic_import_with_referrer(
     let payload_oid = vm.heap.alloc_plain_obj();
     let a_spec = vm.interner.intern("spec");
     let a_ref = vm.interner.intern("ref");
+    let a_phase = vm.interner.intern("phase");
     let spec_val = Value::from_str_id(vm.heap.alloc_string(spec_str));
     vm.heap.set_own_prop(payload_oid, a_spec, spec_val);
+    vm.heap.set_own_prop(payload_oid, a_phase, Value::from_int(phase as i32));
     if let Some(r) = referrer {
         let ref_val = Value::from_str_id(vm.heap.alloc_str(r));
         vm.heap.set_own_prop(payload_oid, a_ref, ref_val);
@@ -1252,8 +1290,11 @@ fn link_batch(
                         }
                     }
                 }
-                StmtKind::VarDecl { kind: kind @ (VarKind::Let | VarKind::Const), decls } => {
-                    let is_const = *kind == VarKind::Const;
+                StmtKind::VarDecl {
+                    kind: kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                    decls,
+                } => {
+                    let is_const = *kind != VarKind::Let;
                     for d in decls {
                         let mut names = Vec::new();
                         collect_binding_atoms(&d.pattern, &mut names);
@@ -2073,6 +2114,35 @@ fn lower_module_program(
                     });
                 }
             }
+            StmtKind::VarDecl { kind: kind @ (VarKind::Using | VarKind::AwaitUsing), decls } => {
+                let mut bound_names = Vec::new();
+                for d in &decls {
+                    collect_binding_atoms(&d.pattern, &mut bound_names);
+                }
+                let decls = decls
+                    .into_iter()
+                    .map(|d| VarDeclarator {
+                        pattern: lowerer.rewrite_binding_pattern(d.pattern),
+                        init: d.init.map(|e| lowerer.rewrite_expr(e, false)),
+                        span: d.span,
+                    })
+                    .collect();
+                body_stmts.push(Stmt {
+                    kind: StmtKind::VarDecl { kind, decls },
+                    span,
+                });
+                for name in bound_names {
+                    body_stmts.push(make_member_assign_stmt(
+                        init_param,
+                        name,
+                        Expr {
+                            kind: ExprKind::Ident(name),
+                            span,
+                        },
+                        span,
+                    ));
+                }
+            }
             StmtKind::VarDecl { kind, decls } => {
                 lowerer.lower_top_var_decl(kind, decls, span, &mut body_stmts);
             }
@@ -2206,13 +2276,14 @@ fn lower_module_program(
         _ => Span::NONE,
     };
     let body_thunk = Expr {
-        kind: ExprKind::Arrow(Box::new(Function {
+        kind: ExprKind::FnExpr(Box::new(Function {
             name: None,
             params: Vec::new(),
             body: body_stmts,
             is_async: false,
             is_generator: false,
-            is_arrow: true,
+            is_arrow: false,
+            is_strict: true,
             span: body_span,
         })),
         span: Span::NONE,
@@ -2229,7 +2300,7 @@ fn lower_module_program(
     };
 
     let factory_fn = Expr {
-        kind: ExprKind::Arrow(Box::new(Function {
+        kind: ExprKind::FnExpr(Box::new(Function {
             name: None,
             params: vec![
                 make_param(env_param),
@@ -2241,7 +2312,8 @@ fn lower_module_program(
             body: factory_stmts,
             is_async: false,
             is_generator: false,
-            is_arrow: true,
+            is_arrow: false,
+            is_strict: true,
             span: Span::NONE,
         })),
         span: Span::NONE,
@@ -2253,6 +2325,7 @@ fn lower_module_program(
             span: Span::NONE,
         }],
         is_module: false,
+        is_strict: true,
     }
 }
 
@@ -2699,6 +2772,7 @@ impl<'a> AstLowerer<'a> {
             is_async: func.is_async,
             is_generator: func.is_generator,
             is_arrow: func.is_arrow,
+            is_strict: func.is_strict,
             span: func.span,
         }
     }
@@ -2815,10 +2889,26 @@ impl<'a> AstLowerer<'a> {
             | ExprKind::Super
             | ExprKind::NewTarget => expr.kind,
             ExprKind::ImportMeta => ExprKind::Ident(self.meta_param),
-            ExprKind::DynamicImport { specifier, options } => {
+            ExprKind::DynamicImport { specifier, options, phase } => {
+                let phase_num = match phase {
+                    ImportPhase::Eval => 0,
+                    ImportPhase::Source => 1,
+                    ImportPhase::Defer => 2,
+                };
                 let mut args = vec![CallArg::Expr(self.rewrite_expr(*specifier, false))];
                 if let Some(opts) = options {
                     args.push(CallArg::Expr(self.rewrite_expr(*opts, false)));
+                } else if phase_num != 0 {
+                    args.push(CallArg::Expr(Expr {
+                        kind: ExprKind::Ident(atoms::UNDEFINED),
+                        span,
+                    }));
+                }
+                if phase_num != 0 {
+                    args.push(CallArg::Expr(Expr {
+                        kind: ExprKind::Int(phase_num),
+                        span,
+                    }));
                 }
                 ExprKind::Call {
                     callee: Box::new(Expr {
@@ -3112,7 +3202,10 @@ fn collect_block_lex_names(stmts: &[Stmt]) -> FxHashSet<Atom> {
     let mut out = FxHashSet::default();
     for s in stmts {
         match &s.kind {
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+            StmtKind::VarDecl {
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                decls,
+            } => {
                 for d in decls {
                     let mut names = Vec::new();
                     collect_binding_atoms(&d.pattern, &mut names);

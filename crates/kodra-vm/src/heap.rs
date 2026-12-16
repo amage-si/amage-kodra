@@ -76,7 +76,9 @@ struct JsStrHeapRepr {
     ptr: *mut u8,
     len: u32,
     cap: u32,
-    _pad: [u8; 7],
+    /// Cached ASCII status (`0` = unknown, `1` = pure ASCII, `2` = contains non-ASCII).
+    ascii_flag: u8,
+    _pad: [u8; 6],
     tag: u8, // == JS_STR_HEAP_TAG (0xFF)
 }
 
@@ -190,6 +192,26 @@ impl JsStr {
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
+    /// O(1) amortized ASCII check: inline strings (<= 24B) check inline bytes in 3 cycles;
+    /// heap strings compute `is_ascii()` at most once and cache the result in `heap.ascii_flag`.
+    #[inline(always)]
+    pub fn is_ascii_cached(&mut self) -> bool {
+        unsafe {
+            if self.0.bytes[23] != JS_STR_HEAP_TAG {
+                self.as_bytes().is_ascii()
+            } else {
+                let f = self.0.heap.ascii_flag;
+                if f != 0 {
+                    f == 1
+                } else {
+                    let ascii = self.as_bytes().is_ascii();
+                    self.0.heap.ascii_flag = if ascii { 1 } else { 2 };
+                    ascii
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     fn from_str_inline(s: &str) -> Self {
         let len = s.len();
@@ -233,7 +255,8 @@ impl JsStr {
                 ptr: s.as_mut_ptr(),
                 len: s.len() as u32,
                 cap: s.capacity() as u32,
-                _pad: [0; 7],
+                ascii_flag: 0,
+                _pad: [0; 6],
                 tag: JS_STR_HEAP_TAG,
             },
         })
@@ -958,6 +981,40 @@ pub struct WeakRefData {
     pub target: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct FinalizationRegistryEntry {
+    /// Raw `Value::bits()` of weakly held target (object or unregistered symbol).
+    pub target_bits: u64,
+    /// Strongly held value passed to cleanup callback when target is collected.
+    pub held_value: Value,
+    /// Raw `Value::bits()` of optional weak unregister token (`0` if omitted or collected).
+    pub unregister_token_bits: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinalizationRegistryData {
+    pub callback: Value,
+    pub entries: Vec<FinalizationRegistryEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DisposableEntry {
+    /// Resource value (`Value::EMPTY` for `defer`, `Value::UNDEFINED` for null/undefined async).
+    pub value: Value,
+    /// Dispose callback (`Value::UNDEFINED` for null/undefined async).
+    pub method: Value,
+    /// `0` = `use` (method.call(value)), `1` = `adopt` (method(value)), `2` = `defer` (method()).
+    pub call_kind: u8,
+    pub is_async: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DisposableStackData {
+    pub disposed: bool,
+    pub is_async: bool,
+    pub entries: Vec<DisposableEntry>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModuleNamespaceData {
     /// Sorted live export bindings `(export_name, module_env_oid, local_atom)`.
@@ -1035,6 +1092,7 @@ pub struct Heap {
     pub async_iterator_proto: u32,
     pub generator_proto: u32,
     pub generator_fn_proto: u32,
+    pub async_fn_proto: u32,
     pub async_generator_proto: u32,
     pub async_generator_fn_proto: u32,
     pub boolean_proto: u32,
@@ -1048,6 +1106,15 @@ pub struct Heap {
     pub weak_map_proto: u32,
     pub weak_set_proto: u32,
     pub weak_ref_proto: u32,
+    pub finalization_registry_proto: u32,
+    pub suppressed_error_proto: u32,
+    pub disposable_stack_proto: u32,
+    pub async_disposable_stack_proto: u32,
+    pub finalization_registries: Vec<FinalizationRegistryData>,
+    pub finalization_registry_by_oid: FxHashMap<u32, usize>,
+    pub pending_finalizers: Vec<(Value, Value)>,
+    pub disposable_stacks: Vec<DisposableStackData>,
+    pub disposable_stack_by_oid: FxHashMap<u32, usize>,
 
     // Cached root shapes for zero-lookup allocation in hot paths
     pub plain_root_shape: ShapeId,
@@ -1211,6 +1278,7 @@ impl Heap {
             async_iterator_proto: INVALID_OBJ,
             generator_proto: INVALID_OBJ,
             generator_fn_proto: INVALID_OBJ,
+            async_fn_proto: INVALID_OBJ,
             async_generator_proto: INVALID_OBJ,
             async_generator_fn_proto: INVALID_OBJ,
             boolean_proto: INVALID_OBJ,
@@ -1224,6 +1292,15 @@ impl Heap {
             weak_map_proto: INVALID_OBJ,
             weak_set_proto: INVALID_OBJ,
             weak_ref_proto: INVALID_OBJ,
+            finalization_registry_proto: INVALID_OBJ,
+            suppressed_error_proto: INVALID_OBJ,
+            disposable_stack_proto: INVALID_OBJ,
+            async_disposable_stack_proto: INVALID_OBJ,
+            finalization_registries: Vec::new(),
+            finalization_registry_by_oid: FxHashMap::default(),
+            pending_finalizers: Vec::new(),
+            disposable_stacks: Vec::new(),
+            disposable_stack_by_oid: FxHashMap::default(),
             plain_root_shape: 0,
             array_root_shape: 0,
             fn_root_shape: 0,

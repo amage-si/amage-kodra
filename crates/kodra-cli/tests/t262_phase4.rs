@@ -404,3 +404,152 @@ fn phase4_error_stack_math_sum_precise_json_and_string_match_all() {
     );
     assert_eq!(lines[3], "a1/a/1|b2|true|matched:hi");
 }
+
+#[test]
+fn es2025_finalization_registry_gc_cleanup_and_unregister() {
+    let mut vm = Vm::new();
+    vm.capture_output = true;
+    vm.eval(
+        r#"
+        const log = [];
+        globalThis.__log = log;
+        const reg = new FinalizationRegistry((held) => {
+          log.push("finalized:" + held);
+        });
+        globalThis.__reg = reg;
+
+        // Error checks: requires new, callable callback, object/unregistered symbol target, target !== heldValue
+        let errs = 0;
+        try { FinalizationRegistry(() => {}); } catch (e) { if (e instanceof TypeError) errs++; }
+        try { new FinalizationRegistry(123); } catch (e) { if (e instanceof TypeError) errs++; }
+        try { reg.register(42, "h"); } catch (e) { if (e instanceof TypeError) errs++; }
+        try { reg.register(Symbol.for("registered"), "h"); } catch (e) { if (e instanceof TypeError) errs++; }
+        const same = {};
+        try { reg.register(same, same); } catch (e) { if (e instanceof TypeError) errs++; }
+        try { reg.register({}, "h", 99); } catch (e) { if (e instanceof TypeError) errs++; }
+        try { reg.unregister(99); } catch (e) { if (e instanceof TypeError) errs++; }
+        log.push("errs=" + errs);
+        log.push("tag=" + Object.prototype.toString.call(reg));
+
+        // Register 3 targets: 1 stays alive, 1 dies and fires callback, 1 unregistered before GC
+        globalThis.__alive = { id: "alive" };
+        const tok = {};
+        reg.register(globalThis.__alive, "alive-held");
+        (() => {
+          const dead = { id: "dead" };
+          const cancelled = { id: "cancelled" };
+          reg.register(dead, "dead-held");
+          reg.register(cancelled, "cancelled-held", tok);
+        })();
+        log.push("unreg1=" + reg.unregister(tok));
+        log.push("unreg2=" + reg.unregister(tok));
+        "#,
+    )
+    .unwrap();
+
+    // Trigger exact mark-sweep GC and drain finalizers!
+    let stats = vm.collect_garbage();
+    assert!(stats.freed_objects > 0);
+    vm.drain_microtasks();
+
+    let out = vm.eval("globalThis.__log.join('|')").unwrap();
+    assert_eq!(
+        vm.val_to_rust_string(out),
+        "errs=7|tag=[object FinalizationRegistry]|unreg1=true|unreg2=false|finalized:dead-held"
+    );
+
+    // Now drop __alive, collect again, verify its callback fires!
+    vm.eval("globalThis.__alive = null;").unwrap();
+    vm.collect_garbage();
+    vm.drain_microtasks();
+    let out2 = vm.eval("globalThis.__log.join('|')").unwrap();
+    assert_eq!(
+        vm.val_to_rust_string(out2),
+        "errs=7|tag=[object FinalizationRegistry]|unreg1=true|unreg2=false|finalized:dead-held|finalized:alive-held"
+    );
+}
+
+#[test]
+fn es2026_using_await_using_disposable_stacks_and_suppressed_error() {
+    let out = run_both(
+        r#"
+        const log = [];
+
+        // 1. Sync `using`: LIFO order, null/undefined allowed, fn-name inference, SuppressedError on throw
+        {
+          using a = { [Symbol.dispose]() { log.push("a"); } };
+          using b = null;
+          using c = undefined;
+          using d = { [Symbol.dispose]() { log.push("d"); } };
+          log.push("body:" + (b === null) + ":" + (c === undefined));
+        }
+
+        // 2. Sync `using` SuppressedError chaining when body throws AND disposers throw
+        try {
+          using r1 = { [Symbol.dispose]() { throw "e1"; } };
+          using r2 = { [Symbol.dispose]() { throw "e2"; } };
+          throw "bodyErr";
+        } catch (e) {
+          log.push(
+            "sup=" + (e instanceof SuppressedError) + ":" + (e instanceof Error) + ":" +
+            e.error + ":" + (e.suppressed instanceof SuppressedError) + ":" +
+            e.suppressed.error + ":" + e.suppressed.suppressed
+          );
+        }
+
+        // 3. `for (using x of ...)` disposes per iteration including on break
+        const iterLog = [];
+        const makeRes = (n) => ({ n, [Symbol.dispose]() { iterLog.push("disp:" + n); } });
+        for (using r of [makeRes(1), makeRes(2), makeRes(3)]) {
+          iterLog.push("use:" + r.n);
+          if (r.n === 2) break;
+        }
+        log.push("forOf=" + iterLog.join(","));
+
+        // 4. DisposableStack (use, adopt, defer, move, disposed)
+        const s1 = new DisposableStack();
+        const dsLog = [];
+        s1.defer(() => dsLog.push("defer1"));
+        const adopted = s1.adopt("val", (v) => dsLog.push("adopt:" + v));
+        s1.use({ [Symbol.dispose]() { dsLog.push("use1"); } });
+        const s2 = s1.move();
+        dsLog.push("s1Disposed=" + s1.disposed + ":s2Disposed=" + s2.disposed + ":adopted=" + adopted);
+        s2.dispose();
+        dsLog.push("after=" + s2.disposed + ":tag=" + Object.prototype.toString.call(s2));
+        log.push("ds=" + dsLog.join(","));
+
+        // 5. Async `await using` + AsyncDisposableStack
+        async function runAsync() {
+          const alog = [];
+          {
+            await using x = { [Symbol.asyncDispose]() { return Promise.resolve().then(() => alog.push("ax")); } };
+            await using y = { [Symbol.dispose]() { alog.push("sy"); } };
+            await using z = null;
+            alog.push("abody");
+          }
+          const as1 = new AsyncDisposableStack();
+          as1.defer(() => Promise.resolve().then(() => alog.push("adefer")));
+          as1.use({ [Symbol.asyncDispose]() { return Promise.resolve().then(() => alog.push("ause")); } });
+          await as1.disposeAsync();
+          alog.push("adisposed=" + as1.disposed);
+          console.log("async=" + alog.join(","));
+        }
+        console.log(log.join("\n"));
+        runAsync();
+        "#,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines.contains(&"body:true:true"), "got: {out}");
+    assert!(lines.contains(&"d"), "got: {out}");
+    assert!(lines.contains(&"a"), "got: {out}");
+    assert!(lines.contains(&"sup=true:true:e1:true:e2:bodyErr"), "got: {out}");
+    assert!(lines.contains(&"forOf=use:1,disp:1,use:2,disp:2"), "got: {out}");
+    assert!(
+        lines.contains(&"ds=s1Disposed=true:s2Disposed=false:adopted=val,use1,adopt:val,defer1,after=true:tag=[object DisposableStack]"),
+        "got: {out}"
+    );
+    assert!(
+        lines.contains(&"async=abody,sy,ax,ause,adefer,adisposed=true"),
+        "got: {out}"
+    );
+}

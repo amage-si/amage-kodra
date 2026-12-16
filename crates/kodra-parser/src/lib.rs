@@ -493,10 +493,20 @@ impl<'a> Parser<'a> {
         }
         while self.cur.kind != TokenKind::Eof {
             let stmt = self.parse_stmt()?;
+            if matches!(
+                stmt.kind,
+                StmtKind::VarDecl { kind: VarKind::Using | VarKind::AwaitUsing, .. }
+            ) {
+                return Err(ParseError {
+                    message: "'using' declarations are not allowed at the top level of a script".into(),
+                    span: stmt.span,
+                    ..ParseError::default()
+                });
+            }
             body.push(stmt);
         }
         check_block_redeclarations(&body, true, self.strict, self.interner)?;
-        Ok(Program { body, is_module: false })
+        Ok(Program { body, is_module: false, is_strict: self.strict })
     }
 
     pub fn parse_module_program(&mut self) -> Result<Program, ParseError> {
@@ -506,7 +516,7 @@ impl<'a> Parser<'a> {
             body.push(stmt);
         }
         check_module_early_errors(&body, self.interner)?;
-        Ok(Program { body, is_module: true })
+        Ok(Program { body, is_module: true, is_strict: true })
     }
 
     fn is_import_expr_start(&mut self) -> Result<bool, ParseError> {
@@ -539,6 +549,53 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace | TokenKind::Let
         ) || (self.cur.kind == TokenKind::Await && !self.in_async && !self.disallow_await_ident)
             || (self.cur.kind == TokenKind::Yield && !self.in_generator && !self.strict);
+        self.restore(cp);
+        Ok(is_decl)
+    }
+
+    fn is_using_binding_ident_tok(&self) -> bool {
+        match self.cur.kind {
+            TokenKind::Ident(_) | TokenKind::Let => true,
+            TokenKind::Await => !self.in_async && !self.disallow_await_ident,
+            TokenKind::Yield => !self.in_generator && !self.strict,
+            _ => false,
+        }
+    }
+
+    fn is_using_decl_start(&mut self, in_for_head: bool) -> Result<bool, ParseError> {
+        if self.cur.escaped || !self.is_contextual("using") {
+            return Ok(false);
+        }
+        let cp = self.checkpoint();
+        self.bump()?; // skip `using`
+        if self.cur.line_before {
+            self.restore(cp);
+            return Ok(false);
+        }
+        let is_decl = if in_for_head && !self.cur.escaped && self.is_contextual("of") {
+            false
+        } else {
+            self.is_using_binding_ident_tok()
+        };
+        self.restore(cp);
+        Ok(is_decl)
+    }
+
+    fn is_await_using_decl_start(&mut self) -> Result<bool, ParseError> {
+        if !(self.in_async || self.is_module) {
+            return Ok(false);
+        }
+        if self.cur.escaped || self.cur.kind != TokenKind::Await {
+            return Ok(false);
+        }
+        let cp = self.checkpoint();
+        self.bump()?; // skip `await`
+        if self.cur.line_before || self.cur.escaped || !self.is_contextual("using") {
+            self.restore(cp);
+            return Ok(false);
+        }
+        self.bump()?; // skip `using`
+        let is_decl = !self.cur.line_before && self.is_using_binding_ident_tok();
         self.restore(cp);
         Ok(is_decl)
     }
@@ -641,9 +698,27 @@ impl<'a> Parser<'a> {
                 }
                 return self.parse_labeled_or_expr_stmt(false);
             }
-            TokenKind::Ident(_) => return self.parse_labeled_or_expr_stmt(false),
-            TokenKind::Await if !self.in_async && !self.disallow_await_ident => {
+            TokenKind::Ident(_) => {
+                if self.is_using_decl_start(false)? {
+                    return Err(ParseError {
+                        message: "'using' declaration cannot appear in a single-statement context".into(),
+                        span: self.cur.span,
+                        ..ParseError::default()
+                    });
+                }
                 return self.parse_labeled_or_expr_stmt(false);
+            }
+            TokenKind::Await => {
+                if self.is_await_using_decl_start()? {
+                    return Err(ParseError {
+                        message: "'await using' declaration cannot appear in a single-statement context".into(),
+                        span: self.cur.span,
+                        ..ParseError::default()
+                    });
+                }
+                if !self.in_async && !self.disallow_await_ident {
+                    return self.parse_labeled_or_expr_stmt(false);
+                }
             }
             TokenKind::Yield if !self.in_generator && !self.strict => {
                 return self.parse_labeled_or_expr_stmt(false);
@@ -723,9 +798,21 @@ impl<'a> Parser<'a> {
                 self.restore(cp);
                 self.parse_labeled_or_expr_stmt(!self.strict)
             }
-            TokenKind::Ident(_) => self.parse_labeled_or_expr_stmt(!self.strict),
-            TokenKind::Await if !self.in_async && !self.disallow_await_ident => {
-                self.parse_labeled_or_expr_stmt(!self.strict)
+            TokenKind::Ident(_) => {
+                if self.is_using_decl_start(false)? {
+                    self.parse_var_stmt(VarKind::Using)
+                } else {
+                    self.parse_labeled_or_expr_stmt(!self.strict)
+                }
+            }
+            TokenKind::Await => {
+                if self.is_await_using_decl_start()? {
+                    self.parse_var_stmt(VarKind::AwaitUsing)
+                } else if !self.in_async && !self.disallow_await_ident {
+                    self.parse_labeled_or_expr_stmt(!self.strict)
+                } else {
+                    self.parse_expr_stmt()
+                }
             }
             TokenKind::Yield if !self.in_generator && !self.strict => {
                 self.parse_labeled_or_expr_stmt(!self.strict)
@@ -813,8 +900,28 @@ impl<'a> Parser<'a> {
 
     fn parse_var_stmt(&mut self, kind: VarKind) -> Result<Stmt, ParseError> {
         let start = self.bump()?.span.start;
+        if kind == VarKind::AwaitUsing {
+            // Consumed `await`; now consume `using`
+            self.bump()?;
+        }
         let decls = self.parse_var_declarators(true)?;
         for d in &decls {
+            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                if !matches!(d.pattern, BindingPattern::Ident(_, _)) {
+                    return Err(ParseError {
+                        message: "Destructuring pattern is not allowed in using declaration".into(),
+                        span: d.span,
+                        ..ParseError::default()
+                    });
+                }
+                if d.init.is_none() {
+                    return Err(ParseError {
+                        message: "Missing initializer in using declaration".into(),
+                        span: d.span,
+                        ..ParseError::default()
+                    });
+                }
+            }
             if kind == VarKind::Const && d.init.is_none() {
                 return Err(ParseError {
                     message: "Missing initializer in const declaration".into(),
@@ -1112,20 +1219,50 @@ impl<'a> Parser<'a> {
             return self.parse_for_tail(start, None);
         }
 
-        // Var/Let/Const init (disambiguate `for (let x ...)` vs `for (let = 0; ...)`)
-        let is_var_init = match self.cur.kind {
-            TokenKind::Var | TokenKind::Const => true,
-            TokenKind::Let => self.is_let_decl_start()?,
-            _ => false,
+        // Var/Let/Const/Using/AwaitUsing init
+        let var_init_kind = match self.cur.kind {
+            TokenKind::Var => Some(VarKind::Var),
+            TokenKind::Const => Some(VarKind::Const),
+            TokenKind::Let => {
+                if self.is_let_decl_start()? {
+                    Some(VarKind::Let)
+                } else {
+                    None
+                }
+            }
+            TokenKind::Ident(_) => {
+                if self.is_using_decl_start(true)? {
+                    Some(VarKind::Using)
+                } else {
+                    None
+                }
+            }
+            TokenKind::Await => {
+                if self.is_await_using_decl_start()? {
+                    Some(VarKind::AwaitUsing)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        if is_var_init {
-            let kind = match self.bump()?.kind {
-                TokenKind::Var => VarKind::Var,
-                TokenKind::Let => VarKind::Let,
-                TokenKind::Const => VarKind::Const,
-                _ => unreachable!(),
-            };
+        if let Some(kind) = var_init_kind {
+            self.bump()?;
+            if kind == VarKind::AwaitUsing {
+                self.bump()?;
+            }
             let decls = self.parse_var_declarators(false)?;
+            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                for d in &decls {
+                    if !matches!(d.pattern, BindingPattern::Ident(_, _)) {
+                        return Err(ParseError {
+                            message: "Destructuring pattern is not allowed in using declaration".into(),
+                            span: d.span,
+                            ..ParseError::default()
+                        });
+                    }
+                }
+            }
             if kind != VarKind::Var {
                 let mut seen = HashSet::new();
                 for d in &decls {
@@ -1135,6 +1272,13 @@ impl<'a> Parser<'a> {
             }
             if decls.len() == 1 && decls[0].init.is_none() {
                 if self.eat(&TokenKind::In)? {
+                    if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                        return Err(ParseError {
+                            message: "'using' declaration cannot be used in a for-in loop".into(),
+                            span: Span::new(start, self.prev_end),
+                            ..ParseError::default()
+                        });
+                    }
                     if is_await {
                         return Err(ParseError {
                             message: "for-await cannot be used with 'in'".into(),
@@ -1192,9 +1336,9 @@ impl<'a> Parser<'a> {
                 });
             }
             for d in &decls {
-                if kind == VarKind::Const && d.init.is_none() {
+                if matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing) && d.init.is_none() {
                     return Err(ParseError {
-                        message: "Missing initializer in const declaration".into(),
+                        message: "Missing initializer in lexical declaration".into(),
                         span: d.span,
                         ..ParseError::default()
                     });
@@ -1347,7 +1491,18 @@ impl<'a> Parser<'a> {
                     self.cur.kind,
                     TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
                 ) {
-                    consequent.push(self.parse_stmt()?);
+                    let s = self.parse_stmt()?;
+                    if matches!(
+                        s.kind,
+                        StmtKind::VarDecl { kind: VarKind::Using | VarKind::AwaitUsing, .. }
+                    ) {
+                        return Err(ParseError {
+                            message: "'using' declaration cannot appear directly inside a switch case clause".into(),
+                            span: s.span,
+                            ..ParseError::default()
+                        });
+                    }
+                    consequent.push(s);
                 }
                 cases.push(SwitchCase { test, consequent });
             }
@@ -1950,7 +2105,7 @@ impl<'a> Parser<'a> {
             let params = self.parse_param_list()?;
             self.disallow_await_expr = false;
             self.disallow_yield_expr = false;
-            let body = self.parse_fn_body_with_params(name_with_span, &params, false, false)?;
+            let (body, body_strict) = self.parse_fn_body_with_params(name_with_span, &params, false, false)?;
             Ok(Function {
                 name,
                 params,
@@ -1958,6 +2113,7 @@ impl<'a> Parser<'a> {
                 is_async,
                 is_generator,
                 is_arrow: false,
+                is_strict: body_strict,
                 span: Span::new(start, self.prev_end),
             })
         })();
@@ -2005,7 +2161,7 @@ impl<'a> Parser<'a> {
         params: &[Param],
         is_arrow: bool,
         is_method: bool,
-    ) -> Result<Vec<Stmt>, ParseError> {
+    ) -> Result<(Vec<Stmt>, bool), ParseError> {
         let is_simple = params.iter().all(|p| {
             !p.is_rest && p.default.is_none() && matches!(p.pattern, BindingPattern::Ident(_, _))
         });
@@ -2036,11 +2192,12 @@ impl<'a> Parser<'a> {
         if found_strict {
             self.strict = true;
         }
+        let body_strict = self.strict;
         self.in_function = true;
         self.in_loop = 0;
         self.in_switch = 0;
 
-        let res = (|| -> Result<Vec<Stmt>, ParseError> {
+        let res = (|| -> Result<(Vec<Stmt>, bool), ParseError> {
             self.validate_fn_params_strict_and_dups(fn_name, params, is_arrow, is_method)?;
             while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
                 stmts.push(self.parse_stmt()?);
@@ -2048,7 +2205,7 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::RBrace)?;
             check_block_redeclarations(&stmts, true, self.strict, self.interner)?;
             check_param_body_lex_collisions(params, &stmts, self.interner)?;
-            Ok(stmts)
+            Ok((stmts, body_strict))
         })();
 
         self.strict = prev_strict;
@@ -2342,7 +2499,7 @@ impl<'a> Parser<'a> {
                 self.allow_super_call = prev_super_call;
                 self.allow_super_prop = prev_super_prop;
                 self.in_class_field_init = prev_field_init;
-                let (params, body) = parsed?;
+                let (params, (body, body_strict)) = parsed?;
                 let fn_name = match &key {
                     PropKey::Ident(a) | PropKey::Private(a) => Some(*a),
                     _ => None,
@@ -2354,6 +2511,7 @@ impl<'a> Parser<'a> {
                     is_async,
                     is_generator,
                     is_arrow: false,
+                    is_strict: body_strict,
                     span: Span::new(elem_start, self.prev_end),
                 };
                 if is_ctor_key {
@@ -2511,11 +2669,14 @@ impl<'a> Parser<'a> {
 
         let prev_async = self.in_async;
         let prev_gen = self.in_generator;
+        let prev_dis_await_id = self.disallow_await_ident;
         self.in_async = is_async;
         self.in_generator = false;
+        self.disallow_await_ident = false;
         let body_res = if self.cur.kind == TokenKind::LBrace {
             self.parse_fn_body_with_params(None, &params, true, false)
         } else {
+            let cur_strict = self.strict;
             self.validate_fn_params_strict_and_dups(None, &params, true, false)
                 .and_then(|()| {
                     let prev_in_fn = self.in_function;
@@ -2532,13 +2693,14 @@ impl<'a> Parser<'a> {
                     self.labels = prev_labels;
                     e_res.map(|expr| {
                         let span = expr.span;
-                        vec![Stmt { kind: StmtKind::Return(Some(expr)), span }]
+                        (vec![Stmt { kind: StmtKind::Return(Some(expr)), span }], cur_strict)
                     })
                 })
         };
         self.in_async = prev_async;
         self.in_generator = prev_gen;
-        let body = body_res?;
+        self.disallow_await_ident = prev_dis_await_id;
+        let (body, body_strict) = body_res?;
 
         let span = Span::new(start, self.prev_end);
         Ok(Some(Expr {
@@ -2549,6 +2711,7 @@ impl<'a> Parser<'a> {
                 is_async,
                 is_generator: false,
                 is_arrow: true,
+                is_strict: body_strict,
                 span,
             })),
             span,
@@ -3219,7 +3382,15 @@ impl<'a> Parser<'a> {
         } else if self.cur.kind == TokenKind::Import {
             let imp_start = self.bump()?.span.start;
             if self.eat(&TokenKind::Dot)? {
-                self.parse_import_meta_tail(imp_start)?
+                let ex = self.parse_import_meta_tail(imp_start)?;
+                if matches!(ex.kind, ExprKind::DynamicImport { .. }) {
+                    return Err(ParseError {
+                        message: "Cannot use 'new' with dynamic import()".into(),
+                        span: ex.span,
+                        ..ParseError::default()
+                    });
+                }
+                ex
             } else {
                 return Err(ParseError {
                     message: "Cannot use 'new' with dynamic import()".into(),
@@ -3486,43 +3657,7 @@ impl<'a> Parser<'a> {
                 if self.eat(&TokenKind::Dot)? {
                     self.parse_import_meta_tail(imp_start)
                 } else if self.eat(&TokenKind::LParen)? {
-                    if self.cur.kind == TokenKind::RParen {
-                        return Err(ParseError {
-                            message: "Dynamic import() requires a module specifier argument".into(),
-                            span: Span::new(imp_start, self.cur.span.end),
-                            ..ParseError::default()
-                        });
-                    }
-                    if self.cur.kind == TokenKind::DotDotDot {
-                        return Err(ParseError {
-                            message: "Spread syntax is not allowed in dynamic import()".into(),
-                            span: self.cur.span,
-                            ..ParseError::default()
-                        });
-                    }
-                    let specifier = self.parse_assign_expr(true)?;
-                    let mut options = None;
-                    if self.eat(&TokenKind::Comma)? {
-                        if self.cur.kind != TokenKind::RParen {
-                            if self.cur.kind == TokenKind::DotDotDot {
-                                return Err(ParseError {
-                                    message: "Spread syntax is not allowed in dynamic import()".into(),
-                                    span: self.cur.span,
-                                    ..ParseError::default()
-                                });
-                            }
-                            options = Some(Box::new(self.parse_assign_expr(true)?));
-                            let _ = self.eat(&TokenKind::Comma)?;
-                        }
-                    }
-                    let end = self.expect(&TokenKind::RParen)?.span.end;
-                    Ok(Expr {
-                        kind: ExprKind::DynamicImport {
-                            specifier: Box::new(specifier),
-                            options,
-                        },
-                        span: Span::new(imp_start, end),
-                    })
+                    self.parse_dynamic_import_args(imp_start, ImportPhase::Eval)
                 } else {
                     Err(ParseError::new(
                         format!(
@@ -3543,9 +3678,64 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_dynamic_import_args(
+        &mut self,
+        imp_start: u32,
+        phase: ImportPhase,
+    ) -> Result<Expr, ParseError> {
+        if self.cur.kind == TokenKind::RParen {
+            return Err(ParseError {
+                message: "Dynamic import() requires a module specifier argument".into(),
+                span: Span::new(imp_start, self.cur.span.end),
+                ..ParseError::default()
+            });
+        }
+        if self.cur.kind == TokenKind::DotDotDot {
+            return Err(ParseError {
+                message: "Spread syntax is not allowed in dynamic import()".into(),
+                span: self.cur.span,
+                ..ParseError::default()
+            });
+        }
+        let specifier = self.parse_assign_expr(true)?;
+        let mut options = None;
+        if self.eat(&TokenKind::Comma)? {
+            if self.cur.kind != TokenKind::RParen {
+                if self.cur.kind == TokenKind::DotDotDot {
+                    return Err(ParseError {
+                        message: "Spread syntax is not allowed in dynamic import()".into(),
+                        span: self.cur.span,
+                        ..ParseError::default()
+                    });
+                }
+                options = Some(Box::new(self.parse_assign_expr(true)?));
+                let _ = self.eat(&TokenKind::Comma)?;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen)?.span.end;
+        Ok(Expr {
+            kind: ExprKind::DynamicImport {
+                specifier: Box::new(specifier),
+                options,
+                phase,
+            },
+            span: Span::new(imp_start, end),
+        })
+    }
+
     fn parse_import_meta_tail(&mut self, imp_start: u32) -> Result<Expr, ParseError> {
         let escaped = self.cur.escaped;
         let (prop, prop_span) = self.expect_ident()?;
+        if !escaped {
+            let is_source = self.interner.resolve(prop) == "source";
+            let is_defer = self.interner.resolve(prop) == "defer";
+            if is_source && self.eat(&TokenKind::LParen)? {
+                return self.parse_dynamic_import_args(imp_start, ImportPhase::Source);
+            }
+            if is_defer && self.eat(&TokenKind::LParen)? {
+                return self.parse_dynamic_import_args(imp_start, ImportPhase::Defer);
+            }
+        }
         if escaped || self.interner.resolve(prop) != "meta" {
             return Err(ParseError {
                 message: format!(
@@ -3739,7 +3929,7 @@ impl<'a> Parser<'a> {
                 self.allow_super_call = prev_super_call;
                 self.allow_super_prop = prev_super_prop;
                 self.in_class_field_init = prev_field_init;
-                let (params, body) = parsed?;
+                let (params, (body, body_strict)) = parsed?;
                 let fn_name = match &key {
                     PropKey::Ident(a) => Some(*a),
                     _ => None,
@@ -3753,6 +3943,7 @@ impl<'a> Parser<'a> {
                         is_async,
                         is_generator,
                         is_arrow: false,
+                        is_strict: body_strict,
                         span: Span::new(prop_start, self.prev_end),
                     },
                     kind,
@@ -4278,7 +4469,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
                 }
             }
             StmtKind::ExportDecl(inner) => match &inner.kind {
-                StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing, decls } => {
                     for d in decls {
                         let mut names = Vec::new();
                         collect_pattern_names(&d.pattern, &mut names);
@@ -4312,7 +4503,7 @@ fn check_module_early_errors(stmts: &[Stmt], interner: &Interner) -> Result<(), 
                 }
                 _ => {}
             },
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing, decls } => {
                 for d in decls {
                     let mut names = Vec::new();
                     collect_pattern_names(&d.pattern, &mut names);
@@ -4391,7 +4582,7 @@ fn check_block_redeclarations_refs(
             _ => *stmt,
         };
         match &s.kind {
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing, decls } => {
                 for d in decls {
                     let mut names = Vec::new();
                     collect_pattern_names(&d.pattern, &mut names);
@@ -4507,7 +4698,7 @@ fn check_param_body_lex_collisions(
     }
     for stmt in body {
         match &stmt.kind {
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing, decls } => {
                 for d in decls {
                     let mut names = Vec::new();
                     collect_pattern_names(&d.pattern, &mut names);
@@ -4598,7 +4789,7 @@ fn check_catch_param_redeclaration(
     let is_simple_ident = matches!(param, BindingPattern::Ident(_, _));
     for stmt in body {
         match &stmt.kind {
-            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+            StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing, decls } => {
                 for d in decls {
                     let mut names = Vec::new();
                     collect_pattern_names(&d.pattern, &mut names);

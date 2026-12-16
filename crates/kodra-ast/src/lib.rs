@@ -350,6 +350,7 @@ impl Interner {
 pub struct Program {
     pub body: Vec<Stmt>,
     pub is_module: bool,
+    pub is_strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +358,8 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +422,7 @@ pub struct Function {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_arrow: bool,
+    pub is_strict: bool,
     pub span: Span,
 }
 
@@ -797,6 +801,14 @@ pub enum ExprKind {
     DynamicImport {
         specifier: Box<Expr>,
         options: Option<Box<Expr>>,
+        phase: ImportPhase,
     },
     ImportMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPhase {
+    Eval,
+    Source,
+    Defer,
 }

@@ -18,7 +18,7 @@ const FLAG_NON_EXTENSIBLE: u8 = 1 << 3;
 const FLAG_SEALED: u8 = 1 << 4;
 const FLAG_FROZEN: u8 = 1 << 5;
 /// Bit 6: object is a JS Iterator (`ArrayIterator`/`MapIterator`/`SetIterator`/`StringIterator`).
-const FLAG_IS_ITERATOR: u8 = 1 << 6;
+pub(crate) const FLAG_IS_ITERATOR: u8 = 1 << 6;
 /// Bit 7: object has at least one own accessor or non-default property descriptor metadata.
 const FLAG_HAS_OWN_META: u8 = 1 << 7;
 
@@ -26,6 +26,8 @@ const FLAG_HAS_OWN_META: u8 = 1 << 7;
 const ATTR_WRITABLE: i32 = 1 << 0;
 const ATTR_ENUMERABLE: i32 = 1 << 1;
 const ATTR_CONFIGURABLE: i32 = 1 << 2;
+/// Tombstone bit indicating a virtual property (`name` / `length` on functions) was explicitly deleted.
+const ATTR_DELETED: i32 = 1 << 3;
 const ATTR_DEFAULT_DATA: i32 = ATTR_WRITABLE | ATTR_ENUMERABLE | ATTR_CONFIGURABLE;
 
 // Well-known Symbol IDs (allocated deterministically in `install_builtins` on a fresh Heap)
@@ -42,8 +44,8 @@ const SYM_REPLACE: u32 = 9;
 const SYM_SEARCH: u32 = 10;
 const SYM_SPLIT: u32 = 11;
 const SYM_UNSCOPABLES: u32 = 12;
-const SYM_DISPOSE: u32 = 13;
-const SYM_ASYNC_DISPOSE: u32 = 14;
+pub(crate) const SYM_DISPOSE: u32 = 13;
+pub(crate) const SYM_ASYNC_DISPOSE: u32 = 14;
 
 /// Maximum dense array allocation allowed in `new Array(n)` / `defineProperty` to avoid OOM SIGABRT.
 const MAX_DENSE_ARRAY_LEN: usize = 4_194_304;
@@ -235,6 +237,56 @@ pub(crate) fn set_prop_attrs(
     vm.heap.set_own_prop(meta_oid, key, Value::from_int(bits));
 }
 
+pub(crate) fn clear_prop_attrs(vm: &mut Vm, oid: u32, key: Atom) {
+    if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
+        return;
+    }
+    if let Some(meta_oid) = internal_map_get_u32(vm, STORE_PMETA, oid).and_then(Value::as_obj_id) {
+        let _ = vm.heap.delete_own_prop(meta_oid, key);
+    }
+}
+
+pub(crate) fn has_property_atom(vm: &mut Vm, oid: u32, atom: Atom) -> Result<bool, Value> {
+    let key_val = vm.atom_to_str_val(atom);
+    vm.exec_in_op(key_val, Value::from_obj_id(oid))
+}
+
+pub(crate) fn mark_virtual_prop_deleted(vm: &mut Vm, oid: u32, key: Atom) {
+    let had_meta = (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
+    let meta_oid = if had_meta {
+        if let Some(m) = internal_map_get_u32(vm, STORE_PMETA, oid).and_then(Value::as_obj_id) {
+            m
+        } else {
+            let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+            let m = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+            internal_map_set_u32(vm, STORE_PMETA, oid, Value::from_obj_id(m));
+            m
+        }
+    } else {
+        let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+        let m = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        internal_map_set_u32(vm, STORE_PMETA, oid, Value::from_obj_id(m));
+        internal_map_remove_u32(vm, STORE_PRIM, oid);
+        m
+    };
+    vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
+    vm.heap.set_own_prop(meta_oid, key, Value::from_int(ATTR_DELETED));
+}
+
+#[inline]
+pub(crate) fn is_virtual_prop_deleted(vm: &Vm, oid: u32, key: Atom) -> bool {
+    if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
+        return false;
+    }
+    let Some(meta_oid) = internal_map_get_u32(vm, STORE_PMETA, oid).and_then(Value::as_obj_id) else {
+        return false;
+    };
+    let Some(bits) = vm.heap.get_own_prop(meta_oid, key).and_then(Value::as_int) else {
+        return false;
+    };
+    (bits & ATTR_DELETED) != 0
+}
+
 #[inline]
 pub(crate) fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool, bool)> {
     if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
@@ -242,6 +294,9 @@ pub(crate) fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool
     }
     let meta_oid = internal_map_get_u32(vm, STORE_PMETA, oid)?.as_obj_id()?;
     let bits = vm.heap.get_own_prop(meta_oid, key)?.as_int()?;
+    if (bits & ATTR_DELETED) != 0 {
+        return None;
+    }
     Some((
         (bits & ATTR_WRITABLE) != 0,
         (bits & ATTR_ENUMERABLE) != 0,
@@ -422,8 +477,20 @@ fn set_boxed_primitive(vm: &mut Vm, oid: u32, prim: Value) {
     internal_map_set_u32(vm, STORE_PRIM, oid, prim);
 }
 
+/// ECMA-262 §10.1.14 `GetPrototypeFromConstructor(newTarget, fallbackProto)`.
+pub(crate) fn proto_from_new_target(vm: &mut Vm, fallback_proto: u32) -> Result<u32, Value> {
+    let nt = vm.current_new_target;
+    if let Some(nt_oid) = nt.as_obj_id() {
+        let p = get_prop_atom_checked(vm, nt_oid, atoms::PROTOTYPE)?;
+        if let Some(p_oid) = p.as_obj_id() {
+            return Ok(p_oid);
+        }
+    }
+    Ok(fallback_proto)
+}
+
 /// Box a JS primitive value (`boolean`/`number`/`string`/`symbol`) into its wrapper object.
-fn box_primitive_obj(vm: &mut Vm, v: Value) -> Result<Value, Value> {
+pub(crate) fn box_primitive_obj(vm: &mut Vm, v: Value) -> Result<Value, Value> {
     if v.is_obj() {
         return Ok(v);
     }
@@ -447,29 +514,48 @@ fn box_primitive_obj(vm: &mut Vm, v: Value) -> Result<Value, Value> {
     } else {
         vm.heap.object_proto
     };
+    Ok(box_primitive_obj_with_proto(vm, v, proto))
+}
+
+fn box_primitive_obj_with_proto(vm: &mut Vm, v: Value, proto: u32) -> Value {
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_boxed_primitive(vm, oid, v);
     if let Some(sid) = v.as_str_id() {
         let s = vm.heap.str_ref(sid).to_owned();
-        let chars: Vec<char> = s.chars().collect();
-        let mut buf = [0u8; 4];
-        for (i, ch) in chars.iter().enumerate() {
-            let cs = ch.encode_utf8(&mut buf);
-            let k = vm.interner.intern(&i.to_string());
-            let cv = Value::from_str_id(vm.heap.alloc_str(cs));
-            vm.heap.set_own_prop(oid, k, cv);
-            set_prop_attrs(vm, oid, k, false, true, false);
+        if s.is_ascii() {
+            let len = s.len();
+            for (i, &b) in s.as_bytes().iter().enumerate() {
+                let mut ibuf = [0u8; 36];
+                let k = vm.interner.intern(format_i32_radix(i as i32, 10, &mut ibuf));
+                let cb = [b];
+                let cs = unsafe { std::str::from_utf8_unchecked(&cb) };
+                let cv = Value::from_str_id(vm.heap.alloc_str(cs));
+                vm.heap.set_own_prop(oid, k, cv);
+                set_prop_attrs(vm, oid, k, false, true, false);
+            }
+            vm.heap.set_own_prop(oid, atoms::LENGTH, Value::from_int(len as i32));
+            set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
+        } else {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            for (i, &u) in units.iter().enumerate() {
+                let mut ibuf = [0u8; 36];
+                let k = vm.interner.intern(format_i32_radix(i as i32, 10, &mut ibuf));
+                let cs = String::from_utf16_lossy(&[u]);
+                let cv = Value::from_str_id(vm.heap.alloc_string(cs));
+                vm.heap.set_own_prop(oid, k, cv);
+                set_prop_attrs(vm, oid, k, false, true, false);
+            }
+            vm.heap.set_own_prop(oid, atoms::LENGTH, Value::from_int(units.len() as i32));
+            set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
         }
-        vm.heap.set_own_prop(oid, atoms::LENGTH, Value::from_int(chars.len() as i32));
-        set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
     }
-    Ok(Value::from_obj_id(oid))
+    Value::from_obj_id(oid)
 }
 
 /// Unwrap boxed primitive value from a wrapper object, if present.
 #[inline]
-fn unbox_primitive(vm: &Vm, v: Value) -> Option<Value> {
+pub(crate) fn unbox_primitive(vm: &Vm, v: Value) -> Option<Value> {
     let oid = v.as_obj_id()?;
     if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
         return None;
@@ -491,10 +577,24 @@ fn find_accessor_chain(vm: &Vm, oid: u32, atom: Atom) -> Option<crate::heap::Acc
     None
 }
 
+/// Convert an internal property `Atom` (`\x01sym:{id}` or normal string) back to a JS key `Value`.
+pub(crate) fn atom_to_key_val(vm: &mut Vm, atom: Atom) -> Value {
+    let s = vm.interner.resolve(atom);
+    if let Some(sym_id) = parse_sym_key(s) {
+        Value::from_sym_id(sym_id)
+    } else {
+        vm.atom_to_str_val(atom)
+    }
+}
+
 /// Read property `atom` from object `oid` (invoking getters along the prototype chain).
-fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result<Value, Value> {
+pub(crate) fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result<Value, Value> {
     let recv = Value::from_obj_id(oid);
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        return crate::proxy_reflect::proxy_get_normalized(vm, oid, kv, recv);
+    }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         if atom == atoms::LENGTH {
             return Ok(vm.heap.array_len_value(obj.extra as usize));
@@ -513,10 +613,26 @@ fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result<Value, Val
                 return Ok(arr[idx as usize]);
             }
         }
+    } else if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
+        && (atom == atoms::LENGTH || atom == atoms::NAME)
+        && vm.heap.get_own_prop(oid, atom).is_none()
+        && !vm.heap.accessors.contains_key(&(oid, atom))
+        && !is_virtual_prop_deleted(vm, oid, atom)
+    {
+        if atom == atoms::LENGTH {
+            return Ok(Value::from_int(fn_length_of_obj(vm, oid)));
+        } else {
+            let s = fn_name_of_obj(vm, oid);
+            return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+        }
     }
     let mut cur = oid;
     let mut depth = 0;
     while cur != INVALID_OBJ && depth < 64 {
+        if cur != oid && vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            let kv = atom_to_key_val(vm, atom);
+            return crate::proxy_reflect::proxy_get_normalized(vm, cur, kv, recv);
+        }
         if let Some(acc) = vm.heap.accessors.get(&(cur, atom)).cloned() {
             return if let Some(g) = acc.getter {
                 vm.call_value(g, recv, &[])
@@ -578,6 +694,8 @@ fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<Value, Value
         vm.heap.boolean_proto
     } else if val.is_sym() {
         vm.heap.symbol_proto
+    } else if val.is_bigint() {
+        vm.heap.bigint_proto
     } else {
         vm.heap.object_proto
     };
@@ -587,6 +705,10 @@ fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<Value, Value
     let mut cur = proto;
     let mut depth = 0;
     while cur != INVALID_OBJ && depth < 64 {
+        if vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            let kv = atom_to_key_val(vm, atom);
+            return crate::proxy_reflect::proxy_get_normalized(vm, cur, kv, val);
+        }
         if let Some(acc) = vm.heap.accessors.get(&(cur, atom)).cloned() {
             return if let Some(g) = acc.getter {
                 vm.call_value(g, val, &[])
@@ -601,6 +723,30 @@ fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<Value, Value
         depth += 1;
     }
     Ok(Value::UNDEFINED)
+}
+
+/// ECMA-262 §9.1.1.2.1 `ObjectEnvironmentRecord.HasBinding(N)` for `with` statements.
+pub(crate) fn with_obj_has_binding(vm: &mut Vm, oid: u32, atom: Atom) -> Result<bool, Value> {
+    let key_val = atom_to_key_val(vm, atom);
+    let obj_val = Value::from_obj_id(oid);
+    let found = vm.exec_in_op(key_val, obj_val)?;
+    if !found {
+        return Ok(false);
+    }
+    let unscopables = get_sym_prop_val(vm, obj_val, SYM_UNSCOPABLES)?;
+    if let Some(uoid) = unscopables.as_obj_id() {
+        let blocked = get_prop_atom_checked(vm, uoid, atom)?;
+        if vm.is_truthy(blocked) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Convert `val` to an object via ECMA-262 `ToObject` (throws TypeError on null/undefined).
+pub(crate) fn to_object_checked(vm: &mut Vm, val: Value) -> Result<u32, Value> {
+    let o = box_primitive_obj(vm, val)?;
+    Ok(o.as_obj_id().unwrap())
 }
 
 /// Read a well-known Symbol property (e.g. `SYM_ITERATOR`, `SYM_TO_STRING_TAG`) on any value,
@@ -729,6 +875,11 @@ pub(crate) fn to_primitive(vm: &mut Vm, val: Value, hint_number: bool) -> Result
         val,
         if hint_number { PrimHint::Number } else { PrimHint::String },
     )
+}
+
+/// ECMA-262 `ToPrimitive(input, "default")` (used by `+` operator and `==`).
+pub(crate) fn to_primitive_default(vm: &mut Vm, val: Value) -> Result<Value, Value> {
+    to_primitive_hint(vm, val, PrimHint::Default)
 }
 
 /// Fast ECMA-262 string-to-integer parser for pure ASCII integer strings (1..=9 digits,
@@ -1359,6 +1510,9 @@ pub fn install_builtins(vm: &mut Vm) {
     let iter_self_fn = alloc_builtin_fn(vm, iter_self_name, 0, iterator_self);
     vm.heap.set_own_prop(iter_proto, k_sym_iterator, Value::from_obj_id(iter_self_fn));
     set_prop_attrs(vm, iter_proto, k_sym_iterator, true, false, true);
+    let iter_tag_val = Value::from_str_id(vm.heap.alloc_str("Iterator"));
+    vm.heap.set_own_prop(iter_proto, k_sym_to_string_tag, iter_tag_val);
+    set_prop_attrs(vm, iter_proto, k_sym_to_string_tag, true, false, true);
 
     let make_sub_iter_proto = |vm: &mut Vm, tag: &str, key_global: &str| -> u32 {
         let p = vm.heap.alloc_obj(vm.heap.iterator_root_shape, ObjKind::Plain, NO_EXTRA);
@@ -1435,8 +1589,10 @@ pub fn install_builtins(vm: &mut Vm) {
     let has_inst_fn = alloc_builtin_fn(vm, has_inst_name, 1, fn_has_instance);
     vm.heap.set_own_prop(fn_proto, k_sym_has_instance, Value::from_obj_id(has_inst_fn));
     set_prop_attrs(vm, fn_proto, k_sym_has_instance, false, false, false);
-    def_accessor(vm, fn_proto, "name", Some(fn_name_getter), None);
-    def_accessor(vm, fn_proto, "length", Some(fn_length_getter), None);
+    vm.heap.set_own_prop(fn_proto, atoms::NAME, Value::from_str_id(0));
+    set_prop_attrs(vm, fn_proto, atoms::NAME, false, false, true);
+    vm.heap.set_own_prop(fn_proto, atoms::LENGTH, Value::from_int(0));
+    set_prop_attrs(vm, fn_proto, atoms::LENGTH, false, false, true);
     let thrower_fn = Value::from_obj_id(alloc_builtin_fn(vm, atoms::EMPTY, 0, fn_throw_type_error));
     for restricted in ["caller", "arguments"] {
         let a = vm.interner.intern(restricted);
@@ -1500,6 +1656,33 @@ pub fn install_builtins(vm: &mut Vm) {
     // ECMA-262: `Array.prototype[Symbol.iterator] === Array.prototype.values`
     vm.heap.set_own_prop(arr_proto, k_sym_iterator, Value::from_obj_id(arr_values_fn));
     set_prop_attrs(vm, arr_proto, k_sym_iterator, true, false, true);
+    // ECMA-262 §23.1.3.37 `Array.prototype[@@unscopables]`
+    let null_shape_unsc = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+    let arr_unscopables = vm.heap.alloc_obj(null_shape_unsc, ObjKind::Plain, NO_EXTRA);
+    for name in [
+        "at",
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+    ] {
+        let a = vm.interner.intern(name);
+        vm.heap.set_own_prop(arr_unscopables, a, Value::TRUE);
+    }
+    let k_sym_unscopables = sym_key_atom(vm, SYM_UNSCOPABLES);
+    vm.heap.set_own_prop(arr_proto, k_sym_unscopables, Value::from_obj_id(arr_unscopables));
+    set_prop_attrs(vm, arr_proto, k_sym_unscopables, false, false, true);
 
     let array_ctor = alloc_builtin_fn(vm, atoms::ARRAY, 1, array_ctor_fn);
     vm.heap.set_own_prop(array_ctor, atoms::PROTOTYPE, Value::from_obj_id(arr_proto));
@@ -1557,6 +1740,9 @@ pub fn install_builtins(vm: &mut Vm) {
     let str_iter_fn = alloc_builtin_fn(vm, iter_self_name, 0, str_iterator);
     vm.heap.set_own_prop(str_proto, k_sym_iterator, Value::from_obj_id(str_iter_fn));
     set_prop_attrs(vm, str_proto, k_sym_iterator, true, false, true);
+    vm.heap.set_own_prop(str_proto, atoms::LENGTH, Value::from_int(0));
+    set_prop_attrs(vm, str_proto, atoms::LENGTH, false, false, false);
+    set_boxed_primitive(vm, str_proto, Value::from_str_id(0));
 
     let string_ctor = alloc_builtin_fn(vm, atoms::STRING, 1, string_ctor_fn);
     vm.heap.set_own_prop(string_ctor, atoms::PROTOTYPE, Value::from_obj_id(str_proto));
@@ -1572,10 +1758,12 @@ pub fn install_builtins(vm: &mut Vm) {
 
     // 6. Number.prototype & Number constructor
     def_fn_len(vm, num_proto, atoms::TO_STRING, 0, num_to_string);
+    def_fn_named_len(vm, num_proto, "toLocaleString", 0, num_to_locale_string);
     def_fn_len(vm, num_proto, atoms::TO_FIXED, 1, num_to_fixed);
     def_fn_named_len(vm, num_proto, "toExponential", 1, num_to_exponential);
     def_fn_named_len(vm, num_proto, "toPrecision", 1, num_to_precision);
     def_fn_len(vm, num_proto, atoms::VALUE_OF, 0, num_value_of);
+    set_boxed_primitive(vm, num_proto, Value::from_int(0));
 
     let number_ctor = alloc_builtin_fn(vm, atoms::NUMBER, 1, number_ctor_fn);
     vm.heap.set_own_prop(number_ctor, atoms::PROTOTYPE, Value::from_obj_id(num_proto));
@@ -1586,8 +1774,12 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn_len(vm, number_ctor, atoms::IS_SAFE_INTEGER, 1, number_is_safe_integer);
     def_fn_len(vm, number_ctor, atoms::IS_FINITE, 1, number_is_finite);
     def_fn_len(vm, number_ctor, atoms::IS_NAN, 1, number_is_nan);
-    def_fn_len(vm, number_ctor, atoms::PARSE_INT, 2, global_parse_int);
-    def_fn_len(vm, number_ctor, atoms::PARSE_FLOAT, 1, global_parse_float);
+    let shared_parse_int_fn = alloc_builtin_fn(vm, atoms::PARSE_INT, 2, global_parse_int);
+    let shared_parse_float_fn = alloc_builtin_fn(vm, atoms::PARSE_FLOAT, 1, global_parse_float);
+    vm.heap.set_own_prop(number_ctor, atoms::PARSE_INT, Value::from_obj_id(shared_parse_int_fn));
+    set_prop_attrs(vm, number_ctor, atoms::PARSE_INT, true, false, true);
+    vm.heap.set_own_prop(number_ctor, atoms::PARSE_FLOAT, Value::from_obj_id(shared_parse_float_fn));
+    set_prop_attrs(vm, number_ctor, atoms::PARSE_FLOAT, true, false, true);
     vm.heap.set_own_prop(number_ctor, atoms::MAX_SAFE_INTEGER, Value::from_f64(9007199254740991.0));
     vm.heap.set_own_prop(number_ctor, atoms::MIN_SAFE_INTEGER, Value::from_f64(-9007199254740991.0));
     vm.heap.set_own_prop(number_ctor, atoms::EPSILON, Value::from_f64(f64::EPSILON));
@@ -1607,6 +1799,7 @@ pub fn install_builtins(vm: &mut Vm) {
     // 7. Boolean.prototype & Boolean constructor
     def_fn_len(vm, bool_proto, atoms::TO_STRING, 0, bool_to_string);
     def_fn_len(vm, bool_proto, atoms::VALUE_OF, 0, bool_value_of);
+    set_boxed_primitive(vm, bool_proto, Value::FALSE);
     let bool_ctor = alloc_builtin_fn(vm, atoms::BOOLEAN, 1, boolean_ctor_fn);
     vm.heap.set_own_prop(bool_ctor, atoms::PROTOTYPE, Value::from_obj_id(bool_proto));
     set_prop_attrs(vm, bool_ctor, atoms::PROTOTYPE, false, false, false);
@@ -1796,9 +1989,9 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn_named_len(vm, date_proto, "toDateString", 0, date_to_date_string);
     def_fn_named_len(vm, date_proto, "toTimeString", 0, date_to_time_string);
     def_fn_len(vm, date_proto, atoms::TO_STRING, 0, date_to_string);
-    def_fn_named_len(vm, date_proto, "toLocaleString", 0, date_to_string);
-    def_fn_named_len(vm, date_proto, "toLocaleDateString", 0, date_to_date_string);
-    def_fn_named_len(vm, date_proto, "toLocaleTimeString", 0, date_to_time_string);
+    def_fn_named_len(vm, date_proto, "toLocaleString", 0, date_to_locale_string);
+    def_fn_named_len(vm, date_proto, "toLocaleDateString", 0, date_to_locale_date_string);
+    def_fn_named_len(vm, date_proto, "toLocaleTimeString", 0, date_to_locale_time_string);
     let date_to_prim_name = vm.interner.intern("[Symbol.toPrimitive]");
     let date_to_prim_fn = alloc_builtin_fn(vm, date_to_prim_name, 1, date_sym_to_primitive);
     vm.heap.set_own_prop(date_proto, k_sym_to_primitive, Value::from_obj_id(date_to_prim_fn));
@@ -1941,6 +2134,27 @@ pub fn install_builtins(vm: &mut Vm) {
         vm.heap.set_own_prop(global_obj, agg_atom, Value::from_obj_id(agg_ctor));
         set_prop_attrs(vm, global_obj, agg_atom, true, false, true);
     }
+    // SuppressedError (ES2026 Explicit Resource Management)
+    {
+        let sup_atom = vm.interner.intern("SuppressedError");
+        let sup_proto = vm.heap.alloc_obj(sub_err_shape, ObjKind::Plain, NO_EXTRA);
+        vm.heap.mark_as_proto(sup_proto);
+        vm.heap.suppressed_error_proto = sup_proto;
+        let sup_name_val = Value::from_str_id(vm.heap.alloc_str("SuppressedError"));
+        vm.heap.set_own_prop(sup_proto, atoms::NAME, sup_name_val);
+        vm.heap.set_own_prop(sup_proto, atoms::MESSAGE, empty_str_val);
+        set_prop_attrs(vm, sup_proto, atoms::NAME, true, false, true);
+        set_prop_attrs(vm, sup_proto, atoms::MESSAGE, true, false, true);
+        let sup_ctor = alloc_builtin_fn(vm, sup_atom, 3, suppressed_error_ctor);
+        vm.heap.set_proto(sup_ctor, error_ctor_obj);
+        vm.heap.set_own_prop(sup_ctor, atoms::PROTOTYPE, Value::from_obj_id(sup_proto));
+        set_prop_attrs(vm, sup_ctor, atoms::PROTOTYPE, false, false, false);
+        vm.heap.set_own_prop(sup_proto, atoms::CONSTRUCTOR, Value::from_obj_id(sup_ctor));
+        set_prop_attrs(vm, sup_proto, atoms::CONSTRUCTOR, true, false, true);
+        vm.set_global(sup_atom, Value::from_obj_id(sup_ctor));
+        vm.heap.set_own_prop(global_obj, sup_atom, Value::from_obj_id(sup_ctor));
+        set_prop_attrs(vm, global_obj, sup_atom, true, false, true);
+    }
 
     // 14. RegExp.prototype & RegExp constructor
     def_fn_len(vm, regexp_proto, atoms::TEST, 1, regexp_test);
@@ -2061,13 +2275,11 @@ pub fn install_builtins(vm: &mut Vm) {
     set_prop_attrs(vm, global_obj, atoms::INFINITY, false, false, false);
     set_prop_attrs(vm, global_obj, atoms::GLOBAL_THIS, true, false, true);
 
-    let parse_int_fn = alloc_builtin_fn(vm, atoms::PARSE_INT, 2, global_parse_int);
-    vm.set_global(atoms::PARSE_INT, Value::from_obj_id(parse_int_fn));
-    vm.heap.set_own_prop(global_obj, atoms::PARSE_INT, Value::from_obj_id(parse_int_fn));
+    vm.set_global(atoms::PARSE_INT, Value::from_obj_id(shared_parse_int_fn));
+    vm.heap.set_own_prop(global_obj, atoms::PARSE_INT, Value::from_obj_id(shared_parse_int_fn));
     set_prop_attrs(vm, global_obj, atoms::PARSE_INT, true, false, true);
-    let parse_float_fn = alloc_builtin_fn(vm, atoms::PARSE_FLOAT, 1, global_parse_float);
-    vm.set_global(atoms::PARSE_FLOAT, Value::from_obj_id(parse_float_fn));
-    vm.heap.set_own_prop(global_obj, atoms::PARSE_FLOAT, Value::from_obj_id(parse_float_fn));
+    vm.set_global(atoms::PARSE_FLOAT, Value::from_obj_id(shared_parse_float_fn));
+    vm.heap.set_own_prop(global_obj, atoms::PARSE_FLOAT, Value::from_obj_id(shared_parse_float_fn));
     set_prop_attrs(vm, global_obj, atoms::PARSE_FLOAT, true, false, true);
     let is_nan_fn = alloc_builtin_fn(vm, atoms::IS_NAN, 1, global_is_nan);
     vm.set_global(atoms::IS_NAN, Value::from_obj_id(is_nan_fn));
@@ -2093,6 +2305,7 @@ pub fn install_builtins(vm: &mut Vm) {
     crate::proxy_reflect::install_proxy_reflect_weak_builtins(vm);
     crate::web_apis::install_web_apis(vm);
     crate::web_streams::install_web_streams_and_fetch(vm);
+    install_es2025_resource_builtins(vm, global_obj);
     crate::intl::install_intl(vm);
 }
 
@@ -2451,6 +2664,11 @@ fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<bool, Value
         return Ok(false);
     };
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, kv)?;
+        return Ok(!desc.is_undefined());
+    }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         if ks == "length" {
             return Ok(true);
@@ -2466,6 +2684,7 @@ fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<bool, Value
     } else if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
         && (atom == atoms::LENGTH || atom == atoms::NAME)
         && get_prop_attrs(vm, oid, atom).is_none()
+        && !is_virtual_prop_deleted(vm, oid, atom)
     {
         return Ok(true);
     }
@@ -2614,6 +2833,14 @@ fn obj_define_getter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     vm.heap.set_own_prop(desc, atoms::GET, getter);
     vm.heap.set_own_prop(desc, a_e, Value::TRUE);
     vm.heap.set_own_prop(desc, a_c, Value::TRUE);
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, key);
+        let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, kv, Value::from_obj_id(desc))?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", "Proxy defineProperty returned false"));
+        }
+        return Ok(Value::UNDEFINED);
+    }
     define_property_inner(vm, oid, key, Value::from_obj_id(desc))?;
     Ok(Value::UNDEFINED)
 }
@@ -2632,6 +2859,14 @@ fn obj_define_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     vm.heap.set_own_prop(desc, atoms::SET_FN, setter);
     vm.heap.set_own_prop(desc, a_e, Value::TRUE);
     vm.heap.set_own_prop(desc, a_c, Value::TRUE);
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, key);
+        let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, kv, Value::from_obj_id(desc))?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", "Proxy defineProperty returned false"));
+        }
+        return Ok(Value::UNDEFINED);
+    }
     define_property_inner(vm, oid, key, Value::from_obj_id(desc))?;
     Ok(Value::UNDEFINED)
 }
@@ -2642,6 +2877,16 @@ fn obj_lookup_getter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     let key = val_to_prop_key_atom(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let mut depth = 0;
     while cur != INVALID_OBJ && depth < 64 {
+        if vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            let kv = atom_to_key_val(vm, key);
+            let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, cur, kv)?;
+            if let Some(doid) = desc.as_obj_id() {
+                return get_prop_atom_checked(vm, doid, atoms::GET);
+            }
+            cur = crate::proxy_reflect::proxy_get_proto(vm, cur)?.as_obj_id().unwrap_or(INVALID_OBJ);
+            depth += 1;
+            continue;
+        }
         if let Some(acc) = vm.heap.accessors.get(&(cur, key)) {
             return Ok(acc.getter.unwrap_or(Value::UNDEFINED));
         }
@@ -2660,6 +2905,16 @@ fn obj_lookup_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     let key = val_to_prop_key_atom(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let mut depth = 0;
     while cur != INVALID_OBJ && depth < 64 {
+        if vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            let kv = atom_to_key_val(vm, key);
+            let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, cur, kv)?;
+            if let Some(doid) = desc.as_obj_id() {
+                return get_prop_atom_checked(vm, doid, atoms::SET_FN);
+            }
+            cur = crate::proxy_reflect::proxy_get_proto(vm, cur)?.as_obj_id().unwrap_or(INVALID_OBJ);
+            depth += 1;
+            continue;
+        }
         if let Some(acc) = vm.heap.accessors.get(&(cur, key)) {
             return Ok(acc.setter.unwrap_or(Value::UNDEFINED));
         }
@@ -2679,23 +2934,16 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
     if this.is_null() {
         return Ok(Value::from_str_id(vm.heap.alloc_str("[object Null]")));
     }
-    // Check `[Symbol.toStringTag]` on object or primitive's prototype (ECMA-262 §20.1.3.6)
-    let tag_val = get_sym_prop_val(vm, this, SYM_TO_STRING_TAG)?;
-    if let Some(sid) = tag_val.as_str_id() {
-        let tag_s = vm.heap.str_ref(sid).to_owned();
-        let out = format!("[object {tag_s}]");
-        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
-    }
+    // ECMA-262 §20.1.3.6 steps 4-14: compute builtinTag (including Proxy IsArray!) BEFORE step 15 Get(O, @@toStringTag)
     let builtin_tag = if this.is_bool() {
         "[object Boolean]"
     } else if this.is_number() {
         "[object Number]"
     } else if this.is_str() {
         "[object String]"
-    } else if this.is_sym() {
-        "[object Symbol]"
-    } else if this.is_bigint() {
-        "[object BigInt]"
+    } else if this.is_sym() || this.is_bigint() {
+        // Per ECMA-262 §20.1.3.6: Symbol & BigInt get their tag solely via `[Symbol.toStringTag]`!
+        "[object Object]"
     } else if let Some(oid) = this.as_obj_id() {
         if let Some(prim) = unbox_primitive(vm, this) {
             if prim.is_bool() {
@@ -2704,8 +2952,6 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 "[object Number]"
             } else if prim.is_str() {
                 "[object String]"
-            } else if prim.is_sym() {
-                "[object Symbol]"
             } else {
                 "[object Object]"
             }
@@ -2717,38 +2963,9 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 }
                 ObjKind::Array if (obj.flags & FLAG_IS_ITERATOR) == 0 => "[object Array]",
                 ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => "[object Function]",
-                ObjKind::Map => "[object Map]",
-                ObjKind::Set => "[object Set]",
                 ObjKind::Date => "[object Date]",
                 ObjKind::RegExp => "[object RegExp]",
                 ObjKind::Error => "[object Error]",
-                ObjKind::Promise => "[object Promise]",
-                ObjKind::ArrayBuffer => {
-                    if vm.heap.array_buffers[obj.extra as usize].shared {
-                        "[object SharedArrayBuffer]"
-                    } else {
-                        "[object ArrayBuffer]"
-                    }
-                }
-                ObjKind::TypedArray => match vm.heap.typed_arrays[obj.extra as usize].kind {
-                    crate::heap::TypedArrayKind::Int8 => "[object Int8Array]",
-                    crate::heap::TypedArrayKind::Uint8 => "[object Uint8Array]",
-                    crate::heap::TypedArrayKind::Uint8Clamped => "[object Uint8ClampedArray]",
-                    crate::heap::TypedArrayKind::Int16 => "[object Int16Array]",
-                    crate::heap::TypedArrayKind::Uint16 => "[object Uint16Array]",
-                    crate::heap::TypedArrayKind::Int32 => "[object Int32Array]",
-                    crate::heap::TypedArrayKind::Uint32 => "[object Uint32Array]",
-                    crate::heap::TypedArrayKind::Float16 => "[object Float16Array]",
-                    crate::heap::TypedArrayKind::Float32 => "[object Float32Array]",
-                    crate::heap::TypedArrayKind::Float64 => "[object Float64Array]",
-                    crate::heap::TypedArrayKind::BigInt64 => "[object BigInt64Array]",
-                    crate::heap::TypedArrayKind::BigUint64 => "[object BigUint64Array]",
-                },
-                ObjKind::DataView => "[object DataView]",
-                ObjKind::WeakMap => "[object WeakMap]",
-                ObjKind::WeakSet => "[object WeakSet]",
-                ObjKind::WeakRef => "[object WeakRef]",
-                ObjKind::ModuleNamespace => "[object Module]",
                 ObjKind::Proxy => {
                     if crate::proxy_reflect::proxy_is_array(vm, oid)? {
                         "[object Array]"
@@ -2764,6 +2981,13 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
     } else {
         "[object Object]"
     };
+    // Step 15: Check `[Symbol.toStringTag]` on object or primitive's prototype
+    let tag_val = get_sym_prop_val(vm, this, SYM_TO_STRING_TAG)?;
+    if let Some(sid) = tag_val.as_str_id() {
+        let tag_s = vm.heap.str_ref(sid).to_owned();
+        let out = format!("[object {tag_s}]");
+        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+    }
     Ok(Value::from_str_id(vm.heap.alloc_str(builtin_tag)))
 }
 
@@ -2785,6 +3009,9 @@ fn is_arguments_non_enum_builtin_key(vm: &Vm, oid: u32, atom: Atom) -> bool {
 fn is_own_slot_enumerable(vm: &Vm, oid: u32, atom: Atom) -> bool {
     if let Some((_, e, _)) = get_prop_attrs(vm, oid, atom) {
         return e;
+    }
+    if atom == atoms::PROTOTYPE && vm.heap.objects[oid as usize].kind == ObjKind::Closure {
+        return false;
     }
     !is_arguments_non_enum_builtin_key(vm, oid, atom)
 }
@@ -3308,10 +3535,13 @@ fn test_integrity_level(vm: &mut Vm, oid: u32, check_frozen: bool) -> bool {
             return false;
         }
     }
-    // Check implicit Closure/BoundFn length & name (configurable: true unless sealed)
+    // Check implicit Closure/BoundFn length & name (configurable: true unless sealed or deleted)
     if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn) {
         for a in [atoms::LENGTH, atoms::NAME] {
-            if vm.heap.get_own_prop(oid, a).is_none() && !vm.heap.accessors.contains_key(&(oid, a)) {
+            if vm.heap.get_own_prop(oid, a).is_none()
+                && !vm.heap.accessors.contains_key(&(oid, a))
+                && !is_virtual_prop_deleted(vm, oid, a)
+            {
                 let c = get_prop_attrs(vm, oid, a).map_or(!sealed, |(_, _, c)| c) && !sealed;
                 if c {
                     return false;
@@ -3559,7 +3789,7 @@ fn array_set_length_spec(
                 && (flags & FLAG_HAS_OWN_META) == 0
                 && !vm.heap.array_sparse_lengths.contains_key(&(aid as u32))
             {
-                vm.heap.arrays[aid].resize(new_len_u32 as usize, Value::UNDEFINED);
+                vm.heap.arrays[aid].resize(new_len_u32 as usize, Value::EMPTY);
                 vm.heap.sync_array_header(aid);
             } else {
                 vm.heap.array_sparse_lengths.insert(aid as u32, (new_len_u32, oid));
@@ -3780,10 +4010,16 @@ fn define_property_parsed(
                 vm.heap.arrays[aid][arr_idx.unwrap() as usize] = Value::EMPTY;
             }
             vm.heap.delete_own_prop(oid, atom);
+            if oid == vm.global_obj {
+                vm.clear_global_slot(atom);
+            }
             vm.heap.accessors.insert(
                 (oid, atom),
                 crate::heap::Accessor { getter, setter },
             );
+            if oid == vm.heap.array_proto || oid == vm.heap.object_proto {
+                vm.array_or_obj_proto_has_accessor = true;
+            }
             vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
             set_prop_attrs(vm, oid, atom, false, new_e, new_c);
             if let Some(idx) = arr_idx {
@@ -3815,6 +4051,9 @@ fn define_property_parsed(
                     }
                 } else {
                     vm.heap.set_own_prop(oid, atom, val);
+                    if oid == vm.global_obj {
+                        vm.set_global(atom, val);
+                    }
                 }
             }
             set_prop_attrs(vm, oid, atom, new_w, new_e, new_c);
@@ -3836,10 +4075,16 @@ fn define_property_parsed(
         record_key_order_for_accessor(vm, oid, atom);
         let getter = desc.getter.filter(|v| !v.is_undefined());
         let setter = desc.setter.filter(|v| !v.is_undefined());
+        if oid == vm.global_obj {
+            vm.clear_global_slot(atom);
+        }
         vm.heap.accessors.insert(
             (oid, atom),
             crate::heap::Accessor { getter, setter },
         );
+        if oid == vm.heap.array_proto || oid == vm.heap.object_proto {
+            vm.array_or_obj_proto_has_accessor = true;
+        }
         vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
         set_prop_attrs(vm, oid, atom, false, new_e, new_c);
         if let Some(idx) = arr_idx {
@@ -3869,6 +4114,9 @@ fn define_property_parsed(
             return Ok(());
         }
         vm.heap.set_own_prop(oid, atom, val);
+        if oid == vm.global_obj {
+            vm.set_global(atom, val);
+        }
         set_prop_attrs(vm, oid, atom, new_w, new_e, new_c);
         vm.note_proto_mutation(oid);
     }
@@ -4027,12 +4275,25 @@ pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom:
             }
         }
         ObjKind::Closure => {
-            if atom == atoms::LENGTH && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::PROTOTYPE && custom_attrs.is_none() {
+                if let Some(pv) = vm.heap.get_own_prop(oid, atom) {
+                    return build_data_descriptor(vm, pv, !frozen, false, false);
+                }
+            }
+            if atom == atoms::LENGTH
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 let cl = &vm.heap.closures[obj.extra as usize];
-                let n = vm.program.chunks[cl.chunk_idx as usize].param_count as i32;
+                let n = vm.program.chunks[cl.chunk_idx as usize].fn_length as i32;
                 return build_data_descriptor(vm, Value::from_int(n), false, false, !sealed);
             }
-            if atom == atoms::NAME && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::NAME
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 let cl = &vm.heap.closures[obj.extra as usize];
                 let nm = vm.program.chunks[cl.chunk_idx as usize]
                     .name
@@ -4043,10 +4304,18 @@ pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom:
             }
         }
         ObjKind::NativeFn => {
-            if atom == atoms::LENGTH && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::LENGTH
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 return build_data_descriptor(vm, Value::from_int(0), false, false, !sealed);
             }
-            if atom == atoms::NAME && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::NAME
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 let na = vm.heap.native_fns[obj.extra as usize].name;
                 let nm = vm.interner.resolve(na).to_owned();
                 let s = Value::from_str_id(vm.heap.alloc_string(nm));
@@ -4054,11 +4323,19 @@ pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom:
             }
         }
         ObjKind::BoundFn => {
-            if atom == atoms::LENGTH && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::LENGTH
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 let n = fn_length_of_obj(vm, oid);
                 return build_data_descriptor(vm, Value::from_int(n), false, false, !sealed);
             }
-            if atom == atoms::NAME && vm.heap.get_own_prop(oid, atom).is_none() && custom_attrs.is_none() {
+            if atom == atoms::NAME
+                && vm.heap.get_own_prop(oid, atom).is_none()
+                && custom_attrs.is_none()
+                && !is_virtual_prop_deleted(vm, oid, atom)
+            {
                 let nm = fn_name_of_obj(vm, oid);
                 let s = Value::from_str_id(vm.heap.alloc_string(nm));
                 return build_data_descriptor(vm, s, false, false, !sealed);
@@ -4169,10 +4446,10 @@ fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> R
                 keys.push(Value::from_str_id(vm.heap.alloc_str("lastIndex")));
             }
         } else if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn) {
-            if seen.insert(atoms::LENGTH) {
+            if !is_virtual_prop_deleted(vm, oid, atoms::LENGTH) && seen.insert(atoms::LENGTH) {
                 keys.push(Value::from_str_id(vm.heap.alloc_str("length")));
             }
-            if seen.insert(atoms::NAME) {
+            if !is_virtual_prop_deleted(vm, oid, atoms::NAME) && seen.insert(atoms::NAME) {
                 keys.push(Value::from_str_id(vm.heap.alloc_str("name")));
             }
         }
@@ -4459,8 +4736,17 @@ fn fn_has_instance(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
     let Some(mut cur) = v.as_obj_id() else {
         return Ok(Value::FALSE);
     };
-    let this_oid = this.as_obj_id().unwrap();
-    let proto_val = get_prop_atom_checked(vm, this_oid, atoms::PROTOTYPE)?;
+    let mut target_oid = this.as_obj_id().unwrap();
+    let mut unwrap_depth = 0;
+    while vm.heap.objects[target_oid as usize].kind == ObjKind::BoundFn && unwrap_depth < 64 {
+        let next = vm.heap.bound_fns[vm.heap.objects[target_oid as usize].extra as usize].target;
+        if next == INVALID_OBJ {
+            return Ok(Value::FALSE);
+        }
+        target_oid = next;
+        unwrap_depth += 1;
+    }
+    let proto_val = get_prop_atom_checked(vm, target_oid, atoms::PROTOTYPE)?;
     let Some(target_proto) = proto_val.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
@@ -4470,7 +4756,11 @@ fn fn_has_instance(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
     };
     let mut depth = 0;
     while depth < 64 {
-        cur = vm.heap.get_proto(cur);
+        cur = if vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            crate::proxy_reflect::proxy_get_proto(vm, cur)?.as_obj_id().unwrap_or(INVALID_OBJ)
+        } else {
+            vm.heap.get_proto(cur)
+        };
         if cur == INVALID_OBJ {
             break;
         }
@@ -4482,7 +4772,17 @@ fn fn_has_instance(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::FALSE)
 }
 
-fn fn_throw_type_error(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+fn fn_throw_type_error(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if let Some(oid) = this.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Closure {
+            let cidx = vm.heap.closures[obj.extra as usize].chunk_idx as usize;
+            let ch = &vm.program.chunks[cidx];
+            if !ch.is_strict && !ch.is_arrow && !ch.is_async && !ch.is_generator && !ch.is_method {
+                return Ok(Value::NULL);
+            }
+        }
+    }
     Err(throw_error_kind(
         vm,
         "TypeError",
@@ -4490,7 +4790,7 @@ fn fn_throw_type_error(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Val
     ))
 }
 
-fn fn_name_of_obj(vm: &Vm, oid: u32) -> String {
+pub(crate) fn fn_name_of_obj(vm: &Vm, oid: u32) -> String {
     if let Some(v) = vm.heap.get_own_prop(oid, atoms::NAME) {
         if let Some(sid) = v.as_str_id() {
             return vm.heap.str_ref(sid).to_owned();
@@ -4517,7 +4817,7 @@ fn fn_name_of_obj(vm: &Vm, oid: u32) -> String {
     }
 }
 
-fn fn_length_of_obj(vm: &Vm, oid: u32) -> i32 {
+pub(crate) fn fn_length_of_obj(vm: &Vm, oid: u32) -> i32 {
     if let Some(v) = vm.heap.get_own_prop(oid, atoms::LENGTH) {
         if let Some(n) = v.as_number() {
             return n.max(0.0) as i32;
@@ -4527,7 +4827,7 @@ fn fn_length_of_obj(vm: &Vm, oid: u32) -> i32 {
     match obj.kind {
         ObjKind::Closure => {
             let cl = &vm.heap.closures[obj.extra as usize];
-            vm.program.chunks[cl.chunk_idx as usize].param_count as i32
+            vm.program.chunks[cl.chunk_idx as usize].fn_length as i32
         }
         ObjKind::BoundFn => {
             let bf = &vm.heap.bound_fns[obj.extra as usize];
@@ -4535,21 +4835,6 @@ fn fn_length_of_obj(vm: &Vm, oid: u32) -> i32 {
         }
         _ => 0,
     }
-}
-
-fn fn_name_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let Some(oid) = this.as_obj_id() else {
-        return Ok(Value::from_str_id(0));
-    };
-    let name = fn_name_of_obj(vm, oid);
-    Ok(Value::from_str_id(vm.heap.alloc_string(name)))
-}
-
-fn fn_length_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let Some(oid) = this.as_obj_id() else {
-        return Ok(Value::from_int(0));
-    };
-    Ok(Value::from_int(fn_length_of_obj(vm, oid)))
 }
 
 fn fn_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -4561,6 +4846,16 @@ fn fn_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
         ));
     };
     let kind = vm.heap.objects[oid as usize].kind;
+    if kind == ObjKind::Proxy {
+        if crate::proxy_reflect::proxy_is_callable(vm, oid) {
+            return Ok(Value::from_str_id(vm.heap.alloc_str("function () { [native code] }")));
+        }
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Function.prototype.toString requires that 'this' be a Function",
+        ));
+    }
     if !matches!(kind, ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn) {
         return Err(throw_error_kind(
             vm,
@@ -4569,7 +4864,12 @@ fn fn_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
         ));
     }
     let name = fn_name_of_obj(vm, oid);
-    let s = if name.is_empty() || kind == ObjKind::BoundFn {
+    let valid_ident = !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || (i > 0 && b.is_ascii_digit()));
+    let s = if !valid_ident || kind == ObjKind::BoundFn {
         "function () { [native code] }".to_owned()
     } else {
         format!("function {name}() {{ [native code] }}")
@@ -4584,10 +4884,52 @@ fn fn_bind(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let target = this.as_obj_id().unwrap();
     let bound_this = args.first().copied().unwrap_or(Value::UNDEFINED);
     let bound_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
-    let new_len = (fn_length_of_obj(vm, target) - bound_args.len() as i32).max(0);
-    let new_name = format!("bound {}", fn_name_of_obj(vm, target));
+    // ECMA-262 §20.2.3.2 Function.prototype.bind: GetPrototypeOf, HasOwnProperty("length"), Get("length"), Get("name")
+    let target_proto = if vm.heap.objects[target as usize].kind == ObjKind::Proxy {
+        crate::proxy_reflect::proxy_get_proto(vm, target)?
+            .as_obj_id()
+            .unwrap_or(INVALID_OBJ)
+    } else {
+        vm.heap.get_proto(target)
+    };
+    let len_key = Value::from_str_id(vm.heap.alloc_str("length"));
+    let target_has_length = has_own_key(vm, this, len_key)?;
+    let new_len_val = if target_has_length {
+        let target_len = get_prop_atom_checked(vm, target, atoms::LENGTH)?;
+        if let Some(n) = target_len.as_number() {
+            let l = if n.is_infinite() {
+                if n.is_sign_positive() { f64::INFINITY } else { 0.0 }
+            } else if n.is_nan() {
+                0.0
+            } else {
+                (n.trunc() - bound_args.len() as f64).max(0.0)
+            };
+            Value::from_number(l)
+        } else {
+            Value::from_int(0)
+        }
+    } else {
+        Value::from_int(0)
+    };
+    let target_name_val = get_prop_atom_checked(vm, target, atoms::NAME)?;
+    let target_name = if let Some(sid) = target_name_val.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
+    } else {
+        String::new()
+    };
+    let new_name = format!("bound {target_name}");
     let oid = vm.heap.alloc_bound_fn(BoundFnData { target, bound_this, bound_args });
-    def_fn_meta(vm, oid, &new_name, new_len);
+    if target_proto != vm.heap.function_proto {
+        if target_proto != INVALID_OBJ {
+            vm.heap.mark_as_proto(target_proto);
+        }
+        vm.heap.set_proto(oid, target_proto);
+    }
+    let name_sid = vm.heap.alloc_string(new_name);
+    vm.heap.set_own_prop(oid, atoms::LENGTH, new_len_val);
+    vm.heap.set_own_prop(oid, atoms::NAME, Value::from_str_id(name_sid));
+    set_prop_attrs(vm, oid, atoms::LENGTH, false, false, true);
+    set_prop_attrs(vm, oid, atoms::NAME, false, false, true);
     Ok(Value::from_obj_id(oid))
 }
 
@@ -4661,6 +5003,10 @@ fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Val
     };
     let atom = idx_to_atom(vm, idx);
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = vm.atom_to_str_val(atom);
+        return crate::proxy_reflect::proxy_has(vm, oid, kv);
+    }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         let arr = &vm.heap.arrays[obj.extra as usize];
         if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
@@ -4673,6 +5019,10 @@ fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Val
     let mut cur = oid;
     let mut depth = 0;
     while cur != INVALID_OBJ && depth < 64 {
+        if cur != oid && vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+            let kv = vm.atom_to_str_val(atom);
+            return crate::proxy_reflect::proxy_has(vm, cur, kv);
+        }
         if vm.heap.accessors.contains_key(&(cur, atom)) || vm.heap.get_own_prop(cur, atom).is_some() {
             return Ok(true);
         }
@@ -4712,6 +5062,14 @@ fn get_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<Value, Va
 
 fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result<(), Value> {
     let recv = Value::from_obj_id(oid);
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        let ok = crate::proxy_reflect::proxy_set_normalized(vm, oid, kv, val, recv)?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", "'set' on proxy returned falsish"));
+        }
+        return Ok(());
+    }
     // 1. Check OWN accessor first (ECMA-262 §10.1.9.2 OrdinarySetWithOwnDescriptor)
     if let Some(acc) = vm.heap.accessors.get(&(oid, atom)).cloned() {
         if let Some(setter) = acc.setter {
@@ -4848,6 +5206,9 @@ fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result
         }
     }
     vm.heap.set_own_prop(oid, atom, val);
+    if oid == vm.global_obj {
+        vm.set_global(atom, val);
+    }
     vm.note_proto_mutation(oid);
     Ok(())
 }
@@ -4866,6 +5227,14 @@ fn delete_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<(), Va
     };
     let atom = idx_to_atom(vm, idx);
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = vm.atom_to_str_val(atom);
+        let ok = crate::proxy_reflect::proxy_delete(vm, oid, kv)?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", format!("Cannot delete property '{idx}'")));
+        }
+        return Ok(());
+    }
     let has_own_arr = obj.kind == ObjKind::Array
         && (obj.flags & FLAG_IS_ITERATOR) == 0
         && (idx as usize) < vm.heap.arrays[obj.extra as usize].len()
@@ -4907,7 +5276,8 @@ fn set_array_like_len(vm: &mut Vm, target: Value, new_len: u64) -> Result<(), Va
 }
 
 fn array_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    if args.len() == 1 && args[0].is_number() {
+    let proto = proto_from_new_target(vm, vm.heap.array_proto)?;
+    let oid = if args.len() == 1 && args[0].is_number() {
         let n = args[0].as_number().unwrap();
         if !n.is_finite() || n < 0.0 || n >= 4294967296.0 || n.fract() != 0.0 {
             return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
@@ -4921,11 +5291,20 @@ fn array_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             }));
         }
         if len > MAX_DENSE_ARRAY_LEN {
-            return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+            let oid = vm.heap.alloc_array(Vec::new());
+            let aid = vm.heap.objects[oid as usize].extra;
+            vm.heap.array_sparse_lengths.insert(aid, (len as u32, oid));
+            oid
+        } else {
+            vm.heap.alloc_array(vec![Value::EMPTY; len])
         }
-        return Ok(Value::from_obj_id(vm.heap.alloc_array(vec![Value::UNDEFINED; len])));
+    } else {
+        vm.heap.alloc_array(args.to_vec())
+    };
+    if proto != vm.heap.array_proto {
+        vm.heap.set_proto(oid, proto);
     }
-    Ok(Value::from_obj_id(vm.heap.alloc_array(args.to_vec())))
+    Ok(Value::from_obj_id(oid))
 }
 
 fn array_is_array(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -5811,6 +6190,36 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
     Ok(())
 }
 
+/// Cold helper invoked ONLY when a dense array fast path encounters a hole (`Value::EMPTY`)
+/// or out-of-bounds index (array shrunk by callback) — preserves full prototype lookup semantics
+/// with zero overhead on truly dense arrays!
+#[cold]
+#[inline(never)]
+fn resolve_dense_hole(vm: &mut Vm, this: Value, idx: u64) -> Result<Option<Value>, Value> {
+    if let Some(oid) = this.as_obj_id() {
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Array
+            && (obj.flags & FLAG_HAS_OWN_META) == 0
+            && !vm.array_or_obj_proto_has_accessor
+            && vm.heap.get_proto(oid) == vm.heap.array_proto
+            && vm.heap.array_proto != INVALID_OBJ
+            && vm.heap.object_proto != INVALID_OBJ
+            && vm.heap.objects[vm.heap.array_proto as usize].shape == vm.clean_array_proto_shape
+            && vm.heap.objects[vm.heap.object_proto as usize].shape == vm.clean_object_proto_shape
+        {
+            let ap = vm.heap.objects[vm.heap.array_proto as usize];
+            if ap.kind != ObjKind::Array || vm.heap.arrays[ap.extra as usize].is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+    if has_array_like_elem(vm, this, idx)? {
+        Ok(Some(get_array_like_elem(vm, this, idx)?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -5836,16 +6245,17 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 if jit_fn.is_none() {
                     let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
                     while i < len {
-                        let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                            unsafe { *out_ptr.add(i) = Value::EMPTY };
-                            i += 1;
-                            continue;
+                        let elem = match vm.heap.arrays[aid].get(i).copied() {
+                            Some(v) if v != Value::EMPTY => v,
+                            _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                Some(v) => v,
+                                None => {
+                                    unsafe { *out_ptr.add(i) = Value::EMPTY };
+                                    i += 1;
+                                    continue;
+                                }
+                            },
                         };
-                        if elem == Value::EMPTY {
-                            unsafe { *out_ptr.add(i) = Value::EMPTY };
-                            i += 1;
-                            continue;
-                        }
                         let mapped =
                             vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                         unsafe { *out_ptr.add(i) = mapped };
@@ -5869,14 +6279,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                             JitHofEntry::Fn1(f1) => {
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     let ret_bits = f1(vm as *mut Vm, elem.bits());
                                     if ret_bits == JIT_EXCEPTION_BITS {
@@ -5892,14 +6298,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                             JitHofEntry::Cmp2(f2) => {
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     let ret_bits =
                                         f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -5918,14 +6320,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                                 let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        unsafe { *out_ptr.add(i) = Value::EMPTY };
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     call_args[0] = elem;
                                     call_args[1] = Value::from_int(i as i32);
@@ -5952,6 +6350,23 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         }
                     }
                 }
+                while i < len {
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                unsafe { *out_ptr.add(i) = Value::EMPTY };
+                                i += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    let mapped =
+                        vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                    unsafe { *out_ptr.add(i) = mapped };
+                    i += 1;
+                }
                 let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const Value, len) };
                 return Ok(Value::from_obj_id(alloc_array_slice(vm, slice)));
             }
@@ -5960,16 +6375,17 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             if jit_fn.is_none() {
                 let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
                 while i < len {
-                    let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                        out.push(Value::EMPTY);
-                        i += 1;
-                        continue;
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                out.push(Value::EMPTY);
+                                i += 1;
+                                continue;
+                            }
+                        },
                     };
-                    if elem == Value::EMPTY {
-                        out.push(Value::EMPTY);
-                        i += 1;
-                        continue;
-                    }
                     let v = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                     out.push(v);
                     i += 1;
@@ -5993,14 +6409,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         JitHofEntry::Fn1(f1) => {
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 let ret_bits = f1(vm as *mut Vm, elem.bits());
                                 if ret_bits == JIT_EXCEPTION_BITS {
@@ -6016,14 +6428,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         JitHofEntry::Cmp2(f2) => {
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 let ret_bits =
                                     f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -6042,14 +6450,10 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                             let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    out.push(Value::EMPTY);
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 call_args[0] = elem;
                                 call_args[1] = Value::from_int(i as i32);
@@ -6075,6 +6479,22 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         return Err(e);
                     }
                 }
+            }
+            while i < len {
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            out.push(Value::EMPTY);
+                            i += 1;
+                            continue;
+                        }
+                    },
+                };
+                let v = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                out.push(v);
+                i += 1;
             }
 
             return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
@@ -6123,14 +6543,16 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                 if jit_fn.is_none() {
                     let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
                     while i < len {
-                        let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                            i += 1;
-                            continue;
+                        let elem = match vm.heap.arrays[aid].get(i).copied() {
+                            Some(v) if v != Value::EMPTY => v,
+                            _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                Some(v) => v,
+                                None => {
+                                    i += 1;
+                                    continue;
+                                }
+                            },
                         };
-                        if elem == Value::EMPTY {
-                            i += 1;
-                            continue;
-                        }
                         let keep =
                             vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                         if vm.is_truthy(keep) {
@@ -6157,12 +6579,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                             JitHofEntry::Fn1(f1) => {
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     let ret_bits = f1(vm as *mut Vm, elem.bits());
                                     if ret_bits == JIT_EXCEPTION_BITS {
@@ -6182,12 +6602,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                             JitHofEntry::Cmp2(f2) => {
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     let ret_bits =
                                         f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -6210,12 +6628,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                                 let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                                 while i < len {
                                     let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     };
                                     if elem == Value::EMPTY {
-                                        i += 1;
-                                        continue;
+                                        break;
                                     }
                                     call_args[0] = elem;
                                     call_args[1] = Value::from_int(i as i32);
@@ -6246,6 +6662,25 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         }
                     }
                 }
+                while i < len {
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    let keep =
+                        vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                    if vm.is_truthy(keep) {
+                        unsafe { *out_ptr.add(out_len) = elem };
+                        out_len += 1;
+                    }
+                    i += 1;
+                }
                 let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const Value, out_len) };
                 return Ok(Value::from_obj_id(alloc_array_slice(vm, slice)));
             }
@@ -6257,14 +6692,16 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
             if jit_fn.is_none() {
                 let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
                 while i < len {
-                    let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                        i += 1;
-                        continue;
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        },
                     };
-                    if elem == Value::EMPTY {
-                        i += 1;
-                        continue;
-                    }
                     let keep = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                     if vm.is_truthy(keep) {
                         if out.capacity() == 0 {
@@ -6293,12 +6730,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         JitHofEntry::Fn1(f1) => {
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 let ret_bits = f1(vm as *mut Vm, elem.bits());
                                 if ret_bits == JIT_EXCEPTION_BITS {
@@ -6320,12 +6755,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         JitHofEntry::Cmp2(f2) => {
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 let ret_bits =
                                     f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -6350,12 +6783,10 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                             let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                             while i < len {
                                 let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 };
                                 if elem == Value::EMPTY {
-                                    i += 1;
-                                    continue;
+                                    break;
                                 }
                                 call_args[0] = elem;
                                 call_args[1] = Value::from_int(i as i32);
@@ -6387,6 +6818,26 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         return Err(e);
                     }
                 }
+            }
+            while i < len {
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    },
+                };
+                let keep = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                if vm.is_truthy(keep) {
+                    if out.capacity() == 0 {
+                        out.reserve(first_reserve);
+                    }
+                    out.push(elem);
+                }
+                i += 1;
             }
 
             return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
@@ -6427,10 +6878,15 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
             let mut k = 0usize;
             let mut found = None;
             while k < len {
-                let e = vm.heap.arrays[aid][k];
+                let e = vm.heap.arrays[aid].get(k).copied().unwrap_or(Value::EMPTY);
+                let cur_k = k;
                 k += 1;
                 if e != Value::EMPTY {
                     found = Some(e);
+                    break;
+                }
+                if let Some(v) = resolve_dense_hole(vm, this, cur_k as u64)? {
+                    found = Some(v);
                     break;
                 }
             }
@@ -6448,14 +6904,16 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         if jit_fn.is_none() {
             let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
             while i < len {
-                let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                    i += 1;
-                    continue;
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    },
                 };
-                if elem == Value::EMPTY {
-                    i += 1;
-                    continue;
-                }
                 acc = vm.call_value(cb, Value::UNDEFINED, &[acc, elem, Value::from_int(i as i32), this])?;
                 i += 1;
                 if checks_left > 0 {
@@ -6478,12 +6936,10 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                     JitHofEntry::Cmp2(f2) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits = f2(vm as *mut Vm, acc.bits(), elem.bits());
                             if ret_bits == JIT_EXCEPTION_BITS {
@@ -6499,12 +6955,10 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                     JitHofEntry::Fn1(f1) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits = f1(vm as *mut Vm, acc.bits());
                             if ret_bits == JIT_EXCEPTION_BITS {
@@ -6522,12 +6976,10 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, this];
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             call_args[0] = acc;
                             call_args[1] = elem;
@@ -6554,6 +7006,20 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                     return Err(e);
                 }
             }
+        }
+        while i < len {
+            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            acc = vm.call_value(cb, Value::UNDEFINED, &[acc, elem, Value::from_int(i as i32), this])?;
+            i += 1;
         }
 
         return Ok(acc);
@@ -6611,14 +7077,16 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         if jit_fn.is_none() {
             let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
             while i < len {
-                let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                    i += 1;
-                    continue;
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    },
                 };
-                if elem == Value::EMPTY {
-                    i += 1;
-                    continue;
-                }
                 vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                 i += 1;
                 if checks_left > 0 {
@@ -6641,12 +7109,10 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                     JitHofEntry::Fn1(f1) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits = f1(vm as *mut Vm, elem.bits());
                             if ret_bits == JIT_EXCEPTION_BITS {
@@ -6661,12 +7127,10 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                     JitHofEntry::Cmp2(f2) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits =
                                 f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -6684,12 +7148,10 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                         let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             call_args[0] = elem;
                             call_args[1] = Value::from_int(i as i32);
@@ -6714,6 +7176,20 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                     return Err(e);
                 }
             }
+        }
+        while i < len {
+            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+            i += 1;
         }
 
         return Ok(Value::UNDEFINED);
@@ -6747,9 +7223,13 @@ fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             let mut found = None;
             while k > 0 {
                 k -= 1;
-                let e = vm.heap.arrays[aid][k];
+                let e = vm.heap.arrays[aid].get(k).copied().unwrap_or(Value::EMPTY);
                 if e != Value::EMPTY {
                     found = Some(e);
+                    break;
+                }
+                if let Some(v) = resolve_dense_hole(vm, this, k as u64)? {
+                    found = Some(v);
                     break;
                 }
             }
@@ -6760,12 +7240,13 @@ fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
         };
         while rem > 0 {
             rem -= 1;
-            let Some(&elem) = vm.heap.arrays[aid].get(rem) else {
-                continue;
+            let elem = match vm.heap.arrays[aid].get(rem).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, rem as u64)? {
+                    Some(v) => v,
+                    None => continue,
+                },
             };
-            if elem == Value::EMPTY {
-                continue;
-            }
             acc = vm.call_value(cb, Value::UNDEFINED, &[acc, elem, Value::from_int(rem as i32), this])?;
         }
         return Ok(acc);
@@ -7374,14 +7855,16 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if jit_fn.is_none() {
             let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
             while i < len {
-                let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                    i += 1;
-                    continue;
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    },
                 };
-                if elem == Value::EMPTY {
-                    i += 1;
-                    continue;
-                }
                 let ok = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                 if vm.is_truthy(ok) {
                     return Ok(Value::TRUE);
@@ -7407,12 +7890,10 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     JitHofEntry::Fn1(f1) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits = f1(vm as *mut Vm, elem.bits());
                             if ret_bits == JIT_EXCEPTION_BITS {
@@ -7432,12 +7913,10 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     JitHofEntry::Cmp2(f2) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits =
                                 f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -7460,12 +7939,10 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             call_args[0] = elem;
                             call_args[1] = Value::from_int(i as i32);
@@ -7495,6 +7972,23 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     return Ok(Value::TRUE);
                 }
             }
+        }
+        while i < len {
+            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            let ok = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+            if vm.is_truthy(ok) {
+                return Ok(Value::TRUE);
+            }
+            i += 1;
         }
 
         return Ok(Value::FALSE);
@@ -7536,14 +8030,16 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if jit_fn.is_none() {
             let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
             while i < len {
-                let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                    i += 1;
-                    continue;
+                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    },
                 };
-                if elem == Value::EMPTY {
-                    i += 1;
-                    continue;
-                }
                 let ok = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
                 if !vm.is_truthy(ok) {
                     return Ok(Value::FALSE);
@@ -7569,12 +8065,10 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     JitHofEntry::Fn1(f1) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits = f1(vm as *mut Vm, elem.bits());
                             if ret_bits == JIT_EXCEPTION_BITS {
@@ -7594,12 +8088,10 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     JitHofEntry::Cmp2(f2) => {
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             let ret_bits =
                                 f2(vm as *mut Vm, elem.bits(), Value::from_int(i as i32).bits());
@@ -7622,12 +8114,10 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
                         while i < len {
                             let Some(&elem) = vm.heap.arrays[aid].get(i) else {
-                                i += 1;
-                                continue;
+                                break;
                             };
                             if elem == Value::EMPTY {
-                                i += 1;
-                                continue;
+                                break;
                             }
                             call_args[0] = elem;
                             call_args[1] = Value::from_int(i as i32);
@@ -7657,6 +8147,23 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     return Ok(Value::FALSE);
                 }
             }
+        }
+        while i < len {
+            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            let ok = vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+            if !vm.is_truthy(ok) {
+                return Ok(Value::FALSE);
+            }
+            i += 1;
         }
 
         return Ok(Value::TRUE);
@@ -7763,9 +8270,15 @@ fn arr_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         } else {
             n as usize
         };
-        let arr = &vm.heap.arrays[aid];
-        for (i, &e) in arr.iter().enumerate().skip(start) {
-            if e != Value::EMPTY && vm.strict_eq(e, needle) {
+        for i in start..(len as usize) {
+            let e = match vm.heap.arrays[aid].get(i).copied() {
+                Some(v) if v != Value::EMPTY => v,
+                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                    Some(v) => v,
+                    None => continue,
+                },
+            };
+            if vm.strict_eq(e, needle) {
                 return Ok(Value::from_int(i as i32));
             }
         }
@@ -7825,10 +8338,15 @@ fn arr_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
         }
         let ku = k as usize;
         if ku < vm.heap.arrays[aid].len() {
-            let arr = &vm.heap.arrays[aid];
             for i in (0..=ku).rev() {
-                let e = arr[i];
-                if e != Value::EMPTY && vm.strict_eq(e, needle) {
+                let e = match vm.heap.arrays[aid].get(i).copied() {
+                    Some(v) if v != Value::EMPTY => v,
+                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                        Some(v) => v,
+                        None => continue,
+                    },
+                };
+                if vm.strict_eq(e, needle) {
                     return Ok(Value::from_int(i as i32));
                 }
             }
@@ -7925,6 +8443,7 @@ fn arr_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             if (!ran_user_code || is_default_array_species(vm, this))
                 && end <= vm.heap.arrays[aid].len()
                 && start <= end
+                && !vm.heap.arrays[aid][start..end].contains(&Value::EMPTY)
             {
                 if start >= end {
                     return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
@@ -8098,6 +8617,11 @@ fn is_concat_spreadable(vm: &mut Vm, val: Value) -> Result<bool, Value> {
     if !spreadable.is_undefined() {
         return Ok(vm.is_truthy(spreadable));
     }
+    if let Some(oid) = val.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            return crate::proxy_reflect::proxy_is_array(vm, oid);
+        }
+    }
     Ok(is_real_array(vm, val))
 }
 
@@ -8106,11 +8630,18 @@ fn arr_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     if is_default_array_species(vm, this) {
         if let Some(aid) = fast_dense_array_ro(vm, this) {
             let sym_atom = sym_key_atom(vm, SYM_IS_CONCAT_SPREADABLE);
-            if vm.heap.get_prop_chain(this.as_obj_id().unwrap(), sym_atom).is_none()
+            let this_oid = this.as_obj_id().unwrap();
+            if vm.heap.get_prop_chain(this_oid, sym_atom).is_none()
+                && vm.find_accessor(this_oid, sym_atom).is_none()
+                && !vm.heap.arrays[aid].contains(&Value::EMPTY)
                 && args.iter().all(|&a| {
                     !a.is_obj()
-                        || (fast_dense_array_ro(vm, a).is_some()
-                            && vm.heap.get_prop_chain(a.as_obj_id().unwrap(), sym_atom).is_none())
+                        || fast_dense_array_ro(vm, a).is_some_and(|a_aid| {
+                            let a_oid = a.as_obj_id().unwrap();
+                            vm.heap.get_prop_chain(a_oid, sym_atom).is_none()
+                                && vm.find_accessor(a_oid, sym_atom).is_none()
+                                && !vm.heap.arrays[a_aid].contains(&Value::EMPTY)
+                        })
                 })
             {
                 let mut out = vm.heap.arrays[aid].clone();
@@ -9321,20 +9852,18 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if total <= 1 {
             return Ok(this);
         }
+        if !vm.heap.arrays[aid].contains(&Value::EMPTY) {
         let (mut defined, mut scratch) = SORT_BUF_POOL.with(|c| std::mem::take(&mut *c.borrow_mut()));
         defined.clear();
         let mut undef_count = 0usize;
-        let mut hole_count = 0usize;
         {
             let arr = &vm.heap.arrays[aid];
-            if !arr.iter().any(|&v| v == Value::EMPTY || v.is_undefined()) {
+            if !arr.iter().any(|&v| v.is_undefined()) {
                 defined.extend_from_slice(arr);
             } else {
                 defined.reserve(total);
                 for &v in arr {
-                    if v == Value::EMPTY {
-                        hole_count += 1;
-                    } else if v.is_undefined() {
+                    if v.is_undefined() {
                         undef_count += 1;
                     } else {
                         defined.push(v);
@@ -9346,9 +9875,6 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if sort_res.is_ok() {
             if undef_count > 0 {
                 defined.resize(defined.len() + undef_count, Value::UNDEFINED);
-            }
-            if hole_count > 0 {
-                defined.resize(defined.len() + hole_count, Value::EMPTY);
             }
             let dst = &mut vm.heap.arrays[aid];
             if dst.len() == defined.len() {
@@ -9373,6 +9899,7 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         });
         sort_res?;
         return Ok(this);
+        }
     }
 
     let o = box_primitive_obj(vm, this)?;
@@ -9935,17 +10462,27 @@ fn str_iterator(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
 }
 
 fn string_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    if args.is_empty() {
-        return Ok(Value::from_str_id(0));
+    let is_ctor = !vm.current_new_target.is_undefined();
+    let prim = if args.is_empty() {
+        Value::from_str_id(0)
+    } else {
+        let v = args[0];
+        // ECMA-262 §22.1.1.1: `String(sym)` produces `"Symbol(desc)"` without throwing,
+        // while `new String(sym)` throws TypeError via ToString(sym)!
+        if !is_ctor && v.is_sym() {
+            let s = vm.val_to_rust_string(v);
+            Value::from_str_id(vm.heap.alloc_string(s))
+        } else {
+            let s = to_string_checked(vm, v)?;
+            Value::from_str_id(vm.heap.alloc_string(s))
+        }
+    };
+    if is_ctor {
+        let proto = proto_from_new_target(vm, vm.heap.string_proto)?;
+        Ok(box_primitive_obj_with_proto(vm, prim, proto))
+    } else {
+        Ok(prim)
     }
-    let v = args[0];
-    // ECMA-262 §22.1.1.1: `String(sym)` produces `"Symbol(desc)"` without throwing!
-    if v.is_sym() {
-        let s = vm.val_to_rust_string(v);
-        return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
-    }
-    let s = to_string_checked(vm, v)?;
-    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
 }
 
 fn string_from_char_code(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -10079,6 +10616,44 @@ fn clamp_f64_to_usize(n: f64, max: usize) -> usize {
 }
 
 fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let len = vm.heap.strings[sid as usize].len();
+            let start = match args.first().copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            (len as isize + i as isize).max(0) as usize
+                        } else {
+                            (i as usize).min(len)
+                        }
+                    } else {
+                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                    }
+                }
+                _ => 0,
+            };
+            let max_len = len - start;
+            let count = match args.get(1).copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i <= 0 { 0 } else { (i as usize).min(max_len) }
+                    } else {
+                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, max_len)
+                    }
+                }
+                _ => max_len,
+            };
+            if count == 0 {
+                return Ok(Value::from_str_id(0));
+            }
+            if start == 0 && count == len {
+                return Ok(this);
+            }
+            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[start..start + count]);
+            return Ok(sub.alloc(vm));
+        }
+    }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
         let len = s.len();
@@ -10423,6 +10998,47 @@ fn str_pad_end(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
 }
 
 fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let len = vm.heap.strings[sid as usize].len();
+            let start = match args.first().copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            (len as isize + i as isize).max(0) as usize
+                        } else {
+                            (i as usize).min(len)
+                        }
+                    } else {
+                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                    }
+                }
+                _ => 0,
+            };
+            let end = match args.get(1).copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            (len as isize + i as isize).max(0) as usize
+                        } else {
+                            (i as usize).min(len)
+                        }
+                    } else {
+                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                    }
+                }
+                _ => len,
+            };
+            if start >= end {
+                return Ok(Value::from_str_id(0));
+            }
+            if start == 0 && end == len {
+                return Ok(this);
+            }
+            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[start..end]);
+            return Ok(sub.alloc(vm));
+        }
+    }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
         let len = s.len();
@@ -10460,6 +11076,42 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 }
 
 fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let len = vm.heap.strings[sid as usize].len();
+            let mut a = match args.first().copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i <= 0 { 0 } else { (i as usize).min(len) }
+                    } else {
+                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
+                    }
+                }
+                _ => 0,
+            };
+            let mut b = match args.get(1).copied() {
+                Some(v) if !v.is_undefined() => {
+                    if let Some(i) = v.as_int() {
+                        if i <= 0 { 0 } else { (i as usize).min(len) }
+                    } else {
+                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
+                    }
+                }
+                _ => len,
+            };
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if a == b {
+                return Ok(Value::from_str_id(0));
+            }
+            if a == 0 && b == len {
+                return Ok(this);
+            }
+            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[a..b]);
+            return Ok(sub.alloc(vm));
+        }
+    }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
         let len = s.len();
@@ -11854,6 +12506,33 @@ fn str_to_upper(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
 }
 
 fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let idx = match args.first().copied() {
+                None => 0usize,
+                Some(v) => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            return Ok(Value::from_str_id(0));
+                        }
+                        i as usize
+                    } else {
+                        let pos_f = to_integer_or_infinity(vm, v)?;
+                        if !pos_f.is_finite() || pos_f < 0.0 {
+                            return Ok(Value::from_str_id(0));
+                        }
+                        pos_f as usize
+                    }
+                }
+            };
+            let Some(&b) = vm.heap.str_ref(sid).as_bytes().get(idx) else {
+                return Ok(Value::from_str_id(0));
+            };
+            let buf = [b];
+            let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
+            return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
+        }
+    }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
         Some(v) => to_integer_or_infinity(vm, v)?,
@@ -11880,6 +12559,31 @@ fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
 }
 
 fn str_char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let idx = match args.first().copied() {
+                None => 0usize,
+                Some(v) => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            return Ok(Value::NAN);
+                        }
+                        i as usize
+                    } else {
+                        let pos_f = to_integer_or_infinity(vm, v)?;
+                        if !pos_f.is_finite() || pos_f < 0.0 {
+                            return Ok(Value::NAN);
+                        }
+                        pos_f as usize
+                    }
+                }
+            };
+            return match vm.heap.str_ref(sid).as_bytes().get(idx) {
+                Some(&b) => Ok(Value::from_int(b as i32)),
+                None => Ok(Value::NAN),
+            };
+        }
+    }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
         Some(v) => to_integer_or_infinity(vm, v)?,
@@ -11903,6 +12607,31 @@ fn str_char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
 }
 
 fn str_code_point_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let idx = match args.first().copied() {
+                None => 0usize,
+                Some(v) => {
+                    if let Some(i) = v.as_int() {
+                        if i < 0 {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        i as usize
+                    } else {
+                        let pos_f = to_integer_or_infinity(vm, v)?;
+                        if !pos_f.is_finite() || pos_f < 0.0 {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        pos_f as usize
+                    }
+                }
+            };
+            return match vm.heap.str_ref(sid).as_bytes().get(idx) {
+                Some(&b) => Ok(Value::from_int(b as i32)),
+                None => Ok(Value::UNDEFINED),
+            };
+        }
+    }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
         Some(v) => to_integer_or_infinity(vm, v)?,
@@ -12244,6 +12973,45 @@ fn invoke_replacer_for_match(
         }
         let ret = vm.call_value(repl_val, Value::UNDEFINED, &call_args)?;
         to_string_checked(vm, ret)
+    } else if compiled.is_none() {
+        // ECMA-262 GetSubstitution with empty captures (string search): only `$$`, `$&`, `` $` ``, `$'`
+        if !repl_str.as_bytes().contains(&b'$') {
+            return Ok(repl_str.to_owned());
+        }
+        let mut out = String::with_capacity(repl_str.len());
+        let bytes = repl_str.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'$' => {
+                        out.push('$');
+                        i += 2;
+                        continue;
+                    }
+                    b'&' => {
+                        out.push_str(input.slice(m_start, m_end));
+                        i += 2;
+                        continue;
+                    }
+                    b'`' => {
+                        out.push_str(input.slice(0, m_start));
+                        i += 2;
+                        continue;
+                    }
+                    b'\'' => {
+                        out.push_str(input.slice(m_end, input.chars.len()));
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let ch = repl_str[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        Ok(out)
     } else {
         let group_names = compiled.map(|c| c.group_names.as_slice()).unwrap_or(&[]);
         Ok(regexp_engine::expand_substitution(
@@ -12475,9 +13243,10 @@ fn str_replace_impl(
     }
 
     let repl_is_fn = is_callable(vm, repl_arg);
-    let is_regexp = search_arg
-        .as_obj_id()
-        .is_some_and(|oid| vm.heap.objects[oid as usize].kind == ObjKind::RegExp);
+    let is_regexp = !dispatch_sym
+        && search_arg
+            .as_obj_id()
+            .is_some_and(|oid| vm.heap.objects[oid as usize].kind == ObjKind::RegExp);
 
     if is_regexp {
         let oid = search_arg.as_obj_id().unwrap();
@@ -12667,6 +13436,23 @@ fn str_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 }
 
 fn str_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(sid) = this.as_str_id() {
+        if vm.heap.strings[sid as usize].is_ascii_cached() {
+            let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            if !rel.is_finite() {
+                return Ok(Value::UNDEFINED);
+            }
+            let len = vm.heap.strings[sid as usize].len() as f64;
+            let k = if rel < 0.0 { len + rel } else { rel };
+            if k < 0.0 || k >= len {
+                return Ok(Value::UNDEFINED);
+            }
+            let b = vm.heap.str_ref(sid).as_bytes()[k as usize];
+            let buf = [b];
+            let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
+            return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
+        }
+    }
     let s = require_str_this(vm, this)?;
     let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     if !rel.is_finite() {
@@ -12730,28 +13516,56 @@ fn unwrap_bool_this(vm: &mut Vm, this: Value, method: &str) -> Result<bool, Valu
 }
 
 fn number_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let Some(v) = args.first().copied() else {
-        return Ok(Value::from_int(0));
-    };
-    if v.is_int() || v.as_f64().is_some() {
-        return Ok(v);
-    }
-    if let Some(sid) = v.as_str_id() {
-        if let Some(fast_v) = parse_js_int_str_fast(vm.heap.str_ref(sid)) {
-            return Ok(fast_v);
+    let is_ctor = !vm.current_new_target.is_undefined();
+    let prim = match args.first().copied() {
+        None => Value::from_int(0),
+        Some(v) => {
+            if v.is_int() || v.as_f64().is_some() {
+                v
+            } else if let Some(sid) = v.as_str_id() {
+                if let Some(fast_v) = parse_js_int_str_fast(vm.heap.str_ref(sid)) {
+                    fast_v
+                } else {
+                    let n = to_number_checked(vm, v)?;
+                    Value::from_number(n)
+                }
+            } else {
+                let prim = to_primitive_hint(vm, v, PrimHint::Number)?;
+                let n = if let Some(bid) = prim.as_bigint_id() {
+                    vm.heap.bigints[bid as usize].to_f64()
+                } else {
+                    to_number_checked(vm, prim)?
+                };
+                Value::from_number(n)
+            }
         }
-    }
-    let prim = to_primitive_hint(vm, v, PrimHint::Number)?;
-    let n = if let Some(bid) = prim.as_bigint_id() {
-        vm.heap.bigints[bid as usize].to_f64()
-    } else {
-        to_number_checked(vm, prim)?
     };
-    Ok(Value::from_number(n))
+    if is_ctor {
+        let proto = proto_from_new_target(vm, vm.heap.number_proto)?;
+        Ok(box_primitive_obj_with_proto(vm, prim, proto))
+    } else {
+        Ok(prim)
+    }
+}
+
+fn num_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let num_v = unwrap_number_this(vm, this, "toLocaleString")?;
+    let n = num_v.as_number().unwrap_or(f64::NAN);
+    if let Some(formatted) = crate::intl::format_number_locale(vm, n, args)? {
+        return Ok(Value::from_str_id(vm.heap.alloc_string(formatted)));
+    }
+    num_to_string(vm, num_v, &[])
 }
 
 fn boolean_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_bool(args.first().is_some_and(|&v| vm.is_truthy(v))))
+    let is_ctor = !vm.current_new_target.is_undefined();
+    let prim = Value::from_bool(args.first().is_some_and(|&v| vm.is_truthy(v)));
+    if is_ctor {
+        let proto = proto_from_new_target(vm, vm.heap.boolean_proto)?;
+        Ok(box_primitive_obj_with_proto(vm, prim, proto))
+    } else {
+        Ok(prim)
+    }
 }
 
 fn bool_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -13318,8 +14132,8 @@ fn math_hypot(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
         return Ok(Value::from_int(0));
     }
     if args.len() == 2 {
-        let a = vm.to_number(args[0]);
-        let b = vm.to_number(args[1]);
+        let a = to_number_checked(vm, args[0])?;
+        let b = to_number_checked(vm, args[1])?;
         if a.is_infinite() || b.is_infinite() {
             return Ok(Value::from_f64(f64::INFINITY));
         }
@@ -13333,7 +14147,7 @@ fn math_hypot(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
     let mut has_nan = false;
     let mut max_abs = 0.0f64;
     for &a in args {
-        let n = vm.to_number(a);
+        let n = to_number_checked(vm, a)?;
         if n.is_infinite() {
             has_inf = true;
         } else if n.is_nan() {
@@ -13786,14 +14600,19 @@ impl<'a> JsonSrcScanner<'a> {
     }
 }
 
-fn delete_own_prop_if_configurable(vm: &mut Vm, oid: u32, atom: Atom, arr_idx: Option<u64>) {
+fn delete_own_prop_if_configurable(vm: &mut Vm, oid: u32, atom: Atom, arr_idx: Option<u64>) -> Result<(), Value> {
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        let _ = crate::proxy_reflect::proxy_delete(vm, oid, kv)?;
+        return Ok(());
+    }
     if (obj.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
-        return;
+        return Ok(());
     }
     if let Some((_, _, c)) = get_prop_attrs(vm, oid, atom) {
         if !c {
-            return;
+            return Ok(());
         }
     }
     if let Some(i) = arr_idx {
@@ -13806,10 +14625,17 @@ fn delete_own_prop_if_configurable(vm: &mut Vm, oid: u32, atom: Atom, arr_idx: O
     }
     vm.heap.delete_own_prop(oid, atom);
     vm.heap.accessors.remove(&(oid, atom));
+    Ok(())
 }
 
-fn create_data_prop_no_throw(vm: &mut Vm, oid: u32, atom: Atom, val: Value, arr_idx: Option<u64>) {
+fn create_data_prop_no_throw(vm: &mut Vm, oid: u32, atom: Atom, val: Value, arr_idx: Option<u64>) -> Result<(), Value> {
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        let desc = build_data_descriptor(vm, val, true, true, true);
+        let _ = crate::proxy_reflect::proxy_define_prop(vm, oid, kv, desc)?;
+        return Ok(());
+    }
     let exists_arr = arr_idx.is_some_and(|i| {
         obj.kind == ObjKind::Array
             && (obj.flags & FLAG_IS_ITERATOR) == 0
@@ -13821,15 +14647,15 @@ fn create_data_prop_no_throw(vm: &mut Vm, oid: u32, atom: Atom, val: Value, arr_
         || vm.heap.accessors.contains_key(&(oid, atom));
     if !exists {
         if (obj.flags & (FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN)) != 0 {
-            return;
+            return Ok(());
         }
     } else {
         if (obj.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
-            return;
+            return Ok(());
         }
         if let Some((_, _, c)) = get_prop_attrs(vm, oid, atom) {
             if !c {
-                return;
+                return Ok(());
             }
         }
     }
@@ -13844,12 +14670,13 @@ fn create_data_prop_no_throw(vm: &mut Vm, oid: u32, atom: Atom, val: Value, arr_
             if u < vm.heap.arrays[aid].len() {
                 vm.heap.arrays[aid][u] = val;
                 set_prop_attrs(vm, oid, atom, true, true, true);
-                return;
+                return Ok(());
             }
         }
     }
     vm.heap.set_own_prop(oid, atom, val);
     set_prop_attrs(vm, oid, atom, true, true, true);
+    Ok(())
 }
 
 fn json_internalize(
@@ -13868,9 +14695,14 @@ fn json_internalize(
 
     if let Some(void) = val.as_obj_id() {
         let obj = vm.heap.objects[void as usize];
-        if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
+        let is_arr = if obj.kind == ObjKind::Proxy {
+            crate::proxy_reflect::proxy_is_array(vm, void)?
+        } else {
+            obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0
+        };
+        if is_arr {
             let len = read_array_like_len(vm, val)?;
-            let orig_elems: Vec<Value> = if effective_src.is_some() {
+            let orig_elems: Vec<Value> = if effective_src.is_some() && obj.kind == ObjKind::Array {
                 vm.heap.arrays[obj.extra as usize].clone()
             } else {
                 Vec::new()
@@ -13885,9 +14717,33 @@ fn json_internalize(
                 let corig = orig_elems.get(i as usize).copied();
                 let new_el = json_internalize(vm, val, k_atom, reviver, csrc, corig)?;
                 if new_el.is_undefined() {
-                    delete_own_prop_if_configurable(vm, void, k_atom, Some(i));
+                    delete_own_prop_if_configurable(vm, void, k_atom, Some(i))?;
                 } else {
-                    create_data_prop_no_throw(vm, void, k_atom, new_el, Some(i));
+                    create_data_prop_no_throw(vm, void, k_atom, new_el, Some(i))?;
+                }
+            }
+        } else if obj.kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(vm, void)?;
+            let enum_atom = vm.interner.intern("enumerable");
+            let mut enum_atoms: Vec<Atom> = Vec::new();
+            for k in own {
+                if !k.is_sym() {
+                    let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, void, k)?;
+                    if let Some(doid) = desc.as_obj_id() {
+                        let e = get_prop_atom_checked(vm, doid, enum_atom)
+                            .map(|v| vm.is_truthy(v))?;
+                        if e {
+                            enum_atoms.push(val_to_prop_key_atom(vm, k)?);
+                        }
+                    }
+                }
+            }
+            for k_atom in enum_atoms {
+                let new_el = json_internalize(vm, val, k_atom, reviver, None, None)?;
+                if new_el.is_undefined() {
+                    delete_own_prop_if_configurable(vm, void, k_atom, None)?;
+                } else {
+                    create_data_prop_no_throw(vm, void, k_atom, new_el, None)?;
                 }
             }
         } else {
@@ -13914,9 +14770,9 @@ fn json_internalize(
                 let corig = orig_map.get(&k_atom).copied();
                 let new_el = json_internalize(vm, val, k_atom, reviver, csrc, corig)?;
                 if new_el.is_undefined() {
-                    delete_own_prop_if_configurable(vm, void, k_atom, None);
+                    delete_own_prop_if_configurable(vm, void, k_atom, None)?;
                 } else {
-                    create_data_prop_no_throw(vm, void, k_atom, new_el, None);
+                    create_data_prop_no_throw(vm, void, k_atom, new_el, None)?;
                 }
             }
         }
@@ -14048,7 +14904,18 @@ fn json_stringify_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
     let replacer_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let replacer = if is_callable(vm, replacer_arg) {
         JsonReplacer::Fn(replacer_arg)
-    } else if is_real_array(vm, replacer_arg) {
+    } else if replacer_arg
+        .as_obj_id()
+        .map(|oid| {
+            if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+                crate::proxy_reflect::proxy_is_array(vm, oid)
+            } else {
+                Ok(is_real_array(vm, replacer_arg))
+            }
+        })
+        .transpose()?
+        .unwrap_or(false)
+    {
         let len = read_array_like_len(vm, replacer_arg)?;
         let mut list: Vec<String> = Vec::new();
         for k in 0..len {
@@ -14550,6 +15417,10 @@ pub fn fast_set_add(vm: &mut Vm, sid: usize, val: Value) {
 }
 
 fn map_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(vm, "TypeError", "Constructor Map requires 'new'"));
+    }
+    let proto = proto_from_new_target(vm, vm.heap.map_proto)?;
     let mut init_data = MapData::default();
     if let Some(&init) = args.first() {
         if let Some(aid) = fast_dense_array_ro(vm, init) {
@@ -14561,6 +15432,9 @@ fn map_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         }
     }
     let oid = vm.heap.alloc_map(init_data);
+    if proto != vm.heap.map_proto {
+        vm.heap.set_proto(oid, proto);
+    }
     let map_val = Value::from_obj_id(oid);
     if let Some(&init) = args.first() {
         if !init.is_nullish() {
@@ -14823,6 +15697,10 @@ fn get_set_id(vm: &mut Vm, this: Value) -> Result<usize, Value> {
 }
 
 fn set_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(vm, "TypeError", "Constructor Set requires 'new'"));
+    }
+    let proto = proto_from_new_target(vm, vm.heap.set_proto)?;
     let mut init_data = SetData::default();
     if let Some(&init) = args.first() {
         if let Some(aid) = fast_dense_array_ro(vm, init) {
@@ -14834,6 +15712,9 @@ fn set_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         }
     }
     let oid = vm.heap.alloc_set(init_data);
+    if proto != vm.heap.set_proto {
+        vm.heap.set_proto(oid, proto);
+    }
     let set_val = Value::from_obj_id(oid);
     if let Some(&init) = args.first() {
         if !init.is_nullish() {
@@ -15870,6 +16751,12 @@ fn date_utc_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
 }
 
 fn date_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        let now_ms = vm.current_now_ms();
+        let tmp_oid = vm.heap.alloc_date(now_ms);
+        return date_to_string(vm, Value::from_obj_id(tmp_oid), &[]);
+    }
+    let proto = proto_from_new_target(vm, vm.heap.date_proto)?;
     let ms = if args.len() == 1 {
         let arg = args[0];
         if let Some(sid) = arg.as_str_id() {
@@ -15907,7 +16794,34 @@ fn date_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
         date_time_clip(date_make_date(date_make_day(yr, m, dt), date_make_time(h, min, s, milli)))
     };
     let oid = vm.heap.alloc_date(ms);
+    if proto != vm.heap.date_proto {
+        vm.heap.set_proto(oid, proto);
+    }
     Ok(Value::from_obj_id(oid))
+}
+
+fn date_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, ms) = get_date_slot(vm, this)?;
+    if let Some(formatted) = crate::intl::format_date_locale(vm, ms, "all", args)? {
+        return Ok(Value::from_str_id(vm.heap.alloc_string(formatted)));
+    }
+    date_to_string(vm, this, &[])
+}
+
+fn date_to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, ms) = get_date_slot(vm, this)?;
+    if let Some(formatted) = crate::intl::format_date_locale(vm, ms, "date", args)? {
+        return Ok(Value::from_str_id(vm.heap.alloc_string(formatted)));
+    }
+    date_to_date_string(vm, this, &[])
+}
+
+fn date_to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, ms) = get_date_slot(vm, this)?;
+    if let Some(formatted) = crate::intl::format_date_locale(vm, ms, "time", args)? {
+        return Ok(Value::from_str_id(vm.heap.alloc_string(formatted)));
+    }
+    date_to_time_string(vm, this, &[])
 }
 
 #[inline(always)]
@@ -16885,6 +17799,9 @@ fn promise_species_ctor(vm: &mut Vm, oid: u32) -> Result<Value, Value> {
 }
 
 fn promise_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(vm, "TypeError", "Promise constructor cannot be invoked without 'new'"));
+    }
     let exec = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !is_callable(vm, exec) {
         return Err(throw_error_kind(
@@ -16893,7 +17810,11 @@ fn promise_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
             "Promise resolver is not a function",
         ));
     }
+    let proto = proto_from_new_target(vm, vm.heap.promise_proto)?;
     let (oid, _) = vm.alloc_pending_promise();
+    if proto != vm.heap.promise_proto {
+        vm.heap.set_proto(oid, proto);
+    }
     let (resolve_fn, reject_fn) = make_resolving_functions(vm, oid);
     if let Err(err) = vm.call_value(exec, Value::UNDEFINED, &[resolve_fn, reject_fn]) {
         let _ = vm.call_value(reject_fn, Value::UNDEFINED, &[err]);
@@ -16933,18 +17854,19 @@ fn promise_try(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
     if !this.is_obj() {
         return Err(throw_error_kind(vm, "TypeError", "Promise.try called on non-object"));
     }
-    let cap = new_promise_capability(vm, this)?;
+    if !vm.is_constructor(this) {
+        return Err(throw_error_kind(vm, "TypeError", "Promise.try receiver is not a constructor"));
+    }
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let call_args = if args.len() > 1 { &args[1..] } else { &[] };
     match vm.call_value(cb, Value::UNDEFINED, call_args) {
-        Ok(val) => {
-            vm.call_value(cap.resolve, Value::UNDEFINED, &[val])?;
-        }
+        Ok(val) => promise_resolve_es(vm, this, val),
         Err(err) => {
+            let cap = new_promise_capability(vm, this)?;
             vm.call_value(cap.reject, Value::UNDEFINED, &[err])?;
+            Ok(cap.promise)
         }
     }
-    Ok(cap.promise)
 }
 
 fn promise_get_resolve(vm: &mut Vm, ctor: Value) -> Result<Value, Value> {
@@ -17603,26 +18525,65 @@ fn promise_keyed_impl(vm: &mut Vm, this: Value, args: &[Value], settled: bool) -
         return Ok(cap.promise);
     };
 
-    let own_keys = own_property_keys_ordered(vm, poid, true);
     let mut entries: Vec<(Value, Value)> = Vec::new();
-    for atom in own_keys {
-        if !is_own_prop_present_and_enumerable(vm, poid, atom) {
-            continue;
-        }
-        let val = match get_prop_atom_checked(vm, poid, atom) {
+    if vm.heap.objects[poid as usize].kind == ObjKind::Proxy {
+        let own = match crate::proxy_reflect::proxy_own_keys(vm, poid) {
             Ok(v) => v,
             Err(e) => {
                 let _ = vm.call_value(cap.reject, Value::UNDEFINED, &[e]);
                 return Ok(cap.promise);
             }
         };
-        let key_s = vm.interner.resolve(atom).to_owned();
-        let key_val = if let Some(sym_id) = parse_sym_key(&key_s) {
-            Value::from_sym_id(sym_id)
-        } else {
-            Value::from_str_id(vm.heap.alloc_str(&key_s))
-        };
-        entries.push((key_val, val));
+        let enum_atom = vm.interner.intern("enumerable");
+        for kv in own {
+            let desc = match crate::proxy_reflect::proxy_get_own_prop_desc(vm, poid, kv) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = vm.call_value(cap.reject, Value::UNDEFINED, &[e]);
+                    return Ok(cap.promise);
+                }
+            };
+            let Some(doid) = desc.as_obj_id() else { continue };
+            let is_enum = match get_prop_atom_checked(vm, doid, enum_atom) {
+                Ok(v) => vm.is_truthy(v),
+                Err(e) => {
+                    let _ = vm.call_value(cap.reject, Value::UNDEFINED, &[e]);
+                    return Ok(cap.promise);
+                }
+            };
+            if !is_enum {
+                continue;
+            }
+            let val = match crate::proxy_reflect::proxy_get_normalized(vm, poid, kv, promises_arg) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = vm.call_value(cap.reject, Value::UNDEFINED, &[e]);
+                    return Ok(cap.promise);
+                }
+            };
+            entries.push((kv, val));
+        }
+    } else {
+        let own_keys = own_property_keys_ordered(vm, poid, true);
+        for atom in own_keys {
+            if !is_own_prop_present_and_enumerable(vm, poid, atom) {
+                continue;
+            }
+            let val = match get_prop_atom_checked(vm, poid, atom) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = vm.call_value(cap.reject, Value::UNDEFINED, &[e]);
+                    return Ok(cap.promise);
+                }
+            };
+            let key_s = vm.interner.resolve(atom).to_owned();
+            let key_val = if let Some(sym_id) = parse_sym_key(&key_s) {
+                Value::from_sym_id(sym_id)
+            } else {
+                Value::from_str_id(vm.heap.alloc_str(&key_s))
+            };
+            entries.push((key_val, val));
+        }
     }
 
     let key_vals: Vec<Value> = entries.iter().map(|&(k, _)| k).collect();
@@ -17968,12 +18929,40 @@ fn promise_finally(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
 
 // ---------- Errors, RegExp, Symbol ----------
 
+fn error_proto_for_name(vm: &mut Vm, name: &str) -> u32 {
+    match name {
+        "TypeError" if vm.heap.type_error_proto != INVALID_OBJ => vm.heap.type_error_proto,
+        "ReferenceError" if vm.heap.reference_error_proto != INVALID_OBJ => {
+            vm.heap.reference_error_proto
+        }
+        "RangeError" if vm.heap.range_error_proto != INVALID_OBJ => vm.heap.range_error_proto,
+        "SyntaxError" if vm.heap.syntax_error_proto != INVALID_OBJ => vm.heap.syntax_error_proto,
+        "URIError" if vm.heap.uri_error_proto != INVALID_OBJ => vm.heap.uri_error_proto,
+        "EvalError" if vm.heap.eval_error_proto != INVALID_OBJ => vm.heap.eval_error_proto,
+        "AggregateError" => {
+            let k = vm.interner.intern("\x01agg_err_proto");
+            vm.get_global(k)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(vm.heap.error_proto)
+        }
+        "SuppressedError" if vm.heap.suppressed_error_proto != INVALID_OBJ => {
+            vm.heap.suppressed_error_proto
+        }
+        _ => vm.heap.error_proto,
+    }
+}
+
 fn make_error(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, Value> {
+    let default_proto = error_proto_for_name(vm, name);
+    let proto = proto_from_new_target(vm, default_proto)?;
     let msg = match args.first().copied() {
         Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
         _ => None,
     };
     let oid = alloc_error_typed(vm, name, msg);
+    if proto != default_proto {
+        vm.heap.set_proto(oid, proto);
+    }
     // ECMA-262 §20.5.8.1 InstallErrorCause(O, options)
     if let Some(opts) = args.get(1).copied() {
         if let Some(opt_oid) = opts.as_obj_id() {
@@ -17982,6 +18971,11 @@ fn make_error(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, Value> {
             let mut cur = opt_oid;
             let mut depth = 0;
             while cur != INVALID_OBJ && depth < 64 {
+                if vm.heap.objects[cur as usize].kind == ObjKind::Proxy {
+                    let kv = vm.atom_to_str_val(a_cause);
+                    has_cause = crate::proxy_reflect::proxy_has(vm, cur, kv)?;
+                    break;
+                }
                 if vm.heap.get_own_prop(cur, a_cause).is_some()
                     || vm.heap.accessors.contains_key(&(cur, a_cause))
                 {
@@ -18153,6 +19147,8 @@ fn eval_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
     make_error(vm, "EvalError", args)
 }
 fn aggregate_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let default_proto = error_proto_for_name(vm, "AggregateError");
+    let proto = proto_from_new_target(vm, default_proto)?;
     let errors_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let msg = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
@@ -18160,6 +19156,11 @@ fn aggregate_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
     };
     let errs_list = collect_iterable_es(vm, errors_arg)?;
     let err_val = alloc_aggregate_error_with_vec(vm, errs_list, msg);
+    if proto != default_proto {
+        if let Some(oid) = err_val.as_obj_id() {
+            vm.heap.set_proto(oid, proto);
+        }
+    }
     if let Some(opts) = args.get(2).copied() {
         if let Some(opt_oid) = opts.as_obj_id() {
             let oid = err_val.as_obj_id().unwrap();
@@ -20501,6 +21502,576 @@ fn structured_clone_inner(
             Ok(new_val)
         }
     }
+}
+
+// ---------- ES2025/2026: FinalizationRegistry, SuppressedError, DisposableStack, AsyncDisposableStack ----------
+
+fn install_es2025_resource_builtins(vm: &mut Vm, global_obj: u32) {
+    let k_sym_to_string_tag = sym_key_atom(vm, SYM_TO_STRING_TAG);
+    let k_sym_dispose = sym_key_atom(vm, SYM_DISPOSE);
+    let k_sym_async_dispose = sym_key_atom(vm, SYM_ASYNC_DISPOSE);
+
+    // 1. FinalizationRegistry
+    {
+        let fr_proto = vm.heap.alloc_plain_obj();
+        vm.heap.mark_as_proto(fr_proto);
+        vm.heap.finalization_registry_proto = fr_proto;
+        def_fn_named_len(vm, fr_proto, "register", 2, fr_register);
+        def_fn_named_len(vm, fr_proto, "unregister", 1, fr_unregister);
+        let tag_val = Value::from_str_id(vm.heap.alloc_str("FinalizationRegistry"));
+        vm.heap.set_own_prop(fr_proto, k_sym_to_string_tag, tag_val);
+        set_prop_attrs(vm, fr_proto, k_sym_to_string_tag, false, false, true);
+
+        let fr_atom = vm.interner.intern("FinalizationRegistry");
+        let fr_ctor = alloc_builtin_fn(vm, fr_atom, 1, fr_ctor_fn);
+        vm.heap.set_own_prop(fr_ctor, atoms::PROTOTYPE, Value::from_obj_id(fr_proto));
+        set_prop_attrs(vm, fr_ctor, atoms::PROTOTYPE, false, false, false);
+        vm.heap.set_own_prop(fr_proto, atoms::CONSTRUCTOR, Value::from_obj_id(fr_ctor));
+        set_prop_attrs(vm, fr_proto, atoms::CONSTRUCTOR, true, false, true);
+        vm.set_global(fr_atom, Value::from_obj_id(fr_ctor));
+        vm.heap.set_own_prop(global_obj, fr_atom, Value::from_obj_id(fr_ctor));
+        set_prop_attrs(vm, global_obj, fr_atom, true, false, true);
+    }
+
+    // 2. DisposableStack
+    {
+        let ds_proto = vm.heap.alloc_plain_obj();
+        vm.heap.mark_as_proto(ds_proto);
+        vm.heap.disposable_stack_proto = ds_proto;
+        def_accessor(vm, ds_proto, "disposed", Some(ds_get_disposed), None);
+        def_fn_named_len(vm, ds_proto, "use", 1, ds_use);
+        def_fn_named_len(vm, ds_proto, "adopt", 2, ds_adopt);
+        def_fn_named_len(vm, ds_proto, "defer", 1, ds_defer);
+        let dispose_fn = def_fn_named_len(vm, ds_proto, "dispose", 0, ds_dispose);
+        def_fn_named_len(vm, ds_proto, "move", 0, ds_move);
+        vm.heap.set_own_prop(ds_proto, k_sym_dispose, Value::from_obj_id(dispose_fn));
+        set_prop_attrs(vm, ds_proto, k_sym_dispose, true, false, true);
+        let tag_val = Value::from_str_id(vm.heap.alloc_str("DisposableStack"));
+        vm.heap.set_own_prop(ds_proto, k_sym_to_string_tag, tag_val);
+        set_prop_attrs(vm, ds_proto, k_sym_to_string_tag, false, false, true);
+
+        let ds_atom = vm.interner.intern("DisposableStack");
+        let ds_ctor = alloc_builtin_fn(vm, ds_atom, 0, ds_ctor_fn);
+        vm.heap.set_own_prop(ds_ctor, atoms::PROTOTYPE, Value::from_obj_id(ds_proto));
+        set_prop_attrs(vm, ds_ctor, atoms::PROTOTYPE, false, false, false);
+        vm.heap.set_own_prop(ds_proto, atoms::CONSTRUCTOR, Value::from_obj_id(ds_ctor));
+        set_prop_attrs(vm, ds_proto, atoms::CONSTRUCTOR, true, false, true);
+        vm.set_global(ds_atom, Value::from_obj_id(ds_ctor));
+        vm.heap.set_own_prop(global_obj, ds_atom, Value::from_obj_id(ds_ctor));
+        set_prop_attrs(vm, global_obj, ds_atom, true, false, true);
+    }
+
+    // 3. AsyncDisposableStack
+    {
+        let ads_proto = vm.heap.alloc_plain_obj();
+        vm.heap.mark_as_proto(ads_proto);
+        vm.heap.async_disposable_stack_proto = ads_proto;
+        def_accessor(vm, ads_proto, "disposed", Some(ads_get_disposed), None);
+        def_fn_named_len(vm, ads_proto, "use", 1, ads_use);
+        def_fn_named_len(vm, ads_proto, "adopt", 2, ads_adopt);
+        def_fn_named_len(vm, ads_proto, "defer", 1, ads_defer);
+        let dispose_async_fn = def_fn_named_len(vm, ads_proto, "disposeAsync", 0, ads_dispose_async);
+        def_fn_named_len(vm, ads_proto, "move", 0, ads_move);
+        vm.heap.set_own_prop(ads_proto, k_sym_async_dispose, Value::from_obj_id(dispose_async_fn));
+        set_prop_attrs(vm, ads_proto, k_sym_async_dispose, true, false, true);
+        let tag_val = Value::from_str_id(vm.heap.alloc_str("AsyncDisposableStack"));
+        vm.heap.set_own_prop(ads_proto, k_sym_to_string_tag, tag_val);
+        set_prop_attrs(vm, ads_proto, k_sym_to_string_tag, false, false, true);
+
+        let ads_atom = vm.interner.intern("AsyncDisposableStack");
+        let ads_ctor = alloc_builtin_fn(vm, ads_atom, 0, ads_ctor_fn);
+        vm.heap.set_own_prop(ads_ctor, atoms::PROTOTYPE, Value::from_obj_id(ads_proto));
+        set_prop_attrs(vm, ads_ctor, atoms::PROTOTYPE, false, false, false);
+        vm.heap.set_own_prop(ads_proto, atoms::CONSTRUCTOR, Value::from_obj_id(ads_ctor));
+        set_prop_attrs(vm, ads_proto, atoms::CONSTRUCTOR, true, false, true);
+        vm.set_global(ads_atom, Value::from_obj_id(ads_ctor));
+        vm.heap.set_own_prop(global_obj, ads_atom, Value::from_obj_id(ads_ctor));
+        set_prop_attrs(vm, global_obj, ads_atom, true, false, true);
+    }
+}
+
+fn can_be_held_weakly(vm: &mut Vm, v: Value) -> bool {
+    if v.is_obj() {
+        return true;
+    }
+    if v.is_sym() {
+        let rev_mid = get_or_init_internal_map(vm, STORE_SYM_REV);
+        let skh = map_key_hash(&vm.heap, v);
+        return !vm.heap.maps[rev_mid].index.contains_key(&skh);
+    }
+    false
+}
+
+fn fr_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor FinalizationRegistry requires 'new'",
+        ));
+    }
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, cb) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "FinalizationRegistry cleanup callback must be a function",
+        ));
+    }
+    let proto = proto_from_new_target(vm, vm.heap.finalization_registry_proto)?;
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    let idx = vm.heap.finalization_registries.len();
+    vm.heap.finalization_registries.push(crate::heap::FinalizationRegistryData {
+        callback: cb,
+        entries: Vec::new(),
+    });
+    vm.heap.finalization_registry_by_oid.insert(oid, idx);
+    Ok(Value::from_obj_id(oid))
+}
+
+fn fr_idx_from_this(vm: &mut Vm, this: Value) -> Result<usize, Value> {
+    if let Some(oid) = this.as_obj_id() {
+        if let Some(&idx) = vm.heap.finalization_registry_by_oid.get(&oid) {
+            return Ok(idx);
+        }
+    }
+    Err(throw_error_kind(
+        vm,
+        "TypeError",
+        "Method called on incompatible receiver (expected FinalizationRegistry)",
+    ))
+}
+
+fn fr_register(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = fr_idx_from_this(vm, this)?;
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let held_value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let token = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    if !can_be_held_weakly(vm, target) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "FinalizationRegistry.prototype.register target must be an object or unregistered symbol",
+        ));
+    }
+    if target.bits() == held_value.bits() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "FinalizationRegistry target and heldValue cannot be the same",
+        ));
+    }
+    let token_bits = if token.is_undefined() {
+        0
+    } else if can_be_held_weakly(vm, token) {
+        token.bits()
+    } else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "FinalizationRegistry unregisterToken must be an object, unregistered symbol, or undefined",
+        ));
+    };
+    vm.heap.finalization_registries[idx]
+        .entries
+        .push(crate::heap::FinalizationRegistryEntry {
+            target_bits: target.bits(),
+            held_value,
+            unregister_token_bits: token_bits,
+        });
+    Ok(Value::UNDEFINED)
+}
+
+fn fr_unregister(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = fr_idx_from_this(vm, this)?;
+    let token = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !can_be_held_weakly(vm, token) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "FinalizationRegistry.prototype.unregister token must be an object or unregistered symbol",
+        ));
+    }
+    let tbits = token.bits();
+    let entries = &mut vm.heap.finalization_registries[idx].entries;
+    let before = entries.len();
+    entries.retain(|e| e.unregister_token_bits != tbits);
+    Ok(Value::from_bool(entries.len() < before))
+}
+
+pub(crate) fn create_suppressed_error(vm: &mut Vm, error: Value, suppressed: Value) -> Value {
+    let default_proto = if vm.heap.suppressed_error_proto != INVALID_OBJ {
+        vm.heap.suppressed_error_proto
+    } else {
+        vm.heap.error_proto
+    };
+    let shape = vm.heap.shapes.root_for_proto(default_proto);
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let data = ErrorData {
+        name: "SuppressedError".into(),
+        message: "An error was suppressed during disposal".into(),
+        frames,
+        frames_truncated,
+        omitted_frames,
+        code: Some(kodra_diag::codes::E3007_UNCAUGHT_ERROR),
+        hint: None,
+        suggestion_replacement: None,
+        explicit_span: None,
+    };
+    let eid = if let Some(id) = vm.heap.free_errors.pop() {
+        vm.heap.errors[id as usize] = data;
+        id
+    } else {
+        let id = vm.heap.errors.len() as u32;
+        vm.heap.errors.push(data);
+        id
+    };
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Error, eid);
+    let a_err = vm.interner.intern("error");
+    let a_sup = vm.interner.intern("suppressed");
+    let msg_sid = vm.heap.alloc_str("An error was suppressed during disposal");
+    vm.heap.set_own_prop(oid, atoms::MESSAGE, Value::from_str_id(msg_sid));
+    set_prop_attrs(vm, oid, atoms::MESSAGE, true, false, true);
+    vm.heap.set_own_prop(oid, a_err, error);
+    set_prop_attrs(vm, oid, a_err, true, false, true);
+    vm.heap.set_own_prop(oid, a_sup, suppressed);
+    set_prop_attrs(vm, oid, a_sup, true, false, true);
+    Value::from_obj_id(oid)
+}
+
+fn suppressed_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let default_proto = if vm.heap.suppressed_error_proto != INVALID_OBJ {
+        vm.heap.suppressed_error_proto
+    } else {
+        vm.heap.error_proto
+    };
+    let proto = proto_from_new_target(vm, default_proto)?;
+    let error = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let suppressed = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let msg_opt = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
+        _ => None,
+    };
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let data = ErrorData {
+        name: "SuppressedError".into(),
+        message: msg_opt.as_deref().unwrap_or("").into(),
+        frames,
+        frames_truncated,
+        omitted_frames,
+        code: Some(kodra_diag::codes::E3007_UNCAUGHT_ERROR),
+        hint: None,
+        suggestion_replacement: None,
+        explicit_span: None,
+    };
+    let eid = if let Some(id) = vm.heap.free_errors.pop() {
+        vm.heap.errors[id as usize] = data;
+        id
+    } else {
+        let id = vm.heap.errors.len() as u32;
+        vm.heap.errors.push(data);
+        id
+    };
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Error, eid);
+    if let Some(m) = msg_opt {
+        let sid = vm.heap.alloc_string(m);
+        vm.heap.set_own_prop(oid, atoms::MESSAGE, Value::from_str_id(sid));
+        set_prop_attrs(vm, oid, atoms::MESSAGE, true, false, true);
+    }
+    let a_err = vm.interner.intern("error");
+    let a_sup = vm.interner.intern("suppressed");
+    vm.heap.set_own_prop(oid, a_err, error);
+    set_prop_attrs(vm, oid, a_err, true, false, true);
+    vm.heap.set_own_prop(oid, a_sup, suppressed);
+    set_prop_attrs(vm, oid, a_sup, true, false, true);
+    Ok(Value::from_obj_id(oid))
+}
+
+fn ds_idx_from_this(vm: &mut Vm, this: Value, expect_async: bool) -> Result<usize, Value> {
+    if let Some(oid) = this.as_obj_id() {
+        if let Some(&idx) = vm.heap.disposable_stack_by_oid.get(&oid) {
+            if vm.heap.disposable_stacks[idx].is_async == expect_async {
+                return Ok(idx);
+            }
+        }
+    }
+    Err(throw_error_kind(
+        vm,
+        "TypeError",
+        if expect_async {
+            "Method called on incompatible receiver (expected AsyncDisposableStack)"
+        } else {
+            "Method called on incompatible receiver (expected DisposableStack)"
+        },
+    ))
+}
+
+fn alloc_disposable_stack_obj(vm: &mut Vm, is_async: bool, proto: u32, entries: Vec<crate::heap::DisposableEntry>) -> Value {
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    let idx = vm.heap.disposable_stacks.len();
+    vm.heap.disposable_stacks.push(crate::heap::DisposableStackData {
+        disposed: false,
+        is_async,
+        entries,
+    });
+    vm.heap.disposable_stack_by_oid.insert(oid, idx);
+    Value::from_obj_id(oid)
+}
+
+fn ds_ctor_fn(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(vm, "TypeError", "Constructor DisposableStack requires 'new'"));
+    }
+    let proto = proto_from_new_target(vm, vm.heap.disposable_stack_proto)?;
+    Ok(alloc_disposable_stack_obj(vm, false, proto, Vec::new()))
+}
+
+fn ads_ctor_fn(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(vm, "TypeError", "Constructor AsyncDisposableStack requires 'new'"));
+    }
+    let proto = proto_from_new_target(vm, vm.heap.async_disposable_stack_proto)?;
+    Ok(alloc_disposable_stack_obj(vm, true, proto, Vec::new()))
+}
+
+fn ds_get_disposed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    Ok(Value::from_bool(vm.heap.disposable_stacks[idx].disposed))
+}
+
+fn ads_get_disposed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, true)?;
+    Ok(Value::from_bool(vm.heap.disposable_stacks[idx].disposed))
+}
+
+fn ds_use(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot use resource on a disposed DisposableStack"));
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !val.is_nullish() {
+        if !val.is_obj() {
+            return Err(throw_error_kind(vm, "TypeError", "Disposable resource must be an object, null, or undefined"));
+        }
+        let k = sym_key_atom(vm, SYM_DISPOSE);
+        let Some(method) = vm.get_method_val(val, k)? else {
+            return Err(throw_error_kind(vm, "TypeError", "Object is not disposable (missing [Symbol.dispose])"));
+        };
+        vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+            value: val,
+            method,
+            call_kind: 0,
+            is_async: false,
+        });
+    }
+    Ok(val)
+}
+
+fn ads_use(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, true)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot use resource on a disposed AsyncDisposableStack"));
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if val.is_nullish() {
+        vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+            value: Value::UNDEFINED,
+            method: Value::UNDEFINED,
+            call_kind: 0,
+            is_async: true,
+        });
+        return Ok(val);
+    }
+    if !val.is_obj() {
+        return Err(throw_error_kind(vm, "TypeError", "Disposable resource must be an object, null, or undefined"));
+    }
+    let k_async = sym_key_atom(vm, SYM_ASYNC_DISPOSE);
+    let (method, is_async) = if let Some(m) = vm.get_method_val(val, k_async)? {
+        (m, true)
+    } else {
+        let k_sync = sym_key_atom(vm, SYM_DISPOSE);
+        let Some(m) = vm.get_method_val(val, k_sync)? else {
+            return Err(throw_error_kind(vm, "TypeError", "Object is not async disposable"));
+        };
+        (m, false)
+    };
+    vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+        value: val,
+        method,
+        call_kind: 0,
+        is_async,
+    });
+    Ok(val)
+}
+
+fn ds_adopt(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot adopt resource on a disposed DisposableStack"));
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let on_dispose = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, on_dispose) {
+        return Err(throw_error_kind(vm, "TypeError", "onDispose must be callable"));
+    }
+    vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+        value: val,
+        method: on_dispose,
+        call_kind: 1,
+        is_async: false,
+    });
+    Ok(val)
+}
+
+fn ads_adopt(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, true)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot adopt resource on a disposed AsyncDisposableStack"));
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let on_dispose = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, on_dispose) {
+        return Err(throw_error_kind(vm, "TypeError", "onDisposeAsync must be callable"));
+    }
+    vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+        value: val,
+        method: on_dispose,
+        call_kind: 1,
+        is_async: true,
+    });
+    Ok(val)
+}
+
+fn ds_defer(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot defer on a disposed DisposableStack"));
+    }
+    let on_dispose = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, on_dispose) {
+        return Err(throw_error_kind(vm, "TypeError", "onDispose must be callable"));
+    }
+    vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+        value: Value::EMPTY,
+        method: on_dispose,
+        call_kind: 2,
+        is_async: false,
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn ads_defer(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, true)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot defer on a disposed AsyncDisposableStack"));
+    }
+    let on_dispose = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, on_dispose) {
+        return Err(throw_error_kind(vm, "TypeError", "onDisposeAsync must be callable"));
+    }
+    vm.heap.disposable_stacks[idx].entries.push(crate::heap::DisposableEntry {
+        value: Value::EMPTY,
+        method: on_dispose,
+        call_kind: 2,
+        is_async: true,
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn ds_dispose(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Ok(Value::UNDEFINED);
+    }
+    vm.heap.disposable_stacks[idx].disposed = true;
+    let entries = std::mem::take(&mut vm.heap.disposable_stacks[idx].entries);
+    let mut cur_err: Option<Value> = None;
+    for entry in entries.into_iter().rev() {
+        let res = match entry.call_kind {
+            0 => vm.call_value(entry.method, entry.value, &[]),
+            1 => vm.call_value(entry.method, Value::UNDEFINED, &[entry.value]),
+            _ => vm.call_value(entry.method, Value::UNDEFINED, &[]),
+        };
+        if let Err(new_err) = res {
+            cur_err = Some(match cur_err {
+                Some(prev) => create_suppressed_error(vm, new_err, prev),
+                None => new_err,
+            });
+        }
+    }
+    if let Some(e) = cur_err {
+        return Err(e);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ads_dispose_async(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = match ds_idx_from_this(vm, this, true) {
+        Ok(i) => i,
+        Err(e) => return Ok(make_rejected_promise(vm, e)),
+    };
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Ok(make_resolved_promise(vm, Value::UNDEFINED));
+    }
+    vm.heap.disposable_stacks[idx].disposed = true;
+    let entries = std::mem::take(&mut vm.heap.disposable_stacks[idx].entries);
+    let mut cur_err: Option<Value> = None;
+    for entry in entries.into_iter().rev() {
+        let step_res = if entry.method.is_undefined() {
+            vm.await_value(Value::UNDEFINED).map(|_| Value::UNDEFINED)
+        } else {
+            let call_out = match entry.call_kind {
+                0 => vm.call_value(entry.method, entry.value, &[]),
+                1 => vm.call_value(entry.method, Value::UNDEFINED, &[entry.value]),
+                _ => vm.call_value(entry.method, Value::UNDEFINED, &[]),
+            };
+            match call_out {
+                Ok(v) => {
+                    if entry.is_async {
+                        vm.await_value(v)
+                    } else {
+                        vm.await_value(Value::UNDEFINED)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(new_err) = step_res {
+            cur_err = Some(match cur_err {
+                Some(prev) => create_suppressed_error(vm, new_err, prev),
+                None => new_err,
+            });
+        }
+    }
+    if let Some(e) = cur_err {
+        Ok(make_rejected_promise(vm, e))
+    } else {
+        Ok(make_resolved_promise(vm, Value::UNDEFINED))
+    }
+}
+
+fn ds_move(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, false)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot move a disposed DisposableStack"));
+    }
+    vm.heap.disposable_stacks[idx].disposed = true;
+    let entries = std::mem::take(&mut vm.heap.disposable_stacks[idx].entries);
+    Ok(alloc_disposable_stack_obj(vm, false, vm.heap.disposable_stack_proto, entries))
+}
+
+fn ads_move(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let idx = ds_idx_from_this(vm, this, true)?;
+    if vm.heap.disposable_stacks[idx].disposed {
+        return Err(throw_error_kind(vm, "ReferenceError", "Cannot move a disposed AsyncDisposableStack"));
+    }
+    vm.heap.disposable_stacks[idx].disposed = true;
+    let entries = std::mem::take(&mut vm.heap.disposable_stacks[idx].entries);
+    Ok(alloc_disposable_stack_obj(vm, true, vm.heap.async_disposable_stack_proto, entries))
 }
 
 #[cfg(test)]
