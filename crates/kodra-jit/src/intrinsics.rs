@@ -6,7 +6,7 @@ use cranelift_codegen::ir::{types, Block, InstBuilder, MemFlagsData, Value as Cl
 use cranelift_frontend::FunctionBuilder;
 use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Chunk, Op, PicEntry, PropIc, PIC_MAX};
-use kodra_vm::heap::{map_key_hash, UpvalueState};
+use kodra_vm::heap::UpvalueState;
 use kodra_vm::value::CANONICAL_NAN;
 use kodra_vm::{
     ObjKind, TypedArrayKind, Value, Vm, FLAG_HAS_OWN_META, INLINE_SLOTS, JIT_EXCEPTION_BITS,
@@ -37,6 +37,18 @@ pub enum KnownBuiltin {
     WeakMapGet,
     WeakMapSet,
     WeakMapHas,
+    StrTrim,
+    StrToLower,
+    StrStartsWith,
+    StrEndsWith,
+    StrIndexOf,
+    StrCharCodeAt,
+    StrCodePointAt,
+    StrCharAt,
+    StrSlice,
+    StrSubstring,
+    StrReplaceAll,
+    ArrJoin,
 }
 
 /// Compile-time resolved target for a `Call` or `CallThis` site, guarded at runtime by
@@ -70,8 +82,66 @@ pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
         | KnownBuiltin::WeakMapGet
         | KnownBuiltin::WeakMapHas => argc == 1,
         KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => argc == 2,
+        KnownBuiltin::ArrJoin => argc == 0 || argc == 1,
         _ => false,
     }
+}
+
+/// Checks whether a `String.prototype.*` `KnownBuiltin` matches a `CallThis` argument count.
+pub fn is_string_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
+    match kb {
+        KnownBuiltin::StrTrim | KnownBuiltin::StrToLower => argc == 0,
+        KnownBuiltin::StrStartsWith | KnownBuiltin::StrEndsWith | KnownBuiltin::StrIndexOf => {
+            argc == 1
+        }
+        KnownBuiltin::StrCharCodeAt | KnownBuiltin::StrCodePointAt | KnownBuiltin::StrCharAt => {
+            argc == 0 || argc == 1
+        }
+        KnownBuiltin::StrSlice | KnownBuiltin::StrSubstring => argc == 1 || argc == 2,
+        KnownBuiltin::StrReplaceAll => argc == 2,
+        _ => false,
+    }
+}
+
+/// Resolves an unmodified `String.prototype.<atom>` native builtin to `(fn_val, KnownBuiltin)`.
+pub fn resolve_string_proto_builtin_fn(vm: &Vm, atom: Atom) -> Option<(Value, KnownBuiltin)> {
+    let sp = vm.heap.string_proto;
+    if sp == u32::MAX {
+        return None;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(sp, atom)) {
+        return None;
+    }
+    let fn_val = vm.heap.get_own_prop(sp, atom)?;
+    let kb = classify_builtin(vm, fn_val)?;
+    if matches!(
+        kb,
+        KnownBuiltin::StrTrim
+            | KnownBuiltin::StrToLower
+            | KnownBuiltin::StrStartsWith
+            | KnownBuiltin::StrEndsWith
+            | KnownBuiltin::StrIndexOf
+            | KnownBuiltin::StrCharCodeAt
+            | KnownBuiltin::StrCodePointAt
+            | KnownBuiltin::StrCharAt
+            | KnownBuiltin::StrSlice
+            | KnownBuiltin::StrSubstring
+            | KnownBuiltin::StrReplaceAll
+    ) {
+        Some((fn_val, kb))
+    } else {
+        None
+    }
+}
+
+/// Resolves a fused `GetProp` + `CallThis` on a primitive string receiver.
+pub fn resolve_fused_string_proto_builtin(
+    vm: &Vm,
+    atom: Atom,
+    argc: usize,
+) -> Option<KnownBuiltin> {
+    let (_, kb) = resolve_string_proto_builtin_fn(vm, atom)?;
+    is_string_proto_builtin_arity_ok(kb, argc).then_some(kb)
 }
 
 /// Checks whether a `Math.*` `KnownBuiltin` matches a `CallThis` argument count.
@@ -211,6 +281,35 @@ pub fn classify_builtin(vm: &Vm, fn_val: Value) -> Option<KnownBuiltin> {
             return Some(KnownBuiltin::WeakMapHas);
         }
     }
+    let strp = vm.heap.string_proto;
+    if strp != u32::MAX {
+        let kb = match vm.interner.resolve(native.name) {
+            "trim" => Some(KnownBuiltin::StrTrim),
+            "toLowerCase" => Some(KnownBuiltin::StrToLower),
+            "startsWith" => Some(KnownBuiltin::StrStartsWith),
+            "endsWith" => Some(KnownBuiltin::StrEndsWith),
+            "indexOf" => Some(KnownBuiltin::StrIndexOf),
+            "charCodeAt" => Some(KnownBuiltin::StrCharCodeAt),
+            "codePointAt" => Some(KnownBuiltin::StrCodePointAt),
+            "charAt" => Some(KnownBuiltin::StrCharAt),
+            "slice" => Some(KnownBuiltin::StrSlice),
+            "substring" => Some(KnownBuiltin::StrSubstring),
+            "replaceAll" => Some(KnownBuiltin::StrReplaceAll),
+            _ => None,
+        };
+        if let Some(kb) = kb {
+            if vm.heap.get_own_prop(strp, native.name) == Some(fn_val) {
+                return Some(kb);
+            }
+        }
+    }
+    let ap = vm.heap.array_proto;
+    if ap != u32::MAX
+        && vm.interner.resolve(native.name) == "join"
+        && vm.heap.get_own_prop(ap, native.name) == Some(fn_val)
+    {
+        return Some(KnownBuiltin::ArrJoin);
+    }
 
     None
 }
@@ -262,7 +361,8 @@ fn resolve_getprop_callee_at_pc(
         }
         0 => {
             // Even if `ic` is still cold (`state == 0`), if `recv_reg` came directly from
-            // `GetGlobal 'Math'`, we can still resolve `Math.<prop>` cleanly (still guarded by
+            // `GetGlobal 'Math'`, resolve `Math.<prop>`. Otherwise, if `ic.atom` matches an
+            // unmodified `String.prototype.<method>`, resolve it too (still guarded by
             // `callee == expected_bits` at runtime!).
             let mut k = get_pc;
             while k > 0 && !leaders.contains(&k) {
@@ -280,6 +380,9 @@ fn resolve_getprop_callee_at_pc(
                     }
                     break;
                 }
+            }
+            if let Some((fn_val, _)) = resolve_string_proto_builtin_fn(vm, ic.atom) {
+                return Some((fn_val, None));
             }
             None
         }
@@ -359,6 +462,20 @@ pub fn scan_callee_guarded_calls(
                 | KnownBuiltin::WeakMapGet
                 | KnownBuiltin::WeakMapHas => is_call_this && argc == 1,
                 KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => is_call_this && argc == 2,
+                KnownBuiltin::ArrJoin => is_call_this && (argc == 0 || argc == 1),
+                KnownBuiltin::StrTrim
+                | KnownBuiltin::StrToLower
+                | KnownBuiltin::StrStartsWith
+                | KnownBuiltin::StrEndsWith
+                | KnownBuiltin::StrIndexOf
+                | KnownBuiltin::StrCharCodeAt
+                | KnownBuiltin::StrCodePointAt
+                | KnownBuiltin::StrCharAt
+                | KnownBuiltin::StrSlice
+                | KnownBuiltin::StrSubstring
+                | KnownBuiltin::StrReplaceAll => {
+                    is_call_this && is_string_proto_builtin_arity_ok(kb, argc)
+                }
             };
             if arity_ok {
                 out.insert(
@@ -472,17 +589,53 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
         }
     }
 
-    // Infer known builtin root shapes from `GetGlobal("DataView"/"Map"/"Set"/"WeakMap") + Construct`
-    // (propagated through `Move`) so cold (`state == 0`) prototype method ICs work seamlessly on
-    // early Loop-1 OSR before later loops have ever run!
+    // Also seed cold `reg_shapes` from:
+    //  (a) `GetGlobal(arr) + GetElem` when the global is currently a non-empty dense Array whose
+    //      first element is a plain object (e.g. `const o = ORDERS[i]` on early Loop-1 OSR!), and
+    //  (b) `map.set(k, val)` -> `map.get(k)` value shape propagation on local `new Map()` vars
+    //      (e.g. `custById.set(..., CUSTOMERS[i])` -> `const c = custById.get(...)`!).
+    // 100% sound: every synthesized `state == 1` IC still executes the exact runtime shape guard!
     let mut ctor_root_shape: Vec<Option<u32>> = vec![None; max_regs];
     let mut last_global: Vec<Option<Atom>> = vec![None; max_regs];
+    let mut map_val_shape: Vec<Option<u32>> = vec![None; max_regs];
+    let mut reg_alias: Vec<Option<u16>> = vec![None; max_regs];
+    let mut last_getprop_atom: Vec<Option<Atom>> = vec![None; max_regs];
     for ins in &chunk.code {
         let dst = ins.dst as usize;
         match ins.op {
             Op::GetGlobal => {
                 if dst < max_regs {
                     last_global[dst] = Some(Atom(ins.get_u32()));
+                    ctor_root_shape[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = None;
+                }
+            }
+            Op::GetElem => {
+                if dst < max_regs {
+                    if let Some(atom) = last_global.get(ins.a as usize).copied().flatten() {
+                        if let Some(gv) = vm.get_global(atom) {
+                            if let Some(oid) = gv.as_obj_id() {
+                                if let Some(obj) = vm.heap.objects.get(oid as usize) {
+                                    if obj.kind == ObjKind::Array {
+                                        if let Some(arr) = vm.heap.arrays.get(obj.extra as usize) {
+                                            if let Some(elem_oid) = arr.first().and_then(|v| v.as_obj_id()) {
+                                                if let Some(eobj) = vm.heap.objects.get(elem_oid as usize) {
+                                                    if eobj.kind == ObjKind::Plain {
+                                                        add_shape(&mut reg_shapes[dst], eobj.shape);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    last_global[dst] = None;
+                    ctor_root_shape[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = None;
                 }
             }
             Op::Construct => {
@@ -502,25 +655,86 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
                             }
                             _ => None,
                         });
-                    if let Some(rs) = root {
-                        ctor_root_shape[dst] = Some(rs);
-                    }
+                    ctor_root_shape[dst] = root;
                     last_global[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = None;
                 }
             }
             Op::Move => {
                 let src = ins.a as usize;
                 if dst < max_regs && src < max_regs {
-                    if ctor_root_shape[dst].is_none() {
-                        ctor_root_shape[dst] = ctor_root_shape[src];
-                    }
+                    ctor_root_shape[dst] = ctor_root_shape[src];
                     last_global[dst] = last_global[src];
+                    reg_alias[dst] = Some(reg_alias[src].unwrap_or(ins.a));
+                    last_getprop_atom[dst] = last_getprop_atom[src];
+                }
+            }
+            Op::GetProp => {
+                let ic_idx = ins.b as usize;
+                let recv = ins.a as usize;
+                let atom = ics[ic_idx].atom;
+                if ics[ic_idx].state == 0 {
+                    if let Some(root_sid) = ctor_root_shape.get(recv).copied().flatten() {
+                        if let Some((proto_obj, slot, fn_val)) =
+                            pic::resolve_proto_prop_for_shape(vm, root_sid, atom)
+                        {
+                            if classify_builtin(vm, fn_val).is_some() {
+                                ics[ic_idx].state = 3;
+                                ics[ic_idx].shape_id = root_sid;
+                                ics[ic_idx].proto_obj = proto_obj;
+                                ics[ic_idx].slot = slot;
+                            }
+                        }
+                    }
+                }
+                if dst < max_regs {
+                    last_global[dst] = None;
+                    ctor_root_shape[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = Some(atom);
+                }
+            }
+            Op::CallThis => {
+                let fn_r = ins.a as usize;
+                let recv_r = ins.b as usize;
+                let argc = ins.flags as usize;
+                let root_recv = reg_alias.get(recv_r).copied().flatten().unwrap_or(ins.b) as usize;
+                let is_map = ctor_root_shape.get(recv_r).copied().flatten()
+                    == Some(vm.heap.map_root_shape);
+                if is_map && root_recv < max_regs {
+                    if let Some(atom) = last_getprop_atom.get(fn_r).copied().flatten() {
+                        if atom == atoms::SET_FN && argc == 2 {
+                            let val_r = recv_r + 2;
+                            if val_r < max_regs && reg_shapes[val_r].len() == 1 {
+                                let vs = reg_shapes[val_r][0];
+                                match map_val_shape[root_recv] {
+                                    None => map_val_shape[root_recv] = Some(vs),
+                                    Some(prev) if prev == vs => {}
+                                    Some(_) => map_val_shape[root_recv] = Some(u32::MAX),
+                                }
+                            }
+                        } else if atom == atoms::GET && argc == 1 && dst < max_regs {
+                            if let Some(vs) = map_val_shape[root_recv].filter(|&s| s != u32::MAX) {
+                                add_shape(&mut reg_shapes[dst], vs);
+                            }
+                        }
+                    }
+                }
+                if dst < max_regs {
+                    last_global[dst] = None;
+                    ctor_root_shape[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = None;
                 }
             }
             _ => {
                 if let Some(w) = pic::instr_writes_reg(*ins) {
                     if (w as usize) < max_regs {
                         last_global[w as usize] = None;
+                        ctor_root_shape[w as usize] = None;
+                        reg_alias[w as usize] = None;
+                        last_getprop_atom[w as usize] = None;
                     }
                 }
             }
@@ -566,20 +780,17 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
                     continue;
                 }
                 let mut resolved_entries: Vec<(u32, u16)> = Vec::with_capacity(shapes.len());
-                let mut all_ok = true;
+                let mut has_accessor = false;
                 for &sid in shapes {
                     if pic::has_accessor_on_shape_chain(vm, sid, atom) {
-                        all_ok = false;
+                        has_accessor = true;
                         break;
                     }
                     if let Some(slot) = vm.heap.shapes.get(sid).lookup(atom) {
                         resolved_entries.push((sid, slot));
-                    } else {
-                        all_ok = false;
-                        break;
                     }
                 }
-                if !all_ok || resolved_entries.is_empty() {
+                if has_accessor || resolved_entries.is_empty() {
                     continue;
                 }
                 if resolved_entries.len() == 1 {
@@ -844,142 +1055,9 @@ pub fn emit_math_intrinsic_boxed(
 }
 
 // ============================================================================
-// Non-Object-Mutating Fast Helpers for Map, Set, String GetElem, Object Literal, Iterators
+// Non-Object-Mutating Fast Helpers for WeakMap, String Prop Slot, Closures, Iterators
+// (Map & Set fast paths now live in `kodra_vm::jit_fastpaths`)
 // ============================================================================
-
-#[inline(always)]
-fn canonicalize_zero_key(v: Value) -> Value {
-    if v.bits() == (-0.0f64).to_bits() {
-        Value::from_int(0)
-    } else {
-        v
-    }
-}
-
-/// Fast inline key hash for `Map`/`Set` hot paths (avoids cold float/BigInt branches for
-/// the 99% string/int cases while preserving exact `SameValueZero` semantics).
-#[inline(always)]
-fn fast_map_key_hash(vm: &Vm, key_bits: u64) -> u64 {
-    let key = Value::from_bits(key_bits);
-    if let Some(sid) = key.as_str_id() {
-        let s = vm.heap.str_ref(sid);
-        if s.len() <= 32 {
-            return key_bits;
-        }
-        return map_key_hash(&vm.heap, key);
-    }
-    if key.is_int() {
-        let i = key.as_int_unchecked();
-        return if i == 0 { 0u64 } else { key_bits };
-    }
-    map_key_hash(&vm.heap, key)
-}
-
-/// Fast `Map.prototype.get(key)` without `active_frames`, `sync_jit_ptrs`, or JIT cache invalidation.
-/// Returns `Value::EMPTY.bits()` iff `map_bits` is not an `ObjKind::Map` (caller falls back to slow path).
-pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
-    let vm = unsafe { &*vm };
-    let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
-    if obj.kind != ObjKind::Map {
-        return Value::EMPTY.bits();
-    }
-    let kh = fast_map_key_hash(vm, key_bits);
-    let m = unsafe { vm.heap.maps.get_unchecked(obj.extra as usize) };
-    if let Some(&idx) = m.index.get(&kh) {
-        unsafe { m.entries.get_unchecked(idx).1.bits() }
-    } else {
-        Value::UNDEFINED.bits()
-    }
-}
-
-/// Fast `Map.prototype.has(key)` without `active_frames` or JIT cache invalidation.
-pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
-    let vm = unsafe { &*vm };
-    let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
-    if obj.kind != ObjKind::Map {
-        return Value::EMPTY.bits();
-    }
-    let kh = fast_map_key_hash(vm, key_bits);
-    let m = unsafe { vm.heap.maps.get_unchecked(obj.extra as usize) };
-    Value::from_bool(m.index.contains_key(&kh)).bits()
-}
-
-/// Fast `Map.prototype.set(key, val)` — mutates ONLY `vm.heap.maps[mid]` (never touches
-/// `objects`/`array_headers`/`overflow_headers`/`shapes`, so NO JIT cache invalidation needed!).
-pub extern "C" fn jit_map_set_fast(
-    vm: *mut Vm,
-    map_bits: u64,
-    key_bits: u64,
-    val_bits: u64,
-) -> u64 {
-    let vm = unsafe { &mut *vm };
-    let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
-    if obj.kind != ObjKind::Map {
-        return Value::EMPTY.bits();
-    }
-    let key = canonicalize_zero_key(Value::from_bits(key_bits));
-    let val = Value::from_bits(val_bits);
-    let kh = fast_map_key_hash(vm, key.bits());
-    let m = unsafe { vm.heap.maps.get_unchecked_mut(obj.extra as usize) };
-    match m.index.entry(kh) {
-        std::collections::hash_map::Entry::Occupied(e) => {
-            unsafe { m.entries.get_unchecked_mut(*e.get()).1 = val };
-        }
-        std::collections::hash_map::Entry::Vacant(e) => {
-            let idx = m.entries.len();
-            m.entries.push((key, val));
-            e.insert(idx);
-            m.live_count += 1;
-        }
-    }
-    map_bits
-}
-
-/// Fast `Set.prototype.has(val)` without `active_frames` or JIT cache invalidation.
-pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) -> u64 {
-    let vm = unsafe { &*vm };
-    let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind != ObjKind::Set {
-        return Value::EMPTY.bits();
-    }
-    let key = Value::from_bits(val_bits);
-    let kh = map_key_hash(&vm.heap, key);
-    Value::from_bool(vm.heap.sets[obj.extra as usize].index.contains_key(&kh)).bits()
-}
-
-/// Fast `Set.prototype.add(val)` — mutates ONLY `vm.heap.sets[sid]`.
-pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) -> u64 {
-    let vm = unsafe { &mut *vm };
-    let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind != ObjKind::Set {
-        return Value::EMPTY.bits();
-    }
-    let val = canonicalize_zero_key(Value::from_bits(val_bits));
-    let kh = map_key_hash(&vm.heap, val);
-    let s = &mut vm.heap.sets[obj.extra as usize];
-    if let std::collections::hash_map::Entry::Vacant(e) = s.index.entry(kh) {
-        let idx = s.items.len();
-        s.items.push(val);
-        e.insert(idx);
-        s.live_count += 1;
-    }
-    set_bits
-}
 
 /// Fast `WeakMap.prototype.get(key)` for object keys using the 1-entry inline MRU slot.
 /// Returns `Value::EMPTY.bits()` on non-WeakMap receiver or non-object key (caller falls back).
@@ -1284,4 +1362,339 @@ pub extern "C" fn jit_iter_close(vm: *mut Vm, iter_bits: u64, done_bits: u64, fl
             JIT_EXCEPTION_BITS
         }
     }
+}
+
+
+// ============================================================================
+// Multi-Op Peephole Fusion Plans (Chained `replaceAll` & Pure `filter.map.reduce`)
+// ============================================================================
+
+/// Guarded single-pass fusion for `s.replaceAll(c0, r0).replaceAll(c1, r1).replaceAll(c2, r2)`
+/// where `c0, c1, c2` are distinct single ASCII bytes and `r0/r1/r2` are disjoint literal strings.
+#[derive(Clone, Copy, Debug)]
+pub struct ChainedReplaceAll3Plan {
+    pub end_pc: usize, // inclusive: PC of the 3rd CallThis
+    pub recv_reg: u16,
+    pub dst_reg: u16,
+    pub packed_bytes: u32,
+    pub r0_ci: u32,
+    pub r1_ci: u32,
+    pub r2_ci: u32,
+}
+
+/// Scans `chunk` for 3-step disjoint literal `.replaceAll(c, r)` chains (e.g. `escapeHtml`).
+pub fn scan_chained_replace_all3(
+    vm: &Vm,
+    chunk: &Chunk,
+    prop_ics: &[PropIc],
+    leaders: &FxHashSet<usize>,
+) -> FxHashMap<usize, ChainedReplaceAll3Plan> {
+    let mut out = FxHashMap::default();
+    let code = &chunk.code;
+    if code.len() < 12 {
+        return out;
+    }
+    let Some(ra_atom) = vm.interner.lookup("replaceAll") else {
+        return out;
+    };
+    if resolve_fused_string_proto_builtin(vm, ra_atom, 2) != Some(KnownBuiltin::StrReplaceAll) {
+        return out;
+    }
+
+    let mut pc = 0usize;
+    while pc + 12 <= code.len() {
+        // Ensure no jump targets land inside the 12-op chain.
+        if (pc + 1..pc + 12).any(|k| leaders.contains(&k)) {
+            pc += 1;
+            continue;
+        }
+        let match_step = |base_pc: usize| -> Option<(u16, u16, u16, u16, u16, u8, u32, &str)> {
+            let i0 = code[base_pc];
+            let i1 = code[base_pc + 1];
+            let i2 = code[base_pc + 2];
+            let i3 = code[base_pc + 3];
+            if i0.op != Op::GetProp
+                || i1.op != Op::LoadConst
+                || i2.op != Op::LoadConst
+                || i3.op != Op::CallThis
+                || i3.flags != 2
+            {
+                return None;
+            }
+            if prop_ics[i0.b as usize].atom != ra_atom {
+                return None;
+            }
+            let fn_r = i0.dst;
+            let recv_r = i0.a;
+            if i3.a != fn_r || i3.b != recv_r {
+                return None;
+            }
+            if i1.dst != recv_r.checked_add(1)? || i2.dst != recv_r.checked_add(2)? {
+                return None;
+            }
+            let s_ci = i1.get_u32();
+            let r_ci = i2.get_u32();
+            let kodra_bytecode::Constant::Str(s_str) = chunk.consts.get(s_ci as usize)? else {
+                return None;
+            };
+            let kodra_bytecode::Constant::Str(r_str) = chunk.consts.get(r_ci as usize)? else {
+                return None;
+            };
+            let sb = s_str.as_bytes();
+            if sb.len() != 1 || sb[0] >= 0x80 || r_str.as_bytes().contains(&b'$') {
+                return None;
+            }
+            Some((fn_r, recv_r, i1.dst, i2.dst, i3.dst, sb[0], r_ci, &**r_str))
+        };
+
+        if let (
+            Some((fn0, recv0, a0, b0_r, dst0, ch0, r0_ci, r0_s)),
+            Some((fn1, recv1, a1, b1_r, dst1, ch1, r1_ci, r1_s)),
+            Some((fn2, recv2, a2, b2_r, dst2, ch2, r2_ci, _r2_s)),
+        ) = (match_step(pc), match_step(pc + 4), match_step(pc + 8))
+        {
+            let disjoint = recv1 == dst0
+                && recv2 == dst1
+                && ch0 != ch1
+                && ch0 != ch2
+                && ch1 != ch2
+                && !r0_s.as_bytes().contains(&ch1)
+                && !r0_s.as_bytes().contains(&ch2)
+                && !r1_s.as_bytes().contains(&ch2);
+            let end_pc = pc + 11;
+            let dead_ok = [fn0, a0, b0_r, dst0, fn1, a1, b1_r, dst1, fn2, a2, b2_r]
+                .iter()
+                .all(|&r| r == dst2 || pic::is_reg_dead_after(chunk, end_pc, r));
+            if disjoint && dead_ok {
+                let packed = (ch0 as u32) | ((ch1 as u32) << 8) | ((ch2 as u32) << 16);
+                out.insert(
+                    pc,
+                    ChainedReplaceAll3Plan {
+                        end_pc,
+                        recv_reg: recv0,
+                        dst_reg: dst2,
+                        packed_bytes: packed,
+                        r0_ci,
+                        r1_ci,
+                        r2_ci,
+                    },
+                );
+                pc += 12;
+                continue;
+            }
+        }
+        pc += 1;
+    }
+    out
+}
+
+/// Pure initializer expression for `FusedFilterMapReducePlan`.
+#[derive(Clone, Copy, Debug)]
+pub enum PureInitExpr {
+    Int(i32),
+    Float(f64),
+    Reg(u16),
+}
+
+/// Guarded single-pass fusion for `arr.filter(f).map(g).reduce(h, init)` when `f, g, h` are pure.
+#[derive(Clone, Copy, Debug)]
+pub struct FusedFilterMapReducePlan {
+    pub end_pc: usize, // inclusive: PC of `.reduce` CallThis
+    pub arr_reg: u16,
+    pub dst_reg: u16,
+    pub f_chunk: u32,
+    pub g_chunk: u32,
+    pub h_chunk: u32,
+    pub init_expr: PureInitExpr,
+}
+
+/// Scans `chunk` for pure `arr.filter(f).map(g).reduce(h, init)` chains.
+pub fn scan_fused_filter_map_reduce(
+    vm: &Vm,
+    chunk: &Chunk,
+    chunk_idx: usize,
+    prop_ics: &[PropIc],
+    leaders: &FxHashSet<usize>,
+) -> FxHashMap<usize, FusedFilterMapReducePlan> {
+    let mut out = FxHashMap::default();
+    let code = &chunk.code;
+    if code.len() < 10 {
+        return out;
+    }
+    let ap = vm.heap.array_proto;
+    if ap == u32::MAX {
+        return out;
+    }
+    let (Some(a_filter), Some(a_map), Some(a_reduce)) = (
+        vm.interner.lookup("filter"),
+        vm.interner.lookup("map"),
+        vm.interner.lookup("reduce"),
+    ) else {
+        return out;
+    };
+    if !vm.heap.accessors.is_empty()
+        && (vm.heap.accessors.contains_key(&(ap, a_filter))
+            || vm.heap.accessors.contains_key(&(ap, a_map))
+            || vm.heap.accessors.contains_key(&(ap, a_reduce)))
+    {
+        return out;
+    }
+    // Verify `Array.prototype.{filter, map, reduce}` are original built-in native functions.
+    let is_native_named = |atom: Atom| -> bool {
+        let Some(fv) = vm.heap.get_own_prop(ap, atom) else {
+            return false;
+        };
+        let Some(oid) = fv.as_obj_id() else {
+            return false;
+        };
+        let Some(obj) = vm.heap.objects.get(oid as usize) else {
+            return false;
+        };
+        obj.kind == ObjKind::NativeFn
+            && vm
+                .heap
+                .native_fns
+                .get(obj.extra as usize)
+                .is_some_and(|nf| nf.name == atom)
+    };
+    if !is_native_named(a_filter) || !is_native_named(a_map) || !is_native_named(a_reduce) {
+        return out;
+    }
+    // Verify `Array.prototype.constructor === Array` and `Array[Symbol.species]` is unmodified
+    // (both `array_proto` and `Array` carry `FLAG_IS_PROTO`, so any later mutation bumps `proto_epoch`).
+    let Some(array_ctor) = vm.get_global(atoms::ARRAY) else {
+        return out;
+    };
+    if vm.heap.get_own_prop(ap, atoms::CONSTRUCTOR) != Some(array_ctor)
+        || vm.heap.accessors.contains_key(&(ap, atoms::CONSTRUCTOR))
+    {
+        return out;
+    }
+    let Some(ctor_oid) = array_ctor.as_obj_id() else {
+        return out;
+    };
+    // Verify `Array` ctor has no JS-closure accessor overriding `Symbol.species`
+    if vm.heap.accessors.iter().any(|(&(oid, _), acc)| {
+        oid == ctor_oid
+            && acc.getter.and_then(Value::as_obj_id).is_some_and(|gid| {
+                vm.heap
+                    .objects
+                    .get(gid as usize)
+                    .is_some_and(|o| o.kind != ObjKind::NativeFn)
+            })
+    }) {
+        return out;
+    }
+
+    let mut pc = 0usize;
+    while pc + 10 <= code.len() {
+        if (pc + 1..pc + 10).any(|k| leaders.contains(&k)) {
+            pc += 1;
+            continue;
+        }
+        let i0 = code[pc];
+        let i1 = code[pc + 1];
+        let i2 = code[pc + 2];
+        let i3 = code[pc + 3];
+        let i4 = code[pc + 4];
+        let i5 = code[pc + 5];
+        let i6 = code[pc + 6];
+        let i7 = code[pc + 7];
+        let i8 = code[pc + 8];
+        let i9 = code[pc + 9];
+
+        let shape_ok = i0.op == Op::GetProp
+            && prop_ics[i0.b as usize].atom == a_filter
+            && i1.op == Op::CreateClosure
+            && i2.op == Op::CallThis
+            && i2.flags == 1
+            && i2.a == i0.dst
+            && i2.b == i0.a
+            && i1.dst == i2.b.wrapping_add(1)
+            && i3.op == Op::GetProp
+            && prop_ics[i3.b as usize].atom == a_map
+            && i3.a == i2.dst
+            && i4.op == Op::CreateClosure
+            && i5.op == Op::CallThis
+            && i5.flags == 1
+            && i5.a == i3.dst
+            && i5.b == i3.a
+            && i4.dst == i5.b.wrapping_add(1)
+            && i6.op == Op::GetProp
+            && prop_ics[i6.b as usize].atom == a_reduce
+            && i6.a == i5.dst
+            && i7.op == Op::CreateClosure
+            && i9.op == Op::CallThis
+            && i9.flags == 2
+            && i9.a == i6.dst
+            && i9.b == i6.a
+            && i7.dst == i9.b.wrapping_add(1)
+            && i8.dst == i9.b.wrapping_add(2);
+
+        if !shape_ok {
+            pc += 1;
+            continue;
+        }
+        let init_expr = match i8.op {
+            Op::LoadInt => Some(PureInitExpr::Int(i8.get_i32())),
+            Op::LoadConst => match chunk.consts.get(i8.get_u32() as usize) {
+                Some(kodra_bytecode::Constant::Float(f)) => Some(PureInitExpr::Float(*f)),
+                _ => None,
+            },
+            Op::Move => Some(PureInitExpr::Reg(i8.a)),
+            _ => None,
+        };
+        let Some(init_expr) = init_expr else {
+            pc += 1;
+            continue;
+        };
+
+        let f_chunk = i1.get_u32();
+        let g_chunk = i4.get_u32();
+        let h_chunk = i7.get_u32();
+        let (Some(fc), Some(gc), Some(hc)) = (
+            vm.program.chunks.get(f_chunk as usize),
+            vm.program.chunks.get(g_chunk as usize),
+            vm.program.chunks.get(h_chunk as usize),
+        ) else {
+            pc += 1;
+            continue;
+        };
+        // Callbacks must not inspect post-filter index or intermediate array!
+        if fc.param_count > 1 || gc.param_count > 1 || hc.param_count > 2 {
+            pc += 1;
+            continue;
+        }
+        let stack = [chunk_idx];
+        let pure_ok =
+            crate::closure_inline::analyze_inlined_closure(vm, f_chunk as usize, 1, 0, &stack)
+                .is_some()
+                && crate::closure_inline::analyze_inlined_closure(vm, g_chunk as usize, 1, 0, &stack)
+                    .is_some()
+                && crate::closure_inline::analyze_inlined_closure(vm, h_chunk as usize, 2, 0, &stack)
+                    .is_some();
+        let end_pc = pc + 9;
+        let dst_reg = i9.dst;
+        let dead_ok = [i0.dst, i1.dst, i2.dst, i3.dst, i4.dst, i5.dst, i6.dst, i7.dst, i8.dst]
+            .iter()
+            .all(|&r| r == dst_reg || pic::is_reg_dead_after(chunk, end_pc, r));
+        if pure_ok && dead_ok {
+            out.insert(
+                pc,
+                FusedFilterMapReducePlan {
+                    end_pc,
+                    arr_reg: i0.a,
+                    dst_reg,
+                    f_chunk,
+                    g_chunk,
+                    h_chunk,
+                    init_expr,
+                },
+            );
+            pc += 10;
+            continue;
+        }
+        pc += 1;
+    }
+    out
 }
