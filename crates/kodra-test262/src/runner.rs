@@ -233,6 +233,8 @@ fn install_test262_host_globals(vm: &mut Vm, is_async: bool) {
     vm.set_global(print_atom, print_fn);
     vm.heap.set_own_prop(vm.global_obj, print_atom, print_fn);
 
+    kodra_vm::proxy_reflect::install_test262_host_object(vm);
+
     if is_async {
         let done_atom = vm.interner.intern("$DONE");
         let done_fn = Value::from_obj_id(vm.heap.alloc_native_fn(done_atom, native_done));
@@ -420,9 +422,11 @@ pub fn execute_single_test(
     };
 
     LAST_PANIC_LOC.with(|cell| *cell.borrow_mut() = None);
+    kodra_vm::proxy_reflect::clear_realm_registry();
     let res = panic::catch_unwind(AssertUnwindSafe(|| {
         execute_inner(&full_path, &test_src, &fm, harness_cache, use_jit)
     }));
+    kodra_vm::proxy_reflect::clear_realm_registry();
     match res {
         Ok(outcome) => outcome,
         Err(payload) => Outcome::Panicked(extract_panic_message(payload)),
