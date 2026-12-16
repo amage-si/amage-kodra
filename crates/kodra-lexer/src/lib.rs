@@ -2469,7 +2469,8 @@ impl<'a> RegExpValidator<'a> {
         let mut may_contain_strings = false;
         let mut set_op: Option<u8> = None; // b'&' or b'-'
         let mut expect_operand = false;
-        let mut has_any = false;
+        let mut operand_count: usize = 0;
+        let mut saw_range = false;
         let mut prev_char: Option<u32> = None;
 
         while self.pos < self.bytes.len() {
@@ -2480,16 +2481,24 @@ impl<'a> RegExpValidator<'a> {
                 }
                 self.pos += 1;
                 if negated && may_contain_strings {
-                    return Err(self.err("Negated character class cannot contain properties of strings"));
+                    return Err(
+                        self.err("Negated character class cannot contain properties of strings")
+                    );
                 }
                 return Ok(if negated { false } else { may_contain_strings });
             }
-            // Check set operators `&&` and `--`
+            // Check set operators `&&` (lookahead != '&') and `--`
             if (b == b'&' && self.bytes.get(self.pos + 1) == Some(&b'&'))
                 || (b == b'-' && self.bytes.get(self.pos + 1) == Some(&b'-'))
             {
-                if !has_any || expect_operand {
+                if operand_count == 0
+                    || expect_operand
+                    || (set_op.is_none() && (operand_count > 1 || saw_range))
+                {
                     return Err(self.err("Invalid set operator position in 'v' class"));
+                }
+                if b == b'&' && self.bytes.get(self.pos + 2) == Some(&b'&') {
+                    return Err(self.err("Reserved '&&&' in 'v' class"));
                 }
                 if let Some(prev_op) = set_op {
                     if prev_op != b {
@@ -2505,6 +2514,11 @@ impl<'a> RegExpValidator<'a> {
             }
             // Check range `-`
             if b == b'-' && !expect_operand {
+                if set_op.is_some() {
+                    return Err(
+                        self.err("Cannot use character range with set operator in 'v' class")
+                    );
+                }
                 if let Some(lhs_cp) = prev_char {
                     self.pos += 1;
                     let (rhs_opt, _) = self.read_v_class_operand()?;
@@ -2514,6 +2528,7 @@ impl<'a> RegExpValidator<'a> {
                     if lhs_cp > rhs_cp {
                         return Err(self.err("Range out of order in 'v' character class"));
                     }
+                    saw_range = true;
                     prev_char = None;
                     continue;
                 } else {
@@ -2529,11 +2544,27 @@ impl<'a> RegExpValidator<'a> {
             {
                 return Err(self.err("Reserved double punctuator in 'v' character class"));
             }
-            let (single_cp, elem_strings) = self.read_v_class_operand()?;
-            if elem_strings && set_op != Some(b'-') {
-                may_contain_strings = true;
+            if set_op.is_some() && !expect_operand {
+                return Err(self.err("Expected set operator in 'v' character class"));
             }
-            has_any = true;
+            let (single_cp, elem_strings) = self.read_v_class_operand()?;
+            match set_op {
+                None => {
+                    if operand_count == 0 {
+                        may_contain_strings = elem_strings;
+                    } else {
+                        may_contain_strings |= elem_strings;
+                    }
+                }
+                Some(b'&') => {
+                    may_contain_strings &= elem_strings;
+                }
+                Some(b'-') => {
+                    // Subtraction A -- B -- C preserves only A's may_contain_strings
+                }
+                _ => unreachable!(),
+            }
+            operand_count += 1;
             expect_operand = false;
             prev_char = single_cp;
         }
@@ -2672,6 +2703,12 @@ impl<'a> RegExpValidator<'a> {
                 }
                 b'(' | b')' | b'[' | b']' | b'{' | b'/' | b'-' => {
                     return Err(self.err("Unescaped syntax character in \\q{...}"));
+                }
+                b'&' | b'!' | b'#' | b'$' | b'%' | b'*' | b'+' | b',' | b'.' | b':' | b';'
+                | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'`' | b'~'
+                    if self.bytes.get(self.pos + 1) == Some(&b) =>
+                {
+                    return Err(self.err("Reserved double punctuator in \\q{...}"));
                 }
                 b'\\' => {
                     let (cp, _) = self.read_v_class_operand()?;
