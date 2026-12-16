@@ -2093,6 +2093,7 @@ pub fn install_builtins(vm: &mut Vm) {
     crate::proxy_reflect::install_proxy_reflect_weak_builtins(vm);
     crate::web_apis::install_web_apis(vm);
     crate::web_streams::install_web_streams_and_fetch(vm);
+    crate::intl::install_intl(vm);
 }
 
 pub(crate) fn make_resolved_promise(vm: &mut Vm, value: Value) -> Value {

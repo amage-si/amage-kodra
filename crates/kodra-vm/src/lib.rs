@@ -3,6 +3,8 @@ pub mod builtins;
 pub mod diag;
 pub mod gc;
 pub mod heap;
+pub mod intl;
+pub mod jit_fastpaths;
 pub mod json;
 pub mod modules;
 pub mod proxy_reflect;
