@@ -5517,28 +5517,44 @@ fn install_intl_ctor(
     ctor
 }
 
+pub(crate) fn try_materialize_lazy_proto(vm: &mut Vm, oid: u32) -> Option<u32> {
+    if oid == get_global_oid(vm, G_LOCALE_CTOR) {
+        Some(ensure_locale_proto(vm))
+    } else if oid == get_global_oid(vm, G_NF_CTOR) {
+        Some(ensure_nf_proto(vm))
+    } else if oid == get_global_oid(vm, G_DTF_CTOR) {
+        Some(ensure_dtf_proto(vm))
+    } else if oid == get_global_oid(vm, G_COLL_CTOR) {
+        Some(ensure_coll_proto(vm))
+    } else if oid == get_global_oid(vm, G_PR_CTOR) {
+        Some(ensure_pr_proto(vm))
+    } else if oid == get_global_oid(vm, G_RTF_CTOR) {
+        Some(ensure_rtf_proto(vm))
+    } else if oid == get_global_oid(vm, G_LF_CTOR) {
+        Some(ensure_lf_proto(vm))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn materialize_all_protos(vm: &mut Vm) {
+    let _ = ensure_locale_proto(vm);
+    let _ = ensure_nf_proto(vm);
+    let _ = ensure_dtf_proto(vm);
+    let _ = ensure_coll_proto(vm);
+    let _ = ensure_pr_proto(vm);
+    let _ = ensure_rtf_proto(vm);
+    let _ = ensure_lf_proto(vm);
+}
+
 fn intl_lazy_proto_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let Some(oid) = this.as_obj_id() else {
         return Ok(Value::UNDEFINED);
     };
-    let proto = if oid == get_global_oid(vm, G_LOCALE_CTOR) {
-        ensure_locale_proto(vm)
-    } else if oid == get_global_oid(vm, G_NF_CTOR) {
-        ensure_nf_proto(vm)
-    } else if oid == get_global_oid(vm, G_DTF_CTOR) {
-        ensure_dtf_proto(vm)
-    } else if oid == get_global_oid(vm, G_COLL_CTOR) {
-        ensure_coll_proto(vm)
-    } else if oid == get_global_oid(vm, G_PR_CTOR) {
-        ensure_pr_proto(vm)
-    } else if oid == get_global_oid(vm, G_RTF_CTOR) {
-        ensure_rtf_proto(vm)
-    } else if oid == get_global_oid(vm, G_LF_CTOR) {
-        ensure_lf_proto(vm)
-    } else {
-        return Ok(Value::UNDEFINED);
-    };
-    Ok(Value::from_obj_id(proto))
+    match try_materialize_lazy_proto(vm, oid) {
+        Some(proto) => Ok(Value::from_obj_id(proto)),
+        None => Ok(Value::UNDEFINED),
+    }
 }
 
 fn intl_supported_locales_of(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -5642,6 +5658,9 @@ fn alloc_locale_obj(vm: &mut Vm, parsed: &ParsedLocale) -> Value {
 }
 
 fn intl_locale_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(vm.throw_type_error("Constructor Intl.Locale requires 'new'"));
+    }
     let tag_val = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !tag_val.is_str() && !tag_val.is_obj() {
         return Err(vm.throw_type_error("First argument to Intl.Locale must be a string or object"));
@@ -5751,7 +5770,12 @@ fn intl_locale_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
     // Re-canonicalize cleanly
     let re = parse_bcp47(&parsed.canonical_tag())
         .map_err(|m| vm.throw_range_error(m))?;
-    Ok(alloc_locale_obj(vm, &re))
+    let default_proto = ensure_locale_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    set_instance_data(vm, oid, BRAND_LOCALE, re.canonical_tag());
+    Ok(Value::from_obj_id(oid))
 }
 
 fn require_locale(vm: &mut Vm, this: Value) -> Result<ParsedLocale, Value> {
@@ -6358,7 +6382,8 @@ fn intl_nf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
     let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let cfg = parse_nf_config(vm, locales_arg, options_arg)?;
-    let proto = ensure_nf_proto(vm);
+    let default_proto = ensure_nf_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_NF, cfg.encode());
@@ -6778,7 +6803,8 @@ fn intl_dtf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
     let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let cfg = parse_dtf_config(vm, locales_arg, options_arg, "ctor")?;
-    let proto = ensure_dtf_proto(vm);
+    let default_proto = ensure_dtf_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_DTF, cfg.encode());
@@ -7013,7 +7039,8 @@ fn intl_coll_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         case_first,
     };
 
-    let proto = ensure_coll_proto(vm);
+    let default_proto = ensure_coll_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_COLL, cfg.encode());
@@ -7075,6 +7102,9 @@ fn ensure_pr_proto(vm: &mut Vm) -> u32 {
 }
 
 fn intl_pr_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(vm.throw_type_error("Constructor Intl.PluralRules requires 'new'"));
+    }
     let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let requested = canonicalize_locale_list(vm, locales_arg)?;
@@ -7168,7 +7198,8 @@ fn intl_pr_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
         compact_display,
     };
 
-    let proto = ensure_pr_proto(vm);
+    let default_proto = ensure_pr_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_PR, cfg.encode());
@@ -7266,6 +7297,9 @@ fn ensure_rtf_proto(vm: &mut Vm) -> u32 {
 }
 
 fn intl_rtf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(vm.throw_type_error("Constructor Intl.RelativeTimeFormat requires 'new'"));
+    }
     let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let requested = canonicalize_locale_list(vm, locales_arg)?;
@@ -7312,7 +7346,8 @@ fn intl_rtf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
         numeric,
     };
 
-    let proto = ensure_rtf_proto(vm);
+    let default_proto = ensure_rtf_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_RTF, cfg.encode());
@@ -7387,6 +7422,9 @@ fn ensure_lf_proto(vm: &mut Vm) -> u32 {
 }
 
 fn intl_lf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(vm.throw_type_error("Constructor Intl.ListFormat requires 'new'"));
+    }
     let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let requested = canonicalize_locale_list(vm, locales_arg)?;
@@ -7406,7 +7444,8 @@ fn intl_lf_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
         style,
     };
 
-    let proto = ensure_lf_proto(vm);
+    let default_proto = ensure_lf_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_instance_data(vm, oid, BRAND_LF, cfg.encode());

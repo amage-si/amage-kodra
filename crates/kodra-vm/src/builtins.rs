@@ -57,6 +57,7 @@ const STORE_RAW_JSON: &str = "\x01store:raw_json";
 const STORE_SYM_REG: &str = "\x01store:sym_reg";
 const STORE_SYM_REV: &str = "\x01store:sym_rev";
 const STORE_KEY_ORDER: &str = "\x01store:key_order";
+const STORE_PROM_HANDLED: &str = "\x01store:prom_handled";
 
 fn get_or_init_internal_map(vm: &mut Vm, store_name: &str) -> usize {
     let atom = vm.interner.intern(store_name);
@@ -1529,8 +1530,9 @@ pub fn install_builtins(vm: &mut Vm) {
     let _map_iter_proto = make_sub_iter_proto(vm, "Map Iterator", "\x01map_iter_proto");
     let _set_iter_proto = make_sub_iter_proto(vm, "Set Iterator", "\x01set_iter_proto");
     let _str_iter_proto = make_sub_iter_proto(vm, "String Iterator", "\x01str_iter_proto");
-    let _regexp_str_iter_proto =
+    let regexp_str_iter_proto =
         make_sub_iter_proto(vm, "RegExp String Iterator", "\x01regexp_str_iter_proto");
+    def_fn_len(vm, regexp_str_iter_proto, atoms::NEXT, 0, regexp_string_iterator_next);
 
     let global_obj = vm.heap.alloc_plain_obj();
     vm.global_obj = global_obj;
@@ -2195,6 +2197,7 @@ pub fn install_builtins(vm: &mut Vm) {
     vm.heap.set_own_prop(regexp_proto, atoms::CONSTRUCTOR, Value::from_obj_id(regexp_ctor));
     set_prop_attrs(vm, regexp_proto, atoms::CONSTRUCTOR, true, false, true);
     def_accessor_atom(vm, regexp_ctor, k_sym_species, "[Symbol.species]", Some(species_this_getter), None);
+    def_fn_named_len(vm, regexp_ctor, "escape", 1, regexp_escape_fn);
     vm.set_global(atoms::REGEXP, Value::from_obj_id(regexp_ctor));
     vm.heap.set_own_prop(global_obj, atoms::REGEXP, Value::from_obj_id(regexp_ctor));
     set_prop_attrs(vm, global_obj, atoms::REGEXP, true, false, true);
@@ -3874,6 +3877,16 @@ fn define_property_parsed(
     if is_arr && atom == atoms::LENGTH {
         return array_set_length_spec(vm, oid, obj.extra as usize, flags, desc);
     }
+    // Materialize virtual `RegExp.lastIndex` own property on first `Object.defineProperty`
+    if obj.kind == ObjKind::RegExp
+        && atom == atoms::LAST_INDEX
+        && vm.heap.get_own_prop(oid, atom).is_none()
+    {
+        let li = Value::from_number(vm.heap.regexps[obj.extra as usize].last_index as f64);
+        vm.heap.set_own_prop(oid, atom, li);
+        let cur_w = get_prop_attrs(vm, oid, atom).map_or((flags & FLAG_FROZEN) == 0, |(w, _, _)| w);
+        set_prop_attrs(vm, oid, atom, cur_w, false, false);
+    }
 
     let ks = vm.interner.resolve(atom).to_owned();
     let arr_idx = if is_arr {
@@ -4237,6 +4250,9 @@ pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom:
     let Some(oid) = target.as_obj_id() else {
         return Value::UNDEFINED;
     };
+    if atom == atoms::PROTOTYPE && vm.heap.accessors.contains_key(&(oid, atoms::PROTOTYPE)) {
+        let _ = crate::intl::try_materialize_lazy_proto(vm, oid);
+    }
     let obj = vm.heap.objects[oid as usize];
     let frozen = (obj.flags & FLAG_FROZEN) != 0;
     let sealed = (obj.flags & FLAG_SEALED) != 0;
@@ -4270,8 +4286,11 @@ pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom:
         }
         ObjKind::RegExp => {
             if atom == atoms::LAST_INDEX {
-                let li = vm.heap.regexps[obj.extra as usize].last_index;
-                return build_data_descriptor(vm, Value::from_number(li as f64), !frozen, false, false);
+                let val = vm.heap.get_own_prop(oid, atom).unwrap_or_else(|| {
+                    Value::from_number(vm.heap.regexps[obj.extra as usize].last_index as f64)
+                });
+                let w = custom_attrs.map_or(!frozen, |(w, _, _)| w && !frozen);
+                return build_data_descriptor(vm, val, w, false, false);
             }
         }
         ObjKind::Closure => {
@@ -12696,7 +12715,7 @@ fn str_match_inner(
         }
         let s = require_str_this(vm, this)?;
         let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-        let rx = regexp_ctor_fn(vm, Value::UNDEFINED, &[rx_arg, Value::UNDEFINED])?;
+        let rx = regexp_create_internal(vm, rx_arg, Value::UNDEFINED)?;
         let matcher = get_sym_prop_val(vm, rx, SYM_MATCH)?;
         if !is_callable(vm, matcher) {
             return Err(throw_error_kind(vm, "TypeError", "Symbol.match is not a function"));
@@ -12821,7 +12840,7 @@ fn str_match_all_inner(
         let s = require_str_this(vm, this)?;
         let s_val = Value::from_str_id(vm.heap.alloc_string(s));
         let g_val = Value::from_str_id(vm.heap.alloc_str("g"));
-        let rx = regexp_ctor_fn(vm, Value::UNDEFINED, &[rx_arg, g_val])?;
+        let rx = regexp_create_internal(vm, rx_arg, g_val)?;
         let matcher = get_sym_prop_val(vm, rx, SYM_MATCH_ALL)?;
         if !is_callable(vm, matcher) {
             return Err(throw_error_kind(vm, "TypeError", "Symbol.matchAll is not a function"));
@@ -12909,7 +12928,7 @@ fn str_search_inner(
         }
         let s = require_str_this(vm, this)?;
         let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-        let rx = regexp_ctor_fn(vm, Value::UNDEFINED, &[rx_arg, Value::UNDEFINED])?;
+        let rx = regexp_create_internal(vm, rx_arg, Value::UNDEFINED)?;
         let searcher = get_sym_prop_val(vm, rx, SYM_SEARCH)?;
         if !is_callable(vm, searcher) {
             return Err(throw_error_kind(vm, "TypeError", "Symbol.search is not a function"));
@@ -18759,6 +18778,11 @@ fn promise_then_fast_cb(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
     Ok(Value::UNDEFINED)
 }
 
+/// Returns `true` if a Promise object `oid` has had a `.then`/`.catch` handler attached.
+pub fn is_promise_handled(vm: &Vm, oid: u32) -> bool {
+    internal_map_get_u32(vm, STORE_PROM_HANDLED, oid).is_some()
+}
+
 fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Promise.prototype.then called on non-Promise"));
@@ -18772,6 +18796,9 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let on_rej_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let on_ful_cb = if is_callable(vm, on_ful_arg) { on_ful_arg } else { Value::UNDEFINED };
     let on_rej_cb = if is_callable(vm, on_rej_arg) { on_rej_arg } else { Value::UNDEFINED };
+    if !on_rej_cb.is_undefined() || vm.heap.promises[pid].state == PromiseState::Rejected {
+        internal_map_set_u32(vm, STORE_PROM_HANDLED, oid, Value::TRUE);
+    }
 
     // Fast path: standard unmodified Promise without subclass species override.
     let default_ctor = vm.get_global(atoms::PROMISE).unwrap_or(Value::UNDEFINED);
@@ -19206,9 +19233,11 @@ const REGEXP_SYM_BIT_REPLACE: u8 = 1 << 0;
 const REGEXP_SYM_BIT_MATCH: u8 = 1 << 1;
 const REGEXP_SYM_BIT_SEARCH: u8 = 1 << 2;
 const REGEXP_SYM_BIT_SPLIT: u8 = 1 << 3;
+const REGEXP_SYM_BIT_EXEC_CLEAN: u8 = 1 << 4;
 
 thread_local! {
-    /// Cached validity bitmask for intact built-in `RegExp.prototype[Symbol.{replace,match,search,split}]`,
+    /// Cached validity bitmask for intact built-in `RegExp.prototype[Symbol.{replace,match,search,split}]`
+    /// and unmodified `exec`/`flags`/`lastIndex`/`constructor`/`[Symbol.species]`,
     /// keyed by `(vm_ptr, proto_epoch, regexp_proto)` (invalidated automatically on any prototype mutation).
     static REGEXP_SYM_CACHE: std::cell::Cell<(usize, u64, u32, u8)> =
         const { std::cell::Cell::new((0, u64::MAX, INVALID_OBJ, 0)) };
@@ -19219,7 +19248,7 @@ fn is_default_regexp_sym(vm: &mut Vm, oid: u32, bit: u8) -> bool {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind != ObjKind::RegExp
         || obj.shape != vm.heap.regexp_root_shape
-        || (obj.flags & FLAG_HAS_OWN_META) != 0
+        || (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) != 0
     {
         return false;
     }
@@ -19245,6 +19274,13 @@ fn is_default_regexp_sym_slow(
     if rproto == INVALID_OBJ || !vm.heap.is_proto(rproto) {
         return false;
     }
+    let is_native_fn_val = |vm: &Vm, v: Value, expected: NativeFnPtr| -> bool {
+        v.as_obj_id().is_some_and(|foid| {
+            let fobj = vm.heap.objects[foid as usize];
+            fobj.kind == ObjKind::NativeFn
+                && std::ptr::fn_addr_eq(vm.heap.native_fns[fobj.extra as usize].func, expected)
+        })
+    };
     let check_fn = |vm: &mut Vm, sym_id: u32, expected: NativeFnPtr| -> bool {
         let k = sym_key_atom(vm, sym_id);
         if vm.heap.accessors.contains_key(&(rproto, k)) {
@@ -19252,12 +19288,15 @@ fn is_default_regexp_sym_slow(
         }
         vm.heap
             .get_own_prop(rproto, k)
-            .and_then(Value::as_obj_id)
-            .is_some_and(|foid| {
-                let fobj = vm.heap.objects[foid as usize];
-                fobj.kind == ObjKind::NativeFn
-                    && std::ptr::fn_addr_eq(vm.heap.native_fns[fobj.extra as usize].func, expected)
-            })
+            .is_some_and(|v| is_native_fn_val(vm, v, expected))
+    };
+    let check_getter = |vm: &mut Vm, name: &str, expected: NativeFnPtr| -> bool {
+        let k = vm.interner.intern(name);
+        vm.heap
+            .accessors
+            .get(&(rproto, k))
+            .and_then(|a| a.getter)
+            .is_some_and(|v| is_native_fn_val(vm, v, expected))
     };
     let mut mask = 0u8;
     if check_fn(vm, SYM_REPLACE, regexp_sym_replace as NativeFnPtr) {
@@ -19271,6 +19310,49 @@ fn is_default_regexp_sym_slow(
     }
     if check_fn(vm, SYM_SPLIT, regexp_sym_split as NativeFnPtr) {
         mask |= REGEXP_SYM_BIT_SPLIT;
+    }
+    let exec_atom = vm.interner.intern("exec");
+    let exec_ok = !vm.heap.accessors.contains_key(&(rproto, exec_atom))
+        && vm
+            .heap
+            .get_own_prop(rproto, exec_atom)
+            .is_some_and(|v| is_native_fn_val(vm, v, regexp_exec as NativeFnPtr));
+    let li_ok = vm
+        .heap
+        .accessors
+        .get(&(rproto, atoms::LAST_INDEX))
+        .is_some_and(|a| {
+            a.getter
+                .is_some_and(|g| is_native_fn_val(vm, g, regexp_last_index_getter as NativeFnPtr))
+                && a.setter
+                    .is_some_and(|s| is_native_fn_val(vm, s, regexp_last_index_setter as NativeFnPtr))
+        });
+    let ctor_ok = !vm.heap.accessors.contains_key(&(rproto, atoms::CONSTRUCTOR))
+        && vm.heap.get_own_prop(rproto, atoms::CONSTRUCTOR).is_some_and(|c| {
+            vm.get_global(atoms::REGEXP).is_some_and(|rc| c.bits() == rc.bits())
+                && c.as_obj_id().is_some_and(|coid| {
+                    let k_sp = sym_key_atom(vm, SYM_SPECIES);
+                    vm.heap
+                        .accessors
+                        .get(&(coid, k_sp))
+                        .and_then(|a| a.getter)
+                        .is_some_and(|g| is_native_fn_val(vm, g, species_this_getter as NativeFnPtr))
+                })
+        });
+    if exec_ok
+        && li_ok
+        && ctor_ok
+        && check_getter(vm, "flags", regexp_flags_getter as NativeFnPtr)
+        && check_getter(vm, "global", regexp_global_getter as NativeFnPtr)
+        && check_getter(vm, "ignoreCase", regexp_ignore_case_getter as NativeFnPtr)
+        && check_getter(vm, "multiline", regexp_multiline_getter as NativeFnPtr)
+        && check_getter(vm, "dotAll", regexp_dot_all_getter as NativeFnPtr)
+        && check_getter(vm, "unicode", regexp_unicode_getter as NativeFnPtr)
+        && check_getter(vm, "unicodeSets", regexp_unicode_sets_getter as NativeFnPtr)
+        && check_getter(vm, "sticky", regexp_sticky_getter as NativeFnPtr)
+        && check_getter(vm, "hasIndices", regexp_has_indices_getter as NativeFnPtr)
+    {
+        mask |= REGEXP_SYM_BIT_EXEC_CLEAN;
     }
     REGEXP_SYM_CACHE.with(|c| c.set((vm_ptr, epoch, rproto, mask)));
     (mask & bit) != 0
@@ -19805,40 +19887,111 @@ fn alloc_str_slice_from_sid(
     })
 }
 
+fn same_value_es(vm: &Vm, a: Value, b: Value) -> bool {
+    if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+        if fa.is_nan() && fb.is_nan() {
+            return true;
+        }
+        return fa == fb && fa.is_sign_positive() == fb.is_sign_positive();
+    }
+    vm.strict_eq(a, b)
+}
+
+/// ES2025 `RegExp.escape(S)` (§22.2.5.1).
+fn regexp_escape_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(sid) = s_val.as_str_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.escape requires a string argument",
+        ));
+    };
+    let escaped = regexp_engine::escape_regexp_string(vm.heap.str_ref(sid));
+    Ok(Value::from_str_id(vm.heap.alloc_string(escaped)))
+}
+
+/// Internal `RegExpCreate(P, F)` (§22.2.3.4) used by `String.prototype.{match,matchAll,search}`.
+fn regexp_create_internal(vm: &mut Vm, pattern: Value, flags: Value) -> Result<Value, Value> {
+    let p = if pattern.is_undefined() {
+        String::new()
+    } else {
+        to_string_checked(vm, pattern)?
+    };
+    let f = if flags.is_undefined() {
+        String::new()
+    } else {
+        to_string_checked(vm, flags)?
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&p, &f)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let canonical_flags = compiled.flags.canonical();
+    let rid = vm.heap.regexps.len() as u32;
+    vm.heap.regexps.push(crate::heap::RegExpData {
+        pattern: p.into_boxed_str(),
+        flags: canonical_flags.into_boxed_str(),
+        last_index: 0,
+    });
+    Ok(Value::from_obj_id(vm.heap.alloc_obj(
+        vm.heap.regexp_root_shape,
+        ObjKind::RegExp,
+        rid,
+    )))
+}
+
 fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let first = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let (pat, flags_raw) = if let Some(oid) = first.as_obj_id() {
+    let pattern = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let flags = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let pattern_is_regexp = is_regexp_es(vm, pattern)?;
+    let new_target = vm.current_new_target;
+    if new_target.is_undefined() {
+        let active_ctor = vm.get_global(atoms::REGEXP).unwrap_or(Value::UNDEFINED);
+        if pattern_is_regexp && flags.is_undefined() {
+            if let Some(p_oid) = pattern.as_obj_id() {
+                let p_ctor = get_prop_atom_checked(vm, p_oid, atoms::CONSTRUCTOR)?;
+                if same_value_es(vm, active_ctor, p_ctor) {
+                    return Ok(pattern);
+                }
+            }
+        }
+    }
+    let (p_val, f_val) = if let Some(oid) = pattern.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
         if obj.kind == ObjKind::RegExp {
-            let p = vm.heap.regexps[obj.extra as usize].pattern.to_string();
-            let f = if second.is_undefined() {
-                vm.heap.regexps[obj.extra as usize].flags.to_string()
+            let ex = obj.extra as usize;
+            let p_str = vm.heap.regexps[ex].pattern.to_string();
+            let pv = Value::from_str_id(vm.heap.alloc_string(p_str));
+            let fv = if flags.is_undefined() {
+                let f_str = vm.heap.regexps[ex].flags.to_string();
+                Value::from_str_id(vm.heap.alloc_string(f_str))
             } else {
-                to_string_checked(vm, second)?
+                flags
             };
-            (p, f)
+            (pv, fv)
+        } else if pattern_is_regexp {
+            let pv = get_prop_atom_checked(vm, oid, atoms::SOURCE)?;
+            let fv = if flags.is_undefined() {
+                get_prop_atom_checked(vm, oid, atoms::FLAGS)?
+            } else {
+                flags
+            };
+            (pv, fv)
         } else {
-            let p = to_string_checked(vm, first)?;
-            let f = if second.is_undefined() {
-                String::new()
-            } else {
-                to_string_checked(vm, second)?
-            };
-            (p, f)
+            (pattern, flags)
         }
     } else {
-        let p = if first.is_undefined() {
-            String::new()
-        } else {
-            to_string_checked(vm, first)?
-        };
-        let f = if second.is_undefined() {
-            String::new()
-        } else {
-            to_string_checked(vm, second)?
-        };
-        (p, f)
+        (pattern, flags)
+    };
+    let proto = proto_from_new_target(vm, vm.heap.regexp_proto)?;
+    let pat = if p_val.is_undefined() {
+        String::new()
+    } else {
+        to_string_checked(vm, p_val)?
+    };
+    let flags_raw = if f_val.is_undefined() {
+        String::new()
+    } else {
+        to_string_checked(vm, f_val)?
     };
     let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
@@ -19849,8 +20002,13 @@ fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         flags: canonical_flags.into_boxed_str(),
         last_index: 0,
     });
+    let shape = if proto == vm.heap.regexp_proto {
+        vm.heap.regexp_root_shape
+    } else {
+        vm.heap.shapes.root_for_proto(proto)
+    };
     Ok(Value::from_obj_id(vm.heap.alloc_obj(
-        vm.heap.regexp_root_shape,
+        shape,
         ObjKind::RegExp,
         rid,
     )))
@@ -19866,14 +20024,38 @@ fn regexp_source_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Val
 }
 
 fn regexp_flags_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    if this.as_obj_id() == Some(vm.heap.regexp_proto) {
-        return Ok(Value::from_str_id(0));
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.prototype.flags getter called on non-object",
+        ));
+    };
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
+        let ex = vm.heap.objects[oid as usize].extra as usize;
+        let canonical = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
+            .map(|f| f.canonical())
+            .unwrap_or_else(|_| vm.heap.regexps[ex].flags.to_string());
+        return Ok(Value::from_str_id(vm.heap.alloc_string(canonical)));
     }
-    let ex = get_regexp_extra(vm, this, "flags")?;
-    let canonical = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
-        .map(|f| f.canonical())
-        .unwrap_or_else(|_| vm.heap.regexps[ex].flags.to_string());
-    Ok(Value::from_str_id(vm.heap.alloc_string(canonical)))
+    let mut out = String::with_capacity(8);
+    for (prop, ch) in [
+        ("hasIndices", 'd'),
+        ("global", 'g'),
+        ("ignoreCase", 'i'),
+        ("multiline", 'm'),
+        ("dotAll", 's'),
+        ("unicode", 'u'),
+        ("unicodeSets", 'v'),
+        ("sticky", 'y'),
+    ] {
+        let atom = vm.interner.intern(prop);
+        let v = get_prop_atom_checked(vm, oid, atom)?;
+        if vm.is_truthy(v) {
+            out.push(ch);
+        }
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
 fn regexp_flag_bool_getter(
@@ -19935,16 +20117,30 @@ fn regexp_last_index_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<
     if obj.kind != ObjKind::RegExp {
         return Ok(Value::UNDEFINED);
     }
+    if (obj.flags & FLAG_FROZEN) != 0
+        || get_prop_attrs(vm, oid, atoms::LAST_INDEX).is_some_and(|(w, _, _)| !w)
+    {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot assign to read only property 'lastIndex'",
+        ));
+    }
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let n = vm.to_number(val);
-    let li = if n.is_nan() || n <= 0.0 {
-        0usize
-    } else if n.is_infinite() {
-        usize::MAX
-    } else {
-        n.trunc() as usize
-    };
-    vm.heap.regexps[obj.extra as usize].last_index = li;
+    if vm.heap.get_own_prop(oid, atoms::LAST_INDEX).is_none()
+        && val.is_int()
+        && val.as_int_unchecked() >= 0
+    {
+        vm.heap.regexps[obj.extra as usize].last_index = val.as_int_unchecked() as usize;
+        return Ok(Value::UNDEFINED);
+    }
+    vm.heap.set_own_prop(oid, atoms::LAST_INDEX, val);
+    set_prop_attrs(vm, oid, atoms::LAST_INDEX, true, false, false);
+    if let Some(n) = val.as_int() {
+        if n >= 0 {
+            vm.heap.regexps[obj.extra as usize].last_index = n as usize;
+        }
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -19982,10 +20178,20 @@ fn build_regexp_groups_obj(
 ) -> Value {
     let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
     let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-    for (i, name_opt) in compiled.group_names.iter().enumerate() {
+    let mut seen: Vec<&str> = Vec::new();
+    for name_opt in &compiled.group_names {
         if let Some(name) = name_opt {
+            if seen.contains(&name.as_str()) {
+                continue;
+            }
+            seen.push(name.as_str());
             let atom = vm.interner.intern(name);
-            let val = match captures[i] {
+            let matched_idx = regexp_engine::resolve_named_capture_index(
+                &compiled.group_names,
+                name,
+                |idx| captures.get(idx).and_then(|c| *c).is_some(),
+            );
+            let val = match matched_idx.and_then(|idx| captures[idx]) {
                 Some((cs, ce)) => Value::from_str_id(vm.heap.alloc_str(input.slice(cs, ce))),
                 None => Value::UNDEFINED,
             };
@@ -20004,19 +20210,84 @@ fn build_regexp_groups_obj_ascii(
 ) -> Value {
     let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
     let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-    for (i, name_opt) in compiled.group_names.iter().enumerate() {
+    let mut seen: Vec<&str> = Vec::new();
+    for name_opt in &compiled.group_names {
         if let Some(name) = name_opt {
+            if seen.contains(&name.as_str()) {
+                continue;
+            }
+            seen.push(name.as_str());
             let atom = vm.interner.intern(name);
-            let val = match m.get_capture(i) {
-                Some((cs, ce)) => {
-                    alloc_str_slice_from_sid(vm, input_sid, input_len, cs, ce)
-                }
+            let matched_idx = regexp_engine::resolve_named_capture_index(
+                &compiled.group_names,
+                name,
+                |idx| m.get_capture(idx).is_some(),
+            );
+            let val = match matched_idx.and_then(|idx| m.get_capture(idx)) {
+                Some((cs, ce)) => alloc_str_slice_from_sid(vm, input_sid, input_len, cs, ce),
                 None => Value::UNDEFINED,
             };
             vm.heap.set_own_prop(g_oid, atom, val);
         }
     }
     Value::from_obj_id(g_oid)
+}
+
+fn build_regexp_indices_array(
+    vm: &mut Vm,
+    compiled: &regexp_engine::CompiledRegex,
+    spans: &[Option<(usize, usize)>],
+) -> Value {
+    let mut elems = Vec::with_capacity(spans.len());
+    for sp in spans {
+        match *sp {
+            Some((s, e)) => {
+                let pair = vm.heap.alloc_array(vec![
+                    Value::from_number(s as f64),
+                    Value::from_number(e as f64),
+                ]);
+                elems.push(Value::from_obj_id(pair));
+            }
+            None => elems.push(Value::UNDEFINED),
+        }
+    }
+    let idx_oid = vm.heap.alloc_array(elems);
+    let groups_val = if compiled.has_named_groups() {
+        let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+        let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let mut seen: Vec<&str> = Vec::new();
+        for name_opt in &compiled.group_names {
+            if let Some(name) = name_opt {
+                if seen.contains(&name.as_str()) {
+                    continue;
+                }
+                seen.push(name.as_str());
+                let atom = vm.interner.intern(name);
+                let matched_idx = regexp_engine::resolve_named_capture_index(
+                    &compiled.group_names,
+                    name,
+                    |idx| spans.get(idx + 1).and_then(|c| *c).is_some(),
+                );
+                let val = match matched_idx.and_then(|idx| spans.get(idx + 1).copied().flatten()) {
+                    Some((s, e)) => {
+                        let pair = vm.heap.alloc_array(vec![
+                            Value::from_number(s as f64),
+                            Value::from_number(e as f64),
+                        ]);
+                        Value::from_obj_id(pair)
+                    }
+                    None => Value::UNDEFINED,
+                };
+                vm.heap.set_own_prop(g_oid, atom, val);
+            }
+        }
+        Value::from_obj_id(g_oid)
+    } else {
+        Value::UNDEFINED
+    };
+    let groups_atom = vm.interner.intern("groups");
+    vm.heap.set_own_prop(idx_oid, groups_atom, groups_val);
+    Value::from_obj_id(idx_oid)
 }
 
 #[inline(always)]
@@ -20276,7 +20547,14 @@ fn build_regexp_match_array_ascii(
     } else {
         Value::UNDEFINED
     };
-    build_regexp_match_array_ascii_fast(vm, input_sid, input_len, groups_val, m)
+    let arr_val = build_regexp_match_array_ascii_fast(vm, input_sid, input_len, groups_val, m);
+    if compiled.flags.has_indices {
+        let spans = regexp_engine::match_indices_ascii(m);
+        let idx_val = build_regexp_indices_array(vm, compiled, &spans);
+        let indices_atom = vm.interner.intern("indices");
+        vm.heap.set_own_prop(arr_val.as_obj_id().unwrap(), indices_atom, idx_val);
+    }
+    arr_val
 }
 
 fn build_regexp_match_array(
@@ -20311,175 +20589,403 @@ fn build_regexp_match_array(
     obj.inline_slots[0] = Value::from_int(input.utf16_offsets[m.start] as i32);
     obj.inline_slots[1] = input_val;
     obj.inline_slots[2] = groups_val;
+    if compiled.flags.has_indices {
+        let spans = regexp_engine::match_indices_utf16(input, m);
+        let idx_val = build_regexp_indices_array(vm, compiled, &spans);
+        let indices_atom = vm.interner.intern("indices");
+        vm.heap.set_own_prop(arr_oid, indices_atom, idx_val);
+    }
     Value::from_obj_id(arr_oid)
+}
+
+#[inline]
+fn utf16_len_of_str(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+fn slice_utf16_str(s: &str, start_u16: usize, end_u16: usize) -> String {
+    if start_u16 >= end_u16 {
+        return String::new();
+    }
+    if s.is_ascii() {
+        let len = s.len();
+        let a = start_u16.min(len);
+        let b = end_u16.min(len);
+        return if a < b { s[a..b].to_owned() } else { String::new() };
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len();
+    let a = start_u16.min(len);
+    let b = end_u16.min(len);
+    if a >= b {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&units[a..b])
+    }
+}
+
+fn to_uint32_checked(vm: &mut Vm, val: Value) -> Result<u32, Value> {
+    let n = to_number_checked(vm, val)?;
+    if !n.is_finite() || n == 0.0 {
+        Ok(0)
+    } else {
+        Ok((n.trunc().rem_euclid(4294967296.0)) as u32)
+    }
+}
+
+/// ECMA-262 §7.3.21 `SpeciesConstructor(O, %RegExp%)`.
+fn regexp_species_constructor(vm: &mut Vm, oid: u32) -> Result<Value, Value> {
+    let default_ctor = vm.get_global(atoms::REGEXP).unwrap_or(Value::UNDEFINED);
+    let c = get_prop_atom_checked(vm, oid, atoms::CONSTRUCTOR)?;
+    if c.is_undefined() {
+        return Ok(default_ctor);
+    }
+    if !c.is_obj() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp constructor property is not an object",
+        ));
+    }
+    let s = get_sym_prop_val(vm, c, SYM_SPECIES)?;
+    if s.is_nullish() {
+        return Ok(default_ctor);
+    }
+    if !vm.is_constructor(s) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Symbol.species is not a constructor",
+        ));
+    }
+    Ok(s)
+}
+
+/// ECMA-262 §22.2.7.2 `RegExpExec(R, S)`.
+fn regexp_exec_abstract(vm: &mut Vm, rx_val: Value, s_val: Value) -> Result<Value, Value> {
+    let Some(rx_oid) = rx_val.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExpExec called on non-object",
+        ));
+    };
+    let exec_atom = vm.interner.intern("exec");
+    let exec_fn = get_prop_atom_checked(vm, rx_oid, exec_atom)?;
+    if is_callable(vm, exec_fn) {
+        let res = vm.call_value(exec_fn, rx_val, &[s_val])?;
+        if !res.is_null() && !res.is_obj() {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "RegExp exec method returned something other than an Object or null",
+            ));
+        }
+        return Ok(res);
+    }
+    if vm.heap.objects[rx_oid as usize].kind != ObjKind::RegExp {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.prototype.exec called on incompatible receiver",
+        ));
+    }
+    regexp_exec(vm, rx_val, &[s_val])
+}
+
+/// ECMA-262 §22.1.3.18.1 `GetSubstitution`.
+#[allow(clippy::too_many_arguments)]
+fn regexp_get_substitution(
+    vm: &mut Vm,
+    matched: &str,
+    s_str: &str,
+    s_u16_len: usize,
+    position: usize,
+    captures: &[Option<String>],
+    named_captures: Value,
+    tmpl: &str,
+) -> Result<String, Value> {
+    let bytes = tmpl.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'$' || i + 1 >= len {
+            let ch = tmpl[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match bytes[i + 1] {
+            b'$' => {
+                out.push('$');
+                i += 2;
+            }
+            b'&' => {
+                out.push_str(matched);
+                i += 2;
+            }
+            b'`' => {
+                out.push_str(&slice_utf16_str(s_str, 0, position));
+                i += 2;
+            }
+            b'\'' => {
+                let tail_pos = position.saturating_add(utf16_len_of_str(matched));
+                if tail_pos < s_u16_len {
+                    out.push_str(&slice_utf16_str(s_str, tail_pos, s_u16_len));
+                }
+                i += 2;
+            }
+            b'<' => {
+                if named_captures.is_undefined() {
+                    out.push_str("$<");
+                    i += 2;
+                } else if let Some(rel_close) = tmpl[i + 2..].find('>') {
+                    let group_name = &tmpl[i + 2..i + 2 + rel_close];
+                    let g_atom = vm.interner.intern(group_name);
+                    let cap_val = get_prop_atom_checked(vm, named_captures.as_obj_id().unwrap(), g_atom)?;
+                    if !cap_val.is_undefined() {
+                        out.push_str(&to_string_checked(vm, cap_val)?);
+                    }
+                    i += 3 + rel_close;
+                } else {
+                    out.push_str("$<");
+                    i += 2;
+                }
+            }
+            b'0'..=b'9' => {
+                let d1 = (bytes[i + 1] - b'0') as usize;
+                let mut consumed = false;
+                if i + 2 < len && bytes[i + 2].is_ascii_digit() {
+                    let d2 = (bytes[i + 2] - b'0') as usize;
+                    let nn = d1 * 10 + d2;
+                    if nn >= 1 && nn <= captures.len() {
+                        if let Some(ref c) = captures[nn - 1] {
+                            out.push_str(c);
+                        }
+                        i += 3;
+                        consumed = true;
+                    }
+                }
+                if !consumed {
+                    if d1 >= 1 && d1 <= captures.len() {
+                        if let Some(ref c) = captures[d1 - 1] {
+                            out.push_str(c);
+                        }
+                        i += 2;
+                    } else {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ex = get_regexp_extra(vm, this, "exec")?;
+    let oid = this.as_obj_id().unwrap();
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
 
-    // Ultra-fast zero-copy, zero-Rc::clone ASCII path when argument is already a JS string
-    if let Some(input_sid) = arg0.as_str_id() {
-        let input_bytes = vm.heap.str_ref(input_sid).as_bytes();
-        if is_ascii_fast(input_bytes) {
-            let s_len = input_bytes.len();
-            let vm_ptr = vm as *const Vm as usize;
-            let strings_len = vm.heap.strings.len();
-            return REGEXP_VM_CACHE.with(|cell| {
-                let mut cache = cell.borrow_mut();
-                cache.ensure_vm(vm_ptr, strings_len);
-                let (update_li, has_named, matched) = {
-                    let r = &vm.heap.regexps[ex];
-                    let s_bytes = vm.heap.str_ref(input_sid).as_bytes();
-                    let stored_li = r.last_index;
-                    let c = match cache.get_or_compile(&r.pattern, &r.flags) {
-                        Ok(c) => c as *const regexp_engine::CompiledRegex,
-                        Err(e) => return Err(throw_error_kind(vm, "SyntaxError", e)),
+    // Ultra-fast zero-copy, zero-Rc::clone ASCII path when receiver is a clean built-in RegExp
+    // and argument is already a JS string (preserves 100% of `08_regexp` hot-loop speed).
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
+        if let Some(input_sid) = arg0.as_str_id() {
+            let input_bytes = vm.heap.str_ref(input_sid).as_bytes();
+            if is_ascii_fast(input_bytes) {
+                let s_len = input_bytes.len();
+                let vm_ptr = vm as *const Vm as usize;
+                let strings_len = vm.heap.strings.len();
+                return REGEXP_VM_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.ensure_vm(vm_ptr, strings_len);
+                    let (update_li, has_named, has_indices, matched) = {
+                        let r = &vm.heap.regexps[ex];
+                        let s_bytes = vm.heap.str_ref(input_sid).as_bytes();
+                        let stored_li = r.last_index;
+                        let c = match cache.get_or_compile(&r.pattern, &r.flags) {
+                            Ok(c) => c as *const regexp_engine::CompiledRegex,
+                            Err(e) => return Err(throw_error_kind(vm, "SyntaxError", e)),
+                        };
+                        // SAFETY: `c` points into `cache.compiled_mru` which is not mutated while `match_buf` is written.
+                        let c = unsafe { &*c };
+                        let global = c.flags.global;
+                        let sticky = c.flags.sticky;
+                        let li = if global || sticky { stored_li } else { 0 };
+                        let matched = li <= s_len
+                            && c.find_ascii_into(s_bytes, li, sticky, &mut cache.match_buf);
+                        (
+                            global || sticky,
+                            c.has_named_groups(),
+                            c.flags.has_indices,
+                            matched,
+                        )
                     };
-                    // SAFETY: `c` points into `cache.compiled_mru` which is not mutated while `match_buf` is written.
-                    let c = unsafe { &*c };
-                    let global = c.flags.global;
-                    let sticky = c.flags.sticky;
-                    let li = if global || sticky { stored_li } else { 0 };
-                    let matched =
-                        li <= s_len && c.find_ascii_into(s_bytes, li, sticky, &mut cache.match_buf);
-                    (global || sticky, c.has_named_groups(), matched)
-                };
-                if !matched {
-                    if update_li {
-                        vm.heap.regexps[ex].last_index = 0;
+                    if !matched {
+                        if update_li {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                        return Ok(Value::NULL);
                     }
-                    return Ok(Value::NULL);
-                }
-                if update_li {
-                    vm.heap.regexps[ex].last_index = cache.match_buf.end;
-                }
-                let match_shape = resolve_match_array_shape_in_cache(vm, &mut cache);
-                let RegExpVmCache {
-                    match_buf, str_l1, ..
-                } = &mut *cache;
-                let groups_val = if has_named {
-                    let compiled = compile_regexp_extra(vm, ex)?;
-                    let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
-                    let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-                    for (i, name_opt) in compiled.group_names.iter().enumerate() {
-                        if let Some(name) = name_opt {
-                            let atom = vm.interner.intern(name);
-                            let val = match match_buf.get_capture(i) {
-                                Some((cs, ce)) => alloc_str_slice_from_sid_l1(
-                                    &mut vm.heap,
-                                    str_l1,
-                                    input_sid,
-                                    s_len,
-                                    cs,
-                                    ce,
-                                ),
-                                None => Value::UNDEFINED,
-                            };
-                            vm.heap.set_own_prop(g_oid, atom, val);
+                    if update_li {
+                        vm.heap.regexps[ex].last_index = cache.match_buf.end;
+                    }
+                    let match_shape = resolve_match_array_shape_in_cache(vm, &mut cache);
+                    let RegExpVmCache {
+                        match_buf, str_l1, ..
+                    } = &mut *cache;
+                    let compiled_opt = if has_named || has_indices {
+                        Some(compile_regexp_extra(vm, ex)?)
+                    } else {
+                        None
+                    };
+                    let groups_val = if let Some(ref compiled) = compiled_opt {
+                        if has_named {
+                            let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+                            let g_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+                            let mut seen: Vec<&str> = Vec::new();
+                            for name_opt in &compiled.group_names {
+                                if let Some(name) = name_opt {
+                                    if seen.contains(&name.as_str()) {
+                                        continue;
+                                    }
+                                    seen.push(name.as_str());
+                                    let atom = vm.interner.intern(name);
+                                    let matched_idx = regexp_engine::resolve_named_capture_index(
+                                        &compiled.group_names,
+                                        name,
+                                        |idx| match_buf.get_capture(idx).is_some(),
+                                    );
+                                    let val = match matched_idx.and_then(|idx| match_buf.get_capture(idx))
+                                    {
+                                        Some((cs, ce)) => alloc_str_slice_from_sid_l1(
+                                            &mut vm.heap,
+                                            str_l1,
+                                            input_sid,
+                                            s_len,
+                                            cs,
+                                            ce,
+                                        ),
+                                        None => Value::UNDEFINED,
+                                    };
+                                    vm.heap.set_own_prop(g_oid, atom, val);
+                                }
+                            }
+                            Value::from_obj_id(g_oid)
+                        } else {
+                            Value::UNDEFINED
+                        }
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let arr_val = build_regexp_match_array_ascii_in_cache(
+                        vm,
+                        match_shape,
+                        str_l1,
+                        input_sid,
+                        s_len,
+                        groups_val,
+                        match_buf,
+                    );
+                    if let Some(ref compiled) = compiled_opt {
+                        if has_indices {
+                            let spans = regexp_engine::match_indices_ascii(match_buf);
+                            let idx_val = build_regexp_indices_array(vm, compiled, &spans);
+                            let indices_atom = vm.interner.intern("indices");
+                            vm.heap.set_own_prop(arr_val.as_obj_id().unwrap(), indices_atom, idx_val);
                         }
                     }
-                    Value::from_obj_id(g_oid)
-                } else {
-                    Value::UNDEFINED
-                };
-                Ok(build_regexp_match_array_ascii_in_cache(
-                    vm,
-                    match_shape,
-                    str_l1,
-                    input_sid,
-                    s_len,
-                    groups_val,
-                    match_buf,
-                ))
-            });
+                    Ok(arr_val)
+                });
+            }
         }
-        // Non-ASCII JS string
-        let compiled = compile_regexp_extra(vm, ex)?;
-        let global = compiled.flags.global;
-        let sticky = compiled.flags.sticky;
-        let last_index = if global || sticky {
-            vm.heap.regexps[ex].last_index
-        } else {
-            0
-        };
-        let input_owned = vm.heap.str_ref(input_sid).to_owned();
-        let input = regexp_engine::InputText::new(&input_owned);
-        let Some(start_char_pos) = input.utf16_to_char_pos(last_index) else {
-            if global || sticky {
-                vm.heap.regexps[ex].last_index = 0;
-            }
-            return Ok(Value::NULL);
-        };
-        return match compiled.find_from(&input, start_char_pos, sticky) {
-            Some(m) => {
-                if global || sticky {
-                    vm.heap.regexps[ex].last_index = input.utf16_offsets[m.end];
-                }
-                Ok(build_regexp_match_array(vm, &input, &compiled, &m))
-            }
-            None => {
-                if global || sticky {
-                    vm.heap.regexps[ex].last_index = 0;
-                }
-                Ok(Value::NULL)
-            }
-        };
     }
 
-    // Non-string argument: convert to string
+    // Spec path (ECMA-262 §22.2.7.1 `RegExpBuiltinExec`):
+    // 1. Convert input argument via `ToString(string)` BEFORE accessing `lastIndex`.
+    let input_str = if let Some(sid) = arg0.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
+    } else {
+        to_string_checked(vm, arg0)?
+    };
+    // 2. Read and coerce `lastIndex` via `ToLength(Get(R, "lastIndex"))` even if non-global/non-sticky.
+    let li_val = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+    let mut last_index = to_length_checked(vm, li_val)?;
     let compiled = compile_regexp_extra(vm, ex)?;
     let global = compiled.flags.global;
     let sticky = compiled.flags.sticky;
-    let last_index = if global || sticky {
-        vm.heap.regexps[ex].last_index
-    } else {
-        0
-    };
-    let input_str = vm.val_to_rust_string(arg0);
+    if !global && !sticky {
+        last_index = 0;
+    }
+
     if input_str.is_ascii() {
         let s_len = input_str.len();
-        if last_index > s_len {
+        if last_index > s_len as u64 {
             if global || sticky {
-                vm.heap.regexps[ex].last_index = 0;
+                set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
             }
             return Ok(Value::NULL);
         }
-        return match compiled.find_ascii(input_str.as_bytes(), last_index, sticky) {
+        return match compiled.find_ascii(input_str.as_bytes(), last_index as usize, sticky) {
             Some(m) => {
                 if global || sticky {
-                    vm.heap.regexps[ex].last_index = m.end;
+                    set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_number(m.end as f64))?;
                 }
-                let input_sid = vm.heap.alloc_string(input_str);
+                let input_sid = arg0
+                    .as_str_id()
+                    .unwrap_or_else(|| vm.heap.alloc_string(input_str));
                 Ok(build_regexp_match_array_ascii(
                     vm, input_sid, s_len, &compiled, &m,
                 ))
             }
             None => {
                 if global || sticky {
-                    vm.heap.regexps[ex].last_index = 0;
+                    set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
                 }
                 Ok(Value::NULL)
             }
         };
     }
+
     let input = regexp_engine::InputText::new(&input_str);
-    let Some(start_char_pos) = input.utf16_to_char_pos(last_index) else {
+    let s_u16_len = input.utf16_len() as u64;
+    if last_index > s_u16_len {
         if global || sticky {
-            vm.heap.regexps[ex].last_index = 0;
+            set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+        }
+        return Ok(Value::NULL);
+    }
+    let Some(start_char_pos) = input.utf16_to_char_pos(last_index as usize) else {
+        if global || sticky {
+            set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
         }
         return Ok(Value::NULL);
     };
     match compiled.find_from(&input, start_char_pos, sticky) {
         Some(m) => {
             if global || sticky {
-                vm.heap.regexps[ex].last_index = input.utf16_offsets[m.end];
+                set_prop_atom_strict(
+                    vm,
+                    oid,
+                    atoms::LAST_INDEX,
+                    Value::from_number(input.utf16_offsets[m.end] as f64),
+                )?;
             }
             Ok(build_regexp_match_array(vm, &input, &compiled, &m))
         }
         None => {
             if global || sticky {
-                vm.heap.regexps[ex].last_index = 0;
+                set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
             }
             Ok(Value::NULL)
         }
@@ -20487,42 +20993,43 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
 }
 
 fn regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let ex = get_regexp_extra(vm, this, "test")?;
-    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(input_sid) = arg0.as_str_id() {
-        let res = {
-            let r = &vm.heap.regexps[ex];
-            let s = vm.heap.str_ref(input_sid);
-            let stored_li = r.last_index;
-            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
-                let update_li = c.flags.global || c.flags.sticky;
-                let li = if update_li { stored_li } else { 0 };
-                let matched = c.test_str(s, li, c.flags.sticky);
-                (update_li, matched)
-            })
-        };
-        let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
-        if update_li {
-            vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
-        }
-        return Ok(Value::from_bool(matched.is_some()));
-    }
-    let input_str = to_string_checked(vm, arg0)?;
-    let res = {
-        let r = &vm.heap.regexps[ex];
-        let stored_li = r.last_index;
-        regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
-            let update_li = c.flags.global || c.flags.sticky;
-            let li = if update_li { stored_li } else { 0 };
-            let matched = c.test_str(&input_str, li, c.flags.sticky);
-            (update_li, matched)
-        })
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.prototype.test called on non-object",
+        ));
     };
-    let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
-    if update_li {
-        vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
+        let ex = vm.heap.objects[oid as usize].extra as usize;
+        if let Some(input_sid) = arg0.as_str_id() {
+            let res = {
+                let r = &vm.heap.regexps[ex];
+                let s = vm.heap.str_ref(input_sid);
+                let stored_li = r.last_index;
+                regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+                    let update_li = c.flags.global || c.flags.sticky;
+                    let li = if update_li { stored_li } else { 0 };
+                    let matched = c.test_str(s, li, c.flags.sticky);
+                    (update_li, matched)
+                })
+            };
+            let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            if update_li {
+                vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
+            }
+            return Ok(Value::from_bool(matched.is_some()));
+        }
     }
-    Ok(Value::from_bool(matched.is_some()))
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
+    let m = regexp_exec_abstract(vm, this, s_val)?;
+    Ok(Value::from_bool(!m.is_null()))
 }
 
 fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -20534,18 +21041,19 @@ fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
         ));
     };
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind == ObjKind::RegExp {
-        let ex = obj.extra as usize;
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
+    let s_sid = s_val.as_str_id().unwrap();
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN)
+        && vm.heap.str_ref(s_sid).is_ascii()
+    {
+        let ex = vm.heap.objects[oid as usize].extra as usize;
         let compiled = compile_regexp_extra(vm, ex)?;
-        let s_val = if arg0.is_str() {
-            arg0
-        } else {
-            let s = to_string_checked(vm, arg0)?;
-            Value::from_str_id(vm.heap.alloc_string(s))
-        };
-        let s_sid = s_val.as_str_id().unwrap();
-        if vm.heap.str_ref(s_sid).is_ascii() {
+        if !compiled.flags.has_indices {
             let s_len = vm.heap.str_ref(s_sid).len();
             if !compiled.flags.global {
                 let start = if compiled.flags.sticky {
@@ -20604,21 +21112,109 @@ fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             }
             return Ok(Value::from_obj_id(vm.heap.alloc_array(results)));
         }
-        return str_match_inner(vm, s_val, &[this], false);
     }
-    let s = to_string_checked(vm, arg0)?;
-    let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-    str_match_inner(vm, s_val, &[this], false)
+    // ECMA-262 §22.2.6.6 `RegExp.prototype[Symbol.match](string)`
+    let flags_val = get_prop_atom_checked(vm, oid, atoms::FLAGS)?;
+    let flags_str = to_string_checked(vm, flags_val)?;
+    if !flags_str.contains('g') {
+        return regexp_exec_abstract(vm, this, s_val);
+    }
+    let full_unicode = flags_str.contains('u') || flags_str.contains('v');
+    set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+    let s_owned = vm.heap.str_ref(s_sid).to_owned();
+    let zero_atom = vm.interner.intern("0");
+    let mut results: Vec<Value> = Vec::new();
+    loop {
+        let res = regexp_exec_abstract(vm, this, s_val)?;
+        if res.is_null() {
+            return if results.is_empty() {
+                Ok(Value::NULL)
+            } else {
+                Ok(Value::from_obj_id(vm.heap.alloc_array(results)))
+            };
+        }
+        let m0 = get_prop_atom_checked(vm, res.as_obj_id().unwrap(), zero_atom)?;
+        let match_str = to_string_checked(vm, m0)?;
+        let is_empty = match_str.is_empty();
+        results.push(Value::from_str_id(vm.heap.alloc_string(match_str)));
+        if is_empty {
+            let li_v = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+            let this_idx = to_length_checked(vm, li_v)?;
+            let next_idx = if this_idx <= usize::MAX as u64 {
+                regexp_engine::advance_string_index_utf16(&s_owned, this_idx as usize, full_unicode)
+                    as u64
+            } else {
+                this_idx.saturating_add(1)
+            };
+            set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_number(next_idx as f64))?;
+        }
+    }
+}
+
+/// ECMA-262 §22.2.9.2.1 `%RegExpStringIteratorPrototype%.next()`.
+fn regexp_string_iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method %RegExpStringIterator%.prototype.next called on non-object",
+        ));
+    };
+    let k_matcher = vm.interner.intern("\x01rxi_matcher");
+    let Some(matcher) = vm.heap.get_own_prop(oid, k_matcher) else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method %RegExpStringIterator%.prototype.next called on incompatible receiver",
+        ));
+    };
+    let k_done = vm.interner.intern("\x01rxi_done");
+    if vm.heap.get_own_prop(oid, k_done).is_some_and(|v| vm.is_truthy(v)) {
+        return Ok(make_iter_result(vm, Value::UNDEFINED, true));
+    }
+    let k_str = vm.interner.intern("\x01rxi_str");
+    let k_global = vm.interner.intern("\x01rxi_global");
+    let k_unicode = vm.interner.intern("\x01rxi_unicode");
+    let s_val = vm.heap.get_own_prop(oid, k_str).unwrap_or(Value::from_str_id(0));
+    let global = vm.heap.get_own_prop(oid, k_global).is_some_and(|v| vm.is_truthy(v));
+    let full_unicode = vm.heap.get_own_prop(oid, k_unicode).is_some_and(|v| vm.is_truthy(v));
+
+    let m = regexp_exec_abstract(vm, matcher, s_val)?;
+    if m.is_null() {
+        vm.heap.set_own_prop(oid, k_done, Value::TRUE);
+        return Ok(make_iter_result(vm, Value::UNDEFINED, true));
+    }
+    if !global {
+        vm.heap.set_own_prop(oid, k_done, Value::TRUE);
+        return Ok(make_iter_result(vm, m, false));
+    }
+    let zero_atom = vm.interner.intern("0");
+    let m0 = get_prop_atom_checked(vm, m.as_obj_id().unwrap(), zero_atom)?;
+    let match_str = to_string_checked(vm, m0)?;
+    if match_str.is_empty() {
+        let m_oid = matcher.as_obj_id().unwrap();
+        let li_v = get_prop_atom_checked(vm, m_oid, atoms::LAST_INDEX)?;
+        let this_idx = to_length_checked(vm, li_v)?;
+        let s_owned = vm.heap.str_ref(s_val.as_str_id().unwrap()).to_owned();
+        let next_idx = if this_idx <= usize::MAX as u64 {
+            regexp_engine::advance_string_index_utf16(&s_owned, this_idx as usize, full_unicode)
+                as u64
+        } else {
+            this_idx.saturating_add(1)
+        };
+        set_prop_atom_strict(vm, m_oid, atoms::LAST_INDEX, Value::from_number(next_idx as f64))?;
+    }
+    Ok(make_iter_result(vm, m, false))
 }
 
 fn regexp_sym_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if !this.is_obj() {
+    let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
             vm,
             "TypeError",
             "RegExp.prototype[Symbol.matchAll] called on non-object",
         ));
-    }
+    };
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let s_val = if arg0.is_str() {
         arg0
@@ -20626,7 +21222,47 @@ fn regexp_sym_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
         let s = to_string_checked(vm, arg0)?;
         Value::from_str_id(vm.heap.alloc_string(s))
     };
-    str_match_all_inner(vm, s_val, &[this], false)
+    let ctor = regexp_species_constructor(vm, oid)?;
+    let flags_val = get_prop_atom_checked(vm, oid, atoms::FLAGS)?;
+    let flags_str = to_string_checked(vm, flags_val)?;
+    let flags_js = Value::from_str_id(vm.heap.alloc_string(flags_str.clone()));
+    let matcher = vm.construct_value(ctor, &[this, flags_js])?;
+    let li_v = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+    let last_index = to_length_checked(vm, li_v)?;
+    if let Some(m_oid) = matcher.as_obj_id() {
+        set_prop_atom_strict(
+            vm,
+            m_oid,
+            atoms::LAST_INDEX,
+            Value::from_number(last_index as f64),
+        )?;
+    } else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp matchAll species constructor returned non-object",
+        ));
+    }
+    let global = flags_str.contains('g');
+    let full_unicode = flags_str.contains('u') || flags_str.contains('v');
+    let proto_k = vm.interner.intern("\x01regexp_str_iter_proto");
+    let proto_oid = vm
+        .get_global(proto_k)
+        .and_then(Value::as_obj_id)
+        .unwrap_or(vm.heap.object_proto);
+    let shape = vm.heap.shapes.root_for_proto(proto_oid);
+    let iter_oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    let k_matcher = vm.interner.intern("\x01rxi_matcher");
+    let k_str = vm.interner.intern("\x01rxi_str");
+    let k_global = vm.interner.intern("\x01rxi_global");
+    let k_unicode = vm.interner.intern("\x01rxi_unicode");
+    let k_done = vm.interner.intern("\x01rxi_done");
+    vm.heap.set_own_prop(iter_oid, k_matcher, matcher);
+    vm.heap.set_own_prop(iter_oid, k_str, s_val);
+    vm.heap.set_own_prop(iter_oid, k_global, Value::from_bool(global));
+    vm.heap.set_own_prop(iter_oid, k_unicode, Value::from_bool(full_unicode));
+    vm.heap.set_own_prop(iter_oid, k_done, Value::FALSE);
+    Ok(Value::from_obj_id(iter_oid))
 }
 
 #[inline]
@@ -20636,10 +21272,11 @@ fn regexp_sym_replace_direct(
     arg0: Value,
     repl_arg: Value,
 ) -> Result<Value, Value> {
-    let this = Value::from_obj_id(oid);
-    let obj = vm.heap.objects[oid as usize];
-
-    if obj.kind == ObjKind::RegExp && arg0.is_str() && repl_arg.is_str() {
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN)
+        && arg0.is_str()
+        && repl_arg.is_str()
+    {
+        let obj = vm.heap.objects[oid as usize];
         let ex = obj.extra as usize;
         let s_sid = arg0.as_str_id().unwrap();
         let r_sid = repl_arg.as_str_id().unwrap();
@@ -20661,8 +21298,6 @@ fn regexp_sym_replace_direct(
                         return (update_li, None, 0usize);
                     }
                     if !has_dollar {
-                        // Ultra-fast literal replacement: check for 2nd match BEFORE allocating so
-                        // 1-match replaces allocate EXACT capacity (0 `realloc` in `into_boxed_str`!).
                         if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky)
                         {
                             let second = if global {
@@ -20796,13 +21431,146 @@ fn regexp_sym_replace_direct(
         }
     }
 
-    let s_val = if arg0.is_str() {
-        arg0
+    // ECMA-262 §22.2.6.10 `RegExp.prototype[Symbol.replace](string, replaceValue)`
+    let this = Value::from_obj_id(oid);
+    let s_str = if let Some(sid) = arg0.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
     } else {
-        let s = to_string_checked(vm, arg0)?;
-        Value::from_str_id(vm.heap.alloc_string(s))
+        to_string_checked(vm, arg0)?
     };
-    str_replace_impl(vm, s_val, &[this, repl_arg], false, false)
+    let s_val = arg0
+        .as_str_id()
+        .map(Value::from_str_id)
+        .unwrap_or_else(|| Value::from_str_id(vm.heap.alloc_string(s_str.clone())));
+    let s_u16_len = utf16_len_of_str(&s_str);
+    let functional_replace = is_callable(vm, repl_arg);
+    let repl_str = if !functional_replace {
+        Some(to_string_checked(vm, repl_arg)?)
+    } else {
+        None
+    };
+    let flags_val = get_prop_atom_checked(vm, oid, atoms::FLAGS)?;
+    let flags_str = to_string_checked(vm, flags_val)?;
+    let global = flags_str.contains('g');
+    let full_unicode = if global {
+        let fu = flags_str.contains('u') || flags_str.contains('v');
+        set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+        fu
+    } else {
+        false
+    };
+    let zero_atom = vm.interner.intern("0");
+    let mut results: Vec<Value> = Vec::new();
+    loop {
+        let res = regexp_exec_abstract(vm, this, s_val)?;
+        if res.is_null() {
+            break;
+        }
+        results.push(res);
+        if !global {
+            break;
+        }
+        let m0 = get_prop_atom_checked(vm, res.as_obj_id().unwrap(), zero_atom)?;
+        let match_str = to_string_checked(vm, m0)?;
+        if match_str.is_empty() {
+            let li_v = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+            let this_idx = to_length_checked(vm, li_v)?;
+            let next_idx = if this_idx <= usize::MAX as u64 {
+                regexp_engine::advance_string_index_utf16(&s_str, this_idx as usize, full_unicode)
+                    as u64
+            } else {
+                this_idx.saturating_add(1)
+            };
+            set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_number(next_idx as f64))?;
+        }
+    }
+
+    let index_atom = vm.interner.intern("index");
+    let groups_atom = vm.interner.intern("groups");
+    let mut accumulated = String::new();
+    let mut next_source_pos = 0usize;
+    for res in results {
+        let r_oid = res.as_obj_id().unwrap();
+        let len_v = get_prop_atom_checked(vm, r_oid, atoms::LENGTH)?;
+        let n_captures = to_length_checked(vm, len_v)?.saturating_sub(1);
+        let m0 = get_prop_atom_checked(vm, r_oid, zero_atom)?;
+        let matched = to_string_checked(vm, m0)?;
+        let matched_u16_len = utf16_len_of_str(&matched);
+        let idx_v = get_prop_atom_checked(vm, r_oid, index_atom)?;
+        let pos_f = to_integer_or_infinity(vm, idx_v)?;
+        let position = if pos_f <= 0.0 || pos_f.is_nan() {
+            0usize
+        } else if pos_f >= s_u16_len as f64 {
+            s_u16_len
+        } else {
+            pos_f as usize
+        };
+        let cap_count = (n_captures as usize).min(100_000);
+        let mut captures: Vec<Option<String>> = Vec::with_capacity(cap_count);
+        for n in 1..=cap_count {
+            let k = vm.interner.intern(&n.to_string());
+            let cv = get_prop_atom_checked(vm, r_oid, k)?;
+            if cv.is_undefined() {
+                captures.push(None);
+            } else {
+                captures.push(Some(to_string_checked(vm, cv)?));
+            }
+        }
+        let named_captures = get_prop_atom_checked(vm, r_oid, groups_atom)?;
+        let replacement = if functional_replace {
+            let mut call_args = Vec::with_capacity(cap_count + 4);
+            call_args.push(Value::from_str_id(vm.heap.alloc_string(matched.clone())));
+            for c in &captures {
+                match c {
+                    Some(cs) => call_args.push(Value::from_str_id(vm.heap.alloc_string(cs.clone()))),
+                    None => call_args.push(Value::UNDEFINED),
+                }
+            }
+            call_args.push(Value::from_number(position as f64));
+            call_args.push(s_val);
+            if !named_captures.is_undefined() {
+                call_args.push(named_captures);
+            }
+            let rv = vm.call_value(repl_arg, Value::UNDEFINED, &call_args)?;
+            to_string_checked(vm, rv)?
+        } else {
+            let nc_obj = if !named_captures.is_undefined() {
+                if named_captures.is_null() {
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "Cannot convert null to object",
+                    ));
+                }
+                if named_captures.is_obj() {
+                    named_captures
+                } else {
+                    box_primitive_obj(vm, named_captures)?
+                }
+            } else {
+                Value::UNDEFINED
+            };
+            regexp_get_substitution(
+                vm,
+                &matched,
+                &s_str,
+                s_u16_len,
+                position,
+                &captures,
+                nc_obj,
+                repl_str.as_deref().unwrap_or(""),
+            )?
+        };
+        if position >= next_source_pos {
+            accumulated.push_str(&slice_utf16_str(&s_str, next_source_pos, position));
+            accumulated.push_str(&replacement);
+            next_source_pos = position.saturating_add(matched_u16_len);
+        }
+    }
+    if next_source_pos < s_u16_len {
+        accumulated.push_str(&slice_utf16_str(&s_str, next_source_pos, s_u16_len));
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(accumulated)))
 }
 
 fn regexp_sym_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -20827,9 +21595,8 @@ fn regexp_sym_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
         ));
     };
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind == ObjKind::RegExp {
-        let ex = obj.extra as usize;
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
+        let ex = vm.heap.objects[oid as usize].extra as usize;
         let res = if let Some(s_sid) = arg0.as_str_id() {
             let r = &vm.heap.regexps[ex];
             let s = vm.heap.str_ref(s_sid);
@@ -20848,9 +21615,28 @@ fn regexp_sym_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
             hit.map_or(-1, |(start_u16, _)| start_u16 as i32),
         ));
     }
-    let s = to_string_checked(vm, arg0)?;
-    let s_val = Value::from_str_id(vm.heap.alloc_string(s));
-    str_search_inner(vm, s_val, &[this], false)
+    // ECMA-262 §22.2.6.11 `RegExp.prototype[Symbol.search](string)`
+    let s_val = if arg0.is_str() {
+        arg0
+    } else {
+        let s = to_string_checked(vm, arg0)?;
+        Value::from_str_id(vm.heap.alloc_string(s))
+    };
+    let prev_li = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+    let zero_v = Value::from_int(0);
+    if !same_value_es(vm, prev_li, zero_v) {
+        set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, zero_v)?;
+    }
+    let res = regexp_exec_abstract(vm, this, s_val)?;
+    let cur_li = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
+    if !same_value_es(vm, cur_li, prev_li) {
+        set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, prev_li)?;
+    }
+    if res.is_null() {
+        return Ok(Value::from_int(-1));
+    }
+    let index_atom = vm.interner.intern("index");
+    get_prop_atom_checked(vm, res.as_obj_id().unwrap(), index_atom)
 }
 
 fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -20863,25 +21649,18 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     };
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let limit_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind == ObjKind::RegExp && arg0.is_str() {
+    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) && arg0.is_str() {
         let s_sid = arg0.as_str_id().unwrap();
         if vm.heap.str_ref(s_sid).is_ascii() {
             let limit = if !limit_arg.is_undefined() {
-                let n = to_number_checked(vm, limit_arg)?;
-                let u = if !n.is_finite() || n == 0.0 {
-                    0u32
-                } else {
-                    (n.trunc().rem_euclid(4294967296.0)) as u32
-                };
-                Some(u as usize)
+                Some(to_uint32_checked(vm, limit_arg)? as usize)
             } else {
                 None
             };
             if limit == Some(0) {
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
             }
-            let ex = obj.extra as usize;
+            let ex = vm.heap.objects[oid as usize].extra as usize;
             let compiled = compile_regexp_extra(vm, ex)?;
             let lim = limit.unwrap_or(u32::MAX as usize);
             let s_len = vm.heap.str_ref(s_sid).len();
@@ -20940,13 +21719,91 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
         }
     }
-    let s_val = if arg0.is_str() {
-        arg0
+
+    // ECMA-262 §22.2.6.13 `RegExp.prototype[Symbol.split](string, limit)`
+    let s_str = if let Some(sid) = arg0.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
     } else {
-        let s = to_string_checked(vm, arg0)?;
-        Value::from_str_id(vm.heap.alloc_string(s))
+        to_string_checked(vm, arg0)?
     };
-    str_split_inner(vm, s_val, &[this, limit_arg], false)
+    let s_val = arg0
+        .as_str_id()
+        .map(Value::from_str_id)
+        .unwrap_or_else(|| Value::from_str_id(vm.heap.alloc_string(s_str.clone())));
+    let ctor = regexp_species_constructor(vm, oid)?;
+    let flags_val = get_prop_atom_checked(vm, oid, atoms::FLAGS)?;
+    let flags_str = to_string_checked(vm, flags_val)?;
+    let unicode_matching = flags_str.contains('u') || flags_str.contains('v');
+    let new_flags = if flags_str.contains('y') {
+        flags_str
+    } else {
+        format!("{flags_str}y")
+    };
+    let new_flags_val = Value::from_str_id(vm.heap.alloc_string(new_flags));
+    let splitter = vm.construct_value(ctor, &[this, new_flags_val])?;
+    let Some(splitter_oid) = splitter.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp split species constructor returned non-object",
+        ));
+    };
+    let lim = if limit_arg.is_undefined() {
+        u32::MAX
+    } else {
+        to_uint32_checked(vm, limit_arg)?
+    };
+    if lim == 0 {
+        return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+    }
+    let size = utf16_len_of_str(&s_str);
+    if size == 0 {
+        let z = regexp_exec_abstract(vm, splitter, s_val)?;
+        if !z.is_null() {
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+        }
+        return Ok(Value::from_obj_id(vm.heap.alloc_array(vec![s_val])));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while q < size {
+        set_prop_atom_strict(vm, splitter_oid, atoms::LAST_INDEX, Value::from_number(q as f64))?;
+        let z = regexp_exec_abstract(vm, splitter, s_val)?;
+        if z.is_null() {
+            q = regexp_engine::advance_string_index_utf16(&s_str, q, unicode_matching);
+            continue;
+        }
+        let li_v = get_prop_atom_checked(vm, splitter_oid, atoms::LAST_INDEX)?;
+        let e_u64 = to_length_checked(vm, li_v)?;
+        let e = (e_u64.min(size as u64)) as usize;
+        if e == p {
+            q = regexp_engine::advance_string_index_utf16(&s_str, q, unicode_matching);
+            continue;
+        }
+        let seg = slice_utf16_str(&s_str, p, q);
+        out.push(Value::from_str_id(vm.heap.alloc_string(seg)));
+        if out.len() as u32 >= lim {
+            return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+        }
+        p = e;
+        let z_oid = z.as_obj_id().unwrap();
+        let z_len_v = get_prop_atom_checked(vm, z_oid, atoms::LENGTH)?;
+        let num_caps = to_length_checked(vm, z_len_v)?.saturating_sub(1);
+        let cap_count = (num_caps as usize).min(100_000);
+        for i in 1..=cap_count {
+            let k = vm.interner.intern(&i.to_string());
+            let next_cap = get_prop_atom_checked(vm, z_oid, k)?;
+            out.push(next_cap);
+            if out.len() as u32 >= lim {
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+            }
+        }
+        q = p;
+    }
+    let tail = slice_utf16_str(&s_str, p, size);
+    out.push(Value::from_str_id(vm.heap.alloc_string(tail)));
+    Ok(Value::from_obj_id(vm.heap.alloc_array(out)))
 }
 
 fn unwrap_symbol_this(vm: &mut Vm, this: Value, method: &str) -> Result<u32, Value> {

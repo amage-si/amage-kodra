@@ -270,11 +270,12 @@ fn is_constructor_depth(vm: &Vm, v: Value, depth: usize) -> bool {
             if std::ptr::fn_addr_eq(nf.func, proxy_ctor_fn as crate::heap::NativeFnPtr) {
                 return true;
             }
-            vm.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
+            (vm.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
                 && matches!(
                     get_prop_attrs(vm, oid, atoms::PROTOTYPE),
                     Some((false, false, false))
-                )
+                ))
+                || vm.heap.accessors.contains_key(&(oid, atoms::PROTOTYPE))
         }
         _ => false,
     }
@@ -669,13 +670,15 @@ fn obj_get_own_prop_desc(vm: &mut Vm, oid: u32, key: Value) -> Result<Value, Val
         }
     }
     if obj.kind == ObjKind::RegExp && atom == atoms::LAST_INDEX {
-        let li = vm.heap.regexps[obj.extra as usize].last_index;
+        let li_val = vm.heap.get_own_prop(oid, atom).unwrap_or_else(|| {
+            Value::from_number(vm.heap.regexps[obj.extra as usize].last_index as f64)
+        });
         let frozen = (obj.flags & FLAG_FROZEN) != 0;
         let w = get_prop_attrs(vm, oid, atom).map_or(!frozen, |(w, _, _)| w && !frozen);
         return Ok(from_property_descriptor(
             vm,
             PropDesc {
-                value: Some(Value::from_number(li as f64)),
+                value: Some(li_val),
                 writable: Some(w),
                 get: None,
                 set: None,
@@ -1784,10 +1787,29 @@ fn lookup_realm_intrinsic_proto(
     intrinsic_name: &str,
 ) -> Option<u32> {
     let atom = vm.interner.lookup(intrinsic_name)?;
-    let ctor_oid = vm.heap.get_own_prop(realm_global, atom)?.as_obj_id()?;
-    vm.heap
-        .get_own_prop(ctor_oid, atoms::PROTOTYPE)?
-        .as_obj_id()
+    if let Some(ctor_oid) = vm.heap.get_own_prop(realm_global, atom).and_then(Value::as_obj_id) {
+        if let Some(p) = vm
+            .heap
+            .get_own_prop(ctor_oid, atoms::PROTOTYPE)
+            .and_then(Value::as_obj_id)
+        {
+            return Some(p);
+        }
+    }
+    if let Some(intl_atom) = vm.interner.lookup("Intl") {
+        if let Some(intl_oid) = vm.heap.get_own_prop(realm_global, intl_atom).and_then(Value::as_obj_id) {
+            if let Some(ctor_oid) = vm.heap.get_own_prop(intl_oid, atom).and_then(Value::as_obj_id) {
+                if let Some(p) = vm
+                    .heap
+                    .get_own_prop(ctor_oid, atoms::PROTOTYPE)
+                    .and_then(Value::as_obj_id)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// ECMA-262 §10.1.14 `GetPrototypeFromConstructor(constructor, intrinsicDefaultProto)`.
@@ -1852,7 +1874,9 @@ fn construct_with_new_target_inner(
                         .and_then(|a| vm.heap.get_own_prop(toid, a))
                         == Some(Value::TRUE);
                     if is_proxy_ctor {
-                        return proxy_ctor_fn(vm, Value::UNDEFINED, args);
+                        let t = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                        return proxy_create(vm, t, h);
                     }
                     let effective_nt = if same_value(vm, target, new_target) {
                         target
@@ -1914,7 +1938,9 @@ fn construct_with_new_target_inner(
             let nf = vm.heap.native_fns[obj.extra as usize];
             let func = nf.func;
             if std::ptr::fn_addr_eq(func, proxy_ctor_fn as crate::heap::NativeFnPtr) {
-                return proxy_ctor_fn(vm, Value::UNDEFINED, args);
+                let t = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                return proxy_create(vm, t, h);
             }
             if std::ptr::fn_addr_eq(func, weak_map_ctor_fn as crate::heap::NativeFnPtr) {
                 let proto = get_prototype_from_constructor(
@@ -1978,6 +2004,9 @@ fn construct_with_new_target_inner(
                 };
             }
             let ctor_name = vm.interner.resolve(nf.name).to_owned();
+            if vm.heap.accessors.contains_key(&(toid, atoms::PROTOTYPE)) {
+                let _ = crate::intl::try_materialize_lazy_proto(vm, toid);
+            }
             let default_proto = vm
                 .heap
                 .get_own_prop(toid, atoms::PROTOTYPE)
@@ -2123,6 +2152,13 @@ fn proxy_create(vm: &mut Vm, target: Value, handler: Value) -> Result<Value, Val
 }
 
 fn proxy_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor Proxy requires 'new'",
+        ));
+    }
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let handler = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     proxy_create(vm, target, handler)
@@ -5805,6 +5841,7 @@ pub fn create_realm(vm: &mut Vm) -> Result<Value, Value> {
     crate::builtins::install_builtins(vm);
     vm.heap.symbols = saved_symbols;
     hydrate_active_realm_protos(vm);
+    crate::intl::materialize_all_protos(vm);
 
     let other_global = vm.global_obj;
     let other_global_val = Value::from_obj_id(other_global);
