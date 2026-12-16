@@ -43,6 +43,78 @@ const PROP_TE_BRAND: &str = "\x01te:brand";
 const PROP_TD_ENC: &str = "\x01td:encoding";
 const PROP_TD_FATAL: &str = "\x01td:fatal";
 const PROP_TD_IGNORE_BOM: &str = "\x01td:ignore_bom";
+const PROP_AB_IMMUTABLE: &str = "\x01ab:immutable";
+
+/// Returns `true` iff `ab_oid` is an immutable `ArrayBuffer`.
+#[inline]
+pub fn is_array_buffer_immutable(vm: &Vm, ab_oid: u32) -> bool {
+    let Some(atom) = vm.interner.lookup(PROP_AB_IMMUTABLE) else {
+        return false;
+    };
+    vm.heap
+        .get_own_prop(ab_oid, atom)
+        .is_some_and(|v| v == Value::TRUE)
+}
+
+#[inline]
+pub(crate) fn set_array_buffer_immutable(vm: &mut Vm, ab_oid: u32) {
+    let atom = vm.interner.intern(PROP_AB_IMMUTABLE);
+    vm.heap.set_own_prop(ab_oid, atom, Value::TRUE);
+}
+
+/// Returns `true` iff `ta_oid`'s backing `ArrayBuffer` is immutable.
+#[inline]
+pub(crate) fn is_typed_array_immutable(vm: &Vm, ta_oid: u32) -> bool {
+    let buf_oid = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize].buffer_oid;
+    is_array_buffer_immutable(vm, buf_oid)
+}
+
+/// Host operation `$262.detachArrayBuffer(buffer)` (ECMA-262 §25.1.3.3 `DetachArrayBuffer`).
+pub fn detach_array_buffer(vm: &mut Vm, val: Value) -> Result<(), Value> {
+    let (oid, extra) = require_array_buffer(vm, val, false)?;
+    if is_array_buffer_immutable(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot detach an immutable ArrayBuffer",
+        ));
+    }
+    let buf = &mut vm.heap.array_buffers[extra];
+    if !buf.detached {
+        let cap = buf.data.capacity();
+        buf.data.clear();
+        buf.data.shrink_to_fit();
+        buf.detached = true;
+        vm.heap.release_bytes(cap);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinaryCtorKind {
+    ArrayBuffer,
+    SharedArrayBuffer,
+    DataView,
+    TypedArray(TypedArrayKind),
+}
+
+pub(crate) fn classify_binary_ctor(func: NativeFnPtr) -> Option<BinaryCtorKind> {
+    if std::ptr::fn_addr_eq(func, array_buffer_ctor as NativeFnPtr) {
+        return Some(BinaryCtorKind::ArrayBuffer);
+    }
+    if std::ptr::fn_addr_eq(func, shared_array_buffer_ctor as NativeFnPtr) {
+        return Some(BinaryCtorKind::SharedArrayBuffer);
+    }
+    if std::ptr::fn_addr_eq(func, data_view_ctor as NativeFnPtr) {
+        return Some(BinaryCtorKind::DataView);
+    }
+    for kind in ALL_TA_KINDS {
+        if std::ptr::fn_addr_eq(func, ta_ctor_fn_for_kind(kind)) {
+            return Some(BinaryCtorKind::TypedArray(kind));
+        }
+    }
+    None
+}
 
 const TA_ITER_KEYS: i32 = 1;
 const TA_ITER_VALUES: i32 = 2;
@@ -218,10 +290,58 @@ fn to_u32_wrapping(f: f64) -> u32 {
     Value::to_i32_from_f64(f) as u32
 }
 
-/// ECMA-262 §7.1.5 `ToIntegerOrInfinity(val)` with `-0.0` normalized to `+0.0`.
+#[inline]
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+/// ECMA-262 §7.1.5 `ToIntegerOrInfinity(val)` with `-0.0` normalized to `+0.0`
+/// and full Unicode `WhiteSpace | LineTerminator` (including `\u{FEFF}` BOM) trimming.
 #[inline]
 fn to_int_or_inf(vm: &mut Vm, val: Value) -> Result<f64, Value> {
-    let n = to_integer_or_infinity(vm, val)?;
+    if let Some(sid) = val.as_str_id() {
+        let s = vm.heap.str_ref(sid);
+        if s.contains('\u{FEFF}') || s.contains('\u{2028}') || s.contains('\u{2029}') {
+            let trimmed = s.trim_matches(is_js_whitespace).to_owned();
+            let clean_val = Value::from_str_id(vm.heap.alloc_string(trimmed));
+            let n = to_integer_or_infinity(vm, clean_val)?;
+            return Ok(if n == 0.0 { 0.0 } else { n });
+        }
+    }
+    let prim = if val.is_obj() {
+        let p = to_primitive(vm, val, true)?;
+        if let Some(sid) = p.as_str_id() {
+            let s = vm.heap.str_ref(sid);
+            if s.contains('\u{FEFF}') || s.contains('\u{2028}') || s.contains('\u{2029}') {
+                let trimmed = s.trim_matches(is_js_whitespace).to_owned();
+                Value::from_str_id(vm.heap.alloc_string(trimmed))
+            } else {
+                p
+            }
+        } else {
+            p
+        }
+    } else {
+        val
+    };
+    let n = to_integer_or_infinity(vm, prim)?;
     Ok(if n == 0.0 { 0.0 } else { n })
 }
 
@@ -615,10 +735,9 @@ fn collect_from_iter_method(
 // Core TypedArray Buffer Inspection & Element Read/Write Primitives
 // ============================================================================
 
-/// Fast single-lookup raw view resolution for a `TypedArray` object (used by both VM and JIT).
-/// Returns `Some((data_ptr, elem_len, kind))` iff the view is attached and within buffer bounds.
+/// Fast single-lookup raw view resolution for a `TypedArray` object (read-only: allows immutable buffers).
 #[inline(always)]
-pub fn resolve_typed_array_raw(vm: &Vm, ta_oid: u32) -> Option<(*mut u8, usize, TypedArrayKind)> {
+fn resolve_typed_array_raw_ro(vm: &Vm, ta_oid: u32) -> Option<(*const u8, usize, TypedArrayKind)> {
     let obj = vm.heap.objects.get(ta_oid as usize)?;
     if obj.kind != ObjKind::TypedArray {
         return None;
@@ -645,14 +764,28 @@ pub fn resolve_typed_array_raw(vm: &Vm, ta_oid: u32) -> Option<(*mut u8, usize, 
             (buf_len - ta.byte_offset) / elem_size
         }
     };
-    // SAFETY: `ta.byte_offset <= buf_len` is verified above; raw pointer is valid until buffer
-    // reallocation/resize/detach.
-    let ptr = unsafe { (buf.data.as_ptr() as *mut u8).add(ta.byte_offset) };
+    let ptr = unsafe { buf.data.as_ptr().add(ta.byte_offset) };
     Some((ptr, elem_len, ta.kind))
 }
 
-/// Fast single-lookup raw view resolution for a `DataView` object (used by both VM and JIT).
-/// Returns `Some((data_ptr, byte_len))` iff the view is attached and within buffer bounds.
+/// Fast single-lookup mutable raw view resolution for a `TypedArray` object (used by VM and JIT).
+/// Returns `Some((data_ptr, elem_len, kind))` iff the view is mutable, attached, and within bounds.
+#[inline(always)]
+pub fn resolve_typed_array_raw(vm: &Vm, ta_oid: u32) -> Option<(*mut u8, usize, TypedArrayKind)> {
+    let obj = vm.heap.objects.get(ta_oid as usize)?;
+    if obj.kind != ObjKind::TypedArray {
+        return None;
+    }
+    let ta = *vm.heap.typed_arrays.get(obj.extra as usize)?;
+    if is_array_buffer_immutable(vm, ta.buffer_oid) {
+        return None;
+    }
+    let (ptr, elem_len, kind) = resolve_typed_array_raw_ro(vm, ta_oid)?;
+    Some((ptr as *mut u8, elem_len, kind))
+}
+
+/// Fast single-lookup mutable raw view resolution for a `DataView` object (used by VM and JIT).
+/// Returns `Some((data_ptr, byte_len))` iff the view is mutable, attached, and within bounds.
 #[inline(always)]
 pub fn resolve_data_view_raw(vm: &Vm, dv_oid: u32) -> Option<(*mut u8, usize)> {
     let obj = vm.heap.objects.get(dv_oid as usize)?;
@@ -660,6 +793,9 @@ pub fn resolve_data_view_raw(vm: &Vm, dv_oid: u32) -> Option<(*mut u8, usize)> {
         return None;
     }
     let dv = *vm.heap.data_views.get(obj.extra as usize)?;
+    if is_array_buffer_immutable(vm, dv.buffer_oid) {
+        return None;
+    }
     let buf_obj = vm.heap.objects.get(dv.buffer_oid as usize)?;
     let buf = vm.heap.array_buffers.get(buf_obj.extra as usize)?;
     if buf.detached {
@@ -812,7 +948,7 @@ fn require_typed_array(vm: &mut Vm, val: Value) -> Result<u32, Value> {
     ))
 }
 
-/// ECMA-262 `ValidateTypedArray(O)`: require TypedArray AND not detached / out-of-bounds.
+/// ECMA-262 `ValidateTypedArray(O, order, ~read~)`: require TypedArray AND not detached / out-of-bounds.
 fn validate_typed_array(vm: &mut Vm, val: Value) -> Result<(u32, usize), Value> {
     let oid = require_typed_array(vm, val)?;
     if is_typed_array_out_of_bounds(vm, oid) {
@@ -826,8 +962,29 @@ fn validate_typed_array(vm: &mut Vm, val: Value) -> Result<(u32, usize), Value> 
     Ok((oid, len))
 }
 
+/// ECMA-262 `ValidateTypedArray(O, order, ~write~)`: require mutable, attached, in-bounds TypedArray.
+fn validate_typed_array_write(vm: &mut Vm, val: Value) -> Result<(u32, usize), Value> {
+    let oid = require_typed_array(vm, val)?;
+    if is_typed_array_immutable(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot mutate a TypedArray backed by an immutable ArrayBuffer",
+        ));
+    }
+    if is_typed_array_out_of_bounds(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    }
+    let len = typed_array_length(vm, oid);
+    Ok((oid, len))
+}
+
 /// Read element at valid index `idx` from `ta_oid` (caller ensures `idx < typed_array_length`).
-fn read_ta_elem_unchecked(vm: &mut Vm, ta_oid: u32, idx: usize) -> Value {
+pub(crate) fn read_ta_elem_unchecked(vm: &mut Vm, ta_oid: u32, idx: usize) -> Value {
     let ta = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize];
     let buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
     let elem_size = ta.kind.element_size();
@@ -966,7 +1123,7 @@ fn write_ta_elem_js(vm: &mut Vm, ta_oid: u32, idx: usize, val: Value) -> Result<
 
 /// ECMA-262 §7.1.21 `CanonicalNumericIndexString(argument)`.
 /// Returns `Some(n)` iff `argument === "-0"` or `ToString(ToNumber(argument)) === argument`.
-fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+pub(crate) fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
@@ -1008,7 +1165,7 @@ fn canonical_numeric_index_string(s: &str) -> Option<f64> {
 
 /// ECMA-262 §10.4.5.12 `IsValidIntegerIndex(O, index)`.
 #[inline]
-fn is_valid_integer_index(vm: &Vm, ta_oid: u32, index: f64) -> Option<usize> {
+pub(crate) fn is_valid_integer_index(vm: &Vm, ta_oid: u32, index: f64) -> Option<usize> {
     if is_typed_array_out_of_bounds(vm, ta_oid) {
         return None;
     }
@@ -1069,7 +1226,7 @@ pub(crate) fn get_typed_array_elem(
             return Ok(Some(Value::UNDEFINED));
         }
         let idx = i as usize;
-        let Some((ptr, len, kind)) = resolve_typed_array_raw(vm, ta_oid) else {
+        let Some((ptr, len, kind)) = resolve_typed_array_raw_ro(vm, ta_oid) else {
             return Ok(Some(Value::UNDEFINED));
         };
         if idx >= len {
@@ -1134,6 +1291,22 @@ pub(crate) fn get_typed_array_elem(
     }
 }
 
+/// ECMA-262 §10.4.5.14 `TypedArraySetElement(O, index, value)`.
+/// Always converts `val` FIRST (even if `index` is invalid/detached), then writes if valid.
+pub(crate) fn ta_set_elem_checked(
+    vm: &mut Vm,
+    ta_oid: u32,
+    index: f64,
+    val: Value,
+) -> Result<(), Value> {
+    let kind = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize].kind;
+    let conv = convert_value_for_kind(vm, kind, val)?;
+    if let Some(idx) = is_valid_integer_index(vm, ta_oid, index) {
+        write_ta_elem_converted(vm, ta_oid, idx, &conv);
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn set_typed_array_elem(
     vm: &mut Vm,
@@ -1142,6 +1315,9 @@ pub(crate) fn set_typed_array_elem(
     val: Value,
 ) -> Result<bool, Value> {
     if let Some(i) = key.as_int() {
+        if is_typed_array_immutable(vm, ta_oid) {
+            return Ok(true);
+        }
         if val.is_number() {
             let kind = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize].kind;
             if !kind.is_bigint() {
@@ -1221,6 +1397,9 @@ pub(crate) fn set_typed_array_elem(
     let Some(idx_f64) = key_to_canonical_numeric(vm, key)? else {
         return Ok(false);
     };
+    if is_typed_array_immutable(vm, ta_oid) {
+        return Ok(true);
+    }
     // ECMA-262 §10.4.5.14: Convert value FIRST even if index is out of bounds or buffer is detached!
     let kind = vm.heap.typed_arrays[vm.heap.objects[ta_oid as usize].extra as usize].kind;
     let conv = convert_value_for_kind(vm, kind, val)?;
@@ -1284,6 +1463,7 @@ fn ab_ctor_common(
     this: Value,
     args: &[Value],
     shared: bool,
+    resolve_proto: Option<&mut dyn FnMut(&mut Vm) -> Result<u32, Value>>,
 ) -> Result<Value, Value> {
     let length_val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let options_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -1311,6 +1491,14 @@ fn ab_ctor_common(
         None
     };
 
+    // ECMA-262 §25.1.3.1 / §25.2.2.1: OrdinaryCreateFromConstructor runs AFTER
+    // comparing byteLength <= maxByteLength!
+    let custom_proto = if let Some(f) = resolve_proto {
+        Some(f(vm)?)
+    } else {
+        None
+    };
+
     let data = alloc_zeroed_bytes(vm, byte_length)?;
     let ab_data = ArrayBufferData {
         data,
@@ -1318,15 +1506,31 @@ fn ab_ctor_common(
         detached: false,
         shared,
     };
-    Ok(alloc_or_adopt_array_buffer(vm, this, ab_data))
+    let res = alloc_or_adopt_array_buffer(vm, this, ab_data);
+    if let (Some(oid), Some(p)) = (res.as_obj_id(), custom_proto) {
+        if p != INVALID_OBJ {
+            vm.heap.set_proto(oid, p);
+            vm.note_proto_mutation(oid);
+        }
+    }
+    Ok(res)
+}
+
+pub(crate) fn construct_ab_with_proto(
+    vm: &mut Vm,
+    args: &[Value],
+    shared: bool,
+    mut resolve_proto: impl FnMut(&mut Vm) -> Result<u32, Value>,
+) -> Result<Value, Value> {
+    ab_ctor_common(vm, Value::UNDEFINED, args, shared, Some(&mut resolve_proto))
 }
 
 fn array_buffer_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    ab_ctor_common(vm, this, args, false)
+    ab_ctor_common(vm, this, args, false, None)
 }
 
 fn shared_array_buffer_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    ab_ctor_common(vm, this, args, true)
+    ab_ctor_common(vm, this, args, true, None)
 }
 
 fn array_buffer_is_view(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -1368,6 +1572,63 @@ fn ab_get_resizable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, 
 fn ab_get_detached(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let (_, extra) = require_array_buffer(vm, this, false)?;
     Ok(Value::from_bool(vm.heap.array_buffers[extra].detached))
+}
+
+fn ab_get_immutable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let (oid, _) = require_array_buffer(vm, this, false)?;
+    Ok(Value::from_bool(is_array_buffer_immutable(vm, oid)))
+}
+
+fn ab_slice_to_immutable(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, extra) = require_array_buffer(vm, this, false)?;
+    if vm.heap.array_buffers[extra].detached {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot perform ArrayBuffer.prototype.sliceToImmutable on a detached ArrayBuffer",
+        ));
+    }
+    let len = vm.heap.array_buffers[extra].data.len();
+    let start_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let end_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+
+    let first = to_relative_index(vm, start_arg, len)?;
+    let final_idx = if end_arg.is_undefined() {
+        len
+    } else {
+        to_relative_index(vm, end_arg, len)?
+    };
+    let new_len = final_idx.saturating_sub(first);
+
+    if vm.heap.array_buffers[extra].detached {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "ArrayBuffer was detached during sliceToImmutable",
+        ));
+    }
+    let cur_len = vm.heap.array_buffers[extra].data.len();
+    if cur_len < final_idx {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            "ArrayBuffer shrank below sliceToImmutable end offset",
+        ));
+    }
+
+    let mut data = alloc_zeroed_bytes(vm, new_len as u64)?;
+    if new_len > 0 {
+        let src = &vm.heap.array_buffers[extra].data[first..first + new_len];
+        data.copy_from_slice(src);
+    }
+    let new_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
+        data,
+        max_byte_length: None,
+        detached: false,
+        shared: false,
+    });
+    set_array_buffer_immutable(vm, new_oid);
+    Ok(Value::from_obj_id(new_oid))
 }
 
 fn ab_slice_common(
@@ -1420,6 +1681,13 @@ fn ab_slice_common(
                 vm,
                 "TypeError",
                 "Species constructor returned a detached ArrayBuffer",
+            ));
+        }
+        if !shared && is_array_buffer_immutable(vm, new_oid) {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "Species constructor returned an immutable ArrayBuffer",
             ));
         }
         if new_oid == this_oid {
@@ -1544,13 +1812,20 @@ fn ab_resize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::UNDEFINED)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbTransferMode {
+    PreserveResizability,
+    FixedLength,
+    Immutable,
+}
+
 fn ab_transfer_common(
     vm: &mut Vm,
     this: Value,
     args: &[Value],
-    preserve_resizability: bool,
+    mode: AbTransferMode,
 ) -> Result<Value, Value> {
-    let (_, extra) = require_array_buffer(vm, this, false)?;
+    let (oid, extra) = require_array_buffer(vm, this, false)?;
     let new_len_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let new_byte_len = if new_len_arg.is_undefined() {
         if vm.heap.array_buffers[extra].detached {
@@ -1568,7 +1843,14 @@ fn ab_transfer_common(
             "Cannot transfer a detached ArrayBuffer",
         ));
     }
-    let new_max = if preserve_resizability {
+    if is_array_buffer_immutable(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot transfer an immutable ArrayBuffer",
+        ));
+    }
+    let new_max = if mode == AbTransferMode::PreserveResizability {
         vm.heap.array_buffers[extra].max_byte_length
     } else {
         None
@@ -1598,15 +1880,22 @@ fn ab_transfer_common(
         detached: false,
         shared: false,
     });
+    if mode == AbTransferMode::Immutable {
+        set_array_buffer_immutable(vm, new_oid);
+    }
     Ok(Value::from_obj_id(new_oid))
 }
 
 fn ab_transfer(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    ab_transfer_common(vm, this, args, true)
+    ab_transfer_common(vm, this, args, AbTransferMode::PreserveResizability)
 }
 
 fn ab_transfer_to_fixed_length(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    ab_transfer_common(vm, this, args, false)
+    ab_transfer_common(vm, this, args, AbTransferMode::FixedLength)
+}
+
+fn ab_transfer_to_immutable(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    ab_transfer_common(vm, this, args, AbTransferMode::Immutable)
 }
 
 fn sab_get_byte_length(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -1721,17 +2010,51 @@ fn ta_ctor_common(
     args: &[Value],
     kind: TypedArrayKind,
 ) -> Result<Value, Value> {
+    ta_ctor_with_proto(vm, this, args, kind, None)
+}
+
+pub(crate) fn construct_ta_with_proto(
+    vm: &mut Vm,
+    args: &[Value],
+    kind: TypedArrayKind,
+    mut resolve_proto: impl FnMut(&mut Vm) -> Result<u32, Value>,
+) -> Result<Value, Value> {
+    ta_ctor_with_proto(vm, Value::UNDEFINED, args, kind, Some(&mut resolve_proto))
+}
+
+fn apply_custom_proto(vm: &mut Vm, val: Value, custom_proto: Option<u32>) -> Value {
+    if let (Some(oid), Some(p)) = (val.as_obj_id(), custom_proto) {
+        if p != INVALID_OBJ {
+            vm.heap.set_proto(oid, p);
+            vm.note_proto_mutation(oid);
+        }
+    }
+    val
+}
+
+fn ta_ctor_with_proto(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    kind: TypedArrayKind,
+    resolve_proto: Option<&mut dyn FnMut(&mut Vm) -> Result<u32, Value>>,
+) -> Result<Value, Value> {
     let elem_size = kind.element_size();
 
     // Overload 1: `new TA()` -> 0-length
     if args.is_empty() {
+        let custom_proto = if let Some(f) = resolve_proto {
+            Some(f(vm)?)
+        } else {
+            None
+        };
         let buf_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
             data: Vec::new(),
             max_byte_length: None,
             detached: false,
             shared: false,
         });
-        return Ok(alloc_or_adopt_typed_array(
+        let res = alloc_or_adopt_typed_array(
             vm,
             this,
             TypedArrayData {
@@ -1740,14 +2063,21 @@ fn ta_ctor_common(
                 byte_offset: 0,
                 byte_length: Some(0),
             },
-        ));
+        );
+        return Ok(apply_custom_proto(vm, res, custom_proto));
     }
 
     let first = args[0];
 
     // Overload 2: `new TA(length)` (non-object argument)
     if !first.is_obj() {
+        // ECMA-262 §23.2.5.1 step 6.c: ToIndex(firstArgument) runs BEFORE AllocateTypedArray!
         let len = to_index_u64(vm, first)?;
+        let custom_proto = if let Some(f) = resolve_proto {
+            Some(f(vm)?)
+        } else {
+            None
+        };
         let byte_len = len.checked_mul(elem_size as u64).ok_or_else(|| {
             throw_error_kind(vm, "RangeError", "Invalid typed array length")
         })?;
@@ -1758,7 +2088,7 @@ fn ta_ctor_common(
             detached: false,
             shared: false,
         });
-        return Ok(alloc_or_adopt_typed_array(
+        let res = alloc_or_adopt_typed_array(
             vm,
             this,
             TypedArrayData {
@@ -1767,8 +2097,17 @@ fn ta_ctor_common(
                 byte_offset: 0,
                 byte_length: Some(byte_len as usize),
             },
-        ));
+        );
+        return Ok(apply_custom_proto(vm, res, custom_proto));
     }
+
+    // ECMA-262 §23.2.5.1 step 6.b: AllocateTypedArray(constructorName, NewTarget, proto)
+    // runs BEFORE inspecting/initializing from the object argument!
+    let custom_proto = if let Some(f) = resolve_proto {
+        Some(f(vm)?)
+    } else {
+        None
+    };
 
     let first_oid = first.as_obj_id().unwrap();
     let first_obj_kind = vm.heap.objects[first_oid as usize].kind;
@@ -1807,7 +2146,7 @@ fn ta_ctor_common(
                 detached: false,
                 shared: false,
             });
-            return Ok(alloc_or_adopt_typed_array(
+            let res = alloc_or_adopt_typed_array(
                 vm,
                 this,
                 TypedArrayData {
@@ -1816,7 +2155,8 @@ fn ta_ctor_common(
                     byte_offset: 0,
                     byte_length: Some(byte_len as usize),
                 },
-            ));
+            );
+            return Ok(apply_custom_proto(vm, res, custom_proto));
         }
 
         let buf_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
@@ -1835,6 +2175,7 @@ fn ta_ctor_common(
                 byte_length: Some(byte_len as usize),
             },
         );
+        let dst_val = apply_custom_proto(vm, dst_val, custom_proto);
         let dst_oid = dst_val.as_obj_id().unwrap();
         for i in 0..src_len {
             let v = read_ta_elem_unchecked(vm, first_oid, i);
@@ -1927,7 +2268,7 @@ fn ta_ctor_common(
             }
         };
 
-        return Ok(alloc_or_adopt_typed_array(
+        let res = alloc_or_adopt_typed_array(
             vm,
             this,
             TypedArrayData {
@@ -1936,13 +2277,43 @@ fn ta_ctor_common(
                 byte_offset: offset as usize,
                 byte_length: view_byte_len,
             },
-        ));
+        );
+        return Ok(apply_custom_proto(vm, res, custom_proto));
     }
 
     // Overload 5: `new TA(iterableOrArrayLike)`
     let using_iter = get_sym_prop(vm, first, SYM_ITERATOR)?;
     if !using_iter.is_nullish() {
-        let items = collect_from_iter_method(vm, first, using_iter)?;
+        // Fast path for dense standard `Array` with unmodified `Array.prototype[Symbol.iterator]`
+        // AND unmodified `%ArrayIteratorPrototype%.next`!
+        let iter_next_unmodified = get_hidden_global(vm, "\x01arr_iter_proto")
+            .and_then(Value::as_obj_id)
+            .and_then(|ip| vm.heap.get_own_prop(ip, atoms::NEXT))
+            .and_then(Value::as_obj_id)
+            .is_some_and(|fn_oid| {
+                let obj = vm.heap.objects[fn_oid as usize];
+                obj.kind == ObjKind::NativeFn
+                    && std::ptr::fn_addr_eq(
+                        vm.heap.native_fns[obj.extra as usize].func,
+                        arr_or_ta_iterator_next as NativeFnPtr,
+                    )
+            });
+        let fast_arr = first_obj_kind == ObjKind::Array
+            && (vm.heap.objects[first_oid as usize].flags & crate::heap::FLAG_ARGUMENTS) == 0
+            && vm.orig_array_iter == Some(using_iter)
+            && iter_next_unmodified
+            && vm.heap.get_proto(first_oid) == vm.heap.array_proto;
+        let items = if fast_arr {
+            let arr_extra = vm.heap.objects[first_oid as usize].extra as usize;
+            let raw = vm.heap.arrays[arr_extra].clone();
+            if raw.iter().any(|&v| v == Value::EMPTY) {
+                collect_from_iter_method(vm, first, using_iter)?
+            } else {
+                raw
+            }
+        } else {
+            collect_from_iter_method(vm, first, using_iter)?
+        };
         let len = items.len();
         let byte_len = (len as u64)
             .checked_mul(elem_size as u64)
@@ -1964,6 +2335,7 @@ fn ta_ctor_common(
                 byte_length: Some(byte_len as usize),
             },
         );
+        let dst_val = apply_custom_proto(vm, dst_val, custom_proto);
         let dst_oid = dst_val.as_obj_id().unwrap();
         for (i, v) in items.into_iter().enumerate() {
             write_ta_elem_js(vm, dst_oid, i, v)?;
@@ -1994,6 +2366,7 @@ fn ta_ctor_common(
             byte_length: Some(byte_len as usize),
         },
     );
+    let dst_val = apply_custom_proto(vm, dst_val, custom_proto);
     let dst_oid = dst_val.as_obj_id().unwrap();
     for i in 0..len as usize {
         let v = vm.get_elem(first, Value::from_number(i as f64))?;
@@ -2039,10 +2412,19 @@ fn ta_ctor_biguint64(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     ta_ctor_common(vm, this, args, TypedArrayKind::BigUint64)
 }
 
-/// ECMA-262 §23.2.4.2 `TypedArrayCreate(constructor, argumentList)`.
-fn typed_array_create(vm: &mut Vm, ctor: Value, args: &[Value]) -> Result<u32, Value> {
+/// ECMA-262 §23.2.4.2 `TypedArrayCreateFromConstructor(constructor, argumentList [, accessMode])`.
+fn typed_array_create(
+    vm: &mut Vm,
+    ctor: Value,
+    args: &[Value],
+    write: bool,
+) -> Result<u32, Value> {
     let new_ta = vm.construct_value(ctor, args)?;
-    let (oid, cur_len) = validate_typed_array(vm, new_ta)?;
+    let (oid, cur_len) = if write {
+        validate_typed_array_write(vm, new_ta)?
+    } else {
+        validate_typed_array(vm, new_ta)?
+    };
     if args.len() == 1 {
         if let Some(min_len) = args[0].as_number() {
             if (cur_len as f64) < min_len {
@@ -2057,18 +2439,19 @@ fn typed_array_create(vm: &mut Vm, ctor: Value, args: &[Value]) -> Result<u32, V
     Ok(oid)
 }
 
-/// ECMA-262 §23.2.4.3 `TypedArraySpeciesCreate(exemplar, argumentList)`.
+/// ECMA-262 §23.2.4.3 `TypedArraySpeciesCreate(exemplar, argumentList [, accessMode])`.
 fn typed_array_species_create(
     vm: &mut Vm,
     exemplar_oid: u32,
     args: &[Value],
+    write: bool,
 ) -> Result<u32, Value> {
     let exemplar_kind =
         vm.heap.typed_arrays[vm.heap.objects[exemplar_oid as usize].extra as usize].kind;
     let default_ctor =
         get_hidden_global(vm, ta_ctor_global_key(exemplar_kind)).unwrap_or(Value::UNDEFINED);
     let ctor = species_constructor(vm, Value::from_obj_id(exemplar_oid), default_ctor)?;
-    let new_oid = typed_array_create(vm, ctor, args)?;
+    let new_oid = typed_array_create(vm, ctor, args, write)?;
     let new_kind = vm.heap.typed_arrays[vm.heap.objects[new_oid as usize].extra as usize].kind;
     if new_kind.is_bigint() != exemplar_kind.is_bigint() {
         return Err(throw_error_kind(
@@ -2105,7 +2488,7 @@ fn ta_static_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     if !using_iter.is_nullish() {
         let items = collect_from_iter_method(vm, source, using_iter)?;
         let len = items.len();
-        let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)])?;
+        let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)], true)?;
         let target_val = Value::from_obj_id(target_oid);
         for (k, v) in items.into_iter().enumerate() {
             let mapped = if mapping {
@@ -2127,7 +2510,7 @@ fn ta_static_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     }
     let len_val = get_prop_str(vm, source, "length")?;
     let len = to_length_u64(vm, len_val)?;
-    let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)])?;
+    let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)], true)?;
     let target_val = Value::from_obj_id(target_oid);
     for k in 0..len as usize {
         let v = vm.get_elem(source, Value::from_number(k as f64))?;
@@ -2151,7 +2534,7 @@ fn ta_static_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         ));
     }
     let len = args.len();
-    let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)])?;
+    let target_oid = typed_array_create(vm, this, &[Value::from_number(len as f64)], true)?;
     let target_val = Value::from_obj_id(target_oid);
     for (k, &v) in args.iter().enumerate() {
         vm.set_elem(target_val, Value::from_number(k as f64), v)?;
@@ -2215,7 +2598,7 @@ fn ta_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 }
 
 fn ta_copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (oid, len) = validate_typed_array(vm, this)?;
+    let (oid, len) = validate_typed_array_write(vm, this)?;
     let target_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let start_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let end_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
@@ -2257,7 +2640,7 @@ fn ta_copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
 }
 
 fn ta_fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (oid, len) = validate_typed_array(vm, this)?;
+    let (oid, len) = validate_typed_array_write(vm, this)?;
     let kind = vm.heap.typed_arrays[vm.heap.objects[oid as usize].extra as usize].kind;
     let val_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let start_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -2288,6 +2671,13 @@ fn ta_fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 
 fn ta_set(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let target_oid = require_typed_array(vm, this)?;
+    if is_typed_array_immutable(vm, target_oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot mutate a TypedArray backed by an immutable ArrayBuffer",
+        ));
+    }
     let source = args.first().copied().unwrap_or(Value::UNDEFINED);
     let offset_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
 
@@ -2422,13 +2812,6 @@ fn ta_set(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     for k in 0..src_len as usize {
         let v = vm.get_elem(source, Value::from_number(k as f64))?;
         let conv = convert_value_for_kind(vm, dst_kind, v)?;
-        if is_typed_array_out_of_bounds(vm, target_oid) {
-            return Err(throw_error_kind(
-                vm,
-                "TypeError",
-                "Target TypedArray became detached or out of bounds during set",
-            ));
-        }
         let idx = target_offset + k;
         write_ta_elem_converted(vm, target_oid, idx, &conv);
     }
@@ -2502,7 +2885,7 @@ fn ta_subarray(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         ]
     };
 
-    let new_oid = typed_array_species_create(vm, oid, &ctor_args)?;
+    let new_oid = typed_array_species_create(vm, oid, &ctor_args, false)?;
     Ok(Value::from_obj_id(new_oid))
 }
 
@@ -2518,7 +2901,7 @@ fn ta_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         to_relative_index(vm, end_arg, len)?
     };
     let count = final_idx.saturating_sub(k);
-    let dst_oid = typed_array_species_create(vm, oid, &[Value::from_number(count as f64)])?;
+    let dst_oid = typed_array_species_create(vm, oid, &[Value::from_number(count as f64)], true)?;
 
     if count > 0 {
         if is_typed_array_out_of_bounds(vm, oid) {
@@ -2724,7 +3107,7 @@ fn ta_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value
 }
 
 fn ta_reverse(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let (oid, len) = validate_typed_array(vm, this)?;
+    let (oid, len) = validate_typed_array_write(vm, this)?;
     let ta = vm.heap.typed_arrays[vm.heap.objects[oid as usize].extra as usize];
     let es = ta.kind.element_size();
     let buf_extra = vm.heap.objects[ta.buffer_oid as usize].extra as usize;
@@ -2927,7 +3310,7 @@ fn ta_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             "TypedArray.prototype.sort comparator must be a function or undefined",
         ));
     }
-    let (oid, len) = validate_typed_array(vm, this)?;
+    let (oid, len) = validate_typed_array_write(vm, this)?;
     let sorted = ta_sort_elements(vm, oid, len, comparefn)?;
     if !is_typed_array_out_of_bounds(vm, oid) {
         let cur_len = typed_array_length(vm, oid);
@@ -3021,7 +3404,7 @@ fn ta_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let dst_oid = typed_array_species_create(vm, oid, &[Value::from_number(len as f64)])?;
+    let dst_oid = typed_array_species_create(vm, oid, &[Value::from_number(len as f64)], true)?;
     let dst_val = Value::from_obj_id(dst_oid);
     for k in 0..len {
         let v = read_ta_elem_safe(vm, oid, k);
@@ -3050,7 +3433,8 @@ fn ta_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             kept.push(v);
         }
     }
-    let dst_oid = typed_array_species_create(vm, oid, &[Value::from_number(kept.len() as f64)])?;
+    let dst_oid =
+        typed_array_species_create(vm, oid, &[Value::from_number(kept.len() as f64)], true)?;
     let dst_val = Value::from_obj_id(dst_oid);
     for (i, v) in kept.into_iter().enumerate() {
         vm.set_elem(dst_val, Value::from_number(i as f64), v)?;
@@ -3444,6 +3828,13 @@ fn uint8_from_hex(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
 
 fn uint8_set_from_hex(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let (oid, len) = require_uint8_array(vm, this)?;
+    if is_typed_array_immutable(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot mutate a Uint8Array backed by an immutable ArrayBuffer",
+        ));
+    }
     let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let Some(sid) = s_arg.as_str_id() else {
         return Err(throw_error_kind(
@@ -3557,8 +3948,23 @@ fn parse_b64_last_chunk(vm: &mut Vm, options: Value) -> Result<Base64LastChunk, 
     }
 }
 
+fn require_uint8_array_unvalidated(vm: &mut Vm, val: Value) -> Result<u32, Value> {
+    let oid = require_typed_array(vm, val)?;
+    let kind = vm.heap.typed_arrays[vm.heap.objects[oid as usize].extra as usize].kind;
+    if kind != TypedArrayKind::Uint8 {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method requires a Uint8Array receiver",
+        ));
+    }
+    Ok(oid)
+}
+
 fn uint8_to_base64(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (oid, _) = require_uint8_array(vm, this)?;
+    // ES2025 Uint8Array.prototype.toBase64: validate Uint8Array brand first, read options
+    // (observable side effects), THEN check for detached / out-of-bounds buffer!
+    let oid = require_uint8_array_unvalidated(vm, this)?;
     let opts = args.first().copied().unwrap_or(Value::UNDEFINED);
     let alphabet = parse_b64_alphabet(vm, opts)?;
     let omit_padding = if opts.is_undefined() {
@@ -3819,6 +4225,13 @@ fn uint8_from_base64(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
 
 fn uint8_set_from_base64(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let (oid, _) = require_uint8_array(vm, this)?;
+    if is_typed_array_immutable(vm, oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot mutate a Uint8Array backed by an immutable ArrayBuffer",
+        ));
+    }
     let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let Some(sid) = s_arg.as_str_id() else {
         return Err(throw_error_kind(
@@ -3902,6 +4315,23 @@ fn data_view_bounds(vm: &Vm, dv_oid: u32) -> Option<(usize, usize, usize)> {
 }
 
 fn data_view_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    data_view_ctor_with_proto(vm, this, args, None)
+}
+
+pub(crate) fn construct_dv_with_proto(
+    vm: &mut Vm,
+    args: &[Value],
+    mut resolve_proto: impl FnMut(&mut Vm) -> Result<u32, Value>,
+) -> Result<Value, Value> {
+    data_view_ctor_with_proto(vm, Value::UNDEFINED, args, Some(&mut resolve_proto))
+}
+
+fn data_view_ctor_with_proto(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    resolve_proto: Option<&mut dyn FnMut(&mut Vm) -> Result<u32, Value>>,
+) -> Result<Value, Value> {
     let buf_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let Some(buf_oid) = buf_arg.as_obj_id() else {
         return Err(throw_error_kind(
@@ -3966,7 +4396,43 @@ fn data_view_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
         Some(vl as usize)
     };
 
-    Ok(alloc_or_adopt_data_view(
+    // ECMA-262 §25.3.2.1 step 10: OrdinaryCreateFromConstructor AFTER validating offset/length,
+    // followed by steps 11-15 re-checking detached & bounds!
+    let custom_proto = if let Some(f) = resolve_proto {
+        let p = f(vm)?;
+        if vm.heap.array_buffers[buf_extra].detached {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "ArrayBuffer was detached during DataView construction",
+            ));
+        }
+        let cur_buf_len = vm.heap.array_buffers[buf_extra].data.len() as u64;
+        if offset > cur_buf_len {
+            return Err(throw_error_kind(
+                vm,
+                "RangeError",
+                "Start offset is outside the bounds of the buffer",
+            ));
+        }
+        if let Some(vl) = view_byte_len {
+            if offset
+                .checked_add(vl as u64)
+                .is_none_or(|end| end > cur_buf_len)
+            {
+                return Err(throw_error_kind(
+                    vm,
+                    "RangeError",
+                    "Invalid DataView length",
+                ));
+            }
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let res = alloc_or_adopt_data_view(
         vm,
         this,
         DataViewData {
@@ -3974,7 +4440,8 @@ fn data_view_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
             byte_offset: offset as usize,
             byte_length: view_byte_len,
         },
-    ))
+    );
+    Ok(apply_custom_proto(vm, res, custom_proto))
 }
 
 fn dv_get_buffer(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -3986,11 +4453,8 @@ fn dv_get_buffer(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
 fn dv_get_byte_length(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let oid = require_data_view(vm, this)?;
     let Some((_, _, bl)) = data_view_bounds(vm, oid) else {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            "DataView buffer is detached or out of bounds",
-        ));
+        // ES2024+ §25.3.4.2: If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+        return Ok(Value::from_int(0));
     };
     Ok(Value::from_number(bl as f64))
 }
@@ -3998,11 +4462,8 @@ fn dv_get_byte_length(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value
 fn dv_get_byte_offset(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let oid = require_data_view(vm, this)?;
     let Some((_, bo, _)) = data_view_bounds(vm, oid) else {
-        return Err(throw_error_kind(
-            vm,
-            "TypeError",
-            "DataView buffer is detached or out of bounds",
-        ));
+        // ES2024+ §25.3.4.3: If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+        return Ok(Value::from_int(0));
     };
     Ok(Value::from_number(bo as f64))
 }
@@ -4125,6 +4586,14 @@ fn dv_set_view_value(
     kind: TypedArrayKind,
 ) -> Result<Value, Value> {
     let oid = require_data_view(vm, this)?;
+    let dv_buf_oid = vm.heap.data_views[vm.heap.objects[oid as usize].extra as usize].buffer_oid;
+    if is_array_buffer_immutable(vm, dv_buf_oid) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot mutate a DataView backed by an immutable ArrayBuffer",
+        ));
+    }
     let get_index = to_index_u64(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let val_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let conv = convert_value_for_kind(vm, kind, val_arg)?;
@@ -4688,7 +5157,9 @@ pub(crate) fn install_typed_array_builtins(vm: &mut Vm) {
     );
     def_accessor(vm, ab_proto, "resizable", Some(ab_get_resizable), None);
     def_accessor(vm, ab_proto, "detached", Some(ab_get_detached), None);
+    def_accessor(vm, ab_proto, "immutable", Some(ab_get_immutable), None);
     def_fn_len(vm, ab_proto, atoms::SLICE, 2, ab_slice);
+    def_fn_named_len(vm, ab_proto, "sliceToImmutable", 2, ab_slice_to_immutable);
     def_fn_named_len(vm, ab_proto, "resize", 1, ab_resize);
     def_fn_named_len(vm, ab_proto, "transfer", 0, ab_transfer);
     def_fn_named_len(
@@ -4697,6 +5168,13 @@ pub(crate) fn install_typed_array_builtins(vm: &mut Vm) {
         "transferToFixedLength",
         0,
         ab_transfer_to_fixed_length,
+    );
+    def_fn_named_len(
+        vm,
+        ab_proto,
+        "transferToImmutable",
+        0,
+        ab_transfer_to_immutable,
     );
     let ab_tag = Value::from_str_id(vm.heap.alloc_str("ArrayBuffer"));
     vm.heap.set_own_prop(ab_proto, k_sym_to_string_tag, ab_tag);

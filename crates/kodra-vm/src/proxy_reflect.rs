@@ -1,5 +1,6 @@
 //! ES2025/2026 `Proxy`, `Reflect`, `WeakMap`, `WeakSet`, and `WeakRef` runtime & builtins.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use crate::builtins::{
@@ -9,14 +10,14 @@ use crate::builtins::{
     SYM_ITERATOR, SYM_TO_STRING_TAG,
 };
 use crate::heap::{
-    map_key_hash, BoundFnData, NativeFnPtr, ObjKind, FLAG_ARGUMENTS, FLAG_FROZEN,
+    map_key_hash, BoundFnData, NativeFnPtr, ObjKind, TypedArrayKind, FLAG_ARGUMENTS, FLAG_FROZEN,
     FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, NO_EXTRA,
 };
-use crate::shape::INVALID_OBJ;
+use crate::shape::{ShapeId, INVALID_OBJ};
 use crate::value::Value;
-use crate::vm::Vm;
+use crate::vm::{Vm, FRAME_CONSTRUCT, FRAME_NATIVE};
 use kodra_ast::{atoms, Atom};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 // Capability bits cached in `JsObject.inline_slots[0]` of every Proxy object created via
 // `ProxyCreate` so `typeof revokedFnProxy === "function"` and `IsConstructor(proxy)` remain
@@ -36,11 +37,44 @@ fn throw_proxy_depth_err(vm: &mut Vm) -> Value {
 #[cold]
 #[inline(never)]
 fn throw_proxy_revoked_err(vm: &mut Vm, trap_name: &str) -> Value {
-    throw_error_kind(
+    let err = throw_error_kind(
         vm,
         "TypeError",
         format!("Cannot perform '{trap_name}' on a proxy that has been revoked"),
-    )
+    );
+    // ECMA-262: use the active function's realm `%TypeError.prototype%` when invoked from a
+    // cross-realm closure (e.g. `Proxy/revocable/tco-fn-realm.js`).
+    if let Some(err_oid) = err.as_obj_id() {
+        let caller_closure = vm
+            .active_frames
+            .iter()
+            .rev()
+            .find(|f| (f.flags & FRAME_NATIVE) == 0 && f.closure_obj != INVALID_OBJ)
+            .map(|f| f.closure_obj);
+        if let Some(closure_oid) = caller_closure {
+            if let Ok(Some(realm_global)) =
+                get_function_realm_global(vm, Value::from_obj_id(closure_oid))
+            {
+                if realm_global != vm.global_obj {
+                    let a_te = vm.interner.intern("TypeError");
+                    if let Some(te_ctor) = vm
+                        .heap
+                        .get_own_prop(realm_global, a_te)
+                        .and_then(Value::as_obj_id)
+                    {
+                        if let Some(te_proto) = vm
+                            .heap
+                            .get_own_prop(te_ctor, atoms::PROTOTYPE)
+                            .and_then(Value::as_obj_id)
+                        {
+                            vm.heap.set_proto(err_oid, te_proto);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    err
 }
 
 #[cold]
@@ -205,6 +239,11 @@ fn is_constructor_depth(vm: &Vm, v: Value, depth: usize) -> bool {
     let obj = vm.heap.objects[oid as usize];
     match obj.kind {
         ObjKind::Closure => {
+            if let Some(a) = vm.interner.lookup(PROP_REALM_NON_CTOR) {
+                if vm.heap.get_own_prop(oid, a) == Some(Value::TRUE) {
+                    return false;
+                }
+            }
             let cid = obj.extra as usize;
             let cidx = vm.heap.closures[cid].chunk_idx as usize;
             let ch = &vm.program.chunks[cidx];
@@ -222,13 +261,10 @@ fn is_constructor_depth(vm: &Vm, v: Value, depth: usize) -> bool {
             if vm.get_global(atoms::SYMBOL) == Some(v) {
                 return false;
             }
-            if vm
-                .interner
-                .lookup("BigInt")
-                .and_then(|a| vm.get_global(a))
-                == Some(v)
-            {
-                return false;
+            if let Some(a) = vm.interner.lookup(PROP_REALM_NON_CTOR) {
+                if vm.heap.get_own_prop(oid, a) == Some(Value::TRUE) {
+                    return false;
+                }
             }
             let nf = vm.heap.native_fns[obj.extra as usize];
             if std::ptr::fn_addr_eq(nf.func, proxy_ctor_fn as crate::heap::NativeFnPtr) {
@@ -613,21 +649,40 @@ fn obj_get_own_prop_desc(vm: &mut Vm, oid: u32, key: Value) -> Result<Value, Val
     }
     if obj.kind == ObjKind::TypedArray && !key.is_sym() {
         let ks = vm.interner.resolve(atom).to_owned();
-        if crate::typed_array::has_typed_array_elem(vm, oid, &ks) {
-            if let Some(v) = crate::typed_array::get_typed_array_elem(vm, oid, key)? {
-                return Ok(from_property_descriptor(
-                    vm,
-                    PropDesc {
-                        value: Some(v),
-                        writable: Some(true),
-                        get: None,
-                        set: None,
-                        enumerable: Some(true),
-                        configurable: Some(true),
-                    },
-                ));
-            }
+        if let Some(num) = crate::typed_array::canonical_numeric_index_string(&ks) {
+            let Some(idx) = crate::typed_array::is_valid_integer_index(vm, oid, num) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let v = crate::typed_array::read_ta_elem_unchecked(vm, oid, idx);
+            let mutable = !crate::typed_array::is_typed_array_immutable(vm, oid);
+            return Ok(from_property_descriptor(
+                vm,
+                PropDesc {
+                    value: Some(v),
+                    writable: Some(mutable),
+                    get: None,
+                    set: None,
+                    enumerable: Some(true),
+                    configurable: Some(mutable),
+                },
+            ));
         }
+    }
+    if obj.kind == ObjKind::RegExp && atom == atoms::LAST_INDEX {
+        let li = vm.heap.regexps[obj.extra as usize].last_index;
+        let frozen = (obj.flags & FLAG_FROZEN) != 0;
+        let w = get_prop_attrs(vm, oid, atom).map_or(!frozen, |(w, _, _)| w && !frozen);
+        return Ok(from_property_descriptor(
+            vm,
+            PropDesc {
+                value: Some(Value::from_number(li as f64)),
+                writable: Some(w),
+                get: None,
+                set: None,
+                enumerable: Some(false),
+                configurable: Some(false),
+            },
+        ));
     }
     Ok(get_own_property_descriptor_atom(
         vm,
@@ -664,6 +719,39 @@ fn obj_define_own_prop_parsed(
             }
         }
         return Ok(true);
+    }
+
+    if obj.kind == ObjKind::TypedArray && !key.is_sym() {
+        let atom = prop_key_val_to_atom(vm, key);
+        let ks = vm.interner.resolve(atom).to_owned();
+        if let Some(num) = crate::typed_array::canonical_numeric_index_string(&ks) {
+            let Some(idx) = crate::typed_array::is_valid_integer_index(vm, oid, num) else {
+                return Ok(false);
+            };
+            if crate::typed_array::is_typed_array_immutable(vm, oid) {
+                let cur_val = crate::typed_array::read_ta_elem_unchecked(vm, oid, idx);
+                let cur = PropDesc {
+                    value: Some(cur_val),
+                    writable: Some(false),
+                    get: None,
+                    set: None,
+                    enumerable: Some(true),
+                    configurable: Some(false),
+                };
+                return Ok(is_compatible_property_descriptor(vm, false, desc, Some(cur)));
+            }
+            if desc.configurable == Some(false)
+                || desc.enumerable == Some(false)
+                || desc.is_accessor()
+                || desc.writable == Some(false)
+            {
+                return Ok(false);
+            }
+            if let Some(v) = desc.value {
+                crate::typed_array::ta_set_elem_checked(vm, oid, num, v)?;
+            }
+            return Ok(true);
+        }
     }
 
     let atom = prop_key_val_to_atom(vm, key);
@@ -811,6 +899,13 @@ fn obj_has_prop_inner(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> 
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Proxy {
         return proxy_has(vm, oid, key);
+    }
+    if obj.kind == ObjKind::TypedArray && !key.is_sym() {
+        let atom = prop_key_val_to_atom(vm, key);
+        let ks = vm.interner.resolve(atom).to_owned();
+        if let Some(num) = crate::typed_array::canonical_numeric_index_string(&ks) {
+            return Ok(crate::typed_array::is_valid_integer_index(vm, oid, num).is_some());
+        }
     }
     let has_own = !obj_get_own_prop_desc(vm, oid, key)?.is_undefined();
     if has_own {
@@ -1249,8 +1344,26 @@ fn obj_set_slow(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
-    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+    let kind = vm.heap.objects[oid as usize].kind;
+    if kind == ObjKind::Proxy {
         return proxy_set(vm, oid, key, val, receiver);
+    }
+    if kind == ObjKind::TypedArray && !key.is_sym() {
+        let atom = prop_key_val_to_atom(vm, key);
+        let ks = vm.interner.resolve(atom).to_owned();
+        if let Some(num) = crate::typed_array::canonical_numeric_index_string(&ks) {
+            if crate::typed_array::is_typed_array_immutable(vm, oid) {
+                return Ok(false);
+            }
+            if same_value(vm, Value::from_obj_id(oid), receiver) {
+                crate::typed_array::ta_set_elem_checked(vm, oid, num, val)?;
+                return Ok(true);
+            }
+            if crate::typed_array::is_valid_integer_index(vm, oid, num).is_none() {
+                return Ok(true);
+            }
+            // Valid index with altered Receiver: fall through to OrdinarySet below!
+        }
     }
 
     let own_desc_val = obj_get_own_prop_desc(vm, oid, key)?;
@@ -1330,8 +1443,8 @@ fn obj_delete(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> {
     }
     if obj.kind == ObjKind::TypedArray && !key.is_sym() {
         let ks = vm.interner.resolve(atom).to_owned();
-        if crate::typed_array::has_typed_array_elem(vm, oid, &ks) {
-            return Ok(false);
+        if let Some(num) = crate::typed_array::canonical_numeric_index_string(&ks) {
+            return Ok(crate::typed_array::is_valid_integer_index(vm, oid, num).is_none());
         }
     }
 
@@ -1602,10 +1715,86 @@ fn create_list_from_array_like_inner(
     Ok(list)
 }
 
+/// ECMA-262 §7.3.24 `GetFunctionRealm(obj)` -> returns `Some(realm_global_oid)` if `obj`
+/// belongs to a secondary realm created by `$262.createRealm()`, or `None` for the current realm.
+fn get_function_realm_global(vm: &mut Vm, func: Value) -> Result<Option<u32>, Value> {
+    get_function_realm_global_depth(vm, func, 0)
+}
+
+fn get_function_realm_global_depth(
+    vm: &mut Vm,
+    func: Value,
+    depth: usize,
+) -> Result<Option<u32>, Value> {
+    if depth > 64 {
+        return Ok(None);
+    }
+    let Some(oid) = func.as_obj_id() else {
+        return Ok(None);
+    };
+    let obj = vm.heap.objects[oid as usize];
+    match obj.kind {
+        ObjKind::Proxy => {
+            let p = vm.heap.proxies[obj.extra as usize];
+            if p.revoked || p.target == INVALID_OBJ || p.handler == INVALID_OBJ {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "Cannot get realm of a revoked Proxy",
+                ));
+            }
+            get_function_realm_global_depth(vm, Value::from_obj_id(p.target), depth + 1)
+        }
+        ObjKind::BoundFn => {
+            let target = vm.heap.bound_fns[obj.extra as usize].target;
+            if target == INVALID_OBJ {
+                return Ok(None);
+            }
+            get_function_realm_global_depth(vm, Value::from_obj_id(target), depth + 1)
+        }
+        _ => {
+            if let Some(realm_atom) = vm.interner.lookup(PROP_REALM_GLOBAL) {
+                if let Some(rg) = vm
+                    .heap
+                    .get_own_prop(oid, realm_atom)
+                    .and_then(Value::as_obj_id)
+                {
+                    return Ok(Some(rg));
+                }
+                let proto = vm.heap.get_proto(oid);
+                if proto != INVALID_OBJ {
+                    if let Some(rg) = vm
+                        .heap
+                        .get_own_prop(proto, realm_atom)
+                        .and_then(Value::as_obj_id)
+                    {
+                        return Ok(Some(rg));
+                    }
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Look up `realm_global[intrinsic_name].prototype` when `newTarget` comes from another realm.
+fn lookup_realm_intrinsic_proto(
+    vm: &Vm,
+    realm_global: u32,
+    intrinsic_name: &str,
+) -> Option<u32> {
+    let atom = vm.interner.lookup(intrinsic_name)?;
+    let ctor_oid = vm.heap.get_own_prop(realm_global, atom)?.as_obj_id()?;
+    vm.heap
+        .get_own_prop(ctor_oid, atoms::PROTOTYPE)?
+        .as_obj_id()
+}
+
 /// ECMA-262 §10.1.14 `GetPrototypeFromConstructor(constructor, intrinsicDefaultProto)`.
 fn get_prototype_from_constructor(
     vm: &mut Vm,
     ctor: Value,
+    intrinsic_name: &str,
     default_proto: u32,
 ) -> Result<u32, Value> {
     let Some(coid) = ctor.as_obj_id() else {
@@ -1613,7 +1802,15 @@ fn get_prototype_from_constructor(
     };
     let proto_key = Value::from_str_id(vm.heap.alloc_str("prototype"));
     let proto_val = obj_get(vm, coid, proto_key, ctor)?;
-    Ok(proto_val.as_obj_id().unwrap_or(default_proto))
+    if let Some(poid) = proto_val.as_obj_id() {
+        return Ok(poid);
+    }
+    if let Some(realm_global) = get_function_realm_global(vm, ctor)? {
+        if let Some(rproto) = lookup_realm_intrinsic_proto(vm, realm_global, intrinsic_name) {
+            return Ok(rproto);
+        }
+    }
+    Ok(default_proto)
 }
 
 /// ECMA-262 §7.3.14 `Construct(F, argumentsList, newTarget)`.
@@ -1642,6 +1839,34 @@ fn construct_with_new_target_inner(
             "Target is not a constructor",
         ));
     };
+
+    // Unwrap realm-wrapped constructor closures so `Reflect.construct(other.ArrayBuffer, ..., C)`
+    // runs the underlying native constructor with exact spec prototype-from-newTarget semantics!
+    if let Some(orig_atom) = vm.interner.lookup(PROP_REALM_ORIG_CTOR) {
+        if let Some(orig_ctor) = vm.heap.get_own_prop(toid, orig_atom) {
+            if let Some(rid_atom) = vm.interner.lookup(PROP_REALM_ID) {
+                if let Some(rid) = vm.heap.get_own_prop(toid, rid_atom).and_then(Value::as_int) {
+                    let is_proxy_ctor = vm
+                        .interner
+                        .lookup(PROP_REALM_IS_PROXY)
+                        .and_then(|a| vm.heap.get_own_prop(toid, a))
+                        == Some(Value::TRUE);
+                    if is_proxy_ctor {
+                        return proxy_ctor_fn(vm, Value::UNDEFINED, args);
+                    }
+                    let effective_nt = if same_value(vm, target, new_target) {
+                        target
+                    } else {
+                        new_target
+                    };
+                    return with_activated_realm(vm, rid as u32, |vm| {
+                        construct_with_new_target_inner(vm, orig_ctor, args, effective_nt)
+                    });
+                }
+            }
+        }
+    }
+
     let obj = vm.heap.objects[toid as usize];
     match obj.kind {
         ObjKind::Proxy => proxy_construct(vm, toid, args, new_target),
@@ -1668,7 +1893,8 @@ fn construct_with_new_target_inner(
                     "Value is not a constructor",
                 ));
             }
-            let proto = get_prototype_from_constructor(vm, new_target, vm.heap.object_proto)?;
+            let proto =
+                get_prototype_from_constructor(vm, new_target, "Object", vm.heap.object_proto)?;
             vm.heap.mark_as_proto(proto);
             let shape = vm.heap.shapes.root_for_proto(proto);
             let inst_oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
@@ -1685,35 +1911,109 @@ fn construct_with_new_target_inner(
             }
         }
         ObjKind::NativeFn => {
-            let func = vm.heap.native_fns[obj.extra as usize].func;
+            let nf = vm.heap.native_fns[obj.extra as usize];
+            let func = nf.func;
             if std::ptr::fn_addr_eq(func, proxy_ctor_fn as crate::heap::NativeFnPtr) {
                 return proxy_ctor_fn(vm, Value::UNDEFINED, args);
             }
             if std::ptr::fn_addr_eq(func, weak_map_ctor_fn as crate::heap::NativeFnPtr) {
-                let proto =
-                    get_prototype_from_constructor(vm, new_target, vm.heap.weak_map_proto)?;
+                let proto = get_prototype_from_constructor(
+                    vm,
+                    new_target,
+                    "WeakMap",
+                    vm.heap.weak_map_proto,
+                )?;
                 return weak_map_construct_with_proto(vm, proto, args);
             }
             if std::ptr::fn_addr_eq(func, weak_set_ctor_fn as crate::heap::NativeFnPtr) {
-                let proto =
-                    get_prototype_from_constructor(vm, new_target, vm.heap.weak_set_proto)?;
+                let proto = get_prototype_from_constructor(
+                    vm,
+                    new_target,
+                    "WeakSet",
+                    vm.heap.weak_set_proto,
+                )?;
                 return weak_set_construct_with_proto(vm, proto, args);
             }
             if std::ptr::fn_addr_eq(func, weak_ref_ctor_fn as crate::heap::NativeFnPtr) {
-                let proto =
-                    get_prototype_from_constructor(vm, new_target, vm.heap.weak_ref_proto)?;
+                let proto = get_prototype_from_constructor(
+                    vm,
+                    new_target,
+                    "WeakRef",
+                    vm.heap.weak_ref_proto,
+                )?;
                 return weak_ref_construct_with_proto(vm, proto, args);
             }
+            if let Some(bkind) = crate::typed_array::classify_binary_ctor(func) {
+                return match bkind {
+                    crate::typed_array::BinaryCtorKind::ArrayBuffer => {
+                        let def_p = vm.heap.array_buffer_proto;
+                        crate::typed_array::construct_ab_with_proto(vm, args, false, |vm| {
+                            get_prototype_from_constructor(vm, new_target, "ArrayBuffer", def_p)
+                        })
+                    }
+                    crate::typed_array::BinaryCtorKind::SharedArrayBuffer => {
+                        let def_p = vm.heap.shared_array_buffer_proto;
+                        crate::typed_array::construct_ab_with_proto(vm, args, true, |vm| {
+                            get_prototype_from_constructor(
+                                vm,
+                                new_target,
+                                "SharedArrayBuffer",
+                                def_p,
+                            )
+                        })
+                    }
+                    crate::typed_array::BinaryCtorKind::DataView => {
+                        let def_p = vm.heap.data_view_proto;
+                        crate::typed_array::construct_dv_with_proto(vm, args, |vm| {
+                            get_prototype_from_constructor(vm, new_target, "DataView", def_p)
+                        })
+                    }
+                    crate::typed_array::BinaryCtorKind::TypedArray(ta_kind) => {
+                        let def_p = vm.heap.typed_array_protos[ta_kind as usize];
+                        let name = ta_kind.name();
+                        crate::typed_array::construct_ta_with_proto(vm, args, ta_kind, |vm| {
+                            get_prototype_from_constructor(vm, new_target, name, def_p)
+                        })
+                    }
+                };
+            }
+            let ctor_name = vm.interner.resolve(nf.name).to_owned();
+            let default_proto = vm
+                .heap
+                .get_own_prop(toid, atoms::PROTOTYPE)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(vm.heap.object_proto);
             let custom_proto = if !same_value(vm, target, new_target) {
-                let proto_key = Value::from_str_id(vm.heap.alloc_str("prototype"));
-                let nt_oid = new_target.as_obj_id().unwrap();
-                obj_get(vm, nt_oid, proto_key, new_target)?.as_obj_id()
+                Some(get_prototype_from_constructor(
+                    vm,
+                    new_target,
+                    &ctor_name,
+                    default_proto,
+                )?)
             } else {
                 None
             };
             let res = vm.construct_value(target, args)?;
+            if !res.is_obj()
+                && matches!(ctor_name.as_str(), "Boolean" | "Number" | "String")
+            {
+                let proto = custom_proto.unwrap_or(default_proto);
+                let shape = vm.heap.shapes.root_for_proto(proto);
+                let box_oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+                vm.heap.objects[box_oid as usize].flags |= FLAG_HAS_OWN_META;
+                store_boxed_primitive_shared(vm, box_oid, res);
+                if ctor_name == "String" {
+                    if let Some(sid) = res.as_str_id() {
+                        let u16_len = vm.heap.str_ref(sid).encode_utf16().count();
+                        vm.heap
+                            .set_own_prop(box_oid, atoms::LENGTH, Value::from_int(u16_len as i32));
+                        set_prop_attrs(vm, box_oid, atoms::LENGTH, false, false, false);
+                    }
+                }
+                return Ok(Value::from_obj_id(box_oid));
+            }
             if let (Some(res_oid), Some(p_oid)) = (res.as_obj_id(), custom_proto) {
-                if vm.heap.objects[res_oid as usize].kind != ObjKind::Proxy {
+                if p_oid != INVALID_OBJ && vm.heap.objects[res_oid as usize].kind != ObjKind::Proxy {
                     vm.heap.set_proto(res_oid, p_oid);
                     vm.note_proto_mutation(res_oid);
                 }
@@ -3957,11 +4257,26 @@ static ORIG_OBJ_IS_FROZEN: OnceLock<NativeFnPtr> = OnceLock::new();
 static ORIG_OBJ_GET_OWN_PROP_DESCS: OnceLock<NativeFnPtr> = OnceLock::new();
 static ORIG_OBJ_ASSIGN: OnceLock<NativeFnPtr> = OnceLock::new();
 static ORIG_OBJ_DEFINE_PROPS: OnceLock<NativeFnPtr> = OnceLock::new();
+static ORIG_OBJ_DEFINE_PROP: OnceLock<NativeFnPtr> = OnceLock::new();
+static ORIG_OBJ_GET_OWN_PROP_DESC: OnceLock<NativeFnPtr> = OnceLock::new();
 
 #[inline]
 fn is_proxy_val(vm: &Vm, v: Value) -> Option<u32> {
     let oid = v.as_obj_id()?;
     if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_proxy_or_ta_val(vm: &Vm, v: Value) -> Option<u32> {
+    let oid = v.as_obj_id()?;
+    if matches!(
+        vm.heap.objects[oid as usize].kind,
+        ObjKind::Proxy | ObjKind::TypedArray
+    ) {
         Some(oid)
     } else {
         None
@@ -3992,10 +4307,10 @@ fn wrap_native_method(
 }
 
 fn proxy_aware_has_own_property(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(oid) = is_proxy_val(vm, this) {
+    if let Some(oid) = is_proxy_or_ta_val(vm, this) {
         let raw_key = args.first().copied().unwrap_or(Value::UNDEFINED);
         let key = to_property_key(vm, raw_key)?;
-        let desc = proxy_get_own_prop_desc(vm, oid, key)?;
+        let desc = obj_get_own_prop_desc(vm, oid, key)?;
         return Ok(Value::from_bool(!desc.is_undefined()));
     }
     let orig = ORIG_OBJ_HAS_OWN_PROP.get().copied().unwrap();
@@ -4004,10 +4319,10 @@ fn proxy_aware_has_own_property(vm: &mut Vm, this: Value, args: &[Value]) -> Res
 
 fn proxy_aware_object_has_own(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(oid) = is_proxy_val(vm, target) {
+    if let Some(oid) = is_proxy_or_ta_val(vm, target) {
         let raw_key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let key = to_property_key(vm, raw_key)?;
-        let desc = proxy_get_own_prop_desc(vm, oid, key)?;
+        let desc = obj_get_own_prop_desc(vm, oid, key)?;
         return Ok(Value::from_bool(!desc.is_undefined()));
     }
     let orig = ORIG_OBJ_HAS_OWN.get().copied().unwrap();
@@ -4015,10 +4330,10 @@ fn proxy_aware_object_has_own(vm: &mut Vm, this: Value, args: &[Value]) -> Resul
 }
 
 fn proxy_aware_prop_is_enum(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(oid) = is_proxy_val(vm, this) {
+    if let Some(oid) = is_proxy_or_ta_val(vm, this) {
         let raw_key = args.first().copied().unwrap_or(Value::UNDEFINED);
         let key = to_property_key(vm, raw_key)?;
-        let desc_val = proxy_get_own_prop_desc(vm, oid, key)?;
+        let desc_val = obj_get_own_prop_desc(vm, oid, key)?;
         let is_enum = parse_desc_from_val(vm, desc_val)?
             .and_then(|d| d.enumerable)
             .unwrap_or(false);
@@ -4179,8 +4494,8 @@ fn proxy_aware_object_is_frozen(vm: &mut Vm, this: Value, args: &[Value]) -> Res
 
 fn proxy_aware_get_own_prop_descs(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(oid) = is_proxy_val(vm, target) {
-        let keys = proxy_own_keys(vm, oid)?;
+    if let Some(oid) = is_proxy_or_ta_val(vm, target) {
+        let keys = obj_own_keys(vm, oid)?;
         let out = vm.heap.alloc_plain_obj();
         let out_val = Value::from_obj_id(out);
         let root_mark = vm.temp_roots.len();
@@ -4188,7 +4503,7 @@ fn proxy_aware_get_own_prop_descs(vm: &mut Vm, this: Value, args: &[Value]) -> R
         vm.temp_roots.extend_from_slice(&keys);
         let res = (|| {
             for k in keys {
-                let desc = proxy_get_own_prop_desc(vm, oid, k)?;
+                let desc = obj_get_own_prop_desc(vm, oid, k)?;
                 if !desc.is_undefined() {
                     let atom = prop_key_val_to_atom(vm, k);
                     vm.heap.set_own_prop(out, atom, desc);
@@ -4200,6 +4515,42 @@ fn proxy_aware_get_own_prop_descs(vm: &mut Vm, this: Value, args: &[Value]) -> R
         return res;
     }
     let orig = ORIG_OBJ_GET_OWN_PROP_DESCS.get().copied().unwrap();
+    orig(vm, this, args)
+}
+
+fn proxy_aware_define_property(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = obj.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::TypedArray {
+            let raw_key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let raw_desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+            let key = to_property_key(vm, raw_key)?;
+            let desc = to_property_descriptor(vm, raw_desc)?;
+            if !obj_define_own_prop_parsed(vm, oid, key, desc)? {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "Cannot define property on TypedArray",
+                ));
+            }
+            return Ok(obj);
+        }
+    }
+    let orig = ORIG_OBJ_DEFINE_PROP.get().copied().unwrap();
+    orig(vm, this, args)
+}
+
+fn proxy_aware_get_own_prop_desc(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(oid) = target.as_obj_id() {
+        let kind = vm.heap.objects[oid as usize].kind;
+        if kind == ObjKind::TypedArray || kind == ObjKind::RegExp {
+            let raw_key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let key = to_property_key(vm, raw_key)?;
+            return obj_get_own_prop_desc(vm, oid, key);
+        }
+    }
+    let orig = ORIG_OBJ_GET_OWN_PROP_DESC.get().copied().unwrap();
     orig(vm, this, args)
 }
 
@@ -4279,7 +4630,7 @@ fn proxy_aware_object_assign(vm: &mut Vm, this: Value, args: &[Value]) -> Result
 fn proxy_aware_define_properties(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
     let props = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if is_proxy_val(vm, obj).is_none() && is_proxy_val(vm, props).is_none() {
+    if is_proxy_or_ta_val(vm, obj).is_none() && is_proxy_or_ta_val(vm, props).is_none() {
         let orig = ORIG_OBJ_DEFINE_PROPS.get().copied().unwrap();
         return orig(vm, this, args);
     }
@@ -4413,6 +4764,20 @@ fn install_proxy_object_wrappers(vm: &mut Vm) {
             Some(&ORIG_OBJ_DEFINE_PROPS),
             proxy_aware_define_properties,
         );
+        wrap_native_method(
+            vm,
+            obj_ctor,
+            "defineProperty",
+            Some(&ORIG_OBJ_DEFINE_PROP),
+            proxy_aware_define_property,
+        );
+        wrap_native_method(
+            vm,
+            obj_ctor,
+            "getOwnPropertyDescriptor",
+            Some(&ORIG_OBJ_GET_OWN_PROP_DESC),
+            proxy_aware_get_own_prop_desc,
+        );
     }
 }
 
@@ -4422,6 +4787,14 @@ fn install_proxy_object_wrappers(vm: &mut Vm) {
 
 pub(crate) fn install_proxy_reflect_weak_builtins(vm: &mut Vm) {
     install_proxy_object_wrappers(vm);
+    // ECMA-262 §23.1.3: `Array.prototype` has own property `length: 0` (writable, non-enum, non-conf).
+    if vm.heap.array_proto != INVALID_OBJ
+        && vm.heap.get_own_prop(vm.heap.array_proto, atoms::LENGTH).is_none()
+    {
+        vm.heap
+            .set_own_prop(vm.heap.array_proto, atoms::LENGTH, Value::from_int(0));
+        set_prop_attrs(vm, vm.heap.array_proto, atoms::LENGTH, true, false, false);
+    }
     let global_obj = vm.global_obj;
     let k_sym_to_string_tag = sym_key_atom(vm, SYM_TO_STRING_TAG);
 
@@ -4581,4 +4954,1122 @@ pub(crate) fn install_proxy_reflect_weak_builtins(vm: &mut Vm) {
     vm.heap
         .set_own_prop(global_obj, a_weak_ref, Value::from_obj_id(weak_ref_ctor));
     set_prop_attrs(vm, global_obj, a_weak_ref, true, false, true);
+}
+
+// ============================================================================
+// Multi-Realm & Test262 `$262` Host Support
+// ============================================================================
+
+const PROP_REALM_GLOBAL: &str = "\x01realm";
+const PROP_REALM_ORIG_CTOR: &str = "\x01realm_orig";
+const PROP_REALM_ID: &str = "\x01realm_id";
+const PROP_REALM_IS_PROXY: &str = "\x01realm_is_proxy";
+const PROP_REALM_NON_CTOR: &str = "\x01realm_non_ctor";
+const GLOBAL_REALM_ROOTS: &str = "\x01realm:roots";
+const GLOBAL_REALM_WRAP_CTOR: &str = "\x01realm:wrap_ctor";
+const GLOBAL_REALM_WRAP_EVAL: &str = "\x01realm:wrap_eval";
+const GLOBAL_REALM_WRAP_METHOD: &str = "\x01realm:wrap_method";
+const SHARED_VM_STORES: [&str; 3] = ["\x01store:prim", "\x01store:pmeta", "\x01store:key_order"];
+
+/// Writes a boxed primitive value into the VM-wide `"\x01store:prim"` map (matching `builtins.rs`).
+fn store_boxed_primitive_shared(vm: &mut Vm, oid: u32, prim: Value) {
+    let a_store = vm.interner.intern("\x01store:prim");
+    let map_oid = if let Some(v) = vm.get_global(a_store).and_then(Value::as_obj_id) {
+        v
+    } else {
+        let m = vm.heap.alloc_map(crate::heap::MapData::default());
+        vm.set_global(a_store, Value::from_obj_id(m));
+        m
+    };
+    let map_extra = vm.heap.objects[map_oid as usize].extra as usize;
+    let kv = Value::from_int(oid as i32);
+    let kh = map_key_hash(&vm.heap, kv);
+    let m = &mut vm.heap.maps[map_extra];
+    if let Some(&idx) = m.index.get(&kh) {
+        m.entries[idx].1 = prim;
+    } else {
+        let idx = m.entries.len();
+        m.entries.push((kv, prim));
+        m.index.insert(kh, idx);
+        m.live_count += 1;
+    }
+}
+
+fn capture_shared_vm_stores(vm: &Vm) -> [Option<(Atom, Value)>; 3] {
+    let mut out = [None; 3];
+    for (i, &name) in SHARED_VM_STORES.iter().enumerate() {
+        if let Some(a) = vm.interner.lookup(name) {
+            if let Some(v) = vm.get_global(a) {
+                out[i] = Some((a, v));
+            }
+        }
+    }
+    out
+}
+
+fn apply_shared_vm_stores(vm: &mut Vm, stores: &[Option<(Atom, Value)>; 3]) {
+    for entry in stores.iter().flatten() {
+        vm.set_global(entry.0, entry.1);
+    }
+}
+
+struct RealmSnapshot {
+    object_proto: u32,
+    array_proto: u32,
+    function_proto: u32,
+    string_proto: u32,
+    number_proto: u32,
+    map_proto: u32,
+    set_proto: u32,
+    date_proto: u32,
+    regexp_proto: u32,
+    error_proto: u32,
+    type_error_proto: u32,
+    reference_error_proto: u32,
+    range_error_proto: u32,
+    syntax_error_proto: u32,
+    uri_error_proto: u32,
+    eval_error_proto: u32,
+    promise_proto: u32,
+    iterator_proto: u32,
+    async_iterator_proto: u32,
+    generator_proto: u32,
+    generator_fn_proto: u32,
+    async_generator_proto: u32,
+    async_generator_fn_proto: u32,
+    boolean_proto: u32,
+    symbol_proto: u32,
+    bigint_proto: u32,
+    array_buffer_proto: u32,
+    shared_array_buffer_proto: u32,
+    typed_array_proto: u32,
+    typed_array_protos: [u32; TypedArrayKind::COUNT],
+    data_view_proto: u32,
+    weak_map_proto: u32,
+    weak_set_proto: u32,
+    weak_ref_proto: u32,
+
+    plain_root_shape: ShapeId,
+    array_root_shape: ShapeId,
+    fn_root_shape: ShapeId,
+    map_root_shape: ShapeId,
+    set_root_shape: ShapeId,
+    date_root_shape: ShapeId,
+    regexp_root_shape: ShapeId,
+    error_root_shape: ShapeId,
+    type_error_root_shape: ShapeId,
+    reference_error_root_shape: ShapeId,
+    range_error_root_shape: ShapeId,
+    syntax_error_root_shape: ShapeId,
+    uri_error_root_shape: ShapeId,
+    eval_error_root_shape: ShapeId,
+    promise_root_shape: ShapeId,
+    iterator_root_shape: ShapeId,
+    generator_root_shape: ShapeId,
+    generator_fn_root_shape: ShapeId,
+    async_generator_root_shape: ShapeId,
+    async_generator_fn_root_shape: ShapeId,
+    array_buffer_root_shape: ShapeId,
+    shared_array_buffer_root_shape: ShapeId,
+    typed_array_root_shapes: [ShapeId; TypedArrayKind::COUNT],
+    data_view_root_shape: ShapeId,
+    weak_map_root_shape: ShapeId,
+    weak_set_root_shape: ShapeId,
+    weak_ref_root_shape: ShapeId,
+    iter_result_shape: ShapeId,
+
+    global_obj: u32,
+    global_slots: Vec<Value>,
+    orig_array_iter: Option<Value>,
+    orig_string_iter: Option<Value>,
+    orig_map_iter: Option<Value>,
+    orig_set_iter: Option<Value>,
+    orig_iter_proto_iter: Option<Value>,
+}
+
+impl RealmSnapshot {
+    fn capture(vm: &Vm) -> Self {
+        let h = &vm.heap;
+        Self {
+            object_proto: h.object_proto,
+            array_proto: h.array_proto,
+            function_proto: h.function_proto,
+            string_proto: h.string_proto,
+            number_proto: h.number_proto,
+            map_proto: h.map_proto,
+            set_proto: h.set_proto,
+            date_proto: h.date_proto,
+            regexp_proto: h.regexp_proto,
+            error_proto: h.error_proto,
+            type_error_proto: h.type_error_proto,
+            reference_error_proto: h.reference_error_proto,
+            range_error_proto: h.range_error_proto,
+            syntax_error_proto: h.syntax_error_proto,
+            uri_error_proto: h.uri_error_proto,
+            eval_error_proto: h.eval_error_proto,
+            promise_proto: h.promise_proto,
+            iterator_proto: h.iterator_proto,
+            async_iterator_proto: h.async_iterator_proto,
+            generator_proto: h.generator_proto,
+            generator_fn_proto: h.generator_fn_proto,
+            async_generator_proto: h.async_generator_proto,
+            async_generator_fn_proto: h.async_generator_fn_proto,
+            boolean_proto: h.boolean_proto,
+            symbol_proto: h.symbol_proto,
+            bigint_proto: h.bigint_proto,
+            array_buffer_proto: h.array_buffer_proto,
+            shared_array_buffer_proto: h.shared_array_buffer_proto,
+            typed_array_proto: h.typed_array_proto,
+            typed_array_protos: h.typed_array_protos,
+            data_view_proto: h.data_view_proto,
+            weak_map_proto: h.weak_map_proto,
+            weak_set_proto: h.weak_set_proto,
+            weak_ref_proto: h.weak_ref_proto,
+
+            plain_root_shape: h.plain_root_shape,
+            array_root_shape: h.array_root_shape,
+            fn_root_shape: h.fn_root_shape,
+            map_root_shape: h.map_root_shape,
+            set_root_shape: h.set_root_shape,
+            date_root_shape: h.date_root_shape,
+            regexp_root_shape: h.regexp_root_shape,
+            error_root_shape: h.error_root_shape,
+            type_error_root_shape: h.type_error_root_shape,
+            reference_error_root_shape: h.reference_error_root_shape,
+            range_error_root_shape: h.range_error_root_shape,
+            syntax_error_root_shape: h.syntax_error_root_shape,
+            uri_error_root_shape: h.uri_error_root_shape,
+            eval_error_root_shape: h.eval_error_root_shape,
+            promise_root_shape: h.promise_root_shape,
+            iterator_root_shape: h.iterator_root_shape,
+            generator_root_shape: h.generator_root_shape,
+            generator_fn_root_shape: h.generator_fn_root_shape,
+            async_generator_root_shape: h.async_generator_root_shape,
+            async_generator_fn_root_shape: h.async_generator_fn_root_shape,
+            array_buffer_root_shape: h.array_buffer_root_shape,
+            shared_array_buffer_root_shape: h.shared_array_buffer_root_shape,
+            typed_array_root_shapes: h.typed_array_root_shapes,
+            data_view_root_shape: h.data_view_root_shape,
+            weak_map_root_shape: h.weak_map_root_shape,
+            weak_set_root_shape: h.weak_set_root_shape,
+            weak_ref_root_shape: h.weak_ref_root_shape,
+            iter_result_shape: h.iter_result_shape,
+
+            global_obj: vm.global_obj,
+            global_slots: vm.global_slots.clone(),
+            orig_array_iter: vm.orig_array_iter,
+            orig_string_iter: vm.orig_string_iter,
+            orig_map_iter: vm.orig_map_iter,
+            orig_set_iter: vm.orig_set_iter,
+            orig_iter_proto_iter: vm.orig_iter_proto_iter,
+        }
+    }
+
+    fn install(self, vm: &mut Vm) {
+        let h = &mut vm.heap;
+        h.object_proto = self.object_proto;
+        h.array_proto = self.array_proto;
+        h.function_proto = self.function_proto;
+        h.string_proto = self.string_proto;
+        h.number_proto = self.number_proto;
+        h.map_proto = self.map_proto;
+        h.set_proto = self.set_proto;
+        h.date_proto = self.date_proto;
+        h.regexp_proto = self.regexp_proto;
+        h.error_proto = self.error_proto;
+        h.type_error_proto = self.type_error_proto;
+        h.reference_error_proto = self.reference_error_proto;
+        h.range_error_proto = self.range_error_proto;
+        h.syntax_error_proto = self.syntax_error_proto;
+        h.uri_error_proto = self.uri_error_proto;
+        h.eval_error_proto = self.eval_error_proto;
+        h.promise_proto = self.promise_proto;
+        h.iterator_proto = self.iterator_proto;
+        h.async_iterator_proto = self.async_iterator_proto;
+        h.generator_proto = self.generator_proto;
+        h.generator_fn_proto = self.generator_fn_proto;
+        h.async_generator_proto = self.async_generator_proto;
+        h.async_generator_fn_proto = self.async_generator_fn_proto;
+        h.boolean_proto = self.boolean_proto;
+        h.symbol_proto = self.symbol_proto;
+        h.bigint_proto = self.bigint_proto;
+        h.array_buffer_proto = self.array_buffer_proto;
+        h.shared_array_buffer_proto = self.shared_array_buffer_proto;
+        h.typed_array_proto = self.typed_array_proto;
+        h.typed_array_protos = self.typed_array_protos;
+        h.data_view_proto = self.data_view_proto;
+        h.weak_map_proto = self.weak_map_proto;
+        h.weak_set_proto = self.weak_set_proto;
+        h.weak_ref_proto = self.weak_ref_proto;
+
+        h.plain_root_shape = self.plain_root_shape;
+        h.array_root_shape = self.array_root_shape;
+        h.fn_root_shape = self.fn_root_shape;
+        h.map_root_shape = self.map_root_shape;
+        h.set_root_shape = self.set_root_shape;
+        h.date_root_shape = self.date_root_shape;
+        h.regexp_root_shape = self.regexp_root_shape;
+        h.error_root_shape = self.error_root_shape;
+        h.type_error_root_shape = self.type_error_root_shape;
+        h.reference_error_root_shape = self.reference_error_root_shape;
+        h.range_error_root_shape = self.range_error_root_shape;
+        h.syntax_error_root_shape = self.syntax_error_root_shape;
+        h.uri_error_root_shape = self.uri_error_root_shape;
+        h.eval_error_root_shape = self.eval_error_root_shape;
+        h.promise_root_shape = self.promise_root_shape;
+        h.iterator_root_shape = self.iterator_root_shape;
+        h.generator_root_shape = self.generator_root_shape;
+        h.generator_fn_root_shape = self.generator_fn_root_shape;
+        h.async_generator_root_shape = self.async_generator_root_shape;
+        h.async_generator_fn_root_shape = self.async_generator_fn_root_shape;
+        h.array_buffer_root_shape = self.array_buffer_root_shape;
+        h.shared_array_buffer_root_shape = self.shared_array_buffer_root_shape;
+        h.typed_array_root_shapes = self.typed_array_root_shapes;
+        h.data_view_root_shape = self.data_view_root_shape;
+        h.weak_map_root_shape = self.weak_map_root_shape;
+        h.weak_set_root_shape = self.weak_set_root_shape;
+        h.weak_ref_root_shape = self.weak_ref_root_shape;
+        h.iter_result_shape = self.iter_result_shape;
+
+        vm.global_obj = self.global_obj;
+        vm.global_slots = self.global_slots;
+        vm.orig_array_iter = self.orig_array_iter;
+        vm.orig_string_iter = self.orig_string_iter;
+        vm.orig_map_iter = self.orig_map_iter;
+        vm.orig_set_iter = self.orig_set_iter;
+        vm.orig_iter_proto_iter = self.orig_iter_proto_iter;
+        sync_vm_realm_ptrs(vm);
+    }
+
+    fn collect_root_values(&self, out: &mut Vec<Value>) {
+        for oid in [
+            self.global_obj,
+            self.object_proto,
+            self.array_proto,
+            self.function_proto,
+            self.string_proto,
+            self.number_proto,
+            self.map_proto,
+            self.set_proto,
+            self.date_proto,
+            self.regexp_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.reference_error_proto,
+            self.range_error_proto,
+            self.syntax_error_proto,
+            self.uri_error_proto,
+            self.eval_error_proto,
+            self.promise_proto,
+            self.iterator_proto,
+            self.async_iterator_proto,
+            self.generator_proto,
+            self.generator_fn_proto,
+            self.async_generator_proto,
+            self.async_generator_fn_proto,
+            self.boolean_proto,
+            self.symbol_proto,
+            self.bigint_proto,
+            self.array_buffer_proto,
+            self.shared_array_buffer_proto,
+            self.typed_array_proto,
+            self.data_view_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.weak_ref_proto,
+        ] {
+            if oid != INVALID_OBJ {
+                out.push(Value::from_obj_id(oid));
+            }
+        }
+        for oid in self.typed_array_protos {
+            if oid != INVALID_OBJ {
+                out.push(Value::from_obj_id(oid));
+            }
+        }
+        for &v in &self.global_slots {
+            if v.is_obj() {
+                out.push(v);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RealmRegistry {
+    next_id: u32,
+    active_id: u32,
+    primary_wrapped: bool,
+    realms: FxHashMap<u32, RealmSnapshot>,
+}
+
+thread_local! {
+    static REALM_STORE: RefCell<RealmRegistry> = RefCell::new(RealmRegistry::default());
+}
+
+/// Clears all thread-local secondary realm snapshots (call between independent `Vm` runs).
+pub fn clear_realm_registry() {
+    REALM_STORE.with(|s| {
+        let mut reg = s.borrow_mut();
+        reg.realms.clear();
+        reg.next_id = 0;
+        reg.active_id = 0;
+        reg.primary_wrapped = false;
+    });
+}
+
+#[inline]
+fn sync_vm_realm_ptrs(vm: &mut Vm) {
+    vm.objects_ptr = vm.heap.objects.as_ptr();
+    vm.objects_len = vm.heap.objects.len();
+    vm.global_slots_ptr = vm.global_slots.as_ptr();
+    vm.global_slots_len = vm.global_slots.len();
+    vm.array_headers_ptr = vm.heap.array_headers.as_ptr();
+    vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+    vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+}
+
+fn with_activated_realm<R>(
+    vm: &mut Vm,
+    realm_id: u32,
+    f: impl FnOnce(&mut Vm) -> R,
+) -> R {
+    let prev_id = REALM_STORE.with(|s| s.borrow().active_id);
+    if realm_id == prev_id {
+        return f(vm);
+    }
+    let maybe_target = REALM_STORE.with(|s| s.borrow_mut().realms.remove(&realm_id));
+    let Some(target_snap) = maybe_target else {
+        return f(vm);
+    };
+    let shared_in = capture_shared_vm_stores(vm);
+    let prev_snap = RealmSnapshot::capture(vm);
+    REALM_STORE.with(|s| {
+        let mut reg = s.borrow_mut();
+        reg.realms.insert(prev_id, prev_snap);
+        reg.active_id = realm_id;
+    });
+    target_snap.install(vm);
+    apply_shared_vm_stores(vm, &shared_in);
+    let res = f(vm);
+    let shared_out = capture_shared_vm_stores(vm);
+    let updated_target = RealmSnapshot::capture(vm);
+    let prev_snap_back = REALM_STORE.with(|s| {
+        let mut reg = s.borrow_mut();
+        reg.realms.insert(realm_id, updated_target);
+        reg.active_id = prev_id;
+        reg.realms.remove(&prev_id)
+    });
+    if let Some(snap) = prev_snap_back {
+        snap.install(vm);
+    }
+    apply_shared_vm_stores(vm, &shared_out);
+    res
+}
+
+fn eval_source_in_active_realm(vm: &mut Vm, src: &str) -> Result<Value, Value> {
+    let ast = kodra_parser::parse(src, &mut vm.interner)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e.to_string()))?;
+    let compiled = kodra_bytecode::compile(&ast, &mut vm.interner)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e.to_string()))?;
+    vm.run_program(compiled).map_err(|re| {
+        if re.thrown != Value::UNDEFINED && re.thrown != Value::EMPTY {
+            re.thrown
+        } else {
+            throw_error_kind(vm, "Error", re.message)
+        }
+    })
+}
+
+fn native_realm_invoke(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let rid = args.first().and_then(|v| v.as_int()).unwrap_or(0) as u32;
+    let orig_fn = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let call_this = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let arguments_val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+    let mode = args.get(4).and_then(|v| v.as_int()).unwrap_or(0);
+    let is_proxy = mode == 1;
+    let is_method = mode == 2;
+
+    let call_args: Vec<Value> = if let Some(aoid) = arguments_val.as_obj_id() {
+        let obj = vm.heap.objects[aoid as usize];
+        if obj.kind == ObjKind::Array {
+            vm.heap.arrays[obj.extra as usize].clone()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Determine whether the enclosing JS wrapper closure was invoked via `new`.
+    let is_construct = vm
+        .active_frames
+        .iter()
+        .rev()
+        .find(|f| (f.flags & FRAME_NATIVE) == 0)
+        .is_some_and(|f| (f.flags & FRAME_CONSTRUCT) != 0);
+
+    if is_proxy && !is_construct {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor Proxy requires 'new'",
+        ));
+    }
+    if is_method && is_construct {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Function is not a constructor",
+        ));
+    }
+
+    let root_mark = vm.temp_roots.len();
+    vm.temp_roots.push(orig_fn);
+    vm.temp_roots.push(call_this);
+    vm.temp_roots.extend_from_slice(&call_args);
+
+    let res = with_activated_realm(vm, rid, |vm| {
+        if is_construct {
+            vm.construct_value(orig_fn, &call_args)
+        } else {
+            vm.call_value(orig_fn, call_this, &call_args)
+        }
+    });
+
+    vm.temp_roots.truncate(root_mark);
+    res
+}
+
+fn native_realm_eval(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let rid = args.first().and_then(|v| v.as_int()).unwrap_or(0) as u32;
+    let src_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let is_script = args.get(2).and_then(|v| v.as_int()).unwrap_or(0) == 1;
+
+    if !is_script && !src_val.is_str() {
+        return Ok(src_val);
+    }
+    let src = if let Some(sid) = src_val.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
+    } else {
+        to_string_checked(vm, src_val)?
+    };
+    with_activated_realm(vm, rid, |vm| eval_source_in_active_realm(vm, &src))
+}
+
+fn ensure_realm_wrap_factories(vm: &mut Vm) -> Result<(Value, Value, Value), Value> {
+    let a_wc = vm.interner.intern(GLOBAL_REALM_WRAP_CTOR);
+    let a_we = vm.interner.intern(GLOBAL_REALM_WRAP_EVAL);
+    let a_wm = vm.interner.intern(GLOBAL_REALM_WRAP_METHOD);
+    if let (Some(wc), Some(we), Some(wm)) = (
+        vm.get_global(a_wc),
+        vm.get_global(a_we),
+        vm.get_global(a_wm),
+    ) {
+        if wc.is_obj() && we.is_obj() && wm.is_obj() {
+            return Ok((wc, we, wm));
+        }
+    }
+    let factory_src = r#"(function(invokeNative, evalNative) {
+  function wrapCtor(rid, origFn, isProxy) {
+    if (isProxy) {
+      return function Proxy(...args) {
+        return invokeNative(rid, origFn, this, args, 1);
+      };
+    }
+    return function(...args) {
+      return invokeNative(rid, origFn, this, args, 0);
+    };
+  }
+  function wrapEval(rid, isScript) {
+    return function(src) {
+      return evalNative(rid, src, isScript);
+    };
+  }
+  function wrapMethod(rid, origFn) {
+    return function(...args) {
+      return invokeNative(rid, origFn, this, args, 2);
+    };
+  }
+  return [wrapCtor, wrapEval, wrapMethod];
+})"#;
+    let factory_fn = eval_source_in_active_realm(vm, factory_src)?;
+    let invoke_atom = vm.interner.intern("__kodra_realm_invoke");
+    let eval_atom = vm.interner.intern("__kodra_realm_eval");
+    let invoke_fn = Value::from_obj_id(vm.heap.alloc_native_fn(invoke_atom, native_realm_invoke));
+    let eval_fn = Value::from_obj_id(vm.heap.alloc_native_fn(eval_atom, native_realm_eval));
+    let triple = vm.call_value(factory_fn, Value::UNDEFINED, &[invoke_fn, eval_fn])?;
+    let triple_oid = triple.as_obj_id().ok_or_else(|| {
+        throw_error_kind(vm, "Error", "Failed to initialize realm wrapper factories")
+    })?;
+    let extra = vm.heap.objects[triple_oid as usize].extra as usize;
+    let wc = vm.heap.arrays[extra][0];
+    let we = vm.heap.arrays[extra][1];
+    let wm = vm.heap.arrays[extra][2];
+    vm.set_global(a_wc, wc);
+    vm.set_global(a_we, we);
+    vm.set_global(a_wm, wm);
+    Ok((wc, we, wm))
+}
+
+fn wrap_one_realm_method(
+    vm: &mut Vm,
+    wrap_method_fn: Value,
+    rid: u32,
+    realm_global_val: Value,
+    orig_val: Value,
+) -> Result<Value, Value> {
+    let rid_val = Value::from_int(rid as i32);
+    let wrapped = vm.call_value(wrap_method_fn, Value::UNDEFINED, &[rid_val, orig_val])?;
+    if let Some(w_oid) = wrapped.as_obj_id() {
+        vm.heap.set_proto(w_oid, vm.heap.function_proto);
+        vm.heap.delete_own_prop(w_oid, atoms::PROTOTYPE);
+        if let Some(orig_oid) = orig_val.as_obj_id() {
+            copy_own_props_and_accessors(vm, orig_oid, w_oid);
+        }
+        let a_realm = vm.interner.intern(PROP_REALM_GLOBAL);
+        let a_rid = vm.interner.intern(PROP_REALM_ID);
+        let a_non_ctor = vm.interner.intern(PROP_REALM_NON_CTOR);
+        vm.heap.set_own_prop(w_oid, a_realm, realm_global_val);
+        vm.heap.set_own_prop(w_oid, a_rid, rid_val);
+        vm.heap.set_own_prop(w_oid, a_non_ctor, Value::TRUE);
+    }
+    Ok(wrapped)
+}
+
+fn wrap_realm_proto_accessors_and_methods(
+    vm: &mut Vm,
+    wrap_method_fn: Value,
+    rid: u32,
+    realm_global_val: Value,
+    wrap_proto_methods: bool,
+) -> Result<(), Value> {
+    // 1. Wrap `Error.prototype.stack` accessor so cross-realm calls check each realm's
+    //    own `%Error.prototype%` without infinite recursion and throw the setter's realm `TypeError`.
+    let err_proto = vm.heap.error_proto;
+    if err_proto != INVALID_OBJ {
+        let a_stack = vm.interner.intern("stack");
+        if let Some(mut acc) = vm.heap.accessors.get(&(err_proto, a_stack)).cloned() {
+            if let Some(g) = acc.getter {
+                acc.getter = Some(wrap_one_realm_method(
+                    vm,
+                    wrap_method_fn,
+                    rid,
+                    realm_global_val,
+                    g,
+                )?);
+            }
+            if let Some(s) = acc.setter {
+                acc.setter = Some(wrap_one_realm_method(
+                    vm,
+                    wrap_method_fn,
+                    rid,
+                    realm_global_val,
+                    s,
+                )?);
+            }
+            vm.heap.accessors.insert((err_proto, a_stack), acc);
+        }
+    }
+
+    // 2. Wrap `RegExp.prototype` flag/source getters so cross-realm checks against
+    //    `%RegExp.prototype%` throw the getter's realm `TypeError`.
+    let re_proto = vm.heap.regexp_proto;
+    if re_proto != INVALID_OBJ {
+        for name in [
+            "dotAll",
+            "global",
+            "hasIndices",
+            "ignoreCase",
+            "multiline",
+            "source",
+            "sticky",
+            "unicode",
+            "unicodeSets",
+            "flags",
+        ] {
+            let a = vm.interner.intern(name);
+            if let Some(mut acc) = vm.heap.accessors.get(&(re_proto, a)).cloned() {
+                if let Some(g) = acc.getter {
+                    acc.getter = Some(wrap_one_realm_method(
+                        vm,
+                        wrap_method_fn,
+                        rid,
+                        realm_global_val,
+                        g,
+                    )?);
+                }
+                vm.heap.accessors.insert((re_proto, a), acc);
+            }
+        }
+    }
+
+    if wrap_proto_methods {
+        // 3. Wrap `Function.prototype.{apply,call,bind}` and `String.prototype.{toString,valueOf}`
+        //    so brand-check and arg-validation TypeErrors originate from the method's own realm.
+        let fn_proto = vm.heap.function_proto;
+        if fn_proto != INVALID_OBJ {
+            for name in ["apply", "call", "bind"] {
+                let a = vm.interner.intern(name);
+                if let Some(orig) = vm.heap.get_own_prop(fn_proto, a) {
+                    let attrs = get_prop_attrs(vm, fn_proto, a);
+                    let wrapped =
+                        wrap_one_realm_method(vm, wrap_method_fn, rid, realm_global_val, orig)?;
+                    vm.heap.set_own_prop(fn_proto, a, wrapped);
+                    if let Some((w, e, c)) = attrs {
+                        set_prop_attrs(vm, fn_proto, a, w, e, c);
+                    }
+                }
+            }
+        }
+        let str_proto = vm.heap.string_proto;
+        if str_proto != INVALID_OBJ {
+            for name in ["toString", "valueOf"] {
+                let a = vm.interner.intern(name);
+                if let Some(orig) = vm.heap.get_own_prop(str_proto, a) {
+                    let attrs = get_prop_attrs(vm, str_proto, a);
+                    let wrapped =
+                        wrap_one_realm_method(vm, wrap_method_fn, rid, realm_global_val, orig)?;
+                    vm.heap.set_own_prop(str_proto, a, wrapped);
+                    if let Some((w, e, c)) = attrs {
+                        set_prop_attrs(vm, str_proto, a, w, e, c);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_own_props_and_accessors(vm: &mut Vm, src_oid: u32, dst_oid: u32) {
+    let shape_id = vm.heap.objects[src_oid as usize].shape;
+    let keys = vm.heap.shapes.get(shape_id).prop_order.clone();
+    for (slot, k) in keys.into_iter().enumerate() {
+        let v = vm.heap.get_slot(src_oid, slot as u16);
+        let attrs = get_prop_attrs(vm, src_oid, k);
+        vm.heap.set_own_prop(dst_oid, k, v);
+        if let Some((w, e, c)) = attrs {
+            set_prop_attrs(vm, dst_oid, k, w, e, c);
+        }
+    }
+    let accs: Vec<(Atom, crate::heap::Accessor)> = vm
+        .heap
+        .accessors
+        .iter()
+        .filter_map(|(&(o, a), acc)| if o == src_oid { Some((a, acc.clone())) } else { None })
+        .collect();
+    for (a, acc) in accs {
+        let attrs = get_prop_attrs(vm, src_oid, a);
+        vm.heap.accessors.insert((dst_oid, a), acc);
+        vm.heap.objects[dst_oid as usize].flags |= FLAG_HAS_OWN_META;
+        if let Some((w, e, c)) = attrs {
+            set_prop_attrs(vm, dst_oid, a, w, e, c);
+        }
+    }
+}
+
+fn hydrate_active_realm_protos(vm: &mut Vm) {
+    let lookup_proto = |vm: &Vm, name: &str| -> Option<u32> {
+        let a = vm.interner.lookup(name)?;
+        let ctor_oid = vm.get_global(a)?.as_obj_id()?;
+        vm.heap
+            .get_own_prop(ctor_oid, atoms::PROTOTYPE)?
+            .as_obj_id()
+    };
+    if let Some(p) = lookup_proto(vm, "TypeError") {
+        vm.heap.type_error_proto = p;
+        vm.heap.type_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "ReferenceError") {
+        vm.heap.reference_error_proto = p;
+        vm.heap.reference_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "RangeError") {
+        vm.heap.range_error_proto = p;
+        vm.heap.range_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "SyntaxError") {
+        vm.heap.syntax_error_proto = p;
+        vm.heap.syntax_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "URIError") {
+        vm.heap.uri_error_proto = p;
+        vm.heap.uri_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "EvalError") {
+        vm.heap.eval_error_proto = p;
+        vm.heap.eval_error_root_shape = vm.heap.shapes.root_for_proto(p);
+    }
+    if let Some(p) = lookup_proto(vm, "Boolean") {
+        vm.heap.boolean_proto = p;
+    }
+    if let Some(p) = lookup_proto(vm, "Symbol") {
+        vm.heap.symbol_proto = p;
+    }
+    if vm.heap.iterator_proto != INVALID_OBJ {
+        vm.heap.iterator_root_shape = vm.heap.shapes.root_for_proto(vm.heap.iterator_proto);
+    }
+    vm.heap.iter_result_shape = vm
+        .heap
+        .shapes
+        .shape_for_keys(vm.heap.object_proto, &[atoms::VALUE, atoms::DONE]);
+
+    let sa = sym_key_atom(vm, SYM_ITERATOR);
+    vm.orig_array_iter = vm.heap.get_own_prop(vm.heap.array_proto, sa);
+    vm.orig_string_iter = vm.heap.get_own_prop(vm.heap.string_proto, sa);
+    vm.orig_map_iter = vm.heap.get_own_prop(vm.heap.map_proto, sa);
+    vm.orig_set_iter = vm.heap.get_own_prop(vm.heap.set_proto, sa);
+    if vm.heap.iterator_proto != INVALID_OBJ {
+        vm.orig_iter_proto_iter = vm.heap.get_own_prop(vm.heap.iterator_proto, sa);
+    }
+}
+
+/// Creates a fresh secondary ECMAScript Realm inside the same `Vm` heap and returns a
+/// Test262 `$262`-compatible realm host object (`{ global, evalScript, createRealm, detachArrayBuffer, gc }`).
+pub fn create_realm(vm: &mut Vm) -> Result<Value, Value> {
+    // 1. Ensure helper wrap factories exist in the caller realm BEFORE swapping realms.
+    let (wrap_ctor_fn, wrap_eval_fn, wrap_method_fn) = ensure_realm_wrap_factories(vm)?;
+    let root_mark = vm.temp_roots.len();
+    vm.temp_roots.push(wrap_ctor_fn);
+    vm.temp_roots.push(wrap_eval_fn);
+    vm.temp_roots.push(wrap_method_fn);
+
+    // Lazily wrap primary realm (rid = 0) prototype accessors so reverse cross-realm calls
+    // (secondary realm -> primary realm prototype) activate realm 0 cleanly without recursion.
+    let need_primary_wrap = REALM_STORE.with(|s| {
+        let reg = s.borrow();
+        !reg.primary_wrapped && reg.active_id == 0
+    });
+    if need_primary_wrap {
+        let primary_global_val = Value::from_obj_id(vm.global_obj);
+        if let Err(e) = wrap_realm_proto_accessors_and_methods(
+            vm,
+            wrap_method_fn,
+            0,
+            primary_global_val,
+            false,
+        ) {
+            vm.temp_roots.truncate(root_mark);
+            return Err(e);
+        }
+        REALM_STORE.with(|s| s.borrow_mut().primary_wrapped = true);
+    }
+
+    let shared_stores = capture_shared_vm_stores(vm);
+    let caller_snap = RealmSnapshot::capture(vm);
+    let saved_symbols = std::mem::take(&mut vm.heap.symbols);
+
+    // Prepare clean global_slots & reset Heap proto caches so `install_builtins` builds a
+    // brand-new, completely distinct set of intrinsics for the secondary realm.
+    vm.global_slots = vec![Value::EMPTY; caller_snap.global_slots.len()];
+    apply_shared_vm_stores(vm, &shared_stores);
+    vm.heap.object_proto = INVALID_OBJ;
+    vm.heap.array_proto = INVALID_OBJ;
+    vm.heap.function_proto = INVALID_OBJ;
+    vm.heap.string_proto = INVALID_OBJ;
+    vm.heap.number_proto = INVALID_OBJ;
+    vm.heap.map_proto = INVALID_OBJ;
+    vm.heap.set_proto = INVALID_OBJ;
+    vm.heap.date_proto = INVALID_OBJ;
+    vm.heap.regexp_proto = INVALID_OBJ;
+    vm.heap.error_proto = INVALID_OBJ;
+    vm.heap.type_error_proto = INVALID_OBJ;
+    vm.heap.reference_error_proto = INVALID_OBJ;
+    vm.heap.range_error_proto = INVALID_OBJ;
+    vm.heap.syntax_error_proto = INVALID_OBJ;
+    vm.heap.uri_error_proto = INVALID_OBJ;
+    vm.heap.eval_error_proto = INVALID_OBJ;
+    vm.heap.promise_proto = INVALID_OBJ;
+    vm.heap.iterator_proto = INVALID_OBJ;
+    vm.heap.async_iterator_proto = INVALID_OBJ;
+    vm.heap.boolean_proto = INVALID_OBJ;
+    vm.heap.symbol_proto = INVALID_OBJ;
+    vm.heap.bigint_proto = INVALID_OBJ;
+    vm.heap.array_buffer_proto = INVALID_OBJ;
+    vm.heap.shared_array_buffer_proto = INVALID_OBJ;
+    vm.heap.typed_array_proto = INVALID_OBJ;
+    vm.heap.typed_array_protos = [INVALID_OBJ; TypedArrayKind::COUNT];
+    vm.heap.data_view_proto = INVALID_OBJ;
+    vm.heap.weak_map_proto = INVALID_OBJ;
+    vm.heap.weak_set_proto = INVALID_OBJ;
+    vm.heap.weak_ref_proto = INVALID_OBJ;
+    vm.heap.type_error_root_shape = 0;
+    vm.heap.reference_error_root_shape = 0;
+    vm.heap.range_error_root_shape = 0;
+    vm.heap.syntax_error_root_shape = 0;
+    vm.heap.uri_error_root_shape = 0;
+    vm.heap.eval_error_root_shape = 0;
+    vm.heap.iterator_root_shape = 0;
+    sync_vm_realm_ptrs(vm);
+
+    crate::builtins::install_builtins(vm);
+    vm.heap.symbols = saved_symbols;
+    hydrate_active_realm_protos(vm);
+
+    let other_global = vm.global_obj;
+    let other_global_val = Value::from_obj_id(other_global);
+    let rid = REALM_STORE.with(|s| {
+        let mut reg = s.borrow_mut();
+        reg.next_id += 1;
+        reg.next_id
+    });
+    let rid_val = Value::from_int(rid as i32);
+
+    // Tag `other.Function.prototype`, `other.Object.prototype`, and `other_global` with `"\x01realm"`.
+    let a_realm = vm.interner.intern(PROP_REALM_GLOBAL);
+    let a_orig = vm.interner.intern(PROP_REALM_ORIG_CTOR);
+    let a_rid = vm.interner.intern(PROP_REALM_ID);
+    let a_is_proxy = vm.interner.intern(PROP_REALM_IS_PROXY);
+    let a_non_ctor = vm.interner.intern(PROP_REALM_NON_CTOR);
+    vm.heap
+        .set_own_prop(vm.heap.function_proto, a_realm, other_global_val);
+    vm.heap
+        .set_own_prop(vm.heap.object_proto, a_realm, other_global_val);
+    vm.heap
+        .set_own_prop(other_global, a_realm, other_global_val);
+
+    // Wrap realm constructors so calling/constructing them from another realm activates this realm!
+    let wrap_names: &[(&str, bool, bool)] = &[
+        ("Object", false, false),
+        ("Function", false, false),
+        ("Array", false, false),
+        ("String", false, false),
+        ("Number", false, false),
+        ("Boolean", false, false),
+        ("Symbol", false, true),
+        ("BigInt", false, false),
+        ("Date", false, false),
+        ("RegExp", false, false),
+        ("Map", false, false),
+        ("Set", false, false),
+        ("WeakMap", false, false),
+        ("WeakSet", false, false),
+        ("WeakRef", false, false),
+        ("Promise", false, false),
+        ("Error", false, false),
+        ("TypeError", false, false),
+        ("RangeError", false, false),
+        ("ReferenceError", false, false),
+        ("SyntaxError", false, false),
+        ("EvalError", false, false),
+        ("URIError", false, false),
+        ("AggregateError", false, false),
+        ("ArrayBuffer", false, false),
+        ("SharedArrayBuffer", false, false),
+        ("DataView", false, false),
+        ("Int8Array", false, false),
+        ("Uint8Array", false, false),
+        ("Uint8ClampedArray", false, false),
+        ("Int16Array", false, false),
+        ("Uint16Array", false, false),
+        ("Int32Array", false, false),
+        ("Uint32Array", false, false),
+        ("Float16Array", false, false),
+        ("Float32Array", false, false),
+        ("Float64Array", false, false),
+        ("BigInt64Array", false, false),
+        ("BigUint64Array", false, false),
+        ("Proxy", true, false),
+    ];
+
+    let mut wrap_err: Option<Value> = None;
+    for &(name, is_proxy, non_ctor) in wrap_names {
+        let atom = vm.interner.intern(name);
+        let Some(orig_val) = vm.heap.get_own_prop(other_global, atom) else {
+            continue;
+        };
+        let Some(orig_oid) = orig_val.as_obj_id() else {
+            continue;
+        };
+        let wrapped = match vm.call_value(
+            wrap_ctor_fn,
+            Value::UNDEFINED,
+            &[rid_val, orig_val, Value::from_bool(is_proxy)],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                wrap_err = Some(e);
+                break;
+            }
+        };
+        if let Some(w_oid) = wrapped.as_obj_id() {
+            let orig_proto_chain = vm.heap.get_proto(orig_oid);
+            if orig_proto_chain != INVALID_OBJ {
+                vm.heap.set_proto(w_oid, orig_proto_chain);
+            }
+            copy_own_props_and_accessors(vm, orig_oid, w_oid);
+            if is_proxy {
+                vm.heap.delete_own_prop(w_oid, atoms::PROTOTYPE);
+                vm.heap.set_own_prop(w_oid, a_is_proxy, Value::TRUE);
+            }
+            if non_ctor {
+                vm.heap.set_own_prop(w_oid, a_non_ctor, Value::TRUE);
+            }
+            vm.heap.set_own_prop(w_oid, a_realm, other_global_val);
+            vm.heap.set_own_prop(w_oid, a_orig, orig_val);
+            vm.heap.set_own_prop(w_oid, a_rid, rid_val);
+
+            // Re-point `proto.constructor` to `wrapped` so `x.constructor === other.Ctor`!
+            if let Some(p_oid) = vm
+                .heap
+                .get_own_prop(w_oid, atoms::PROTOTYPE)
+                .and_then(Value::as_obj_id)
+            {
+                vm.heap.set_own_prop(p_oid, atoms::CONSTRUCTOR, wrapped);
+                set_prop_attrs(vm, p_oid, atoms::CONSTRUCTOR, true, false, true);
+            }
+
+            vm.set_global(atom, wrapped);
+            vm.heap.set_own_prop(other_global, atom, wrapped);
+            set_prop_attrs(vm, other_global, atom, true, false, true);
+        }
+    }
+
+    // Wrap realm prototype accessors & non-generic methods (Error.prototype.stack, RegExp.prototype
+    // flag getters, Function.prototype.{apply,call,bind}, String.prototype.{toString,valueOf}).
+    if wrap_err.is_none() {
+        if let Err(e) = wrap_realm_proto_accessors_and_methods(
+            vm,
+            wrap_method_fn,
+            rid,
+            other_global_val,
+            true,
+        ) {
+            wrap_err = Some(e);
+        }
+    }
+
+    // Wrap `other.eval` and build `realm.evalScript`
+    let mut realm_eval_script_val = Value::UNDEFINED;
+    if wrap_err.is_none() {
+        match vm.call_value(wrap_eval_fn, Value::UNDEFINED, &[rid_val, Value::from_int(0)]) {
+            Ok(ev_val) => {
+                if let Some(eoid) = ev_val.as_obj_id() {
+                    def_fn_meta(vm, eoid, "eval", 1);
+                    vm.heap.set_own_prop(eoid, a_realm, other_global_val);
+                    vm.heap.set_own_prop(eoid, a_non_ctor, Value::TRUE);
+                }
+                let a_eval = vm.interner.intern("eval");
+                vm.set_global(a_eval, ev_val);
+                vm.heap.set_own_prop(other_global, a_eval, ev_val);
+                set_prop_attrs(vm, other_global, a_eval, true, false, true);
+            }
+            Err(e) => wrap_err = Some(e),
+        }
+    }
+    if wrap_err.is_none() {
+        match vm.call_value(wrap_eval_fn, Value::UNDEFINED, &[rid_val, Value::from_int(1)]) {
+            Ok(es_val) => {
+                if let Some(eoid) = es_val.as_obj_id() {
+                    def_fn_meta(vm, eoid, "evalScript", 1);
+                    vm.heap.set_own_prop(eoid, a_realm, other_global_val);
+                    vm.heap.set_own_prop(eoid, a_non_ctor, Value::TRUE);
+                }
+                realm_eval_script_val = es_val;
+            }
+            Err(e) => wrap_err = Some(e),
+        }
+    }
+
+    // Build the `$262` host object for the secondary realm and install it on `other_global.$262`
+    let realm_host_oid = alloc_t262_host_obj(vm, other_global, realm_eval_script_val);
+    let realm_host_val = Value::from_obj_id(realm_host_oid);
+    let a_262 = vm.interner.intern("$262");
+    vm.set_global(a_262, realm_host_val);
+    vm.heap.set_own_prop(other_global, a_262, realm_host_val);
+
+    // Capture the completed secondary realm snapshot & restore the caller realm!
+    let shared_after = capture_shared_vm_stores(vm);
+    let other_snap = RealmSnapshot::capture(vm);
+    let mut new_roots = Vec::new();
+    other_snap.collect_root_values(&mut new_roots);
+    new_roots.push(realm_host_val);
+
+    caller_snap.install(vm);
+    apply_shared_vm_stores(vm, &shared_after);
+
+    // Pin all secondary-realm roots on the caller's global object so GC never sweeps live realms!
+    let a_roots = vm.interner.intern(GLOBAL_REALM_ROOTS);
+    if let Some(existing_oid) = vm
+        .heap
+        .get_own_prop(vm.global_obj, a_roots)
+        .and_then(Value::as_obj_id)
+    {
+        let extra = vm.heap.objects[existing_oid as usize].extra as usize;
+        vm.heap.arrays[extra].extend_from_slice(&new_roots);
+    } else {
+        let arr_oid = vm.heap.alloc_array(new_roots);
+        vm.heap
+            .set_own_prop(vm.global_obj, a_roots, Value::from_obj_id(arr_oid));
+    }
+
+    REALM_STORE.with(|s| {
+        s.borrow_mut().realms.insert(rid, other_snap);
+    });
+
+    vm.temp_roots.truncate(root_mark);
+    if let Some(e) = wrap_err {
+        return Err(e);
+    }
+    Ok(realm_host_val)
+}
+
+fn host_262_detach_array_buffer(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ab = args.first().copied().unwrap_or(Value::UNDEFINED);
+    crate::typed_array::detach_array_buffer(vm, ab)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn host_262_gc(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let _ = vm.collect_garbage();
+    Ok(Value::UNDEFINED)
+}
+
+fn host_262_eval_script(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let src_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let src = if let Some(sid) = src_val.as_str_id() {
+        vm.heap.str_ref(sid).to_owned()
+    } else {
+        to_string_checked(vm, src_val)?
+    };
+    eval_source_in_active_realm(vm, &src)
+}
+
+fn host_262_create_realm(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_realm(vm)
+}
+
+fn alloc_t262_host_obj(vm: &mut Vm, global_oid: u32, eval_script_override: Value) -> u32 {
+    let host_oid = vm.heap.alloc_plain_obj();
+    let a_global = vm.interner.intern("global");
+    vm.heap
+        .set_own_prop(host_oid, a_global, Value::from_obj_id(global_oid));
+    def_fn_named_len(
+        vm,
+        host_oid,
+        "detachArrayBuffer",
+        1,
+        host_262_detach_array_buffer,
+    );
+    def_fn_named_len(vm, host_oid, "gc", 0, host_262_gc);
+    def_fn_named_len(vm, host_oid, "createRealm", 0, host_262_create_realm);
+    if eval_script_override.is_obj() {
+        let a_es = vm.interner.intern("evalScript");
+        vm.heap.set_own_prop(host_oid, a_es, eval_script_override);
+        set_prop_attrs(vm, host_oid, a_es, true, false, true);
+    } else {
+        def_fn_named_len(vm, host_oid, "evalScript", 1, host_262_eval_script);
+    }
+    host_oid
+}
+
+/// Installs the Test262 `$262` host global object (`global`, `detachArrayBuffer`, `gc`,
+/// `evalScript`, `createRealm`) on `vm`. Zero multi-realm overhead until `createRealm()` is called.
+pub fn install_test262_host_object(vm: &mut Vm) {
+    let host_oid = alloc_t262_host_obj(vm, vm.global_obj, Value::UNDEFINED);
+    let host_val = Value::from_obj_id(host_oid);
+    let a_262 = vm.interner.intern("$262");
+    vm.set_global(a_262, host_val);
+    vm.heap.set_own_prop(vm.global_obj, a_262, host_val);
+    set_prop_attrs(vm, vm.global_obj, a_262, true, false, true);
 }

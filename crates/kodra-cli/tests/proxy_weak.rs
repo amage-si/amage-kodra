@@ -823,3 +823,196 @@ fn gc_weak_map_ephemeron_weak_set_weak_ref_and_revoked_proxy() {
         .join("\n")
     );
 }
+
+#[test]
+fn test262_host_and_multi_realm_conformance() {
+    let src = r#"
+        function throwsCtor(Ctor, fn) {
+          try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+        }
+
+        // 1. $262 basic host properties
+        const ab = new ArrayBuffer(8);
+        $262.detachArrayBuffer(ab);
+        const imm = new ArrayBuffer(4).transferToImmutable();
+        const sab = new SharedArrayBuffer(4);
+        $262.gc();
+        console.log(
+          "host:",
+          $262.global === globalThis,
+          $262.evalScript("20 + 22"),
+          ab.detached,
+          ab.byteLength,
+          throwsCtor(TypeError, () => $262.detachArrayBuffer(imm)),
+          throwsCtor(TypeError, () => $262.detachArrayBuffer(sab))
+        );
+
+        // 2. $262.createRealm distinct intrinsics & evalScript
+        const otherRealm = $262.createRealm();
+        const other = otherRealm.global;
+        otherRealm.evalScript("var secret = 123; this.exported = secret;");
+        console.log(
+          "realms:",
+          other !== globalThis,
+          other.Object !== Object,
+          other.Array !== Array,
+          other.TypeError !== TypeError,
+          other.ArrayBuffer !== ArrayBuffer,
+          other.Uint8Array !== Uint8Array,
+          other.exported,
+          otherRealm.evalScript("secret"),
+          otherRealm.evalScript("Symbol.iterator") === Symbol.iterator
+        );
+
+        // 3. Cross-realm proto-from-ctor-realm (including recursive Proxy GetFunctionRealm)
+        const OtherCtor = new other.Function();
+        OtherCtor.prototype = null;
+        const p1 = new Proxy(OtherCtor, {});
+        const p2 = new Proxy(p1, {});
+        const oObj = Reflect.construct(Object, [], OtherCtor);
+        const oBool = Reflect.construct(Boolean, [true], OtherCtor);
+        const oNum = Reflect.construct(Number, [7], OtherCtor);
+        const oStr = Reflect.construct(String, ["hi"], OtherCtor);
+        const oAb = Reflect.construct(ArrayBuffer, [4], OtherCtor);
+        const oDv = Reflect.construct(DataView, [new ArrayBuffer(4)], OtherCtor);
+        const oTa = Reflect.construct(Uint8Array, [2], OtherCtor);
+        const oWm = Reflect.construct(WeakMap, [], OtherCtor);
+        const oRec = Reflect.construct(Object, [], p2);
+        console.log(
+          "protoRealm:",
+          Object.getPrototypeOf(oObj) === other.Object.prototype,
+          Object.getPrototypeOf(oBool) === other.Boolean.prototype,
+          Object.getPrototypeOf(oNum) === other.Number.prototype,
+          Object.getPrototypeOf(oStr) === other.String.prototype,
+          Object.getPrototypeOf(oAb) === other.ArrayBuffer.prototype,
+          Object.getPrototypeOf(oDv) === other.DataView.prototype,
+          Object.getPrototypeOf(oTa) === other.Uint8Array.prototype,
+          Object.getPrototypeOf(oWm) === other.WeakMap.prototype,
+          Object.getPrototypeOf(oRec) === other.Object.prototype
+        );
+
+        // 4. Cross-realm BigInt.prototype.valueOf via shared boxed-primitive store
+        console.log("bigintCross:", BigInt.prototype.valueOf.call(other.Object(42n)) === 42n);
+
+        // 5. Cross-realm Error.prototype.stack setter in BOTH directions (no recursion/crash)
+        const setA = Object.getOwnPropertyDescriptor(Error.prototype, "stack").set;
+        const setB = Object.getOwnPropertyDescriptor(other.Error.prototype, "stack").set;
+        const errB = new other.Error("boom");
+        setA.call(errB, "custom-stack");
+        console.log(
+          "errStack:",
+          setA !== setB,
+          errB.stack,
+          throwsCtor(other.TypeError, () => setA.call(other.Error.prototype, "x")),
+          throwsCtor(TypeError, () => setB.call(Error.prototype, "x"))
+        );
+
+        // 6. Cross-realm RegExp.prototype getters, Function.prototype.apply, String.prototype.toString
+        const dotAllA = Object.getOwnPropertyDescriptor(RegExp.prototype, "dotAll").get;
+        const dotAllB = Object.getOwnPropertyDescriptor(other.RegExp.prototype, "dotAll").get;
+        console.log(
+          "crossGetters:",
+          throwsCtor(TypeError, () => dotAllA.call(other.RegExp.prototype)),
+          throwsCtor(other.TypeError, () => dotAllB.call(RegExp.prototype)),
+          throwsCtor(other.TypeError, () => new other.Function().apply(null, false)),
+          throwsCtor(other.TypeError, () => other.String.prototype.toString.call(123))
+        );
+
+        // 7. Cross-realm revoked Proxy call uses active function's realm TypeError
+        const foreignCall = otherRealm.evalScript(`
+          (function() {
+            var r = Proxy.revocable(function() {}, {});
+            r.revoke();
+            return r.proxy();
+          })
+        `);
+        console.log("revokedRealm:", throwsCtor(other.TypeError, () => foreignCall()));
+    "#;
+
+    let expected = concat!(
+        "host: true 42 true 0 true true\n",
+        "realms: true true true true true true 123 123 true\n",
+        "protoRealm: true true true true true true true true true\n",
+        "bigintCross: true\n",
+        "errStack: true custom-stack true true\n",
+        "crossGetters: true true true true\n",
+        "revokedRealm: true"
+    );
+
+    for use_jit in [false, true] {
+        kodra_vm::proxy_reflect::clear_realm_registry();
+        let mut vm = Vm::new();
+        vm.capture_output = true;
+        vm.jit_enabled = use_jit;
+        if use_jit {
+            vm.set_jit_backend(Box::new(CraneliftJit::new().expect("CraneliftJit init")));
+        }
+        kodra_vm::proxy_reflect::install_test262_host_object(&mut vm);
+        vm.eval(src)
+            .unwrap_or_else(|e| panic!("multi-realm(jit={use_jit}) failed: {e}"));
+        assert_eq!(
+            vm.output_lines.join("\n"),
+            expected,
+            "multi-realm(jit={use_jit}) mismatch"
+        );
+        kodra_vm::proxy_reflect::clear_realm_registry();
+    }
+}
+
+#[test]
+fn proxy_reflect_conformance_regressions() {
+    let src = r#"
+        // 1. BigInt is a constructor per Reflect.construct newTarget check
+        const biInst = Reflect.construct(function() {}, [], BigInt);
+        console.log("bigintNewTarget:", Object.getPrototypeOf(biInst) === BigInt.prototype);
+
+        // 2. RegExp lastIndex writable:false descriptor preserved through Proxy defineProperty
+        const re = /abc/;
+        Object.defineProperty(re, "lastIndex", { writable: false });
+        const reDesc = Object.getOwnPropertyDescriptor(re, "lastIndex");
+        const pRe = new Proxy(new Proxy(re, {}), { defineProperty: null });
+        let reDefFailed = false;
+        try {
+          Object.defineProperty(pRe, "lastIndex", { value: 5 });
+        } catch (e) {
+          reDefFailed = e instanceof TypeError;
+        }
+        console.log("reLastIndex:", reDesc.writable, reDesc.configurable, reDefFailed);
+
+        // 3. Array.prototype has own length: 0 visible through Proxy has trap
+        const pArrProto = new Proxy(Array.prototype, { has: undefined });
+        const apLenDesc = Object.getOwnPropertyDescriptor(Array.prototype, "length");
+        console.log(
+          "arrProtoLen:",
+          "length" in pArrProto,
+          apLenDesc.value,
+          apLenDesc.writable,
+          apLenDesc.enumerable,
+          apLenDesc.configurable
+        );
+
+        // 4. Reflect.construct validates ArrayBuffer/DataView/TypedArray args BEFORE newTarget.prototype
+        let protoLookups = 0;
+        const badNewTarget = new Proxy(function() {}, {
+          get(t, k) {
+            if (k === "prototype") protoLookups++;
+            return Reflect.get(t, k);
+          }
+        });
+        let abBad = false, dvBad = false, taBad = false;
+        try { Reflect.construct(ArrayBuffer, [-1], badNewTarget); } catch (e) { abBad = e instanceof RangeError; }
+        try { Reflect.construct(DataView, [{}], badNewTarget); } catch (e) { dvBad = e instanceof TypeError; }
+        try { Reflect.construct(Uint8Array, [-1], badNewTarget); } catch (e) { taBad = e instanceof RangeError; }
+        console.log("argOrder:", abBad, dvBad, taBad, protoLookups);
+    "#;
+
+    let expected = concat!(
+        "bigintNewTarget: true\n",
+        "reLastIndex: false false true\n",
+        "arrProtoLen: true 0 true false false\n",
+        "argOrder: true true true 0"
+    );
+
+    assert_eq!(run_kodra(src, false), expected, "interpreter mismatch");
+    assert_eq!(run_kodra(src, true), expected, "JIT mismatch");
+}

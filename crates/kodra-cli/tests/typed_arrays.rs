@@ -363,8 +363,10 @@ fn parity_data_view_all_22_methods() {
         console.log("auto_grow:", dvAuto.byteLength);
         rab.resize(2); // now out of bounds!
         const errs = [];
-        try { void dvAuto.byteLength; } catch (e) { errs.push("bl:" + e.name); }
-        try { void dvAuto.byteOffset; } catch (e) { errs.push("bo:" + e.name); }
+        // Note: ES2026 (ecma262#3651) changed DataView.prototype.{byteLength,byteOffset}
+        // to return 0 instead of throwing TypeError when OOB/detached (verified in
+        // `typed_array_exotic_internals_dataview_and_iterator_edges`), while Node v24
+        // still uses the pre-2026 TypeError behavior. Keep V8 parity on get/set/oob/det:
         try { dvAuto.getUint8(0); } catch (e) { errs.push("get:" + e.name); }
         rab.resize(8);
         console.log("auto_recovered:", dvAuto.byteLength);
@@ -558,4 +560,216 @@ fn gc_preserves_live_buffers_views_and_iterators() {
         vm.output_lines.join("\n"),
         "16 100 115 64 123456.789 7 14,21,28"
     );
+}
+
+#[test]
+fn immutable_array_buffer_and_jit_soundness() {
+    let src = r#"
+        function throwsTE(fn) {
+          try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+        }
+
+        const ab = new ArrayBuffer(8);
+        const u8 = new Uint8Array(ab);
+        for (let i = 0; i < 8; i++) u8[i] = (i + 1) * 10;
+
+        // sliceToImmutable keeps source alive and produces immutable copy
+        const sliceImm = ab.sliceToImmutable("\uFEFF 1 \u2028", "\uFEFF 5 \u2029");
+        console.log(
+          "slice:",
+          ab.immutable, ab.detached, ab.byteLength,
+          sliceImm.immutable, sliceImm.detached, sliceImm.byteLength,
+          Array.from(new Uint8Array(sliceImm)).join(",")
+        );
+
+        // transferToImmutable detaches source and produces immutable copy
+        const imm = ab.transferToImmutable("\uFEFF 4 \u2028");
+        console.log(
+          "transfer:",
+          ab.detached, ab.byteLength,
+          imm.immutable, imm.detached, imm.byteLength,
+          Array.from(new Uint8Array(imm)).join(",")
+        );
+
+        // Further transfers on immutable buffer throw TypeError
+        console.log(
+          "retransfer:",
+          throwsTE(() => imm.transfer()),
+          throwsTE(() => imm.transferToFixedLength()),
+          throwsTE(() => imm.transferToImmutable())
+        );
+
+        // ArrayBuffer.prototype.slice rejects immutable species result
+        const srcAb = new ArrayBuffer(4);
+        srcAb.constructor = {
+          [Symbol.species]: function(len) {
+            return new ArrayBuffer(len).transferToImmutable();
+          }
+        };
+        console.log("sliceSpeciesImm:", throwsTE(() => srcAb.slice(0, 2)));
+
+        // DataView reads succeed, writes throw TypeError
+        const dv = new DataView(imm);
+        console.log("dvRead:", dv.getUint8(0), dv.getUint8(3), throwsTE(() => dv.setUint8(0, 99)));
+
+        // TypedArray mutators throw TypeError on immutable backing buffer
+        const ta = new Uint8Array(imm);
+        console.log(
+          "taMutators:",
+          throwsTE(() => ta.fill(1)),
+          throwsTE(() => ta.copyWithin(0, 1)),
+          throwsTE(() => ta.set([1, 2])),
+          throwsTE(() => ta.reverse()),
+          throwsTE(() => ta.sort()),
+          throwsTE(() => ta.setFromHex("aabb")),
+          throwsTE(() => ta.setFromBase64("AAAA"))
+        );
+
+        // Hot loop writes (triggers Cranelift JIT tier-up) must NEVER mutate immutable buffer
+        function hotWrite(view) {
+          for (let iter = 0; iter < 500; iter++) {
+            for (let i = 0; i < view.length; i++) {
+              view[i] = 255;
+            }
+          }
+        }
+        hotWrite(ta);
+        console.log("afterHotWrite:", Array.from(ta).join(","));
+    "#;
+
+    let expected = concat!(
+        "slice: false false 8 true false 4 20,30,40,50\n",
+        "transfer: true 0 true false 4 10,20,30,40\n",
+        "retransfer: true true true\n",
+        "sliceSpeciesImm: true\n",
+        "dvRead: 10 40 true\n",
+        "taMutators: true true true true true true true\n",
+        "afterHotWrite: 10,20,30,40"
+    );
+
+    assert_eq!(run_kodra(src, false), expected, "interpreter mismatch");
+    assert_eq!(run_kodra(src, true), expected, "JIT mismatch");
+}
+
+#[test]
+fn typed_array_exotic_internals_dataview_and_iterator_edges() {
+    let src = r#"
+        const ta = new Uint8Array([10, 20, 30]);
+        Object.setPrototypeOf(ta, Object.assign(Object.create(Uint8Array.prototype), {
+          "-0": "proto-neg0",
+          "-1": "proto-neg1",
+          "1.5": "proto-frac",
+          "99": "proto-oob",
+          "foo": "proto-foo",
+        }));
+
+        const d0 = Object.getOwnPropertyDescriptor(ta, "0");
+        const r0 = Reflect.getOwnPropertyDescriptor(ta, "0");
+        console.log(
+          "mutDesc:",
+          d0.value, d0.writable, d0.enumerable, d0.configurable,
+          r0.value, r0.writable, r0.enumerable, r0.configurable
+        );
+
+        // Out-of-bounds canonical numeric keys return undefined/false and do NOT consult prototype
+        console.log(
+          "oobHas:",
+          Object.hasOwn(ta, "0"),
+          Object.hasOwn(ta, "99"),
+          Object.prototype.hasOwnProperty.call(ta, "1"),
+          Object.prototype.propertyIsEnumerable.call(ta, "1"),
+          Reflect.has(ta, "0"),
+          Reflect.has(ta, "-0"),
+          Reflect.has(ta, "-1"),
+          Reflect.has(ta, "1.5"),
+          Reflect.has(ta, "99"),
+          Reflect.has(ta, "foo")
+        );
+
+        // Reflect.deleteProperty: valid index -> false; invalid canonical numeric index -> true
+        console.log(
+          "delete:",
+          Reflect.deleteProperty(ta, "0"),
+          Reflect.deleteProperty(ta, "99"),
+          Reflect.deleteProperty(ta, "-1")
+        );
+
+        // Reflect.defineProperty on mutable TypedArray
+        console.log(
+          "define:",
+          Reflect.defineProperty(ta, "1", { value: 77, writable: true, enumerable: true, configurable: true }),
+          ta[1],
+          Reflect.defineProperty(ta, "1", { value: 88, writable: false }),
+          Reflect.defineProperty(ta, "99", { value: 1, writable: true, enumerable: true, configurable: true })
+        );
+
+        // Reflect.set with altered receiver defines on receiver without mutating ta
+        const recv = {};
+        console.log(
+          "setRecv:",
+          Reflect.set(ta, "0", 123, recv),
+          recv[0],
+          ta[0]
+        );
+
+        // Immutable TypedArray descriptors have writable: false, configurable: false
+        const immTa = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+        const id0 = Object.getOwnPropertyDescriptor(immTa, "0");
+        console.log("immDesc:", id0.value, id0.writable, id0.enumerable, id0.configurable);
+        console.log("immDefine:", Reflect.defineProperty(immTa, "0", { value: 5, writable: true, enumerable: true, configurable: true }));
+
+        // DataView byteLength/byteOffset return 0 when buffer is resized out-of-bounds
+        const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+        const dv = new DataView(rab, 8, 4);
+        console.log("dvBefore:", dv.byteOffset, dv.byteLength);
+        rab.resize(4);
+        console.log("dvOob:", dv.byteOffset, dv.byteLength);
+
+        // Uint8Array.prototype.toBase64 evaluates options BEFORE checking detached buffer
+        const rab2 = new ArrayBuffer(4);
+        const u8Det = new Uint8Array(rab2);
+        let optRead = false;
+        let detThrew = false;
+        try {
+          u8Det.toBase64({
+            get alphabet() {
+              optRead = true;
+              rab2.transfer();
+              return "base64";
+            }
+          });
+        } catch (e) {
+          detThrew = e instanceof TypeError;
+        }
+        console.log("toBase64Order:", optRead, detThrew);
+
+        // new Uint8Array(array) respects modified %ArrayIteratorPrototype%.next
+        const arrIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+        const origNext = arrIterProto.next;
+        let iterHits = 0;
+        arrIterProto.next = function() {
+          iterHits++;
+          return origNext.call(this);
+        };
+        const fromArr = new Uint8Array([3, 4, 5]);
+        arrIterProto.next = origNext;
+        console.log("modIter:", fromArr.join(","), iterHits);
+    "#;
+
+    let expected = concat!(
+        "mutDesc: 10 true true true 10 true true true\n",
+        "oobHas: true false true true true false false false false true\n",
+        "delete: false true true\n",
+        "define: true 77 false false\n",
+        "setRecv: true 123 10\n",
+        "immDesc: 0 false true false\n",
+        "immDefine: false\n",
+        "dvBefore: 8 4\n",
+        "dvOob: 0 0\n",
+        "toBase64Order: true true\n",
+        "modIter: 3,4,5 4"
+    );
+
+    assert_eq!(run_kodra(src, false), expected, "interpreter mismatch");
+    assert_eq!(run_kodra(src, true), expected, "JIT mismatch");
 }
