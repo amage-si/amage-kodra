@@ -895,6 +895,7 @@ impl Vm {
             self.heap.async_iterator_proto,
             self.heap.generator_proto,
             self.heap.generator_fn_proto,
+            self.heap.async_fn_proto,
             self.heap.async_generator_proto,
             self.heap.async_generator_fn_proto,
             self.heap.boolean_proto,
@@ -907,6 +908,10 @@ impl Vm {
             self.heap.weak_map_proto,
             self.heap.weak_set_proto,
             self.heap.weak_ref_proto,
+            self.heap.finalization_registry_proto,
+            self.heap.suppressed_error_proto,
+            self.heap.disposable_stack_proto,
+            self.heap.async_disposable_stack_proto,
             self.global_obj,
             self.arguments_iter_fn,
         ] {
@@ -952,6 +957,13 @@ impl Vm {
         for &v in &self.temp_roots {
             ms.mark_value(v);
         }
+        ms.mark_value(self.current_new_target);
+        ms.mark_value(self.pending_super_new_target);
+        for &oid in &self.with_stack {
+            if oid != INVALID_OBJ {
+                ms.mark_obj(oid);
+            }
+        }
 
         // Open upvalues on the active register stack
         for &(stack_idx, uv_id) in &self.open_upvalues {
@@ -985,6 +997,12 @@ impl Vm {
         .flatten()
         {
             ms.mark_value(v);
+        }
+
+        // Queued FinalizationRegistry cleanup jobs (callback + heldValue)
+        for &(cb, held) in &self.heap.pending_finalizers {
+            ms.mark_value(cb);
+            ms.mark_value(held);
         }
 
         // Queued microtasks and currently executing microtask target promises
@@ -1041,9 +1059,12 @@ impl Vm {
             ms.mark_value(v)
         });
 
-        // --- 2. Iterative worklist mark phase + WeakMap ephemeron fixpoint ---
+        // --- 2. Iterative worklist mark phase + WeakMap / FinalizationRegistry / DisposableStack fixpoint ---
         ms.drain_worklists(&self.heap);
-        if !ms.live_weak_maps.is_empty() {
+        if !ms.live_weak_maps.is_empty()
+            || !self.heap.finalization_registry_by_oid.is_empty()
+            || !self.heap.disposable_stack_by_oid.is_empty()
+        {
             loop {
                 let mut progressed = false;
                 let mut idx = 0usize;
@@ -1090,6 +1111,35 @@ impl Vm {
                             {
                                 progressed = true;
                             }
+                        }
+                    }
+                }
+                // Live FinalizationRegistry strongly roots its callback and heldValues (NOT targets or tokens!)
+                for (&reg_oid, &fr_idx) in &self.heap.finalization_registry_by_oid {
+                    if ms.marked_objects.get(reg_oid as usize) {
+                        let before_o = ms.obj_worklist.len();
+                        let before_p = ms.promise_worklist.len();
+                        let fr = &self.heap.finalization_registries[fr_idx];
+                        ms.mark_value(fr.callback);
+                        for entry in &fr.entries {
+                            ms.mark_value(entry.held_value);
+                        }
+                        if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
+                            progressed = true;
+                        }
+                    }
+                }
+                // Live DisposableStack / AsyncDisposableStack strongly roots its resource entries
+                for (&ds_oid, &ds_idx) in &self.heap.disposable_stack_by_oid {
+                    if ms.marked_objects.get(ds_oid as usize) {
+                        let before_o = ms.obj_worklist.len();
+                        let before_p = ms.promise_worklist.len();
+                        for entry in &self.heap.disposable_stacks[ds_idx].entries {
+                            ms.mark_value(entry.value);
+                            ms.mark_value(entry.method);
+                        }
+                        if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
+                            progressed = true;
                         }
                     }
                 }
@@ -1147,6 +1197,60 @@ impl Vm {
                             self.heap.weak_refs[i].target = None;
                         }
                     }
+                }
+            }
+        }
+        // Sweep FinalizationRegistry targets/tokens & enqueue cleanup jobs for collected targets
+        if !self.heap.finalization_registry_by_oid.is_empty() {
+            let mut dead_regs = Vec::new();
+            for (&reg_oid, &fr_idx) in &self.heap.finalization_registry_by_oid {
+                if !ms.marked_objects.get(reg_oid as usize) {
+                    dead_regs.push(reg_oid);
+                    continue;
+                }
+                let fr = &mut self.heap.finalization_registries[fr_idx];
+                let cb = fr.callback;
+                let pending = &mut self.heap.pending_finalizers;
+                fr.entries.retain_mut(|entry| {
+                    let t = Value::from_bits(entry.target_bits);
+                    let target_live = if let Some(toid) = t.as_obj_id() {
+                        ms.marked_objects.get(toid as usize)
+                    } else {
+                        t.is_sym()
+                    };
+                    if !target_live {
+                        pending.push((cb, entry.held_value));
+                        return false;
+                    }
+                    if entry.unregister_token_bits != 0 {
+                        let tok = Value::from_bits(entry.unregister_token_bits);
+                        if let Some(tok_oid) = tok.as_obj_id() {
+                            if !ms.marked_objects.get(tok_oid as usize) {
+                                entry.unregister_token_bits = 0;
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+            for dead_oid in dead_regs {
+                if let Some(fr_idx) = self.heap.finalization_registry_by_oid.remove(&dead_oid) {
+                    self.heap.finalization_registries[fr_idx].entries.clear();
+                    self.heap.finalization_registries[fr_idx].callback = Value::UNDEFINED;
+                }
+            }
+        }
+        // Drop dead DisposableStack / AsyncDisposableStack backing tables
+        if !self.heap.disposable_stack_by_oid.is_empty() {
+            let mut dead_ds = Vec::new();
+            for &ds_oid in self.heap.disposable_stack_by_oid.keys() {
+                if !ms.marked_objects.get(ds_oid as usize) {
+                    dead_ds.push(ds_oid);
+                }
+            }
+            for dead_oid in dead_ds {
+                if let Some(ds_idx) = self.heap.disposable_stack_by_oid.remove(&dead_oid) {
+                    self.heap.disposable_stacks[ds_idx].entries.clear();
                 }
             }
         }

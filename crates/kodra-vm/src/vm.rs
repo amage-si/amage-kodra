@@ -166,6 +166,7 @@ struct ExceptionHandler {
     err_reg: u16,
     catch_pc: u16,
     finally_pc: u16,
+    with_len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -407,6 +408,17 @@ pub struct Vm {
     /// Effective call-depth cap (`sandbox.config.max_call_depth.unwrap_or(MAX_CALL_DEPTH)`),
     /// readable directly by Cranelift JIT wrappers via `offset_of!(Vm, effective_max_call_depth)`.
     pub effective_max_call_depth: usize,
+    /// Active `new.target` for the currently executing construct call (`Value::UNDEFINED` for plain calls).
+    /// Strictly placed at the END of `Vm` so JIT fast-header offsets `0..=72` never move!
+    pub(crate) current_new_target: Value,
+    /// Optional explicit `new.target` queued by an arrow function before `SuperConstruct`.
+    pub(crate) pending_super_new_target: Value,
+    /// Active `with (obj)` environment stack (GC-rooted; truncated on pop/return/unwind).
+    pub(crate) with_stack: Vec<u32>,
+    /// Initial clean shapes of `Array.prototype` & `Object.prototype` for O(1) sparse-hole skip.
+    pub(crate) clean_array_proto_shape: u32,
+    pub(crate) clean_object_proto_shape: u32,
+    pub(crate) array_or_obj_proto_has_accessor: bool,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -685,6 +697,12 @@ impl Vm {
             web_apis_state: crate::web_apis::WebApisState::default(),
             web_streams_state: crate::web_streams::WebStreamsState::default(),
             effective_max_call_depth: MAX_CALL_DEPTH,
+            current_new_target: Value::UNDEFINED,
+            pending_super_new_target: Value::UNDEFINED,
+            with_stack: Vec::new(),
+            clean_array_proto_shape: 0,
+            clean_object_proto_shape: 0,
+            array_or_obj_proto_has_accessor: false,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -755,6 +773,7 @@ impl Vm {
             vm.heap.async_iterator_proto,
             vm.heap.generator_proto,
             vm.heap.generator_fn_proto,
+            vm.heap.async_fn_proto,
             vm.heap.async_generator_proto,
             vm.heap.async_generator_fn_proto,
             vm.heap.boolean_proto,
@@ -799,6 +818,13 @@ impl Vm {
         ];
         vm.gen_next_clean_epoch = vm.proto_epoch;
         vm.clean_proxy_proto_epoch = 0;
+        if vm.heap.array_proto != INVALID_OBJ {
+            vm.clean_array_proto_shape = vm.heap.objects[vm.heap.array_proto as usize].shape;
+        }
+        if vm.heap.object_proto != INVALID_OBJ {
+            vm.clean_object_proto_shape = vm.heap.objects[vm.heap.object_proto as usize].shape;
+        }
+        vm.array_or_obj_proto_has_accessor = false;
         vm.heap.alloc_since_gc = 0;
         vm.sync_jit_ptrs();
         vm
@@ -1070,6 +1096,31 @@ impl Vm {
             Value::from_obj_id(async_gen_fn_ctor),
         );
         builtins::set_prop_attrs(self, async_gen_fn_proto, atoms::CONSTRUCTOR, false, false, true);
+
+        // `%AsyncFunctionPrototype%` & `%AsyncFunction%`
+        let async_fn_proto = self.heap.alloc_obj(self.heap.fn_root_shape, ObjKind::Plain, NO_EXTRA);
+        self.heap.mark_as_proto(async_fn_proto);
+        self.heap.async_fn_proto = async_fn_proto;
+        if let Some(sym_id) = self.well_known_symbol_id("toStringTag") {
+            let tag_atom = self.symbol_key_atom(sym_id);
+            let af_tag = Value::from_str_id(self.heap.alloc_str("AsyncFunction"));
+            self.heap.set_own_prop(async_fn_proto, tag_atom, af_tag);
+            builtins::set_prop_attrs(self, async_fn_proto, tag_atom, false, false, true);
+        }
+        let af_name_atom = self.interner.intern("AsyncFunction");
+        let async_fn_ctor = self.heap.alloc_native_fn(af_name_atom, async_function_ctor);
+        if let Some(fn_ctor_oid) = self.get_global(atoms::FUNCTION).and_then(Value::as_obj_id) {
+            self.heap.set_proto(async_fn_ctor, fn_ctor_oid);
+        }
+        let af_name_sid = self.heap.alloc_str("AsyncFunction");
+        self.heap.set_own_prop(async_fn_ctor, atoms::LENGTH, Value::from_int(1));
+        self.heap.set_own_prop(async_fn_ctor, atoms::NAME, Value::from_str_id(af_name_sid));
+        self.heap.set_own_prop(async_fn_ctor, atoms::PROTOTYPE, Value::from_obj_id(async_fn_proto));
+        builtins::set_prop_attrs(self, async_fn_ctor, atoms::LENGTH, false, false, true);
+        builtins::set_prop_attrs(self, async_fn_ctor, atoms::NAME, false, false, true);
+        builtins::set_prop_attrs(self, async_fn_ctor, atoms::PROTOTYPE, false, false, false);
+        self.heap.set_own_prop(async_fn_proto, atoms::CONSTRUCTOR, Value::from_obj_id(async_fn_ctor));
+        builtins::set_prop_attrs(self, async_fn_proto, atoms::CONSTRUCTOR, false, false, true);
     }
 
     /// Wraps `Object.defineProperty`, `Object.defineProperties`, and `Array` with OOM-safe
@@ -1122,6 +1173,40 @@ impl Vm {
         self.global_slots[idx] = val;
         self.global_slots_ptr = self.global_slots.as_ptr();
         self.global_slots_len = self.global_slots.len();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_global_slot(&mut self, atom: Atom) {
+        let idx = atom.0 as usize;
+        if idx < self.global_slots.len() {
+            self.global_slots[idx] = Value::EMPTY;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_global_synced(&mut self, atom: Atom, val: Value) {
+        self.set_global(atom, val);
+        if self.global_obj != INVALID_OBJ && !self.interner.resolve(atom).starts_with('\x01') {
+            self.heap.set_own_prop(self.global_obj, atom, val);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_global_obj_fallback(&mut self, atom: Atom) -> Result<Option<Value>, Value> {
+        if self.global_obj == INVALID_OBJ {
+            return Ok(None);
+        }
+        if let Some(acc) = self.find_accessor(self.global_obj, atom) {
+            return if let Some(g) = acc.getter {
+                self.call_value(g, Value::from_obj_id(self.global_obj), &[]).map(Some)
+            } else {
+                Ok(Some(Value::UNDEFINED))
+            };
+        }
+        if let Some((v, _, _)) = self.heap.get_prop_chain(self.global_obj, atom) {
+            return Ok(Some(v));
+        }
+        Ok(None)
     }
 
     #[inline(always)]
@@ -2248,7 +2333,26 @@ impl Vm {
             if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
                 return u64::from_str_radix(hex, 16).map(|u| u as f64).unwrap_or(f64::NAN);
             }
+            if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+                return u64::from_str_radix(bin, 2).map(|u| u as f64).unwrap_or(f64::NAN);
+            }
+            if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+                return u64::from_str_radix(oct, 8).map(|u| u as f64).unwrap_or(f64::NAN);
+            }
+            // Reject Rust-accepted case-insensitive "inf"/"infinity"/"nan" which are NaN in JS!
+            let first = s.as_bytes()[0];
+            if !first.is_ascii_digit() && first != b'+' && first != b'-' && first != b'.' {
+                return f64::NAN;
+            }
+            if s.as_bytes().iter().any(|&b| b == b'i' || b == b'I' || b == b'n' || b == b'N') {
+                return f64::NAN;
+            }
             return s.parse::<f64>().unwrap_or(f64::NAN);
+        }
+        if v.is_obj() {
+            if let Some(prim) = builtins::unbox_primitive(self, v) {
+                return self.to_number(prim);
+            }
         }
         f64::NAN
     }
@@ -2284,6 +2388,9 @@ impl Vm {
             return "false".to_owned();
         }
         if let Some(oid) = v.as_obj_id() {
+            if let Some(prim) = builtins::unbox_primitive(self, v) {
+                return self.val_to_rust_string(prim);
+            }
             let obj = &self.heap.objects[oid as usize];
             match obj.kind {
                 ObjKind::Array => {
@@ -2293,7 +2400,7 @@ impl Vm {
                         if i > 0 {
                             out.push(',');
                         }
-                        if !e.is_nullish() {
+                        if !e.is_nullish() && e != Value::EMPTY {
                             out.push_str(&self.val_to_rust_string(e));
                         }
                     }
@@ -2378,7 +2485,46 @@ impl Vm {
             let bn = if b == Value::TRUE { 1.0 } else { 0.0 };
             return self.abstract_eq(a, Value::from_f64(bn));
         }
+        if a.is_obj() && !b.is_obj() && !b.is_nullish() {
+            if let Some(p) = builtins::unbox_primitive(self, a) {
+                return self.abstract_eq(p, b);
+            }
+        }
+        if b.is_obj() && !a.is_obj() && !a.is_nullish() {
+            if let Some(p) = builtins::unbox_primitive(self, b) {
+                return self.abstract_eq(a, p);
+            }
+        }
         false
+    }
+
+    pub fn try_abstract_eq(&mut self, a: Value, b: Value) -> Result<bool, Value> {
+        if self.strict_eq(a, b) {
+            return Ok(true);
+        }
+        if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
+            return Ok(true);
+        }
+        if a.is_nullish() || b.is_nullish() {
+            return Ok(false);
+        }
+        if a.is_bool() {
+            let an = if a == Value::TRUE { 1.0 } else { 0.0 };
+            return self.try_abstract_eq(Value::from_f64(an), b);
+        }
+        if b.is_bool() {
+            let bn = if b == Value::TRUE { 1.0 } else { 0.0 };
+            return self.try_abstract_eq(a, Value::from_f64(bn));
+        }
+        if a.is_obj() && !b.is_obj() {
+            let pa = builtins::to_primitive_default(self, a)?;
+            return self.try_abstract_eq(pa, b);
+        }
+        if b.is_obj() && !a.is_obj() {
+            let pb = builtins::to_primitive_default(self, b)?;
+            return self.try_abstract_eq(a, pb);
+        }
+        Ok(self.abstract_eq(a, b))
     }
 
     pub fn js_typeof(&mut self, v: Value) -> Value {
@@ -2586,6 +2732,9 @@ impl Vm {
         if v.is_bigint() {
             return Err(self.throw_type_error("Cannot convert a BigInt value to a number"));
         }
+        if v.is_obj() {
+            return builtins::to_number_checked(self, v);
+        }
         Ok(self.to_number(v))
     }
 
@@ -2606,7 +2755,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn try_add_values(&mut self, a: Value, b: Value) -> Result<Value, Value> {
+    pub fn try_add_values(&mut self, mut a: Value, mut b: Value) -> Result<Value, Value> {
         if a.is_int() && b.is_int() {
             let ai = a.as_int_unchecked();
             let bi = b.as_int_unchecked();
@@ -2617,6 +2766,12 @@ impl Vm {
         }
         if a.is_number() && b.is_number() {
             return Ok(Value::from_f64(a.as_number().unwrap() + b.as_number().unwrap()));
+        }
+        if a.is_obj() {
+            a = builtins::to_primitive_default(self, a)?;
+        }
+        if b.is_obj() {
+            b = builtins::to_primitive_default(self, b)?;
         }
         if a.is_str() || b.is_str() {
             if a.is_sym() || b.is_sym() {
@@ -2694,12 +2849,18 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn try_lt_values(&mut self, a: Value, b: Value) -> Result<bool, Value> {
+    pub fn try_lt_values(&mut self, mut a: Value, mut b: Value) -> Result<bool, Value> {
         if a.is_int() && b.is_int() {
             return Ok(a.as_int_unchecked() < b.as_int_unchecked());
         }
         if a.is_number() && b.is_number() {
             return Ok(a.as_number().unwrap() < b.as_number().unwrap());
+        }
+        if a.is_obj() {
+            a = builtins::to_primitive(self, a, true)?;
+        }
+        if b.is_obj() {
+            b = builtins::to_primitive(self, b, true)?;
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return Ok(self.heap.str_ref(sa) < self.heap.str_ref(sb));
@@ -2713,12 +2874,18 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn try_lte_values(&mut self, a: Value, b: Value) -> Result<bool, Value> {
+    pub fn try_lte_values(&mut self, mut a: Value, mut b: Value) -> Result<bool, Value> {
         if a.is_int() && b.is_int() {
             return Ok(a.as_int_unchecked() <= b.as_int_unchecked());
         }
         if a.is_number() && b.is_number() {
             return Ok(a.as_number().unwrap() <= b.as_number().unwrap());
+        }
+        if a.is_obj() {
+            a = builtins::to_primitive(self, a, true)?;
+        }
+        if b.is_obj() {
+            b = builtins::to_primitive(self, b, true)?;
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return Ok(self.heap.str_ref(sa) <= self.heap.str_ref(sb));
@@ -2729,6 +2896,56 @@ impl Vm {
         let na = self.try_to_number(a)?;
         let nb = self.try_to_number(b)?;
         Ok(na <= nb)
+    }
+
+    #[inline(never)]
+    pub fn try_gt_values(&mut self, mut a: Value, mut b: Value) -> Result<bool, Value> {
+        if a.is_int() && b.is_int() {
+            return Ok(b.as_int_unchecked() < a.as_int_unchecked());
+        }
+        if a.is_number() && b.is_number() {
+            return Ok(b.as_number().unwrap() < a.as_number().unwrap());
+        }
+        if a.is_obj() {
+            a = builtins::to_primitive(self, a, true)?;
+        }
+        if b.is_obj() {
+            b = builtins::to_primitive(self, b, true)?;
+        }
+        if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+            return Ok(self.heap.str_ref(sb) < self.heap.str_ref(sa));
+        }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_lt(self, b, a);
+        }
+        let na = self.try_to_number(a)?;
+        let nb = self.try_to_number(b)?;
+        Ok(nb < na)
+    }
+
+    #[inline(never)]
+    pub fn try_gte_values(&mut self, mut a: Value, mut b: Value) -> Result<bool, Value> {
+        if a.is_int() && b.is_int() {
+            return Ok(b.as_int_unchecked() <= a.as_int_unchecked());
+        }
+        if a.is_number() && b.is_number() {
+            return Ok(b.as_number().unwrap() <= a.as_number().unwrap());
+        }
+        if a.is_obj() {
+            a = builtins::to_primitive(self, a, true)?;
+        }
+        if b.is_obj() {
+            b = builtins::to_primitive(self, b, true)?;
+        }
+        if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+            return Ok(self.heap.str_ref(sb) <= self.heap.str_ref(sa));
+        }
+        if a.is_bigint() || b.is_bigint() {
+            return crate::bigint::bigint_lte(self, b, a);
+        }
+        let na = self.try_to_number(a)?;
+        let nb = self.try_to_number(b)?;
+        Ok(nb <= na)
     }
 
     /// Resolve a property read with inline cache update.
@@ -2812,6 +3029,20 @@ impl Vm {
                     return Ok(Value::from_int(self.heap.sets[obj.extra as usize].live_count as i32));
                 }
             }
+            // Virtual `length` & `name` own properties on Closure/BoundFn (unless deleted!)
+            if (atom == atoms::LENGTH || atom == atoms::NAME)
+                && matches!(obj_kind, ObjKind::Closure | ObjKind::BoundFn)
+                && self.heap.get_own_prop(oid, atom).is_none()
+                && !self.heap.accessors.contains_key(&(oid, atom))
+                && !builtins::is_virtual_prop_deleted(self, oid, atom)
+            {
+                if atom == atoms::LENGTH {
+                    return Ok(Value::from_int(builtins::fn_length_of_obj(self, oid)));
+                } else {
+                    let s = builtins::fn_name_of_obj(self, oid);
+                    return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                }
+            }
             // Check getter accessor (slow path -> set exact op_pc before invoking JS!)
             if let Some(acc) = self.find_accessor(oid, atom) {
                 if let Some(getter) = acc.getter {
@@ -2820,10 +3051,22 @@ impl Vm {
                     }
                     return self.call_value(getter, obj_val, &[]);
                 }
+                if self.interner.resolve(atom).starts_with("__kodra_priv_") {
+                    return Err(self.throw_type_error(
+                        "Cannot read private member from an object whose class has only a setter",
+                    ));
+                }
                 return Ok(Value::UNDEFINED);
             }
             // Full prototype chain lookup + IC populate (mono -> 4-way PIC -> mega)
             if let Some((val, owner, slot)) = self.heap.get_prop_chain(oid, atom) {
+                // Never cache Function.prototype.{length,name} on Closure/BoundFn shape (virtual own props!)
+                if (atom == atoms::LENGTH || atom == atoms::NAME)
+                    && matches!(obj_kind, ObjKind::Closure | ObjKind::BoundFn)
+                    && owner != oid
+                {
+                    return Ok(val);
+                }
                 let kind = if owner == oid { 1u8 } else { 3u8 };
                 if owner != oid {
                     self.heap.mark_as_proto(owner);
@@ -2880,12 +3123,13 @@ impl Vm {
                 }
                 return Ok(val);
             }
-            if atom == atoms::LENGTH {
-                let obj = self.heap.objects[oid as usize];
-                if obj.kind == ObjKind::Closure {
-                    let cidx = self.heap.closures[obj.extra as usize].chunk_idx as usize;
-                    return Ok(Value::from_int(self.program.chunks[cidx].fn_length as i32));
+            if self.interner.resolve(atom).starts_with("__kodra_priv_") {
+                if op_pc != PC_UNKNOWN {
+                    self.set_top_frame_pc(op_pc);
                 }
+                return Err(self.throw_type_error(
+                    "Cannot read private member from an object whose class did not declare it",
+                ));
             }
             return Ok(Value::UNDEFINED);
         }
@@ -2893,13 +3137,27 @@ impl Vm {
         if op_pc != PC_UNKNOWN && obj_val.is_nullish() {
             self.set_top_frame_pc(op_pc);
         }
+        if self.interner.resolve(atom).starts_with("__kodra_priv_") {
+            if op_pc != PC_UNKNOWN {
+                self.set_top_frame_pc(op_pc);
+            }
+            return Err(self.throw_type_error(
+                "Cannot read private member from an object whose class did not declare it",
+            ));
+        }
         self.get_prim_prop(obj_val, atom)
     }
 
     pub fn get_prim_prop(&mut self, val: Value, atom: Atom) -> Result<Value, Value> {
         if let Some(sid) = val.as_str_id() {
             if atom == atoms::LENGTH {
-                return Ok(Value::from_int(self.heap.str_ref(sid).encode_utf16().count() as i32));
+                let js = &mut self.heap.strings[sid as usize];
+                let len = if js.is_ascii_cached() {
+                    js.len()
+                } else {
+                    js.as_str().encode_utf16().count()
+                };
+                return Ok(Value::from_int(len as i32));
             }
             let proto = self.heap.string_proto;
             if let Some(acc) = self.find_accessor(proto, atom) {
@@ -2989,12 +3247,14 @@ impl Vm {
 
     #[inline]
     fn is_prop_non_writable(&self, oid: u32, atom: Atom) -> bool {
-        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
-            if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
-                return !writable;
+        let has_own = self.heap.get_own_prop(oid, atom).is_some()
+            || self.heap.accessors.contains_key(&(oid, atom));
+        if has_own {
+            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
+                    return !writable;
+                }
             }
-        }
-        if self.heap.get_own_prop(oid, atom).is_some() {
             return false;
         }
         let mut cur = self.heap.get_proto(oid);
@@ -3016,6 +3276,86 @@ impl Vm {
         false
     }
 
+    #[inline]
+    pub(crate) fn is_current_strict(&self) -> bool {
+        self.active_frames
+            .last()
+            .and_then(|f| self.program.chunks.get(f.chunk_idx as usize))
+            .is_some_and(|ch| ch.is_strict)
+    }
+
+    /// Walk prototype chain of `oid` (starting at proto) to check if an inherited data property is non-writable.
+    fn is_inherited_prop_non_writable(&self, oid: u32, atom: Atom) -> bool {
+        let mut cur = self.heap.get_proto(oid);
+        let mut depth = 0;
+        while cur != INVALID_OBJ && depth < 64 {
+            let flags = self.heap.objects[cur as usize].flags;
+            if self.heap.accessors.contains_key(&(cur, atom)) {
+                return false;
+            }
+            if self.heap.get_own_prop(cur, atom).is_some() {
+                if (flags & FLAG_FROZEN) != 0 {
+                    return true;
+                }
+                if (flags & FLAG_HAS_OWN_META) != 0 {
+                    if let Some((w, _, _)) = builtins::get_prop_attrs(self, cur, atom) {
+                        return !w;
+                    }
+                }
+                return false;
+            }
+            cur = self.heap.get_proto(cur);
+            depth += 1;
+        }
+        false
+    }
+
+    /// Sloppy/strict primitive property write helper (checks prototype setter, throws in strict mode).
+    fn set_prim_prop(&mut self, obj_val: Value, atom: Atom, val: Value, is_strict: bool) -> Result<(), Value> {
+        if obj_val.is_nullish() {
+            let prop_name = self.interner.resolve(atom).to_owned();
+            let target_desc = if obj_val.is_null() { "null" } else { "undefined" };
+            return Err(self.throw_type_error(format!(
+                "Cannot set properties of {target_desc} (setting '{prop_name}')"
+            )));
+        }
+        let proto = if obj_val.is_str() {
+            self.heap.string_proto
+        } else if obj_val.is_number() {
+            self.heap.number_proto
+        } else if obj_val.is_bool() {
+            self.heap.boolean_proto
+        } else if obj_val.is_sym() {
+            self.heap.symbol_proto
+        } else if obj_val.is_bigint() {
+            self.heap.bigint_proto
+        } else {
+            INVALID_OBJ
+        };
+        if proto != INVALID_OBJ {
+            if let Some(acc) = self.find_accessor(proto, atom) {
+                if let Some(setter) = acc.setter {
+                    self.call_value(setter, obj_val, &[val])?;
+                    return Ok(());
+                }
+                if is_strict {
+                    let prop_name = self.interner.resolve(atom).to_owned();
+                    return Err(self.throw_type_error(format!(
+                        "Cannot set property '{prop_name}' which has only a getter"
+                    )));
+                }
+                return Ok(());
+            }
+        }
+        if is_strict {
+            let prop_name = self.interner.resolve(atom).to_owned();
+            return Err(self.throw_type_error(format!(
+                "Cannot create property '{prop_name}' on primitive value"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_prop_ic(&mut self, obj_val: Value, val: Value, chunk_idx: usize, ic_idx: usize) -> Result<(), Value> {
         self.set_prop_ic_at(obj_val, val, chunk_idx, ic_idx, PC_UNKNOWN)
     }
@@ -3028,22 +3368,17 @@ impl Vm {
         ic_idx: usize,
         op_pc: u32,
     ) -> Result<(), Value> {
+        let is_strict = self
+            .program
+            .chunks
+            .get(chunk_idx)
+            .is_some_and(|c| c.is_strict);
         let Some(oid) = obj_val.as_obj_id() else {
             if op_pc != PC_UNKNOWN {
                 self.set_top_frame_pc(op_pc);
             }
             let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
-            let prop_name = self.interner.resolve(atom).to_owned();
-            let target_desc = if obj_val.is_null() {
-                "null"
-            } else if obj_val.is_undefined() {
-                "undefined"
-            } else {
-                "non-object"
-            };
-            return Err(self.throw_type_error(format!(
-                "Cannot set properties of {target_desc} (setting '{prop_name}')"
-            )));
+            return self.set_prim_prop(obj_val, atom, val, is_strict);
         };
         let obj_kind = self.heap.objects[oid as usize].kind;
         if obj_kind == ObjKind::Proxy {
@@ -3052,18 +3387,24 @@ impl Vm {
             }
             let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
             let key_val = self.atom_to_str_val(atom);
-            let _ = crate::proxy_reflect::proxy_set_normalized(self, oid, key_val, val, obj_val)?;
+            let ok = crate::proxy_reflect::proxy_set_normalized(self, oid, key_val, val, obj_val)?;
+            if !ok && is_strict {
+                return Err(self.throw_type_error("'set' on proxy returned falsish"));
+            }
             return Ok(());
         }
         if obj_kind == ObjKind::ModuleNamespace {
-            if op_pc != PC_UNKNOWN {
-                self.set_top_frame_pc(op_pc);
+            if is_strict {
+                if op_pc != PC_UNKNOWN {
+                    self.set_top_frame_pc(op_pc);
+                }
+                return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
             }
-            return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
+            return Ok(());
         }
         let obj_flags = self.heap.objects[oid as usize].flags;
-        let is_restricted =
-            (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0;
+        let is_restricted = (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0
+            || oid == self.global_obj;
         let obj_shape = self.heap.objects[oid as usize].shape;
         let atom = {
             let ic = &self.program.chunks[chunk_idx].prop_ics[ic_idx];
@@ -3102,6 +3443,21 @@ impl Vm {
             }
             ic.atom
         };
+        // Virtual non-writable `name`/`length` on Closure/BoundFn
+        if (atom == atoms::LENGTH || atom == atoms::NAME)
+            && matches!(obj_kind, ObjKind::Closure | ObjKind::BoundFn)
+            && self.heap.get_own_prop(oid, atom).is_none()
+            && !self.heap.accessors.contains_key(&(oid, atom))
+            && !builtins::is_virtual_prop_deleted(self, oid, atom)
+        {
+            if is_strict {
+                let p = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{p}'"
+                )));
+            }
+            return Ok(());
+        }
         // Check setter accessor
         if let Some(acc) = self.find_accessor(oid, atom) {
             if let Some(setter) = acc.setter {
@@ -3112,11 +3468,23 @@ impl Vm {
                 return Ok(());
             }
             if acc.getter.is_some() {
+                if is_strict {
+                    let p = self.interner.resolve(atom).to_owned();
+                    return Err(self.throw_type_error(format!(
+                        "Cannot set property '{p}' which has only a getter"
+                    )));
+                }
                 return Ok(());
             }
         }
 
         if (obj_flags & FLAG_FROZEN) != 0 {
+            if is_strict {
+                let p = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{p}' of frozen object"
+                )));
+            }
             return Ok(());
         }
 
@@ -3126,18 +3494,89 @@ impl Vm {
         }
 
         if self.is_prop_non_writable(oid, atom) {
+            if is_strict {
+                let p = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{p}'"
+                )));
+            }
             return Ok(());
+        }
+
+        let has_own = self.heap.shapes.get(obj_shape).lookup(atom).is_some();
+        if !has_own && self.interner.resolve(atom).starts_with("__kodra_priv_") {
+            if op_pc != PC_UNKNOWN {
+                self.set_top_frame_pc(op_pc);
+            }
+            return Err(self.throw_type_error(
+                "Cannot write private member to an object whose class did not declare it",
+            ));
+        }
+        if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
+            if is_strict {
+                let p = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{p}'"
+                )));
+            }
+            return Ok(());
+        }
+        // ECMA-262 §10.4.5.5: TypedArray exotic [[Set]] on prototype chain intercepts canonical numeric indices!
+        if !has_own {
+            let mut cur = self.heap.get_proto(oid);
+            let mut depth = 0usize;
+            while cur != INVALID_OBJ && depth < 64 {
+                if self.heap.objects[cur as usize].kind == ObjKind::TypedArray {
+                    let s = self.interner.resolve(atom);
+                    let is_canonical_num = s == "-0"
+                        || s == "NaN"
+                        || s == "Infinity"
+                        || s == "-Infinity"
+                        || s.parse::<f64>().is_ok_and(|n| {
+                            if n.is_nan() {
+                                s == "NaN"
+                            } else if n == 0.0 {
+                                s == "0"
+                            } else {
+                                n.to_string() == s
+                            }
+                        });
+                    if is_canonical_num {
+                        return Ok(());
+                    }
+                }
+                cur = self.heap.get_proto(cur);
+                depth += 1;
+            }
         }
 
         if (obj_flags & FLAG_NON_EXTENSIBLE) != 0 {
             if let Some(slot) = self.heap.shapes.get(obj_shape).lookup(atom) {
                 self.heap.set_slot(oid, slot, val);
+                if oid == self.global_obj {
+                    self.set_global(atom, val);
+                }
                 self.note_proto_mutation(oid);
+                return Ok(());
+            }
+            if is_strict {
+                let p = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot add property '{p}', object is not extensible"
+                )));
             }
             return Ok(());
         }
 
+        if (atom == atoms::LENGTH || atom == atoms::NAME)
+            && builtins::is_virtual_prop_deleted(self, oid, atom)
+        {
+            builtins::set_prop_attrs(self, oid, atom, true, true, true);
+        }
         let (old_shape, new_shape, slot) = self.heap.set_own_prop(oid, atom, val);
+        if oid == self.global_obj {
+            self.set_global(atom, val);
+        }
         self.note_proto_mutation(oid);
         let kind = if old_shape == new_shape { 1u8 } else { 2u8 };
         let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
@@ -3201,13 +3640,20 @@ impl Vm {
         if !num.is_finite() || num < 0.0 || num >= 4294967296.0 || num.fract() != 0.0 {
             return Err(self.throw_range_error("Invalid array length"));
         }
+        let is_strict = self.is_current_strict();
         let obj = self.heap.objects[oid as usize];
         if (obj.flags & FLAG_FROZEN) != 0 {
+            if is_strict {
+                return Err(self.throw_type_error("Cannot assign to read only property 'length'"));
+            }
             return Ok(());
         }
         if (obj.flags & FLAG_HAS_OWN_META) != 0 {
             if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atoms::LENGTH) {
                 if !writable {
+                    if is_strict {
+                        return Err(self.throw_type_error("Cannot assign to read only property 'length'"));
+                    }
                     return Ok(());
                 }
             }
@@ -3251,7 +3697,7 @@ impl Vm {
         } else if new_len > old_len {
             let new_len_usize = new_len as usize;
             if new_len_usize <= MAX_DENSE_ARRAY_LEN {
-                self.heap.arrays[aid].resize(new_len_usize, Value::UNDEFINED);
+                self.heap.arrays[aid].resize(new_len_usize, Value::EMPTY);
                 self.heap.sync_array_header(aid);
                 if !self.heap.array_sparse_lengths.is_empty() {
                     self.heap.array_sparse_lengths.remove(&(aid as u32));
@@ -3271,16 +3717,41 @@ impl Vm {
         val: Value,
         respect_flags: bool,
     ) -> Result<(), Value> {
+        let is_strict = respect_flags && self.is_current_strict();
         let flags = self.heap.objects[oid as usize].flags;
         if respect_flags && (flags & FLAG_FROZEN) != 0 {
+            if is_strict {
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{idx}'"
+                )));
+            }
             return Ok(());
         }
         if respect_flags && (flags & FLAG_HAS_OWN_META) != 0 {
             let mut buf = [0u8; 16];
             let s = format_u32_stack(idx, &mut buf);
             if let Some(atom) = self.interner.lookup(s) {
+                if let Some(acc) = self.find_accessor(oid, atom) {
+                    if let Some(setter) = acc.setter {
+                        self.call_value(setter, Value::from_obj_id(oid), &[val])?;
+                        return Ok(());
+                    }
+                    if acc.getter.is_some() {
+                        if is_strict {
+                            return Err(self.throw_type_error(format!(
+                                "Cannot set property '{idx}' which has only a getter"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
                 if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
                     if !writable {
+                        if is_strict {
+                            return Err(self.throw_type_error(format!(
+                                "Cannot assign to read only property '{idx}'"
+                            )));
+                        }
                         return Ok(());
                     }
                 }
@@ -3289,13 +3760,60 @@ impl Vm {
         let u = idx as usize;
         if u < MAX_DENSE_ARRAY_LEN {
             if u < self.heap.arrays[aid].len() {
+                if self.heap.arrays[aid][u] == Value::EMPTY && respect_flags {
+                    if (flags & FLAG_NON_EXTENSIBLE) != 0 {
+                        if is_strict {
+                            return Err(self.throw_type_error(format!(
+                                "Cannot add property '{idx}', object is not extensible"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    let mut buf = [0u8; 16];
+                    let atom = self.interner.intern(format_u32_stack(idx, &mut buf));
+                    if let Some(acc) = self.find_accessor(oid, atom) {
+                        if let Some(setter) = acc.setter {
+                            self.call_value(setter, Value::from_obj_id(oid), &[val])?;
+                            return Ok(());
+                        }
+                        if acc.getter.is_some() {
+                            if is_strict {
+                                return Err(self.throw_type_error(format!(
+                                    "Cannot set property '{idx}' which has only a getter"
+                                )));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if self.is_inherited_prop_non_writable(oid, atom) {
+                        if is_strict {
+                            return Err(self.throw_type_error(format!(
+                                "Cannot assign to read only property '{idx}'"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
                 self.heap.arrays[aid][u] = val;
                 return Ok(());
             }
             if respect_flags && (flags & FLAG_NON_EXTENSIBLE) != 0 {
+                if is_strict {
+                    return Err(self.throw_type_error(format!(
+                        "Cannot add property '{idx}', object is not extensible"
+                    )));
+                }
                 return Ok(());
             }
-            self.heap.arrays[aid].resize(u + 1, Value::UNDEFINED);
+            if respect_flags && (flags & FLAG_HAS_OWN_META) != 0 {
+                if let Some((false, _, _)) = builtins::get_prop_attrs(self, oid, atoms::LENGTH) {
+                    if is_strict {
+                        return Err(self.throw_type_error("Cannot assign to read only property 'length'"));
+                    }
+                    return Ok(());
+                }
+            }
+            self.heap.arrays[aid].resize(u + 1, Value::EMPTY);
             self.heap.arrays[aid][u] = val;
             self.heap.sync_array_header(aid);
             return Ok(());
@@ -3319,7 +3837,7 @@ impl Vm {
         Ok(())
     }
 
-    fn find_accessor(&self, obj_id: u32, atom: Atom) -> Option<crate::heap::Accessor> {
+    pub(crate) fn find_accessor(&self, obj_id: u32, atom: Atom) -> Option<crate::heap::Accessor> {
         if self.heap.accessors.is_empty() {
             return None;
         }
@@ -3404,7 +3922,7 @@ impl Vm {
                     if idx >= 0 {
                         let u = idx as usize;
                         let arr = &self.heap.arrays[aid];
-                        if u < arr.len() {
+                        if u < arr.len() && arr[u] != Value::EMPTY {
                             return Ok(arr[u]);
                         }
                         let mut buf = [0u8; 16];
@@ -3425,7 +3943,7 @@ impl Vm {
                     if f >= 0.0 && f.fract() == 0.0 && f < (u32::MAX as f64) {
                         let u = f as usize;
                         let arr = &self.heap.arrays[aid];
-                        if u < arr.len() {
+                        if u < arr.len() && arr[u] != Value::EMPTY {
                             return Ok(arr[u]);
                         }
                         let mut buf = [0u8; 16];
@@ -3449,7 +3967,7 @@ impl Vm {
                 let aid = obj.extra as usize;
                 if let Some(idx) = parse_canonical_array_index(&key_str) {
                     let arr = &self.heap.arrays[aid];
-                    if (idx as usize) < arr.len() {
+                    if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
                         return Ok(arr[idx as usize]);
                     }
                 }
@@ -3457,6 +3975,19 @@ impl Vm {
             let atom = self.interner.intern(&key_str);
             if atom == atoms::LENGTH && obj.kind == ObjKind::Array {
                 return Ok(self.heap.array_len_value(obj.extra as usize));
+            }
+            if (atom == atoms::LENGTH || atom == atoms::NAME)
+                && matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
+                && self.heap.get_own_prop(oid, atom).is_none()
+                && !self.heap.accessors.contains_key(&(oid, atom))
+                && !builtins::is_virtual_prop_deleted(self, oid, atom)
+            {
+                if atom == atoms::LENGTH {
+                    return Ok(Value::from_int(builtins::fn_length_of_obj(self, oid)));
+                } else {
+                    let s = builtins::fn_name_of_obj(self, oid);
+                    return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                }
             }
             if let Some(acc) = self.find_accessor(oid, atom) {
                 if let Some(getter) = acc.getter {
@@ -3466,10 +3997,6 @@ impl Vm {
             }
             if let Some((v, _, _)) = self.heap.get_prop_chain(oid, atom) {
                 return Ok(v);
-            }
-            if atom == atoms::LENGTH && obj.kind == ObjKind::Closure {
-                let cidx = self.heap.closures[obj.extra as usize].chunk_idx as usize;
-                return Ok(Value::from_int(self.program.chunks[cidx].fn_length as i32));
             }
             return Ok(Value::UNDEFINED);
         }
@@ -3503,12 +4030,22 @@ impl Vm {
     }
 
     pub fn set_elem(&mut self, obj_val: Value, key_val: Value, val: Value) -> Result<(), Value> {
+        let is_strict = self.is_current_strict();
         let Some(oid) = obj_val.as_obj_id() else {
-            return Err(self.throw_type_error("Cannot set element on non-object"));
+            let atom = if let Some(sym_id) = key_val.as_sym_id() {
+                self.symbol_key_atom(sym_id)
+            } else {
+                let ks = self.val_to_rust_string(key_val);
+                self.interner.intern(&ks)
+            };
+            return self.set_prim_prop(obj_val, atom, val, is_strict);
         };
         let obj = self.heap.objects[oid as usize];
         if obj.kind == ObjKind::Proxy {
-            let _ = crate::proxy_reflect::proxy_set(self, oid, key_val, val, obj_val)?;
+            let ok = crate::proxy_reflect::proxy_set(self, oid, key_val, val, obj_val)?;
+            if !ok && is_strict {
+                return Err(self.throw_type_error("'set' on proxy returned falsish"));
+            }
             return Ok(());
         }
         if obj.kind == ObjKind::TypedArray && !key_val.is_sym() {
@@ -3517,7 +4054,10 @@ impl Vm {
             }
         }
         if obj.kind == ObjKind::ModuleNamespace {
-            return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
+            if is_strict {
+                return Err(self.throw_type_error("Cannot assign to read only property of module namespace"));
+            }
+            return Ok(());
         }
         let flags = obj.flags;
 
@@ -3529,13 +4069,29 @@ impl Vm {
                     return Ok(());
                 }
                 if acc.getter.is_some() {
+                    if is_strict {
+                        return Err(self.throw_type_error("Cannot set property which has only a getter"));
+                    }
                     return Ok(());
                 }
             }
             if (flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(oid, atom) {
+                if is_strict {
+                    return Err(self.throw_type_error("Cannot assign to read only property"));
+                }
                 return Ok(());
             }
-            if (flags & FLAG_NON_EXTENSIBLE) != 0 && self.heap.get_own_prop(oid, atom).is_none() {
+            let has_own = self.heap.get_own_prop(oid, atom).is_some();
+            if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
+                if is_strict {
+                    return Err(self.throw_type_error("Cannot assign to read only property"));
+                }
+                return Ok(());
+            }
+            if (flags & FLAG_NON_EXTENSIBLE) != 0 && !has_own {
+                if is_strict {
+                    return Err(self.throw_type_error("Cannot add property, object is not extensible"));
+                }
                 return Ok(());
             }
             self.heap.set_own_prop(oid, atom, val);
@@ -3545,6 +4101,7 @@ impl Vm {
 
         if obj.kind == ObjKind::Plain
             && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+            && oid != self.global_obj
         {
             if let Some(sid) = key_val.as_str_id() {
                 let shape = obj.shape;
@@ -3595,22 +4152,67 @@ impl Vm {
         }
 
         let atom = self.interner.intern(&key_str);
+        if (atom == atoms::LENGTH || atom == atoms::NAME)
+            && matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
+            && self.heap.get_own_prop(oid, atom).is_none()
+            && !self.heap.accessors.contains_key(&(oid, atom))
+            && !builtins::is_virtual_prop_deleted(self, oid, atom)
+        {
+            if is_strict {
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{key_str}'"
+                )));
+            }
+            return Ok(());
+        }
         if let Some(acc) = self.find_accessor(oid, atom) {
             if let Some(setter) = acc.setter {
                 self.call_value(setter, obj_val, &[val])?;
                 return Ok(());
             }
             if acc.getter.is_some() {
+                if is_strict {
+                    return Err(self.throw_type_error(format!(
+                        "Cannot set property '{key_str}' which has only a getter"
+                    )));
+                }
                 return Ok(());
             }
         }
         if (flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(oid, atom) {
+            if is_strict {
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{key_str}'"
+                )));
+            }
             return Ok(());
         }
-        if (flags & FLAG_NON_EXTENSIBLE) != 0 && self.heap.get_own_prop(oid, atom).is_none() {
+        let has_own = self.heap.get_own_prop(oid, atom).is_some();
+        if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
+            if is_strict {
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{key_str}'"
+                )));
+            }
             return Ok(());
+        }
+        if (flags & FLAG_NON_EXTENSIBLE) != 0 && !has_own {
+            if is_strict {
+                return Err(self.throw_type_error(format!(
+                    "Cannot add property '{key_str}', object is not extensible"
+                )));
+            }
+            return Ok(());
+        }
+        if (atom == atoms::LENGTH || atom == atoms::NAME)
+            && builtins::is_virtual_prop_deleted(self, oid, atom)
+        {
+            builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
         self.heap.set_own_prop(oid, atom, val);
+        if oid == self.global_obj {
+            self.set_global(atom, val);
+        }
         self.note_proto_mutation(oid);
         Ok(())
     }
@@ -3804,9 +4406,12 @@ impl Vm {
             ObjKind::Closure => self.call_closure(oid, this_val, args),
             ObjKind::NativeFn => {
                 let func = self.heap.native_fns[extra as usize].func;
+                let prev_nt = self.current_new_target;
+                self.current_new_target = Value::UNDEFINED;
                 self.native_depth += 1;
                 let out = func(self, this_val, args);
                 self.native_depth -= 1;
+                self.current_new_target = prev_nt;
                 self.post_native_sandbox_check(out)
             }
             ObjKind::BoundFn => {
@@ -3820,9 +4425,12 @@ impl Vm {
                     };
                     if t_kind == ObjKind::NativeFn {
                         let func = self.heap.native_fns[t_extra as usize].func;
+                        let prev_nt = self.current_new_target;
+                        self.current_new_target = Value::UNDEFINED;
                         self.native_depth += 1;
                         let out = func(self, bound_this, args);
                         self.native_depth -= 1;
+                        self.current_new_target = prev_nt;
                         self.post_native_sandbox_check(out)
                     } else {
                         self.call_value(Value::from_obj_id(target), bound_this, args)
@@ -3838,46 +4446,208 @@ impl Vm {
         }
     }
 
+    pub(crate) fn is_native_constructor(&self, oid: u32) -> bool {
+        if oid == self.heap.function_proto {
+            return false;
+        }
+        let v = Value::from_obj_id(oid);
+        if self
+            .interner
+            .lookup("Proxy")
+            .and_then(|a| self.get_global(a))
+            == Some(v)
+        {
+            return true;
+        }
+        if self.heap.accessors.contains_key(&(oid, atoms::PROTOTYPE)) {
+            return true;
+        }
+        self.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
+            && matches!(
+                builtins::get_prop_attrs(self, oid, atoms::PROTOTYPE),
+                Some((false, false, false))
+            )
+    }
+
+    pub(crate) fn is_constructor(&self, v: Value) -> bool {
+        self.is_constructor_depth(v, 0)
+    }
+
+    fn is_constructor_depth(&self, v: Value, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(oid) = v.as_obj_id() else {
+            return false;
+        };
+        let obj = self.heap.objects[oid as usize];
+        match obj.kind {
+            ObjKind::Closure => {
+                let cid = obj.extra as usize;
+                let cidx = self.heap.closures[cid].chunk_idx as usize;
+                let ch = &self.program.chunks[cidx];
+                !ch.is_generator && !ch.is_arrow && !ch.is_async && !ch.is_method
+            }
+            ObjKind::BoundFn => {
+                let target = self.heap.bound_fns[obj.extra as usize].target;
+                target != INVALID_OBJ
+                    && self.is_constructor_depth(Value::from_obj_id(target), depth + 1)
+            }
+            ObjKind::Proxy => {
+                let p = &self.heap.proxies[obj.extra as usize];
+                !p.revoked
+                    && p.target != INVALID_OBJ
+                    && self.is_constructor_depth(Value::from_obj_id(p.target), depth + 1)
+            }
+            ObjKind::NativeFn => self.is_native_constructor(oid),
+            _ => false,
+        }
+    }
+
     pub fn construct_value(&mut self, callee: Value, args: &[Value]) -> Result<Value, Value> {
+        self.construct_value_with_new_target(callee, args, callee)
+    }
+
+    pub fn construct_value_with_new_target(
+        &mut self,
+        callee: Value,
+        args: &[Value],
+        new_target: Value,
+    ) -> Result<Value, Value> {
         let Some(oid) = callee.as_obj_id() else {
             return Err(self.throw_type_error("Constructor is not a function"));
         };
         let obj = self.heap.objects[oid as usize];
         match obj.kind {
             ObjKind::NativeFn => {
+                if !self.is_native_constructor(oid) {
+                    return Err(self.throw_type_error("Value is not a constructor"));
+                }
+                if self.get_global(atoms::SYMBOL) == Some(callee)
+                    || self
+                        .interner
+                        .lookup("BigInt")
+                        .and_then(|a| self.get_global(a))
+                        == Some(callee)
+                {
+                    return Err(self.throw_type_error("Value is not a constructor"));
+                }
                 let func = self.heap.native_fns[obj.extra as usize].func;
-                // Native constructors (Map, Set, Date, Error, Promise, Array, RegExp) construct and return the instance
+                let prev_nt = self.current_new_target;
+                self.current_new_target = new_target;
                 self.native_depth += 1;
                 let out = func(self, Value::UNDEFINED, args);
                 self.native_depth -= 1;
-                self.post_native_sandbox_check(out)
+                self.current_new_target = prev_nt;
+                let out = self.post_native_sandbox_check(out)?;
+                // Auto-propagate `newTarget.prototype` for native constructors that didn't customize proto
+                // (e.g. TypedArray, ArrayBuffer, SharedArrayBuffer, DataView, RegExp, WeakMap/Set/Ref).
+                if new_target != callee {
+                    if let (Some(ret_oid), Some(nt_oid)) = (out.as_obj_id(), new_target.as_obj_id())
+                    {
+                        let callee_def_proto = self
+                            .heap
+                            .get_own_prop(oid, atoms::PROTOTYPE)
+                            .and_then(Value::as_obj_id);
+                        if callee_def_proto.is_some_and(|dp| self.heap.get_proto(ret_oid) == dp) {
+                            let nt_proto_val = self.get_prop_atom_plain(nt_oid, atoms::PROTOTYPE)?;
+                            if let Some(nt_proto) = nt_proto_val.as_obj_id() {
+                                self.heap.mark_as_proto(nt_proto);
+                                self.heap.set_proto(ret_oid, nt_proto);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ObjKind::BoundFn => {
+                let idx = obj.extra as usize;
+                let target = self.heap.bound_fns[idx].target;
+                let target_val = Value::from_obj_id(target);
+                if !self.is_constructor(target_val) {
+                    return Err(self.throw_type_error("Not a constructor"));
+                }
+                let nt = if new_target == callee { target_val } else { new_target };
+                if self.heap.bound_fns[idx].bound_args.is_empty() {
+                    self.construct_value_with_new_target(target_val, args, nt)
+                } else {
+                    let mut combined = self.heap.bound_fns[idx].bound_args.clone();
+                    combined.extend_from_slice(args);
+                    self.construct_value_with_new_target(target_val, &combined, nt)
+                }
             }
             ObjKind::Closure => {
                 let cid = obj.extra as usize;
                 let cidx = self.heap.closures[cid].chunk_idx as usize;
-                let ch = &self.program.chunks[cidx];
-                if ch.is_generator || ch.is_arrow || ch.is_async || ch.is_method {
+                let (is_bad, is_derived) = {
+                    let ch = &self.program.chunks[cidx];
+                    (
+                        ch.is_generator || ch.is_arrow || ch.is_async || ch.is_method,
+                        ch.is_derived_ctor,
+                    )
+                };
+                if is_bad {
                     return Err(self.throw_type_error("Value is not a constructor"));
                 }
-                let proto = self
-                    .heap
-                    .get_own_prop(oid, atoms::PROTOTYPE)
-                    .and_then(Value::as_obj_id)
-                    .unwrap_or(self.heap.object_proto);
+                let prev_nt = self.current_new_target;
+                self.current_new_target = new_target;
+                if is_derived {
+                    // Derived class constructor starts with uninitialized `this` (`Value::EMPTY`)
+                    let res = self.call_closure_with_flags(oid, Value::EMPTY, args, FRAME_CONSTRUCT);
+                    self.current_new_target = prev_nt;
+                    return res;
+                }
+                // OrdinaryCreateFromConstructor(newTarget, fallbackProto)
+                let proto = if let Some(nt_oid) = new_target.as_obj_id() {
+                    let pv = self.get_prop_atom_plain(nt_oid, atoms::PROTOTYPE);
+                    match pv {
+                        Ok(v) => v.as_obj_id().unwrap_or(self.heap.object_proto),
+                        Err(e) => {
+                            self.current_new_target = prev_nt;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.heap
+                        .get_own_prop(oid, atoms::PROTOTYPE)
+                        .and_then(Value::as_obj_id)
+                        .unwrap_or(self.heap.object_proto)
+                };
                 self.heap.mark_as_proto(proto);
                 let shape = self.heap.shapes.root_for_proto(proto);
                 let instance = self.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
                 let inst_val = Value::from_obj_id(instance);
-                let ret = self.call_closure_with_flags(oid, inst_val, args, FRAME_CONSTRUCT)?;
+                let ret = self.call_closure_with_flags(oid, inst_val, args, FRAME_CONSTRUCT);
+                self.current_new_target = prev_nt;
+                let ret = ret?;
                 if ret.is_obj() {
                     Ok(ret)
                 } else {
                     Ok(inst_val)
                 }
             }
-            ObjKind::Proxy => crate::proxy_reflect::proxy_construct(self, oid, args, callee),
+            ObjKind::Proxy => crate::proxy_reflect::proxy_construct(self, oid, args, new_target),
             _ => Err(self.throw_type_error("Not a constructor")),
         }
+    }
+
+    fn get_prop_atom_plain(&mut self, oid: u32, atom: Atom) -> Result<Value, Value> {
+        let obj_kind = self.heap.objects[oid as usize].kind;
+        if obj_kind == ObjKind::Proxy {
+            let kv = self.atom_to_str_val(atom);
+            return crate::proxy_reflect::proxy_get(self, oid, kv, Value::from_obj_id(oid));
+        }
+        if let Some(acc) = self.find_accessor(oid, atom) {
+            if let Some(getter) = acc.getter {
+                return self.call_value(getter, Value::from_obj_id(oid), &[]);
+            }
+            return Ok(Value::UNDEFINED);
+        }
+        Ok(self
+            .heap
+            .get_prop_chain(oid, atom)
+            .map(|(v, _, _)| v)
+            .unwrap_or(Value::UNDEFINED))
     }
 
     /// Deoptimization trampoline entry called by `kodra-jit`: temporarily replaces the top
@@ -3929,14 +4699,34 @@ impl Vm {
         }
         let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
         let chunk_idx = unsafe { self.heap.closures.get_unchecked(cid).chunk_idx as usize };
-        if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
+        let (is_class_ctor, is_strict, is_arrow) = {
+            let ch = &self.program.chunks[chunk_idx];
+            (ch.is_class_ctor, ch.is_strict, ch.is_arrow)
+        };
+        if is_class_ctor {
+            return Err(self.throw_type_error("Class constructor cannot be invoked without 'new'"));
+        }
+        let this_val = if !is_strict && !is_arrow && !this_val.is_obj() {
+            if this_val.is_nullish() {
+                Value::from_obj_id(self.global_obj)
+            } else {
+                builtins::box_primitive_obj(self, this_val)?
+            }
+        } else {
+            this_val
+        };
+        let prev_nt = self.current_new_target;
+        self.current_new_target = Value::UNDEFINED;
+        let out = if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
-                    return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                    let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                    self.current_new_target = prev_nt;
+                    return r;
                 }
             } else if args.len() == 2 {
                 if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
-                    return self.invoke_jit_cmp2(
+                    let r = self.invoke_jit_cmp2(
                         cmp2,
                         closure_obj,
                         cid,
@@ -3945,20 +4735,29 @@ impl Vm {
                         args[0],
                         args[1],
                     );
+                    self.current_new_target = prev_nt;
+                    return r;
                 }
             }
             if let Some(jit_fn) = self.jit_entries[chunk_idx] {
-                return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                let r = self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                self.current_new_target = prev_nt;
+                return r;
             }
             if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
                 if let Some(res) =
                     self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
                 {
+                    self.current_new_target = prev_nt;
                     return res;
                 }
             }
-        }
-        self.call_closure_with_flags(closure_obj, this_val, args, 0)
+            self.call_closure_with_flags(closure_obj, this_val, args, 0)
+        } else {
+            self.call_closure_with_flags(closure_obj, this_val, args, 0)
+        };
+        self.current_new_target = prev_nt;
+        out
     }
 
     #[inline(always)]
@@ -4185,16 +4984,39 @@ impl Vm {
         }
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
+        let (is_class_ctor, is_strict, is_arrow) = {
+            let ch = &self.program.chunks[chunk_idx];
+            (ch.is_class_ctor, ch.is_strict, ch.is_arrow)
+        };
+        let is_construct = (frame_flags & FRAME_CONSTRUCT) != 0;
+        if is_class_ctor && !is_construct {
+            return Err(self.throw_type_error("Class constructor cannot be invoked without 'new'"));
+        }
+        let this_val = if !is_strict && !is_arrow && !is_construct && !this_val.is_obj() {
+            if this_val.is_nullish() {
+                Value::from_obj_id(self.global_obj)
+            } else {
+                builtins::box_primitive_obj(self, this_val)?
+            }
+        } else {
+            this_val
+        };
+        let prev_nt = self.current_new_target;
+        if !is_construct {
+            self.current_new_target = Value::UNDEFINED;
+        }
 
         // Fast Cranelift JIT dispatch (supports upvalue closures, direct register entries, & dual-entry OSR)
         if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
-                    return self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                    let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
+                    if !is_construct { self.current_new_target = prev_nt; }
+                    return r;
                 }
             } else if args.len() == 2 {
                 if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
-                    return self.invoke_jit_cmp2(
+                    let r = self.invoke_jit_cmp2(
                         cmp2,
                         closure_obj,
                         cid,
@@ -4203,15 +5025,20 @@ impl Vm {
                         args[0],
                         args[1],
                     );
+                    if !is_construct { self.current_new_target = prev_nt; }
+                    return r;
                 }
             }
             if let Some(jit_fn) = self.jit_entries[chunk_idx] {
-                return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                let r = self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                if !is_construct { self.current_new_target = prev_nt; }
+                return r;
             }
             if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
                 if let Some(res) =
                     self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
                 {
+                    if !is_construct { self.current_new_target = prev_nt; }
                     return res;
                 }
             }
@@ -4236,19 +5063,28 @@ impl Vm {
                 };
                 if hc >= effective_threshold {
                     if let Some(jit_fn) = self.try_compile_jit_cold(chunk_idx) {
-                        return self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                        let r = self.invoke_jit(jit_fn, closure_obj, cid, chunk_idx, this_val, args);
+                        if !is_construct { self.current_new_target = prev_nt; }
+                        return r;
                     }
                 }
             }
         }
 
-        self.run_interpreter(closure_obj, chunk_idx, this_val, args, frame_flags)
+        let r = self.run_interpreter(closure_obj, chunk_idx, this_val, args, frame_flags);
+        if !is_construct {
+            self.current_new_target = prev_nt;
+        }
+        r
     }
 
     #[cold]
     #[inline(never)]
     fn try_compile_jit_cold(&mut self, chunk_idx: usize) -> Option<JitFn> {
         self.jit_attempted[chunk_idx] = true;
+        if self.program.chunks[chunk_idx].skip_jit {
+            return None;
+        }
         let mut backend = self.jit.take()?;
         self.jit_stats.compile_attempts += 1;
         let t0 = Instant::now();
@@ -4607,7 +5443,8 @@ impl Vm {
                     && !ch.is_generator
                     && !ch.is_async
                     && !ch.uses_arguments
-                    && !ch.has_rest_param,
+                    && !ch.has_rest_param
+                    && !ch.skip_jit,
                 ch.max_regs as usize,
             )
         };
@@ -4866,6 +5703,7 @@ impl Vm {
             self.maybe_collect_garbage_safe();
         }
         let handler_mark = self.handlers.len();
+        let with_mark = self.with_stack.len();
         let res = self.exec_loop(
             closure_obj,
             chunk_idx,
@@ -4886,6 +5724,9 @@ impl Vm {
         self.active_frames.pop();
         if self.handlers.len() != handler_mark {
             self.handlers.truncate(handler_mark);
+        }
+        if self.with_stack.len() != with_mark {
+            self.with_stack.truncate(with_mark);
         }
         if !self.open_upvalues.is_empty() {
             self.close_upvalues_from(base);
@@ -5017,26 +5858,318 @@ impl Vm {
                 Op::LoadThis => {
                     self.regs[base + ins.dst as usize] = this_val;
                 }
-                Op::LoadSuperCtor => {
-                    let home = self.heap.closures[cid].home_proto;
-                    let ctor = if home != INVALID_OBJ {
-                        Value::from_obj_id(home)
-                    } else {
-                        let mut found = Value::UNDEFINED;
-                        if let Some(oid) = this_val.as_obj_id() {
-                            let p1 = self.heap.get_proto(oid);
-                            if p1 != INVALID_OBJ {
-                                let p2 = self.heap.get_proto(p1);
-                                if p2 != INVALID_OBJ {
-                                    if let Some((c, _, _)) = self.heap.get_prop_chain(p2, atoms::CONSTRUCTOR) {
-                                        found = c;
-                                    }
+                Op::LoadSuperCtor => match ins.flags {
+                    0 => {
+                        // ECMA-262 13.3.7.2 GetSuperConstructor(): live [[GetPrototypeOf]] of active ctor
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let coid = self.active_frames[frame_idx].closure_obj;
+                        let ctor = if coid != INVALID_OBJ {
+                            if self.heap.objects[coid as usize].kind == ObjKind::Proxy {
+                                try_or_throw!(crate::proxy_reflect::proxy_get_proto(self, coid))
+                            } else {
+                                let proto = self.heap.get_proto(coid);
+                                if proto != INVALID_OBJ {
+                                    Value::from_obj_id(proto)
+                                } else {
+                                    Value::NULL
+                                }
+                            }
+                        } else {
+                            Value::UNDEFINED
+                        };
+                        self.regs[base + ins.dst as usize] = ctor;
+                    }
+                    1 => {
+                        // LoadNewTarget
+                        self.regs[base + ins.dst as usize] = self.current_new_target;
+                    }
+                    2 => {
+                        // LoadCallee (for Named Function Expressions)
+                        let coid = self.active_frames[frame_idx].closure_obj;
+                        self.regs[base + ins.dst as usize] = if coid != INVALID_OBJ {
+                            Value::from_obj_id(coid)
+                        } else {
+                            Value::UNDEFINED
+                        };
+                    }
+                    3 => {
+                        // CheckThisInit (for derived class constructors)
+                        let v = self.regs[base + ins.a as usize];
+                        if v == Value::EMPTY {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let err = self.throw_reference_error(
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                        self.regs[base + ins.dst as usize] = v;
+                    }
+                    4 => {
+                        // CheckSuperNotCalled
+                        let v = self.regs[base + ins.a as usize];
+                        if v != Value::EMPTY {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let err = self.throw_reference_error(
+                                "Super constructor may only be called once",
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                    }
+                    5 => {
+                        // LoadEmpty
+                        self.regs[base + ins.dst as usize] = Value::EMPTY;
+                    }
+                    6 => {
+                        // ThrowConstAssign
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let err = self.throw_type_error("Assignment to constant variable.");
+                        try_or_throw!(Err(err));
+                    }
+                    7 => {
+                        // CheckDerivedReturn (dst = a if obj, else b if a is undefined & b != EMPTY, else error)
+                        let ret_v = self.regs[base + ins.a as usize];
+                        let this_v = self.regs[base + ins.b as usize];
+                        if ret_v.is_obj() {
+                            self.regs[base + ins.dst as usize] = ret_v;
+                        } else if ret_v.is_undefined() {
+                            if this_v == Value::EMPTY {
+                                self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                                let err = self.throw_reference_error(
+                                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                                );
+                                try_or_throw!(Err(err));
+                            }
+                            self.regs[base + ins.dst as usize] = this_v;
+                        } else {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let err = self.throw_type_error(
+                                "Derived constructors may only return object or undefined",
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                    }
+                    8 => {
+                        // SetPendingSuperNewTarget (arrow function calling super())
+                        self.pending_super_new_target = self.regs[base + ins.a as usize];
+                    }
+                    9 => {
+                        // CheckTdz: throw ReferenceError if register holds Value::EMPTY
+                        let v = self.regs[base + ins.a as usize];
+                        if v == Value::EMPTY {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let err = self.throw_reference_error(
+                                "Cannot access variable before initialization",
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                        self.regs[base + ins.dst as usize] = v;
+                    }
+                    10 => {
+                        // PushWith: ToObject(regs[a]) -> push onto with_stack
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let v = self.regs[base + ins.a as usize];
+                        let oid = try_or_throw!(builtins::to_object_checked(self, v));
+                        self.with_stack.push(oid);
+                    }
+                    11 => {
+                        // PopWith
+                        self.with_stack.pop();
+                    }
+                    12 => {
+                        // WithRead (dst = val or Value::EMPTY, imm_u32 = atom)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let atom = Atom(ins.get_u32());
+                        let mut out = Value::EMPTY;
+                        let n = self.with_stack.len();
+                        for i in (0..n).rev() {
+                            let oid = self.with_stack[i];
+                            if try_or_throw!(builtins::with_obj_has_binding(self, oid, atom)) {
+                                out = try_or_throw!(builtins::get_prop_atom_checked(self, oid, atom));
+                                break;
+                            }
+                        }
+                        self.regs[base + ins.dst as usize] = out;
+                    }
+                    13 => {
+                        // IsNotEmpty (dst = bool(regs[a] != Value::EMPTY))
+                        let v = self.regs[base + ins.a as usize];
+                        self.regs[base + ins.dst as usize] = Value::from_bool(v != Value::EMPTY);
+                    }
+                    14 => {
+                        // WithResolve (dst = Value::from_obj_id(oid) or Value::EMPTY, imm_u32 = atom)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let atom = Atom(ins.get_u32());
+                        let mut out = Value::EMPTY;
+                        let n = self.with_stack.len();
+                        for i in (0..n).rev() {
+                            let oid = self.with_stack[i];
+                            if try_or_throw!(builtins::with_obj_has_binding(self, oid, atom)) {
+                                out = Value::from_obj_id(oid);
+                                break;
+                            }
+                        }
+                        self.regs[base + ins.dst as usize] = out;
+                    }
+                    15 => {
+                        // WithWrite (dst = obj_reg, a = val_reg, b = ic_idx)
+                        let op_pc = (pc - 1) as u32;
+                        self.active_frames[frame_idx].pc = op_pc;
+                        let obj_v = self.regs[base + ins.dst as usize];
+                        let val_v = self.regs[base + ins.a as usize];
+                        if self.program.chunks[chunk_idx].is_strict {
+                            if let Some(woid) = obj_v.as_obj_id() {
+                                let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
+                                let still_exists = try_or_throw!(builtins::has_property_atom(self, woid, atom));
+                                if !still_exists {
+                                    let name = self.interner.resolve(atom).to_owned();
+                                    let err = self.throw_reference_error(format!("{name} is not defined"));
+                                    try_or_throw!(Err(err));
                                 }
                             }
                         }
-                        found
-                    };
-                    self.regs[base + ins.dst as usize] = ctor;
+                        try_or_throw!(self.set_prop_ic_at(obj_v, val_v, chunk_idx, ins.b as usize, op_pc));
+                    }
+                    16 => {
+                        // WithLookupCall (dst = fn_or_empty, a = this_reg, b = ic_idx)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
+                        let mut fn_out = Value::EMPTY;
+                        let mut this_out = Value::UNDEFINED;
+                        let n = self.with_stack.len();
+                        for i in (0..n).rev() {
+                            let oid = self.with_stack[i];
+                            if try_or_throw!(builtins::with_obj_has_binding(self, oid, atom)) {
+                                fn_out = try_or_throw!(builtins::get_prop_atom_checked(self, oid, atom));
+                                this_out = Value::from_obj_id(oid);
+                                break;
+                            }
+                        }
+                        self.regs[base + ins.dst as usize] = fn_out;
+                        self.regs[base + ins.a as usize] = this_out;
+                    }
+                    17 => {
+                        // WithDelete (dst = bool or Value::EMPTY, imm_u32 = atom)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let atom = Atom(ins.get_u32());
+                        let mut out = Value::EMPTY;
+                        let n = self.with_stack.len();
+                        for i in (0..n).rev() {
+                            let oid = self.with_stack[i];
+                            if try_or_throw!(builtins::with_obj_has_binding(self, oid, atom)) {
+                                let ok = try_or_throw!(self.exec_delete_prop(Value::from_obj_id(oid), atom));
+                                out = Value::from_bool(ok);
+                                break;
+                            }
+                        }
+                        self.regs[base + ins.dst as usize] = out;
+                    }
+                    18 => {
+                        // DeleteGlobal (dst = bool, imm_u32 = atom)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let atom = Atom(ins.get_u32());
+                        let g = self.global_obj;
+                        let ok = if g != INVALID_OBJ {
+                            try_or_throw!(self.exec_delete_prop(Value::from_obj_id(g), atom))
+                        } else {
+                            true
+                        };
+                        self.regs[base + ins.dst as usize] = Value::from_bool(ok);
+                    }
+                    19 => {
+                        // ThrowSuperDelete
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let err = self.throw_reference_error("Unsupported reference to 'super'");
+                        try_or_throw!(Err(err));
+                    }
+                    20 => {
+                        // CoalesceEmptyToUndef (dst = if regs[a] == EMPTY { UNDEFINED } else { regs[a] })
+                        let v = self.regs[base + ins.a as usize];
+                        self.regs[base + ins.dst as usize] =
+                            if v == Value::EMPTY { Value::UNDEFINED } else { v };
+                    }
+                    21 => {
+                        // ToPropertyKey (dst = ToPropertyKey(regs[a]))
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let v = self.regs[base + ins.a as usize];
+                        let pk = try_or_throw!(self.to_property_key_val(v));
+                        self.regs[base + ins.dst as usize] = pk;
+                    }
+                    22 => {
+                        // GetSuperProp (dst = super_proto in / result out, a = receiver, b = ic_idx)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let sp = self.regs[base + ins.dst as usize];
+                        let recv = self.regs[base + ins.a as usize];
+                        let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
+                        let v = try_or_throw!(self.get_prop_with_receiver(sp, recv, atom));
+                        self.regs[base + ins.dst as usize] = v;
+                    }
+                    23 => {
+                        // GetSuperElem (dst = super_proto in / result out, a = receiver, b = key_reg)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let sp = self.regs[base + ins.dst as usize];
+                        let recv = self.regs[base + ins.a as usize];
+                        let key = self.regs[base + ins.b as usize];
+                        let (atom, _) = try_or_throw!(self.to_prop_key_for_method(key));
+                        let v = try_or_throw!(self.get_prop_with_receiver(sp, recv, atom));
+                        self.regs[base + ins.dst as usize] = v;
+                    }
+                    24 => {
+                        // NewDisposeScope (dst = internal array holding flat triples [val, method, is_async])
+                        let oid = self.heap.alloc_array(Vec::new());
+                        self.regs[base + ins.dst as usize] = Value::from_obj_id(oid);
+                    }
+                    25 => {
+                        // AddDisposable (dst = list_reg, a = val_reg, b = is_await_flag)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let list_v = self.regs[base + ins.dst as usize];
+                        let val = self.regs[base + ins.a as usize];
+                        let is_await = ins.b != 0;
+                        try_or_throw!(self.add_disposable_resource(list_v, val, is_await));
+                    }
+                    26 => {
+                        // DisposeSync (dst = list_reg, a = err_reg, b = has_err_reg)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let list_v = self.regs[base + ins.dst as usize];
+                        let initial_err = if self.is_truthy(self.regs[base + ins.b as usize]) {
+                            Some(self.regs[base + ins.a as usize])
+                        } else {
+                            None
+                        };
+                        try_or_throw!(self.dispose_sync_list(list_v, initial_err));
+                    }
+                    27 => {
+                        // PopDisposable (dst = base_reg -> [method_or_empty, val, is_async], a = list_reg)
+                        let list_v = self.regs[base + ins.a as usize];
+                        let mut method = Value::EMPTY;
+                        let mut val = Value::UNDEFINED;
+                        let mut is_async = Value::FALSE;
+                        if let Some(loid) = list_v.as_obj_id() {
+                            let aid = self.heap.objects[loid as usize].extra as usize;
+                            let arr = &mut self.heap.arrays[aid];
+                            if arr.len() >= 3 {
+                                is_async = arr.pop().unwrap();
+                                method = arr.pop().unwrap();
+                                val = arr.pop().unwrap();
+                                self.heap.sync_array_header(aid);
+                            }
+                        }
+                        self.regs[base + ins.dst as usize] = method;
+                        self.regs[base + ins.dst as usize + 1] = val;
+                        self.regs[base + ins.dst as usize + 2] = is_async;
+                    }
+                    28 => {
+                        // MergeSuppressed (dst = cur_err_reg, a = has_err_reg, b = new_err_reg)
+                        let new_err = self.regs[base + ins.b as usize];
+                        if self.is_truthy(self.regs[base + ins.a as usize]) {
+                            let prev_err = self.regs[base + ins.dst as usize];
+                            let sup = builtins::create_suppressed_error(self, new_err, prev_err);
+                            self.regs[base + ins.dst as usize] = sup;
+                        } else {
+                            self.regs[base + ins.dst as usize] = new_err;
+                            self.regs[base + ins.a as usize] = Value::TRUE;
+                        }
+                    }
+                    _ => {}
                 }
                 Op::LoadSuperProto => {
                     let home = self.heap.closures[cid].home_proto;
@@ -5067,27 +6200,84 @@ impl Vm {
                     let atom = Atom(ins.get_u32());
                     if let Some(v) = self.get_global(atom) {
                         self.regs[base + ins.dst as usize] = v;
-                    } else if let Some((v, _, _)) = self.heap.get_prop_chain(self.global_obj, atom) {
-                        self.regs[base + ins.dst as usize] = v;
                     } else {
                         self.active_frames[frame_idx].pc = (pc - 1) as u32;
-                        let err = self.exec_get_global_missing(atom);
-                        try_or_throw!(Err(err));
+                        if let Some(v) = try_or_throw!(self.get_global_obj_fallback(atom)) {
+                            self.regs[base + ins.dst as usize] = v;
+                        } else {
+                            let err = self.exec_get_global_missing(atom);
+                            try_or_throw!(Err(err));
+                        }
                     }
                 }
                 Op::SetGlobal => {
                     let atom = Atom(ins.get_u32());
                     let val = self.regs[base + ins.dst as usize];
-                    self.set_global(atom, val);
+                    let g = self.global_obj;
+                    let is_strict = self.program.chunks[chunk_idx].is_strict;
+                    if g != INVALID_OBJ {
+                        if let Some(acc) = self.find_accessor(g, atom) {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            if let Some(setter) = acc.setter {
+                                try_or_throw!(self.call_value(setter, Value::from_obj_id(g), &[val]));
+                                continue;
+                            }
+                            if acc.getter.is_some() {
+                                if is_strict {
+                                    let name = self.interner.resolve(atom).to_owned();
+                                    let err = self.throw_type_error(format!(
+                                        "Cannot set property '{name}' which has only a getter"
+                                    ));
+                                    try_or_throw!(Err(err));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let exists = self.get_global(atom).is_some()
+                        || (g != INVALID_OBJ && self.heap.get_prop_chain(g, atom).is_some());
+                    if is_strict && !exists {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let name = self.interner.resolve(atom).to_owned();
+                        let err = self.throw_reference_error(format!("{name} is not defined"));
+                        try_or_throw!(Err(err));
+                    }
+                    if g != INVALID_OBJ && self.is_prop_non_writable(g, atom) {
+                        if is_strict {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let name = self.interner.resolve(atom).to_owned();
+                            let err = self.throw_type_error(format!(
+                                "Cannot assign to read only property '{name}'"
+                            ));
+                            try_or_throw!(Err(err));
+                        }
+                        continue;
+                    }
+                    self.set_global_synced(atom, val);
                 }
                 Op::DefineGlobal => {
                     let atom = Atom(ins.get_u32());
-                    let val = self.regs[base + ins.dst as usize];
-                    self.set_global(atom, val);
+                    if ins.flags == 1 {
+                        // Hoist global `var`: define as undefined ONLY if absent
+                        let has_on_obj = self.global_obj != INVALID_OBJ
+                            && (self.heap.get_own_prop(self.global_obj, atom).is_some()
+                                || self.heap.accessors.contains_key(&(self.global_obj, atom)));
+                        if self.get_global(atom).is_none() && !has_on_obj {
+                            self.set_global_synced(atom, Value::UNDEFINED);
+                        }
+                    } else {
+                        let val = self.regs[base + ins.dst as usize];
+                        self.set_global_synced(atom, val);
+                    }
                 }
                 Op::TypeofGlobal => {
                     let atom = Atom(ins.get_u32());
-                    let v = self.get_global(atom).unwrap_or(Value::UNDEFINED);
+                    let v = if let Some(v) = self.get_global(atom) {
+                        v
+                    } else {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        try_or_throw!(self.get_global_obj_fallback(atom)).unwrap_or(Value::UNDEFINED)
+                    };
                     self.regs[base + ins.dst as usize] = self.js_typeof(v);
                 }
                 Op::GetUpvalue => {
@@ -5427,11 +6617,31 @@ impl Vm {
                 }
                 Op::ToNumber => {
                     let v = self.regs[base + ins.a as usize];
-                    if !v.is_number() {
-                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                    if ins.flags == 1 {
+                        // ToNumeric (postfix ++ / --): preserves BigInt!
+                        if v.is_number() || v.is_bigint() {
+                            self.regs[base + ins.dst as usize] = v;
+                        } else {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            let prim = if v.is_obj() {
+                                try_or_throw!(builtins::to_primitive(self, v, true))
+                            } else {
+                                v
+                            };
+                            if prim.is_bigint() {
+                                self.regs[base + ins.dst as usize] = prim;
+                            } else {
+                                let n = try_or_throw!(self.try_to_number(prim));
+                                self.regs[base + ins.dst as usize] = Value::from_number(n);
+                            }
+                        }
+                    } else {
+                        if !v.is_number() {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        }
+                        let n = try_or_throw!(self.try_to_number(v));
+                        self.regs[base + ins.dst as usize] = Value::from_number(n);
                     }
-                    let n = try_or_throw!(self.try_to_number(v));
-                    self.regs[base + ins.dst as usize] = Value::from_number(n);
                 }
                 Op::Not => {
                     let v = self.regs[base + ins.a as usize];
@@ -5454,12 +6664,24 @@ impl Vm {
                 Op::Eq => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = Value::from_bool(self.abstract_eq(a, b));
+                    let eq = if a.is_obj() ^ b.is_obj() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        try_or_throw!(self.try_abstract_eq(a, b))
+                    } else {
+                        self.abstract_eq(a, b)
+                    };
+                    self.regs[base + ins.dst as usize] = Value::from_bool(eq);
                 }
                 Op::Neq => {
                     let a = self.regs[base + ins.a as usize];
                     let b = self.regs[base + ins.b as usize];
-                    self.regs[base + ins.dst as usize] = Value::from_bool(!self.abstract_eq(a, b));
+                    let eq = if a.is_obj() ^ b.is_obj() {
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        try_or_throw!(self.try_abstract_eq(a, b))
+                    } else {
+                        self.abstract_eq(a, b)
+                    };
+                    self.regs[base + ins.dst as usize] = Value::from_bool(!eq);
                 }
                 Op::StrictEq => {
                     let a = self.regs[base + ins.a as usize];
@@ -5503,7 +6725,7 @@ impl Vm {
                     } else if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
                         crate::bigint::bigint_lt_ids(self, bid, aid)
                     } else {
-                        try_or_throw!(self.try_lt_values(b, a))
+                        try_or_throw!(self.try_gt_values(a, b))
                     };
                     self.regs[base + ins.dst as usize] = Value::from_bool(res);
                 }
@@ -5515,7 +6737,7 @@ impl Vm {
                     } else if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
                         crate::bigint::bigint_lte_ids(self, bid, aid)
                     } else {
-                        try_or_throw!(self.try_lte_values(b, a))
+                        try_or_throw!(self.try_gte_values(a, b))
                     };
                     self.regs[base + ins.dst as usize] = Value::from_bool(res);
                 }
@@ -5629,7 +6851,7 @@ impl Vm {
                     } else if let (Some(aid), Some(bid)) = (l.as_bigint_id(), r.as_bigint_id()) {
                         crate::bigint::bigint_lt_ids(self, bid, aid)
                     } else {
-                        try_or_throw!(self.try_lt_values(r, l))
+                        try_or_throw!(self.try_gt_values(l, r))
                     };
                     if !ok {
                         let target = ins.b as usize;
@@ -5645,7 +6867,7 @@ impl Vm {
                     } else if let (Some(aid), Some(bid)) = (l.as_bigint_id(), r.as_bigint_id()) {
                         crate::bigint::bigint_lte_ids(self, bid, aid)
                     } else {
-                        try_or_throw!(self.try_lte_values(r, l))
+                        try_or_throw!(self.try_gte_values(l, r))
                     };
                     if !ok {
                         let target = ins.b as usize;
@@ -5807,6 +7029,26 @@ impl Vm {
                     let val = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = obj.as_obj_id() {
+                        if ins.flags == 1 {
+                            self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                            if self.interner.resolve(atom).starts_with("__kodra_priv_")
+                                && (self.heap.get_own_prop(oid, atom).is_some()
+                                    || self.heap.accessors.contains_key(&(oid, atom)))
+                            {
+                                let err = self.throw_type_error(
+                                    "Cannot initialize private field twice on the same object",
+                                );
+                                try_or_throw!(Err(err));
+                            }
+                            let o_flags = self.heap.objects[oid as usize].flags;
+                            if (o_flags & FLAG_HAS_OWN_META) != 0
+                                && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
+                            {
+                                let name = self.interner.resolve(atom).to_owned();
+                                let err = self.throw_type_error(format!("Cannot redefine property: {name}"));
+                                try_or_throw!(Err(err));
+                            }
+                        }
                         if !self.heap.accessors.is_empty() {
                             self.heap.accessors.remove(&(oid, atom));
                         }
@@ -5832,6 +7074,13 @@ impl Vm {
                     let obj = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     let ok = try_or_throw!(self.exec_delete_prop(obj, atom));
+                    if !ok && self.program.chunks[chunk_idx].is_strict {
+                        let name = self.interner.resolve(atom).to_owned();
+                        let err = self.throw_type_error(format!(
+                            "Cannot delete property '{name}' of object"
+                        ));
+                        try_or_throw!(Err(err));
+                    }
                     self.regs[base + ins.dst as usize] = Value::from_bool(ok);
                 }
                 Op::GetElem => {
@@ -5892,6 +7141,10 @@ impl Vm {
                     let obj = self.regs[base + ins.a as usize];
                     let key = self.regs[base + ins.b as usize];
                     let ok = try_or_throw!(self.exec_delete_elem(obj, key));
+                    if !ok && self.program.chunks[chunk_idx].is_strict {
+                        let err = self.throw_type_error("Cannot delete property of object");
+                        try_or_throw!(Err(err));
+                    }
                     self.regs[base + ins.dst as usize] = Value::from_bool(ok);
                 }
                 Op::GetLength => {
@@ -5904,8 +7157,13 @@ impl Vm {
                             continue;
                         }
                     } else if let Some(sid) = obj.as_str_id() {
-                        self.regs[base + ins.dst as usize] =
-                            Value::from_int(self.heap.str_ref(sid).encode_utf16().count() as i32);
+                        let js = &mut self.heap.strings[sid as usize];
+                        let len = if js.is_ascii_cached() {
+                            js.len()
+                        } else {
+                            js.as_str().encode_utf16().count()
+                        };
+                        self.regs[base + ins.dst as usize] = Value::from_int(len as i32);
                         continue;
                     }
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
@@ -6062,7 +7320,18 @@ impl Vm {
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let callee = self.regs[base + ins.a as usize];
                     let args_val = self.regs[base + ins.b as usize];
-                    let res = self.exec_construct_spread(callee, args_val);
+                    let res = if ins.flags == 1 {
+                        let nt = if !self.pending_super_new_target.is_undefined() {
+                            let v = self.pending_super_new_target;
+                            self.pending_super_new_target = Value::UNDEFINED;
+                            v
+                        } else {
+                            self.current_new_target
+                        };
+                        self.exec_construct_spread_with_nt(callee, args_val, nt)
+                    } else {
+                        self.exec_construct_spread(callee, args_val)
+                    };
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Return => {
@@ -6082,6 +7351,7 @@ impl Vm {
                         err_reg: ins.dst,
                         catch_pc: ins.a,
                         finally_pc: ins.b,
+                        with_len: self.with_stack.len() as u32,
                     });
                 }
                 Op::PopHandler => {
@@ -6378,17 +7648,26 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = res;
                 }
                 Op::DefineMethod => {
+                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let target = self.regs[base + ins.dst as usize];
                     let func = self.regs[base + ins.a as usize];
                     let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = target.as_obj_id() {
-                        self.define_method_on_obj(oid, atom, None, func, ins.flags);
+                        try_or_throw!(self.define_method_on_obj(oid, atom, None, func, ins.flags));
                     }
                 }
                 Op::DynamicImport => {
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let spec = self.regs[base + ins.a as usize];
-                    let prom = try_or_throw!(crate::modules::dynamic_import(self, spec));
+                    let phase = ins.flags & 3;
+                    let opts = if (ins.flags & 4) != 0 {
+                        Some(self.regs[base + ins.b as usize])
+                    } else {
+                        None
+                    };
+                    let prom = try_or_throw!(crate::modules::dynamic_import_with_phase(
+                        self, spec, opts, phase
+                    ));
                     self.regs[base + ins.dst as usize] = prom;
                 }
                 Op::LoadImportMeta => {
@@ -6427,37 +7706,55 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn exec_in_op(&mut self, key_val: Value, obj_val: Value) -> Result<bool, Value> {
+    pub(crate) fn exec_in_op(&mut self, key_val: Value, obj_val: Value) -> Result<bool, Value> {
         let Some(oid) = obj_val.as_obj_id() else {
             return Err(self.throw_type_error("Cannot use 'in' operator on non-object"));
         };
-        if self.heap.objects[oid as usize].kind == ObjKind::Proxy {
-            return crate::proxy_reflect::proxy_has(self, oid, key_val);
-        }
-        if let Some(sym_id) = key_val.as_sym_id() {
-            let atom = self.symbol_key_atom(sym_id);
-            return Ok(self.heap.get_prop_chain(oid, atom).is_some()
-                || self.find_accessor(oid, atom).is_some());
-        }
-        let key_str = self.val_to_rust_string(key_val);
-        let mut hit = false;
-        if self.heap.objects[oid as usize].kind == ObjKind::TypedArray {
-            hit = crate::typed_array::has_typed_array_elem(self, oid, &key_str);
-        }
-        if !hit && self.heap.objects[oid as usize].kind == ObjKind::Array {
-            if key_str == "length" {
-                hit = true;
-            } else if let Some(idx) = parse_canonical_array_index(&key_str) {
-                let extra = self.heap.objects[oid as usize].extra as usize;
-                hit = (idx as usize) < self.heap.arrays[extra].len();
+        let atom = builtins::val_to_prop_key_atom(self, key_val)?;
+        let mut cur = oid;
+        let mut depth = 0;
+        while cur != INVALID_OBJ && depth < 64 {
+            let co = self.heap.objects[cur as usize];
+            if co.kind == ObjKind::Proxy {
+                let kv = builtins::atom_to_key_val(self, atom);
+                return crate::proxy_reflect::proxy_has(self, cur, kv);
             }
+            if co.kind == ObjKind::ModuleNamespace {
+                return Ok(crate::modules::module_ns_has(self, cur, atom));
+            }
+            if co.kind == ObjKind::TypedArray {
+                let ks = self.interner.resolve(atom).to_owned();
+                if crate::typed_array::has_typed_array_elem(self, cur, &ks) {
+                    return Ok(true);
+                }
+            }
+            if co.kind == ObjKind::Array && (co.flags & builtins::FLAG_IS_ITERATOR) == 0 {
+                if atom == atoms::LENGTH {
+                    return Ok(true);
+                }
+                let ks = self.interner.resolve(atom);
+                if let Some(idx) = parse_canonical_array_index(ks) {
+                    let arr = &self.heap.arrays[co.extra as usize];
+                    if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
+                        return Ok(true);
+                    }
+                }
+            }
+            if matches!(co.kind, ObjKind::Closure | ObjKind::BoundFn)
+                && (atom == atoms::LENGTH || atom == atoms::NAME)
+                && !builtins::is_virtual_prop_deleted(self, cur, atom)
+            {
+                return Ok(true);
+            }
+            if self.heap.get_own_prop(cur, atom).is_some()
+                || self.heap.accessors.contains_key(&(cur, atom))
+            {
+                return Ok(true);
+            }
+            cur = self.heap.get_proto(cur);
+            depth += 1;
         }
-        if !hit {
-            let atom = self.interner.intern(&key_str);
-            hit = self.heap.get_prop_chain(oid, atom).is_some()
-                || self.find_accessor(oid, atom).is_some();
-        }
-        Ok(hit)
+        Ok(false)
     }
 
     #[cold]
@@ -6466,10 +7763,29 @@ impl Vm {
         if let (Some(doid), Some(soid)) = (dst_val.as_obj_id(), src_val.as_obj_id()) {
             let src_kind = self.heap.objects[soid as usize].kind;
             let src_extra = self.heap.objects[soid as usize].extra;
+            if src_kind == ObjKind::Proxy {
+                let own = crate::proxy_reflect::proxy_own_keys(self, soid)?;
+                let enum_atom = self.interner.intern("enumerable");
+                for kv in own {
+                    let desc = crate::proxy_reflect::proxy_get_own_prop_desc(self, soid, kv)?;
+                    let Some(desc_oid) = desc.as_obj_id() else { continue };
+                    let is_enum = builtins::get_prop_atom_checked(self, desc_oid, enum_atom)
+                        .map(|v| self.is_truthy(v))?;
+                    if is_enum {
+                        let v = crate::proxy_reflect::proxy_get_normalized(self, soid, kv, src_val)?;
+                        let atom = builtins::val_to_prop_key_atom(self, kv)?;
+                        self.heap.set_own_prop(doid, atom, v);
+                    }
+                }
+                return Ok(());
+            }
             if src_kind == ObjKind::Array {
                 let elems = self.heap.arrays[src_extra as usize].clone();
                 let mut buf = [0u8; 16];
                 for (i, v) in elems.into_iter().enumerate() {
+                    if v == Value::EMPTY {
+                        continue;
+                    }
                     let atom = self.interner.intern(format_u32_stack(i as u32, &mut buf));
                     self.heap.set_own_prop(doid, atom, v);
                 }
@@ -6527,6 +7843,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn exec_delete_prop(&mut self, obj: Value, atom: Atom) -> Result<bool, Value> {
+        if obj.is_nullish() {
+            return Err(self.throw_type_error("Cannot convert undefined or null to object"));
+        }
         let Some(oid) = obj.as_obj_id() else {
             return Ok(true);
         };
@@ -6537,10 +7856,22 @@ impl Vm {
         if o_kind == ObjKind::Proxy {
             let kv = self.atom_to_str_val(atom);
             crate::proxy_reflect::proxy_delete(self, oid, kv)
+        } else if o_kind == ObjKind::ModuleNamespace {
+            Ok(!crate::modules::module_ns_has(self, oid, atom))
         } else if atom == atoms::LENGTH && o_kind == ObjKind::Array {
             Ok(false)
+        } else if atom == atoms::PROTOTYPE
+            && o_kind == ObjKind::Closure
+            && self.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
+            && !matches!(builtins::get_prop_attrs(self, oid, atoms::PROTOTYPE), Some((_, _, true)))
+        {
+            Ok(false)
         } else if (o_flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
-            Ok(self.heap.get_own_prop(oid, atom).is_none()
+            let has_virtual = (atom == atoms::LENGTH || atom == atoms::NAME)
+                && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn)
+                && !builtins::is_virtual_prop_deleted(self, oid, atom);
+            Ok(!has_virtual
+                && self.heap.get_own_prop(oid, atom).is_none()
                 && !self.heap.accessors.contains_key(&(oid, atom)))
         } else if (o_flags & FLAG_HAS_OWN_META) != 0
             && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
@@ -6549,13 +7880,27 @@ impl Vm {
         } else {
             self.note_proto_mutation(oid);
             self.heap.accessors.remove(&(oid, atom));
-            Ok(self.heap.delete_own_prop(oid, atom))
+            let _ = self.heap.delete_own_prop(oid, atom);
+            if oid == self.global_obj {
+                self.clear_global_slot(atom);
+            }
+            if (atom == atoms::LENGTH || atom == atoms::NAME)
+                && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn | ObjKind::NativeFn)
+            {
+                builtins::mark_virtual_prop_deleted(self, oid, atom);
+            } else {
+                builtins::clear_prop_attrs(self, oid, atom);
+            }
+            Ok(true)
         }
     }
 
     #[cold]
     #[inline(never)]
     fn exec_delete_elem(&mut self, obj: Value, key: Value) -> Result<bool, Value> {
+        if obj.is_nullish() {
+            return Err(self.throw_type_error("Cannot convert undefined or null to object"));
+        }
         let Some(oid) = obj.as_obj_id() else {
             return Ok(true);
         };
@@ -6565,6 +7910,15 @@ impl Vm {
         };
         if o_kind == ObjKind::Proxy {
             return crate::proxy_reflect::proxy_delete(self, oid, key);
+        }
+        if o_kind == ObjKind::ModuleNamespace {
+            if let Some(sym_id) = key.as_sym_id() {
+                let atom = self.symbol_key_atom(sym_id);
+                return Ok(!crate::modules::module_ns_has(self, oid, atom));
+            }
+            let ks = self.val_to_rust_string(key);
+            let atom = self.interner.intern(&ks);
+            return Ok(!crate::modules::module_ns_has(self, oid, atom));
         }
         let sealed = (o_flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
         let has_meta = (o_flags & FLAG_HAS_OWN_META) != 0;
@@ -6584,7 +7938,30 @@ impl Vm {
             }
         } else {
             let k = self.val_to_rust_string(key);
+            if o_kind == ObjKind::TypedArray {
+                // ECMA-262 §10.4.5.4 TypedArray.[[Delete]](P): valid integer index returns false; invalid numeric index returns true.
+                if crate::typed_array::has_typed_array_elem(self, oid, &k) {
+                    return Ok(false);
+                }
+                if k == "-0"
+                    || k == "NaN"
+                    || k == "Infinity"
+                    || k == "-Infinity"
+                    || k.parse::<f64>().is_ok_and(|n| {
+                        let s = self.val_to_rust_string(Value::from_f64(n));
+                        s == k
+                    })
+                {
+                    return Ok(true);
+                }
+            }
             if o_kind == ObjKind::Array && k == "length" {
+                Ok(false)
+            } else if o_kind == ObjKind::Closure
+                && k == "prototype"
+                && self.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
+                && !matches!(builtins::get_prop_attrs(self, oid, atoms::PROTOTYPE), Some((_, _, true)))
+            {
                 Ok(false)
             } else if o_kind == ObjKind::Array
                 && parse_canonical_array_index(&k)
@@ -6594,17 +7971,25 @@ impl Vm {
                     && self.interner.lookup(&k).is_some_and(|a| {
                         matches!(builtins::get_prop_attrs(self, oid, a), Some((_, _, false)))
                     });
-                if sealed || non_cfg {
+                let idx = parse_canonical_array_index(&k).unwrap() as usize;
+                let has_el = self.heap.arrays[o_extra as usize][idx] != Value::EMPTY;
+                if (sealed && has_el) || non_cfg {
                     Ok(false)
                 } else {
-                    let idx = parse_canonical_array_index(&k).unwrap() as usize;
-                    self.heap.arrays[o_extra as usize][idx] = Value::UNDEFINED;
+                    self.heap.arrays[o_extra as usize][idx] = Value::EMPTY;
+                    if let Some(a) = self.interner.lookup(&k) {
+                        self.heap.accessors.remove(&(oid, a));
+                    }
                     Ok(true)
                 }
             } else {
                 let atom = self.interner.intern(&k);
                 if sealed {
-                    Ok(self.heap.get_own_prop(oid, atom).is_none()
+                    let has_virtual = (atom == atoms::LENGTH || atom == atoms::NAME)
+                        && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn)
+                        && !builtins::is_virtual_prop_deleted(self, oid, atom);
+                    Ok(!has_virtual
+                        && self.heap.get_own_prop(oid, atom).is_none()
                         && !self.heap.accessors.contains_key(&(oid, atom)))
                 } else if has_meta
                     && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
@@ -6613,7 +7998,16 @@ impl Vm {
                 } else {
                     self.note_proto_mutation(oid);
                     self.heap.accessors.remove(&(oid, atom));
-                    Ok(self.heap.delete_own_prop(oid, atom))
+                    let _ = self.heap.delete_own_prop(oid, atom);
+                    if oid == self.global_obj {
+                        self.clear_global_slot(atom);
+                    }
+                    if (atom == atoms::LENGTH || atom == atoms::NAME)
+                        && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn | ObjKind::NativeFn)
+                    {
+                        builtins::mark_virtual_prop_deleted(self, oid, atom);
+                    }
+                    Ok(true)
                 }
             }
         }
@@ -6622,10 +8016,7 @@ impl Vm {
     #[inline(never)]
     fn exec_get_length_slow(&mut self, obj: Value) -> Result<Value, Value> {
         if let Some(oid) = obj.as_obj_id() {
-            let (o_kind, o_extra) = {
-                let o = &self.heap.objects[oid as usize];
-                (o.kind, o.extra)
-            };
+            let o_kind = self.heap.objects[oid as usize].kind;
             if o_kind == ObjKind::Proxy {
                 let kv = self.atom_to_str_val(atoms::LENGTH);
                 crate::proxy_reflect::proxy_get_normalized(self, oid, kv, obj)
@@ -6633,6 +8024,12 @@ impl Vm {
                 Ok(Value::from_number(
                     crate::typed_array::typed_array_length(self, oid) as f64,
                 ))
+            } else if matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn)
+                && self.heap.get_own_prop(oid, atoms::LENGTH).is_none()
+                && !self.heap.accessors.contains_key(&(oid, atoms::LENGTH))
+                && !builtins::is_virtual_prop_deleted(self, oid, atoms::LENGTH)
+            {
+                Ok(Value::from_int(builtins::fn_length_of_obj(self, oid)))
             } else if let Some(acc) = self.find_accessor(oid, atoms::LENGTH) {
                 if let Some(getter) = acc.getter {
                     self.call_value(getter, obj, &[])
@@ -6641,9 +8038,6 @@ impl Vm {
                 }
             } else if let Some((v, _, _)) = self.heap.get_prop_chain(oid, atoms::LENGTH) {
                 Ok(v)
-            } else if o_kind == ObjKind::Closure {
-                let cidx = self.heap.closures[o_extra as usize].chunk_idx as usize;
-                Ok(Value::from_int(self.program.chunks[cidx].fn_length as i32))
             } else {
                 Ok(Value::UNDEFINED)
             }
@@ -6751,10 +8145,21 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn exec_construct_spread(&mut self, callee: Value, args_val: Value) -> Result<Value, Value> {
+        self.exec_construct_spread_with_nt(callee, args_val, callee)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_construct_spread_with_nt(
+        &mut self,
+        callee: Value,
+        args_val: Value,
+        new_target: Value,
+    ) -> Result<Value, Value> {
         let args = self.collect_strict_iterable(args_val)?;
         let root_mark = self.temp_roots.len();
         self.temp_roots.extend_from_slice(&args);
-        let res = self.construct_value(callee, &args);
+        let res = self.construct_value_with_new_target(callee, &args, new_target);
         self.temp_roots.truncate(root_mark);
         res
     }
@@ -6794,6 +8199,9 @@ impl Vm {
             } else if o_kind == ObjKind::Array {
                 let len = self.heap.arrays[o_extra as usize].len();
                 for i in 0..len {
+                    if self.heap.arrays[o_extra as usize][i] == Value::EMPTY {
+                        continue;
+                    }
                     let s = self.heap.alloc_string(i.to_string());
                     keys.push(Value::from_str_id(s));
                 }
@@ -7127,12 +8535,14 @@ impl Vm {
         super_val: Option<Value>,
     ) -> Result<Value, Value> {
         let ctor_oid = ctor_val.as_obj_id().unwrap();
+        let ctor_cid_home = self.heap.objects[ctor_oid as usize].extra as usize;
         if let Some(ctor_proto) = self
             .heap
             .get_own_prop(ctor_oid, atoms::PROTOTYPE)
             .and_then(Value::as_obj_id)
         {
             builtins::set_prop_attrs(self, ctor_proto, atoms::CONSTRUCTOR, true, false, true);
+            self.heap.closures[ctor_cid_home].home_proto = ctor_proto;
         }
         builtins::set_prop_attrs(self, ctor_oid, atoms::PROTOTYPE, false, false, false);
         let ctor_cid = self.heap.objects[ctor_oid as usize].extra as usize;
@@ -7155,29 +8565,24 @@ impl Vm {
                     self.heap.set_proto(ctor_proto, INVALID_OBJ);
                 }
             } else if let Some(super_oid) = super_val.as_obj_id() {
-                let super_kind = self.heap.objects[super_oid as usize].kind;
-                if !matches!(
-                    super_kind,
-                    ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
-                ) {
+                if !self.is_constructor(super_val) {
                     return Err(
                         self.throw_type_error("Class extends value is not a constructor or null")
                     );
                 }
-                let ctor_cid = self.heap.objects[ctor_oid as usize].extra as usize;
-                self.heap.closures[ctor_cid].home_proto = super_oid;
-                if let Some(super_proto) = self
+                let super_proto_val = self.get_prop_atom_plain(super_oid, atoms::PROTOTYPE)?;
+                if !super_proto_val.is_obj() && !super_proto_val.is_null() {
+                    return Err(self.throw_type_error(
+                        "Class extends value does not have valid prototype property",
+                    ));
+                }
+                if let Some(ctor_proto) = self
                     .heap
-                    .get_own_prop(super_oid, atoms::PROTOTYPE)
+                    .get_own_prop(ctor_oid, atoms::PROTOTYPE)
                     .and_then(Value::as_obj_id)
                 {
-                    if let Some(ctor_proto) = self
-                        .heap
-                        .get_own_prop(ctor_oid, atoms::PROTOTYPE)
-                        .and_then(Value::as_obj_id)
-                    {
-                        self.heap.set_proto(ctor_proto, super_proto);
-                    }
+                    let sp = super_proto_val.as_obj_id().unwrap_or(INVALID_OBJ);
+                    self.heap.set_proto(ctor_proto, sp);
                 }
                 self.heap.set_proto(ctor_oid, super_oid);
             } else {
@@ -7207,6 +8612,9 @@ impl Vm {
                 return None;
             }
             self.handlers.pop();
+            if self.with_stack.len() > h.with_len as usize {
+                self.with_stack.truncate(h.with_len as usize);
+            }
             if h.catch_pc != 0xFFFF {
                 self.regs[h.base + h.err_reg as usize] = err_val;
                 if h.finally_pc != 0xFFFF {
@@ -7216,6 +8624,7 @@ impl Vm {
                         err_reg: h.err_reg,
                         catch_pc: 0xFFFF,
                         finally_pc: h.finally_pc,
+                        with_len: h.with_len,
                     });
                 }
                 return Some(h.catch_pc as usize);
@@ -7245,6 +8654,9 @@ impl Vm {
                 return None;
             }
             self.handlers.pop();
+            if self.with_stack.len() > h.with_len as usize {
+                self.with_stack.truncate(h.with_len as usize);
+            }
             if h.finally_pc != 0xFFFF {
                 self.pending_finally_ret = Some(ret_val);
                 return Some(h.finally_pc as usize);
@@ -7287,7 +8699,11 @@ impl Vm {
             self.heap
                 .set_own_prop(obj_id, atoms::PROTOTYPE, Value::from_obj_id(proto));
             builtins::set_prop_attrs(self, obj_id, atoms::PROTOTYPE, true, false, false);
-        } else if !is_arrow && !is_async && !is_method {
+        } else if is_async {
+            if self.heap.async_fn_proto != INVALID_OBJ {
+                self.heap.set_proto(obj_id, self.heap.async_fn_proto);
+            }
+        } else if !is_arrow && !is_method {
             let proto = self.heap.alloc_plain_obj();
             self.heap.mark_as_proto(proto);
             self.heap
@@ -7302,7 +8718,7 @@ impl Vm {
         }
     }
 
-    fn await_value(&mut self, val: Value) -> Result<Value, Value> {
+    pub(crate) fn await_value(&mut self, val: Value) -> Result<Value, Value> {
         if !self.microtasks.is_empty() {
             self.drain_microtasks();
         }
@@ -7590,7 +9006,7 @@ impl Vm {
         self.get_prim_prop(obj_val, atom)
     }
 
-    fn get_method_val(&mut self, obj_val: Value, atom: Atom) -> Result<Option<Value>, Value> {
+    pub(crate) fn get_method_val(&mut self, obj_val: Value, atom: Atom) -> Result<Option<Value>, Value> {
         let func = self.get_prop_atom_val(obj_val, atom)?;
         if func.is_nullish() {
             return Ok(None);
@@ -7930,6 +9346,7 @@ impl Vm {
         let eligible = ch.is_generator
             && !ch.is_async
             && !ch.uses_arguments
+            && !ch.skip_jit
             && ch.upvalues.is_empty()
             && ch.code.iter().all(|ins| {
                 matches!(
@@ -8110,8 +9527,7 @@ impl Vm {
                     let atom = Atom(ins.get_u32());
                     if let Some(v) = self.get_global(atom) {
                         cg_set!(ins.dst, v);
-                    } else if let Some((v, _, _)) = self.heap.get_prop_chain(self.global_obj, atom)
-                    {
+                    } else if let Some(v) = self.get_global_obj_fallback(atom)? {
                         cg_set!(ins.dst, v);
                     } else {
                         return Err(self.exec_get_global_missing(atom));
@@ -8120,7 +9536,7 @@ impl Vm {
                 Op::SetGlobal | Op::DefineGlobal => {
                     let atom = Atom(ins.get_u32());
                     let val = cg_get!(ins.dst);
-                    self.set_global(atom, val);
+                    self.set_global_synced(atom, val);
                 }
                 Op::TypeofGlobal => {
                     let atom = Atom(ins.get_u32());
@@ -8297,8 +9713,24 @@ impl Vm {
                 }
                 Op::ToNumber => {
                     let v = cg_get!(ins.a);
-                    let n = self.try_to_number(v)?;
-                    cg_set!(ins.dst, Value::from_number(n));
+                    if ins.flags == 1 && (v.is_number() || v.is_bigint()) {
+                        cg_set!(ins.dst, v);
+                    } else if ins.flags == 1 {
+                        let prim = if v.is_obj() {
+                            builtins::to_primitive(self, v, true)?
+                        } else {
+                            v
+                        };
+                        if prim.is_bigint() {
+                            cg_set!(ins.dst, prim);
+                        } else {
+                            let n = self.try_to_number(prim)?;
+                            cg_set!(ins.dst, Value::from_number(n));
+                        }
+                    } else {
+                        let n = self.try_to_number(v)?;
+                        cg_set!(ins.dst, Value::from_number(n));
+                    }
                 }
                 Op::Not => {
                     let v = cg_get!(ins.a);
@@ -8321,12 +9753,22 @@ impl Vm {
                 Op::Eq => {
                     let a = cg_get!(ins.a);
                     let b = cg_get!(ins.b);
-                    cg_set!(ins.dst, Value::from_bool(self.abstract_eq(a, b)));
+                    let eq = if a.is_obj() ^ b.is_obj() {
+                        self.try_abstract_eq(a, b)?
+                    } else {
+                        self.abstract_eq(a, b)
+                    };
+                    cg_set!(ins.dst, Value::from_bool(eq));
                 }
                 Op::Neq => {
                     let a = cg_get!(ins.a);
                     let b = cg_get!(ins.b);
-                    cg_set!(ins.dst, Value::from_bool(!self.abstract_eq(a, b)));
+                    let eq = if a.is_obj() ^ b.is_obj() {
+                        self.try_abstract_eq(a, b)?
+                    } else {
+                        self.abstract_eq(a, b)
+                    };
+                    cg_set!(ins.dst, Value::from_bool(!eq));
                 }
                 Op::StrictEq => {
                     let a = cg_get!(ins.a);
@@ -10078,6 +11520,7 @@ impl Vm {
         let handler_mark = self.handlers.len();
         if has_handlers {
             let depth = self.call_depth;
+            let with_len = self.with_stack.len() as u32;
             let g = &mut self.heap.generators[gid];
             for &(err_reg, catch_pc, finally_pc) in &g.saved_handlers {
                 self.handlers.push(ExceptionHandler {
@@ -10086,6 +11529,7 @@ impl Vm {
                     err_reg,
                     catch_pc,
                     finally_pc,
+                    with_len,
                 });
             }
             g.saved_handlers.clear();
@@ -10291,6 +11735,99 @@ impl Vm {
         builtins::set_prop_attrs(self, fn_oid, atoms::NAME, false, false, true);
     }
 
+    fn to_property_key_val(&mut self, v: Value) -> Result<Value, Value> {
+        if v.is_int() || v.is_str() || v.is_sym() {
+            return Ok(v);
+        }
+        let mut prim = v;
+        if prim.is_obj() {
+            if let Some(tp_id) = self.well_known_symbol_id("toPrimitive") {
+                let tp_atom = self.symbol_key_atom(tp_id);
+                if let Some(tp_fn) = self.get_method_val(prim, tp_atom)? {
+                    let hint = Value::from_str_id(self.heap.alloc_str("string"));
+                    let res = self.call_value(tp_fn, prim, &[hint])?;
+                    if res.is_obj() {
+                        return Err(self.throw_type_error("Cannot convert object to primitive value"));
+                    }
+                    prim = res;
+                }
+            }
+            if prim.is_obj() {
+                if let Some(ts_fn) = self.get_method_val(prim, atoms::TO_STRING)? {
+                    let res = self.call_value(ts_fn, prim, &[])?;
+                    if !res.is_obj() {
+                        prim = res;
+                    }
+                }
+            }
+            if prim.is_obj() {
+                if let Some(vo_fn) = self.get_method_val(prim, atoms::VALUE_OF)? {
+                    let res = self.call_value(vo_fn, prim, &[])?;
+                    if !res.is_obj() {
+                        prim = res;
+                    }
+                }
+            }
+            if prim.is_obj() {
+                return Err(self.throw_type_error("Cannot convert object to primitive value"));
+            }
+        }
+        if prim.is_sym() {
+            return Ok(prim);
+        }
+        let s = self.val_to_rust_string(prim);
+        let sid = self.heap.alloc_string(s);
+        Ok(Value::from_str_id(sid))
+    }
+
+    fn get_prop_with_receiver(
+        &mut self,
+        lookup_val: Value,
+        receiver: Value,
+        atom: Atom,
+    ) -> Result<Value, Value> {
+        if lookup_val.is_nullish() {
+            let prop_name = self.interner.resolve(atom).to_owned();
+            return Err(self.throw_type_error(format!(
+                "Cannot read properties of {} (reading '{prop_name}')",
+                if lookup_val.is_null() { "null" } else { "undefined" }
+            )));
+        }
+        let Some(start_oid) = lookup_val.as_obj_id() else {
+            return self.get_prop_atom_val(lookup_val, atom);
+        };
+        let mut cur = start_oid;
+        let mut depth = 0usize;
+        while cur != INVALID_OBJ && depth < 64 {
+            let obj = self.heap.objects[cur as usize];
+            if obj.kind == ObjKind::Proxy {
+                let kv = self.atom_to_str_val(atom);
+                return crate::proxy_reflect::proxy_get_normalized(self, cur, kv, receiver);
+            }
+            if let Some(acc) = self.heap.accessors.get(&(cur, atom)).cloned() {
+                if let Some(getter) = acc.getter {
+                    return self.call_value(getter, receiver, &[]);
+                }
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some(v) = self.heap.get_own_prop(cur, atom) {
+                return Ok(v);
+            }
+            if obj.kind == ObjKind::Array {
+                let s = self.interner.resolve(atom);
+                if let Ok(idx) = s.parse::<usize>() {
+                    let arr = &self.heap.arrays[obj.extra as usize];
+                    if idx < arr.len() && arr[idx] != Value::EMPTY {
+                        return Ok(arr[idx]);
+                    }
+                }
+            }
+            cur = self.heap.get_proto(cur);
+            depth += 1;
+        }
+        Ok(Value::UNDEFINED)
+    }
+
     fn define_method_on_obj(
         &mut self,
         oid: u32,
@@ -10298,10 +11835,26 @@ impl Vm {
         sym_display: Option<&str>,
         func: Value,
         flags: u8,
-    ) {
+    ) -> Result<(), Value> {
         let kind = flags & 3;
         let non_enum = (flags & 4) != 0;
+        let o_flags = self.heap.objects[oid as usize].flags;
+        let o_kind = self.heap.objects[oid as usize].kind;
+        if atom == atoms::PROTOTYPE
+            && o_kind == ObjKind::Closure
+            && self.heap.get_own_prop(oid, atoms::PROTOTYPE).is_some()
+            && !matches!(builtins::get_prop_attrs(self, oid, atoms::PROTOTYPE), Some((_, _, true)))
+        {
+            return Err(self.throw_type_error("Cannot redefine property: prototype"));
+        }
+        if (o_flags & FLAG_HAS_OWN_META) != 0
+            && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
+        {
+            let name = self.interner.resolve(atom).to_owned();
+            return Err(self.throw_type_error(format!("Cannot redefine property: {name}")));
+        }
         self.note_proto_mutation(oid);
+        let is_priv = self.interner.resolve(atom).starts_with("__kodra_priv_");
         if let Some(fn_oid) = func.as_obj_id() {
             let fn_obj = self.heap.objects[fn_oid as usize];
             if fn_obj.kind == ObjKind::Closure {
@@ -10330,7 +11883,9 @@ impl Vm {
                     self.heap.accessors.remove(&(oid, atom));
                 }
                 self.heap.set_own_prop(oid, atom, func);
-                if non_enum {
+                if is_priv {
+                    builtins::set_prop_attrs(self, oid, atom, false, false, true);
+                } else if non_enum {
                     builtins::set_prop_attrs(self, oid, atom, true, false, true);
                 } else if has_meta {
                     builtins::set_prop_attrs(self, oid, atom, true, true, true);
@@ -10347,6 +11902,9 @@ impl Vm {
                         setter: None,
                     });
                 acc.getter = Some(func);
+                if oid == self.heap.array_proto || oid == self.heap.object_proto {
+                    self.array_or_obj_proto_has_accessor = true;
+                }
                 builtins::set_prop_attrs(self, oid, atom, false, !non_enum, true);
             }
             2 => {
@@ -10360,10 +11918,14 @@ impl Vm {
                         setter: None,
                     });
                 acc.setter = Some(func);
+                if oid == self.heap.array_proto || oid == self.heap.object_proto {
+                    self.array_or_obj_proto_has_accessor = true;
+                }
                 builtins::set_prop_attrs(self, oid, atom, false, !non_enum, true);
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn to_prop_key_for_method(&mut self, key: Value) -> Result<(Atom, Option<String>), Value> {
@@ -10429,7 +11991,7 @@ impl Vm {
             return Err(self.throw_type_error("Cannot define property on non-object"));
         };
         let (atom, sym_display) = self.to_prop_key_for_method(key_val)?;
-        self.define_method_on_obj(oid, atom, sym_display.as_deref(), val, flags);
+        self.define_method_on_obj(oid, atom, sym_display.as_deref(), val, flags)?;
         Ok(())
     }
 
@@ -10440,7 +12002,14 @@ impl Vm {
         // ES6 §12.10.4 InstanceofOperator: check `[Symbol.hasInstance]` first!
         if let Some(sym_id) = self.well_known_symbol_id("hasInstance") {
             let sym_atom = self.symbol_key_atom(sym_id);
-            let has_inst = if let Some(acc) = self.find_accessor(roid, sym_atom) {
+            let has_inst = if self.heap.objects[roid as usize].kind == ObjKind::Proxy {
+                crate::proxy_reflect::proxy_get_normalized(
+                    self,
+                    roid,
+                    Value::from_sym_id(sym_id),
+                    rhs,
+                )?
+            } else if let Some(acc) = self.find_accessor(roid, sym_atom) {
                 if let Some(getter) = acc.getter {
                     self.call_value(getter, rhs, &[])?
                 } else {
@@ -10495,13 +12064,21 @@ impl Vm {
         let Some(target_proto) = proto_val.as_obj_id() else {
             return Err(self.throw_type_error("Function has non-object prototype in instanceof check"));
         };
-        let mut cur = self.heap.get_proto(loid);
+        let mut cur = if self.heap.objects[loid as usize].kind == ObjKind::Proxy {
+            crate::proxy_reflect::proxy_get_proto(self, loid)?.as_obj_id().unwrap_or(INVALID_OBJ)
+        } else {
+            self.heap.get_proto(loid)
+        };
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
             if cur == target_proto {
                 return Ok(true);
             }
-            cur = self.heap.get_proto(cur);
+            cur = if self.heap.objects[cur as usize].kind == ObjKind::Proxy {
+                crate::proxy_reflect::proxy_get_proto(self, cur)?.as_obj_id().unwrap_or(INVALID_OBJ)
+            } else {
+                self.heap.get_proto(cur)
+            };
             depth += 1;
         }
         Ok(false)
@@ -10916,7 +12493,9 @@ impl Vm {
                         {
                             return Err(self.throw_range_error("Invalid array length"));
                         }
-                        return Ok(self.heap.arrays[o.extra as usize].clone());
+                        if !self.heap.arrays[o.extra as usize].contains(&Value::EMPTY) {
+                            return Ok(self.heap.arrays[o.extra as usize].clone());
+                        }
                     }
                     ObjKind::Set
                         if proto == self.heap.set_proto
@@ -11016,7 +12595,9 @@ impl Vm {
                         {
                             return Err(self.throw_range_error("Invalid array length"));
                         }
-                        return Ok(self.heap.arrays[o.extra as usize].clone());
+                        if !self.heap.arrays[o.extra as usize].contains(&Value::EMPTY) {
+                            return Ok(self.heap.arrays[o.extra as usize].clone());
+                        }
                     }
                     ObjKind::Set
                         if proto == self.heap.set_proto
@@ -11136,7 +12717,24 @@ impl Vm {
                 if idx < dense_len {
                     let v = self.heap.arrays[aid as usize][idx];
                     self.heap.iters[iter_id].index = idx + 1;
-                    (v, false)
+                    if v != Value::EMPTY {
+                        (v, false)
+                    } else {
+                        // Hole in dense backing: check Array.prototype before returning undefined!
+                        let mut found = Value::UNDEFINED;
+                        if self.heap.array_proto != INVALID_OBJ {
+                            let mut buf = [0u8; 16];
+                            let s = format_u32_stack(idx as u32, &mut buf);
+                            if let Some(atom) = self.interner.lookup(s) {
+                                if let Some((pv, _, _)) =
+                                    self.heap.get_prop_chain(self.heap.array_proto, atom)
+                                {
+                                    found = pv;
+                                }
+                            }
+                        }
+                        (found, false)
+                    }
                 } else if !self.heap.array_sparse_lengths.is_empty() {
                     if let Some(&(sparse_len, arr_oid)) = self.heap.array_sparse_lengths.get(&aid) {
                         if idx < sparse_len as usize {
@@ -11324,6 +12922,119 @@ impl Vm {
             }
             self.active_microtask_promises.pop();
         }
+        self.drain_finalization_registries();
+    }
+
+    /// Invoke any queued `FinalizationRegistry` cleanup callbacks discovered during GC sweep.
+    pub fn drain_finalization_registries(&mut self) {
+        while !self.heap.pending_finalizers.is_empty() {
+            if self.is_sandbox_terminated() {
+                self.heap.pending_finalizers.clear();
+                break;
+            }
+            let batch = std::mem::take(&mut self.heap.pending_finalizers);
+            for (cb, held) in batch {
+                let root_mark = self.temp_roots.len();
+                self.temp_roots.push(cb);
+                self.temp_roots.push(held);
+                let _ = self.call_value(cb, Value::UNDEFINED, &[held]);
+                self.temp_roots.truncate(root_mark);
+                if self.is_sandbox_terminated() {
+                    break;
+                }
+            }
+            // Drain any microtasks scheduled by finalization callbacks
+            if !self.microtasks.is_empty() && !self.is_sandbox_terminated() {
+                self.drain_microtasks();
+            }
+        }
+    }
+
+    fn add_disposable_resource(
+        &mut self,
+        list_v: Value,
+        val: Value,
+        is_await: bool,
+    ) -> Result<(), Value> {
+        let Some(loid) = list_v.as_obj_id() else {
+            return Ok(());
+        };
+        let aid = self.heap.objects[loid as usize].extra as usize;
+        if val.is_nullish() {
+            if is_await {
+                self.heap.arrays[aid].push(Value::UNDEFINED);
+                self.heap.arrays[aid].push(Value::UNDEFINED);
+                self.heap.arrays[aid].push(Value::TRUE);
+                self.heap.sync_array_header(aid);
+            }
+            return Ok(());
+        }
+        if !val.is_obj() {
+            return Err(self.throw_type_error(
+                "Disposable resource must be an object, null, or undefined",
+            ));
+        }
+        let (method, entry_is_async) = if is_await {
+            let k_async = builtins::sym_key_atom(self, builtins::SYM_ASYNC_DISPOSE);
+            if let Some(m) = self.get_method_val(val, k_async)? {
+                (m, true)
+            } else {
+                let k_sync = builtins::sym_key_atom(self, builtins::SYM_DISPOSE);
+                let Some(m) = self.get_method_val(val, k_sync)? else {
+                    return Err(self.throw_type_error(
+                        "Object is not async disposable (missing [Symbol.asyncDispose] and [Symbol.dispose])",
+                    ));
+                };
+                (m, false)
+            }
+        } else {
+            let k_sync = builtins::sym_key_atom(self, builtins::SYM_DISPOSE);
+            let Some(m) = self.get_method_val(val, k_sync)? else {
+                return Err(self.throw_type_error(
+                    "Object is not disposable (missing [Symbol.dispose])",
+                ));
+            };
+            (m, false)
+        };
+        self.heap.arrays[aid].push(val);
+        self.heap.arrays[aid].push(method);
+        self.heap.arrays[aid].push(Value::from_bool(entry_is_async));
+        self.heap.sync_array_header(aid);
+        Ok(())
+    }
+
+    fn dispose_sync_list(
+        &mut self,
+        list_v: Value,
+        mut cur_err: Option<Value>,
+    ) -> Result<(), Value> {
+        let Some(loid) = list_v.as_obj_id() else {
+            if let Some(e) = cur_err {
+                return Err(e);
+            }
+            return Ok(());
+        };
+        let aid = self.heap.objects[loid as usize].extra as usize;
+        let items = std::mem::take(&mut self.heap.arrays[aid]);
+        self.heap.sync_array_header(aid);
+        let mut i = items.len();
+        while i >= 3 {
+            i -= 3;
+            let val = items[i];
+            let method = items[i + 1];
+            if !method.is_undefined() {
+                if let Err(new_err) = self.call_value(method, val, &[]) {
+                    cur_err = Some(match cur_err {
+                        Some(prev) => builtins::create_suppressed_error(self, new_err, prev),
+                        None => new_err,
+                    });
+                }
+            }
+        }
+        if let Some(e) = cur_err {
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -11517,8 +13228,16 @@ pub mod jit_helpers {
         if let Some(v) = vm.get_global(atom) {
             return v.bits();
         }
-        if let Some((v, _, _)) = vm.heap.get_prop_chain(vm.global_obj, atom) {
-            return v.bits();
+        match vm.get_global_obj_fallback(atom) {
+            Ok(Some(v)) => {
+                vm.sync_jit_ptrs();
+                return v.bits();
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                return fail(vm, e);
+            }
+            Ok(None) => {}
         }
         let name = vm.interner.resolve(atom).to_owned();
         let (hint, rep) = match vm.suggest_reference_error(&name) {
@@ -11539,7 +13258,7 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_set_global(vm: *mut Vm, atom: u32, val: u64) {
         let vm = unsafe { &mut *vm };
-        vm.set_global(Atom(atom), Value::from_bits(val));
+        vm.set_global_synced(Atom(atom), Value::from_bits(val));
     }
 
     pub extern "C" fn jit_get_prop(vm: *mut Vm, obj: u64, chunk_idx: u32, ic_idx: u32) -> u64 {
@@ -11581,7 +13300,10 @@ pub mod jit_helpers {
                     if idx >= 0 {
                         let arr = &vm.heap.arrays[o.extra as usize];
                         if (idx as usize) < arr.len() {
-                            return arr[idx as usize].bits();
+                            let v = arr[idx as usize];
+                            if v != Value::EMPTY {
+                                return v.bits();
+                            }
                         }
                     }
                 }
@@ -11693,27 +13415,15 @@ pub mod jit_helpers {
                 return vm.heap.array_len_value(o.extra as usize).bits();
             }
         } else if let Some(sid) = v.as_str_id() {
-            return Value::from_int(vm.heap.str_ref(sid).encode_utf16().count() as i32).bits();
-        }
-        let res = if let Some(oid) = v.as_obj_id() {
-            let o = vm.heap.objects[oid as usize];
-            if let Some(acc) = vm.find_accessor(oid, atoms::LENGTH) {
-                if let Some(getter) = acc.getter {
-                    vm.call_value(getter, v, &[])
-                } else {
-                    Ok(Value::UNDEFINED)
-                }
-            } else if let Some((x, _, _)) = vm.heap.get_prop_chain(oid, atoms::LENGTH) {
-                Ok(x)
-            } else if o.kind == ObjKind::Closure {
-                let cidx = vm.heap.closures[o.extra as usize].chunk_idx as usize;
-                Ok(Value::from_int(vm.program.chunks[cidx].fn_length as i32))
+            let js = &mut vm.heap.strings[sid as usize];
+            let len = if js.is_ascii_cached() {
+                js.len()
             } else {
-                Ok(Value::UNDEFINED)
-            }
-        } else {
-            vm.get_prim_prop(v, atoms::LENGTH)
-        };
+                js.as_str().encode_utf16().count()
+            };
+            return Value::from_int(len as i32).bits();
+        }
+        let res = vm.exec_get_length_slow(v);
         vm.sync_jit_ptrs();
         match res {
             Ok(out) => out.bits(),
@@ -12121,8 +13831,16 @@ pub mod jit_helpers {
         if let Some(v) = vm.get_global(atom) {
             return v.bits();
         }
-        if let Some((v, _, _)) = vm.heap.get_prop_chain(vm.global_obj, atom) {
-            return v.bits();
+        match vm.get_global_obj_fallback(atom) {
+            Ok(Some(v)) => {
+                vm.sync_jit_ptrs();
+                return v.bits();
+            }
+            Err(e) => {
+                vm.sync_jit_ptrs();
+                return fail(vm, e);
+            }
+            Ok(None) => {}
         }
         let (chunk_idx, op_pc) = unpack_site(site);
         let saved = enter_jit_logical_site(vm, chunk_idx, op_pc);
@@ -12482,6 +14200,39 @@ fn async_generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
         Ok(v) => Ok(vm.alloc_resolved_promise(v)),
         Err(e) if vm.is_sandbox_terminated() => Err(e),
         Err(e) => Ok(vm.alloc_rejected_promise(e)),
+    }
+}
+
+/// Native `%AsyncFunction%` intrinsic constructor
+fn async_function_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !vm.sandbox.config.allow_eval {
+        return Err(vm.alloc_rich_error(
+            "EvalError",
+            "Code generation from strings disallowed by sandbox".to_owned(),
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    let (params, body) = if args.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let last = args.len() - 1;
+        let mut p = String::new();
+        for (i, &a) in args[..last].iter().enumerate() {
+            if i > 0 {
+                p.push(',');
+            }
+            p.push_str(&builtins::to_string_checked(vm, a)?);
+        }
+        let b = builtins::to_string_checked(vm, args[last])?;
+        (p, b)
+    };
+    let src = format!("(async function anonymous({params}\n) {{\n{body}\n}})");
+    match vm.eval(&src) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.thrown),
     }
 }
 
@@ -13181,6 +14932,7 @@ mod vm_core_tests {
             let mut ch = Chunk::new(Some(vm.interner.intern("sumWithThis")));
             ch.param_count = 1;
             ch.max_regs = 5;
+            ch.is_strict = true;
             let dummy_atom = vm.interner.intern("bias");
             ch.prop_ics.push(PropIc::new(dummy_atom));
             ch.code.push(Instr::new(Op::LoadInt, 1, 0, 0)); // 0: acc = 0

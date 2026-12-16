@@ -1,6 +1,9 @@
 use crate::op::*;
 use kodra_ast::*;
 use kodra_diag::codes;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static GLOBAL_CLASS_UID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct CompileError {
@@ -45,8 +48,29 @@ struct Local {
     name: Atom,
     reg: u16,
     depth: u32,
-    is_const: bool,
+    with_depth: u32,
+    /// `0` = mutable, `1` = const (always throws TypeError on assign), `2` = NFE self-binding (throws in strict, ignores in sloppy)
+    const_kind: u8,
     captured: bool,
+    is_tdz_checked: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FnCompileOpts<'a> {
+    is_method: bool,
+    name_override: Option<Atom>,
+    is_class_ctor: bool,
+    is_derived_ctor: bool,
+    bind_self_name: bool,
+    instance_fields: Option<(&'a [ClassField], &'a [Option<Atom>])>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InnerArrowUses {
+    uses_this: bool,
+    uses_new_target: bool,
+    uses_super_prop: bool,
+    uses_super_call: bool,
 }
 
 #[allow(dead_code)]
@@ -56,24 +80,60 @@ struct LoopCtx {
     continue_patches: Vec<usize>,
     break_patches: Vec<usize>,
     scope_depth: u32,
+    with_depth: u32,
     is_switch: bool,
+    /// Optional target register for statement completion value propagation.
+    completion_target: Option<u16>,
+    completion_stack_len: usize,
 }
 
 struct FinallyCtx {
     ret_val_reg: u16,
-    ret_flag_reg: u16,
+    /// `0` = normal/throw fallthrough, `1` = pending return, `2 + k` = pending break/continue `exit_targets[k]`
+    exit_kind_reg: u16,
+    exit_targets: Vec<(usize, bool)>,
     return_jumps: Vec<usize>,
     has_active_handler: bool,
+    with_depth: u32,
+    loop_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveIterCtx {
+    iter_reg: u16,
+    done_reg: u16,
+    close_flag: u8,
+    loop_depth: usize,
+    finally_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DisposeScopeFrame {
+    list_reg: u16,
+    err_reg: u16,
+    has_err_reg: u16,
+    ret_val_reg: u16,
+    exit_kind_reg: u16,
+    push_idx: usize,
+    is_async: bool,
 }
 
 struct FnCompiler {
     chunk: Chunk,
     locals: Vec<Local>,
     scope_depth: u32,
+    with_depth: u32,
+    enclosing_with: bool,
+    in_finally_depth: u32,
     next_reg: u16,
     temp_floor: u16,
     loops: Vec<LoopCtx>,
     finally_stack: Vec<FinallyCtx>,
+    handler_loop_depths: Vec<usize>,
+    iter_close_stack: Vec<ActiveIterCtx>,
+    dispose_list_stack: Vec<u16>,
+    /// `(reg, coalesce_empty_to_undef)` — `true` for `if`/`try`/`switch`/`with`, `false` for loop body / label.
+    completion_stack: Vec<(u16, bool)>,
     is_script: bool,
     current_span: Span,
     prop_ic_overflow: bool,
@@ -91,14 +151,41 @@ impl FnCompiler {
             chunk,
             locals: Vec::new(),
             scope_depth: 0,
+            with_depth: 0,
+            enclosing_with: false,
+            in_finally_depth: 0,
             next_reg: 0,
             temp_floor: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
+            handler_loop_depths: Vec::new(),
+            iter_close_stack: Vec::new(),
+            dispose_list_stack: Vec::new(),
+            completion_stack: Vec::new(),
             is_script,
             current_span: Span::NONE,
             prop_ic_overflow: false,
         }
+    }
+
+    #[inline]
+    fn has_active_with(&self) -> bool {
+        self.with_depth > 0 || self.enclosing_with
+    }
+
+    #[inline]
+    fn should_check_with(&self, atom: Atom) -> bool {
+        if !self.has_active_with() {
+            return false;
+        }
+        if let Some(idx) = self.resolve_local(atom) {
+            // Locals declared inside the current `with` scope (or in a function inside an
+            // enclosing `with` at `with_depth == 0`) shadow the enclosing `with` object!
+            if self.locals[idx].with_depth == self.with_depth {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -180,6 +267,10 @@ impl FnCompiler {
     }
 
     fn declare_local(&mut self, name: Atom, is_const: bool) -> u16 {
+        self.declare_local_kind(name, u8::from(is_const))
+    }
+
+    fn declare_local_kind(&mut self, name: Atom, const_kind: u8) -> u16 {
         self.record_local_name(name);
         // Check if already declared at same scope depth (for `var` re-declarations)
         if self.scope_depth == 0 {
@@ -192,8 +283,10 @@ impl FnCompiler {
             name,
             reg,
             depth: self.scope_depth,
-            is_const,
+            with_depth: self.with_depth,
+            const_kind,
             captured: false,
+            is_tdz_checked: false,
         });
         reg
     }
@@ -272,11 +365,12 @@ struct ClassPrivTable {
 }
 
 pub fn compile(program: &Program, interner: &mut Interner) -> Result<CompiledProgram, CompileError> {
+    let mut main_fc = FnCompiler::new(None, true);
+    main_fc.chunk.is_strict = program.is_strict;
     let mut compiler = Compiler {
         chunks: vec![Chunk::new(None)],
-        stack: vec![FnCompiler::new(None, true)],
+        stack: vec![main_fc],
         interner,
-        next_class_uid: 0,
         class_priv_stack: Vec::new(),
     };
     compiler.compile_script(&program.body)?;
@@ -299,7 +393,6 @@ struct Compiler<'a> {
     chunks: Vec<Chunk>,
     stack: Vec<FnCompiler>,
     interner: &'a mut Interner,
-    next_class_uid: u32,
     class_priv_stack: Vec<ClassPrivTable>,
 }
 
@@ -333,6 +426,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn resolve_upvalue(&mut self, fn_idx: usize, name: Atom) -> Option<u16> {
+        self.resolve_upvalue_meta(fn_idx, name).map(|(uv, _, _)| uv)
+    }
+
+    fn resolve_upvalue_meta(&mut self, fn_idx: usize, name: Atom) -> Option<(u16, u8, bool)> {
         if fn_idx == 0 {
             return None;
         }
@@ -341,18 +438,415 @@ impl<'a> Compiler<'a> {
         if let Some(loc_idx) = self.stack[parent_idx].resolve_local(name) {
             self.stack[parent_idx].locals[loc_idx].captured = true;
             let reg = self.stack[parent_idx].locals[loc_idx].reg;
-            return Some(self.stack[fn_idx].add_upvalue(true, reg));
+            let ck = self.stack[parent_idx].locals[loc_idx].const_kind;
+            let tdz = self.stack[parent_idx].locals[loc_idx].is_tdz_checked;
+            return Some((self.stack[fn_idx].add_upvalue(true, reg), ck, tdz));
         }
-        if let Some(parent_uv) = self.resolve_upvalue(parent_idx, name) {
-            return Some(self.stack[fn_idx].add_upvalue(false, parent_uv));
+        if let Some((parent_uv, ck, tdz)) = self.resolve_upvalue_meta(parent_idx, name) {
+            return Some((self.stack[fn_idx].add_upvalue(false, parent_uv), ck, tdz));
         }
         None
+    }
+
+    fn emit_pop_with(&mut self, count: u32) {
+        for _ in 0..count {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 11, 0, 0, 0));
+        }
+    }
+
+    fn emit_merge_if_not_empty(&mut self, dst: u16, src: u16) {
+        if dst == src {
+            return;
+        }
+        let flag = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, flag, src, 0));
+        let skip = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, flag, 0));
+        self.cur_mut().emit(Instr::new(Op::Move, dst, src, 0));
+        let after = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip, after);
+        self.cur_mut().free_temps_to(flag);
+    }
+
+    fn emit_flush_completions(&mut self, target_idx: usize) {
+        if let Some(target_reg) = self.cur().loops[target_idx].completion_target {
+            let start = self.cur().loops[target_idx].completion_stack_len;
+            let entries: Vec<(u16, bool)> = self.cur().completion_stack[start..].to_vec();
+            for (r, coalesce) in entries {
+                if coalesce {
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::LoadSuperCtor,
+                        20,
+                        target_reg,
+                        r,
+                        0,
+                    ));
+                } else {
+                    self.emit_merge_if_not_empty(target_reg, r);
+                }
+            }
+        }
+    }
+
+    fn emit_break_or_continue(&mut self, target_idx: usize, is_break: bool) {
+        // Check if an active `try { ... } finally { ... }` lies inside the target loop/switch/label!
+        if let Some(fin_info) = self.cur().finally_stack.last().and_then(|f| {
+            if f.loop_depth > target_idx {
+                Some((f.exit_kind_reg, f.has_active_handler, f.with_depth))
+            } else {
+                None
+            }
+        }) {
+            let (exit_kind_reg, has_handler, fin_with_depth) = fin_info;
+            let cur_fin_depth = self.cur().finally_stack.len();
+            let cur_wd = self.cur().with_depth;
+            if cur_wd > fin_with_depth {
+                self.emit_pop_with(cur_wd - fin_with_depth);
+            }
+            let inner_iters: Vec<ActiveIterCtx> = self
+                .cur()
+                .iter_close_stack
+                .iter()
+                .rev()
+                .take_while(|it| it.finally_depth == cur_fin_depth && it.loop_depth > target_idx + 1)
+                .copied()
+                .collect();
+            for it in inner_iters {
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::IterClose,
+                    it.close_flag,
+                    0,
+                    it.iter_reg,
+                    it.done_reg,
+                ));
+            }
+            let fctx = self.cur_mut().finally_stack.last_mut().unwrap();
+            let slot = if let Some(pos) = fctx.exit_targets.iter().position(|&e| e == (target_idx, is_break)) {
+                pos
+            } else {
+                let p = fctx.exit_targets.len();
+                fctx.exit_targets.push((target_idx, is_break));
+                p
+            };
+            self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, exit_kind_reg, (2 + slot) as i32));
+            self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+            if has_handler {
+                self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+            }
+            let j = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+            self.cur_mut().finally_stack.last_mut().unwrap().return_jumps.push(j);
+            return;
+        }
+        // Jumping directly to `target_idx`: clear any pending finally error/return, pop any
+        // `try/catch` (non-finally) handlers inside `target_idx`, pop `with`, close iters!
+        if self.cur().in_finally_depth > 0 {
+            self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+        }
+        let handlers_to_pop = self
+            .cur()
+            .handler_loop_depths
+            .iter()
+            .rev()
+            .take_while(|&&d| d > target_idx)
+            .count();
+        for _ in 0..handlers_to_pop {
+            self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+        }
+        let cur_wd = self.cur().with_depth;
+        let tgt_wd = self.cur().loops[target_idx].with_depth;
+        if cur_wd > tgt_wd {
+            self.emit_pop_with(cur_wd - tgt_wd);
+        }
+        let inner_iters: Vec<ActiveIterCtx> = self
+            .cur()
+            .iter_close_stack
+            .iter()
+            .rev()
+            .take_while(|it| it.loop_depth > target_idx + 1)
+            .copied()
+            .collect();
+        for it in inner_iters {
+            self.cur_mut().emit(Instr::with_flags(
+                Op::IterClose,
+                it.close_flag,
+                0,
+                it.iter_reg,
+                it.done_reg,
+            ));
+        }
+        if is_break {
+            let jump = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+            self.cur_mut().loops[target_idx].break_patches.push(jump);
+        } else if let Some(pc) = self.cur().loops[target_idx].continue_target {
+            self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, pc as u32));
+        } else {
+            let jump = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+            self.cur_mut().loops[target_idx].continue_patches.push(jump);
+        }
+    }
+
+    fn emit_load_this(&mut self, dst: u16) {
+        let this_atom = self.interner.intern("\x01this");
+        if self.cur().chunk.is_arrow {
+            let fn_idx = self.stack.len() - 1;
+            if let Some(uv) = self.resolve_upvalue(fn_idx, this_atom) {
+                self.cur_mut().emit(Instr::new(Op::GetUpvalue, dst, uv, 0));
+                if self.stack.iter().any(|f| f.chunk.is_derived_ctor) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 3, dst, dst, 0));
+                }
+                return;
+            }
+        } else if self.cur().chunk.is_derived_ctor {
+            if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
+                let reg = self.cur().locals[loc_idx].reg;
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 3, dst, reg, 0));
+                return;
+            }
+        }
+        self.cur_mut().emit(Instr::new(Op::LoadThis, dst, 0, 0));
+    }
+
+    fn emit_load_super_proto(&mut self, dst: u16) {
+        if self.cur().chunk.is_arrow {
+            let sp_atom = self.interner.intern("\x01super_proto");
+            let fn_idx = self.stack.len() - 1;
+            if let Some(uv) = self.resolve_upvalue(fn_idx, sp_atom) {
+                self.cur_mut().emit(Instr::new(Op::GetUpvalue, dst, uv, 0));
+                return;
+            }
+        }
+        self.cur_mut().emit(Instr::new(Op::LoadSuperProto, dst, 0, 0));
+    }
+
+    fn begin_dispose_scope(&mut self, is_async: bool) -> DisposeScopeFrame {
+        self.cur_mut().chunk.skip_jit = true;
+        self.cur_mut().begin_scope();
+        let list_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
+        let err_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
+        let has_err_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
+        let ret_val_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
+        let exit_kind_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
+        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 24, list_reg, 0, 0));
+        self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, has_err_reg, 0, 0));
+        self.cur_mut().emit(Instr::new(Op::LoadUndefined, ret_val_reg, 0, 0));
+        self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, exit_kind_reg, 0));
+        let wd = self.cur().with_depth;
+        let ld = self.cur().loops.len();
+        self.cur_mut().finally_stack.push(FinallyCtx {
+            ret_val_reg,
+            exit_kind_reg,
+            exit_targets: Vec::new(),
+            return_jumps: Vec::new(),
+            has_active_handler: true,
+            with_depth: wd,
+            loop_depth: ld,
+        });
+        let push_idx = self.cur_mut().emit(Instr::new(Op::PushHandler, err_reg, 0xFFFF, 0xFFFF));
+        self.cur_mut().handler_loop_depths.push(ld);
+        self.cur_mut().dispose_list_stack.push(list_reg);
+        DisposeScopeFrame {
+            list_reg,
+            err_reg,
+            has_err_reg,
+            ret_val_reg,
+            exit_kind_reg,
+            push_idx,
+            is_async,
+        }
+    }
+
+    fn predeclare_using_tdz(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            if let StmtKind::VarDecl { kind: VarKind::Using | VarKind::AwaitUsing, decls } = &s.kind {
+                for d in decls {
+                    if let BindingPattern::Ident(name, _) = d.pattern {
+                        let reg = self.cur_mut().declare_local_kind(name, 1);
+                        if let Some(loc) = self.cur_mut().locals.last_mut() {
+                            loc.is_tdz_checked = true;
+                        }
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_dispose_scope(&mut self, frame: DisposeScopeFrame) -> Result<(), CompileError> {
+        self.cur_mut().dispose_list_stack.pop();
+        self.cur_mut().handler_loop_depths.pop();
+        self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+        let j_dispose = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+
+        let catch_pc = self.cur().current_pc();
+        if catch_pc >= 0xFFFF {
+            return Err(CompileError::new(
+                "Exception handler catch offset exceeded 16-bit bytecode limit",
+                self.cur().current_span,
+            )
+            .with_code(codes::E5002_BYTECODE_LIMIT));
+        }
+        self.cur_mut().chunk.code[frame.push_idx].a = catch_pc as u16;
+        self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, frame.has_err_reg, 0, 0));
+
+        let dispose_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(j_dispose, dispose_pc);
+        let fctx = self.cur_mut().finally_stack.pop().unwrap();
+        for rj in fctx.return_jumps {
+            self.cur_mut().patch_jump(rj, dispose_pc);
+        }
+
+        if !frame.is_async {
+            self.cur_mut().emit(Instr::with_flags(
+                Op::LoadSuperCtor,
+                26,
+                frame.list_reg,
+                frame.err_reg,
+                frame.has_err_reg,
+            ));
+        } else {
+            let entry_base = self.cur_mut().alloc_regs(3);
+            let disp_err = self.cur_mut().alloc_reg();
+            let loop_pc = self.cur().current_pc();
+            self.cur_mut().emit(Instr::with_flags(
+                Op::LoadSuperCtor,
+                27,
+                entry_base,
+                frame.list_reg,
+                0,
+            ));
+            let not_empty = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, not_empty, entry_base, 0));
+            let j_loop_end = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, not_empty, 0));
+            let inner_push = self.cur_mut().emit(Instr::new(Op::PushHandler, disp_err, 0xFFFF, 0xFFFF));
+
+            let u_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, u_reg, 0, 0));
+            let is_undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::StrictEq, is_undef, entry_base, u_reg));
+            let j_call = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, is_undef, 0));
+            // null/undefined placeholder: await undefined
+            self.cur_mut().emit(Instr::new(Op::Await, u_reg, u_reg, 0));
+            let j_after_step = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+
+            let call_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(j_call, call_pc);
+            let call_base = self.cur_mut().alloc_regs(1);
+            self.cur_mut().emit(Instr::new(Op::Move, call_base, entry_base + 1, 0));
+            let res_r = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, res_r, entry_base, call_base));
+            // If sync fallback inside `await using`, discard sync return value and await undefined
+            let j_is_async = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, entry_base + 2, 0));
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, res_r, 0, 0));
+            let await_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(j_is_async, await_pc);
+            self.cur_mut().emit(Instr::new(Op::Await, res_r, res_r, 0));
+
+            let after_step_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(j_after_step, after_step_pc);
+            self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+            self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
+
+            let inner_catch_pc = self.cur().current_pc();
+            if inner_catch_pc >= 0xFFFF {
+                return Err(CompileError::new(
+                    "Exception handler catch offset exceeded 16-bit bytecode limit",
+                    self.cur().current_span,
+                )
+                .with_code(codes::E5002_BYTECODE_LIMIT));
+            }
+            self.cur_mut().chunk.code[inner_push].a = inner_catch_pc as u16;
+            self.cur_mut().emit(Instr::with_flags(
+                Op::LoadSuperCtor,
+                28,
+                frame.err_reg,
+                frame.has_err_reg,
+                disp_err,
+            ));
+            self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
+
+            let loop_end_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(j_loop_end, loop_end_pc);
+            let skip_throw = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, frame.has_err_reg, 0));
+            self.cur_mut().emit(Instr::new(Op::Throw, 0, frame.err_reg, 0));
+            let after_throw_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip_throw, after_throw_pc);
+            self.cur_mut().free_temps_to(entry_base);
+        }
+
+        // Complete any pending return / break / continue!
+        let skip_abrupt = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, frame.exit_kind_reg, 0));
+        let one_r = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, one_r, 1));
+        let is_ret = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::new(Op::StrictEq, is_ret, frame.exit_kind_reg, one_r));
+        let skip_ret = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, is_ret, 0));
+        if let Some(outer) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.exit_kind_reg, f.has_active_handler)) {
+            let (o_rv, o_ek, o_has_h) = outer;
+            self.cur_mut().emit(Instr::new(Op::Move, o_rv, frame.ret_val_reg, 0));
+            self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, o_ek, 1));
+            if o_has_h {
+                self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
+            }
+            let oj = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+            self.cur_mut().finally_stack.last_mut().unwrap().return_jumps.push(oj);
+        } else {
+            if self.cur().chunk.is_derived_ctor {
+                let this_atom = self.interner.intern("\x01this");
+                if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
+                    let treg = self.cur().locals[loc_idx].reg;
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::LoadSuperCtor,
+                        7,
+                        frame.ret_val_reg,
+                        frame.ret_val_reg,
+                        treg,
+                    ));
+                }
+            }
+            self.cur_mut().emit(Instr::new(Op::Return, 0, frame.ret_val_reg, 0));
+        }
+        let after_ret = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip_ret, after_ret);
+        for (k, &(target_idx, is_break)) in fctx.exit_targets.iter().enumerate() {
+            let kr = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, kr, (2 + k) as i32));
+            let eqr = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::StrictEq, eqr, frame.exit_kind_reg, kr));
+            let skip_k = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eqr, 0));
+            self.emit_break_or_continue(target_idx, is_break);
+            let after_k = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip_k, after_k);
+            self.cur_mut().free_temps_to(kr);
+        }
+        self.cur_mut().free_temps_to(one_r);
+        let after_abrupt = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip_abrupt, after_abrupt);
+        self.cur_mut().end_scope();
+        Ok(())
     }
 
     fn compile_script(&mut self, stmts: &[Stmt]) -> Result<(), CompileError> {
         if let (Some(first), Some(last)) = (stmts.first(), stmts.last()) {
             self.cur_mut().chunk.span = first.span.merge(last.span);
         }
+        // If any top-level arrow function captures `this`, capture script `this` into a synthetic local.
+        let arrow_uses = stmts_inner_arrow_uses(stmts, &[]);
+        if arrow_uses.uses_this {
+            let this_atom = self.interner.intern("\x01this");
+            let r = self.cur_mut().declare_local(this_atom, false);
+            self.cur_mut().emit(Instr::new(Op::LoadThis, r, 0, 0));
+        }
+        let (has_using, has_await_using) = stmts_using_info(stmts);
+        let dispose_frame = if has_using {
+            let f = self.begin_dispose_scope(has_await_using);
+            self.predeclare_using_tdz(stmts);
+            Some(f)
+        } else {
+            None
+        };
+        // Hoist top-level `var` declarations (define as undefined only if not already existing on globalThis)
+        self.hoist_global_vars_in_stmts(stmts);
         // Hoist top-level function declarations so mutual recursion works cleanly.
         self.hoist_functions(stmts, true)?;
 
@@ -368,6 +862,9 @@ impl<'a> Compiler<'a> {
                 }
             }
             self.compile_stmt(stmt, Some(result_reg))?;
+        }
+        if let Some(df) = dispose_frame {
+            self.end_dispose_scope(df)?;
         }
         self.cur_mut().emit(Instr::new(Op::Return, 0, result_reg, 0));
         Ok(())
@@ -413,15 +910,26 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        // Hoist `var` declarations AND pre-declare top-level lexical bindings so hoisted
-        // nested closures (even 3 levels deep) can resolve outer `let`/`const` upvalues!
+        // Hoist `var` declarations AND pre-declare top-level lexical bindings (including `class`)
+        // so hoisted nested closures (even 3 levels deep) can resolve outer bindings!
         if !is_global {
             self.hoist_vars_in_stmts(stmts);
             for stmt in stmts {
-                if let StmtKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } = &stmt.kind {
-                    for d in decls {
-                        self.hoist_pattern(&d.pattern);
+                match &stmt.kind {
+                    StmtKind::VarDecl { kind: kind @ (VarKind::Let | VarKind::Const), decls } => {
+                        for d in decls {
+                            self.hoist_pattern_kind(&d.pattern, u8::from(*kind == VarKind::Const));
+                        }
                     }
+                    StmtKind::ClassDecl(cls) => {
+                        if let Some(name) = cls.name {
+                            if self.cur().resolve_local(name).is_none() {
+                                let reg = self.cur_mut().declare_local(name, false);
+                                self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -498,29 +1006,119 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn hoist_global_vars_in_stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.hoist_global_vars_in_stmt(stmt);
+        }
+    }
+
+    fn hoist_global_vars_in_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::VarDecl { kind: VarKind::Var, decls } => {
+                for d in decls {
+                    self.hoist_global_pattern(&d.pattern);
+                }
+            }
+            StmtKind::Block(ss) => self.hoist_global_vars_in_stmts(ss),
+            StmtKind::If { consequent, alternate, .. } => {
+                self.hoist_global_vars_in_stmt(consequent);
+                if let Some(alt) = alternate {
+                    self.hoist_global_vars_in_stmt(alt);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+                self.hoist_global_vars_in_stmt(body);
+            }
+            StmtKind::For { init, body, .. } => {
+                if let Some(ForInit::VarDecl(VarKind::Var, decls)) = init {
+                    for d in decls {
+                        self.hoist_global_pattern(&d.pattern);
+                    }
+                }
+                self.hoist_global_vars_in_stmt(body);
+            }
+            StmtKind::ForIn { lhs, body, .. } | StmtKind::ForOf { lhs, body, .. } => {
+                if let ForLhs::VarDecl(VarKind::Var, pat) = lhs {
+                    self.hoist_global_pattern(pat);
+                }
+                self.hoist_global_vars_in_stmt(body);
+            }
+            StmtKind::Switch { cases, .. } => {
+                for c in cases {
+                    self.hoist_global_vars_in_stmts(&c.consequent);
+                }
+            }
+            StmtKind::Try { block, catch, finally } => {
+                self.hoist_global_vars_in_stmts(block);
+                if let Some(c) = catch {
+                    self.hoist_global_vars_in_stmts(&c.body);
+                }
+                if let Some(f) = finally {
+                    self.hoist_global_vars_in_stmts(f);
+                }
+            }
+            StmtKind::Labeled { body, .. } | StmtKind::With { body, .. } => {
+                self.hoist_global_vars_in_stmt(body);
+            }
+            _ => {}
+        }
+    }
+
+    fn hoist_global_pattern(&mut self, pat: &BindingPattern) {
+        match pat {
+            BindingPattern::Ident(name, _) => {
+                let mut ins = Instr::imm_u32(Op::DefineGlobal, 0, name.0);
+                ins.flags = 1; // hoist: define as undefined only if absent
+                self.cur_mut().emit(ins);
+            }
+            BindingPattern::Array { elems, rest, .. } => {
+                for e in elems.iter().flatten() {
+                    self.hoist_global_pattern(&e.pattern);
+                }
+                if let Some(r) = rest {
+                    self.hoist_global_pattern(r);
+                }
+            }
+            BindingPattern::Object { props, rest, .. } => {
+                for p in props {
+                    self.hoist_global_pattern(&p.pattern);
+                }
+                if let Some(r) = rest {
+                    let mut ins = Instr::imm_u32(Op::DefineGlobal, 0, r.0);
+                    ins.flags = 1;
+                    self.cur_mut().emit(ins);
+                }
+            }
+        }
+    }
+
     fn hoist_pattern(&mut self, pat: &BindingPattern) {
+        self.hoist_pattern_kind(pat, 0);
+    }
+
+    fn hoist_pattern_kind(&mut self, pat: &BindingPattern, const_kind: u8) {
         match pat {
             BindingPattern::Ident(name, _) => {
                 if self.cur().resolve_local(*name).is_none() {
-                    let reg = self.cur_mut().declare_local(*name, false);
+                    let reg = self.cur_mut().declare_local_kind(*name, const_kind);
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
                 }
             }
             BindingPattern::Array { elems, rest, .. } => {
                 for e in elems.iter().flatten() {
-                    self.hoist_pattern(&e.pattern);
+                    self.hoist_pattern_kind(&e.pattern, const_kind);
                 }
                 if let Some(r) = rest {
-                    self.hoist_pattern(r);
+                    self.hoist_pattern_kind(r, const_kind);
                 }
             }
             BindingPattern::Object { props, rest, .. } => {
                 for p in props {
-                    self.hoist_pattern(&p.pattern);
+                    self.hoist_pattern_kind(&p.pattern, const_kind);
                 }
                 if let Some(r) = rest {
                     if self.cur().resolve_local(*r).is_none() {
-                        let reg = self.cur_mut().declare_local(*r, false);
+                        let reg = self.cur_mut().declare_local_kind(*r, const_kind);
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, reg, 0, 0));
                     }
                 }
@@ -529,11 +1127,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_function(&mut self, func: &Function) -> Result<u32, CompileError> {
-        self.compile_function_full(func, false, None)
+        self.compile_function_opts(func, FnCompileOpts::default())
     }
 
     fn compile_function_ex(&mut self, func: &Function, is_method: bool) -> Result<u32, CompileError> {
-        self.compile_function_full(func, is_method, None)
+        self.compile_function_opts(
+            func,
+            FnCompileOpts {
+                is_method,
+                ..FnCompileOpts::default()
+            },
+        )
     }
 
     fn compile_function_full(
@@ -542,7 +1146,23 @@ impl<'a> Compiler<'a> {
         is_method: bool,
         name_override: Option<Atom>,
     ) -> Result<u32, CompileError> {
-        let effective_name = func.name.or(name_override);
+        self.compile_function_opts(
+            func,
+            FnCompileOpts {
+                is_method,
+                name_override,
+                ..FnCompileOpts::default()
+            },
+        )
+    }
+
+    fn compile_function_opts(
+        &mut self,
+        func: &Function,
+        opts: FnCompileOpts,
+    ) -> Result<u32, CompileError> {
+        let effective_name = func.name.or(opts.name_override);
+        let parent_strict = self.stack.last().is_some_and(|f| f.chunk.is_strict);
         let chunk_idx = self.chunks.len() as u32;
         self.chunks.push(Chunk::new(effective_name));
 
@@ -552,45 +1172,85 @@ impl<'a> Compiler<'a> {
         fc.chunk.is_async = func.is_async;
         fc.chunk.is_generator = func.is_generator;
         fc.chunk.is_arrow = func.is_arrow;
-        fc.chunk.is_method = is_method && !func.is_generator;
+        fc.chunk.is_method = opts.is_method && !func.is_generator;
+        fc.chunk.is_strict = func.is_strict || parent_strict || opts.is_class_ctor;
+        fc.chunk.is_class_ctor = opts.is_class_ctor;
+        fc.chunk.is_derived_ctor = opts.is_derived_ctor;
+        fc.enclosing_with = self.stack.last().is_some_and(|f| f.has_active_with());
+        if opts.is_derived_ctor || fc.enclosing_with {
+            fc.chunk.skip_jit = true;
+        }
 
         // Allocate parameter registers `r0 .. r(param_count - 1)` directly so calls
         // copy args right into `r0..` with zero shuffling!
+        let has_param_exprs = params_need_tdz(&func.params);
         let mut non_rest_count = 0u16;
         let mut fn_length = 0u16;
         let mut seen_default = false;
         let mut complex_params: Vec<(u16, &Param)> = Vec::new();
-        for p in &func.params {
-            if p.is_rest {
-                seen_default = true;
-                fc.chunk.has_rest_param = true;
-                let reg = match &p.pattern {
-                    BindingPattern::Ident(name, _) => fc.declare_local(*name, false),
-                    _ => {
-                        let r = fc.alloc_reg();
-                        complex_params.push((r, p));
-                        r
-                    }
-                };
-                let _ = reg;
-            } else {
-                if p.default.is_some() {
+        if has_param_exprs {
+            fc.chunk.skip_jit = true;
+            for p in &func.params {
+                if p.is_rest {
                     seen_default = true;
-                } else if !seen_default {
-                    fn_length += 1;
+                    fc.chunk.has_rest_param = true;
+                } else {
+                    if p.default.is_some() {
+                        seen_default = true;
+                    } else if !seen_default {
+                        fn_length += 1;
+                    }
+                    non_rest_count += 1;
                 }
-                non_rest_count += 1;
-                match (&p.pattern, &p.default) {
-                    (BindingPattern::Ident(name, _), None) => {
-                        fc.declare_local(*name, false);
+                let raw_r = fc.alloc_reg();
+                complex_params.push((raw_r, p));
+            }
+            // Pre-declare all parameter bindings as TDZ (`Value::EMPTY`) so default
+            // expressions referencing themselves or later parameters throw ReferenceError!
+            let mut param_names = Vec::new();
+            for p in &func.params {
+                collect_pattern_names(&p.pattern, &mut param_names);
+            }
+            for name in param_names {
+                if fc.resolve_local(name).is_none() {
+                    let reg = fc.declare_local(name, false);
+                    fc.locals.last_mut().unwrap().is_tdz_checked = true;
+                    fc.emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
+                }
+            }
+        } else {
+            for p in &func.params {
+                if p.is_rest {
+                    seen_default = true;
+                    fc.chunk.has_rest_param = true;
+                    let reg = match &p.pattern {
+                        BindingPattern::Ident(name, _) => fc.declare_local(*name, false),
+                        _ => {
+                            let r = fc.alloc_reg();
+                            complex_params.push((r, p));
+                            r
+                        }
+                    };
+                    let _ = reg;
+                } else {
+                    if p.default.is_some() {
+                        seen_default = true;
+                    } else if !seen_default {
+                        fn_length += 1;
                     }
-                    (BindingPattern::Ident(name, _), Some(_)) => {
-                        let r = fc.declare_local(*name, false);
-                        complex_params.push((r, p));
-                    }
-                    _ => {
-                        let r = fc.alloc_reg();
-                        complex_params.push((r, p));
+                    non_rest_count += 1;
+                    match (&p.pattern, &p.default) {
+                        (BindingPattern::Ident(name, _), None) => {
+                            fc.declare_local(*name, false);
+                        }
+                        (BindingPattern::Ident(name, _), Some(_)) => {
+                            let r = fc.declare_local(*name, false);
+                            complex_params.push((r, p));
+                        }
+                        _ => {
+                            let r = fc.alloc_reg();
+                            complex_params.push((r, p));
+                        }
                     }
                 }
             }
@@ -609,6 +1269,50 @@ impl<'a> Compiler<'a> {
             fc.emit(Instr::new(Op::LoadArguments, args_reg, 0, 0));
         }
 
+        // Lexical captures for inner arrow functions (and mutable `this` slot for derived ctors)
+        if !func.is_arrow {
+            let arrow_uses = stmts_inner_arrow_uses(&func.body, &func.params);
+            if opts.is_derived_ctor
+                || arrow_uses.uses_this
+                || arrow_uses.uses_super_prop
+                || arrow_uses.uses_super_call
+            {
+                let this_atom = self.interner.intern("\x01this");
+                let r = fc.declare_local(this_atom, false);
+                fc.emit(Instr::new(Op::LoadThis, r, 0, 0));
+            }
+            if arrow_uses.uses_new_target || (opts.is_derived_ctor && arrow_uses.uses_super_call) {
+                let nt_atom = self.interner.intern("\x01new_target");
+                let r = fc.declare_local(nt_atom, false);
+                fc.chunk.skip_jit = true;
+                fc.emit(Instr::with_flags(Op::LoadSuperCtor, 1, r, 0, 0));
+            }
+            if arrow_uses.uses_super_prop {
+                let sp_atom = self.interner.intern("\x01super_proto");
+                let r = fc.declare_local(sp_atom, false);
+                fc.emit(Instr::new(Op::LoadSuperProto, r, 0, 0));
+            }
+            if opts.is_derived_ctor && arrow_uses.uses_super_call {
+                let sc_atom = self.interner.intern("\x01super_ctor");
+                let r = fc.declare_local(sc_atom, false);
+                fc.emit(Instr::new(Op::LoadSuperCtor, r, 0, 0));
+            }
+        }
+
+        // Named Function Expression self-binding: `(function f(n) { return f(n-1); })`
+        if opts.bind_self_name {
+            if let Some(self_name) = func.name {
+                if !params_bind_atom(&func.params, self_name)
+                    && !stmts_declare_var_or_fn(&func.body, self_name)
+                    && !stmts_declare_top_lex(&func.body, self_name)
+                {
+                    let r = fc.declare_local_kind(self_name, 2);
+                    fc.chunk.skip_jit = true;
+                    fc.emit(Instr::with_flags(Op::LoadSuperCtor, 2, r, 0, 0));
+                }
+            }
+        }
+
         self.stack.push(fc);
 
         // Emit default parameter evaluation and destructuring prologue
@@ -620,13 +1324,33 @@ impl<'a> Compiler<'a> {
                 };
                 self.emit_default_if_undef_named(param_reg, def_expr, inferred)?;
             }
-            if !matches!(&param.pattern, BindingPattern::Ident(_, _)) {
+            if has_param_exprs || !matches!(&param.pattern, BindingPattern::Ident(_, _)) {
                 self.compile_bind_pattern(&param.pattern, param_reg, false, false)?;
             }
         }
+        // Once all parameter initializers complete, every parameter binding is initialized.
+        if has_param_exprs {
+            for loc in &mut self.cur_mut().locals {
+                loc.is_tdz_checked = false;
+            }
+        }
 
-        // Hoist nested functions and `var` declarations
+        // Hoist nested functions and `var` declarations (predeclare `using`/`await using` TDZ
+        // BEFORE hoisting so hoisted closures capture them with TDZ intact!)
+        let (fn_has_using, fn_has_await_using) = stmts_using_info(&func.body);
+        let fn_dispose_frame = if fn_has_using {
+            let f = self.begin_dispose_scope(fn_has_await_using);
+            self.predeclare_using_tdz(&func.body);
+            Some(f)
+        } else {
+            None
+        };
         self.hoist_functions(&func.body, false)?;
+
+        // Initialize class instance fields using DefineOwnProperty semantics (after hoisting, before ctor body)
+        if let Some((fields, key_atoms)) = opts.instance_fields {
+            self.compile_instance_field_inits(fields, key_atoms)?;
+        }
 
         // For generators (both sync & async), suspend at SuspendedStart right after
         // FunctionDeclarationInstantiation (params, defaults, destructuring, hoisting).
@@ -637,9 +1361,17 @@ impl<'a> Compiler<'a> {
         for stmt in &func.body {
             self.compile_stmt(stmt, None)?;
         }
+        if let Some(df) = fn_dispose_frame {
+            self.end_dispose_scope(df)?;
+        }
 
-        // Implicit return undefined (or Promise.resolve(undefined) for non-generator async)
-        if func.is_async && !func.is_generator {
+        // Implicit return undefined (or Promise.resolve(undefined) for non-generator async,
+        // or initialized `this` for derived class constructors).
+        if opts.is_derived_ctor {
+            let r = self.cur_mut().alloc_reg();
+            self.emit_load_this(r);
+            self.cur_mut().emit(Instr::new(Op::Return, 0, r, 0));
+        } else if func.is_async && !func.is_generator {
             let r = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::new(Op::LoadUndefined, r, 0, 0));
             self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
@@ -703,177 +1435,111 @@ impl<'a> Compiler<'a> {
                 }
             },
             StmtKind::Block(stmts) => {
-                self.cur_mut().begin_scope();
-                self.hoist_block_functions(stmts)?;
-                for s in stmts {
-                    self.compile_stmt(s, None)?;
+                let (blk_using, blk_await_using) = stmts_using_info(stmts);
+                if blk_using {
+                    let df = self.begin_dispose_scope(blk_await_using);
+                    self.predeclare_using_tdz(stmts);
+                    self.hoist_block_functions(stmts)?;
+                    for s in stmts {
+                        self.compile_stmt(s, script_result)?;
+                    }
+                    self.end_dispose_scope(df)?;
+                } else {
+                    self.cur_mut().begin_scope();
+                    self.hoist_block_functions(stmts)?;
+                    for s in stmts {
+                        self.compile_stmt(s, script_result)?;
+                    }
+                    self.cur_mut().end_scope();
                 }
-                self.cur_mut().end_scope();
             }
             StmtKind::Expr(expr) => {
                 if let Some(res) = script_result {
                     self.compile_expr_into(expr, res)?;
                 } else {
-                    let tmp = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(expr, tmp)?;
+                    self.compile_expr_discard(expr)?;
                 }
             }
             StmtKind::VarDecl { kind, decls } => {
-                let is_global = self.cur().is_script && self.cur().scope_depth == 0;
-                let is_const = *kind == VarKind::Const;
+                let is_using = matches!(kind, VarKind::Using | VarKind::AwaitUsing);
+                let is_global = !is_using
+                    && self.cur().is_script
+                    && (*kind == VarKind::Var || self.cur().scope_depth == 0);
+                let is_const = matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing);
                 for d in decls {
                     self.compile_var_declarator(d, *kind, is_global, is_const)?;
                 }
             }
             StmtKind::If { test, consequent, alternate } => {
-                let jump_false = self.compile_cond_jump_false(test)?;
-                self.compile_stmt(consequent, None)?;
-                if let Some(alt) = alternate {
-                    let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
-                    let else_pc = self.cur().current_pc();
-                    self.patch_cond_jump(jump_false, else_pc)?;
-                    self.compile_stmt(alt, None)?;
-                    let end_pc = self.cur().current_pc();
-                    self.cur_mut().patch_jump(jump_end, end_pc);
+                if let Some(res) = script_result {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let if_res = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, if_res, 0, 0));
+                    let jump_false = self.compile_cond_jump_false(test)?;
+                    self.cur_mut().completion_stack.push((if_res, true));
+                    self.compile_stmt(consequent, Some(if_res))?;
+                    if let Some(alt) = alternate {
+                        let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                        let else_pc = self.cur().current_pc();
+                        self.patch_cond_jump(jump_false, else_pc)?;
+                        self.compile_stmt(alt, Some(if_res))?;
+                        let end_pc = self.cur().current_pc();
+                        self.cur_mut().patch_jump(jump_end, end_pc);
+                    } else {
+                        let end_pc = self.cur().current_pc();
+                        self.patch_cond_jump(jump_false, end_pc)?;
+                    }
+                    self.cur_mut().completion_stack.pop();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 20, res, if_res, 0));
                 } else {
-                    let end_pc = self.cur().current_pc();
-                    self.patch_cond_jump(jump_false, end_pc)?;
+                    let jump_false = self.compile_cond_jump_false(test)?;
+                    self.compile_stmt(consequent, None)?;
+                    if let Some(alt) = alternate {
+                        let jump_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                        let else_pc = self.cur().current_pc();
+                        self.patch_cond_jump(jump_false, else_pc)?;
+                        self.compile_stmt(alt, None)?;
+                        let end_pc = self.cur().current_pc();
+                        self.cur_mut().patch_jump(jump_end, end_pc);
+                    } else {
+                        let end_pc = self.cur().current_pc();
+                        self.patch_cond_jump(jump_false, end_pc)?;
+                    }
                 }
             }
             StmtKind::While { test, body } => {
-                let loop_start = self.cur().current_pc();
-                let scope_depth = self.cur().scope_depth;
-                self.cur_mut().loops.push(LoopCtx {
-                    label: None,
-                    continue_target: Some(loop_start),
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                    scope_depth,
-                    is_switch: false,
-                });
-                let jump_exit = self.compile_cond_jump_false(test)?;
-                self.compile_stmt(body, None)?;
-                self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_start as u32));
-                let exit_pc = self.cur().current_pc();
-                self.patch_cond_jump(jump_exit, exit_pc)?;
-                let lctx = self.cur_mut().loops.pop().unwrap();
-                for bp in lctx.break_patches {
-                    self.cur_mut().patch_jump(bp, exit_pc);
-                }
+                self.compile_while(None, test, body, script_result)?;
             }
             StmtKind::DoWhile { body, test } => {
-                let loop_start = self.cur().current_pc();
-                let scope_depth = self.cur().scope_depth;
-                self.cur_mut().loops.push(LoopCtx {
-                    label: None,
-                    continue_target: None,
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                    scope_depth,
-                    is_switch: false,
-                });
-                self.compile_stmt(body, None)?;
-                let test_pc = self.cur().current_pc();
-                let cond_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(test, cond_reg)?;
-                self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, cond_reg, loop_start as u32));
-                let exit_pc = self.cur().current_pc();
-                let lctx = self.cur_mut().loops.pop().unwrap();
-                for cp in lctx.continue_patches {
-                    self.cur_mut().patch_jump(cp, test_pc);
-                }
-                for bp in lctx.break_patches {
-                    self.cur_mut().patch_jump(bp, exit_pc);
-                }
+                self.compile_do_while(None, body, test, script_result)?;
             }
             StmtKind::For { init, test, update, body } => {
-                let has_lex_scope = matches!(init, Some(ForInit::VarDecl(VarKind::Let | VarKind::Const, _)));
-                let locals_mark = self.cur().locals.len();
-                if has_lex_scope {
-                    self.cur_mut().begin_scope();
-                }
-                if let Some(init) = init {
-                    match init {
-                        ForInit::VarDecl(kind, decls) => {
-                            let is_global = self.cur().is_script && self.cur().scope_depth == 0;
-                            let is_const = *kind == VarKind::Const;
-                            for d in decls {
-                                self.compile_var_declarator(d, *kind, is_global, is_const)?;
-                            }
-                        }
-                        ForInit::Expr(e) => {
-                            let tmp = self.cur_mut().alloc_reg();
-                            self.compile_expr_into(e, tmp)?;
-                            self.cur_mut().free_temps_to(tmp);
-                        }
-                    }
-                }
-                let header_locals_end = self.cur().locals.len();
-                let cond_pc = self.cur().current_pc();
-                let scope_depth = self.cur().scope_depth;
-                self.cur_mut().loops.push(LoopCtx {
-                    label: None,
-                    continue_target: None,
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                    scope_depth,
-                    is_switch: false,
-                });
-                let jump_exit = if let Some(test_expr) = test {
-                    Some(self.compile_cond_jump_false(test_expr)?)
-                } else {
-                    None
-                };
-                self.compile_stmt(body, None)?;
-                let update_pc = self.cur().current_pc();
-                // Per-iteration binding for `for (let i = ...)`: if any loop-header `let`
-                // variable was captured by a closure inside the body, close its open upvalue
-                // BEFORE `update` mutates the register so each iteration keeps its own snapshot!
-                if has_lex_scope {
-                    let lowest_cap = self.cur().locals[locals_mark..header_locals_end]
-                        .iter()
-                        .filter(|l| l.captured)
-                        .map(|l| l.reg)
-                        .min();
-                    if let Some(from_reg) = lowest_cap {
-                        self.cur_mut().emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
-                    }
-                }
-                if let Some(upd) = update {
-                    let tmp = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(upd, tmp)?;
-                    self.cur_mut().free_temps_to(tmp);
-                }
-                self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
-                let exit_pc = self.cur().current_pc();
-                if let Some(je) = jump_exit {
-                    self.patch_cond_jump(je, exit_pc)?;
-                }
-                let lctx = self.cur_mut().loops.pop().unwrap();
-                for cp in lctx.continue_patches {
-                    self.cur_mut().patch_jump(cp, update_pc);
-                }
-                for bp in lctx.break_patches {
-                    self.cur_mut().patch_jump(bp, exit_pc);
-                }
-                if has_lex_scope {
-                    self.cur_mut().end_scope();
-                }
+                self.compile_for(None, init.as_ref(), test.as_ref(), update.as_ref(), body, script_result)?;
             }
             StmtKind::ForIn { lhs, rhs, body } => {
-                self.compile_for_in(lhs, rhs, body)?;
+                self.compile_for_in(None, lhs, rhs, body, script_result)?;
             }
             StmtKind::ForOf { lhs, rhs, body, is_await } => {
-                self.compile_for_of(lhs, rhs, body, *is_await)?;
+                self.compile_for_of(None, lhs, rhs, body, *is_await, script_result)?;
             }
             StmtKind::Switch { discriminant, cases } => {
-                self.compile_switch(discriminant, cases)?;
+                self.compile_switch(discriminant, cases, script_result)?;
             }
             StmtKind::Return(opt_expr) => {
                 let is_async = self.cur().chunk.is_async;
                 let is_generator = self.cur().chunk.is_generator;
-                if let Some(fctx) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.ret_flag_reg, f.has_active_handler)) {
-                    let (ret_val_reg, ret_flag_reg, has_handler) = fctx;
+                let is_derived_ctor = self.cur().chunk.is_derived_ctor;
+                let cur_fin_depth = self.cur().finally_stack.len();
+                let iters_to_close: Vec<ActiveIterCtx> = self
+                    .cur()
+                    .iter_close_stack
+                    .iter()
+                    .rev()
+                    .take_while(|it| it.finally_depth == cur_fin_depth)
+                    .copied()
+                    .collect();
+                if let Some(fctx) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.exit_kind_reg, f.has_active_handler, f.with_depth)) {
+                    let (ret_val_reg, exit_kind_reg, has_handler, fin_with_depth) = fctx;
                     if let Some(e) = opt_expr {
                         self.compile_expr_into(e, ret_val_reg)?;
                         if is_async && is_generator {
@@ -882,10 +1548,23 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, ret_val_reg, 0, 0));
                     }
+                    let cur_wd = self.cur().with_depth;
+                    if cur_wd > fin_with_depth {
+                        self.emit_pop_with(cur_wd - fin_with_depth);
+                    }
+                    for it in iters_to_close {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::IterClose,
+                            it.close_flag,
+                            0,
+                            it.iter_reg,
+                            it.done_reg,
+                        ));
+                    }
                     if is_async && !is_generator {
                         self.cur_mut().emit(Instr::new(Op::WrapPromise, ret_val_reg, ret_val_reg, 0));
                     }
-                    self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, ret_flag_reg, 0, 0));
+                    self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, exit_kind_reg, 1));
                     // Clear any pending finally throw/return from an inner finally before jumping
                     self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
                     if has_handler {
@@ -896,18 +1575,64 @@ impl<'a> Compiler<'a> {
                 } else if let Some(e) = opt_expr {
                     let r = self.cur_mut().alloc_reg();
                     self.compile_expr_into(e, r)?;
-                    if is_async && is_generator {
+                    for it in iters_to_close {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::IterClose,
+                            it.close_flag,
+                            0,
+                            it.iter_reg,
+                            it.done_reg,
+                        ));
+                    }
+                    if is_derived_ctor {
+                        let this_atom = self.interner.intern("\x01this");
+                        if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
+                            let treg = self.cur().locals[loc_idx].reg;
+                            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 7, r, r, treg));
+                        }
+                    } else if is_async && is_generator {
                         self.cur_mut().emit(Instr::new(Op::Await, r, r, 0));
                     } else if is_async {
                         self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
                     }
                     self.cur_mut().emit(Instr::new(Op::Return, 0, r, 0));
+                } else if is_derived_ctor {
+                    for it in iters_to_close {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::IterClose,
+                            it.close_flag,
+                            0,
+                            it.iter_reg,
+                            it.done_reg,
+                        ));
+                    }
+                    let r = self.cur_mut().alloc_reg();
+                    self.emit_load_this(r);
+                    self.cur_mut().emit(Instr::new(Op::Return, 0, r, 0));
                 } else if is_async && !is_generator {
+                    for it in iters_to_close {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::IterClose,
+                            it.close_flag,
+                            0,
+                            it.iter_reg,
+                            it.done_reg,
+                        ));
+                    }
                     let r = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, r, 0, 0));
                     self.cur_mut().emit(Instr::new(Op::WrapPromise, r, r, 0));
                     self.cur_mut().emit(Instr::new(Op::Return, 0, r, 0));
                 } else {
+                    for it in iters_to_close {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::IterClose,
+                            it.close_flag,
+                            0,
+                            it.iter_reg,
+                            it.done_reg,
+                        ));
+                    }
                     self.cur_mut().emit(Instr::new(Op::ReturnUndefined, 0, 0, 0));
                 }
             }
@@ -915,19 +1640,15 @@ impl<'a> Compiler<'a> {
                 let target_idx = self
                     .find_loop(*label, true)
                     .ok_or_else(|| CompileError::new("Illegal break statement", stmt.span))?;
-                let jump = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
-                self.cur_mut().loops[target_idx].break_patches.push(jump);
+                self.emit_flush_completions(target_idx);
+                self.emit_break_or_continue(target_idx, true);
             }
             StmtKind::Continue(label) => {
                 let target_idx = self
                     .find_loop(*label, false)
                     .ok_or_else(|| CompileError::new("Illegal continue statement", stmt.span))?;
-                if let Some(pc) = self.cur().loops[target_idx].continue_target {
-                    self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, pc as u32));
-                } else {
-                    let jump = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
-                    self.cur_mut().loops[target_idx].continue_patches.push(jump);
-                }
+                self.emit_flush_completions(target_idx);
+                self.emit_break_or_continue(target_idx, false);
             }
             StmtKind::Throw(expr) => {
                 let r = self.cur_mut().alloc_reg();
@@ -935,7 +1656,7 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().emit(Instr::new(Op::Throw, 0, r, 0));
             }
             StmtKind::Try { block, catch, finally } => {
-                self.compile_try(block, catch.as_ref(), finally.as_deref())?;
+                self.compile_try(block, catch.as_ref(), finally.as_deref(), script_result)?;
             }
             StmtKind::Labeled { label, body } => {
                 let is_loop = matches!(
@@ -947,33 +1668,80 @@ impl<'a> Compiler<'a> {
                         | StmtKind::ForOf { .. }
                 );
                 if is_loop {
-                    let loop_len_before = self.cur().loops.len();
-                    // Compile loop with label attached
-                    self.compile_labeled_loop(*label, body)?;
-                    let _ = loop_len_before;
+                    self.compile_labeled_loop(*label, body, script_result)?;
                 } else {
                     let scope_depth = self.cur().scope_depth;
-                    self.cur_mut().loops.push(LoopCtx {
-                        label: Some(*label),
-                        continue_target: None,
-                        continue_patches: Vec::new(),
-                        break_patches: Vec::new(),
-                        scope_depth,
-                        is_switch: true,
-                    });
-                    self.compile_stmt(body, None)?;
-                    let exit_pc = self.cur().current_pc();
-                    let lctx = self.cur_mut().loops.pop().unwrap();
-                    for bp in lctx.break_patches {
-                        self.cur_mut().patch_jump(bp, exit_pc);
+                    let with_depth = self.cur().with_depth;
+                    if let Some(res) = script_result {
+                        self.cur_mut().chunk.skip_jit = true;
+                        let lbl_res = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, lbl_res, 0, 0));
+                        let cslen = self.cur().completion_stack.len();
+                        self.cur_mut().loops.push(LoopCtx {
+                            label: Some(*label),
+                            continue_target: None,
+                            continue_patches: Vec::new(),
+                            break_patches: Vec::new(),
+                            scope_depth,
+                            with_depth,
+                            is_switch: true,
+                            completion_target: Some(lbl_res),
+                            completion_stack_len: cslen,
+                        });
+                        self.cur_mut().completion_stack.push((lbl_res, false));
+                        self.compile_stmt(body, Some(lbl_res))?;
+                        self.cur_mut().completion_stack.pop();
+                        self.emit_merge_if_not_empty(res, lbl_res);
+                        let j_normal_end = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                        let break_pc = self.cur().current_pc();
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 20, res, lbl_res, 0));
+                        let end_pc = self.cur().current_pc();
+                        self.cur_mut().patch_jump(j_normal_end, end_pc);
+                        let lctx = self.cur_mut().loops.pop().unwrap();
+                        for bp in lctx.break_patches {
+                            self.cur_mut().patch_jump(bp, break_pc);
+                        }
+                    } else {
+                        let cslen = self.cur().completion_stack.len();
+                        self.cur_mut().loops.push(LoopCtx {
+                            label: Some(*label),
+                            continue_target: None,
+                            continue_patches: Vec::new(),
+                            break_patches: Vec::new(),
+                            scope_depth,
+                            with_depth,
+                            is_switch: true,
+                            completion_target: None,
+                            completion_stack_len: cslen,
+                        });
+                        self.compile_stmt(body, None)?;
+                        let exit_pc = self.cur().current_pc();
+                        let lctx = self.cur_mut().loops.pop().unwrap();
+                        for bp in lctx.break_patches {
+                            self.cur_mut().patch_jump(bp, exit_pc);
+                        }
                     }
                 }
             }
             StmtKind::With { obj, body } => {
+                self.cur_mut().chunk.skip_jit = true;
                 let obj_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(obj, obj_reg)?;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 10, 0, obj_reg, 0));
                 self.cur_mut().free_temps_to(obj_reg);
-                self.compile_stmt(body, script_result)?;
+                self.cur_mut().with_depth += 1;
+                if let Some(res) = script_result {
+                    let w_res = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, w_res, 0, 0));
+                    self.cur_mut().completion_stack.push((w_res, true));
+                    self.compile_stmt(body, Some(w_res))?;
+                    self.cur_mut().completion_stack.pop();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 20, res, w_res, 0));
+                } else {
+                    self.compile_stmt(body, None)?;
+                }
+                self.cur_mut().with_depth -= 1;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 11, 0, 0, 0));
             }
             StmtKind::ClassDecl(cls) => {
                 let is_global = self.cur().is_script && self.cur().scope_depth == 0;
@@ -1015,75 +1783,260 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn compile_labeled_loop(&mut self, label: Atom, body: &Stmt) -> Result<(), CompileError> {
+    fn compile_labeled_loop(
+        &mut self,
+        label: Atom,
+        body: &Stmt,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
         match &body.kind {
             StmtKind::For { init, test, update, body: inner } => {
-                let has_lex = matches!(init, Some(ForInit::VarDecl(VarKind::Let | VarKind::Const, _)));
-                if has_lex { self.cur_mut().begin_scope(); }
-                if let Some(init) = init {
-                    match init {
-                        ForInit::VarDecl(kind, decls) => {
-                            let is_global = self.cur().is_script && self.cur().scope_depth == 0;
-                            for d in decls {
-                                self.compile_var_declarator(d, *kind, is_global, *kind == VarKind::Const)?;
+                self.compile_for(Some(label), init.as_ref(), test.as_ref(), update.as_ref(), inner, script_result)
+            }
+            StmtKind::While { test, body: inner } => self.compile_while(Some(label), test, inner, script_result),
+            StmtKind::DoWhile { body: inner, test } => {
+                self.compile_do_while(Some(label), inner, test, script_result)
+            }
+            StmtKind::ForIn { lhs, rhs, body: inner } => {
+                self.compile_for_in(Some(label), lhs, rhs, inner, script_result)
+            }
+            StmtKind::ForOf { lhs, rhs, body: inner, is_await } => {
+                self.compile_for_of(Some(label), lhs, rhs, inner, *is_await, script_result)
+            }
+            _ => self.compile_stmt(body, script_result),
+        }
+    }
+
+    fn compile_while(
+        &mut self,
+        label: Option<Atom>,
+        test: &Expr,
+        body: &Stmt,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
+        let loop_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let lv = self.cur_mut().alloc_reg();
+            let ir = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
+            (lv, ir)
+        });
+        let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
+        self.cur_mut().loops.push(LoopCtx {
+            label,
+            continue_target: Some(loop_start),
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+            scope_depth,
+            with_depth,
+            is_switch: false,
+            completion_target: loop_res.map(|(lv, _)| lv),
+            completion_stack_len: cslen,
+        });
+        let jump_exit = self.compile_cond_jump_false(test)?;
+        if let Some((lv, ir)) = loop_res {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, ir, 0, 0));
+            self.cur_mut().completion_stack.push((ir, false));
+            self.compile_stmt(body, Some(ir))?;
+            self.cur_mut().completion_stack.pop();
+            self.emit_merge_if_not_empty(lv, ir);
+        } else {
+            self.compile_stmt(body, None)?;
+        }
+        self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_start as u32));
+        let exit_pc = self.cur().current_pc();
+        self.patch_cond_jump(jump_exit, exit_pc)?;
+        let lctx = self.cur_mut().loops.pop().unwrap();
+        for bp in lctx.break_patches {
+            self.cur_mut().patch_jump(bp, exit_pc);
+        }
+        if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
+            self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
+        }
+        Ok(())
+    }
+
+    fn compile_do_while(
+        &mut self,
+        label: Option<Atom>,
+        body: &Stmt,
+        test: &Expr,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
+        let loop_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let lv = self.cur_mut().alloc_reg();
+            let ir = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
+            (lv, ir)
+        });
+        let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
+        self.cur_mut().loops.push(LoopCtx {
+            label,
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+            scope_depth,
+            with_depth,
+            is_switch: false,
+            completion_target: loop_res.map(|(lv, _)| lv),
+            completion_stack_len: cslen,
+        });
+        if let Some((lv, ir)) = loop_res {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, ir, 0, 0));
+            self.cur_mut().completion_stack.push((ir, false));
+            self.compile_stmt(body, Some(ir))?;
+            self.cur_mut().completion_stack.pop();
+            self.emit_merge_if_not_empty(lv, ir);
+        } else {
+            self.compile_stmt(body, None)?;
+        }
+        let test_pc = self.cur().current_pc();
+        let cond_reg = self.cur_mut().alloc_reg();
+        self.compile_expr_into(test, cond_reg)?;
+        self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, cond_reg, loop_start as u32));
+        let exit_pc = self.cur().current_pc();
+        let lctx = self.cur_mut().loops.pop().unwrap();
+        for cp in lctx.continue_patches {
+            self.cur_mut().patch_jump(cp, test_pc);
+        }
+        for bp in lctx.break_patches {
+            self.cur_mut().patch_jump(bp, exit_pc);
+        }
+        if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
+            self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
+        }
+        Ok(())
+    }
+
+    fn compile_for(
+        &mut self,
+        label: Option<Atom>,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
+        let for_using = match init {
+            Some(ForInit::VarDecl(VarKind::Using, _)) => Some(false),
+            Some(ForInit::VarDecl(VarKind::AwaitUsing, _)) => Some(true),
+            _ => None,
+        };
+        let has_lex_scope =
+            for_using.is_none() && matches!(init, Some(ForInit::VarDecl(VarKind::Let | VarKind::Const, _)));
+        let for_dispose = for_using.map(|is_async| self.begin_dispose_scope(is_async));
+        let locals_mark = self.cur().locals.len();
+        if has_lex_scope {
+            self.cur_mut().begin_scope();
+        }
+        if let Some(init) = init {
+            match init {
+                ForInit::VarDecl(kind, decls) => {
+                    if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                        for d in decls {
+                            if let BindingPattern::Ident(name, _) = d.pattern {
+                                let reg = self.cur_mut().declare_local_kind(name, 1);
+                                if let Some(loc) = self.cur_mut().locals.last_mut() {
+                                    loc.is_tdz_checked = true;
+                                }
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
                             }
                         }
-                        ForInit::Expr(e) => {
-                            let t = self.cur_mut().alloc_reg();
-                            self.compile_expr_into(e, t)?;
-                            self.cur_mut().free_temps_to(t);
-                        }
+                    }
+                    let is_using = matches!(kind, VarKind::Using | VarKind::AwaitUsing);
+                    let is_global = !is_using
+                        && self.cur().is_script
+                        && (*kind == VarKind::Var || self.cur().scope_depth == 0);
+                    let is_const = matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing);
+                    for d in decls {
+                        self.compile_var_declarator(d, *kind, is_global, is_const)?;
                     }
                 }
-                let cond_pc = self.cur().current_pc();
-                let scope_depth = self.cur().scope_depth;
-                self.cur_mut().loops.push(LoopCtx {
-                    label: Some(label),
-                    continue_target: None,
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                    scope_depth,
-                    is_switch: false,
-                });
-                let je = if let Some(t) = test { Some(self.compile_cond_jump_false(t)?) } else { None };
-                self.compile_stmt(inner, None)?;
-                let upd_pc = self.cur().current_pc();
-                if let Some(u) = update {
-                    let t = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(u, t)?;
-                    self.cur_mut().free_temps_to(t);
+                ForInit::Expr(e) => {
+                    self.compile_expr_discard(e)?;
                 }
-                self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
-                let exit_pc = self.cur().current_pc();
-                if let Some(je) = je { self.patch_cond_jump(je, exit_pc)?; }
-                let lctx = self.cur_mut().loops.pop().unwrap();
-                for cp in lctx.continue_patches { self.cur_mut().patch_jump(cp, upd_pc); }
-                for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
-                if has_lex { self.cur_mut().end_scope(); }
-                Ok(())
             }
-            StmtKind::While { test, body: inner } => {
-                let loop_start = self.cur().current_pc();
-                let scope_depth = self.cur().scope_depth;
-                self.cur_mut().loops.push(LoopCtx {
-                    label: Some(label),
-                    continue_target: Some(loop_start),
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                    scope_depth,
-                    is_switch: false,
-                });
-                let je = self.compile_cond_jump_false(test)?;
-                self.compile_stmt(inner, None)?;
-                self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_start as u32));
-                let exit_pc = self.cur().current_pc();
-                self.patch_cond_jump(je, exit_pc)?;
-                let lctx = self.cur_mut().loops.pop().unwrap();
-                for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
-                Ok(())
-            }
-            _ => self.compile_stmt(body, None),
         }
+        let header_locals_end = self.cur().locals.len();
+        let loop_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let lv = self.cur_mut().alloc_reg();
+            let ir = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
+            (lv, ir)
+        });
+        let cond_pc = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
+        self.cur_mut().loops.push(LoopCtx {
+            label,
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+            scope_depth,
+            with_depth,
+            is_switch: false,
+            completion_target: loop_res.map(|(lv, _)| lv),
+            completion_stack_len: cslen,
+        });
+        let jump_exit = if let Some(test_expr) = test {
+            Some(self.compile_cond_jump_false(test_expr)?)
+        } else {
+            None
+        };
+        if let Some((lv, ir)) = loop_res {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, ir, 0, 0));
+            self.cur_mut().completion_stack.push((ir, false));
+            self.compile_stmt(body, Some(ir))?;
+            self.cur_mut().completion_stack.pop();
+            self.emit_merge_if_not_empty(lv, ir);
+        } else {
+            self.compile_stmt(body, None)?;
+        }
+        let update_pc = self.cur().current_pc();
+        if has_lex_scope {
+            let lowest_cap = self.cur().locals[locals_mark..header_locals_end]
+                .iter()
+                .filter(|l| l.captured)
+                .map(|l| l.reg)
+                .min();
+            if let Some(from_reg) = lowest_cap {
+                self.cur_mut().emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
+            }
+        }
+        if let Some(upd) = update {
+            self.compile_expr_discard(upd)?;
+        }
+        self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
+        let exit_pc = self.cur().current_pc();
+        if let Some(je) = jump_exit {
+            self.patch_cond_jump(je, exit_pc)?;
+        }
+        let lctx = self.cur_mut().loops.pop().unwrap();
+        for cp in lctx.continue_patches {
+            self.cur_mut().patch_jump(cp, update_pc);
+        }
+        for bp in lctx.break_patches {
+            self.cur_mut().patch_jump(bp, exit_pc);
+        }
+        if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
+            self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
+        }
+        if has_lex_scope {
+            self.cur_mut().end_scope();
+        }
+        if let Some(df) = for_dispose {
+            self.end_dispose_scope(df)?;
+        }
+        Ok(())
     }
 
     fn find_loop(&self, label: Option<Atom>, allow_switch: bool) -> Option<usize> {
@@ -1099,7 +2052,14 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    fn compile_for_in(&mut self, lhs: &ForLhs, rhs: &Expr, body: &Stmt) -> Result<(), CompileError> {
+    fn compile_for_in(
+        &mut self,
+        label: Option<Atom>,
+        lhs: &ForLhs,
+        rhs: &Expr,
+        body: &Stmt,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
         self.cur_mut().begin_scope();
         let obj_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(rhs, obj_reg)?;
@@ -1110,16 +2070,28 @@ impl<'a> Compiler<'a> {
         let len_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::new(Op::GetLength, len_reg, keys_reg, 0));
         let key_reg = self.cur_mut().alloc_reg();
+        let loop_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let lv = self.cur_mut().alloc_reg();
+            let ir = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
+            (lv, ir)
+        });
 
         let cond_pc = self.cur().current_pc();
         let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
         self.cur_mut().loops.push(LoopCtx {
-            label: None,
+            label,
             continue_target: None,
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
             scope_depth,
+            with_depth,
             is_switch: false,
+            completion_target: loop_res.map(|(lv, _)| lv),
+            completion_stack_len: cslen,
         });
 
         let cmp_reg = self.cur_mut().alloc_reg();
@@ -1128,7 +2100,15 @@ impl<'a> Compiler<'a> {
         self.cur_mut().emit(Instr::new(Op::GetElem, key_reg, keys_reg, idx_reg));
 
         self.bind_for_lhs(lhs, key_reg)?;
-        self.compile_stmt(body, None)?;
+        if let Some((lv, ir)) = loop_res {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, ir, 0, 0));
+            self.cur_mut().completion_stack.push((ir, false));
+            self.compile_stmt(body, Some(ir))?;
+            self.cur_mut().completion_stack.pop();
+            self.emit_merge_if_not_empty(lv, ir);
+        } else {
+            self.compile_stmt(body, None)?;
+        }
 
         let upd_pc = self.cur().current_pc();
         self.cur_mut().emit(Instr::new(Op::Inc, idx_reg, 0, 0));
@@ -1139,11 +2119,22 @@ impl<'a> Compiler<'a> {
         let lctx = self.cur_mut().loops.pop().unwrap();
         for cp in lctx.continue_patches { self.cur_mut().patch_jump(cp, upd_pc); }
         for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
+        if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
+            self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
+        }
         self.cur_mut().end_scope();
         Ok(())
     }
 
-    fn compile_for_of(&mut self, lhs: &ForLhs, rhs: &Expr, body: &Stmt, is_await: bool) -> Result<(), CompileError> {
+    fn compile_for_of(
+        &mut self,
+        label: Option<Atom>,
+        lhs: &ForLhs,
+        rhs: &Expr,
+        body: &Stmt,
+        is_await: bool,
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
         self.cur_mut().begin_scope();
         let iterable_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(rhs, iterable_reg)?;
@@ -1153,33 +2144,75 @@ impl<'a> Compiler<'a> {
         let val_reg = self.cur_mut().alloc_reg();
         let done_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, done_reg, 0, 0));
+        let loop_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let lv = self.cur_mut().alloc_reg();
+            let ir = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
+            (lv, ir)
+        });
 
         let loop_pc = self.cur().current_pc();
         let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
         self.cur_mut().loops.push(LoopCtx {
-            label: None,
+            label,
             continue_target: Some(loop_pc),
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
             scope_depth,
+            with_depth,
             is_switch: false,
+            completion_target: loop_res.map(|(lv, _)| lv),
+            completion_stack_len: cslen,
         });
 
         self.cur_mut().emit(Instr::with_flags(Op::IterNext, async_flag, val_reg, iter_reg, done_reg));
         let exit_jump = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, done_reg, 0));
 
+        let close_flag = if is_await { 2 } else { 0 };
+        let loop_depth = self.cur().loops.len();
+        let finally_depth = self.cur().finally_stack.len();
+        self.cur_mut().iter_close_stack.push(ActiveIterCtx {
+            iter_reg,
+            done_reg,
+            close_flag,
+            loop_depth,
+            finally_depth,
+        });
+        let iter_using = match lhs {
+            ForLhs::VarDecl(VarKind::Using, _) => Some(false),
+            ForLhs::VarDecl(VarKind::AwaitUsing, _) => Some(true),
+            _ => None,
+        };
+        let iter_dispose = iter_using.map(|is_async_u| self.begin_dispose_scope(is_async_u));
         self.bind_for_lhs(lhs, val_reg)?;
-        self.compile_stmt(body, None)?;
+        if let Some((lv, ir)) = loop_res {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, ir, 0, 0));
+            self.cur_mut().completion_stack.push((ir, false));
+            self.compile_stmt(body, Some(ir))?;
+            self.cur_mut().completion_stack.pop();
+            self.emit_merge_if_not_empty(lv, ir);
+        } else {
+            self.compile_stmt(body, None)?;
+        }
+        if let Some(df) = iter_dispose {
+            self.end_dispose_scope(df)?;
+        }
+        self.cur_mut().iter_close_stack.pop();
 
         self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
         let break_close_pc = self.cur().current_pc();
-        let close_flag = if is_await { 2 } else { 0 };
         self.cur_mut().emit(Instr::with_flags(Op::IterClose, close_flag, 0, iter_reg, done_reg));
         let exit_pc = self.cur().current_pc();
         self.cur_mut().patch_jump(exit_jump, exit_pc);
 
         let lctx = self.cur_mut().loops.pop().unwrap();
         for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, break_close_pc); }
+        if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
+            self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
+        }
         self.cur_mut().end_scope();
         Ok(())
     }
@@ -1187,26 +2220,76 @@ impl<'a> Compiler<'a> {
     fn bind_for_lhs(&mut self, lhs: &ForLhs, val_reg: u16) -> Result<(), CompileError> {
         match lhs {
             ForLhs::VarDecl(kind, pat) => {
-                let is_const = *kind == VarKind::Const;
-                let is_global = self.cur().is_script && *kind == VarKind::Var;
-                self.compile_bind_pattern(pat, val_reg, is_global, is_const)
+                let is_using = matches!(kind, VarKind::Using | VarKind::AwaitUsing);
+                let is_const = matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing);
+                let is_global = !is_using && self.cur().is_script && *kind == VarKind::Var;
+                self.compile_bind_pattern(pat, val_reg, is_global, is_const)?;
+                if is_using {
+                    if let Some(&list_reg) = self.cur().dispose_list_stack.last() {
+                        let is_await_u = u16::from(*kind == VarKind::AwaitUsing);
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::LoadSuperCtor,
+                            25,
+                            list_reg,
+                            val_reg,
+                            is_await_u,
+                        ));
+                    }
+                }
+                Ok(())
             }
             ForLhs::Target(expr) => self.compile_assign_target(expr, val_reg),
         }
     }
 
-    fn compile_switch(&mut self, discriminant: &Expr, cases: &[SwitchCase]) -> Result<(), CompileError> {
+    fn compile_switch(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[SwitchCase],
+        script_result: Option<u16>,
+    ) -> Result<(), CompileError> {
         let disc_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(discriminant, disc_reg)?;
+        let sw_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let r = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, r, 0, 0));
+            r
+        });
         let scope_depth = self.cur().scope_depth;
+        let with_depth = self.cur().with_depth;
+        let cslen = self.cur().completion_stack.len();
         self.cur_mut().loops.push(LoopCtx {
             label: None,
             continue_target: None,
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
             scope_depth,
+            with_depth,
             is_switch: true,
+            completion_target: sw_res,
+            completion_stack_len: cslen,
         });
+        if let Some(r) = sw_res {
+            self.cur_mut().completion_stack.push((r, true));
+        }
+
+        let mut sw_has_using = false;
+        let mut sw_has_await_using = false;
+        for c in cases {
+            let (u, au) = stmts_using_info(&c.consequent);
+            sw_has_using |= u;
+            sw_has_await_using |= au;
+        }
+        let sw_dispose = if sw_has_using {
+            let f = self.begin_dispose_scope(sw_has_await_using);
+            for c in cases {
+                self.predeclare_using_tdz(&c.consequent);
+            }
+            Some(f)
+        } else {
+            None
+        };
 
         let mut case_jumps = Vec::with_capacity(cases.len());
         let mut default_idx = None;
@@ -1229,10 +2312,10 @@ impl<'a> Compiler<'a> {
         for (i, c) in cases.iter().enumerate() {
             case_pcs[i] = self.cur().current_pc();
             for s in &c.consequent {
-                self.compile_stmt(s, None)?;
+                self.compile_stmt(s, sw_res)?;
             }
         }
-        let exit_pc = self.cur().current_pc();
+        let cases_end_pc = self.cur().current_pc();
 
         for (i, j) in case_jumps {
             self.cur_mut().patch_jump(j, case_pcs[i]);
@@ -1240,11 +2323,21 @@ impl<'a> Compiler<'a> {
         if let Some(di) = default_idx {
             self.cur_mut().patch_jump(default_jump, case_pcs[di]);
         } else {
-            self.cur_mut().patch_jump(default_jump, exit_pc);
+            self.cur_mut().patch_jump(default_jump, cases_end_pc);
+        }
+        if let Some(df) = sw_dispose {
+            self.end_dispose_scope(df)?;
+        }
+        let exit_pc = self.cur().current_pc();
+        if sw_res.is_some() {
+            self.cur_mut().completion_stack.pop();
         }
         let lctx = self.cur_mut().loops.pop().unwrap();
         for bp in lctx.break_patches {
             self.cur_mut().patch_jump(bp, exit_pc);
+        }
+        if let (Some(res), Some(r)) = (script_result, sw_res) {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 20, res, r, 0));
         }
         Ok(())
     }
@@ -1254,36 +2347,65 @@ impl<'a> Compiler<'a> {
         block: &[Stmt],
         catch: Option<&CatchClause>,
         finally: Option<&[Stmt]>,
+        script_result: Option<u16>,
     ) -> Result<(), CompileError> {
         let has_finally = finally.is_some();
         // Pin `err_reg`, `ret_val_reg`, and `ret_flag_reg` in a lexical scope so
         // `free_temps_to` inside `try`/`catch`/`finally` never reclaims or clobbers them!
         self.cur_mut().begin_scope();
         let err_reg = self.cur_mut().declare_local(atoms::EMPTY, false);
-        let (ret_val_reg, ret_flag_reg) = if has_finally {
+        let try_res = script_result.map(|_| {
+            self.cur_mut().chunk.skip_jit = true;
+            let r = self.cur_mut().declare_local(atoms::EMPTY, false);
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, r, 0, 0));
+            r
+        });
+        let (ret_val_reg, exit_kind_reg) = if has_finally {
             let rv = self.cur_mut().declare_local(atoms::EMPTY, false);
-            let rf = self.cur_mut().declare_local(atoms::EMPTY, false);
+            let ek = self.cur_mut().declare_local(atoms::EMPTY, false);
             self.cur_mut().emit(Instr::new(Op::LoadUndefined, rv, 0, 0));
-            self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, rf, 0, 0));
+            self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, ek, 0));
+            let wd = self.cur().with_depth;
+            let ld = self.cur().loops.len();
             self.cur_mut().finally_stack.push(FinallyCtx {
                 ret_val_reg: rv,
-                ret_flag_reg: rf,
+                exit_kind_reg: ek,
+                exit_targets: Vec::new(),
                 return_jumps: Vec::new(),
                 has_active_handler: true,
+                with_depth: wd,
+                loop_depth: ld,
             });
-            (rv, rf)
+            (rv, ek)
         } else {
             (0, 0)
         };
 
         let push_idx = self.cur_mut().emit(Instr::new(Op::PushHandler, err_reg, 0xFFFF, 0xFFFF));
+        let try_loop_depth = self.cur().loops.len();
+        self.cur_mut().handler_loop_depths.push(try_loop_depth);
 
+        if let Some(tr) = try_res {
+            self.cur_mut().completion_stack.push((tr, true));
+        }
         self.cur_mut().begin_scope();
+        let (blk_u, blk_au) = stmts_using_info(block);
+        let blk_df = if blk_u {
+            let f = self.begin_dispose_scope(blk_au);
+            self.predeclare_using_tdz(block);
+            Some(f)
+        } else {
+            None
+        };
         for s in block {
-            self.compile_stmt(s, None)?;
+            self.compile_stmt(s, try_res)?;
+        }
+        if let Some(f) = blk_df {
+            self.end_dispose_scope(f)?;
         }
         self.cur_mut().end_scope();
 
+        self.cur_mut().handler_loop_depths.pop();
         self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
         let jump_after_catch = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
 
@@ -1299,18 +2421,39 @@ impl<'a> Compiler<'a> {
                 .with_hint("Split this function into smaller helper functions."));
             }
             catch_pc = cur_pc as u16;
+            if has_finally {
+                self.cur_mut().handler_loop_depths.push(try_loop_depth);
+            }
+            if let Some(tr) = try_res {
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, tr, 0, 0));
+            }
             self.cur_mut().begin_scope();
             if let Some(pat) = &c.param {
                 self.compile_bind_pattern(pat, err_reg, false, false)?;
             }
+            let (c_u, c_au) = stmts_using_info(&c.body);
+            let c_df = if c_u {
+                let f = self.begin_dispose_scope(c_au);
+                self.predeclare_using_tdz(&c.body);
+                Some(f)
+            } else {
+                None
+            };
             for s in &c.body {
-                self.compile_stmt(s, None)?;
+                self.compile_stmt(s, try_res)?;
+            }
+            if let Some(f) = c_df {
+                self.end_dispose_scope(f)?;
             }
             self.cur_mut().end_scope();
             if has_finally {
+                self.cur_mut().handler_loop_depths.pop();
                 // Pop the finally-only handler pushed by unwind_local upon entering catch
                 self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
             }
+        }
+        if try_res.is_some() {
+            self.cur_mut().completion_stack.pop();
         }
 
         let finally_pc_usize = self.cur().current_pc();
@@ -1321,29 +2464,75 @@ impl<'a> Compiler<'a> {
             for rj in fctx.return_jumps {
                 self.cur_mut().patch_jump(rj, finally_pc_usize);
             }
+            self.cur_mut().in_finally_depth += 1;
             self.cur_mut().begin_scope();
+            let (f_u, f_au) = stmts_using_info(fin);
+            let f_df = if f_u {
+                let f = self.begin_dispose_scope(f_au);
+                self.predeclare_using_tdz(fin);
+                Some(f)
+            } else {
+                None
+            };
             for s in fin {
                 self.compile_stmt(s, None)?;
             }
+            if let Some(f) = f_df {
+                self.end_dispose_scope(f)?;
+            }
             self.cur_mut().end_scope();
+            self.cur_mut().in_finally_depth -= 1;
             self.cur_mut().emit(Instr::new(Op::EndFinally, 0, 0, 0));
 
-            // If we entered finally via `return`, complete the pending return now!
-            let skip_ret = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, ret_flag_reg, 0));
-            if let Some(outer) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.ret_flag_reg, f.has_active_handler)) {
-                let (o_rv, o_rf, o_has_h) = outer;
+            // If we entered finally via `return`, `break`, or `continue`, complete it now!
+            let skip_abrupt = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, exit_kind_reg, 0));
+            // Check exit_kind_reg === 1 (return)
+            let one_r = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, one_r, 1));
+            let is_ret = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::StrictEq, is_ret, exit_kind_reg, one_r));
+            let skip_ret = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, is_ret, 0));
+            if let Some(outer) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.exit_kind_reg, f.has_active_handler)) {
+                let (o_rv, o_ek, o_has_h) = outer;
                 self.cur_mut().emit(Instr::new(Op::Move, o_rv, ret_val_reg, 0));
-                self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, o_rf, 0, 0));
+                self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, o_ek, 1));
                 if o_has_h {
                     self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
                 }
                 let oj = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                 self.cur_mut().finally_stack.last_mut().unwrap().return_jumps.push(oj);
             } else {
+                if self.cur().chunk.is_derived_ctor {
+                    let this_atom = self.interner.intern("\x01this");
+                    if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
+                        let treg = self.cur().locals[loc_idx].reg;
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::LoadSuperCtor,
+                            7,
+                            ret_val_reg,
+                            ret_val_reg,
+                            treg,
+                        ));
+                    }
+                }
                 self.cur_mut().emit(Instr::new(Op::Return, 0, ret_val_reg, 0));
             }
             let after_ret = self.cur().current_pc();
             self.cur_mut().patch_jump(skip_ret, after_ret);
+            for (k, &(target_idx, is_break)) in fctx.exit_targets.iter().enumerate() {
+                let kr = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, kr, (2 + k) as i32));
+                let eqr = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::StrictEq, eqr, exit_kind_reg, kr));
+                let skip_k = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, eqr, 0));
+                self.emit_break_or_continue(target_idx, is_break);
+                let after_k = self.cur().current_pc();
+                self.cur_mut().patch_jump(skip_k, after_k);
+                self.cur_mut().free_temps_to(kr);
+            }
+            self.cur_mut().free_temps_to(one_r);
+            let after_abrupt = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip_abrupt, after_abrupt);
             if finally_pc_usize >= 0xFFFF {
                 return Err(CompileError::new(
                     "Exception handler finally offset exceeded 16-bit bytecode limit",
@@ -1359,6 +2548,9 @@ impl<'a> Compiler<'a> {
 
         self.cur_mut().chunk.code[push_idx].a = catch_pc;
         self.cur_mut().chunk.code[push_idx].b = finally_pc;
+        if let (Some(res), Some(tr)) = (script_result, try_res) {
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 20, res, tr, 0));
+        }
         self.cur_mut().end_scope();
         Ok(())
     }
@@ -1372,17 +2564,88 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), CompileError> {
         match &d.pattern {
             BindingPattern::Ident(name, _) => {
-                if is_global {
+                if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    let reg = if let Some(loc) = self
+                        .cur()
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|l| l.depth == self.cur().scope_depth && l.name == *name)
+                    {
+                        loc.reg
+                    } else {
+                        self.cur_mut().declare_local(*name, true)
+                    };
                     let tmp = self.cur_mut().alloc_reg();
                     if let Some(init) = &d.init {
                         self.compile_expr_with_name(init, tmp, Some(*name))?;
-                    } else if kind != VarKind::Var {
-                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, tmp, 0, 0));
                     } else {
                         self.cur_mut().emit(Instr::new(Op::LoadUndefined, tmp, 0, 0));
                     }
-                    self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, tmp, name.0));
+                    self.cur_mut().emit(Instr::new(Op::Move, reg, tmp, 0));
                     self.cur_mut().free_temps_to(tmp);
+                    if let Some(&list_reg) = self.cur().dispose_list_stack.last() {
+                        let is_await_u = u16::from(kind == VarKind::AwaitUsing);
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::LoadSuperCtor,
+                            25,
+                            list_reg,
+                            reg,
+                            is_await_u,
+                        ));
+                    }
+                    return Ok(());
+                }
+                if kind == VarKind::Var && d.init.is_some() && self.cur().should_check_with(*name) {
+                    let init = d.init.as_ref().unwrap();
+                    self.cur_mut().chunk.skip_jit = true;
+                    let wobj = self.cur_mut().alloc_reg();
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wobj, name.0);
+                    wr.flags = 14;
+                    self.cur_mut().emit(wr);
+                    let val = self.cur_mut().alloc_reg();
+                    self.compile_expr_with_name(init, val, Some(*name))?;
+                    let found = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wobj, 0));
+                    let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                    let ic = self.cur_mut().add_prop_ic(*name);
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, val, ic));
+                    let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let normal_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_normal, normal_pc);
+                    if is_global {
+                        self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, val, name.0));
+                    } else {
+                        let reg = if let Some(idx) = self.cur().resolve_local(*name) {
+                            self.cur().locals[idx].reg
+                        } else {
+                            self.cur_mut().declare_local(*name, false)
+                        };
+                        if reg != val {
+                            self.cur_mut().emit(Instr::new(Op::Move, reg, val, 0));
+                        }
+                    }
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
+                    self.cur_mut().free_temps_to(wobj);
+                    return Ok(());
+                }
+                if is_global {
+                    if let Some(init) = &d.init {
+                        let tmp = self.cur_mut().alloc_reg();
+                        self.compile_expr_with_name(init, tmp, Some(*name))?;
+                        self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, tmp, name.0));
+                        self.cur_mut().free_temps_to(tmp);
+                    } else if kind != VarKind::Var {
+                        let tmp = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, tmp, 0, 0));
+                        self.cur_mut().emit(Instr::imm_u32(Op::DefineGlobal, tmp, name.0));
+                        self.cur_mut().free_temps_to(tmp);
+                    } else {
+                        let mut ins = Instr::imm_u32(Op::DefineGlobal, 0, name.0);
+                        ins.flags = 1; // hoist: do not overwrite existing global
+                        self.cur_mut().emit(ins);
+                    }
                 } else {
                     let reg = if kind == VarKind::Var {
                         if let Some(idx) = self.cur().resolve_local(*name) {
@@ -1625,8 +2888,13 @@ impl<'a> Compiler<'a> {
     /// Compile an expression returning its register without copying if it's already a local!
     fn compile_expr_ref(&mut self, expr: &Expr) -> Result<u16, CompileError> {
         if let ExprKind::Ident(atom) = expr.kind {
-            if let Some(loc_idx) = self.cur().resolve_local(atom) {
-                return Ok(self.cur().locals[loc_idx].reg);
+            if !self.cur().should_check_with(atom) {
+                if let Some(loc_idx) = self.cur().resolve_local(atom) {
+                    let loc = self.cur().locals[loc_idx];
+                    if !loc.is_tdz_checked {
+                        return Ok(loc.reg);
+                    }
+                }
             }
         }
         let dst = self.cur_mut().alloc_reg();
@@ -1699,32 +2967,67 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, dst, ci));
             }
             ExprKind::This => {
-                self.cur_mut().emit(Instr::new(Op::LoadThis, dst, 0, 0));
+                self.emit_load_this(dst);
             }
             ExprKind::Super => {
-                self.cur_mut().emit(Instr::new(Op::LoadSuperProto, dst, 0, 0));
+                self.emit_load_super_proto(dst);
             }
             ExprKind::NewTarget => {
-                self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+                if self.cur().chunk.is_arrow {
+                    let nt_atom = self.interner.intern("\x01new_target");
+                    let fn_idx = self.stack.len() - 1;
+                    if let Some(uv) = self.resolve_upvalue(fn_idx, nt_atom) {
+                        self.cur_mut().emit(Instr::new(Op::GetUpvalue, dst, uv, 0));
+                    } else {
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+                    }
+                } else {
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 1, dst, 0, 0));
+                }
             }
             ExprKind::Paren(inner) => {
                 self.compile_expr_into(inner, dst)?;
             }
             ExprKind::Ident(atom) => {
-                if *atom == atoms::UNDEFINED && self.cur().resolve_local(*atom).is_none() {
-                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
-                } else if let Some(loc_idx) = self.cur().resolve_local(*atom) {
-                    let src = self.cur().locals[loc_idx].reg;
-                    if src != dst {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, src, 0));
+                let with_done = if self.cur().should_check_with(*atom) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, dst, atom.0);
+                    wr.flags = 12;
+                    self.cur_mut().emit(wr);
+                    let found = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, dst, 0));
+                    let j_done = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, found, 0));
+                    self.cur_mut().free_temps_to(found);
+                    Some(j_done)
+                } else {
+                    None
+                };
+                if let Some(loc_idx) = self.cur().resolve_local(*atom) {
+                    let loc = self.cur().locals[loc_idx];
+                    if loc.is_tdz_checked {
+                        self.cur_mut().chunk.skip_jit = true;
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, dst, loc.reg, 0));
+                    } else if loc.reg != dst {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc.reg, 0));
                     }
                 } else {
                     let fn_idx = self.stack.len() - 1;
-                    if let Some(uv) = self.resolve_upvalue(fn_idx, *atom) {
+                    if let Some((uv, _, is_tdz)) = self.resolve_upvalue_meta(fn_idx, *atom) {
                         self.cur_mut().emit(Instr::new(Op::GetUpvalue, dst, uv, 0));
+                        if is_tdz {
+                            self.cur_mut().chunk.skip_jit = true;
+                            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, dst, dst, 0));
+                        }
+                    } else if *atom == atoms::UNDEFINED {
+                        self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
                     } else {
                         self.cur_mut().emit(Instr::imm_u32(Op::GetGlobal, dst, atom.0));
                     }
+                }
+                if let Some(j_done) = with_done {
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
                 }
             }
             ExprKind::Template { quasis, exprs } => {
@@ -1758,7 +3061,8 @@ impl<'a> Compiler<'a> {
                         match e {
                             ArrayElem::Hole => {
                                 let u = self.cur_mut().alloc_reg();
-                                self.cur_mut().emit(Instr::new(Op::LoadUndefined, u, 0, 0));
+                                self.cur_mut().chunk.skip_jit = true;
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, u, 0, 0));
                                 self.cur_mut().emit(Instr::new(Op::ArrayPush, dst, u, 0));
                                 self.cur_mut().free_temps_to(u);
                             }
@@ -1832,7 +3136,8 @@ impl<'a> Compiler<'a> {
                                 has_dup = true;
                             }
                             keys.push(atom);
-                            self.compile_expr_with_name(value, base + i as u16, Some(atom))?;
+                            let inferred = if atom == atoms::PROTO { None } else { Some(atom) };
+                            self.compile_expr_with_name(value, base + i as u16, inferred)?;
                         }
                     }
                     if !has_dup {
@@ -1860,7 +3165,18 @@ impl<'a> Compiler<'a> {
                     for p in props {
                         match p {
                             ObjProp::KeyValue { key, value, .. } => {
-                                let v = self.compile_expr_ref(value)?;
+                                let inferred = match key {
+                                    PropKey::Ident(a) if *a != atoms::PROTO => Some(*a),
+                                    PropKey::Str(s) if &**s != "__proto__" => Some(self.interner.intern(s)),
+                                    _ => None,
+                                };
+                                let v = if let Some(name) = inferred {
+                                    let r = self.cur_mut().alloc_reg();
+                                    self.compile_expr_with_name(value, r, Some(name))?;
+                                    r
+                                } else {
+                                    self.compile_expr_ref(value)?
+                                };
                                 self.emit_define_prop(dst, key, v)?;
                             }
                             ObjProp::CoverInit { span, .. } => {
@@ -1906,7 +3222,17 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            ExprKind::FnExpr(func) | ExprKind::Arrow(func) => {
+            ExprKind::FnExpr(func) => {
+                let ci = self.compile_function_opts(
+                    func,
+                    FnCompileOpts {
+                        bind_self_name: func.name.is_some(),
+                        ..FnCompileOpts::default()
+                    },
+                )?;
+                self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, dst, ci));
+            }
+            ExprKind::Arrow(func) => {
                 let ci = self.compile_function(func)?;
                 self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, dst, ci));
             }
@@ -1920,48 +3246,132 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
                 }
                 UnaryOp::Typeof => {
-                    if let ExprKind::Ident(atom) = arg.kind {
-                        if self.cur().resolve_local(atom).is_none() {
+                    let mut inner_arg: &Expr = arg;
+                    while let ExprKind::Paren(p) = &inner_arg.kind {
+                        inner_arg = p;
+                    }
+                    if let ExprKind::Ident(atom) = inner_arg.kind {
+                        let with_done = if self.cur().should_check_with(atom) {
+                            self.cur_mut().chunk.skip_jit = true;
+                            let wt = self.cur_mut().alloc_reg();
+                            let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wt, atom.0);
+                            wr.flags = 12;
+                            self.cur_mut().emit(wr);
+                            let found = self.cur_mut().alloc_reg();
+                            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wt, 0));
+                            let j_fallback = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                            self.cur_mut().emit(Instr::new(Op::Typeof, dst, wt, 0));
+                            let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                            let fb_pc = self.cur().current_pc();
+                            self.cur_mut().patch_jump(j_fallback, fb_pc);
+                            self.cur_mut().free_temps_to(wt);
+                            Some(j_done)
+                        } else {
+                            None
+                        };
+                        if let Some(loc_idx) = self.cur().resolve_local(atom) {
+                            let loc = self.cur().locals[loc_idx];
+                            if loc.is_tdz_checked {
+                                let t = self.cur_mut().alloc_reg();
+                                self.cur_mut().chunk.skip_jit = true;
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, t, loc.reg, 0));
+                                self.cur_mut().emit(Instr::new(Op::Typeof, dst, t, 0));
+                            } else {
+                                self.cur_mut().emit(Instr::new(Op::Typeof, dst, loc.reg, 0));
+                            }
+                        } else {
                             let fn_idx = self.stack.len() - 1;
-                            if let Some(uv) = self.resolve_upvalue(fn_idx, atom) {
+                            if let Some((uv, _, is_tdz)) = self.resolve_upvalue_meta(fn_idx, atom) {
                                 let t = self.cur_mut().alloc_reg();
                                 self.cur_mut().emit(Instr::new(Op::GetUpvalue, t, uv, 0));
+                                if is_tdz {
+                                    self.cur_mut().chunk.skip_jit = true;
+                                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, t, t, 0));
+                                }
                                 self.cur_mut().emit(Instr::new(Op::Typeof, dst, t, 0));
                             } else {
                                 self.cur_mut().emit(Instr::imm_u32(Op::TypeofGlobal, dst, atom.0));
                             }
-                        } else {
-                            let src = self.compile_expr_ref(arg)?;
-                            self.cur_mut().emit(Instr::new(Op::Typeof, dst, src, 0));
+                        }
+                        if let Some(j_done) = with_done {
+                            let done_pc = self.cur().current_pc();
+                            self.cur_mut().patch_jump(j_done, done_pc);
                         }
                     } else {
                         let src = self.compile_expr_ref(arg)?;
                         self.cur_mut().emit(Instr::new(Op::Typeof, dst, src, 0));
                     }
                 }
-                UnaryOp::Delete => match &arg.kind {
-                    ExprKind::PrivateMember { .. } => {
-                        return Err(CompileError::new(
-                            "Private fields can not be deleted",
-                            expr.span,
-                        ));
+                UnaryOp::Delete => {
+                    let mut inner_arg: &Expr = arg;
+                    while let ExprKind::Paren(p) = &inner_arg.kind {
+                        inner_arg = p;
                     }
-                    ExprKind::Member { object, prop, .. } => {
-                        let o = self.compile_expr_ref(object)?;
-                        let ic = self.cur_mut().add_prop_ic(*prop);
-                        self.cur_mut().emit(Instr::new(Op::DeleteProp, dst, o, ic));
+                    match &inner_arg.kind {
+                        ExprKind::PrivateMember { .. } => {
+                            return Err(CompileError::new(
+                                "Private fields can not be deleted",
+                                expr.span,
+                            ));
+                        }
+                        ExprKind::Member { object, prop, .. } => {
+                            if matches!(object.kind, ExprKind::Super) {
+                                self.cur_mut().chunk.skip_jit = true;
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 19, 0, 0, 0));
+                            } else {
+                                let o = self.compile_expr_ref(object)?;
+                                let ic = self.cur_mut().add_prop_ic(*prop);
+                                self.cur_mut().emit(Instr::new(Op::DeleteProp, dst, o, ic));
+                            }
+                        }
+                        ExprKind::Index { object, index, .. } => {
+                            if matches!(object.kind, ExprKind::Super) {
+                                let _k = self.compile_expr_ref(index)?;
+                                self.cur_mut().chunk.skip_jit = true;
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 19, 0, 0, 0));
+                            } else {
+                                let o = self.compile_expr_ref(object)?;
+                                let k = self.compile_expr_ref(index)?;
+                                self.cur_mut().emit(Instr::new(Op::DeleteElem, dst, o, k));
+                            }
+                        }
+                        ExprKind::Ident(atom) => {
+                            let with_done = if self.cur().should_check_with(*atom) {
+                                self.cur_mut().chunk.skip_jit = true;
+                                let mut wd = Instr::imm_u32(Op::LoadSuperCtor, dst, atom.0);
+                                wd.flags = 17;
+                                self.cur_mut().emit(wd);
+                                let found = self.cur_mut().alloc_reg();
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, dst, 0));
+                                let j_done = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, found, 0));
+                                self.cur_mut().free_temps_to(found);
+                                Some(j_done)
+                            } else {
+                                None
+                            };
+                            let fn_idx = self.stack.len() - 1;
+                            if self.cur().resolve_local(*atom).is_some()
+                                || self.resolve_upvalue(fn_idx, *atom).is_some()
+                            {
+                                self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 0, dst, 0, 0));
+                            } else {
+                                self.cur_mut().chunk.skip_jit = true;
+                                let mut dg = Instr::imm_u32(Op::LoadSuperCtor, dst, atom.0);
+                                dg.flags = 18;
+                                self.cur_mut().emit(dg);
+                            }
+                            if let Some(j_done) = with_done {
+                                let done_pc = self.cur().current_pc();
+                                self.cur_mut().patch_jump(j_done, done_pc);
+                            }
+                        }
+                        _ => {
+                            let t = self.cur_mut().alloc_reg();
+                            self.compile_expr_into(arg, t)?;
+                            self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, dst, 0, 0));
+                        }
                     }
-                    ExprKind::Index { object, index, .. } => {
-                        let o = self.compile_expr_ref(object)?;
-                        let k = self.compile_expr_ref(index)?;
-                        self.cur_mut().emit(Instr::new(Op::DeleteElem, dst, o, k));
-                    }
-                    _ => {
-                        let t = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(arg, t)?;
-                        self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, dst, 0, 0));
-                    }
-                },
+                }
                 UnaryOp::Neg => {
                     // Constant fold negative literals `-1`
                     if let ExprKind::Int(i) = arg.kind {
@@ -2033,15 +3443,26 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().emit(Instr::new(bin_op, dst, l, r));
             }
             ExprKind::Logical { op, lhs, rhs } => {
-                self.compile_expr_into(lhs, dst)?;
-                let jump = match op {
-                    LogicalOp::And => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                    LogicalOp::Or => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                    LogicalOp::Nullish => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                // Guard against register clobber when `dst` is a local variable read inside `rhs`
+                // (e.g. `t = h ?? t`, `t = cond || t`, `t = flag && t`).
+                let dst_is_local = self.cur().locals.iter().any(|l| l.reg == dst);
+                let out = if dst_is_local {
+                    self.cur_mut().alloc_reg()
+                } else {
+                    dst
                 };
-                self.compile_expr_into(rhs, dst)?;
+                self.compile_expr_into(lhs, out)?;
+                let jump = match op {
+                    LogicalOp::And => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                    LogicalOp::Or => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                    LogicalOp::Nullish => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
+                };
+                self.compile_expr_into(rhs, out)?;
                 let end = self.cur().current_pc();
                 self.cur_mut().patch_jump(jump, end);
+                if out != dst {
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
+                }
             }
             ExprKind::Conditional { test, consequent, alternate } => {
                 let jump_false = self.compile_cond_jump_false(test)?;
@@ -2070,6 +3491,19 @@ impl<'a> Compiler<'a> {
             ExprKind::Member { object, prop, optional } => {
                 if *optional || is_optional_chain(object) {
                     self.compile_optional_chain(expr, dst)?;
+                } else if matches!(object.kind, ExprKind::Super) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let recv = self.cur_mut().alloc_reg();
+                    self.emit_load_this(recv);
+                    self.emit_load_super_proto(dst);
+                    let ic = self.cur_mut().add_prop_ic(*prop);
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::LoadSuperCtor,
+                        22,
+                        dst,
+                        recv,
+                        ic,
+                    ));
                 } else {
                     let obj = self.compile_expr_ref(object)?;
                     if *prop == atoms::LENGTH {
@@ -2102,6 +3536,19 @@ impl<'a> Compiler<'a> {
             ExprKind::Index { object, index, optional } => {
                 if *optional || is_optional_chain(object) {
                     self.compile_optional_chain(expr, dst)?;
+                } else if matches!(object.kind, ExprKind::Super) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let recv = self.cur_mut().alloc_reg();
+                    self.emit_load_this(recv);
+                    let idx = self.compile_expr_ref(index)?;
+                    self.emit_load_super_proto(dst);
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::LoadSuperCtor,
+                        23,
+                        dst,
+                        recv,
+                        idx,
+                    ));
                 } else {
                     let obj = self.compile_expr_ref(object)?;
                     let idx = self.compile_expr_ref(index)?;
@@ -2142,15 +3589,31 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
                 }
             }
-            ExprKind::DynamicImport { specifier, options } => {
+            ExprKind::DynamicImport { specifier, options, phase } => {
                 let spec_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(specifier, spec_reg)?;
-                if let Some(opts) = options {
-                    let opt_reg = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(opts, opt_reg)?;
-                    self.cur_mut().free_temps_to(opt_reg);
+                let phase_bits: u8 = match phase {
+                    ImportPhase::Eval => 0,
+                    ImportPhase::Source => 1,
+                    ImportPhase::Defer => 2,
+                };
+                let (flags, opt_reg) = if let Some(opts) = options {
+                    let r = self.cur_mut().alloc_reg();
+                    self.compile_expr_into(opts, r)?;
+                    (phase_bits | 4, r)
+                } else {
+                    (phase_bits, 0)
+                };
+                if flags != 0 {
+                    self.cur_mut().chunk.skip_jit = true;
                 }
-                self.cur_mut().emit(Instr::new(Op::DynamicImport, dst, spec_reg, 0));
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::DynamicImport,
+                    flags,
+                    dst,
+                    spec_reg,
+                    opt_reg,
+                ));
             }
             ExprKind::ImportMeta => {
                 self.cur_mut().emit(Instr::new(Op::LoadImportMeta, dst, 0, 0));
@@ -2237,45 +3700,95 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn compile_expr_discard(&mut self, expr: &Expr) -> Result<(), CompileError> {
+        match &expr.kind {
+            ExprKind::Sequence(items) => {
+                for item in items {
+                    self.compile_expr_discard(item)?;
+                }
+                Ok(())
+            }
+            ExprKind::Update { op, prefix: _, arg } => {
+                if let ExprKind::Ident(atom) = &arg.kind {
+                    if !self.cur().should_check_with(*atom) {
+                        if let Some(loc_idx) = self.cur().resolve_local(*atom) {
+                            let loc = self.cur().locals[loc_idx];
+                            if loc.const_kind == 0 && !loc.is_tdz_checked {
+                                let delta_op = match op {
+                                    UpdateOp::Inc => Op::Inc,
+                                    UpdateOp::Dec => Op::Dec,
+                                };
+                                self.cur_mut().emit(Instr::new(delta_op, loc.reg, 0, 0));
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let tmp = self.cur_mut().alloc_reg();
+                self.compile_update(*op, true, arg, tmp)?;
+                self.cur_mut().free_temps_to(tmp);
+                Ok(())
+            }
+            ExprKind::Assign { op, lhs, rhs } => {
+                if let ExprKind::Ident(atom) = &lhs.kind {
+                    if !self.cur().should_check_with(*atom) {
+                        if let Some(loc_idx) = self.cur().resolve_local(*atom) {
+                            let loc = self.cur().locals[loc_idx];
+                            if loc.const_kind == 0 && !loc.is_tdz_checked {
+                                self.compile_assign(*op, lhs, rhs, loc.reg)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let tmp = self.cur_mut().alloc_reg();
+                self.compile_expr_into(expr, tmp)?;
+                self.cur_mut().free_temps_to(tmp);
+                Ok(())
+            }
+            _ => {
+                let tmp = self.cur_mut().alloc_reg();
+                self.compile_expr_into(expr, tmp)?;
+                self.cur_mut().free_temps_to(tmp);
+                Ok(())
+            }
+        }
+    }
+
     fn compile_update(&mut self, op: UpdateOp, prefix: bool, arg: &Expr, dst: u16) -> Result<(), CompileError> {
         let delta_op = if op == UpdateOp::Inc { Op::Inc } else { Op::Dec };
         match &arg.kind {
             ExprKind::Ident(atom) => {
-                if let Some(loc_idx) = self.cur().resolve_local(*atom) {
-                    let loc_reg = self.cur().locals[loc_idx].reg;
-                    if !prefix && dst != loc_reg {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
-                    }
-                    self.cur_mut().emit(Instr::new(delta_op, loc_reg, 0, 0));
-                    if prefix && dst != loc_reg {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
-                    }
-                    return Ok(());
-                }
-                let fn_idx = self.stack.len() - 1;
-                if let Some(uv) = self.resolve_upvalue(fn_idx, *atom) {
-                    let tmp = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::new(Op::GetUpvalue, tmp, uv, 0));
+                if self.cur().should_check_with(*atom) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let wobj = self.cur_mut().alloc_reg();
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wobj, atom.0);
+                    wr.flags = 14;
+                    self.cur_mut().emit(wr);
+                    let found = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wobj, 0));
+                    let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                    let get_ic = self.cur_mut().add_prop_ic(*atom);
+                    let set_ic = self.cur_mut().add_prop_ic(*atom);
+                    let wtmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::new(Op::GetProp, wtmp, wobj, get_ic));
                     if !prefix {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                        self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, wtmp, 0));
                     }
-                    self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
-                    self.cur_mut().emit(Instr::new(Op::SetUpvalue, uv, tmp, 0));
+                    self.cur_mut().emit(Instr::new(delta_op, wtmp, 0, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, wtmp, set_ic));
                     if prefix {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, wtmp, 0));
                     }
+                    let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let normal_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_normal, normal_pc);
+                    self.compile_update_ident_normal(*atom, delta_op, prefix, dst);
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
                     return Ok(());
                 }
-                let tmp = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::imm_u32(Op::GetGlobal, tmp, atom.0));
-                if !prefix {
-                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
-                }
-                self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
-                self.cur_mut().emit(Instr::imm_u32(Op::SetGlobal, tmp, atom.0));
-                if prefix {
-                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
-                }
+                self.compile_update_ident_normal(*atom, delta_op, prefix, dst);
                 Ok(())
             }
             ExprKind::Member { object, prop, .. } => {
@@ -2285,7 +3798,7 @@ impl<'a> Compiler<'a> {
                 let tmp = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::GetProp, tmp, obj, get_ic));
                 if !prefix {
-                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
                 }
                 self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
                 self.cur_mut().emit(Instr::new(Op::SetProp, obj, tmp, set_ic));
@@ -2302,7 +3815,7 @@ impl<'a> Compiler<'a> {
                 let tmp = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::GetProp, tmp, obj, get_ic));
                 if !prefix {
-                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
                 }
                 self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
                 self.cur_mut().emit(Instr::new(Op::SetProp, obj, tmp, set_ic));
@@ -2313,11 +3826,20 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index { object, index, .. } => {
                 let obj = self.compile_expr_ref(object)?;
-                let idx = self.compile_expr_ref(index)?;
+                let idx = if matches!(index.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
+                    self.compile_expr_ref(index)?
+                } else {
+                    let raw = self.compile_expr_ref(index)?;
+                    self.cur_mut().emit(Instr::new(Op::RequireObjectCoercible, 0, obj, 0));
+                    let pk = self.cur_mut().alloc_reg();
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 21, pk, raw, 0));
+                    pk
+                };
                 let tmp = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::new(Op::GetElem, tmp, obj, idx));
                 if !prefix {
-                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
                 }
                 self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
                 self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, tmp));
@@ -2333,20 +3855,136 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_update_ident_normal(&mut self, atom: Atom, delta_op: Op, prefix: bool, dst: u16) {
+        if let Some(loc_idx) = self.cur().resolve_local(atom) {
+            let loc = self.cur().locals[loc_idx];
+            if loc.is_tdz_checked {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, loc.reg, loc.reg, 0));
+            }
+            if loc.const_kind != 0 {
+                let tmp = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::ToNumber, tmp, loc.reg, 0));
+                if !prefix {
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                }
+                self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
+                if prefix {
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                }
+                if loc.const_kind == 1 || self.cur().chunk.is_strict {
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 6, 0, 0, 0));
+                }
+                return;
+            }
+            let loc_reg = loc.reg;
+            if !prefix && dst != loc_reg {
+                self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, loc_reg, 0));
+            }
+            self.cur_mut().emit(Instr::new(delta_op, loc_reg, 0, 0));
+            if prefix && dst != loc_reg {
+                self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
+            }
+            return;
+        }
+        let fn_idx = self.stack.len() - 1;
+        if let Some((uv, ck, is_tdz)) = self.resolve_upvalue_meta(fn_idx, atom) {
+            let tmp = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::new(Op::GetUpvalue, tmp, uv, 0));
+            if is_tdz {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, tmp, tmp, 0));
+            }
+            if !prefix {
+                self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
+            }
+            self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
+            if ck == 1 || (ck == 2 && self.cur().chunk.is_strict) {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 6, 0, 0, 0));
+            } else if ck == 0 {
+                self.cur_mut().emit(Instr::new(Op::SetUpvalue, uv, tmp, 0));
+            }
+            if prefix {
+                self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+            }
+            return;
+        }
+        let tmp = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::imm_u32(Op::GetGlobal, tmp, atom.0));
+        if !prefix {
+            self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
+        }
+        self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
+        self.cur_mut().emit(Instr::imm_u32(Op::SetGlobal, tmp, atom.0));
+        if prefix {
+            self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+        }
+    }
+
     fn compile_assign(&mut self, op: AssignOp, lhs: &Expr, rhs: &Expr, dst: u16) -> Result<(), CompileError> {
         if op == AssignOp::Assign {
             // Fast path: local variable direct assignment `x = expr`
             if let ExprKind::Ident(atom) = lhs.kind {
+                if self.cur().should_check_with(atom) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let wobj = self.cur_mut().alloc_reg();
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wobj, atom.0);
+                    wr.flags = 14;
+                    self.cur_mut().emit(wr);
+                    self.compile_expr_with_name(rhs, dst, Some(atom))?;
+                    let found = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wobj, 0));
+                    let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                    let ic = self.cur_mut().add_prop_ic(atom);
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, dst, ic));
+                    let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let normal_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_normal, normal_pc);
+                    self.compile_assign_ident(atom, dst);
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
+                    return Ok(());
+                }
                 if let Some(loc_idx) = self.cur().resolve_local(atom) {
-                    let loc_reg = self.cur().locals[loc_idx].reg;
-                    self.compile_expr_with_name(rhs, loc_reg, Some(atom))?;
-                    if dst != loc_reg {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
+                    let loc = self.cur().locals[loc_idx];
+                    if loc.const_kind == 0 && !loc.is_tdz_checked {
+                        self.compile_expr_with_name(rhs, loc.reg, Some(atom))?;
+                        if dst != loc.reg {
+                            self.cur_mut().emit(Instr::new(Op::Move, dst, loc.reg, 0));
+                        }
+                        return Ok(());
+                    }
+                    // Evaluate RHS first, then check TDZ / const before storing
+                    self.compile_expr_with_name(rhs, dst, Some(atom))?;
+                    if loc.is_tdz_checked {
+                        self.cur_mut().chunk.skip_jit = true;
+                        let chk = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, chk, loc.reg, 0));
+                    }
+                    if loc.const_kind == 0 {
+                        if dst != loc.reg {
+                            self.cur_mut().emit(Instr::new(Op::Move, loc.reg, dst, 0));
+                        }
+                    } else if loc.const_kind == 1 || self.cur().chunk.is_strict {
+                        self.cur_mut().chunk.skip_jit = true;
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 6, 0, 0, 0));
                     }
                     return Ok(());
                 }
                 self.compile_expr_with_name(rhs, dst, Some(atom))?;
                 self.compile_assign_target(lhs, dst)?;
+                return Ok(());
+            }
+            if matches!(
+                lhs.kind,
+                ExprKind::Member { .. } | ExprKind::PrivateMember { .. } | ExprKind::Index { .. }
+            ) {
+                // Evaluate LHS reference (object and computed key) BEFORE RHS per ECMA-262!
+                let prep = self.prepare_assign_target(lhs)?;
+                self.compile_expr_into(rhs, dst)?;
+                self.store_prepared_target(prep, dst)?;
                 return Ok(());
             }
             self.compile_expr_into(rhs, dst)?;
@@ -2371,27 +4009,32 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
 
-        // Fast path: `local += rhs`
+        // Fast path: `local += rhs` (only when mutable, non-with, non-TDZ!)
         if let ExprKind::Ident(atom) = lhs.kind {
-            if let Some(loc_idx) = self.cur().resolve_local(atom) {
-                let loc_reg = self.cur().locals[loc_idx].reg;
-                if let Some(bop) = bin_op {
-                    // Peephole `sum += 1` -> `Inc`
-                    if bop == Op::Add {
-                        if let ExprKind::Int(1) = rhs.kind {
-                            self.cur_mut().emit(Instr::new(Op::Inc, loc_reg, 0, 0));
+            if !self.cur().should_check_with(atom) {
+                if let Some(loc_idx) = self.cur().resolve_local(atom) {
+                    let loc = self.cur().locals[loc_idx];
+                    if loc.const_kind == 0 && !loc.is_tdz_checked {
+                        let loc_reg = loc.reg;
+                        if let Some(bop) = bin_op {
+                            // Peephole `sum += 1` -> `Inc`
+                            if bop == Op::Add {
+                                if let ExprKind::Int(1) = rhs.kind {
+                                    self.cur_mut().emit(Instr::new(Op::Inc, loc_reg, 0, 0));
+                                    if dst != loc_reg {
+                                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            let r = self.compile_expr_ref(rhs)?;
+                            self.cur_mut().emit(Instr::new(bop, loc_reg, loc_reg, r));
                             if dst != loc_reg {
                                 self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
                             }
                             return Ok(());
                         }
                     }
-                    let r = self.compile_expr_ref(rhs)?;
-                    self.cur_mut().emit(Instr::new(bop, loc_reg, loc_reg, r));
-                    if dst != loc_reg {
-                        self.cur_mut().emit(Instr::new(Op::Move, dst, loc_reg, 0));
-                    }
-                    return Ok(());
                 }
             }
         }
@@ -2399,6 +4042,62 @@ impl<'a> Compiler<'a> {
         // General compound / logical assignment (evaluate receiver/index once!)
         match &lhs.kind {
             ExprKind::Ident(atom) => {
+                if self.cur().should_check_with(*atom) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let wobj = self.cur_mut().alloc_reg();
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wobj, atom.0);
+                    wr.flags = 14;
+                    self.cur_mut().emit(wr);
+                    let found = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wobj, 0));
+                    let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                    let get_ic = self.cur_mut().add_prop_ic(*atom);
+                    let set_ic = self.cur_mut().add_prop_ic(*atom);
+                    self.cur_mut().emit(Instr::new(Op::GetProp, dst, wobj, get_ic));
+                    let mut j_short = None;
+                    if let Some(bop) = bin_op {
+                        let r = self.compile_expr_ref(rhs)?;
+                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, dst, set_ic));
+                    } else {
+                        let j = match op {
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            _ => unreachable!(),
+                        };
+                        j_short = Some(j);
+                        self.compile_expr_with_name(rhs, dst, Some(*atom))?;
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, dst, set_ic));
+                    }
+                    let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let normal_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_normal, normal_pc);
+                    // Normal ident compound/logical path (no with lookup needed since not in with!)
+                    self.compile_read_ident_normal(*atom, dst);
+                    if let Some(bop) = bin_op {
+                        let r = self.compile_expr_ref(rhs)?;
+                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
+                        self.compile_assign_ident(*atom, dst);
+                    } else {
+                        let j2 = match op {
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            _ => unreachable!(),
+                        };
+                        self.compile_expr_with_name(rhs, dst, Some(*atom))?;
+                        self.compile_assign_ident(*atom, dst);
+                        let end2 = self.cur().current_pc();
+                        self.cur_mut().patch_jump(j2, end2);
+                    }
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
+                    if let Some(js) = j_short {
+                        self.cur_mut().patch_jump(js, done_pc);
+                    }
+                    return Ok(());
+                }
                 self.compile_expr_into(lhs, dst)?;
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
@@ -2411,7 +4110,7 @@ impl<'a> Compiler<'a> {
                         AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
                         _ => unreachable!(),
                     };
-                    self.compile_expr_into(rhs, dst)?;
+                    self.compile_expr_with_name(rhs, dst, Some(*atom))?;
                     self.compile_assign_ident(*atom, dst);
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
@@ -2464,7 +4163,16 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index { object, index, .. } => {
                 let obj = self.compile_expr_ref(object)?;
-                let idx = self.compile_expr_ref(index)?;
+                let idx = if matches!(index.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
+                    self.compile_expr_ref(index)?
+                } else {
+                    let raw = self.compile_expr_ref(index)?;
+                    self.cur_mut().emit(Instr::new(Op::RequireObjectCoercible, 0, obj, 0));
+                    let pk = self.cur_mut().alloc_reg();
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 21, pk, raw, 0));
+                    pk
+                };
                 self.cur_mut().emit(Instr::new(Op::GetElem, dst, obj, idx));
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
@@ -2493,16 +4201,68 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn compile_read_ident_normal(&mut self, atom: Atom, dst: u16) {
+        if let Some(loc_idx) = self.cur().resolve_local(atom) {
+            let loc = self.cur().locals[loc_idx];
+            if loc.is_tdz_checked {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, dst, loc.reg, 0));
+            } else if loc.reg != dst {
+                self.cur_mut().emit(Instr::new(Op::Move, dst, loc.reg, 0));
+            }
+        } else {
+            let fn_idx = self.stack.len() - 1;
+            if let Some((uv, _, is_tdz)) = self.resolve_upvalue_meta(fn_idx, atom) {
+                self.cur_mut().emit(Instr::new(Op::GetUpvalue, dst, uv, 0));
+                if is_tdz {
+                    self.cur_mut().chunk.skip_jit = true;
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, dst, dst, 0));
+                }
+            } else if atom == atoms::UNDEFINED {
+                self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+            } else {
+                self.cur_mut().emit(Instr::imm_u32(Op::GetGlobal, dst, atom.0));
+            }
+        }
+    }
+
     fn compile_assign_ident(&mut self, atom: Atom, val_reg: u16) {
         if let Some(loc_idx) = self.cur().resolve_local(atom) {
-            let loc_reg = self.cur().locals[loc_idx].reg;
-            if loc_reg != val_reg {
-                self.cur_mut().emit(Instr::new(Op::Move, loc_reg, val_reg, 0));
+            let loc = self.cur().locals[loc_idx];
+            if loc.is_tdz_checked {
+                self.cur_mut().chunk.skip_jit = true;
+                let chk = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, chk, loc.reg, 0));
+            }
+            if loc.const_kind == 1 || (loc.const_kind == 2 && self.cur().chunk.is_strict) {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 6, 0, 0, 0));
+                return;
+            }
+            if loc.const_kind == 2 {
+                return;
+            }
+            if loc.reg != val_reg {
+                self.cur_mut().emit(Instr::new(Op::Move, loc.reg, val_reg, 0));
             }
             return;
         }
         let fn_idx = self.stack.len() - 1;
-        if let Some(uv) = self.resolve_upvalue(fn_idx, atom) {
+        if let Some((uv, ck, is_tdz)) = self.resolve_upvalue_meta(fn_idx, atom) {
+            if is_tdz {
+                self.cur_mut().chunk.skip_jit = true;
+                let chk = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::GetUpvalue, chk, uv, 0));
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 9, chk, chk, 0));
+            }
+            if ck == 1 || (ck == 2 && self.cur().chunk.is_strict) {
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 6, 0, 0, 0));
+                return;
+            }
+            if ck == 2 {
+                return;
+            }
             self.cur_mut().emit(Instr::new(Op::SetUpvalue, uv, val_reg, 0));
             return;
         }
@@ -2511,7 +4271,18 @@ impl<'a> Compiler<'a> {
 
     fn prepare_assign_target<'b>(&mut self, target: &'b Expr) -> Result<PreparedTarget<'b>, CompileError> {
         match &target.kind {
-            ExprKind::Ident(atom) => Ok(PreparedTarget::Ident(*atom)),
+            ExprKind::Ident(atom) => {
+                if self.cur().should_check_with(*atom) {
+                    self.cur_mut().chunk.skip_jit = true;
+                    let wobj_reg = self.cur_mut().alloc_reg();
+                    let mut wr = Instr::imm_u32(Op::LoadSuperCtor, wobj_reg, atom.0);
+                    wr.flags = 14;
+                    self.cur_mut().emit(wr);
+                    Ok(PreparedTarget::WithIdent { wobj_reg, atom: *atom })
+                } else {
+                    Ok(PreparedTarget::Ident(*atom))
+                }
+            }
             ExprKind::Member { object, prop, .. } => {
                 let obj_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(object, obj_reg)?;
@@ -2539,6 +4310,20 @@ impl<'a> Compiler<'a> {
         match prepared {
             PreparedTarget::Ident(atom) => {
                 self.compile_assign_ident(atom, val_reg);
+                Ok(())
+            }
+            PreparedTarget::WithIdent { wobj_reg, atom } => {
+                let found = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, wobj_reg, 0));
+                let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                let ic = self.cur_mut().add_prop_ic(atom);
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj_reg, val_reg, ic));
+                let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                let normal_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(j_normal, normal_pc);
+                self.compile_assign_ident(atom, val_reg);
+                let done_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(j_done, done_pc);
                 Ok(())
             }
             PreparedTarget::Member { obj_reg, prop } => {
@@ -2837,9 +4622,9 @@ impl<'a> Compiler<'a> {
                 // Contiguous block: `base` = `this`, `base+1..base+1+argc` = args!
                 let base = self.cur_mut().alloc_regs(1 + args.len() as u16);
                 let lookup_obj = if is_super_method {
-                    self.cur_mut().emit(Instr::new(Op::LoadThis, base, 0, 0));
+                    self.emit_load_this(base);
                     let sp = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::new(Op::LoadSuperProto, sp, 0, 0));
+                    self.emit_load_super_proto(sp);
                     sp
                 } else {
                     self.compile_expr_into(recv_expr, base)?;
@@ -2890,14 +4675,22 @@ impl<'a> Compiler<'a> {
                 }
             } else {
                 let recv = self.cur_mut().alloc_reg();
-                self.compile_expr_into(recv_expr, recv)?;
+                let lookup_obj = if is_super_method {
+                    self.emit_load_this(recv);
+                    let sp = self.cur_mut().alloc_reg();
+                    self.emit_load_super_proto(sp);
+                    sp
+                } else {
+                    self.compile_expr_into(recv_expr, recv)?;
+                    recv
+                };
                 let callee_reg = self.cur_mut().alloc_reg();
                 if let Some(prop) = method_prop {
                     let ic = self.cur_mut().add_prop_ic(prop);
-                    self.cur_mut().emit(Instr::new(Op::GetProp, callee_reg, recv, ic));
+                    self.cur_mut().emit(Instr::new(Op::GetProp, callee_reg, lookup_obj, ic));
                 } else if let Some(idx_expr) = method_index {
                     let idx = self.compile_expr_ref(idx_expr)?;
-                    self.cur_mut().emit(Instr::new(Op::GetElem, callee_reg, recv, idx));
+                    self.cur_mut().emit(Instr::new(Op::GetElem, callee_reg, lookup_obj, idx));
                 }
                 let args_arr = self.compile_spread_args(args)?;
                 self.cur_mut().emit(Instr::new(Op::Move, dst, recv, 0));
@@ -2919,28 +4712,186 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
 
-        // Special `super(args...)`: invoke parent constructor bound to current `this`
-        if matches!(callee.kind, ExprKind::Super) && !has_spread && args.len() <= 250 {
+        // Special `super(args...)` (with or without spread, inside derived ctor or nested arrow!):
+        if matches!(callee.kind, ExprKind::Super) {
+            self.cur_mut().chunk.skip_jit = true;
             let super_ctor = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::new(Op::LoadSuperCtor, super_ctor, 0, 0));
-            let base = self.cur_mut().alloc_regs(1 + args.len() as u16);
-            self.cur_mut().emit(Instr::new(Op::LoadThis, base, 0, 0));
-            for (i, a) in args.iter().enumerate() {
-                if let CallArg::Expr(e) = a {
-                    self.compile_expr_into(e, base + 1 + i as u16)?;
+            if self.cur().chunk.is_arrow {
+                let sc_atom = self.interner.intern("\x01super_ctor");
+                let fn_idx = self.stack.len() - 1;
+                if let Some(uv) = self.resolve_upvalue(fn_idx, sc_atom) {
+                    self.cur_mut().emit(Instr::new(Op::GetUpvalue, super_ctor, uv, 0));
+                } else {
+                    self.cur_mut().emit(Instr::new(Op::LoadSuperCtor, super_ctor, 0, 0));
+                }
+            } else {
+                self.cur_mut().emit(Instr::new(Op::LoadSuperCtor, super_ctor, 0, 0));
+            }
+            let args_arr = self.compile_spread_args(args)?;
+            // If inside an arrow function, pass captured lexical `new.target` to SuperConstruct
+            if self.cur().chunk.is_arrow {
+                let nt_atom = self.interner.intern("\x01new_target");
+                let fn_idx = self.stack.len() - 1;
+                if let Some(uv) = self.resolve_upvalue(fn_idx, nt_atom) {
+                    let nt_reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::new(Op::GetUpvalue, nt_reg, uv, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 8, 0, nt_reg, 0));
                 }
             }
             self.cur_mut().emit(Instr::with_flags(
-                Op::CallThis,
-                args.len() as u8,
+                Op::ConstructSpread,
+                1, // flags=1: SuperConstruct (constructs with current/pending new.target)
                 dst,
                 super_ctor,
-                base,
+                args_arr,
             ));
+            // Check that `this` was not already initialized, then bind `\x01this = dst`
+            let this_atom = self.interner.intern("\x01this");
+            if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
+                let treg = self.cur().locals[loc_idx].reg;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 4, 0, treg, 0));
+                self.cur_mut().emit(Instr::new(Op::Move, treg, dst, 0));
+            } else {
+                let fn_idx = self.stack.len() - 1;
+                if let Some(uv) = self.resolve_upvalue(fn_idx, this_atom) {
+                    let cur_t = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::new(Op::GetUpvalue, cur_t, uv, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 4, 0, cur_t, 0));
+                    self.cur_mut().emit(Instr::new(Op::SetUpvalue, uv, dst, 0));
+                }
+            }
+            // If derived class has instance fields, run `\x01init_fields.call(dst)` right after `super()`!
+            let init_atom = self.interner.intern("\x01init_fields");
+            let fn_idx = self.stack.len() - 1;
+            if let Some(uv) = self.resolve_upvalue(fn_idx, init_atom) {
+                let init_fn = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::GetUpvalue, init_fn, uv, 0));
+                let this_slot = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::new(Op::Move, this_slot, dst, 0));
+                let ign = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, ign, init_fn, this_slot));
+            }
             return Ok(());
         }
 
-        // Plain function call
+        // Plain function call (check `with` binding first when inside `with`!)
+        let mut inner_callee = callee;
+        while let ExprKind::Paren(p) = &inner_callee.kind {
+            inner_callee = p;
+        }
+        if let ExprKind::Ident(atom) = inner_callee.kind {
+            if self.cur().should_check_with(atom) {
+                self.cur_mut().chunk.skip_jit = true;
+                let fn_reg = self.cur_mut().alloc_reg();
+                let this_reg = self.cur_mut().alloc_reg();
+                let ic = self.cur_mut().add_prop_ic(atom);
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::LoadSuperCtor,
+                    16,
+                    fn_reg,
+                    this_reg,
+                    ic,
+                ));
+                let found = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 13, found, fn_reg, 0));
+                let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
+                let opt_jump = if optional {
+                    Some(self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNullish, fn_reg, 0)))
+                } else {
+                    None
+                };
+                if !has_spread && args.len() <= 250 {
+                    let base = self.cur_mut().alloc_regs(1 + args.len() as u16);
+                    self.cur_mut().emit(Instr::new(Op::Move, base, this_reg, 0));
+                    for (i, a) in args.iter().enumerate() {
+                        if let CallArg::Expr(e) = a {
+                            self.compile_expr_into(e, base + 1 + i as u16)?;
+                        }
+                    }
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::CallThis,
+                        args.len() as u8,
+                        dst,
+                        fn_reg,
+                        base,
+                    ));
+                } else {
+                    let args_arr = self.compile_spread_args(args)?;
+                    self.cur_mut().emit(Instr::new(Op::Move, dst, this_reg, 0));
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::CallSpread,
+                        1,
+                        dst,
+                        fn_reg,
+                        args_arr,
+                    ));
+                }
+                let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                if let Some(oj) = opt_jump {
+                    let null_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(oj, null_pc);
+                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+                    let j_done2 = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let normal_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_normal, normal_pc);
+                    let callee_reg = self.cur_mut().alloc_reg();
+                    self.compile_read_ident_normal(atom, callee_reg);
+                    let oj2 = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNullish, callee_reg, 0));
+                    if !has_spread && args.len() <= 250 {
+                        let base = self.cur_mut().alloc_regs(args.len() as u16);
+                        for (i, a) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = a {
+                                self.compile_expr_into(e, base + i as u16)?;
+                            }
+                        }
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::Call,
+                            args.len() as u8,
+                            dst,
+                            callee_reg,
+                            base,
+                        ));
+                    } else {
+                        let args_arr = self.compile_spread_args(args)?;
+                        self.cur_mut().emit(Instr::with_flags(Op::CallSpread, 0, dst, callee_reg, args_arr));
+                    }
+                    let j_done3 = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
+                    let null_pc2 = self.cur().current_pc();
+                    self.cur_mut().patch_jump(oj2, null_pc2);
+                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(j_done, done_pc);
+                    self.cur_mut().patch_jump(j_done2, done_pc);
+                    self.cur_mut().patch_jump(j_done3, done_pc);
+                    return Ok(());
+                }
+                let normal_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(j_normal, normal_pc);
+                let callee_reg = self.cur_mut().alloc_reg();
+                self.compile_read_ident_normal(atom, callee_reg);
+                if !has_spread && args.len() <= 250 {
+                    let base = self.cur_mut().alloc_regs(args.len() as u16);
+                    for (i, a) in args.iter().enumerate() {
+                        if let CallArg::Expr(e) = a {
+                            self.compile_expr_into(e, base + i as u16)?;
+                        }
+                    }
+                    self.cur_mut().emit(Instr::with_flags(
+                        Op::Call,
+                        args.len() as u8,
+                        dst,
+                        callee_reg,
+                        base,
+                    ));
+                } else {
+                    let args_arr = self.compile_spread_args(args)?;
+                    self.cur_mut().emit(Instr::with_flags(Op::CallSpread, 0, dst, callee_reg, args_arr));
+                }
+                let done_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(j_done, done_pc);
+                return Ok(());
+            }
+        }
         let callee_reg = self.compile_expr_ref(callee)?;
         let null_jump = if optional {
             Some(self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNullish, callee_reg, 0)))
@@ -3028,8 +4979,7 @@ impl<'a> Compiler<'a> {
         dst: u16,
         name_override: Option<Atom>,
     ) -> Result<(), CompileError> {
-        let uid = self.next_class_uid;
-        self.next_class_uid += 1;
+        let uid = GLOBAL_CLASS_UID.fetch_add(1, Ordering::Relaxed);
         let mut entries: Vec<(Atom, Atom)> = Vec::new();
         for f in &cls.fields {
             if let PropKey::Private(raw) = f.key {
@@ -3054,117 +5004,224 @@ impl<'a> Compiler<'a> {
             }
         }
         self.class_priv_stack.push(ClassPrivTable { entries });
-        let res = self.compile_class_inner(cls, dst, name_override);
+        let res = self.compile_class_inner(cls, uid, dst, name_override);
         self.class_priv_stack.pop();
         res
+    }
+
+    fn emit_define_class_field(&mut self, obj_reg: u16, key: &PropKey, val_reg: u16) -> Result<(), CompileError> {
+        match key {
+            PropKey::Ident(atom) => {
+                let ic = self.cur_mut().add_prop_ic(*atom);
+                self.cur_mut().emit(Instr::with_flags(Op::DefineProp, 1, obj_reg, val_reg, ic));
+            }
+            PropKey::Private(raw) => {
+                let mangled = self.resolve_private_atom(*raw, Span::default())?;
+                let ic = self.cur_mut().add_prop_ic(mangled);
+                self.cur_mut().emit(Instr::with_flags(Op::DefineProp, 1, obj_reg, val_reg, ic));
+            }
+            PropKey::Str(s) => {
+                let atom = self.interner.intern(s);
+                let ic = self.cur_mut().add_prop_ic(atom);
+                self.cur_mut().emit(Instr::with_flags(Op::DefineProp, 1, obj_reg, val_reg, ic));
+            }
+            PropKey::Int(i) => {
+                let k = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, k, *i));
+                self.cur_mut().emit(Instr::new(Op::DefineComputedProp, obj_reg, k, val_reg));
+            }
+            PropKey::Float(f) => {
+                let k = self.cur_mut().alloc_reg();
+                let ci = self.cur_mut().add_const(Constant::Float(*f));
+                self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, k, ci));
+                self.cur_mut().emit(Instr::new(Op::DefineComputedProp, obj_reg, k, val_reg));
+            }
+            PropKey::Computed(e) => {
+                let k = self.cur_mut().alloc_reg();
+                self.compile_expr_into(e, k)?;
+                self.cur_mut().emit(Instr::new(Op::DefineComputedProp, obj_reg, k, val_reg));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_instance_field_inits(
+        &mut self,
+        fields: &[ClassField],
+        key_atoms: &[Option<Atom>],
+    ) -> Result<(), CompileError> {
+        let this_reg = self.cur_mut().alloc_reg();
+        self.emit_load_this(this_reg);
+        for (i, f) in fields.iter().enumerate() {
+            if f.is_static {
+                continue;
+            }
+            let saved = self.cur().next_reg;
+            let v = self.cur_mut().alloc_reg();
+            if let Some(init) = &f.init {
+                let inferred = match &f.key {
+                    PropKey::Ident(a) => Some(*a),
+                    PropKey::Str(s) => Some(self.interner.intern(s)),
+                    PropKey::Private(raw) => Some(*raw),
+                    _ => None,
+                };
+                self.compile_expr_with_name(init, v, inferred)?;
+            } else {
+                self.cur_mut().emit(Instr::new(Op::LoadUndefined, v, 0, 0));
+            }
+            if let Some(fk_atom) = key_atoms.get(i).copied().flatten() {
+                let k = self.cur_mut().alloc_reg();
+                let fn_idx = self.stack.len() - 1;
+                if let Some(uv) = self.resolve_upvalue(fn_idx, fk_atom) {
+                    self.cur_mut().emit(Instr::new(Op::GetUpvalue, k, uv, 0));
+                } else {
+                    self.cur_mut().emit(Instr::new(Op::LoadUndefined, k, 0, 0));
+                }
+                self.cur_mut().emit(Instr::new(Op::DefineComputedProp, this_reg, k, v));
+            } else {
+                self.emit_define_class_field(this_reg, &f.key, v)?;
+            }
+            self.cur_mut().free_temps_to(saved);
+        }
+        self.cur_mut().free_temps_to(this_reg);
+        Ok(())
     }
 
     fn compile_class_inner(
         &mut self,
         cls: &Class,
+        uid: u64,
         dst: u16,
         name_override: Option<Atom>,
     ) -> Result<(), CompileError> {
-        // Synthesize constructor (injecting instance field initializers at start)
-        let mut ctor_body = Vec::new();
-        for f in &cls.fields {
-            if !f.is_static {
-                let init = f.init.clone().unwrap_or(Expr {
-                    kind: ExprKind::Ident(atoms::UNDEFINED),
-                    span: cls.span,
-                });
-                let lhs = match &f.key {
-                    PropKey::Ident(atom) => Expr {
-                        kind: ExprKind::Member {
-                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                            prop: *atom,
-                            optional: false,
-                        },
-                        span: cls.span,
-                    },
-                    PropKey::Private(raw) => Expr {
-                        kind: ExprKind::PrivateMember {
-                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                            prop: *raw,
-                            optional: false,
-                        },
-                        span: cls.span,
-                    },
-                    PropKey::Str(s) => {
-                        let a = self.interner.intern(s);
-                        Expr {
-                            kind: ExprKind::Member {
-                                object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                                prop: a,
-                                optional: false,
-                            },
-                            span: cls.span,
-                        }
-                    }
-                    PropKey::Computed(e) => Expr {
-                        kind: ExprKind::Index {
-                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                            index: e.clone(),
-                            optional: false,
-                        },
-                        span: cls.span,
-                    },
-                    PropKey::Int(i) => Expr {
-                        kind: ExprKind::Index {
-                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                            index: Box::new(Expr { kind: ExprKind::Int(*i), span: cls.span }),
-                            optional: false,
-                        },
-                        span: cls.span,
-                    },
-                    PropKey::Float(fl) => Expr {
-                        kind: ExprKind::Index {
-                            object: Box::new(Expr { kind: ExprKind::This, span: cls.span }),
-                            index: Box::new(Expr { kind: ExprKind::Float(*fl), span: cls.span }),
-                            optional: false,
-                        },
-                        span: cls.span,
-                    },
-                };
-                ctor_body.push(Stmt {
+        let has_inst_fields = cls.fields.iter().any(|f| !f.is_static);
+        let has_computed_field = cls.fields.iter().any(|f| matches!(f.key, PropKey::Computed(_)));
+        let is_derived = cls.super_class.is_some();
+        let has_inner_scope = cls.name.is_some() || (is_derived && has_inst_fields) || has_computed_field;
+        if has_inner_scope {
+            self.cur_mut().begin_scope();
+        }
+        // Pre-declare synthetic locals for computed field keys so constructors/init_fields
+        // capture them by upvalue while the expressions evaluate at class definition time!
+        let mut field_key_atoms: Vec<Option<Atom>> = Vec::with_capacity(cls.fields.len());
+        let mut field_key_regs: Vec<Option<u16>> = Vec::with_capacity(cls.fields.len());
+        for (i, f) in cls.fields.iter().enumerate() {
+            if matches!(f.key, PropKey::Computed(_)) {
+                let fk_atom = self.interner.intern(&format!("\x01fk_{uid}_{i}"));
+                let fk_reg = self.cur_mut().declare_local(fk_atom, false);
+                self.cur_mut().emit(Instr::new(Op::LoadUndefined, fk_reg, 0, 0));
+                field_key_atoms.push(Some(fk_atom));
+                field_key_regs.push(Some(fk_reg));
+            } else {
+                field_key_atoms.push(None);
+                field_key_regs.push(None);
+            }
+        }
+        // Inner immutable class name binding (`var C = class Inner { static make() { return new Inner(); } }`)
+        let inner_cls_reg = if let Some(cls_name) = cls.name {
+            let r = self.cur_mut().declare_local_kind(cls_name, 1);
+            if let Some(loc) = self.cur_mut().locals.last_mut() {
+                loc.is_tdz_checked = true;
+            }
+            self.cur_mut().chunk.skip_jit = true;
+            self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, r, 0, 0));
+            Some(r)
+        } else {
+            None
+        };
+        // For derived classes with instance fields, compile a helper closure bound to `\x01init_fields`
+        // so `super(...)` runs instance field initializers right after initializing `this`!
+        if is_derived && has_inst_fields {
+            let init_fn = Function {
+                name: None,
+                params: Vec::new(),
+                body: Vec::new(),
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                is_strict: true,
+                span: cls.span,
+            };
+            let init_ci = self.compile_function_opts(
+                &init_fn,
+                FnCompileOpts {
+                    instance_fields: Some((&cls.fields, &field_key_atoms)),
+                    ..FnCompileOpts::default()
+                },
+            )?;
+            let init_atom = self.interner.intern("\x01init_fields");
+            let init_reg = self.cur_mut().declare_local(init_atom, true);
+            self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, init_reg, init_ci));
+        }
+
+        let ctor_name = cls.name.or(name_override);
+        let ctor_fn = if let Some(c) = &cls.constructor {
+            Function {
+                name: ctor_name,
+                params: c.params.clone(),
+                body: c.body.clone(),
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                is_strict: true,
+                span: c.span,
+            }
+        } else if is_derived {
+            // Default derived constructor: `constructor(...__args) { super(...__args); }`
+            let args_atom = self.interner.intern("\x01super_args");
+            Function {
+                name: ctor_name,
+                params: vec![Param {
+                    pattern: BindingPattern::Ident(args_atom, cls.span),
+                    default: None,
+                    is_rest: true,
+                }],
+                body: vec![Stmt {
                     kind: StmtKind::Expr(Expr {
-                        kind: ExprKind::Assign {
-                            op: AssignOp::Assign,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(init),
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr { kind: ExprKind::Super, span: cls.span }),
+                            args: vec![CallArg::Spread(Expr {
+                                kind: ExprKind::Ident(args_atom),
+                                span: cls.span,
+                            })],
+                            optional: false,
                         },
                         span: cls.span,
                     }),
                     span: cls.span,
-                });
-            }
-        }
-        let ctor_name = cls.name.or(name_override);
-        let ctor_fn = if let Some(c) = &cls.constructor {
-            let mut body = ctor_body;
-            body.extend(c.body.clone());
-            Function {
-                name: ctor_name,
-                params: c.params.clone(),
-                body,
+                }],
                 is_async: false,
                 is_generator: false,
                 is_arrow: false,
-                span: c.span,
+                is_strict: true,
+                span: cls.span,
             }
         } else {
             Function {
                 name: ctor_name,
                 params: Vec::new(),
-                body: ctor_body,
+                body: Vec::new(),
                 is_async: false,
                 is_generator: false,
                 is_arrow: false,
+                is_strict: true,
                 span: cls.span,
             }
         };
 
-        let ctor_ci = self.compile_function(&ctor_fn)?;
+        let ctor_ci = self.compile_function_opts(
+            &ctor_fn,
+            FnCompileOpts {
+                is_class_ctor: true,
+                is_derived_ctor: is_derived,
+                instance_fields: if !is_derived && has_inst_fields {
+                    Some((&cls.fields, &field_key_atoms))
+                } else {
+                    None
+                },
+                ..FnCompileOpts::default()
+            },
+        )?;
         let ctor_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, ctor_reg, ctor_ci));
 
@@ -3174,6 +5231,9 @@ impl<'a> Compiler<'a> {
             0xFFFF
         };
         self.cur_mut().emit(Instr::new(Op::CreateClass, dst, ctor_reg, super_reg));
+        if let Some(ir) = inner_cls_reg {
+            self.cur_mut().emit(Instr::new(Op::Move, ir, dst, 0));
+        }
 
         let proto_reg = self.cur_mut().alloc_reg();
         let proto_ic = self.cur_mut().add_prop_ic(atoms::PROTOTYPE);
@@ -3213,15 +5273,48 @@ impl<'a> Compiler<'a> {
             }
             self.cur_mut().free_temps_to(m_saved);
         }
-        for f in &cls.fields {
+        // Evaluate computed field keys at class definition time (applying ToPropertyKey once!)
+        for (i, f) in cls.fields.iter().enumerate() {
+            if let (PropKey::Computed(e), Some(fk_reg)) = (&f.key, field_key_regs[i]) {
+                let saved_k = self.cur().next_reg;
+                let raw = self.cur_mut().alloc_reg();
+                self.compile_expr_into(e, raw)?;
+                self.cur_mut().chunk.skip_jit = true;
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 21, fk_reg, raw, 0));
+                self.cur_mut().free_temps_to(saved_k);
+            }
+        }
+        for (i, f) in cls.fields.iter().enumerate() {
             if f.is_static {
                 let v = self.cur_mut().alloc_reg();
                 if let Some(init) = &f.init {
-                    self.compile_expr_into(init, v)?;
+                    let init_fn = Function {
+                        name: None,
+                        params: Vec::new(),
+                        body: vec![Stmt {
+                            kind: StmtKind::Return(Some(init.clone())),
+                            span: init.span,
+                        }],
+                        is_async: false,
+                        is_generator: false,
+                        is_arrow: false,
+                        is_strict: true,
+                        span: init.span,
+                    };
+                    let ci = self.compile_function(&init_fn)?;
+                    let fn_reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
+                    let this_reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::new(Op::Move, this_reg, dst, 0));
+                    self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, v, fn_reg, this_reg));
                 } else {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, v, 0, 0));
                 }
-                self.emit_define_prop(dst, &f.key, v)?;
+                if let Some(fk_reg) = field_key_regs[i] {
+                    self.cur_mut().emit(Instr::new(Op::DefineComputedProp, dst, fk_reg, v));
+                } else {
+                    self.emit_define_class_field(dst, &f.key, v)?;
+                }
             }
         }
         for blk in &cls.static_blocks {
@@ -3232,6 +5325,7 @@ impl<'a> Compiler<'a> {
                 is_async: false,
                 is_generator: false,
                 is_arrow: false,
+                is_strict: true,
                 span: cls.span,
             };
             let ci = self.compile_function(&blk_fn)?;
@@ -3242,6 +5336,9 @@ impl<'a> Compiler<'a> {
             let res_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, res_reg, fn_reg, this_reg));
             self.cur_mut().free_temps_to(fn_reg);
+        }
+        if has_inner_scope {
+            self.cur_mut().end_scope();
         }
         Ok(())
     }
@@ -3397,9 +5494,99 @@ fn is_optional_chain(expr: &Expr) -> bool {
 
 enum PreparedTarget<'a> {
     Ident(Atom),
+    WithIdent { wobj_reg: u16, atom: Atom },
     Member { obj_reg: u16, prop: Atom },
     Index { obj_reg: u16, idx_reg: u16 },
     Nested(&'a Expr),
+}
+
+fn params_need_tdz(params: &[Param]) -> bool {
+    // Collect all parameter names declared at or after each parameter index so we can
+    // skip the heavy TDZ + skip_jit path for simple defaults like `function f(a, b = 10)`.
+    let mut names_per_param: Vec<Vec<Atom>> = Vec::with_capacity(params.len());
+    for p in params {
+        let mut names = Vec::new();
+        collect_pattern_names(&p.pattern, &mut names);
+        names_per_param.push(names);
+    }
+    for (i, p) in params.iter().enumerate() {
+        if pattern_has_expr(&p.pattern) {
+            return true;
+        }
+        if let Some(def) = &p.default {
+            if !matches!(&p.pattern, BindingPattern::Ident(_, _)) {
+                return true;
+            }
+            let mut uninit: Vec<Atom> = Vec::new();
+            for group in &names_per_param[i..] {
+                uninit.extend(group.iter().copied());
+            }
+            if !expr_is_tdz_safe_default(def, &uninit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expr_is_tdz_safe_default(expr: &Expr, uninit: &[Atom]) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::BigInt(_)
+        | ExprKind::RegExp { .. } => true,
+        ExprKind::Ident(a) => !uninit.contains(a),
+        ExprKind::Unary { arg, .. } => expr_is_tdz_safe_default(arg, uninit),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Logical { lhs, rhs, .. } => {
+            expr_is_tdz_safe_default(lhs, uninit) && expr_is_tdz_safe_default(rhs, uninit)
+        }
+        ExprKind::Conditional { test, consequent, alternate } => {
+            expr_is_tdz_safe_default(test, uninit)
+                && expr_is_tdz_safe_default(consequent, uninit)
+                && expr_is_tdz_safe_default(alternate, uninit)
+        }
+        _ => false,
+    }
+}
+
+fn pattern_has_expr(pat: &BindingPattern) -> bool {
+    match pat {
+        BindingPattern::Ident(_, _) => false,
+        BindingPattern::Array { elems, rest, .. } => {
+            elems.iter().flatten().any(|e| e.default.is_some() || pattern_has_expr(&e.pattern))
+                || rest.as_deref().is_some_and(pattern_has_expr)
+        }
+        BindingPattern::Object { props, .. } => props.iter().any(|p| {
+            matches!(p.key, PropKey::Computed(_))
+                || p.default.is_some()
+                || pattern_has_expr(&p.pattern)
+        }),
+    }
+}
+
+fn collect_pattern_names(pat: &BindingPattern, out: &mut Vec<Atom>) {
+    match pat {
+        BindingPattern::Ident(a, _) => out.push(*a),
+        BindingPattern::Array { elems, rest, .. } => {
+            for e in elems.iter().flatten() {
+                collect_pattern_names(&e.pattern, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, out);
+            }
+        }
+        BindingPattern::Object { props, rest, .. } => {
+            for p in props {
+                collect_pattern_names(&p.pattern, out);
+            }
+            if let Some(r) = rest {
+                out.push(*r);
+            }
+        }
+    }
 }
 
 fn pattern_binds_atom(pat: &BindingPattern, target: Atom) -> bool {
@@ -3569,7 +5756,7 @@ fn expr_uses_arguments(expr: &Expr) -> bool {
         | ExprKind::NewTarget
         | ExprKind::ImportMeta
         | ExprKind::FnExpr(_) => false, // Nested non-arrow function has its own `arguments`
-        ExprKind::DynamicImport { specifier, options } => {
+        ExprKind::DynamicImport { specifier, options, .. } => {
             expr_uses_arguments(specifier)
                 || options.as_deref().is_some_and(expr_uses_arguments)
         }
@@ -3619,5 +5806,402 @@ fn expr_uses_arguments(expr: &Expr) -> bool {
                     CallArg::Expr(e) | CallArg::Spread(e) => expr_uses_arguments(e),
                 })
         }
+    }
+}
+
+fn stmts_inner_arrow_uses(stmts: &[Stmt], params: &[Param]) -> InnerArrowUses {
+    let mut out = InnerArrowUses::default();
+    for p in params {
+        scan_pat_arrow_uses(&p.pattern, false, &mut out);
+        if let Some(d) = &p.default {
+            scan_expr_arrow_uses(d, false, &mut out);
+        }
+    }
+    for s in stmts {
+        scan_stmt_arrow_uses(s, false, &mut out);
+    }
+    out
+}
+
+fn scan_stmt_arrow_uses(stmt: &Stmt, in_arrow: bool, out: &mut InnerArrowUses) {
+    match &stmt.kind {
+        StmtKind::Empty
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_)
+        | StmtKind::Import(_)
+        | StmtKind::ExportNamed(_)
+        | StmtKind::ExportAll(_)
+        | StmtKind::FnDecl(_) => {}
+        StmtKind::ExportDecl(inner) => scan_stmt_arrow_uses(inner, in_arrow, out),
+        StmtKind::ExportDefault(k) => match k {
+            ExportDefaultKind::Expr(e) => scan_expr_arrow_uses(e, in_arrow, out),
+            ExportDefaultKind::ClassDecl(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+            ExportDefaultKind::FnDecl(_) => {}
+        },
+        StmtKind::Expr(e) | StmtKind::Throw(e) => scan_expr_arrow_uses(e, in_arrow, out),
+        StmtKind::Return(opt) => {
+            if let Some(e) = opt {
+                scan_expr_arrow_uses(e, in_arrow, out);
+            }
+        }
+        StmtKind::Block(ss) => {
+            for s in ss {
+                scan_stmt_arrow_uses(s, in_arrow, out);
+            }
+        }
+        StmtKind::VarDecl { decls, .. } => {
+            for d in decls {
+                scan_pat_arrow_uses(&d.pattern, in_arrow, out);
+                if let Some(i) = &d.init {
+                    scan_expr_arrow_uses(i, in_arrow, out);
+                }
+            }
+        }
+        StmtKind::If { test, consequent, alternate } => {
+            scan_expr_arrow_uses(test, in_arrow, out);
+            scan_stmt_arrow_uses(consequent, in_arrow, out);
+            if let Some(a) = alternate {
+                scan_stmt_arrow_uses(a, in_arrow, out);
+            }
+        }
+        StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
+            scan_expr_arrow_uses(test, in_arrow, out);
+            scan_stmt_arrow_uses(body, in_arrow, out);
+        }
+        StmtKind::For { init, test, update, body } => {
+            match init {
+                Some(ForInit::VarDecl(_, ds)) => {
+                    for d in ds {
+                        scan_pat_arrow_uses(&d.pattern, in_arrow, out);
+                        if let Some(i) = &d.init {
+                            scan_expr_arrow_uses(i, in_arrow, out);
+                        }
+                    }
+                }
+                Some(ForInit::Expr(e)) => scan_expr_arrow_uses(e, in_arrow, out),
+                None => {}
+            }
+            if let Some(t) = test {
+                scan_expr_arrow_uses(t, in_arrow, out);
+            }
+            if let Some(u) = update {
+                scan_expr_arrow_uses(u, in_arrow, out);
+            }
+            scan_stmt_arrow_uses(body, in_arrow, out);
+        }
+        StmtKind::ForIn { lhs, rhs, body } | StmtKind::ForOf { lhs, rhs, body, .. } => {
+            match lhs {
+                ForLhs::VarDecl(_, p) => scan_pat_arrow_uses(p, in_arrow, out),
+                ForLhs::Target(e) => scan_expr_arrow_uses(e, in_arrow, out),
+            }
+            scan_expr_arrow_uses(rhs, in_arrow, out);
+            scan_stmt_arrow_uses(body, in_arrow, out);
+        }
+        StmtKind::Switch { discriminant, cases } => {
+            scan_expr_arrow_uses(discriminant, in_arrow, out);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    scan_expr_arrow_uses(t, in_arrow, out);
+                }
+                for s in &c.consequent {
+                    scan_stmt_arrow_uses(s, in_arrow, out);
+                }
+            }
+        }
+        StmtKind::Try { block, catch, finally } => {
+            for s in block {
+                scan_stmt_arrow_uses(s, in_arrow, out);
+            }
+            if let Some(c) = catch {
+                if let Some(p) = &c.param {
+                    scan_pat_arrow_uses(p, in_arrow, out);
+                }
+                for s in &c.body {
+                    scan_stmt_arrow_uses(s, in_arrow, out);
+                }
+            }
+            if let Some(f) = finally {
+                for s in f {
+                    scan_stmt_arrow_uses(s, in_arrow, out);
+                }
+            }
+        }
+        StmtKind::Labeled { body, .. } => scan_stmt_arrow_uses(body, in_arrow, out),
+        StmtKind::With { obj, body } => {
+            scan_expr_arrow_uses(obj, in_arrow, out);
+            scan_stmt_arrow_uses(body, in_arrow, out);
+        }
+        StmtKind::ClassDecl(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+    }
+}
+
+fn scan_class_outer_arrow_uses(c: &Class, in_arrow: bool, out: &mut InnerArrowUses) {
+    if let Some(sc) = &c.super_class {
+        scan_expr_arrow_uses(sc, in_arrow, out);
+    }
+    for m in &c.methods {
+        if let PropKey::Computed(e) = &m.key {
+            scan_expr_arrow_uses(e, in_arrow, out);
+        }
+    }
+    for f in &c.fields {
+        if let PropKey::Computed(e) = &f.key {
+            scan_expr_arrow_uses(e, in_arrow, out);
+        }
+        if f.is_static {
+            if let Some(i) = &f.init {
+                scan_expr_arrow_uses(i, in_arrow, out);
+            }
+        }
+    }
+}
+
+fn scan_pat_arrow_uses(pat: &BindingPattern, in_arrow: bool, out: &mut InnerArrowUses) {
+    match pat {
+        BindingPattern::Ident(_, _) => {}
+        BindingPattern::Array { elems, rest, .. } => {
+            for e in elems.iter().flatten() {
+                scan_pat_arrow_uses(&e.pattern, in_arrow, out);
+                if let Some(d) = &e.default {
+                    scan_expr_arrow_uses(d, in_arrow, out);
+                }
+            }
+            if let Some(r) = rest {
+                scan_pat_arrow_uses(r, in_arrow, out);
+            }
+        }
+        BindingPattern::Object { props, .. } => {
+            for p in props {
+                if let PropKey::Computed(e) = &p.key {
+                    scan_expr_arrow_uses(e, in_arrow, out);
+                }
+                scan_pat_arrow_uses(&p.pattern, in_arrow, out);
+                if let Some(d) = &p.default {
+                    scan_expr_arrow_uses(d, in_arrow, out);
+                }
+            }
+        }
+    }
+}
+
+fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
+    match &expr.kind {
+        ExprKind::This => {
+            if in_arrow {
+                out.uses_this = true;
+            }
+        }
+        ExprKind::NewTarget => {
+            if in_arrow {
+                out.uses_new_target = true;
+            }
+        }
+        ExprKind::Super => {
+            if in_arrow {
+                out.uses_super_prop = true;
+                out.uses_this = true;
+            }
+        }
+        ExprKind::Arrow(func) => {
+            for p in &func.params {
+                scan_pat_arrow_uses(&p.pattern, true, out);
+                if let Some(d) = &p.default {
+                    scan_expr_arrow_uses(d, true, out);
+                }
+            }
+            for s in &func.body {
+                scan_stmt_arrow_uses(s, true, out);
+            }
+        }
+        ExprKind::FnExpr(_) => {}
+        ExprKind::ClassExpr(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+        ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::Str(_)
+        | ExprKind::RegExp { .. }
+        | ExprKind::Ident(_)
+        | ExprKind::ImportMeta => {}
+        ExprKind::Paren(e)
+        | ExprKind::Unary { arg: e, .. }
+        | ExprKind::Update { arg: e, .. }
+        | ExprKind::Await(e)
+        | ExprKind::PrivateMember { object: e, .. }
+        | ExprKind::PrivateIn { rhs: e, .. } => scan_expr_arrow_uses(e, in_arrow, out),
+        ExprKind::Member { object, .. } => {
+            if in_arrow && matches!(object.kind, ExprKind::Super) {
+                out.uses_super_prop = true;
+                out.uses_this = true;
+            } else {
+                scan_expr_arrow_uses(object, in_arrow, out);
+            }
+        }
+        ExprKind::Yield { arg, .. } => {
+            if let Some(e) = arg {
+                scan_expr_arrow_uses(e, in_arrow, out);
+            }
+        }
+        ExprKind::DynamicImport { specifier, options, .. } => {
+            scan_expr_arrow_uses(specifier, in_arrow, out);
+            if let Some(o) = options {
+                scan_expr_arrow_uses(o, in_arrow, out);
+            }
+        }
+        ExprKind::Array(elems) => {
+            for e in elems {
+                match e {
+                    ArrayElem::Hole => {}
+                    ArrayElem::Expr(ex) | ArrayElem::Spread(ex, _) => {
+                        scan_expr_arrow_uses(ex, in_arrow, out);
+                    }
+                }
+            }
+        }
+        ExprKind::Object(props) => {
+            for p in props {
+                match p {
+                    ObjProp::KeyValue { key, value, .. } => {
+                        if let PropKey::Computed(e) = key {
+                            scan_expr_arrow_uses(e, in_arrow, out);
+                        }
+                        scan_expr_arrow_uses(value, in_arrow, out);
+                    }
+                    ObjProp::CoverInit { default, .. } => {
+                        scan_expr_arrow_uses(default, in_arrow, out);
+                    }
+                    ObjProp::Method { key, .. } => {
+                        if let PropKey::Computed(e) = key {
+                            scan_expr_arrow_uses(e, in_arrow, out);
+                        }
+                    }
+                    ObjProp::Spread(ex, _) => scan_expr_arrow_uses(ex, in_arrow, out),
+                }
+            }
+        }
+        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
+            for e in exprs {
+                scan_expr_arrow_uses(e, in_arrow, out);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. }
+        | ExprKind::Assign { lhs, rhs, .. }
+        | ExprKind::Index { object: lhs, index: rhs, .. } => {
+            scan_expr_arrow_uses(lhs, in_arrow, out);
+            scan_expr_arrow_uses(rhs, in_arrow, out);
+        }
+        ExprKind::Conditional { test, consequent, alternate } => {
+            scan_expr_arrow_uses(test, in_arrow, out);
+            scan_expr_arrow_uses(consequent, in_arrow, out);
+            scan_expr_arrow_uses(alternate, in_arrow, out);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            if in_arrow && matches!(callee.kind, ExprKind::Super) {
+                out.uses_super_call = true;
+                out.uses_this = true;
+                out.uses_new_target = true;
+            } else {
+                scan_expr_arrow_uses(callee, in_arrow, out);
+            }
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        scan_expr_arrow_uses(e, in_arrow, out);
+                    }
+                }
+            }
+        }
+        ExprKind::New { callee, args } => {
+            scan_expr_arrow_uses(callee, in_arrow, out);
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        scan_expr_arrow_uses(e, in_arrow, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn stmts_using_info(stmts: &[Stmt]) -> (bool, bool) {
+    let mut any = false;
+    let mut has_await = false;
+    for s in stmts {
+        if let StmtKind::VarDecl { kind, .. } = &s.kind {
+            match kind {
+                VarKind::Using => any = true,
+                VarKind::AwaitUsing => {
+                    any = true;
+                    has_await = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    (any, has_await)
+}
+
+fn stmts_declare_top_lex(stmts: &[Stmt], target: Atom) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                decls,
+            } => {
+                if decls.iter().any(|d| pattern_binds_atom(&d.pattern, target)) {
+                    return true;
+                }
+            }
+            StmtKind::ClassDecl(c) if c.name == Some(target) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_declare_var_or_fn(stmts: &[Stmt], target: Atom) -> bool {
+    for s in stmts {
+        if stmt_declares_var_or_fn(s, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_declares_var_or_fn(s: &Stmt, target: Atom) -> bool {
+    match &s.kind {
+        StmtKind::FnDecl(f) => f.name == Some(target),
+        StmtKind::VarDecl { kind: VarKind::Var, decls } => {
+            decls.iter().any(|d| pattern_binds_atom(&d.pattern, target))
+        }
+        StmtKind::Block(ss) => stmts_declare_var_or_fn(ss, target),
+        StmtKind::If { consequent, alternate, .. } => {
+            stmt_declares_var_or_fn(consequent, target)
+                || alternate.as_deref().is_some_and(|a| stmt_declares_var_or_fn(a, target))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. }
+        | StmtKind::With { body, .. } => stmt_declares_var_or_fn(body, target),
+        StmtKind::For { init, body, .. } => {
+            matches!(init, Some(ForInit::VarDecl(VarKind::Var, ds)) if ds.iter().any(|d| pattern_binds_atom(&d.pattern, target)))
+                || stmt_declares_var_or_fn(body, target)
+        }
+        StmtKind::ForIn { lhs, body, .. } | StmtKind::ForOf { lhs, body, .. } => {
+            matches!(lhs, ForLhs::VarDecl(VarKind::Var, p) if pattern_binds_atom(p, target))
+                || stmt_declares_var_or_fn(body, target)
+        }
+        StmtKind::Switch { cases, .. } => {
+            cases.iter().any(|c| stmts_declare_var_or_fn(&c.consequent, target))
+        }
+        StmtKind::Try { block, catch, finally } => {
+            stmts_declare_var_or_fn(block, target)
+                || catch.as_ref().is_some_and(|c| stmts_declare_var_or_fn(&c.body, target))
+                || finally.as_deref().is_some_and(|f| stmts_declare_var_or_fn(f, target))
+        }
+        _ => false,
     }
 }
