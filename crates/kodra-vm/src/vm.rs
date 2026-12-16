@@ -4451,13 +4451,16 @@ impl Vm {
             return false;
         }
         let v = Value::from_obj_id(oid);
-        if self
-            .interner
-            .lookup("Proxy")
-            .and_then(|a| self.get_global(a))
-            == Some(v)
-        {
-            return true;
+        if let Some(proxy_atom) = self.interner.lookup("Proxy") {
+            if self.get_global(proxy_atom) == Some(v) {
+                return true;
+            }
+            let obj = self.heap.objects[oid as usize];
+            if obj.kind == ObjKind::NativeFn
+                && self.heap.native_fns[obj.extra as usize].name == proxy_atom
+            {
+                return true;
+            }
         }
         if self.heap.accessors.contains_key(&(oid, atoms::PROTOTYPE)) {
             return true;

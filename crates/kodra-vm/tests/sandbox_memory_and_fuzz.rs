@@ -427,8 +427,8 @@ fn redos_fortress_classic_owasp_backref_lookaround_unicode_polynomial() {
             r#"/(?!(a+)+b)/.test("a".repeat(32) + "!")"#,
         ),
         (
-            "lookbehind ReDoS (?<=^(a+)+)b",
-            r#"/(?<=^(a+)+)b/.test("a".repeat(28) + "!")"#,
+            "lookbehind ReDoS (?<=x(a+)+)b",
+            r#"/(?<=x(a+)+)b/.test("a".repeat(28) + "b")"#,
         ),
         (
             "non-ASCII Unicode VM ReDoS ^(é+)+$",
