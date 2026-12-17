@@ -113,7 +113,7 @@ fn effective_regexp_limits() -> (usize, usize, u64) {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnicodeProp {
+pub(crate) enum UnicodeProp {
     Binary(u8),
     GcLeaf(u8),
     GcMask(u32),
@@ -122,7 +122,7 @@ enum UnicodeProp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnicodeStringProp {
+pub(crate) enum UnicodeStringProp {
     BasicEmoji,
     EmojiKeycapSequence,
     RgiEmojiFlagSequence,
@@ -2473,47 +2473,47 @@ impl<'a> InputText<'a> {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct AsciiSet([u64; 2]);
+pub(crate) struct AsciiSet(pub(crate) [u64; 2]);
 
 impl AsciiSet {
-    const EMPTY: Self = Self([0, 0]);
-    const ALL: Self = Self([u64::MAX, u64::MAX]);
+    pub(crate) const EMPTY: Self = Self([0, 0]);
+    pub(crate) const ALL: Self = Self([u64::MAX, u64::MAX]);
 
     #[inline(always)]
-    fn insert(&mut self, b: u8) {
+    pub(crate) fn insert(&mut self, b: u8) {
         if b < 128 {
             self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
         }
     }
 
     #[inline(always)]
-    fn contains(&self, b: u8) -> bool {
+    pub(crate) fn contains(&self, b: u8) -> bool {
         // Callers only pass ASCII bytes (< 128); `& 1` guarantees branchless bounds-check elimination.
         (self.0[((b >> 6) as usize) & 1] >> (b & 63)) & 1 != 0
     }
 
     #[inline(always)]
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
     }
 
     #[inline(always)]
-    fn is_disjoint(self, other: Self) -> bool {
+    pub(crate) fn is_disjoint(self, other: Self) -> bool {
         (self.0[0] & other.0[0]) == 0 && (self.0[1] & other.0[1]) == 0
     }
 
     #[inline(always)]
-    fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.0[0] == 0 && self.0[1] == 0
     }
 
     #[inline(always)]
-    fn is_all(self) -> bool {
+    pub(crate) fn is_all(self) -> bool {
         self.0[0] == u64::MAX && self.0[1] == u64::MAX
     }
 
     #[inline]
-    fn singleton(self) -> Option<u8> {
+    pub(crate) fn singleton(self) -> Option<u8> {
         let c0 = self.0[0].count_ones();
         let c1 = self.0[1].count_ones();
         if c0 + c1 != 1 {
@@ -2563,7 +2563,7 @@ impl AsciiSet {
         s
     }
 
-    fn from_char(cp: u32, ic: bool, unicode: bool) -> Self {
+    pub(crate) fn from_char(cp: u32, ic: bool, unicode: bool) -> Self {
         let mut s = Self::EMPTY;
         if !ic {
             if cp < 128 {
@@ -2587,7 +2587,7 @@ impl AsciiSet {
         s
     }
 
-    fn from_dot(dot_all: bool) -> Self {
+    pub(crate) fn from_dot(dot_all: bool) -> Self {
         if dot_all {
             Self::ALL
         } else {
@@ -2596,7 +2596,7 @@ impl AsciiSet {
         }
     }
 
-    fn from_class_item(item: ClassItem, ic: bool, unicode: bool, v_mode: bool) -> Self {
+    pub(crate) fn from_class_item(item: ClassItem, ic: bool, unicode: bool, v_mode: bool) -> Self {
         match item {
             ClassItem::Digit(true) => Self::digits(),
             ClassItem::Digit(false) => {
@@ -2625,7 +2625,7 @@ impl AsciiSet {
         }
     }
 
-    fn from_char_class(cc: &CharClassData, ic: bool, unicode: bool, v_mode: bool) -> Self {
+    pub(crate) fn from_char_class(cc: &CharClassData, ic: bool, unicode: bool, v_mode: bool) -> Self {
         let mut s = Self::EMPTY;
         for b in 0u8..128 {
             if cc.matches(b as u32, ic, unicode, v_mode) {
@@ -2635,7 +2635,7 @@ impl AsciiSet {
         s
     }
 
-    fn from_v_char_set(vs: &VCharSet) -> Self {
+    pub(crate) fn from_v_char_set(vs: &VCharSet) -> Self {
         let mut s = Self::EMPTY;
         for b in 0u8..128 {
             if vs.matches_cp(b as u32) {
@@ -2651,7 +2651,7 @@ impl AsciiSet {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-enum VClassExpr {
+pub(crate) enum VClassExpr {
     Char(u32),
     Range(u32, u32),
     Digit(bool),
@@ -2667,7 +2667,7 @@ enum VClassExpr {
 }
 
 #[derive(Clone, Debug)]
-struct VCharSet {
+pub(crate) struct VCharSet {
     /// Sorted, merged inclusive ranges of single code points.
     ranges: Vec<(u32, u32)>,
     /// Multi-codepoint strings (len >= 2), deduplicated and sorted by descending length.
@@ -3319,7 +3319,7 @@ impl VClassExpr {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-enum ClassItem {
+pub(crate) enum ClassItem {
     Single(u32),
     Range(u32, u32),
     Digit(bool), // true = \d, false = \D
@@ -3329,9 +3329,9 @@ enum ClassItem {
 }
 
 #[derive(Clone, Debug)]
-struct CharClassData {
-    negated: bool,
-    items: Vec<ClassItem>,
+pub(crate) struct CharClassData {
+    pub(crate) negated: bool,
+    pub(crate) items: Vec<ClassItem>,
 }
 
 #[inline]
@@ -3403,7 +3403,7 @@ impl CharClassData {
 }
 
 #[derive(Clone, Debug)]
-enum Node {
+pub(crate) enum Node {
     Empty,
     Seq(Vec<Node>),
     Alt(Vec<Node>),
@@ -8022,6 +8022,8 @@ pub struct CompiledRegexInner {
     uni_can_memo: bool,
     fast_path: FastPath,
     anchored_start_unicode: bool,
+    /// Optional v0.6 `RE#` symbolic-derivative / lazy-DFA + SIMD linear engine.
+    resharp: Option<crate::regexp_resharp::ReSharpEngine>,
 }
 
 #[derive(Clone)]
@@ -8345,6 +8347,12 @@ impl CompiledRegex {
         let (ascii_linear_ops, ascii_linear_all_caps_written) =
             ascii_comp.compile_linear_det(ascii_linear_entry_pc, num_captures);
 
+        let resharp = if !force_unicode_engine {
+            crate::regexp_resharp::ReSharpEngine::try_compile(&ast, flags, num_captures)
+        } else {
+            None
+        };
+
         Ok(Self(Rc::new(CompiledRegexInner {
             flags,
             num_captures,
@@ -8374,6 +8382,7 @@ impl CompiledRegex {
             uni_can_memo,
             fast_path,
             anchored_start_unicode,
+            resharp,
         })))
     }
 }
@@ -8503,6 +8512,17 @@ impl CompiledRegexInner {
         if self.force_unicode_engine {
             let m = self.find_ascii_via_unicode(bytes, start_pos, sticky)?;
             return Some((m.start, m.end));
+        }
+        if let Some(ref re_sharp) = self.resharp {
+            if active_regexp_step_limit() == 0 {
+                match re_sharp.find_ascii_bounds(bytes, start_pos, sticky) {
+                    crate::regexp_resharp::ReSharpBoundsOutcome::Matched(s, e) => {
+                        return Some((s, e));
+                    }
+                    crate::regexp_resharp::ReSharpBoundsOutcome::NoMatch => return None,
+                    crate::regexp_resharp::ReSharpBoundsOutcome::Fallback => {}
+                }
+            }
         }
         if self.ascii_deterministic && !self.has_backrefs_ascii() {
             return self.find_ascii_bounds_det(bytes, start_pos, sticky);
@@ -8737,6 +8757,15 @@ impl CompiledRegexInner {
                 return true;
             }
             return false;
+        }
+        if let Some(ref re_sharp) = self.resharp {
+            if active_regexp_step_limit() == 0 {
+                match re_sharp.find_ascii_into(bytes, start_pos, sticky, out) {
+                    crate::regexp_resharp::ReSharpExecOutcome::Matched => return true,
+                    crate::regexp_resharp::ReSharpExecOutcome::NoMatch => return false,
+                    crate::regexp_resharp::ReSharpExecOutcome::Fallback => {}
+                }
+            }
         }
         if self.ascii_deterministic {
             return self.find_ascii_det_into(bytes, start_pos, sticky, out);

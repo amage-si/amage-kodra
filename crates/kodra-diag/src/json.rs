@@ -386,6 +386,8 @@ pub fn write_jit_stats_json(w: &mut JsonWriter, jit: &JitStats) {
     w.key_u64("spec_loop_chunks", jit.spec_loop_chunks);
     w.key_u64("boxed_opt_chunks", jit.boxed_opt_chunks);
     w.key_u64("boxed_fast_chunks", jit.boxed_fast_chunks);
+    w.key_u64("baseline_chunks", jit.baseline_chunks);
+    w.key_u64("recompiled_chunks", jit.recompiled_chunks);
     w.key_u64("jit_entry_calls", jit.jit_entry_calls);
     w.key_u64("jit_deopts", jit.jit_deopts);
     w.key_u64("compile_time_us", jit.compile_time_us);

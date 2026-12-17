@@ -5,10 +5,12 @@ pub mod gc;
 pub mod heap;
 pub mod intl;
 pub mod jit_fastpaths;
+pub mod jit_v06_helpers;
 pub mod json;
 pub mod modules;
 pub mod proxy_reflect;
 pub mod regexp;
+pub(crate) mod regexp_resharp;
 pub mod sandbox;
 pub mod shape;
 pub mod typed_array;
@@ -43,5 +45,8 @@ pub use value::{
 pub use kodra_diag::Phase;
 pub use vm::{
     jit_helpers, CallFrame, EvalSource, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1,
-    JitOsrFn, RuntimeError, Vm, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE, PC_UNKNOWN,
+    JitOsrFn, RuntimeError, Vm, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE,
+    JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_IS_BASELINE,
+    JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_TIER_BASELINE, JIT_TIER_COUNTER_INIT, JIT_TIER_NONE,
+    JIT_TIER_OPT, JIT_TIER_REJECTED, PC_UNKNOWN,
 };

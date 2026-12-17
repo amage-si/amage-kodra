@@ -9,6 +9,7 @@ kodra-ast.workspace = true
 kodra-bytecode.workspace = true
 kodra-diag.workspace = true
 kodra-vm.workspace = true
+kodra-baseline.workspace = true
 cranelift-codegen = "0.138.1"
 cranelift-frontend = "0.138.1"
 cranelift-jit = "0.138.1"

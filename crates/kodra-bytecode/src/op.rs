@@ -288,6 +288,114 @@ pub struct PcSpanEntry {
     pub span: Span,
 }
 
+/// Single polymorphic call-site target entry recorded by Tier-1 / interpreter for Tier-2 inlining.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallIcEntry {
+    /// Target JS `chunk_idx` (`u32::MAX` = empty / non-JS target).
+    pub callee_chunk: u32,
+    /// Observed receiver `ShapeId` for `Op::CallThis` (`u32::MAX` = any / plain `Op::Call`).
+    pub recv_shape: u32,
+    /// Number of observed dispatches matching `(callee_chunk, recv_shape)`.
+    pub hits: u32,
+}
+
+impl CallIcEntry {
+    pub const EMPTY: Self = Self {
+        callee_chunk: u32::MAX,
+        recv_shape: u32::MAX,
+        hits: 0,
+    };
+}
+
+/// Polymorphic 4-way call-target feedback for one `Call` / `CallThis` / `Construct` PC.
+///
+/// States:
+/// - `0`: uninitialized
+/// - `1`: monomorphic (`entries[0]`)
+/// - `2..=4`: polymorphic (`entries[0..len]`)
+/// - `255`: megamorphic (> 4 distinct targets)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallSiteFeedback {
+    pub pc: u32,
+    pub total_hits: u32,
+    pub state: u8,
+    pub len: u8,
+    pub _pad: u16,
+    pub entries: [CallIcEntry; PIC_MAX],
+}
+
+impl CallSiteFeedback {
+    #[inline]
+    pub const fn new(pc: u32) -> Self {
+        Self {
+            pc,
+            total_hits: 0,
+            state: 0,
+            len: 0,
+            _pad: 0,
+            entries: [CallIcEntry::EMPTY; PIC_MAX],
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, callee_chunk: u32, recv_shape: u32) {
+        self.total_hits = self.total_hits.saturating_add(1);
+        if self.state == 255 {
+            return;
+        }
+        let n = self.len as usize;
+        for e in &mut self.entries[..n] {
+            if e.callee_chunk == callee_chunk && e.recv_shape == recv_shape {
+                e.hits = e.hits.saturating_add(1);
+                return;
+            }
+        }
+        if n < PIC_MAX {
+            self.entries[n] = CallIcEntry {
+                callee_chunk,
+                recv_shape,
+                hits: 1,
+            };
+            self.len = (n + 1) as u8;
+            self.state = self.len;
+        } else {
+            self.state = 255;
+        }
+    }
+}
+
+/// Lightweight TypeScript type hint extracted by `kodra-ts` (used for guarded AOT/JIT specialization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TsTypeHint {
+    #[default]
+    Unknown,
+    Number,
+    Int32,
+    String,
+    Boolean,
+    Null,
+    Undefined,
+    Array,
+    Object,
+}
+
+/// Extracted TypeScript field hint for `interface` / `type` / `class` layouts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsFieldHint {
+    pub name: Atom,
+    pub ty: TsTypeHint,
+}
+
+/// Optional per-chunk TypeScript type hints (allocated only when `.ts` annotations are present).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChunkTypeHints {
+    pub param_types: Vec<TsTypeHint>,
+    pub return_type: TsTypeHint,
+    pub this_fields: Vec<TsFieldHint>,
+}
+
 /// Sparse compile-time metadata for `obj.prop(...)` call sites (zero runtime cost on happy path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallSiteInfo {
@@ -329,6 +437,8 @@ pub struct Chunk {
     pub call_sites: Vec<CallSiteInfo>,
     /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
     pub hot_count: u32,
+    /// Optional TypeScript type hints preserved by `kodra-ts` for guarded Tier-2 specialization.
+    pub type_hints: Option<Box<ChunkTypeHints>>,
 }
 
 impl Chunk {
@@ -360,6 +470,7 @@ impl Chunk {
             local_names: Vec::new(),
             call_sites: Vec::new(),
             hot_count: 0,
+            type_hints: None,
         }
     }
 

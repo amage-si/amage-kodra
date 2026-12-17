@@ -45,7 +45,7 @@ pub enum JitCompileOutcome {
     Failed(String),
 }
 
-/// Pluggable JIT compiler backend (implemented by `kodra-jit`).
+/// Pluggable JIT compiler backend (implemented by `kodra-jit` / `kodra-baseline`).
 pub trait JitBackend {
     fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn>;
 
@@ -59,6 +59,22 @@ pub trait JitBackend {
         }
     }
 
+    /// Returns `true` when this backend provides an ultra-fast Tier-1 baseline compiler
+    /// (`compile_chunk_baseline`) that collects IC/call feedback before Tier-2 Cranelift promotion.
+    fn supports_baseline(&self) -> bool {
+        false
+    }
+
+    /// Optional Tier-1 baseline compilation (~2–15 µs/chunk, 100% opcode coverage).
+    fn compile_chunk_baseline(&mut self, _vm: &Vm, _chunk_idx: usize) -> JitCompileOutcome {
+        JitCompileOutcome::Ineligible("no_baseline")
+    }
+
+    /// Optional Tier-2 optimizing compilation (called on promotion from Tier-1 with warm ICs).
+    fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.compile_chunk_detailed(vm, chunk_idx)
+    }
+
     /// Optional register-passed direct entries emitted alongside the last `compile_chunk_detailed`:
     /// `(1-arg callback, 2-arg comparator/reducer)`.
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
@@ -70,6 +86,21 @@ pub trait JitBackend {
         None
     }
 }
+
+/// Chunk JIT compilation tier stored in `Vm::jit_tiers`.
+pub const JIT_TIER_NONE: u8 = 0;
+pub const JIT_TIER_BASELINE: u8 = 1;
+pub const JIT_TIER_OPT: u8 = 2;
+pub const JIT_TIER_REJECTED: u8 = 255;
+
+/// Default call/backedge countdown for promoting a Tier-1 baseline chunk to Tier-2 Cranelift.
+pub const JIT_TIER_COUNTER_INIT: i32 = 128;
+
+/// Per-chunk dispatch bitflags stored in `Vm::jit_entry_flags` (readable directly from native JIT).
+pub const JIT_ENTRY_FLAG_STRICT_OR_ARROW: u8 = 1 << 0;
+pub const JIT_ENTRY_FLAG_CLASS_CTOR: u8 = 1 << 1;
+pub const JIT_ENTRY_FLAG_IS_BASELINE: u8 = 1 << 2;
+pub const JIT_ENTRY_FLAG_ASYNC_OR_GEN: u8 = 1 << 3;
 
 /// Sentinel PC indicating that a frame's exact bytecode PC was not recorded (e.g. optimized JIT).
 pub const PC_UNKNOWN: u32 = u32::MAX;
@@ -441,6 +472,19 @@ pub struct Vm {
     /// Per-chunk speculative guard deopt counter so polymorphic callees (e.g. `R6_yaml`)
     /// permanently retire monomorphic `jit_fn1_entries`/`jit_cmp2_entries` after 4 deopts.
     pub jit_deopt_counts: Vec<u8>,
+    // v0.6 Tier-1 Baseline / Tier-2 Promotion & Call-Site Feedback contracts (strictly at end of Vm)
+    /// Current JIT tier per chunk (`JIT_TIER_*`).
+    pub jit_tiers: Vec<u8>,
+    /// Per-chunk dispatch flags (`JIT_ENTRY_FLAG_*`) for 1-instruction native `Call`/`CallThis` guards.
+    pub jit_entry_flags: Vec<u8>,
+    /// Raw pointer to `jit_entry_flags` synced by `sync_jit_ptrs()`.
+    pub jit_entry_flags_ptr: *const u8,
+    /// Per-chunk countdown for Tier-1 -> Tier-2 promotion (decremented in baseline prologue/backedges).
+    pub jit_tier_counters: Vec<i32>,
+    /// Raw pointer to `jit_tier_counters` synced by `sync_jit_ptrs()`.
+    pub jit_tier_counters_ptr: *mut i32,
+    /// Lazy per-chunk polymorphic call-target feedback (`CallSiteFeedback`) for Tier-2 inlining.
+    pub call_feedback: Vec<Vec<kodra_bytecode::CallSiteFeedback>>,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -732,6 +776,12 @@ impl Vm {
             gc_bailout_regs: Vec::new(),
             jit_osr_reenter_pending: false,
             jit_deopt_counts: Vec::new(),
+            jit_tiers: Vec::new(),
+            jit_entry_flags: Vec::new(),
+            jit_entry_flags_ptr: std::ptr::null(),
+            jit_tier_counters: Vec::new(),
+            jit_tier_counters_ptr: std::ptr::null_mut(),
+            call_feedback: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1322,7 +1372,119 @@ impl Vm {
         self.upvalues_ptr = self.heap.upvalues.as_mut_ptr();
         self.closure_headers_ptr = self.heap.closure_headers.as_ptr();
         self.regs_ptr = self.regs.as_mut_ptr();
+        self.jit_entry_flags_ptr = self.jit_entry_flags.as_ptr();
+        self.jit_tier_counters_ptr = self.jit_tier_counters.as_mut_ptr();
         self.poll_jit_gc_request();
+    }
+
+    #[inline]
+    fn compute_chunk_entry_flags(ch: &kodra_bytecode::Chunk) -> u8 {
+        let mut f = 0u8;
+        if ch.is_strict || ch.is_arrow {
+            f |= JIT_ENTRY_FLAG_STRICT_OR_ARROW;
+        }
+        if ch.is_class_ctor {
+            f |= JIT_ENTRY_FLAG_CLASS_CTOR;
+        }
+        if ch.is_async || ch.is_generator {
+            f |= JIT_ENTRY_FLAG_ASYNC_OR_GEN;
+        }
+        f
+    }
+
+    /// Record polymorphic call-target feedback at `(caller_chunk, pc)` for Tier-2 inlining.
+    #[inline]
+    pub fn record_call_feedback(
+        &mut self,
+        caller_chunk: usize,
+        pc: u32,
+        callee_chunk: u32,
+        recv_shape: u32,
+    ) {
+        if caller_chunk >= self.call_feedback.len() {
+            self.call_feedback.resize(self.program.chunks.len().max(caller_chunk + 1), Vec::new());
+        }
+        let sites = &mut self.call_feedback[caller_chunk];
+        if let Some(s) = sites.iter_mut().find(|s| s.pc == pc) {
+            s.record(callee_chunk, recv_shape);
+        } else {
+            let mut s = kodra_bytecode::CallSiteFeedback::new(pc);
+            s.record(callee_chunk, recv_shape);
+            sites.push(s);
+        }
+    }
+
+    /// Promote a hot Tier-1 baseline chunk to Tier-2 Cranelift optimizing JIT.
+    /// Installs the promoted function pointer into `self.jit_entries[chunk_idx]` in place.
+    #[cold]
+    #[inline(never)]
+    pub fn promote_chunk_to_opt(&mut self, chunk_idx: usize) -> Option<JitFn> {
+        if !self.jit_enabled || chunk_idx >= self.program.chunks.len() {
+            return None;
+        }
+        if chunk_idx < self.jit_tiers.len()
+            && matches!(self.jit_tiers[chunk_idx], JIT_TIER_OPT | JIT_TIER_REJECTED)
+        {
+            return self.jit_entries.get(chunk_idx).copied().flatten();
+        }
+        if self.should_skip_jit_for_heap_limit(chunk_idx) {
+            if chunk_idx < self.jit_tier_counters.len() {
+                self.jit_tier_counters[chunk_idx] = i32::MAX / 2;
+            }
+            return self.jit_entries.get(chunk_idx).copied().flatten();
+        }
+        let mut backend = self.jit.take()?;
+        self.jit_stats.compile_attempts += 1;
+        let t0 = Instant::now();
+        let outcome = backend.compile_chunk_opt(self, chunk_idx);
+        let (fast1, cmp2) = backend.take_last_fast_entries();
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.jit_stats.compile_time_us += elapsed_us;
+        self.jit = Some(backend);
+        if chunk_idx < self.jit_tier_counters.len() {
+            self.jit_tier_counters[chunk_idx] = i32::MAX / 2;
+        }
+        match outcome {
+            JitCompileOutcome::Compiled { func, tier } => {
+                self.jit_stats.recompiled_chunks += 1;
+                match tier {
+                    JitTier::PureI32 => self.jit_stats.pure_i32_chunks += 1,
+                    JitTier::SpecLoop => self.jit_stats.spec_loop_chunks += 1,
+                    JitTier::BoxedOpt => self.jit_stats.boxed_opt_chunks += 1,
+                    JitTier::BoxedFast => self.jit_stats.boxed_fast_chunks += 1,
+                    JitTier::Baseline => self.jit_stats.baseline_chunks += 1,
+                }
+                if self.trace_jit || self.trace_jit_stderr {
+                    let ev = self.make_jit_trace_event(
+                        chunk_idx,
+                        elapsed_us,
+                        JitTraceOutcome::Compiled(tier),
+                    );
+                    self.record_jit_trace(ev);
+                }
+                self.jit_entries[chunk_idx] = Some(func);
+                if chunk_idx < self.jit_tiers.len() {
+                    self.jit_tiers[chunk_idx] = JIT_TIER_OPT;
+                }
+                if chunk_idx < self.jit_entry_flags.len() {
+                    self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
+                }
+                if chunk_idx < self.jit_fn1_entries.len() && fast1.is_some() {
+                    self.jit_fn1_entries[chunk_idx] = fast1;
+                }
+                if chunk_idx < self.jit_cmp2_entries.len() && cmp2.is_some() {
+                    self.jit_cmp2_entries[chunk_idx] = cmp2;
+                }
+                Some(func)
+            }
+            JitCompileOutcome::Ineligible(_) | JitCompileOutcome::Failed(_) => {
+                // Keep running the Tier-1 baseline function without repeatedly attempting promotion.
+                if chunk_idx < self.jit_tiers.len() && self.jit_tiers[chunk_idx] == JIT_TIER_NONE {
+                    self.jit_tiers[chunk_idx] = JIT_TIER_REJECTED;
+                }
+                self.jit_entries.get(chunk_idx).copied().flatten()
+            }
+        }
     }
 
     /// O(1) GC-safe conversion of an arena string ID to an interned `Atom` (zero allocation on hit).
@@ -2068,15 +2230,27 @@ impl Vm {
             }
         }
         self.program.chunks.extend(chunks);
-        self.jit_entries.resize(self.program.chunks.len(), None);
-        self.jit_fn1_entries.resize(self.program.chunks.len(), None);
-        self.jit_cmp2_entries.resize(self.program.chunks.len(), None);
-        self.jit_osr_entries.resize(self.program.chunks.len(), None);
-        self.jit_attempted.resize(self.program.chunks.len(), false);
-        self.jit_osr_attempted.resize(self.program.chunks.len(), false);
-        self.chunk_jit_profile.resize(self.program.chunks.len(), JIT_PROF_UNKNOWN);
-        self.const_cache.resize(self.program.chunks.len(), Vec::new());
-        self.mul_mod_fuse.resize(self.program.chunks.len(), None);
+        let new_len = self.program.chunks.len();
+        self.jit_entries.resize(new_len, None);
+        self.jit_fn1_entries.resize(new_len, None);
+        self.jit_cmp2_entries.resize(new_len, None);
+        self.jit_osr_entries.resize(new_len, None);
+        self.jit_attempted.resize(new_len, false);
+        self.jit_osr_attempted.resize(new_len, false);
+        self.chunk_jit_profile.resize(new_len, JIT_PROF_UNKNOWN);
+        self.const_cache.resize(new_len, Vec::new());
+        self.mul_mod_fuse.resize(new_len, None);
+        self.jit_tiers.resize(new_len, JIT_TIER_NONE);
+        self.jit_tier_counters.resize(new_len, JIT_TIER_COUNTER_INIT);
+        if self.jit_entry_flags.len() < new_len {
+            self.jit_entry_flags.reserve(new_len - self.jit_entry_flags.len());
+            for i in self.jit_entry_flags.len()..new_len {
+                let fl = Self::compute_chunk_entry_flags(&self.program.chunks[i]);
+                self.jit_entry_flags.push(fl);
+            }
+        }
+        self.jit_entry_flags_ptr = self.jit_entry_flags.as_ptr();
+        self.jit_tier_counters_ptr = self.jit_tier_counters.as_mut_ptr();
 
         let _ = added;
         self.last_throw_frames.clear();
@@ -5136,7 +5310,16 @@ impl Vm {
         let mut backend = self.jit.take()?;
         self.jit_stats.compile_attempts += 1;
         let t0 = Instant::now();
-        let outcome = backend.compile_chunk_detailed(self, chunk_idx);
+        let use_baseline_first = backend.supports_baseline()
+            && self.chunk_jit_profile(chunk_idx) != JIT_PROF_IMMEDIATE_LOOP;
+        let outcome = if use_baseline_first {
+            match backend.compile_chunk_baseline(self, chunk_idx) {
+                ok @ JitCompileOutcome::Compiled { .. } => ok,
+                _ => backend.compile_chunk_detailed(self, chunk_idx),
+            }
+        } else {
+            backend.compile_chunk_detailed(self, chunk_idx)
+        };
         let (fast1, cmp2) = backend.take_last_fast_entries();
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
@@ -5149,6 +5332,7 @@ impl Vm {
                     JitTier::SpecLoop => self.jit_stats.spec_loop_chunks += 1,
                     JitTier::BoxedOpt => self.jit_stats.boxed_opt_chunks += 1,
                     JitTier::BoxedFast => self.jit_stats.boxed_fast_chunks += 1,
+                    JitTier::Baseline => self.jit_stats.baseline_chunks += 1,
                 }
                 if self.trace_jit || self.trace_jit_stderr {
                     let ev = self.make_jit_trace_event(
@@ -5159,6 +5343,20 @@ impl Vm {
                     self.record_jit_trace(ev);
                 }
                 self.jit_entries[chunk_idx] = Some(jit_fn);
+                if chunk_idx < self.jit_tiers.len() {
+                    self.jit_tiers[chunk_idx] = if tier == JitTier::Baseline {
+                        JIT_TIER_BASELINE
+                    } else {
+                        JIT_TIER_OPT
+                    };
+                }
+                if chunk_idx < self.jit_entry_flags.len() {
+                    if tier == JitTier::Baseline {
+                        self.jit_entry_flags[chunk_idx] |= JIT_ENTRY_FLAG_IS_BASELINE;
+                    } else {
+                        self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
+                    }
+                }
                 if chunk_idx < self.jit_fn1_entries.len() {
                     self.jit_fn1_entries[chunk_idx] = fast1;
                 }
@@ -7953,7 +8151,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_object_spread(&mut self, dst_val: Value, src_val: Value) -> Result<(), Value> {
+    pub(crate) fn exec_object_spread(&mut self, dst_val: Value, src_val: Value) -> Result<(), Value> {
         if let (Some(doid), Some(soid)) = (dst_val.as_obj_id(), src_val.as_obj_id()) {
             let src_kind = self.heap.objects[soid as usize].kind;
             let src_extra = self.heap.objects[soid as usize].extra;
@@ -8038,7 +8236,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_delete_prop(&mut self, obj: Value, atom: Atom) -> Result<bool, Value> {
+    pub(crate) fn exec_delete_prop(&mut self, obj: Value, atom: Atom) -> Result<bool, Value> {
         if obj.is_nullish() {
             return Err(self.throw_type_error("Cannot convert undefined or null to object"));
         }
@@ -8093,7 +8291,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_delete_elem(&mut self, obj: Value, key: Value) -> Result<bool, Value> {
+    pub(crate) fn exec_delete_elem(&mut self, obj: Value, key: Value) -> Result<bool, Value> {
         if obj.is_nullish() {
             return Err(self.throw_type_error("Cannot convert undefined or null to object"));
         }
@@ -8294,7 +8492,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_call_spread(
+    pub(crate) fn exec_call_spread(
         &mut self,
         chunk_idx: usize,
         op_pc: usize,
@@ -8340,13 +8538,13 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_construct_spread(&mut self, callee: Value, args_val: Value) -> Result<Value, Value> {
+    pub(crate) fn exec_construct_spread(&mut self, callee: Value, args_val: Value) -> Result<Value, Value> {
         self.exec_construct_spread_with_nt(callee, args_val, callee)
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_construct_spread_with_nt(
+    pub(crate) fn exec_construct_spread_with_nt(
         &mut self,
         callee: Value,
         args_val: Value,
@@ -8362,7 +8560,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_for_in_keys(&mut self, obj: Value) -> Result<Value, Value> {
+    pub(crate) fn exec_for_in_keys(&mut self, obj: Value) -> Result<Value, Value> {
         let mut keys = Vec::new();
         if let Some(oid) = obj.as_obj_id() {
             let (o_kind, o_extra) = {
@@ -8727,7 +8925,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_create_class(
+    pub(crate) fn exec_create_class(
         &mut self,
         ctor_val: Value,
         super_val: Option<Value>,
@@ -12029,7 +12227,7 @@ impl Vm {
         Ok(Value::UNDEFINED)
     }
 
-    fn define_method_on_obj(
+    pub(crate) fn define_method_on_obj(
         &mut self,
         oid: u32,
         atom: Atom,
@@ -12181,7 +12379,7 @@ impl Vm {
         Ok((atom, None))
     }
 
-    fn define_computed_method(
+    pub(crate) fn define_computed_method(
         &mut self,
         obj_val: Value,
         key_val: Value,
@@ -12196,7 +12394,7 @@ impl Vm {
         Ok(())
     }
 
-    fn eval_instanceof(&mut self, lhs: Value, rhs: Value) -> Result<bool, Value> {
+    pub(crate) fn eval_instanceof(&mut self, lhs: Value, rhs: Value) -> Result<bool, Value> {
         let Some(roid) = rhs.as_obj_id() else {
             return Err(self.throw_type_error("Right-hand side of 'instanceof' is not an object"));
         };
@@ -13966,7 +14164,19 @@ pub mod jit_helpers {
                 (obj.kind, obj.extra)
             };
             let res = match kind {
-                ObjKind::Closure => vm.call_closure_fast(oid, this_v, args),
+                ObjKind::Closure => {
+                    if (chunk_idx as usize) < vm.jit_tiers.len()
+                        && vm.jit_tiers[chunk_idx as usize] == JIT_TIER_BASELINE
+                    {
+                        let callee_chunk = vm.heap.closures[extra as usize].chunk_idx;
+                        let recv_shape = this_v
+                            .as_obj_id()
+                            .map(|ro| vm.heap.objects[ro as usize].shape)
+                            .unwrap_or(u32::MAX);
+                        vm.record_call_feedback(chunk_idx as usize, op_pc, callee_chunk, recv_shape);
+                    }
+                    vm.call_closure_fast(oid, this_v, args)
+                }
                 ObjKind::NativeFn => {
                     let func = vm.heap.native_fns[extra as usize].func;
                     vm.native_depth += 1;
@@ -14762,6 +14972,11 @@ mod vm_core_tests {
         vm.jit_attempted.push(false);
         vm.jit_osr_attempted.push(false);
         vm.chunk_jit_profile.push(JIT_PROF_UNKNOWN);
+        vm.jit_tiers.push(JIT_TIER_NONE);
+        vm.jit_tier_counters.push(JIT_TIER_COUNTER_INIT);
+        vm.jit_entry_flags.push(Vm::compute_chunk_entry_flags(&vm.program.chunks[cidx as usize]));
+        vm.jit_entry_flags_ptr = vm.jit_entry_flags.as_ptr();
+        vm.jit_tier_counters_ptr = vm.jit_tier_counters.as_mut_ptr();
         let fn_oid = vm.heap.alloc_closure(cidx, Vec::new());
         let fn_atom = vm.interner.intern("argFn");
         vm.set_global(fn_atom, Value::from_obj_id(fn_oid));
@@ -15175,6 +15390,11 @@ mod vm_core_tests {
             vm.jit_attempted.push(false);
             vm.jit_osr_attempted.push(false);
             vm.chunk_jit_profile.push(JIT_PROF_UNKNOWN);
+            vm.jit_tiers.push(JIT_TIER_NONE);
+            vm.jit_tier_counters.push(JIT_TIER_COUNTER_INIT);
+            vm.jit_entry_flags.push(Vm::compute_chunk_entry_flags(&vm.program.chunks[cidx]));
+            vm.jit_entry_flags_ptr = vm.jit_entry_flags.as_ptr();
+            vm.jit_tier_counters_ptr = vm.jit_tier_counters.as_mut_ptr();
             let fn_oid = vm.heap.alloc_closure(cidx as u32, Vec::new());
             (cidx, fn_oid)
         };

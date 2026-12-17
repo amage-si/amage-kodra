@@ -14766,6 +14766,7 @@ fn compile_fast_self_reg_entry(
 /// very first hot chunk requests compilation — eliminating JIT startup overhead for short scripts!
 #[derive(Default)]
 pub struct LazyCraneliftJit {
+    baseline: kodra_baseline::BaselineJit,
     inner: Option<CraneliftJit>,
     failed: Option<String>,
 }
@@ -14802,6 +14803,18 @@ impl JitBackend for LazyCraneliftJit {
             Ok(jit) => jit.compile_chunk_detailed(vm, chunk_idx),
             Err(e) => JitCompileOutcome::Failed(e),
         }
+    }
+
+    fn supports_baseline(&self) -> bool {
+        self.baseline.is_supported()
+    }
+
+    fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.baseline.compile_chunk(vm, chunk_idx)
+    }
+
+    fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.compile_chunk_detailed(vm, chunk_idx)
     }
 
     fn take_last_fast_entries(&mut self) -> (Option<kodra_vm::JitFn1>, Option<kodra_vm::JitCmp2Fn>) {

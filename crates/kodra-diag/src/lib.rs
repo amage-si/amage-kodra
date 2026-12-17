@@ -689,6 +689,7 @@ pub enum JitTier {
     SpecLoop,
     BoxedOpt,
     BoxedFast,
+    Baseline,
 }
 
 impl JitTier {
@@ -698,6 +699,7 @@ impl JitTier {
             Self::SpecLoop => "spec_loop",
             Self::BoxedOpt => "boxed_opt",
             Self::BoxedFast => "boxed_fast",
+            Self::Baseline => "baseline",
         }
     }
 }
@@ -712,6 +714,8 @@ pub struct JitStats {
     pub spec_loop_chunks: u64,
     pub boxed_opt_chunks: u64,
     pub boxed_fast_chunks: u64,
+    pub baseline_chunks: u64,
+    pub recompiled_chunks: u64,
     pub jit_entry_calls: u64,
     pub jit_deopts: u64,
     pub compile_time_us: u64,

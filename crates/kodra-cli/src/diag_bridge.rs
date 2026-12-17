@@ -152,7 +152,7 @@ pub fn render_human(diag: &Diagnostic, sources: &SourceTable, color: bool) -> St
 pub fn format_vm_stats_human(stats: &VmStats, elapsed_ms: f64) -> String {
     format!(
         "[kodra stats] elapsed={elapsed_ms:.3}ms chunks={} (bytecode={}B spans={}B) \
-         jit_compiled={} (i32={} spec={} opt={} fast={} rejected={} deopts={} entries={} compile={}us) \
+         jit_compiled={} (i32={} spec={} opt={} fast={} base={} promo={} rejected={} deopts={} entries={} compile={}us) \
          objects={} strings={} shapes={} gc_runs={} gc_pause={}us freed_obj={} modules={}",
         stats.runtime.chunks_total,
         stats.runtime.bytecode_bytes,
@@ -162,6 +162,8 @@ pub fn format_vm_stats_human(stats: &VmStats, elapsed_ms: f64) -> String {
         stats.jit.spec_loop_chunks,
         stats.jit.boxed_opt_chunks,
         stats.jit.boxed_fast_chunks,
+        stats.jit.baseline_chunks,
+        stats.jit.recompiled_chunks,
         stats.jit.rejected_chunks,
         stats.jit.jit_deopts,
         stats.jit.jit_entry_calls,
