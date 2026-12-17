@@ -4,6 +4,7 @@
 //! so nested generic closers like `Map<string, Array<T>>` parse cleanly without hacks.
 //! Callers re-sync their JS expression lexer at `prev_end` after consuming a type.
 
+use crate::hints::{parse_type_ref, TsFieldDef, TsInterfaceDef, TsTypeRef};
 use crate::lexer::{Lexer, TokKind, Token, TsError};
 
 pub const MAX_TYPE_DEPTH: u16 = 128;
@@ -181,6 +182,54 @@ impl<'a> TypeParser<'a> {
     /// Parse any TypeScript type expression, returning the ending byte offset.
     pub fn parse_type(&mut self) -> Result<usize, TsError> {
         self.parse_type_inner(true)
+    }
+
+    /// Parse the right-hand side of a `type Alias = ...` declaration.
+    /// Returns `(end_offset, Some(fields))` iff the entire RHS is a plain object type literal
+    /// `{ ... }` (not a mapped type, union, intersection, array, or conditional type).
+    pub fn parse_type_alias_rhs(&mut self) -> Result<(usize, Option<Vec<TsFieldDef>>), TsError> {
+        if self.cur.kind != TokKind::LBrace {
+            let end = self.parse_type_inner(true)?;
+            return Ok((end, None));
+        }
+        self.enter_depth()?;
+        let res = self.parse_type_alias_obj_rhs();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_type_alias_obj_rhs(&mut self) -> Result<(usize, Option<Vec<TsFieldDef>>), TsError> {
+        let (obj_end, maybe_fields) = self.parse_object_or_mapped_type_collecting(true)?;
+        let mut is_plain_obj = true;
+        if self.cur.kind == TokKind::LBracket && !self.cur.line_before {
+            self.parse_postfix_type_ops()?;
+            is_plain_obj = false;
+        }
+        while self.eat(TokKind::Amp)? {
+            self.parse_prefix_type()?;
+            is_plain_obj = false;
+        }
+        while self.eat(TokKind::Pipe)? {
+            self.parse_intersection_type()?;
+            is_plain_obj = false;
+        }
+        if self.cur.kind == TokKind::Extends {
+            let cp = self.checkpoint();
+            self.bump()?;
+            if self.parse_type_inner(false).is_ok() && self.eat(TokKind::Question)? {
+                self.parse_type_inner(true)?;
+                self.expect(TokKind::Colon)?;
+                self.parse_type_inner(true)?;
+                is_plain_obj = false;
+            } else {
+                self.restore(cp);
+            }
+        }
+        if is_plain_obj {
+            Ok((obj_end, maybe_fields))
+        } else {
+            Ok((self.prev_end(), None))
+        }
     }
 
     fn parse_type_inner(&mut self, allow_conditional: bool) -> Result<usize, TsError> {
@@ -552,31 +601,48 @@ impl<'a> TypeParser<'a> {
 
     /// Parse `{ ... }` (object type literal, interface body, or mapped type).
     pub fn parse_object_or_mapped_type(&mut self) -> Result<usize, TsError> {
+        let (end, _) = self.parse_object_or_mapped_type_collecting(false)?;
+        Ok(end)
+    }
+
+    fn parse_object_or_mapped_type_collecting(
+        &mut self,
+        collect_fields: bool,
+    ) -> Result<(usize, Option<Vec<TsFieldDef>>), TsError> {
         self.enter_depth()?;
-        let res = self.parse_object_or_mapped_type_inner();
+        let res = self.parse_object_or_mapped_type_inner(collect_fields);
         self.leave_depth();
         res
     }
 
-    fn parse_object_or_mapped_type_inner(&mut self) -> Result<usize, TsError> {
+    fn parse_object_or_mapped_type_inner(
+        &mut self,
+        collect_fields: bool,
+    ) -> Result<(usize, Option<Vec<TsFieldDef>>), TsError> {
         self.expect(TokKind::LBrace)?;
 
         // Check for mapped type: `{ [+|-] readonly [K in KeyType [as Name]] [+|-]? : ValueType }`
         if self.try_parse_mapped_type()? {
             let _ = self.eat(TokKind::Semi)? || self.eat(TokKind::Comma)?;
             self.expect(TokKind::RBrace)?;
-            return Ok(self.prev_end());
+            return Ok((self.prev_end(), None));
         }
+
+        let mut fields = if collect_fields {
+            Some(Vec::new())
+        } else {
+            None
+        };
 
         while self.cur.kind != TokKind::RBrace && self.cur.kind != TokKind::Eof {
             if self.eat(TokKind::Semi)? || self.eat(TokKind::Comma)? {
                 continue;
             }
-            self.parse_type_member()?;
+            self.parse_type_member_collecting(fields.as_mut())?;
             let _ = self.eat(TokKind::Semi)? || self.eat(TokKind::Comma)?;
         }
         self.expect(TokKind::RBrace)?;
-        Ok(self.prev_end())
+        Ok((self.prev_end(), fields))
     }
 
     fn try_parse_mapped_type(&mut self) -> Result<bool, TsError> {
@@ -626,7 +692,10 @@ impl<'a> TypeParser<'a> {
         Ok(true)
     }
 
-    fn parse_type_member(&mut self) -> Result<(), TsError> {
+    fn parse_type_member_collecting(
+        &mut self,
+        fields: Option<&mut Vec<TsFieldDef>>,
+    ) -> Result<(), TsError> {
         // Call signature: `<T>(params): Ret` or `(params): Ret`
         if self.cur.kind == TokKind::Lt || self.cur.kind == TokKind::LParen {
             if self.cur.kind == TokKind::Lt {
@@ -699,6 +768,7 @@ impl<'a> TypeParser<'a> {
         }
 
         // Optional `get` / `set` accessor in interface/object type
+        let mut is_accessor = false;
         if self.is_ident_text("get") || self.is_ident_text("set") {
             let cp = self.checkpoint();
             self.bump()?;
@@ -713,12 +783,14 @@ impl<'a> TypeParser<'a> {
                     | TokKind::RBrace
             ) {
                 // Confirmed getter/setter modifier
+                is_accessor = true;
             } else {
                 self.restore(cp);
             }
         }
 
         // Index signature `[k: string]: V` OR computed property `[expr]: V`
+        let mut field_name: Option<&'a str> = None;
         if self.cur.kind == TokKind::LBracket {
             self.bump()?;
             let mut depth = 1u32;
@@ -737,10 +809,15 @@ impl<'a> TypeParser<'a> {
                     }
                 }
             }
-        } else if matches!(self.cur.kind, TokKind::Str | TokKind::Number)
-            || is_type_ident_or_keyword(self.cur.kind)
-        {
-            self.bump()?;
+        } else if self.cur.kind == TokKind::Str {
+            let tok = self.bump()?;
+            let raw = tok.text(self.src());
+            if raw.len() >= 2 {
+                field_name = Some(&raw[1..raw.len() - 1]);
+            }
+        } else if self.cur.kind == TokKind::Number || is_type_ident_or_keyword(self.cur.kind) {
+            let tok = self.bump()?;
+            field_name = Some(tok.text(self.src()));
         } else {
             return Err(TsError::new(
                 "KODRA_E2001",
@@ -749,7 +826,7 @@ impl<'a> TypeParser<'a> {
             ));
         }
 
-        let _ = self.eat(TokKind::Question)?;
+        let optional = self.eat(TokKind::Question)?;
         if self.cur.kind == TokKind::Lt {
             self.parse_type_params()?;
         }
@@ -761,7 +838,27 @@ impl<'a> TypeParser<'a> {
                 self.parse_return_type()?;
             }
         } else if self.eat(TokKind::Colon)? {
+            let ty_start = self.cur.span.start as usize;
             self.parse_type_inner(true)?;
+            let ty_end = self.prev_end();
+            if let (Some(out), Some(name)) = (fields, field_name) {
+                if !is_accessor {
+                    let ty = parse_type_ref(&self.src()[ty_start..ty_end]);
+                    out.push(TsFieldDef {
+                        name: name.to_owned(),
+                        ty,
+                        optional,
+                    });
+                }
+            }
+        } else if let (Some(out), Some(name)) = (fields, field_name) {
+            if !is_accessor {
+                out.push(TsFieldDef {
+                    name: name.to_owned(),
+                    ty: TsTypeRef::Unknown,
+                    optional,
+                });
+            }
         }
         Ok(())
     }
@@ -929,7 +1026,7 @@ impl<'a> TypeParser<'a> {
         Ok(self.prev_end())
     }
 
-    /// Parse an `interface` heritage & body starting at `interface` keyword's `ident`.
+    /// Parse an `interface` heritage & body starting right after the interface name.
     pub fn parse_interface_after_name(&mut self) -> Result<usize, TsError> {
         if self.cur.kind == TokKind::Lt {
             self.parse_type_params()?;
@@ -946,6 +1043,44 @@ impl<'a> TypeParser<'a> {
             }
         }
         self.parse_object_or_mapped_type()
+    }
+
+    /// Parse an `interface` heritage & body starting right after the interface name,
+    /// returning `(end_offset, TsInterfaceDef)` in a single pass.
+    pub fn parse_interface_after_name_with_def(
+        &mut self,
+        name: String,
+    ) -> Result<(usize, TsInterfaceDef), TsError> {
+        if self.cur.kind == TokKind::Lt {
+            self.parse_type_params()?;
+        }
+        let mut extends = Vec::new();
+        if self.eat(TokKind::Extends)? {
+            loop {
+                let ext_start = self.cur.span.start as usize;
+                self.parse_entity_name()?;
+                let ext_end = self.prev_end();
+                let base = self.src()[ext_start..ext_end].trim();
+                if !base.is_empty() {
+                    extends.push(base.to_owned());
+                }
+                if self.cur.kind == TokKind::Lt {
+                    self.parse_type_args()?;
+                }
+                if !self.eat(TokKind::Comma)? {
+                    break;
+                }
+            }
+        }
+        let (end, maybe_fields) = self.parse_object_or_mapped_type_collecting(true)?;
+        Ok((
+            end,
+            TsInterfaceDef {
+                name,
+                extends,
+                fields: maybe_fields.unwrap_or_default(),
+            },
+        ))
     }
 }
 
