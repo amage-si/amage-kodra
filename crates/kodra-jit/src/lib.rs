@@ -123,6 +123,7 @@ struct HelperIds {
     str_replace_all3_fast: FuncId,
     arr_join_fast: FuncId,
     arr_filter_map_reduce_fast: FuncId,
+    gc_safepoint_prepare: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +200,7 @@ struct HelperRefs {
     str_replace_all3_fast: FuncRef,
     arr_join_fast: FuncRef,
     arr_filter_map_reduce_fast: FuncRef,
+    gc_safepoint_prepare: FuncRef,
 }
 
 impl HelperIds {
@@ -279,6 +281,7 @@ impl HelperIds {
             arr_join_fast: module.declare_func_in_func(self.arr_join_fast, func),
             arr_filter_map_reduce_fast: module
                 .declare_func_in_func(self.arr_filter_map_reduce_fast, func),
+            gc_safepoint_prepare: module.declare_func_in_func(self.gc_safepoint_prepare, func),
         }
     }
 }
@@ -302,6 +305,7 @@ const VM_JIT_FREE_BUF_LEN_OFFSET: i32 = std::mem::offset_of!(Vm, jit_free_buf_le
 const VM_INTERRUPT_WORD_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
 const VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET: i32 =
     std::mem::offset_of!(Vm, effective_max_call_depth) as i32;
+const VM_GC_REQUESTED_OFFSET: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
 
 /// Conservative depth limit for generic indirect JIT-to-JIT closure calls (falls back to `h.call`
 /// above this threshold so deep recursion still hits the exact `MAX_REENTRANT_JIT_DEPTH` check).
@@ -526,11 +530,22 @@ extern "C" fn jit_deopt_interp(
         "speculative_guard",
     );
     vm.jit_entries[idx] = saved;
-    if let Some(slot) = vm.jit_fn1_entries.get_mut(idx) {
-        *slot = saved_fn1;
-    }
-    if let Some(slot) = vm.jit_cmp2_entries.get_mut(idx) {
-        *slot = saved_cmp2;
+    let retire_mono_fast = if saved.is_some() && (saved_fn1.is_some() || saved_cmp2.is_some()) {
+        if vm.jit_deopt_counts.len() <= idx {
+            vm.jit_deopt_counts.resize(idx + 1, 0);
+        }
+        vm.jit_deopt_counts[idx] = vm.jit_deopt_counts[idx].saturating_add(1);
+        vm.jit_deopt_counts[idx] >= 4
+    } else {
+        false
+    };
+    if !retire_mono_fast {
+        if let Some(slot) = vm.jit_fn1_entries.get_mut(idx) {
+            *slot = saved_fn1;
+        }
+        if let Some(slot) = vm.jit_cmp2_entries.get_mut(idx) {
+            *slot = saved_cmp2;
+        }
     }
     if let Some(slot) = vm.jit_osr_entries.get_mut(idx) {
         *slot = saved_osr;
@@ -781,6 +796,10 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
     jb.symbol(
         "kodra_jit_arr_filter_map_reduce_fast",
         kodra_vm::jit_fastpaths::jit_arr_filter_map_reduce_fast as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_gc_safepoint_prepare",
+        kodra_vm::jit_fastpaths::jit_gc_safepoint_prepare as *const u8,
     );
 
     let mut module = JITModule::new(jb);
@@ -1094,6 +1113,12 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
                 types::I64,
             ],
             Some(types::I64),
+        )?,
+        gc_safepoint_prepare: decl(
+            &mut module,
+            "kodra_jit_gc_safepoint_prepare",
+            &[ptr_ty, types::I32, types::I32],
+            Some(ptr_ty),
         )?,
     };
 
@@ -5995,7 +6020,7 @@ fn compute_verified_prop_info(
     hot_prop_vals: &[((u16, u32, u16), usize)],
     non_mutating_calls: &FxHashSet<usize>,
     this_only_regs: &[bool],
-    osr_pc_opt: Option<usize>,
+    osr_entries: &[usize],
 ) -> VerifiedPropInfo {
     let code_len = chunk.code.len();
     if code_len == 0
@@ -6016,8 +6041,8 @@ fn compute_verified_prop_info(
     entry[0] = Some((0, 0, 0, 0));
     worklist.push(0);
     in_wl[0] = true;
-    if let Some(opc) = osr_pc_opt {
-        if opc < code_len && opc != 0 {
+    for &opc in osr_entries {
+        if opc < code_len && opc != 0 && !in_wl[opc] {
             entry[opc] = Some((0, 0, 0, 0));
             worklist.push(opc);
             in_wl[opc] = true;
@@ -7023,6 +7048,64 @@ fn compile_boxed_body(
         BoxedEntryMode::Osr { osr_pc, .. } => Some(osr_pc),
         _ => None,
     };
+    let chunk_may_alloc = chunk.code.iter().any(|ins| {
+        matches!(
+            ins.op,
+            Op::NewObject
+                | Op::NewObjectLiteral
+                | Op::NewArray
+                | Op::ArrayPush
+                | Op::ArraySpread
+                | Op::ConcatStr
+                | Op::CreateClosure
+                | Op::Call
+                | Op::CallThis
+                | Op::CallSpread
+                | Op::Construct
+                | Op::ConstructSpread
+                | Op::IterInit
+                | Op::IterNext
+                | Op::ForInKeys
+                | Op::Add
+        )
+    });
+    let enable_gc_safepoint = !has_captured_locals
+        && chunk_may_alloc
+        && !matches!(entry_mode, BoxedEntryMode::FastSelf { .. });
+    let mut osr_entries: Vec<usize> = Vec::new();
+    if let BoxedEntryMode::Osr { osr_pc, .. } = entry_mode {
+        osr_entries.push(osr_pc);
+        if enable_gc_safepoint {
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                let back_tgt = match ins.op {
+                    Op::Jump
+                    | Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish => {
+                        let t = ins.get_u32() as usize;
+                        (t <= pc).then_some(t)
+                    }
+                    Op::LtJumpFalse
+                    | Op::LteJumpFalse
+                    | Op::GtJumpFalse
+                    | Op::GteJumpFalse
+                    | Op::StrictEqJumpFalse
+                    | Op::StrictNeqJumpFalse => {
+                        let t = ins.b as usize;
+                        (t <= pc).then_some(t)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = back_tgt {
+                    if t != 0 && leaders_pre.contains(&t) && !osr_entries.contains(&t) {
+                        osr_entries.push(t);
+                    }
+                }
+            }
+            osr_entries.sort_unstable();
+        }
+    }
     let verified_info = compute_verified_prop_info(
         vm,
         chunk,
@@ -7034,7 +7117,7 @@ fn compile_boxed_body(
         &hot_prop_vals,
         &non_mutating_calls,
         &this_only_regs,
-        osr_pc_opt,
+        &osr_entries,
     );
     let verified_shapes_at_pc = verified_info.verified_shapes;
     let verified_writable_at_pc = verified_info.verified_writable;
@@ -7211,15 +7294,21 @@ fn compile_boxed_body(
 
         // Entry block
         b.switch_to_block(entry_block);
-        let (vm_ptr, this_val, osr_ctx): (ClVal, ClVal, Option<(ClVal, ClVal, usize)>) =
+        let (vm_ptr, this_val, osr_ctx): (ClVal, ClVal, Option<(ClVal, ClVal, ClVal)>) =
             match entry_mode {
-                BoxedEntryMode::Osr { osr_pc, has_this } => {
+                BoxedEntryMode::Osr { has_this, .. } => {
                     let vm_p = b.block_params(entry_block)[0];
                     let regs_p = b.block_params(entry_block)[1];
                     let entry_pc_p = b.block_params(entry_block)[2];
-                    let is_osr = b.ins().icmp_imm_s(IntCC::Equal, entry_pc_p, osr_pc as i64);
                     let is_zero = b.ins().icmp_imm_s(IntCC::Equal, entry_pc_p, 0);
-                    let valid = b.ins().bor(is_osr, is_zero);
+                    let mut is_any_osr =
+                        b.ins()
+                            .icmp_imm_s(IntCC::Equal, entry_pc_p, osr_entries[0] as i64);
+                    for &epc in &osr_entries[1..] {
+                        let m = b.ins().icmp_imm_s(IntCC::Equal, entry_pc_p, epc as i64);
+                        is_any_osr = b.ins().bor(is_any_osr, m);
+                    }
+                    let valid = b.ins().bor(is_any_osr, is_zero);
                     let init_blk = b.create_block();
                     let bail_osr_blk = b.create_block();
                     b.set_cold_block(bail_osr_blk);
@@ -7236,7 +7325,7 @@ fn compile_boxed_body(
                     } else {
                         b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64)
                     };
-                    (vm_p, tv, Some((regs_p, is_osr, osr_pc)))
+                    (vm_p, tv, Some((regs_p, entry_pc_p, is_zero)))
                 }
                 BoxedEntryMode::FastSelf { has_this: false, .. }
                 | BoxedEntryMode::DirectReg1 { .. }
@@ -7705,17 +7794,30 @@ fn compile_boxed_body(
                 (None, false)
             }
             BoxedEntryMode::Osr { .. } => {
-                let (regs_p, is_osr, osr_pc) = osr_ctx.unwrap();
+                let (regs_p, entry_pc_p, is_zero) = osr_ctx.unwrap();
                 let load_osr_blk = b.create_block();
                 let load_zero_blk = b.create_block();
-                b.ins().brif(is_osr, load_osr_blk, &[], load_zero_blk, &[]);
+                b.ins().brif(is_zero, load_zero_blk, &[], load_osr_blk, &[]);
 
                 b.switch_to_block(load_osr_blk);
                 for r in 0..max_regs {
                     let v = b.ins().load(types::I64, mem_trusted, regs_p, (r * 8) as i32);
                     b.def_var(reg_vars[r], v);
                 }
-                b.ins().jump(pc_blocks[&osr_pc], &[]);
+                if osr_entries.len() == 1 {
+                    b.ins().jump(pc_blocks[&osr_entries[0]], &[]);
+                } else {
+                    for (idx, &epc) in osr_entries.iter().enumerate() {
+                        if idx + 1 == osr_entries.len() {
+                            b.ins().jump(pc_blocks[&epc], &[]);
+                        } else {
+                            let m = b.ins().icmp_imm_s(IntCC::Equal, entry_pc_p, epc as i64);
+                            let next_chk = b.create_block();
+                            b.ins().brif(m, pc_blocks[&epc], &[], next_chk, &[]);
+                            b.switch_to_block(next_chk);
+                        }
+                    }
+                }
 
                 b.switch_to_block(load_zero_blk);
                 for r in 0..param_count {
@@ -7895,6 +7997,83 @@ fn compile_boxed_body(
         b.switch_to_block(exc_block);
         let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
         b.ins().return_(&[exc_ret]);
+
+        // Precompute exact backward register liveness only for allocating loops eligible for
+        // transient GC-safepoint OSR-exits so cold spill blocks never extend dead-reg lifetimes.
+        let gc_live_in: Option<Vec<Vec<u64>>> = if enable_gc_safepoint && has_backedge_jump {
+            Some(compute_live_in_regs(chunk))
+        } else {
+            None
+        };
+        let emit_backedge_poll =
+            |b: &mut FunctionBuilder, tgt_pc: usize, target_blk: Block, allow_gc: bool| {
+                let iwp = load_int_word_ptr(b);
+                if allow_gc {
+                    if let Some(ref live_in) = gc_live_in {
+                        let post_int_blk = b.create_block();
+                        pic::emit_interrupt_poll_to_block(
+                            b,
+                            vm_ptr,
+                            iwp,
+                            h.check_interrupt,
+                            1,
+                            exc_block,
+                            post_int_blk,
+                        );
+                        b.switch_to_block(post_int_blk);
+                        let gc_req =
+                            b.ins()
+                                .load(types::I8, mem_trusted, vm_ptr, VM_GC_REQUESTED_OFFSET);
+                        let want_gc = b.ins().icmp_imm_s(IntCC::NotEqual, gc_req, 0);
+                        let gc_chk_blk = b.create_block();
+                        b.set_cold_block(gc_chk_blk);
+                        b.ins().brif(want_gc, gc_chk_blk, &[], target_blk, &[]);
+
+                        b.switch_to_block(gc_chk_blk);
+                        let cur_d =
+                            b.ins()
+                                .load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+                        let is_outer = b.ins().icmp_imm_s(IntCC::Equal, cur_d, 1);
+                        let gc_call_blk = b.create_block();
+                        b.set_cold_block(gc_call_blk);
+                        b.ins().brif(is_outer, gc_call_blk, &[], target_blk, &[]);
+
+                        b.switch_to_block(gc_call_blk);
+                        let mr_c = b.ins().iconst(types::I32, max_regs as i64);
+                        let rpc_c = b.ins().iconst(types::I32, tgt_pc as i64);
+                        let prep = b.ins().call(h.gc_safepoint_prepare, &[vm_ptr, mr_c, rpc_c]);
+                        let spill_ptr = b.inst_results(prep)[0];
+                        let do_spill = b.ins().icmp_imm_s(IntCC::NotEqual, spill_ptr, 0);
+                        let gc_spill_blk = b.create_block();
+                        b.set_cold_block(gc_spill_blk);
+                        b.ins().brif(do_spill, gc_spill_blk, &[], target_blk, &[]);
+
+                        b.switch_to_block(gc_spill_blk);
+                        let live_bits = &live_in[tgt_pc];
+                        for r in 0..max_regs {
+                            if (live_bits[r / 64] & (1u64 << (r % 64))) != 0 {
+                                let rv = b.use_var(reg_vars[r]);
+                                b.ins().store(mem_trusted, rv, spill_ptr, (r * 8) as i32);
+                            }
+                        }
+                        let gc_ret = b.ins().iconst(
+                            types::I64,
+                            kodra_vm::jit_fastpaths::JIT_GC_SAFEPOINT_BITS as i64,
+                        );
+                        b.ins().return_(&[gc_ret]);
+                        return;
+                    }
+                }
+                pic::emit_interrupt_poll_to_block(
+                    b,
+                    vm_ptr,
+                    iwp,
+                    h.check_interrupt,
+                    1,
+                    exc_block,
+                    target_blk,
+                );
+            };
 
         // Helper closures for cache invalidation & inline fast paths
         let invalidate_reg = |b: &mut FunctionBuilder, reg: u16| {
@@ -9843,21 +10022,13 @@ fn compile_boxed_body(
                 }
                 Op::Jump => {
                     let tgt_pc = ins.get_u32() as usize;
+                    let is_f64_loop_back = f64_boxed_hdrs.contains_key(&pc);
                     let target = f64_boxed_hdrs
                         .get(&pc)
                         .copied()
                         .unwrap_or_else(|| pc_blocks[&tgt_pc]);
                     if tgt_pc <= pc {
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            target,
-                        );
+                        emit_backedge_poll(&mut b, tgt_pc, target, !is_f64_loop_back);
                     } else {
                         b.ins().jump(target, &[]);
                     }
@@ -9881,16 +10052,7 @@ fn compile_boxed_body(
                     }
                     if tgt_pc <= pc {
                         b.switch_to_block(target);
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            raw_target,
-                        );
+                        emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
                     }
                     terminated = true;
                 }
@@ -9916,16 +10078,7 @@ fn compile_boxed_body(
                     }
                     if tgt_pc <= pc {
                         b.switch_to_block(target);
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            raw_target,
-                        );
+                        emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
                     }
                     terminated = true;
                 }
@@ -9966,16 +10119,7 @@ fn compile_boxed_body(
                     b.ins().brif(cond, fall, &[], target, &[]);
                     if tgt_pc <= pc {
                         b.switch_to_block(target);
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            raw_target,
-                        );
+                        emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
                     }
                     terminated = true;
                 }
@@ -10022,16 +10166,7 @@ fn compile_boxed_body(
                     );
                     if tgt_pc <= pc {
                         b.switch_to_block(target);
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            raw_target,
-                        );
+                        emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
                     }
                     terminated = true;
                 }
@@ -13735,6 +13870,109 @@ fn collect_instr_written_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
     }
 }
 
+/// Conservative backward register liveness (`live_in[pc]` bitset over `0..chunk.max_regs`).
+/// Guarantees that every register possibly read along ANY path starting at `pc` has its bit set,
+/// so JIT GC-safepoint spills only touch live registers (zero dead-register pressure and zero
+/// retention of dead garbage across mark-sweep GC).
+fn compute_live_in_regs(chunk: &Chunk) -> Vec<Vec<u64>> {
+    let n = chunk.code.len();
+    let max_regs = chunk.max_regs as usize;
+    let words = max_regs.div_ceil(64);
+    if n == 0 || words == 0 {
+        return vec![Vec::new(); n];
+    }
+    let mut use_sets = vec![vec![0u64; words]; n];
+    let mut def_sets = vec![vec![0u64; words]; n];
+    let mut rbuf = Vec::with_capacity(8);
+    let mut wbuf = Vec::with_capacity(4);
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        rbuf.clear();
+        wbuf.clear();
+        collect_instr_read_regs(ins, &mut rbuf);
+        collect_instr_written_regs(ins, &mut wbuf);
+        for &r in &rbuf {
+            let ru = r as usize;
+            if ru < max_regs {
+                use_sets[pc][ru / 64] |= 1u64 << (ru % 64);
+            }
+        }
+        for &r in &wbuf {
+            let ru = r as usize;
+            if ru < max_regs {
+                def_sets[pc][ru / 64] |= 1u64 << (ru % 64);
+            }
+        }
+    }
+    let mut live_in = vec![vec![0u64; words]; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pc in (0..n).rev() {
+            let ins = chunk.code[pc];
+            let mut succs = [usize::MAX; 2];
+            let mut nsucc = 0usize;
+            match ins.op {
+                Op::Return | Op::ReturnUndefined => {}
+                Op::Jump => {
+                    let t = ins.get_u32() as usize;
+                    if t < n {
+                        succs[0] = t;
+                        nsucc = 1;
+                    }
+                }
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    let t = ins.get_u32() as usize;
+                    if t < n {
+                        succs[nsucc] = t;
+                        nsucc += 1;
+                    }
+                    if pc + 1 < n {
+                        succs[nsucc] = pc + 1;
+                        nsucc += 1;
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    let t = ins.b as usize;
+                    if t < n {
+                        succs[nsucc] = t;
+                        nsucc += 1;
+                    }
+                    if pc + 1 < n {
+                        succs[nsucc] = pc + 1;
+                        nsucc += 1;
+                    }
+                }
+                _ => {
+                    if pc + 1 < n {
+                        succs[0] = pc + 1;
+                        nsucc = 1;
+                    }
+                }
+            }
+            for w in 0..words {
+                let mut out_w = 0u64;
+                for &s in &succs[..nsucc] {
+                    out_w |= live_in[s][w];
+                }
+                let new_in = use_sets[pc][w] | (out_w & !def_sets[pc][w]);
+                if new_in != live_in[pc][w] {
+                    live_in[pc][w] = new_in;
+                    changed = true;
+                }
+            }
+        }
+    }
+    live_in
+}
+
 /// Emits the entry guard checking all unpacked parameters are `i32` (and if `self_global` is
 /// `Some`, that `vm.global_slots[self_atom] == self_bits`) before invoking `i32_kernel`.
 #[allow(clippy::too_many_arguments)]
@@ -14657,22 +14895,41 @@ impl CraneliftJit {
                     })
                     .is_some()
         });
+        let has_backedge = chunk.code.iter().enumerate().any(|(pc, ins)| match ins.op {
+            Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => (ins.get_u32() as usize) <= pc,
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => (ins.b as usize) <= pc,
+            _ => false,
+        });
+        let has_calls = chunk.code.iter().any(|ins| {
+            matches!(
+                ins.op,
+                Op::CreateClosure | Op::Call | Op::CallThis | Op::Construct
+            )
+        });
         let use_opt = force_opt
-            || (chunk.code.len() <= 44 && !has_heavy_runtime_ops)
+            || (has_backedge && chunk.code.len() <= 64 && !has_heavy_runtime_ops)
+            || (!has_backedge && chunk.code.len() <= 28 && !has_heavy_runtime_ops)
             || (chunk.prop_ics.is_empty() && chunk.code.len() <= 64 && !has_heavy_runtime_ops)
-            || ((has_ta_or_dv_global || has_fast_collection_ic) && chunk.code.len() <= 128);
+            || ((has_ta_or_dv_global || has_fast_collection_ic)
+                && (has_backedge || chunk.code.len() <= 48)
+                && chunk.code.len() <= 128);
         let use_single_pass = if use_opt {
             false
+        } else if chunk.code.len() > 128 {
+            true
         } else if has_ta_or_dv_global || has_fast_collection_ic {
-            false
+            !has_backedge && has_calls
         } else {
-            has_heavy_runtime_ops
-                || chunk.code.iter().any(|ins| {
-                    matches!(
-                        ins.op,
-                        Op::CreateClosure | Op::Call | Op::CallThis | Op::Construct
-                    )
-                })
+            has_heavy_runtime_ops || has_calls
         };
         (use_opt, use_single_pass)
     }

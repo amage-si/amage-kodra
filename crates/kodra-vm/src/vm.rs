@@ -221,6 +221,14 @@ enum ExecOutcome {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum OsrOutcome {
+    Finished(ExecOutcome),
+    /// Outermost OSR JIT frame exited cleanly at a GC safepoint; GC has already run at
+    /// `jit_depth == 0 && native_depth == 0` and interpreter should resume at this PC.
+    ResumeAt(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
 enum GenStepOut {
     YieldVal(Value),
     YieldObj(Value),
@@ -419,6 +427,20 @@ pub struct Vm {
     pub(crate) clean_array_proto_shape: u32,
     pub(crate) clean_object_proto_shape: u32,
     pub(crate) array_or_obj_proto_has_accessor: bool,
+    /// Set to `1` when heap allocations cross `gc_threshold` while `jit_depth > 0`.
+    /// Polled at JIT loop backedges (1-byte load) so outermost JIT frames can cleanly spill
+    /// live registers, exit to `jit_depth == 0`, run mark-sweep GC, and re-enter via OSR.
+    pub gc_requested: u8,
+    /// Bytecode PC to resume at after a transient JIT GC safepoint exit.
+    pub gc_bailout_pc: u32,
+    /// Temporary boxed register snapshot written by JIT at a GC safepoint exit and
+    /// immediately copied into `self.regs[base..base+max_regs]` BEFORE GC executes.
+    pub gc_bailout_regs: Vec<Value>,
+    /// Signals `exec_loop` (entered via `resume_after_gc_safepoint`) to re-enter OSR promptly.
+    jit_osr_reenter_pending: bool,
+    /// Per-chunk speculative guard deopt counter so polymorphic callees (e.g. `R6_yaml`)
+    /// permanently retire monomorphic `jit_fn1_entries`/`jit_cmp2_entries` after 4 deopts.
+    pub jit_deopt_counts: Vec<u8>,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -439,6 +461,8 @@ const JIT_PROF_DEFERRED_LOOP: u8 = 4;
 const JIT_PROF_DEFERRED_HELPER_8: u8 = 5;
 /// Non-loop, non-recursive closure factory (`CreateClosure`): defer JIT until called repeatedly.
 const JIT_PROF_DEFERRED_HELPER_16: u8 = 6;
+/// Large/branchy non-loop library method: warm up all overflow/proto/PIC `prop_ics` before JIT.
+const JIT_PROF_DEFERRED_HELPER_32: u8 = 7;
 
 /// Conservative sound liveness check: returns `true` ONLY if `reg` is guaranteed to be overwritten
 /// (or the function returns) before any possible read along ALL reachable paths from `start_pc`.
@@ -703,6 +727,11 @@ impl Vm {
             clean_array_proto_shape: 0,
             clean_object_proto_shape: 0,
             array_or_obj_proto_has_accessor: false,
+            gc_requested: 0,
+            gc_bailout_pc: 0,
+            gc_bailout_regs: Vec::new(),
+            jit_osr_reenter_pending: false,
+            jit_deopt_counts: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1270,6 +1299,16 @@ impl Vm {
         count as u32
     }
 
+    /// Arms `gc_requested = 1` when allocations cross `gc_threshold` inside JIT execution
+    /// so the outermost JIT loop (`jit_depth == 1 && native_depth == 0`) exits cleanly at its
+    /// next backedge safepoint to run GC at `jit_depth == 0`.
+    #[inline(always)]
+    pub fn poll_jit_gc_request(&mut self) {
+        if self.jit_depth > 0 && self.heap.alloc_since_gc >= self.gc_threshold {
+            self.gc_requested = 1;
+        }
+    }
+
     #[inline(always)]
     pub fn sync_jit_ptrs(&mut self) {
         self.objects_ptr = self.heap.objects.as_ptr();
@@ -1283,6 +1322,7 @@ impl Vm {
         self.upvalues_ptr = self.heap.upvalues.as_mut_ptr();
         self.closure_headers_ptr = self.heap.closure_headers.as_ptr();
         self.regs_ptr = self.regs.as_mut_ptr();
+        self.poll_jit_gc_request();
     }
 
     /// O(1) GC-safe conversion of an arena string ID to an interned `Atom` (zero allocation on hit).
@@ -4863,6 +4903,10 @@ impl Vm {
                 JIT_PROF_HOT_HELPER
             } else if has_create_closure {
                 JIT_PROF_DEFERRED_HELPER_16
+            } else if code.len() > 64 && (ch.prop_ics.len() >= 6 || has_call_op) {
+                JIT_PROF_DEFERRED_HELPER_32
+            } else if code.len() > 28 && has_call_op && ch.prop_ics.len() >= 3 {
+                JIT_PROF_DEFERRED_HELPER_16
             } else if ch.param_count == 0 && has_call_op {
                 JIT_PROF_DEFERRED_HELPER_8
             } else {
@@ -4947,7 +4991,18 @@ impl Vm {
                 }
             }
 
+            let has_jit_string_prop = ch.prop_ics.iter().any(|ic| {
+                matches!(
+                    self.interner.resolve(ic.atom),
+                    "trim" | "toLowerCase" | "join" | "replaceAll" | "charCodeAt"
+                )
+            });
+
             let is_orchestrator = !has_jit_container_global
+                && !(has_concat_in_loop
+                    && has_jit_string_prop
+                    && !has_bulk_json
+                    && !has_iter_in_loop)
                 && (has_bulk_json
                     || has_iter_in_loop
                     || (has_concat_in_loop && any_loop_calls >= 3)
@@ -5061,6 +5116,7 @@ impl Vm {
                             self.jit_threshold.max(8)
                         }
                         JIT_PROF_DEFERRED_HELPER_16 => self.jit_threshold.max(16),
+                        JIT_PROF_DEFERRED_HELPER_32 => self.jit_threshold.max(32),
                         _ => self.jit_threshold,
                     }
                 };
@@ -5214,6 +5270,9 @@ impl Vm {
             self.pending_exception_bits = 0;
             return Err(err);
         }
+        if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
+            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
+        }
         Ok(Value::from_bits(ret_bits))
     }
 
@@ -5267,6 +5326,9 @@ impl Vm {
             let err = Value::from_bits(self.pending_exception_bits);
             self.pending_exception_bits = 0;
             return Err(err);
+        }
+        if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
+            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
         }
         Ok(Value::from_bits(ret_bits))
     }
@@ -5323,6 +5385,9 @@ impl Vm {
             let err = Value::from_bits(self.pending_exception_bits);
             self.pending_exception_bits = 0;
             return Err(err);
+        }
+        if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
+            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
         }
         Ok(Value::from_bits(ret_bits))
     }
@@ -5404,7 +5469,103 @@ impl Vm {
             self.pending_exception_bits = 0;
             return Some(Err(err));
         }
+        if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
+            return Some(self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val));
+        }
         Some(Ok(Value::from_bits(ret_bits)))
+    }
+
+    /// Cold continuation after an outermost JIT frame (`jit_depth == 1 && native_depth == 0`)
+    /// exited cleanly at a loop-backedge GC safepoint. Copies spilled live registers into the
+    /// GC-rooted `self.regs` window, runs mark-sweep GC at `jit_depth == 0 && native_depth == 0`,
+    /// and resumes in `exec_loop` at `gc_bailout_pc` with immediate OSR re-entry armed.
+    #[cold]
+    #[inline(never)]
+    fn resume_after_gc_safepoint(
+        &mut self,
+        closure_obj: u32,
+        chunk_idx: usize,
+        this_val: Value,
+    ) -> Result<Value, Value> {
+        let resume_pc = self.gc_bailout_pc as usize;
+        let frame_regs = self.program.chunks[chunk_idx].max_regs as usize;
+        self.call_depth += 1;
+        let base = self.reg_top;
+        let needed = base + frame_regs + 4;
+        if needed > self.regs.len() {
+            self.regs
+                .resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
+        }
+        let prev_top = self.reg_top;
+        self.reg_top = base + frame_regs;
+
+        let copy_n = frame_regs.min(self.gc_bailout_regs.len());
+        if copy_n > 0 {
+            self.regs[base..base + copy_n].copy_from_slice(&self.gc_bailout_regs[..copy_n]);
+        }
+        if copy_n < frame_regs {
+            self.regs[base + copy_n..base + frame_regs].fill(Value::UNDEFINED);
+        }
+        self.gc_bailout_regs.clear();
+
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: resume_pc as u32,
+            flags: 0,
+        });
+        let root_mark = self.temp_roots.len();
+        let prev_p_err = self.pending_finally_err.take();
+        let prev_p_ret = self.pending_finally_ret.take();
+        if let Some(v) = prev_p_err {
+            self.temp_roots.push(v);
+        }
+        if let Some(v) = prev_p_ret {
+            self.temp_roots.push(v);
+        }
+        self.gc_requested = 0;
+        self.maybe_collect_garbage_safe();
+
+        let handler_mark = self.handlers.len();
+        let with_mark = self.with_stack.len();
+        self.jit_osr_reenter_pending = true;
+        let res = self.exec_loop(
+            closure_obj,
+            chunk_idx,
+            base,
+            frame_regs,
+            this_val,
+            &[],
+            resume_pc,
+            None,
+            None,
+        );
+        self.jit_osr_reenter_pending = false;
+
+        self.pending_finally_err = prev_p_err;
+        self.pending_finally_ret = prev_p_ret;
+        if self.temp_roots.len() != root_mark {
+            self.temp_roots.truncate(root_mark);
+        }
+        self.active_frames.pop();
+        if self.handlers.len() != handler_mark {
+            self.handlers.truncate(handler_mark);
+        }
+        if self.with_stack.len() != with_mark {
+            self.with_stack.truncate(with_mark);
+        }
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues_from(base);
+        }
+        self.reg_top = prev_top;
+        self.call_depth -= 1;
+        match res {
+            Ok(ExecOutcome::Returned(v)) => Ok(v),
+            Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
+            Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => Ok(v),
+            Err(e) => Err(e),
+        }
     }
 
     /// Cold OSR (On-Stack Replacement) tier-up helper invoked on hot loop backedges inside `exec_loop`.
@@ -5416,7 +5577,7 @@ impl Vm {
         &mut self,
         base: usize,
         target_pc: usize,
-    ) -> Option<Result<ExecOutcome, Value>> {
+    ) -> Option<Result<OsrOutcome, Value>> {
         if self.jit_depth >= MAX_REENTRANT_JIT_DEPTH {
             return None;
         }
@@ -5455,19 +5616,19 @@ impl Vm {
             return None;
         }
         let prof = self.chunk_jit_profile(chunk_idx);
-        if prof != JIT_PROF_COMPUTE_LOOP && prof != JIT_PROF_IMMEDIATE_LOOP {
+        if prof != JIT_PROF_COMPUTE_LOOP
+            && prof != JIT_PROF_IMMEDIATE_LOOP
+            && self.jit_entries[chunk_idx].is_none()
+            && self.jit_osr_entries[chunk_idx].is_none()
+        {
             return None;
         }
         if self.jit_osr_attempted.len() < self.program.chunks.len() {
             self.jit_osr_attempted
                 .resize(self.program.chunks.len(), false);
         }
-        let osr_fn = if let Some((compiled_pc, f)) = self.jit_osr_entries[chunk_idx] {
-            if compiled_pc == target_pc {
-                f
-            } else {
-                return None;
-            }
+        let osr_fn = if let Some((_, f)) = self.jit_osr_entries[chunk_idx] {
+            f
         } else {
             if self.jit_osr_attempted[chunk_idx] {
                 return None;
@@ -5529,6 +5690,22 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.jit_depth -= 1;
 
+        if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
+            let resume_pc = self.gc_bailout_pc as usize;
+            let copy_n = max_regs.min(self.gc_bailout_regs.len());
+            if copy_n > 0 {
+                self.regs[base..base + copy_n].copy_from_slice(&self.gc_bailout_regs[..copy_n]);
+            }
+            if copy_n < max_regs {
+                self.regs[base + copy_n..base + max_regs].fill(Value::UNDEFINED);
+            }
+            self.gc_bailout_regs.clear();
+            self.active_frames[frame_idx].flags = prev_flags;
+            self.active_frames[frame_idx].pc = resume_pc as u32;
+            self.gc_requested = 0;
+            self.maybe_collect_garbage_safe();
+            return Some(Ok(OsrOutcome::ResumeAt(resume_pc)));
+        }
         if ret_bits == JIT_BAILOUT_BITS {
             self.active_frames[frame_idx].flags = prev_flags;
             self.active_frames[frame_idx].pc = prev_pc;
@@ -5542,7 +5719,9 @@ impl Vm {
         }
         self.pending_finally_err = None;
         self.pending_finally_ret = None;
-        Some(Ok(ExecOutcome::Returned(Value::from_bits(ret_bits))))
+        Some(Ok(OsrOutcome::Finished(ExecOutcome::Returned(
+            Value::from_bits(ret_bits),
+        ))))
     }
 
     fn capture_upvalue(&mut self, stack_idx: usize) -> u32 {
@@ -5798,6 +5977,12 @@ impl Vm {
     ) -> Result<ExecOutcome, Value> {
         let mut pc: usize = start_pc;
         let mut backedges: u32 = 0;
+        let mut osr_reenter_pending: bool = if self.jit_osr_reenter_pending {
+            self.jit_osr_reenter_pending = false;
+            true
+        } else {
+            false
+        };
         let frame_idx = self.active_frames.len() - 1;
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let mut cached_arguments: Option<u32> = initial_arguments;
@@ -6769,12 +6954,29 @@ impl Vm {
                             self.maybe_collect_garbage_safe();
                         }
                         backedges = backedges.wrapping_add(1);
-                        if backedges == OSR_BACKEDGE_THRESHOLD
-                            && self.jit_enabled
-                            && gen_oid.is_none()
-                        {
-                            if let Some(res) = self.try_osr_enter_cold(base, target) {
-                                return res;
+                        if self.jit_enabled && gen_oid.is_none() {
+                            let want_osr = if osr_reenter_pending {
+                                if self.jit_osr_entries[chunk_idx].is_some() {
+                                    true
+                                } else {
+                                    backedges == 4
+                                }
+                            } else {
+                                backedges == OSR_BACKEDGE_THRESHOLD
+                            };
+                            if want_osr {
+                                osr_reenter_pending = false;
+                                match self.try_osr_enter_cold(base, target) {
+                                    Some(Ok(OsrOutcome::Finished(out))) => return Ok(out),
+                                    Some(Ok(OsrOutcome::ResumeAt(resume_pc))) => {
+                                        pc = resume_pc;
+                                        backedges = 0;
+                                        osr_reenter_pending = true;
+                                        continue;
+                                    }
+                                    Some(Err(err)) => return Err(err),
+                                    None => {}
+                                }
                             }
                         }
                     }
@@ -7808,7 +8010,9 @@ impl Vm {
                 let v = self.heap.get_slot(soid, slot as u16);
                 self.heap.set_own_prop(doid, k, v);
             }
-            if !self.heap.accessors.is_empty() {
+            if !self.heap.accessors.is_empty()
+                && (self.heap.objects[soid as usize].flags & FLAG_HAS_OWN_META) != 0
+            {
                 let acc_atoms: Vec<Atom> = self
                     .heap
                     .accessors
@@ -8234,7 +8438,9 @@ impl Vm {
                         keys.push(Value::from_str_id(sid));
                     }
                 }
-                if !self.heap.accessors.is_empty() {
+                if !self.heap.accessors.is_empty()
+                    && (self.heap.objects[cur as usize].flags & FLAG_HAS_OWN_META) != 0
+                {
                     let acc_atoms: Vec<Atom> = self
                         .heap
                         .accessors
@@ -9291,10 +9497,12 @@ impl Vm {
     #[inline(never)]
     fn maybe_collect_garbage_safe(&mut self) {
         if !self.can_collect_garbage() {
+            self.poll_jit_gc_request();
             return;
         }
         if self.gen_chain_stack.is_empty() && self.active_direct_gens.is_empty() {
             let _ = self.collect_garbage();
+            self.gc_requested = 0;
             if self.heap.max_heap_bytes != 0
                 && self.heap.allocated_bytes <= self.heap.max_heap_bytes
             {
@@ -9322,6 +9530,7 @@ impl Vm {
             }
         }
         let _ = self.collect_garbage();
+        self.gc_requested = 0;
         if self.heap.max_heap_bytes != 0 && self.heap.allocated_bytes <= self.heap.max_heap_bytes {
             self.heap.oom_triggered = false;
         }
@@ -13455,6 +13664,7 @@ pub mod jit_helpers {
         let id = vm.heap.alloc_plain_obj();
         vm.objects_ptr = vm.heap.objects.as_ptr();
         vm.objects_len = vm.heap.objects.len();
+        vm.poll_jit_gc_request();
         Value::from_obj_id(id).bits()
     }
 
@@ -13479,6 +13689,7 @@ pub mod jit_helpers {
         if count as usize > INLINE_SLOTS {
             vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
         }
+        vm.poll_jit_gc_request();
         Value::from_obj_id(id).bits()
     }
 
@@ -13542,7 +13753,10 @@ pub mod jit_helpers {
         let vm = unsafe { &mut *vm };
         let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count as usize) };
         match vm.concat_values_slice(slice) {
-            Ok(v) => v.bits(),
+            Ok(v) => {
+                vm.poll_jit_gc_request();
+                v.bits()
+            }
             Err(e) => {
                 vm.sync_jit_ptrs();
                 fail(vm, e)
@@ -13911,7 +14125,15 @@ pub mod jit_helpers {
         leave_jit_logical_site(vm, saved);
         match res {
             Ok(v) => {
-                vm.sync_jit_ptrs();
+                if vm.objects_ptr != vm.heap.objects.as_ptr()
+                    || vm.objects_len != vm.heap.objects.len()
+                    || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
+                    || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
+                    || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
+                    || vm.regs_ptr != vm.regs.as_mut_ptr()
+                {
+                    vm.sync_jit_ptrs();
+                }
                 v.bits()
             }
             Err(e) => {
@@ -13970,7 +14192,15 @@ pub mod jit_helpers {
         leave_jit_logical_site(vm, saved);
         match res {
             Ok(()) => {
-                vm.sync_jit_ptrs();
+                if vm.objects_ptr != vm.heap.objects.as_ptr()
+                    || vm.objects_len != vm.heap.objects.len()
+                    || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
+                    || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
+                    || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
+                    || vm.regs_ptr != vm.regs.as_mut_ptr()
+                {
+                    vm.sync_jit_ptrs();
+                }
                 0
             }
             Err(e) => {

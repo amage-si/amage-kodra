@@ -9,6 +9,36 @@ use crate::value::{Value, TAG_BIGINT, TAG_INT, TAG_STR};
 use crate::vm::Vm;
 use std::cell::UnsafeCell;
 
+/// Return sentinel indicating an outermost JIT frame (`jit_depth == 1 && native_depth == 0`)
+/// cleanly spilled its live registers at a loop backedge so the VM can run mark-sweep GC
+/// at `jit_depth == 0 && native_depth == 0` and immediately resume at `vm.gc_bailout_pc`.
+pub const JIT_GC_SAFEPOINT_BITS: u64 = 0xffff_0000_0000_0003;
+
+/// Cold-path helper invoked by Cranelift JIT loop backedges when `vm.gc_requested != 0`.
+/// Returns a writable `*mut u64` spill buffer (`vm.gc_bailout_regs`) if and only if
+/// GC can soundly run immediately upon returning to the VM (`jit_depth == 1 && native_depth == 0`
+/// and `alloc_since_gc >= gc_threshold`); otherwise returns null so execution continues undisturbed.
+#[cold]
+pub extern "C" fn jit_gc_safepoint_prepare(
+    vm: *mut Vm,
+    max_regs: u32,
+    resume_pc: u32,
+) -> *mut u64 {
+    let vm = unsafe { &mut *vm };
+    if vm.jit_depth != 1 || vm.native_depth != 0 {
+        return std::ptr::null_mut();
+    }
+    if vm.heap.alloc_since_gc < vm.gc_threshold {
+        vm.gc_requested = 0;
+        return std::ptr::null_mut();
+    }
+    vm.gc_bailout_pc = resume_pc;
+    let n = max_regs as usize;
+    vm.gc_bailout_regs.clear();
+    vm.gc_bailout_regs.resize(n, Value::UNDEFINED);
+    vm.gc_bailout_regs.as_mut_ptr() as *mut u64
+}
+
 // ============================================================================
 // Direct-Mapped L1 Index-Hint Bank for `Map` and `Set`
 // ============================================================================
@@ -745,7 +775,9 @@ pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64
     let b = unsafe { *bytes.get_unchecked(idx as usize) };
     let buf = [b];
     let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
-    Value::from_str_id(vm_ref.heap.alloc_str(cs)).bits()
+    let sid = vm_ref.heap.alloc_str(cs);
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(sid).bits()
 }
 
 #[inline(always)]
@@ -757,16 +789,19 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
     if vm.heap.max_heap_bytes != 0 || vm.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
-    if tlen <= STR_INTERN_MAX_LEN {
+    let out_sid = if tlen <= STR_INTERN_MAX_LEN {
         let mut buf = [0u8; STR_INTERN_MAX_LEN];
         let src = unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.as_bytes();
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr().add(start), buf.as_mut_ptr(), tlen);
         }
         let s = unsafe { std::str::from_utf8_unchecked(&buf[..tlen]) };
-        return Value::from_str_id(vm.heap.alloc_str(s)).bits();
-    }
-    Value::from_str_id(vm.heap.alloc_str_slice_uninterned(src_sid, start, end)).bits()
+        vm.heap.alloc_str(s)
+    } else {
+        vm.heap.alloc_str_slice_uninterned(src_sid, start, end)
+    };
+    vm.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
 }
 
 /// Fast O(1) `String.prototype.slice(start, end)` for ASCII strings + integer indices!
@@ -1095,7 +1130,9 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
             return str_bits;
         }
         let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
-        return Value::from_str_id(vm_ref.heap.alloc_str(s)).bits();
+        let out_sid = vm_ref.heap.alloc_str(s);
+        vm_ref.poll_jit_gc_request();
+        return Value::from_str_id(out_sid).bits();
     }
 
     let mut out = Vec::<u8>::with_capacity(len);
@@ -1150,7 +1187,9 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
     }
     unsafe { out.set_len(len) };
     let lower = unsafe { String::from_utf8_unchecked(out) };
-    Value::from_str_id(vm_ref.heap.alloc_string(lower)).bits()
+    let out_sid = vm_ref.heap.alloc_string(lower);
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
 }
 
 /// Fast `String.prototype.replaceAll(search, replacement)` for non-empty string needles
@@ -1206,7 +1245,9 @@ pub extern "C" fn jit_str_replace_all_fast(
         }
         out.extend_from_slice(&hay[start..]);
         let s = unsafe { String::from_utf8_unchecked(out) };
-        return Value::from_str_id(vm_ref.heap.alloc_string(s)).bits();
+        let out_sid = vm_ref.heap.alloc_string(s);
+        vm_ref.poll_jit_gc_request();
+        return Value::from_str_id(out_sid).bits();
     }
     let hay_s = unsafe { std::str::from_utf8_unchecked(hay) };
     let needle_s = unsafe { std::str::from_utf8_unchecked(needle) };
@@ -1225,7 +1266,9 @@ pub extern "C" fn jit_str_replace_all_fast(
     }
     out.extend_from_slice(&hay[cursor..]);
     let s = unsafe { String::from_utf8_unchecked(out) };
-    Value::from_str_id(vm_ref.heap.alloc_string(s)).bits()
+    let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
 }
 
 /// Fused single-pass 3-needle `s.replaceAll(c0, r0).replaceAll(c1, r1).replaceAll(c2, r2)`
@@ -1334,7 +1377,9 @@ pub extern "C" fn jit_str_replace_all3_fast(
             let out_s = unsafe {
                 std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, pos))
             };
-            return Value::from_str_id(vm_ref.heap.alloc_str(out_s)).bits();
+            let out_sid = vm_ref.heap.alloc_str(out_s);
+            vm_ref.poll_jit_gc_request();
+            return Value::from_str_id(out_sid).bits();
         }
     }
 
@@ -1367,7 +1412,9 @@ pub extern "C" fn jit_str_replace_all3_fast(
         out.extend_from_slice(&hay[span_start..]);
     }
     let s = unsafe { String::from_utf8_unchecked(out) };
-    Value::from_str_id(vm_ref.heap.alloc_string(s)).bits()
+    let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
 }
 
 /// Fast single-pass `Array.prototype.join(sep)` for dense arrays of strings/nullish/empty.
@@ -1459,7 +1506,9 @@ pub extern "C" fn jit_arr_join_fast(vm: *mut Vm, arr_bits: u64, sep_bits: u64) -
         out.set_len(pos);
     }
     let s = unsafe { String::from_utf8_unchecked(out) };
-    Value::from_str_id(vm_ref.heap.alloc_string(s)).bits()
+    let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
 }
 
 /// Fused single-pass `arr.filter(f).map(g).reduce(h, init)` for dense arrays and pure JIT callbacks.

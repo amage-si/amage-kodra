@@ -1036,19 +1036,6 @@ impl Vm {
             }
         }
 
-        // Accessor table entries (owner objects + getter/setter functions)
-        if !self.heap.accessors.is_empty() {
-            for (&(oid, _), acc) in &self.heap.accessors {
-                ms.mark_obj(oid);
-                if let Some(g) = acc.getter {
-                    ms.mark_value(g);
-                }
-                if let Some(s) = acc.setter {
-                    ms.mark_value(s);
-                }
-            }
-        }
-
         // Web Platform APIs & Streams/Fetch prototype/internal object roots
         crate::web_apis::trace_web_apis_roots(&self.web_apis_state, &mut |oid| ms.mark_obj(oid));
         crate::web_apis::trace_web_apis_values(&self.web_apis_state, &mut |v| ms.mark_value(v));
@@ -1059,11 +1046,12 @@ impl Vm {
             ms.mark_value(v)
         });
 
-        // --- 2. Iterative worklist mark phase + WeakMap / FinalizationRegistry / DisposableStack fixpoint ---
+        // --- 2. Iterative worklist mark phase + WeakMap / FinalizationRegistry / DisposableStack / Accessor fixpoint ---
         ms.drain_worklists(&self.heap);
         if !ms.live_weak_maps.is_empty()
             || !self.heap.finalization_registry_by_oid.is_empty()
             || !self.heap.disposable_stack_by_oid.is_empty()
+            || !self.heap.accessors.is_empty()
         {
             loop {
                 let mut progressed = false;
@@ -1143,10 +1131,40 @@ impl Vm {
                         }
                     }
                 }
+                // Live objects strongly root their own getter/setter accessor closures (dead owners
+                // are NEVER rooted by `heap.accessors`, preventing leaks on objects with defineProperty
+                // getters like `ZodError.message`).
+                for (&(oid, _), acc) in &self.heap.accessors {
+                    if ms.marked_objects.get(oid as usize) {
+                        let before_o = ms.obj_worklist.len();
+                        let before_p = ms.promise_worklist.len();
+                        if let Some(g) = acc.getter {
+                            ms.mark_value(g);
+                        }
+                        if let Some(s) = acc.setter {
+                            ms.mark_value(s);
+                        }
+                        if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
+                            progressed = true;
+                        }
+                    }
+                }
                 if !progressed {
                     break;
                 }
                 ms.drain_worklists(&self.heap);
+            }
+        }
+
+        // Prune dead accessor entries (owner object was not marked live -> drop entry & reclaim table)
+        if !self.heap.accessors.is_empty() {
+            self.heap
+                .accessors
+                .retain(|&(oid, _), _| ms.marked_objects.get(oid as usize));
+            if self.heap.accessors.capacity() > 512
+                && self.heap.accessors.len().saturating_mul(4) < self.heap.accessors.capacity()
+            {
+                self.heap.accessors.shrink_to(256);
             }
         }
 
