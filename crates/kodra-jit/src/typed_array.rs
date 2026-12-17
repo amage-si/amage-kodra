@@ -819,7 +819,8 @@ pub fn analyze_ta_i32_kernel(
     chunk: &Chunk,
     bitwise_only_regs: &[bool],
 ) -> Option<TaI32KernelPlan> {
-    if !chunk.upvalues.is_empty()
+    if chunk.has_rest_param
+        || !chunk.upvalues.is_empty()
         || !chunk.prop_ics.is_empty()
         || chunk.param_count > 4
         || chunk.code.is_empty()

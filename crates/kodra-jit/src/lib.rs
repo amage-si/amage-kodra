@@ -18,8 +18,10 @@ use kodra_bytecode::{Chunk, Op};
 use kodra_diag::JitTier;
 use kodra_vm::heap::{ClosureHeader, UpvalueState};
 use kodra_vm::{
-    jit_helpers, JitBackend, JitCompileOutcome, JitFn, Value, Vm, INLINE_SLOTS, JIT_BAILOUT_BITS,
-    JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR,
+    jit_helpers, jit_v06_helpers, JitBackend, JitCompileOutcome, JitFn, Value, Vm, INLINE_SLOTS,
+    JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
+    JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT, TAG_OBJ, TAG_PRIM,
+    TAG_STR,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -100,6 +102,8 @@ struct HelperIds {
     refill_obj_slab: FuncId,
     resolve_obj_lit_shape: FuncId,
     get_prop_fill_ic: FuncId,
+    set_prop_fill_ic: FuncId,
+    get_prop_fill_proto_cell: FuncId,
     iter_init: FuncId,
     iter_next: FuncId,
     iter_close: FuncId,
@@ -124,6 +128,27 @@ struct HelperIds {
     arr_join_fast: FuncId,
     arr_filter_map_reduce_fast: FuncId,
     gc_safepoint_prepare: FuncId,
+    // v0.6 full-opcode & try/catch helpers
+    throw: FuncId,
+    typeof_global: FuncId,
+    pow: FuncId,
+    op_in: FuncId,
+    instanceof: FuncId,
+    array_push: FuncId,
+    array_spread: FuncId,
+    object_spread: FuncId,
+    delete_prop: FuncId,
+    delete_elem: FuncId,
+    call_spread: FuncId,
+    construct_spread: FuncId,
+    for_in_keys: FuncId,
+    require_object_coercible: FuncId,
+    create_class: FuncId,
+    define_method: FuncId,
+    define_computed_prop: FuncId,
+    pack_rest_args: FuncId,
+    take_pending_exception: FuncId,
+    is_sandbox_terminated: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +202,8 @@ struct HelperRefs {
     refill_obj_slab: FuncRef,
     resolve_obj_lit_shape: FuncRef,
     get_prop_fill_ic: FuncRef,
+    set_prop_fill_ic: FuncRef,
+    get_prop_fill_proto_cell: FuncRef,
     iter_init: FuncRef,
     iter_next: FuncRef,
     iter_close: FuncRef,
@@ -201,6 +228,27 @@ struct HelperRefs {
     arr_join_fast: FuncRef,
     arr_filter_map_reduce_fast: FuncRef,
     gc_safepoint_prepare: FuncRef,
+    // v0.6 full-opcode & try/catch helpers
+    throw: FuncRef,
+    typeof_global: FuncRef,
+    pow: FuncRef,
+    op_in: FuncRef,
+    instanceof: FuncRef,
+    array_push: FuncRef,
+    array_spread: FuncRef,
+    object_spread: FuncRef,
+    delete_prop: FuncRef,
+    delete_elem: FuncRef,
+    call_spread: FuncRef,
+    construct_spread: FuncRef,
+    for_in_keys: FuncRef,
+    require_object_coercible: FuncRef,
+    create_class: FuncRef,
+    define_method: FuncRef,
+    define_computed_prop: FuncRef,
+    pack_rest_args: FuncRef,
+    take_pending_exception: FuncRef,
+    is_sandbox_terminated: FuncRef,
 }
 
 impl HelperIds {
@@ -254,6 +302,9 @@ impl HelperIds {
             refill_obj_slab: module.declare_func_in_func(self.refill_obj_slab, func),
             resolve_obj_lit_shape: module.declare_func_in_func(self.resolve_obj_lit_shape, func),
             get_prop_fill_ic: module.declare_func_in_func(self.get_prop_fill_ic, func),
+            set_prop_fill_ic: module.declare_func_in_func(self.set_prop_fill_ic, func),
+            get_prop_fill_proto_cell: module
+                .declare_func_in_func(self.get_prop_fill_proto_cell, func),
             iter_init: module.declare_func_in_func(self.iter_init, func),
             iter_next: module.declare_func_in_func(self.iter_next, func),
             iter_close: module.declare_func_in_func(self.iter_close, func),
@@ -282,6 +333,28 @@ impl HelperIds {
             arr_filter_map_reduce_fast: module
                 .declare_func_in_func(self.arr_filter_map_reduce_fast, func),
             gc_safepoint_prepare: module.declare_func_in_func(self.gc_safepoint_prepare, func),
+            throw: module.declare_func_in_func(self.throw, func),
+            typeof_global: module.declare_func_in_func(self.typeof_global, func),
+            pow: module.declare_func_in_func(self.pow, func),
+            op_in: module.declare_func_in_func(self.op_in, func),
+            instanceof: module.declare_func_in_func(self.instanceof, func),
+            array_push: module.declare_func_in_func(self.array_push, func),
+            array_spread: module.declare_func_in_func(self.array_spread, func),
+            object_spread: module.declare_func_in_func(self.object_spread, func),
+            delete_prop: module.declare_func_in_func(self.delete_prop, func),
+            delete_elem: module.declare_func_in_func(self.delete_elem, func),
+            call_spread: module.declare_func_in_func(self.call_spread, func),
+            construct_spread: module.declare_func_in_func(self.construct_spread, func),
+            for_in_keys: module.declare_func_in_func(self.for_in_keys, func),
+            require_object_coercible: module
+                .declare_func_in_func(self.require_object_coercible, func),
+            create_class: module.declare_func_in_func(self.create_class, func),
+            define_method: module.declare_func_in_func(self.define_method, func),
+            define_computed_prop: module.declare_func_in_func(self.define_computed_prop, func),
+            pack_rest_args: module.declare_func_in_func(self.pack_rest_args, func),
+            take_pending_exception: module
+                .declare_func_in_func(self.take_pending_exception, func),
+            is_sandbox_terminated: module.declare_func_in_func(self.is_sandbox_terminated, func),
         }
     }
 }
@@ -306,6 +379,8 @@ const VM_INTERRUPT_WORD_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, interrupt_wor
 const VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET: i32 =
     std::mem::offset_of!(Vm, effective_max_call_depth) as i32;
 const VM_GC_REQUESTED_OFFSET: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
+const VM_JIT_ENTRY_FLAGS_PTR_OFFSET: i32 =
+    std::mem::offset_of!(Vm, jit_entry_flags_ptr) as i32;
 
 /// Conservative depth limit for generic indirect JIT-to-JIT closure calls (falls back to `h.call`
 /// above this threshold so deep recursion still hits the exact `MAX_REENTRANT_JIT_DEPTH` check).
@@ -362,20 +437,11 @@ extern "C" fn jit_throw_stack_overflow(vm: *mut Vm) -> u64 {
     JIT_EXCEPTION_BITS
 }
 
-/// Zero-clone, non-mutating-to-objects string constant interning helper for JIT loops.
-/// Because `vm.program` and `vm.heap` are disjoint fields and `alloc_str` never touches
-/// `objects`/`array_headers`/`overflow_headers`/`global_slots`/`jit_entries`, callers do NOT
-/// need to run `sync_jit_ptrs()` or invalidate JIT caches!
+/// Zero-clone, non-mutating-to-objects string constant loader for JIT code.
+/// Delegates to `jit_helpers::jit_load_const` so `vm.const_cache` is hit in O(1) with zero
+/// repeated string allocations on hot loop-free functions (never mutates `objects`/`arrays`).
 extern "C" fn jit_load_str_const(vm: *mut Vm, chunk_idx: u32, const_idx: u32) -> u64 {
-    let vm = unsafe { &mut *vm };
-    if let kodra_bytecode::Constant::Str(ref s) =
-        vm.program.chunks[chunk_idx as usize].consts[const_idx as usize]
-    {
-        let sid = vm.heap.alloc_str(s);
-        Value::from_str_id(sid).bits()
-    } else {
-        Value::UNDEFINED.bits()
-    }
+    jit_helpers::jit_load_const(vm, chunk_idx, const_idx)
 }
 
 /// Resolves a cold `ObjectLiteralSite`'s target shape once at runtime and caches it in the
@@ -403,9 +469,10 @@ extern "C" fn jit_resolve_obj_lit_shape(
     shape
 }
 
-/// Slow-path `GetProp` helper that also populates a pinned 2-entry runtime inline cache
-/// `[shape0, byte_off0, shape1, byte_off1]` when `obj` is a plain object without own metadata
-/// holding an own inline slot (`< INLINE_SLOTS`).
+/// Slow-path `GetProp` helper that also populates a pinned 2-entry MRU runtime inline cache
+/// `[shape0, enc0, shape1, enc1]` when `obj` is a plain object without own metadata
+/// holding an own slot (inline `< INLINE_SLOTS`: `16 + slot*8`; overflow `>= INLINE_SLOTS`:
+/// `0x8000_0000 | (slot - INLINE_SLOTS)`).
 extern "C" fn jit_get_prop_fill_ic(
     vm: *mut Vm,
     obj: u64,
@@ -426,22 +493,131 @@ extern "C" fn jit_get_prop_fill_ic(
             let chunk_idx = (site >> 32) as usize;
             let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
             if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                if (slot as usize) < INLINE_SLOTS {
-                    let byte_off = 16u32 + (slot as u32) * 8;
-                    unsafe {
-                        let s0 = *cell_ptr;
-                        let s1 = *cell_ptr.add(2);
-                        if s0 == hdr.shape {
-                            *cell_ptr.add(1) = byte_off;
-                        } else if s1 == hdr.shape {
-                            *cell_ptr.add(3) = byte_off;
-                        } else if s0 == u32::MAX {
-                            *cell_ptr = hdr.shape;
-                            *cell_ptr.add(1) = byte_off;
-                        } else if s1 == u32::MAX {
-                            *cell_ptr.add(2) = hdr.shape;
-                            *cell_ptr.add(3) = byte_off;
-                        }
+                let enc = if (slot as usize) < INLINE_SLOTS {
+                    16u32 + (slot as u32) * 8
+                } else {
+                    let ov_idx = (slot as usize) - INLINE_SLOTS;
+                    if ov_idx <= 0x7FFF_FFFF {
+                        0x8000_0000u32 | (ov_idx as u32)
+                    } else {
+                        return res;
+                    }
+                };
+                unsafe {
+                    let s0 = *cell_ptr;
+                    let o0 = *cell_ptr.add(1);
+                    let s1 = *cell_ptr.add(2);
+                    if s0 == hdr.shape {
+                        *cell_ptr.add(1) = enc;
+                    } else if s1 == hdr.shape {
+                        *cell_ptr.add(3) = enc;
+                    } else {
+                        *cell_ptr.add(2) = s0;
+                        *cell_ptr.add(3) = o0;
+                        *cell_ptr = hdr.shape;
+                        *cell_ptr.add(1) = enc;
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Slow-path `SetProp` helper that populates a pinned 2-entry MRU runtime inline cache
+/// `[shape0, enc0, shape1, enc1]` for overwriting existing writable own slots (inline or overflow)
+/// on plain non-proto/non-frozen/non-restricted objects.
+extern "C" fn jit_set_prop_fill_ic(
+    vm: *mut Vm,
+    obj: u64,
+    val: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut u32,
+) -> u64 {
+    let res = jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site);
+    if res == JIT_EXCEPTION_BITS {
+        return res;
+    }
+    let vm_ref = unsafe { &*vm };
+    if let Some(oid) = Value::from_bits(obj).as_obj_id() {
+        let hdr = vm_ref.heap.objects[oid as usize];
+        let restricted = kodra_vm::FLAG_IS_PROTO
+            | kodra_vm::FLAG_NON_EXTENSIBLE
+            | kodra_vm::FLAG_FROZEN
+            | kodra_vm::FLAG_HAS_OWN_META;
+        if hdr.kind == kodra_vm::ObjKind::Plain && (hdr.flags & restricted) == 0 {
+            let chunk_idx = (site >> 32) as usize;
+            let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+            if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
+                let enc = if (slot as usize) < INLINE_SLOTS {
+                    16u32 + (slot as u32) * 8
+                } else {
+                    let ov_idx = (slot as usize) - INLINE_SLOTS;
+                    if ov_idx <= 0x7FFF_FFFF {
+                        0x8000_0000u32 | (ov_idx as u32)
+                    } else {
+                        return res;
+                    }
+                };
+                unsafe {
+                    let s0 = *cell_ptr;
+                    let o0 = *cell_ptr.add(1);
+                    let s1 = *cell_ptr.add(2);
+                    if s0 == hdr.shape {
+                        *cell_ptr.add(1) = enc;
+                    } else if s1 == hdr.shape {
+                        *cell_ptr.add(3) = enc;
+                    } else {
+                        *cell_ptr.add(2) = s0;
+                        *cell_ptr.add(3) = o0;
+                        *cell_ptr = hdr.shape;
+                        *cell_ptr.add(1) = enc;
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Slow-path `GetProp` helper for monomorphic `BoxedFusedCallKind::Proto` sites: populates a
+/// 4-slot self-healing MRU runtime shape cache (`[u32; 4]`) whenever a new receiver shape resolves
+/// cleanly along the unmodified prototype chain to the exact `expected_fn_bits` method closure.
+extern "C" fn jit_get_prop_fill_proto_cell(
+    vm: *mut Vm,
+    obj: u64,
+    ic_idx: u32,
+    site: u64,
+    expected_fn_bits: u64,
+    expected_proto_epoch: u64,
+    cell_ptr: *mut u32,
+) -> u64 {
+    let res = jit_helpers::jit_get_prop_at(vm, obj, ic_idx, site);
+    if res == JIT_EXCEPTION_BITS || res != expected_fn_bits {
+        return res;
+    }
+    let vm_ref = unsafe { &*vm };
+    if vm_ref.proto_epoch != expected_proto_epoch {
+        return res;
+    }
+    if let Some(oid) = Value::from_bits(obj).as_obj_id() {
+        let hdr = vm_ref.heap.objects[oid as usize];
+        if hdr.kind != kodra_vm::ObjKind::Proxy
+            && hdr.kind != kodra_vm::ObjKind::ModuleNamespace
+            && hdr.shape != u32::MAX
+        {
+            let chunk_idx = (site >> 32) as usize;
+            let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+            if let Some((_, _, fn_val)) = pic::resolve_proto_prop_for_shape(vm_ref, hdr.shape, atom)
+            {
+                if fn_val.bits() == expected_fn_bits {
+                    let cell = unsafe { &mut *(cell_ptr as *mut [u32; 4]) };
+                    if !cell.contains(&hdr.shape) {
+                        cell[3] = cell[2];
+                        cell[2] = cell[1];
+                        cell[1] = cell[0];
+                        cell[0] = hdr.shape;
                     }
                 }
             }
@@ -711,6 +887,14 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         "kodra_jit_get_prop_fill_ic",
         jit_get_prop_fill_ic as *const u8,
     );
+    jb.symbol(
+        "kodra_jit_set_prop_fill_ic",
+        jit_set_prop_fill_ic as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_get_prop_fill_proto_cell",
+        jit_get_prop_fill_proto_cell as *const u8,
+    );
     jb.symbol("kodra_jit_iter_init", intrinsics::jit_iter_init as *const u8);
     jb.symbol("kodra_jit_iter_next", intrinsics::jit_iter_next as *const u8);
     jb.symbol(
@@ -800,6 +984,77 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
     jb.symbol(
         "kodra_jit_gc_safepoint_prepare",
         kodra_vm::jit_fastpaths::jit_gc_safepoint_prepare as *const u8,
+    );
+    jb.symbol("kodra_jit_throw", jit_v06_helpers::jit_throw as *const u8);
+    jb.symbol(
+        "kodra_jit_typeof_global",
+        jit_v06_helpers::jit_typeof_global as *const u8,
+    );
+    jb.symbol("kodra_jit_pow", jit_v06_helpers::jit_pow as *const u8);
+    jb.symbol("kodra_jit_in", jit_v06_helpers::jit_in as *const u8);
+    jb.symbol(
+        "kodra_jit_instanceof",
+        jit_v06_helpers::jit_instanceof as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_array_push",
+        jit_v06_helpers::jit_array_push as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_array_spread",
+        jit_v06_helpers::jit_array_spread as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_object_spread",
+        jit_v06_helpers::jit_object_spread as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_delete_prop",
+        jit_v06_helpers::jit_delete_prop as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_delete_elem",
+        jit_v06_helpers::jit_delete_elem as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_call_spread",
+        jit_v06_helpers::jit_call_spread as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_construct_spread",
+        jit_v06_helpers::jit_construct_spread as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_for_in_keys",
+        jit_v06_helpers::jit_for_in_keys as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_require_object_coercible",
+        jit_v06_helpers::jit_require_object_coercible as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_create_class",
+        jit_v06_helpers::jit_create_class as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_define_method",
+        jit_v06_helpers::jit_define_method as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_define_computed_prop",
+        jit_v06_helpers::jit_define_computed_prop as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_pack_rest_args",
+        jit_v06_helpers::jit_pack_rest_args as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_take_pending_exception",
+        jit_v06_helpers::jit_take_pending_exception as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_is_sandbox_terminated",
+        jit_v06_helpers::jit_is_sandbox_terminated as *const u8,
     );
 
     let mut module = JITModule::new(jb);
@@ -961,6 +1216,26 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
             &[ptr_ty, types::I64, types::I32, types::I64, ptr_ty],
             Some(types::I64),
         )?,
+        set_prop_fill_ic: decl(
+            &mut module,
+            "kodra_jit_set_prop_fill_ic",
+            &[ptr_ty, types::I64, types::I64, types::I32, types::I64, ptr_ty],
+            Some(types::I64),
+        )?,
+        get_prop_fill_proto_cell: decl(
+            &mut module,
+            "kodra_jit_get_prop_fill_proto_cell",
+            &[
+                ptr_ty,
+                types::I64,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I64,
+                ptr_ty,
+            ],
+            Some(types::I64),
+        )?,
         iter_init: decl(
             &mut module,
             "kodra_jit_iter_init",
@@ -1120,6 +1395,126 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
             &[ptr_ty, types::I32, types::I32],
             Some(ptr_ty),
         )?,
+        throw: decl(
+            &mut module,
+            "kodra_jit_throw",
+            &[ptr_ty, types::I64],
+            Some(types::I64),
+        )?,
+        typeof_global: decl(
+            &mut module,
+            "kodra_jit_typeof_global",
+            &[ptr_ty, types::I32],
+            Some(types::I64),
+        )?,
+        pow: decl(
+            &mut module,
+            "kodra_jit_pow",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        op_in: decl(
+            &mut module,
+            "kodra_jit_in",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        instanceof: decl(
+            &mut module,
+            "kodra_jit_instanceof",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        array_push: decl(
+            &mut module,
+            "kodra_jit_array_push",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        array_spread: decl(
+            &mut module,
+            "kodra_jit_array_spread",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        object_spread: decl(
+            &mut module,
+            "kodra_jit_object_spread",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        delete_prop: decl(
+            &mut module,
+            "kodra_jit_delete_prop",
+            &[ptr_ty, types::I64, types::I32, types::I32],
+            Some(types::I64),
+        )?,
+        delete_elem: decl(
+            &mut module,
+            "kodra_jit_delete_elem",
+            &[ptr_ty, types::I64, types::I64, types::I32],
+            Some(types::I64),
+        )?,
+        call_spread: decl(
+            &mut module,
+            "kodra_jit_call_spread",
+            &[ptr_ty, types::I64, types::I64, types::I64, types::I32, types::I64],
+            Some(types::I64),
+        )?,
+        construct_spread: decl(
+            &mut module,
+            "kodra_jit_construct_spread",
+            &[ptr_ty, types::I64, types::I64, types::I32],
+            Some(types::I64),
+        )?,
+        for_in_keys: decl(
+            &mut module,
+            "kodra_jit_for_in_keys",
+            &[ptr_ty, types::I64],
+            Some(types::I64),
+        )?,
+        require_object_coercible: decl(
+            &mut module,
+            "kodra_jit_require_object_coercible",
+            &[ptr_ty, types::I64],
+            Some(types::I64),
+        )?,
+        create_class: decl(
+            &mut module,
+            "kodra_jit_create_class",
+            &[ptr_ty, types::I64, types::I64, types::I32],
+            Some(types::I64),
+        )?,
+        define_method: decl(
+            &mut module,
+            "kodra_jit_define_method",
+            &[ptr_ty, types::I64, types::I64, types::I32, types::I32, types::I32],
+            Some(types::I64),
+        )?,
+        define_computed_prop: decl(
+            &mut module,
+            "kodra_jit_define_computed_prop",
+            &[ptr_ty, types::I64, types::I64, types::I64, types::I32],
+            Some(types::I64),
+        )?,
+        pack_rest_args: decl(
+            &mut module,
+            "kodra_jit_pack_rest_args",
+            &[ptr_ty, ptr_ty, types::I32, types::I32],
+            Some(types::I64),
+        )?,
+        take_pending_exception: decl(
+            &mut module,
+            "kodra_jit_take_pending_exception",
+            &[ptr_ty],
+            Some(types::I64),
+        )?,
+        is_sandbox_terminated: decl(
+            &mut module,
+            "kodra_jit_is_sandbox_terminated",
+            &[ptr_ty],
+            Some(types::I32),
+        )?,
     };
 
     Ok((module, helpers))
@@ -1142,9 +1537,40 @@ impl CraneliftJit {
     }
 }
 
+const MAX_JIT_TRY_HANDLERS: usize = 16;
+
+/// Returns `true` iff `chunk` is one of the 3 internal `$262.createRealm()` wrapper closures
+/// created by `ensure_realm_wrap_factories` (which inspect `FRAME_CONSTRUCT` on `vm.active_frames`,
+/// a flag only pushed by `run_interpreter`).
+fn is_realm_dispatch_wrapper(vm: &Vm, chunk: &Chunk) -> bool {
+    if !chunk.has_rest_param || chunk.param_count != 0 || chunk.upvalues.len() != 3 {
+        return false;
+    }
+    let chunk_ptr = chunk as *const Chunk;
+    for gname in ["\x01realm:wrap_ctor", "\x01realm:wrap_method"] {
+        if let Some(atom) = vm.interner.lookup(gname) {
+            if let Some(oid) = vm.get_global(atom).and_then(Value::as_obj_id) {
+                let obj = vm.heap.objects[oid as usize];
+                if obj.kind == kodra_vm::ObjKind::Closure {
+                    let fc_idx = vm.heap.closures[obj.extra as usize].chunk_idx as usize;
+                    for ins in &vm.program.chunks[fc_idx].code {
+                        if ins.op == Op::CreateClosure {
+                            let target = ins.get_u32() as usize;
+                            if std::ptr::eq(&vm.program.chunks[target], chunk_ptr) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
-    if chunk.has_rest_param {
-        return Err("rest_param");
+    if is_realm_dispatch_wrapper(vm, chunk) {
+        return Err("realm_construct_wrapper");
     }
     if chunk.is_async {
         return Err("async_function");
@@ -1158,6 +1584,7 @@ fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
     if chunk.code.is_empty() {
         return Err("empty_chunk");
     }
+    let mut push_handler_count = 0usize;
     for ins in &chunk.code {
         match ins.op {
             Op::LoadArguments => return Err("uses_arguments"),
@@ -1190,6 +1617,22 @@ fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
                     return Err("bad_upvalue_idx");
                 }
             }
+            Op::PushHandler => {
+                if ins.b != 0xFFFF || ins.a == 0xFFFF {
+                    return Err("try_finally");
+                }
+                if (ins.a as usize) >= chunk.code.len()
+                    || (ins.dst as usize) >= chunk.max_regs as usize
+                {
+                    return Err("bad_handler");
+                }
+                push_handler_count += 1;
+                if push_handler_count > MAX_JIT_TRY_HANDLERS {
+                    return Err("too_many_try_handlers");
+                }
+            }
+            Op::PopHandler => {}
+            Op::EndFinally => return Err("try_finally"),
             Op::CloseUpvalues => {}
             Op::Move
             | Op::LoadUndefined
@@ -1200,11 +1643,13 @@ fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
             | Op::GetGlobal
             | Op::SetGlobal
             | Op::DefineGlobal
+            | Op::TypeofGlobal
             | Op::Add
             | Op::Sub
             | Op::Mul
             | Op::Div
             | Op::Mod
+            | Op::Pow
             | Op::AddIntImm
             | Op::Inc
             | Op::Dec
@@ -1227,6 +1672,8 @@ fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
             | Op::Lte
             | Op::Gt
             | Op::Gte
+            | Op::In
+            | Op::Instanceof
             | Op::Jump
             | Op::JumpIfFalse
             | Op::JumpIfTrue
@@ -1241,15 +1688,28 @@ fn jittable_reason(vm: &Vm, chunk: &Chunk) -> Result<(), &'static str> {
             | Op::NewObject
             | Op::NewObjectLiteral
             | Op::NewArray
+            | Op::ArrayPush
+            | Op::ArraySpread
+            | Op::ObjectSpread
             | Op::GetProp
             | Op::SetProp
             | Op::DefineProp
+            | Op::DeleteProp
             | Op::GetElem
             | Op::SetElem
+            | Op::DeleteElem
             | Op::GetLength
             | Op::Call
             | Op::CallThis
+            | Op::CallSpread
             | Op::Construct
+            | Op::ConstructSpread
+            | Op::Throw
+            | Op::ForInKeys
+            | Op::RequireObjectCoercible
+            | Op::CreateClass
+            | Op::DefineMethod
+            | Op::DefineComputedProp
             | Op::ConcatStr
             | Op::Return
             | Op::ReturnUndefined => {}
@@ -1283,6 +1743,7 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
     };
 
     let leaders = collect_block_leaders(chunk);
+    let has_push_handler = chunk.code.iter().any(|ins| ins.op == Op::PushHandler);
     let mut tmp_reads: Vec<u16> = Vec::new();
     let mut tmp_writes: Vec<u16> = Vec::new();
 
@@ -1303,10 +1764,13 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::LoadThis
             | Op::LoadArguments
             | Op::GetGlobal
+            | Op::TypeofGlobal
             | Op::GetUpvalue
             | Op::NewObject
             | Op::CreateClosure
             | Op::CloseUpvalues
+            | Op::PushHandler
+            | Op::PopHandler
             | Op::Jump
             | Op::ReturnUndefined => {}
             Op::Move => {
@@ -1314,7 +1778,7 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
                 // immediately followed by an overwrite of `r_tmp` before any read or branch).
                 let mut is_dead = false;
                 let mut k = pc + 1;
-                while k < chunk.code.len() && !leaders.contains(&k) {
+                while !has_push_handler && k < chunk.code.len() && !leaders.contains(&k) {
                     let next = chunk.code[k];
                     tmp_reads.clear();
                     collect_instr_read_regs(next, &mut tmp_reads);
@@ -1342,6 +1806,7 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
                             | Op::StrictNeqJumpFalse
                             | Op::Return
                             | Op::ReturnUndefined
+                            | Op::Throw
                     ) {
                         break;
                     }
@@ -1358,6 +1823,10 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::Typeof
             | Op::GetLength
             | Op::GetProp
+            | Op::DeleteProp
+            | Op::ForInKeys
+            | Op::RequireObjectCoercible
+            | Op::Throw
             | Op::IterInit
             | Op::IterNext
             | Op::SetUpvalue
@@ -1379,6 +1848,7 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::Mul
             | Op::Div
             | Op::Mod
+            | Op::Pow
             | Op::Eq
             | Op::Neq
             | Op::StrictEq
@@ -1387,7 +1857,11 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::Lte
             | Op::Gt
             | Op::Gte
+            | Op::In
+            | Op::Instanceof
             | Op::GetElem
+            | Op::DeleteElem
+            | Op::ConstructSpread
             | Op::IterClose => {
                 mark_other(ins.a as usize, &mut read_other);
                 mark_other(ins.b as usize, &mut read_other);
@@ -1399,14 +1873,31 @@ pub(crate) fn compute_bitwise_only_regs(chunk: &Chunk) -> Vec<bool> {
             | Op::StrictEqJumpFalse
             | Op::StrictNeqJumpFalse
             | Op::SetProp
-            | Op::DefineProp => {
+            | Op::DefineProp
+            | Op::ArrayPush
+            | Op::ArraySpread
+            | Op::ObjectSpread
+            | Op::DefineMethod => {
                 mark_other(ins.dst as usize, &mut read_other);
                 mark_other(ins.a as usize, &mut read_other);
             }
-            Op::SetElem => {
+            Op::SetElem | Op::DefineComputedProp => {
                 mark_other(ins.dst as usize, &mut read_other);
                 mark_other(ins.a as usize, &mut read_other);
                 mark_other(ins.b as usize, &mut read_other);
+            }
+            Op::CallSpread => {
+                mark_other(ins.a as usize, &mut read_other);
+                mark_other(ins.b as usize, &mut read_other);
+                if ins.flags != 0 {
+                    mark_other(ins.dst as usize, &mut read_other);
+                }
+            }
+            Op::CreateClass => {
+                mark_other(ins.a as usize, &mut read_other);
+                if ins.b != 0xFFFF {
+                    mark_other(ins.b as usize, &mut read_other);
+                }
             }
             Op::NewObjectLiteral => {
                 let base = ins.b as usize;
@@ -1469,9 +1960,17 @@ pub(crate) fn collect_block_leaders(chunk: &Chunk) -> FxHashSet<usize> {
                     leaders.insert(pc + 1);
                 }
             }
-            Op::Return | Op::ReturnUndefined => {
+            Op::Return | Op::ReturnUndefined | Op::Throw => {
                 if pc + 1 < chunk.code.len() {
                     leaders.insert(pc + 1);
+                }
+            }
+            Op::PushHandler => {
+                if ins.a != 0xFFFF {
+                    leaders.insert(ins.a as usize);
+                }
+                if ins.b != 0xFFFF {
+                    leaders.insert(ins.b as usize);
                 }
             }
             _ => {}
@@ -1514,7 +2013,8 @@ struct I32KernelInfo {
 /// - Recursive calls decrement an unboxed `rem_depth: i32` register counter and return `-2` when
 ///   exhausted, causing the wrapper to throw `RangeError: Maximum call stack size exceeded`.
 fn analyze_pure_i32(chunk: &Chunk, self_global: Option<(u32, u64)>) -> Option<PureI32Plan> {
-    if chunk.is_generator
+    if chunk.has_rest_param
+        || chunk.is_generator
         || chunk.uses_arguments
         || !chunk.upvalues.is_empty()
         || chunk.param_count > 4
@@ -2333,7 +2833,8 @@ struct SpecLoopPlan {
 ///   registers, hoisted dense array `(data_ptr, len)`, hoisted `objects_ptr` & `overflow_headers_ptr`,
 ///   single `proto_epoch` entry guard, branchless cmov PICs, and 2-level small-method inlining.
 fn analyze_spec_loop_kernel(vm: &Vm, chunk: &Chunk, chunk_idx: usize) -> Option<SpecLoopPlan> {
-    if chunk.is_generator
+    if chunk.has_rest_param
+        || chunk.is_generator
         || chunk.uses_arguments
         || !chunk.upvalues.is_empty()
         || chunk.max_regs > 64
@@ -2863,7 +3364,7 @@ fn analyze_spec_loop_kernel(vm: &Vm, chunk: &Chunk, chunk_idx: usize) -> Option<
                 succs[1] = Some(pc + 1);
                 succ_n = 2;
             }
-            Op::Return | Op::ReturnUndefined => {}
+            Op::Return | Op::ReturnUndefined | Op::Throw => {}
             Op::GetProp if fused_get_pcs.contains(&pc) => {
                 if pc + 1 < code_len {
                     succs[0] = Some(pc + 1);
@@ -5719,8 +6220,30 @@ fn infer_reg_container_hints(
 
 enum BoxedMethodTarget {
     Inlined(inline_method::InlinedSpecMethodPlan),
-    DirectJit(usize),
+    DirectJit {
+        callee_chunk_idx: usize,
+        /// Exact closure `Value::bits()` at compile time (used by self-healing shape cell).
+        expected_fn_bits: u64,
+        /// `Some((fn_oid, cid))` when callee closure captures upvalues.
+        closure_ctx: Option<(u32, u32)>,
+    },
     Builtin(intrinsics::KnownBuiltin),
+}
+
+/// Polymorphic `vm.call_feedback`-guided target for non-fused `Op::CallThis` sites.
+enum PolyFeedbackCallTarget {
+    Inlined {
+        expected_fn_bits: u64,
+        recv_shape: u32,
+        needs_recv_shape_guard: bool,
+        plan: inline_method::InlinedSpecMethodPlan,
+    },
+    DirectJit {
+        expected_fn_bits: u64,
+        recv_shape: u32,
+        callee_chunk_idx: usize,
+        closure_ctx: Option<(u32, u32)>,
+    },
 }
 
 enum BoxedFusedCallKind {
@@ -5938,8 +6461,10 @@ fn emit_inline_alloc_plain_obj(
     b.ins().bor(id64, tag_c)
 }
 
-/// Emits a self-healing 2-entry runtime inline cache lookup given already-unboxed `(obj_addr, shape)`
-/// backed by pinned `[shape0, byte_off0, shape1, byte_off1]` at `cell_ptr`.
+/// Emits a self-healing 2-entry MRU runtime inline cache lookup given already-unboxed
+/// `(obj_addr, shape)` backed by pinned `[shape0, enc0, shape1, enc1]` at `cell_ptr`.
+/// Supports BOTH inline slots (`enc >= 0`, direct byte offset) and overflow slots
+/// (`enc < 0`, `ov_idx = enc & 0x7FFF_FFFF` via `vm.overflow_headers_ptr` at `[vm_ptr + 48]`).
 /// Guards `kind == Plain && (flags & FLAG_HAS_OWN_META) == 0` in 1 instruction on little-endian;
 /// jumps to `done` with the loaded `Value` on hit, or `slow_call` on miss.
 #[allow(clippy::too_many_arguments)]
@@ -5947,6 +6472,7 @@ fn emit_runtime_2way_ic_given_obj(
     b: &mut FunctionBuilder,
     ptr_ty: types::Type,
     mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
     obj_addr: ClVal,
     shape: ClVal,
     cell_ptr: usize,
@@ -5956,8 +6482,9 @@ fn emit_runtime_2way_ic_given_obj(
     let chk_s0 = b.create_block();
     #[cfg(target_endian = "little")]
     {
+        let mask16 = (((kodra_vm::FLAG_HAS_OWN_META as u16) << 8) | 0x00FFu16) as i64;
         let kf16 = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
-        let masked = b.ins().band_imm_u(kf16, 0x80FF);
+        let masked = b.ins().band_imm_u(kf16, mask16);
         let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
         b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
     }
@@ -5976,6 +6503,9 @@ fn emit_runtime_2way_ic_given_obj(
 
     b.switch_to_block(chk_s0);
     let cptr = b.ins().iconst(ptr_ty, cell_ptr as i64);
+    let hit_load = b.create_block();
+    b.append_block_param(hit_load, types::I32);
+
     let s0 = b.ins().load(types::I32, mem_trusted, cptr, 0);
     let m0 = b.ins().icmp(IntCC::Equal, shape, s0);
     let hit0 = b.create_block();
@@ -5983,11 +6513,8 @@ fn emit_runtime_2way_ic_given_obj(
     b.ins().brif(m0, hit0, &[], chk_s1, &[]);
 
     b.switch_to_block(hit0);
-    let off0 = b.ins().load(types::I32, mem_trusted, cptr, 4);
-    let off0_p = b.ins().uextend(ptr_ty, off0);
-    let addr0 = b.ins().iadd(obj_addr, off0_p);
-    let val0 = b.ins().load(types::I64, mem_trusted, addr0, 0);
-    b.ins().jump(done, &[val0.into()]);
+    let enc0 = b.ins().load(types::I32, mem_trusted, cptr, 4);
+    b.ins().jump(hit_load, &[enc0.into()]);
 
     b.switch_to_block(chk_s1);
     let s1 = b.ins().load(types::I32, mem_trusted, cptr, 8);
@@ -5996,11 +6523,153 @@ fn emit_runtime_2way_ic_given_obj(
     b.ins().brif(m1, hit1, &[], slow_call, &[]);
 
     b.switch_to_block(hit1);
-    let off1 = b.ins().load(types::I32, mem_trusted, cptr, 12);
-    let off1_p = b.ins().uextend(ptr_ty, off1);
-    let addr1 = b.ins().iadd(obj_addr, off1_p);
-    let val1 = b.ins().load(types::I64, mem_trusted, addr1, 0);
-    b.ins().jump(done, &[val1.into()]);
+    let enc1 = b.ins().load(types::I32, mem_trusted, cptr, 12);
+    b.ins().jump(hit_load, &[enc1.into()]);
+
+    b.switch_to_block(hit_load);
+    let enc = b.block_params(hit_load)[0];
+    let is_ov = b.ins().icmp_imm_s(IntCC::SignedLessThan, enc, 0);
+    let inline_blk = b.create_block();
+    let ov_blk = b.create_block();
+    b.ins().brif(is_ov, ov_blk, &[], inline_blk, &[]);
+
+    b.switch_to_block(inline_blk);
+    let off_p = b.ins().uextend(ptr_ty, enc);
+    let addr = b.ins().iadd(obj_addr, off_p);
+    let val_in = b.ins().load(types::I64, mem_trusted, addr, 0);
+    b.ins().jump(done, &[val_in.into()]);
+
+    b.switch_to_block(ov_blk);
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+    let no_ov_c = b.ins().iconst(types::I32, -1);
+    let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+    let chk_len = b.create_block();
+    b.ins().brif(is_no_ov, slow_call, &[], chk_len, &[]);
+
+    b.switch_to_block(chk_len);
+    let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let ov_idx32 = b.ins().band_imm_u(enc, 0x7FFF_FFFF);
+    let ov_idx = b.ins().uextend(ptr_ty, ov_idx32);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+    let do_ov_load = b.create_block();
+    b.ins().brif(in_bounds, do_ov_load, &[], slow_call, &[]);
+
+    b.switch_to_block(do_ov_load);
+    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+    let ov_off = b.ins().ishl_imm_u(ov_idx, 3);
+    let ov_elem_addr = b.ins().iadd(ov_ptr, ov_off);
+    let val_ov = b.ins().load(types::I64, mem_trusted, ov_elem_addr, 0);
+    b.ins().jump(done, &[val_ov.into()]);
+}
+
+/// Emits a self-healing 2-entry MRU runtime `SetProp` overwrite cache given already-unboxed
+/// `(obj_addr, shape)` backed by pinned `[shape0, enc0, shape1, enc1]` at `cell_ptr`.
+/// Supports BOTH inline and overflow own slots on plain writable objects; jumps to `hit_done`
+/// on hit, or `slow_call` on miss.
+#[allow(clippy::too_many_arguments)]
+fn emit_runtime_2way_set_ic_given_obj(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
+    obj_addr: ClVal,
+    shape: ClVal,
+    val: ClVal,
+    cell_ptr: usize,
+    slow_call: Block,
+    hit_done: Block,
+) {
+    let chk_s0 = b.create_block();
+    let restricted_flags = kodra_vm::FLAG_IS_PROTO
+        | kodra_vm::FLAG_NON_EXTENSIBLE
+        | kodra_vm::FLAG_FROZEN
+        | kodra_vm::FLAG_HAS_OWN_META;
+    #[cfg(target_endian = "little")]
+    {
+        let mask16 = (((restricted_flags as u16) << 8) | 0x00FFu16) as i64;
+        let kf16 = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
+        let masked = b.ins().band_imm_u(kf16, mask16);
+        let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+        b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+        let flags = b.ins().uload8(types::I32, mem_trusted, obj_addr, 5);
+        let is_plain = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
+        let restr = b.ins().band_imm_u(flags, restricted_flags as i64);
+        let ok_flags = b.ins().icmp_imm_s(IntCC::Equal, restr, 0);
+        let plain_ok = b.ins().band(is_plain, ok_flags);
+        b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
+    }
+
+    b.switch_to_block(chk_s0);
+    let cptr = b.ins().iconst(ptr_ty, cell_ptr as i64);
+    let hit_store = b.create_block();
+    b.append_block_param(hit_store, types::I32);
+
+    let s0 = b.ins().load(types::I32, mem_trusted, cptr, 0);
+    let m0 = b.ins().icmp(IntCC::Equal, shape, s0);
+    let hit0 = b.create_block();
+    let chk_s1 = b.create_block();
+    b.ins().brif(m0, hit0, &[], chk_s1, &[]);
+
+    b.switch_to_block(hit0);
+    let enc0 = b.ins().load(types::I32, mem_trusted, cptr, 4);
+    b.ins().jump(hit_store, &[enc0.into()]);
+
+    b.switch_to_block(chk_s1);
+    let s1 = b.ins().load(types::I32, mem_trusted, cptr, 8);
+    let m1 = b.ins().icmp(IntCC::Equal, shape, s1);
+    let hit1 = b.create_block();
+    b.ins().brif(m1, hit1, &[], slow_call, &[]);
+
+    b.switch_to_block(hit1);
+    let enc1 = b.ins().load(types::I32, mem_trusted, cptr, 12);
+    b.ins().jump(hit_store, &[enc1.into()]);
+
+    b.switch_to_block(hit_store);
+    let enc = b.block_params(hit_store)[0];
+    let is_ov = b.ins().icmp_imm_s(IntCC::SignedLessThan, enc, 0);
+    let inline_blk = b.create_block();
+    let ov_blk = b.create_block();
+    b.ins().brif(is_ov, ov_blk, &[], inline_blk, &[]);
+
+    b.switch_to_block(inline_blk);
+    let off_p = b.ins().uextend(ptr_ty, enc);
+    let addr = b.ins().iadd(obj_addr, off_p);
+    b.ins().store(mem_trusted, val, addr, 0);
+    b.ins().jump(hit_done, &[]);
+
+    b.switch_to_block(ov_blk);
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+    let no_ov_c = b.ins().iconst(types::I32, -1);
+    let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+    let chk_len = b.create_block();
+    b.ins().brif(is_no_ov, slow_call, &[], chk_len, &[]);
+
+    b.switch_to_block(chk_len);
+    let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let ov_idx32 = b.ins().band_imm_u(enc, 0x7FFF_FFFF);
+    let ov_idx = b.ins().uextend(ptr_ty, ov_idx32);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+    let do_ov_store = b.create_block();
+    b.ins().brif(in_bounds, do_ov_store, &[], slow_call, &[]);
+
+    b.switch_to_block(do_ov_store);
+    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+    let ov_off = b.ins().ishl_imm_u(ov_idx, 3);
+    let ov_elem_addr = b.ins().iadd(ov_ptr, ov_off);
+    b.ins().store(mem_trusted, val, ov_elem_addr, 0);
+    b.ins().jump(hit_done, &[]);
 }
 
 /// Forward must-analysis computing per-PC bitmasks of:
@@ -6046,6 +6715,18 @@ fn compute_verified_prop_info(
             entry[opc] = Some((0, 0, 0, 0));
             worklist.push(opc);
             in_wl[opc] = true;
+        }
+    }
+    // Catch landing pads can be entered from `exc_block` after any mutating/throwing op,
+    // so clear verified shape/prop caches conservatively at every `catch_pc`.
+    for ins in &chunk.code {
+        if ins.op == Op::PushHandler && ins.a != 0xFFFF {
+            let cpc = ins.a as usize;
+            if cpc < code_len && cpc != 0 && !in_wl[cpc] {
+                entry[cpc] = Some((0, 0, 0, 0));
+                worklist.push(cpc);
+                in_wl[cpc] = true;
+            }
         }
     }
 
@@ -6116,7 +6797,7 @@ fn compute_verified_prop_info(
                     succ_n += 1;
                 }
             }
-            Op::Return | Op::ReturnUndefined => {}
+            Op::Return | Op::ReturnUndefined | Op::Throw => {}
             Op::GetProp if boxed_fused_get_pcs.contains(&pc) => {
                 if pc + 1 < code_len {
                     succs[0] = Some(pc + 1);
@@ -6211,13 +6892,28 @@ fn compute_verified_prop_info(
             }
             Op::DefineProp
             | Op::Construct
+            | Op::ConstructSpread
+            | Op::CallSpread
             | Op::NewObject
             | Op::NewObjectLiteral
             | Op::NewArray
+            | Op::ArrayPush
+            | Op::ArraySpread
+            | Op::ObjectSpread
+            | Op::DeleteProp
+            | Op::DeleteElem
             | Op::CreateClosure
+            | Op::CreateClass
+            | Op::DefineMethod
+            | Op::DefineComputedProp
             | Op::CloseUpvalues
             | Op::ConcatStr
             | Op::Typeof
+            | Op::TypeofGlobal
+            | Op::Pow
+            | Op::In
+            | Op::Instanceof
+            | Op::ForInKeys
             | Op::IterInit
             | Op::IterNext
             | Op::IterClose => {
@@ -6260,7 +6956,12 @@ fn compute_verified_prop_info(
                     succ_n = 1;
                 }
             }
-            Op::SetGlobal | Op::DefineGlobal | Op::SetUpvalue => {
+            Op::SetGlobal
+            | Op::DefineGlobal
+            | Op::SetUpvalue
+            | Op::PushHandler
+            | Op::PopHandler
+            | Op::RequireObjectCoercible => {
                 if pc + 1 < code_len {
                     succs[0] = Some(pc + 1);
                     succ_n = 1;
@@ -6468,7 +7169,7 @@ fn analyze_pure_entry_guard(
                         r |= gp_reachable[pc + 1];
                     }
                 }
-                Op::Return | Op::ReturnUndefined => {}
+                Op::Return | Op::ReturnUndefined | Op::Throw => {}
                 _ => {
                     if pc + 1 < code_len {
                         r |= gp_reachable[pc + 1];
@@ -6619,26 +7320,73 @@ fn compile_boxed_body(
     let mut boxed_fused_get_pcs: FxHashSet<usize> = FxHashSet::default();
     let mut needs_indirect_jit_sig = false;
 
+    // Index polymorphic call-site feedback (`state in 1..=4`) collected for this chunk (if any).
+    let mut call_fb_by_pc: FxHashMap<usize, &kodra_bytecode::CallSiteFeedback> =
+        FxHashMap::default();
+    if let Some(sites) = vm.call_feedback.get(chunk_idx) {
+        for fb in sites {
+            if (1..=4).contains(&fb.state) && fb.len > 0 {
+                call_fb_by_pc.insert(fb.pc as usize, fb);
+            }
+        }
+    }
+
     for (&call_pc, &info) in &fused_map.by_call {
         let ic = prop_ics[info.ic_idx];
         let argc = chunk.code[call_pc].flags as usize;
-        if let Some(resolved) = pic::resolve_ic_proto_methods(vm, ic) {
-            let dyn_arg_types = vec![SpecType::Dyn; argc];
-            let mut targets = Vec::with_capacity(resolved.len());
-            for t in resolved {
-                if let Some(mplan) = inline_method::analyze_inlined_spec_method(
-                    vm,
-                    t.callee_chunk_idx,
-                    t.shape_id,
-                    &dyn_arg_types,
-                    0,
-                    &[chunk_idx],
-                ) {
-                    targets.push((t.shape_id, BoxedMethodTarget::Inlined(mplan)));
-                } else {
-                    needs_indirect_jit_sig = true;
-                    targets.push((t.shape_id, BoxedMethodTarget::DirectJit(t.callee_chunk_idx)));
+        let mut resolved_targets: Vec<(u32, pic::ResolvedDirectClosure)> =
+            pic::resolve_ic_proto_methods_any(vm, ic).unwrap_or_default();
+        // Enrich fused `GetProp + CallThis` sites with polymorphic `vm.call_feedback` entries
+        // (covers cold/mixed/megamorphic PropIcs when `call_feedback` has `1..=4` hot JS targets).
+        if let Some(fb) = call_fb_by_pc.get(&call_pc) {
+            let n = (fb.len as usize).min(fb.entries.len());
+            for e in &fb.entries[..n] {
+                if resolved_targets.len() >= 4 {
+                    break;
                 }
+                if e.callee_chunk == u32::MAX || e.recv_shape == u32::MAX {
+                    continue;
+                }
+                if resolved_targets.iter().any(|(s, _)| *s == e.recv_shape) {
+                    continue;
+                }
+                if let Some((_, _, fn_val)) =
+                    pic::resolve_proto_prop_for_shape(vm, e.recv_shape, ic.atom)
+                {
+                    if let Some(dc) = pic::extract_direct_jit_closure(vm, fn_val) {
+                        if dc.callee_chunk_idx == e.callee_chunk as usize {
+                            resolved_targets.push((e.recv_shape, dc));
+                        }
+                    }
+                }
+            }
+        }
+        if !resolved_targets.is_empty() {
+            let dyn_arg_types = vec![SpecType::Dyn; argc];
+            let mut targets = Vec::with_capacity(resolved_targets.len());
+            for (shape_id, dc) in resolved_targets {
+                if dc.can_inline_method {
+                    if let Some(mplan) = inline_method::analyze_inlined_spec_method(
+                        vm,
+                        dc.callee_chunk_idx,
+                        shape_id,
+                        &dyn_arg_types,
+                        0,
+                        &[chunk_idx],
+                    ) {
+                        targets.push((shape_id, BoxedMethodTarget::Inlined(mplan)));
+                        continue;
+                    }
+                }
+                needs_indirect_jit_sig = true;
+                targets.push((
+                    shape_id,
+                    BoxedMethodTarget::DirectJit {
+                        callee_chunk_idx: dc.callee_chunk_idx,
+                        expected_fn_bits: Value::from_obj_id(dc.fn_oid).bits(),
+                        closure_ctx: dc.has_upvalues.then_some((dc.fn_oid, dc.cid)),
+                    },
+                ));
             }
             boxed_fused_get_pcs.insert(info.get_pc);
             boxed_fused_calls.insert(
@@ -6839,12 +7587,102 @@ fn compile_boxed_body(
         }
     }
 
-    if self_bits_opt.is_none()
-        && chunk.code.iter().enumerate().any(|(pc, ins)| {
-            ins.op == Op::Call
-                && !guarded_calls.contains_key(&pc)
-                && !inlined_closures.contains_key(&pc)
-        })
+    // Build polymorphic `vm.call_feedback`-guided dispatch plans for non-fused `Op::CallThis` sites
+    // (e.g. `this.outer(this.inner())` where argument evaluation prevents `GetProp` fusion).
+    let mut poly_feedback_calls: FxHashMap<usize, Vec<PolyFeedbackCallTarget>> =
+        FxHashMap::default();
+    if !call_fb_by_pc.is_empty() {
+        for (&call_pc, &fb) in &call_fb_by_pc {
+            if call_pc >= chunk.code.len()
+                || boxed_fused_calls.contains_key(&call_pc)
+                || guarded_calls.contains_key(&call_pc)
+            {
+                continue;
+            }
+            let cins = chunk.code[call_pc];
+            if cins.op != Op::CallThis {
+                continue;
+            }
+            let fn_reg = cins.a;
+            let argc = cins.flags as usize;
+            // Find defining `GetProp` in same basic block so we can validate each feedback shape.
+            let mut k = call_pc;
+            let mut prop_atom = None;
+            while k > 0 && !leaders_pre.contains(&k) {
+                k -= 1;
+                if pic::instr_writes_reg(chunk.code[k]) == Some(fn_reg) {
+                    let def = chunk.code[k];
+                    if def.op == Op::GetProp {
+                        prop_atom = Some(prop_ics[def.b as usize].atom);
+                    }
+                    break;
+                }
+            }
+            let Some(atom) = prop_atom else {
+                continue;
+            };
+            let n = (fb.len as usize).min(fb.entries.len());
+            let dyn_arg_types = vec![SpecType::Dyn; argc];
+            let mut targets = Vec::new();
+            let mut seen_shapes: Vec<u32> = Vec::new();
+            for e in &fb.entries[..n] {
+                if e.callee_chunk == u32::MAX
+                    || e.recv_shape == u32::MAX
+                    || seen_shapes.contains(&e.recv_shape)
+                {
+                    continue;
+                }
+                let Some((_, _, fn_val)) =
+                    pic::resolve_proto_prop_for_shape(vm, e.recv_shape, atom)
+                else {
+                    continue;
+                };
+                let Some(dc) = pic::extract_direct_jit_closure(vm, fn_val) else {
+                    continue;
+                };
+                if dc.callee_chunk_idx != e.callee_chunk as usize {
+                    continue;
+                }
+                seen_shapes.push(e.recv_shape);
+                if dc.can_inline_method {
+                    if let Some(mplan) = inline_method::analyze_inlined_spec_method(
+                        vm,
+                        dc.callee_chunk_idx,
+                        e.recv_shape,
+                        &dyn_arg_types,
+                        0,
+                        &[chunk_idx],
+                    ) {
+                        let needs_recv_shape_guard =
+                            mplan.this_prop_slots.iter().any(|s| s.is_some())
+                                || !mplan.subcalls.is_empty();
+                        targets.push(PolyFeedbackCallTarget::Inlined {
+                            expected_fn_bits: fn_val.bits(),
+                            recv_shape: e.recv_shape,
+                            needs_recv_shape_guard,
+                            plan: mplan,
+                        });
+                        continue;
+                    }
+                }
+                needs_indirect_jit_sig = true;
+                targets.push(PolyFeedbackCallTarget::DirectJit {
+                    expected_fn_bits: fn_val.bits(),
+                    recv_shape: e.recv_shape,
+                    callee_chunk_idx: dc.callee_chunk_idx,
+                    closure_ctx: dc.has_upvalues.then_some((dc.fn_oid, dc.cid)),
+                });
+            }
+            if !targets.is_empty() {
+                poly_feedback_calls.insert(call_pc, targets);
+            }
+        }
+    }
+
+    if chunk
+        .code
+        .iter()
+        .any(|ins| matches!(ins.op, Op::Call | Op::CallThis))
     {
         needs_indirect_jit_sig = true;
     }
@@ -6877,10 +7715,25 @@ fn compile_boxed_body(
             }
         }
     }
+    // Collect catch-only `Op::PushHandler` sites (`1..=N`) for native JIT `try/catch` dispatch.
+    let mut try_handlers: Vec<(u16, u16)> = Vec::new();
+    let mut push_handler_id_by_pc: FxHashMap<usize, u32> = FxHashMap::default();
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if ins.op == Op::PushHandler {
+            let hid = (try_handlers.len() + 1) as u32;
+            try_handlers.push((ins.dst, ins.a));
+            push_handler_id_by_pc.insert(pc, hid);
+        }
+    }
+    let has_try_handlers = !try_handlers.is_empty();
+
     let mut has_load_this = vec![false; max_regs];
     let mut other_reg_write = vec![false; max_regs];
     for r in 0..param_count.min(max_regs) {
         other_reg_write[r] = true;
+    }
+    if chunk.has_rest_param && param_count < max_regs {
+        other_reg_write[param_count] = true;
     }
     for (r, &is_cap) in captured_locals.iter().enumerate() {
         if is_cap {
@@ -6892,6 +7745,10 @@ fn compile_boxed_body(
         if ins.op == Op::LoadThis {
             if (ins.dst as usize) < max_regs {
                 has_load_this[ins.dst as usize] = true;
+            }
+        } else if ins.op == Op::PushHandler {
+            if (ins.dst as usize) < max_regs {
+                other_reg_write[ins.dst as usize] = true;
             }
         } else {
             wbuf_scan.clear();
@@ -7042,7 +7899,11 @@ fn compile_boxed_body(
         BoxedFusedCallKind::StringProto { .. } => false,
     }) || guarded_calls
         .values()
-        .any(|t| matches!(t, intrinsics::CalleeGuardedTarget::InlinedMethod { .. }));
+        .any(|t| matches!(t, intrinsics::CalleeGuardedTarget::InlinedMethod { .. }))
+        || poly_feedback_calls.values().any(|ts| {
+            ts.iter()
+                .any(|t| matches!(t, PolyFeedbackCallTarget::Inlined { .. }))
+        });
 
     let osr_pc_opt = match entry_mode {
         BoxedEntryMode::Osr { osr_pc, .. } => Some(osr_pc),
@@ -7056,8 +7917,12 @@ fn compile_boxed_body(
                 | Op::NewArray
                 | Op::ArrayPush
                 | Op::ArraySpread
+                | Op::ObjectSpread
                 | Op::ConcatStr
                 | Op::CreateClosure
+                | Op::CreateClass
+                | Op::DefineMethod
+                | Op::DefineComputedProp
                 | Op::Call
                 | Op::CallThis
                 | Op::CallSpread
@@ -7070,6 +7935,7 @@ fn compile_boxed_body(
         )
     });
     let enable_gc_safepoint = !has_captured_locals
+        && !has_try_handlers
         && chunk_may_alloc
         && !matches!(entry_mode, BoxedEntryMode::FastSelf { .. });
     let mut osr_entries: Vec<usize> = Vec::new();
@@ -7290,6 +8156,15 @@ fn compile_boxed_body(
         } else {
             None
         };
+        let handler_stack_slot = if has_try_handlers {
+            Some(b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (MAX_JIT_TRY_HANDLERS * 4) as u32,
+                2,
+            )))
+        } else {
+            None
+        };
         let self_max_depth = max_jit_depth_for_boxed_chunk(chunk);
 
         // Entry block
@@ -7344,6 +8219,14 @@ fn compile_boxed_body(
         let undef_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
         let zero_ptr = b.ins().iconst(ptr_ty, 0);
         let zero_i32 = b.ins().iconst(types::I32, 0);
+
+        let handler_sp_var: Option<Variable> = if has_try_handlers {
+            let v = b.declare_var(types::I32);
+            b.def_var(v, zero_i32);
+            Some(v)
+        } else {
+            None
+        };
 
         let objs_ptr_var = b.declare_var(ptr_ty);
         let init_objs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
@@ -7820,7 +8703,8 @@ fn compile_boxed_body(
                 }
 
                 b.switch_to_block(load_zero_blk);
-                for r in 0..param_count {
+                let init_n = (param_count + usize::from(chunk.has_rest_param)).min(max_regs);
+                for r in 0..init_n {
                     let v = b.ins().load(types::I64, mem_trusted, regs_p, (r * 8) as i32);
                     b.def_var(reg_vars[r], v);
                 }
@@ -7845,6 +8729,27 @@ fn compile_boxed_body(
                     let pval = b.block_params(next_blk)[0];
                     b.def_var(reg_vars[i], pval);
                     unpacked.push(pval);
+                }
+                if chunk.has_rest_param && param_count < max_regs {
+                    let fixed_c = b.ins().iconst(types::I32, param_count as i64);
+                    let rcall = b.ins().call(
+                        h.pack_rest_args,
+                        &[vm_ptr, args_ptr, argc_val, fixed_c],
+                    );
+                    let rest_arr = b.inst_results(rcall)[0];
+                    let fresh_objs = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                    b.def_var(objs_ptr_var, fresh_objs);
+                    if let Some(ov_var) = ov_hdrs_ptr_var {
+                        let fresh_ov = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+                        b.def_var(ov_var, fresh_ov);
+                    }
+                    if let Some(uvp_var) = upvalues_ptr_var {
+                        let fresh_uvp =
+                            b.ins()
+                                .load(ptr_ty, mem_trusted, vm_ptr, VM_UPVALUES_PTR_OFFSET);
+                        b.def_var(uvp_var, fresh_uvp);
+                    }
+                    b.def_var(reg_vars[param_count], rest_arr);
                 }
 
                 if let Some((k_fref, kinfo)) = i32_direct_fref {
@@ -7992,11 +8897,6 @@ fn compile_boxed_body(
                 (None, true)
             }
         };
-
-        // Exception return block
-        b.switch_to_block(exc_block);
-        let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
-        b.ins().return_(&[exc_ret]);
 
         // Precompute exact backward register liveness only for allocating loops eligible for
         // transient GC-safepoint OSR-exits so cold spill blocks never extend dead-reg lifetimes.
@@ -8172,6 +9072,93 @@ fn compile_boxed_body(
             }
         };
 
+        // Exception dispatch / return block (supports native JIT `try { ... } catch (e) { ... }`
+        // while guaranteeing uncatchable sandbox terminations ALWAYS escape to caller).
+        b.switch_to_block(exc_block);
+        if let (Some(hsp_var), Some(hslot)) = (handler_sp_var, handler_stack_slot) {
+            let uncaught_blk = b.create_block();
+            b.set_cold_block(uncaught_blk);
+            let chk_term_blk = b.create_block();
+            let sp = b.use_var(hsp_var);
+            let has_handler = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, sp, 0);
+            b.ins().brif(has_handler, chk_term_blk, &[], uncaught_blk, &[]);
+
+            b.switch_to_block(chk_term_blk);
+            let term_call = b.ins().call(h.is_sandbox_terminated, &[vm_ptr]);
+            let is_term = b.inst_results(term_call)[0];
+            let term_nz = b.ins().icmp_imm_s(IntCC::NotEqual, is_term, 0);
+            let dispatch_blk = b.create_block();
+            b.ins().brif(term_nz, uncaught_blk, &[], dispatch_blk, &[]);
+
+            b.switch_to_block(dispatch_blk);
+            let new_sp = b.ins().iadd_imm_s(sp, -1);
+            b.def_var(hsp_var, new_sp);
+            let hbase = b.ins().stack_addr(ptr_ty, hslot, 0);
+            let sp_p = b.ins().uextend(ptr_ty, new_sp);
+            let sp_off = b.ins().ishl_imm_u(sp_p, 2);
+            let haddr = b.ins().iadd(hbase, sp_off);
+            let hid = b.ins().load(types::I32, mem_trusted, haddr, 0);
+            let take_call = b.ins().call(h.take_pending_exception, &[vm_ptr]);
+            let err_val = b.inst_results(take_call)[0];
+            on_vm_mutating_call(&mut b);
+
+            for (idx, &(err_reg, catch_pc)) in try_handlers.iter().enumerate() {
+                let target_hid = (idx + 1) as i64;
+                let is_last = idx + 1 == try_handlers.len();
+                let m = b.ins().icmp_imm_s(IntCC::Equal, hid, target_hid);
+                let hit_blk = b.create_block();
+                let miss_blk = if is_last {
+                    uncaught_blk
+                } else {
+                    b.create_block()
+                };
+                b.ins().brif(m, hit_blk, &[], miss_blk, &[]);
+
+                b.switch_to_block(hit_blk);
+                b.def_var(reg_vars[err_reg as usize], err_val);
+                invalidate_reg(&mut b, err_reg);
+                if let Some(cslot) = uv_cells_slot {
+                    let ru = err_reg as usize;
+                    if ru < max_regs && captured_locals[ru] {
+                        let cptr = b.ins().stack_addr(ptr_ty, cslot, 0);
+                        let uv_id =
+                            b.ins()
+                                .load(types::I32, mem_trusted, cptr, (ru * 4) as i32);
+                        let has_cell = b.ins().icmp_imm_s(IntCC::NotEqual, uv_id, -1);
+                        let store_uv = b.create_block();
+                        let after_uv = b.create_block();
+                        b.ins().brif(has_cell, store_uv, &[], after_uv, &[]);
+                        b.switch_to_block(store_uv);
+                        let uvp = b.use_var(upvalues_ptr_var.unwrap());
+                        let uv_id_p = b.ins().uextend(ptr_ty, uv_id);
+                        let uv_off = b.ins().ishl_imm_u(uv_id_p, 4);
+                        let uv_addr = b.ins().iadd(uvp, uv_off);
+                        b.ins().store(mem_trusted, err_val, uv_addr, 8);
+                        b.ins().jump(after_uv, &[]);
+                        b.switch_to_block(after_uv);
+                    }
+                }
+                b.ins().jump(pc_blocks[&(catch_pc as usize)], &[]);
+
+                if !is_last {
+                    b.switch_to_block(miss_blk);
+                }
+            }
+
+            b.switch_to_block(uncaught_blk);
+            let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+            b.ins().return_(&[exc_ret]);
+        } else {
+            let exc_ret = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+            b.ins().return_(&[exc_ret]);
+        }
+
+        let stack_ovf_block = b.create_block();
+        b.set_cold_block(stack_ovf_block);
+        b.switch_to_block(stack_ovf_block);
+        b.ins().call(h.throw_stack_overflow, &[vm_ptr]);
+        b.ins().jump(exc_block, &[]);
+
         let emit_check_exc = |b: &mut FunctionBuilder, val: ClVal| {
             let exc_c = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
             let is_exc = b.ins().icmp(IntCC::Equal, val, exc_c);
@@ -8185,6 +9172,189 @@ fn compile_boxed_body(
             let xored = b.ins().bxor(v, tag_c);
             let shifted = b.ins().ushr_imm_u(xored, 48);
             b.ins().icmp_imm_s(IntCC::Equal, shifted, 0)
+        };
+
+        // Compact 6-block native JIT-to-JIT closure dispatch (with shared `stack_ovf_block`),
+        // checking `jit_entry_flags_ptr` for 100% ECMA-262 strict/sloppy/class-ctor soundness
+        // and falling back to `h.call` only for builtins, class ctors, sloppy primitive `this`,
+        // uncompiled targets, or recursion depth >= MAX_GENERIC_JIT_CALL_DEPTH.
+        let emit_compact_direct_jit_call = |b: &mut FunctionBuilder,
+                                            callee: ClVal,
+                                            recv: ClVal,
+                                            is_call_this: bool,
+                                            buf_ptr: ClVal,
+                                            argc_c: ClVal,
+                                            site_c: ClVal,
+                                            done_blk: Block| {
+            let chk_cl = b.create_block();
+            let chk_target = b.create_block();
+            let chk_exec = b.create_block();
+            let do_direct = b.create_block();
+            let chk_ovf_or_slow = b.create_block();
+            b.set_cold_block(chk_ovf_or_slow);
+            let fallback_call = b.create_block();
+            b.set_cold_block(fallback_call);
+
+            let is_obj = emit_is_tag(b, callee, TAG_OBJ);
+            b.ins().brif(is_obj, chk_cl, &[], fallback_call, &[]);
+
+            b.switch_to_block(chk_cl);
+            let oid32 = b.ins().ireduce(types::I32, callee);
+            let oid = b.ins().uextend(ptr_ty, oid32);
+            let objs_ptr = b.use_var(objs_ptr_var);
+            let obj_off = b.ins().ishl_imm_u(oid, 6);
+            let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+            let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+            let cid32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+            let is_cl = b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Closure as i64);
+            b.ins().brif(is_cl, chk_target, &[], fallback_call, &[]);
+
+            b.switch_to_block(chk_target);
+            let cid = b.ins().uextend(ptr_ty, cid32);
+            let chdrs_ptr = b.ins().load(
+                ptr_ty,
+                mem_trusted,
+                vm_ptr,
+                VM_CLOSURE_HEADERS_PTR_OFFSET,
+            );
+            let hdr_off = b.ins().ishl_imm_u(cid, 4);
+            let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+            let c_chunk32 = b.ins().load(types::I32, mem_trusted, hdr_addr, 0);
+            let c_chunk = b.ins().uextend(ptr_ty, c_chunk32);
+            let jit_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
+            let in_b = b.ins().icmp(IntCC::UnsignedLessThan, c_chunk, jit_len);
+            b.ins().brif(in_b, chk_exec, &[], fallback_call, &[]);
+
+            b.switch_to_block(chk_exec);
+            let flags_ptr = b.ins().load(
+                ptr_ty,
+                mem_trusted,
+                vm_ptr,
+                VM_JIT_ENTRY_FLAGS_PTR_OFFSET,
+            );
+            let fl_addr = b.ins().iadd(flags_ptr, c_chunk);
+            let c_flags = b.ins().load(types::I8, mem_trusted, fl_addr, 0);
+            let flags_ok = if is_call_this {
+                let bad_mask = (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i64;
+                let bad_bits = b.ins().band_imm_u(c_flags, bad_mask);
+                let not_bad = b.ins().icmp_imm_s(IntCC::Equal, bad_bits, 0);
+                let strict_bit =
+                    b.ins()
+                        .band_imm_u(c_flags, JIT_ENTRY_FLAG_STRICT_OR_ARROW as i64);
+                let is_strict = b.ins().icmp_imm_s(IntCC::NotEqual, strict_bit, 0);
+                let recv_is_obj = emit_is_tag(b, recv, TAG_OBJ);
+                let this_ok = b.ins().bor(is_strict, recv_is_obj);
+                b.ins().band(not_bad, this_ok)
+            } else {
+                let req_mask = (JIT_ENTRY_FLAG_CLASS_CTOR
+                    | JIT_ENTRY_FLAG_ASYNC_OR_GEN
+                    | JIT_ENTRY_FLAG_STRICT_OR_ARROW) as i64;
+                let masked_fl = b.ins().band_imm_u(c_flags, req_mask);
+                b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    masked_fl,
+                    JIT_ENTRY_FLAG_STRICT_OR_ARROW as i64,
+                )
+            };
+            let jit_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
+            let fn_off = b.ins().ishl_imm_u(c_chunk, 3);
+            let fn_slot = b.ins().iadd(jit_ptr, fn_off);
+            let fn_ptr = b.ins().load(ptr_ty, mem_trusted, fn_slot, 0);
+            let has_fn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+            let cur_depth = b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+            let eff_depth = if let Some(rem_d) = fast_self_rem_depth {
+                let rem_p = b.ins().uextend(ptr_ty, rem_d);
+                let max_p = b.ins().iconst(ptr_ty, self_max_depth as i64);
+                let d = b.ins().isub(max_p, rem_p);
+                b.ins().umax(cur_depth, d)
+            } else {
+                cur_depth
+            };
+            let max_d_const = b.ins().iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
+            let vm_max_d = b.ins().load(
+                ptr_ty,
+                mem_trusted,
+                vm_ptr,
+                VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+            );
+            let max_d = b.ins().umin(max_d_const, vm_max_d);
+            let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, eff_depth, max_d);
+            let target_ok = b.ins().band(flags_ok, has_fn);
+            let all_ok = b.ins().band(target_ok, depth_ok);
+            b.ins()
+                .brif(all_ok, do_direct, &[], chk_ovf_or_slow, &[]);
+
+            b.switch_to_block(chk_ovf_or_slow);
+            let hit_vm_max = b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, eff_depth, vm_max_d);
+            let need_ovf = b.ins().band(target_ok, hit_vm_max);
+            b.ins()
+                .brif(need_ovf, stack_ovf_block, &[], fallback_call, &[]);
+
+            b.switch_to_block(do_direct);
+            let do_direct_go = b.create_block();
+            let iwp = load_int_word_ptr(b);
+            pic::emit_interrupt_poll_to_block(
+                b,
+                vm_ptr,
+                iwp,
+                h.check_interrupt,
+                1,
+                exc_block,
+                do_direct_go,
+            );
+            b.switch_to_block(do_direct_go);
+            let prev_cobj = b
+                .ins()
+                .load(types::I32, mem_trusted, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
+            let prev_uvp = b.ins().load(
+                ptr_ty,
+                mem_trusted,
+                vm_ptr,
+                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+            );
+            let callee_uvp = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+            b.ins()
+                .store(mem_trusted, oid32, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
+            b.ins().store(
+                mem_trusted,
+                callee_uvp,
+                vm_ptr,
+                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+            );
+            let next_depth = b.ins().iadd_imm_s(eff_depth, 1);
+            b.ins()
+                .store(mem_trusted, next_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
+            let sig_ref = jit_fn_sig_ref.unwrap();
+            let dcall = b
+                .ins()
+                .call_indirect(sig_ref, fn_ptr, &[vm_ptr, recv, buf_ptr, argc_c]);
+            let dres = b.inst_results(dcall)[0];
+            b.ins()
+                .store(mem_trusted, cur_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
+            b.ins()
+                .store(mem_trusted, prev_cobj, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
+            b.ins().store(
+                mem_trusted,
+                prev_uvp,
+                vm_ptr,
+                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+            );
+            emit_check_exc(b, dres);
+            on_vm_mutating_call(b);
+            b.ins().jump(done_blk, &[dres.into()]);
+
+            b.switch_to_block(fallback_call);
+            let call = b
+                .ins()
+                .call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c, site_c]);
+            let sres = b.inst_results(call)[0];
+            emit_check_exc(b, sres);
+            on_vm_mutating_call(b);
+            b.ins().jump(done_blk, &[sres.into()]);
         };
 
         let emit_both_tag = |b: &mut FunctionBuilder, a: ClVal, c: ClVal, tag: u64| -> ClVal {
@@ -10320,18 +11490,48 @@ fn compile_boxed_body(
 
                         let mut sec_cell_ptr: Option<usize> = None;
                         if (verified_shapes_at_pc[pc] & (1u8 << idx)) != 0 {
+                            let verified_ro = reg_obj_entry.filter(|&(ridx, _, _)| {
+                                (verified_reg_objs_at_pc[pc] & (1u8 << ridx)) != 0
+                            });
+                            let miss_v_blk = if verified_ro.is_some() {
+                                let mb = b.create_block();
+                                b.set_cold_block(mb);
+                                mb
+                            } else {
+                                slow
+                            };
                             if let Some((_, pv_var)) = prop_val_entry
                                 .filter(|&(pidx, _)| (verified_prop_vals_at_pc[pc] & (1u8 << pidx)) != 0)
                             {
                                 let cached_val = b.use_var(pv_var);
                                 let emp = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
                                 let has_pv = b.ins().icmp(IntCC::NotEqual, cached_val, emp);
-                                b.ins().brif(has_pv, done, &[cached_val.into()], slow, &[]);
+                                let chk_v = b.create_block();
+                                b.ins().brif(has_pv, done, &[cached_val.into()], chk_v, &[]);
+
+                                b.switch_to_block(chk_v);
+                                let v_addr = b.use_var(v);
+                                let has_v = b.ins().icmp_imm_s(IntCC::NotEqual, v_addr, 0);
+                                let fast_load = b.create_block();
+                                b.ins().brif(has_v, fast_load, &[], miss_v_blk, &[]);
+
+                                b.switch_to_block(fast_load);
+                                let val = pic::emit_load_slot(
+                                    &mut b,
+                                    ptr_ty,
+                                    mem_trusted,
+                                    v_addr,
+                                    ov_hdrs_ptr,
+                                    ic.slot,
+                                    slow,
+                                );
+                                b.def_var(pv_var, val);
+                                b.ins().jump(done, &[val.into()]);
                             } else {
                                 let v_addr = b.use_var(v);
                                 let has_v = b.ins().icmp_imm_s(IntCC::NotEqual, v_addr, 0);
                                 let fast_load = b.create_block();
-                                b.ins().brif(has_v, fast_load, &[], slow, &[]);
+                                b.ins().brif(has_v, fast_load, &[], miss_v_blk, &[]);
 
                                 b.switch_to_block(fast_load);
                                 let val = pic::emit_load_slot(
@@ -10347,6 +11547,30 @@ fn compile_boxed_body(
                                     b.def_var(pv_var, val);
                                 }
                                 b.ins().jump(done, &[val.into()]);
+                            }
+                            if let Some((_, r_addr_var, r_shape_var)) = verified_ro {
+                                let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
+                                let cell_ptr = cell.as_mut_ptr() as usize;
+                                ic_cells.push(cell);
+                                sec_cell_ptr = Some(cell_ptr);
+                                b.switch_to_block(miss_v_blk);
+                                let ca = b.use_var(r_addr_var);
+                                let cs = b.use_var(r_shape_var);
+                                let has_c = b.ins().icmp_imm_s(IntCC::NotEqual, ca, 0);
+                                let sec_ic = b.create_block();
+                                b.ins().brif(has_c, sec_ic, &[], slow, &[]);
+                                b.switch_to_block(sec_ic);
+                                emit_runtime_2way_ic_given_obj(
+                                    &mut b,
+                                    ptr_ty,
+                                    mem_trusted,
+                                    vm_ptr,
+                                    ca,
+                                    cs,
+                                    cell_ptr,
+                                    slow,
+                                    done,
+                                );
                             }
                         } else if let Some((_, r_addr_var, r_shape_var)) = reg_obj_entry.filter(
                             |&(ridx, _, _)| (verified_reg_objs_at_pc[pc] & (1u8 << ridx)) != 0,
@@ -10391,6 +11615,7 @@ fn compile_boxed_body(
                                 &mut b,
                                 ptr_ty,
                                 mem_trusted,
+                                vm_ptr,
                                 ca,
                                 cs,
                                 cell_ptr,
@@ -10443,6 +11668,7 @@ fn compile_boxed_body(
                                 &mut b,
                                 ptr_ty,
                                 mem_trusted,
+                                vm_ptr,
                                 obj_addr,
                                 shape,
                                 cell_ptr,
@@ -10557,6 +11783,7 @@ fn compile_boxed_body(
                                 &mut b,
                                 ptr_ty,
                                 mem_trusted,
+                                vm_ptr,
                                 obj_addr,
                                 obj_shape,
                                 cell_ptr,
@@ -10701,6 +11928,7 @@ fn compile_boxed_body(
                             &mut b,
                             ptr_ty,
                             mem_trusted,
+                            vm_ptr,
                             obj_addr,
                             obj_shape,
                             cell_ptr,
@@ -10757,17 +11985,33 @@ fn compile_boxed_body(
                             .enumerate()
                             .find(|(_, sc)| sc.reg == ins.dst && sc.shape_id == ic.shape_id)
                             .map(|(idx, sc)| (idx, sc.var));
+                        let reg_obj_entry = reg_obj_cache
+                            .iter()
+                            .enumerate()
+                            .find(|(_, rc)| rc.reg == ins.dst)
+                            .map(|(ridx, rc)| (ridx, rc.addr_var, rc.shape_var));
 
                         let slow = b.create_block();
                         b.set_cold_block(slow);
                         let done = b.create_block();
+                        let mut sec_cell_ptr: Option<usize> = None;
 
                         if let Some((idx, v)) = cached_entry {
                             if (verified_shapes_at_pc[pc] & (1u8 << idx)) != 0 {
+                                let verified_ro = reg_obj_entry.filter(|&(ridx, _, _)| {
+                                    (verified_reg_objs_at_pc[pc] & (1u8 << ridx)) != 0
+                                });
+                                let miss_v_blk = if verified_ro.is_some() {
+                                    let mb = b.create_block();
+                                    b.set_cold_block(mb);
+                                    mb
+                                } else {
+                                    slow
+                                };
                                 let fast_store = b.create_block();
                                 let v_addr = b.use_var(v);
                                 let has_v = b.ins().icmp_imm_s(IntCC::NotEqual, v_addr, 0);
-                                b.ins().brif(has_v, fast_store, &[], slow, &[]);
+                                b.ins().brif(has_v, fast_store, &[], miss_v_blk, &[]);
 
                                 b.switch_to_block(fast_store);
                                 if (verified_writable_at_pc[pc] & (1u8 << idx)) != 0 {
@@ -10796,14 +12040,60 @@ fn compile_boxed_body(
                                     );
                                 }
                                 b.ins().jump(done, &[]);
+
+                                if let Some((_, r_addr_var, r_shape_var)) = verified_ro {
+                                    let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
+                                    let cell_ptr = cell.as_mut_ptr() as usize;
+                                    ic_cells.push(cell);
+                                    sec_cell_ptr = Some(cell_ptr);
+                                    b.switch_to_block(miss_v_blk);
+                                    let ca = b.use_var(r_addr_var);
+                                    let cs = b.use_var(r_shape_var);
+                                    let has_c = b.ins().icmp_imm_s(IntCC::NotEqual, ca, 0);
+                                    let sec_ic = b.create_block();
+                                    let sec_done = b.create_block();
+                                    b.ins().brif(has_c, sec_ic, &[], slow, &[]);
+                                    b.switch_to_block(sec_ic);
+                                    emit_runtime_2way_set_ic_given_obj(
+                                        &mut b,
+                                        ptr_ty,
+                                        mem_trusted,
+                                        vm_ptr,
+                                        ca,
+                                        cs,
+                                        val,
+                                        cell_ptr,
+                                        slow,
+                                        sec_done,
+                                    );
+                                    b.switch_to_block(sec_done);
+                                    if !prop_val_cache.is_empty() {
+                                        let emp =
+                                            b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                                        for pv in &prop_val_cache {
+                                            b.def_var(pv.var, emp);
+                                        }
+                                    }
+                                    b.ins().jump(done, &[]);
+                                }
                             } else {
+                                let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
+                                let cell_ptr = cell.as_mut_ptr() as usize;
+                                ic_cells.push(cell);
+                                sec_cell_ptr = Some(cell_ptr);
                                 let (obj_addr, shape) = pic::emit_unbox_obj_addr_and_shape(
                                     &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
                                 );
+                                if let Some((_, r_addr_var, r_shape_var)) = reg_obj_entry {
+                                    b.def_var(r_addr_var, obj_addr);
+                                    b.def_var(r_shape_var, shape);
+                                }
                                 let fast_store = b.create_block();
+                                let sec_ic = b.create_block();
+                                let sec_done = b.create_block();
                                 let shape_match =
                                     b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
-                                b.ins().brif(shape_match, fast_store, &[], slow, &[]);
+                                b.ins().brif(shape_match, fast_store, &[], sec_ic, &[]);
 
                                 b.switch_to_block(fast_store);
                                 b.def_var(v, obj_addr);
@@ -10819,15 +12109,44 @@ fn compile_boxed_body(
                                     slow,
                                 );
                                 b.ins().jump(done, &[]);
+
+                                b.switch_to_block(sec_ic);
+                                emit_runtime_2way_set_ic_given_obj(
+                                    &mut b,
+                                    ptr_ty,
+                                    mem_trusted,
+                                    vm_ptr,
+                                    obj_addr,
+                                    shape,
+                                    val,
+                                    cell_ptr,
+                                    slow,
+                                    sec_done,
+                                );
+                                b.switch_to_block(sec_done);
+                                if !prop_val_cache.is_empty() {
+                                    let emp =
+                                        b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                                    for pv in &prop_val_cache {
+                                        b.def_var(pv.var, emp);
+                                    }
+                                }
+                                b.ins().jump(done, &[]);
                             }
                         } else {
+                            let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
+                            let cell_ptr = cell.as_mut_ptr() as usize;
+                            ic_cells.push(cell);
+                            sec_cell_ptr = Some(cell_ptr);
                             let (obj_addr, shape) = pic::emit_unbox_obj_addr_and_shape(
                                 &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
                             );
                             let fast_store = b.create_block();
+                            let sec_ic = b.create_block();
+                            let sec_done = b.create_block();
                             let shape_match =
                                 b.ins().icmp_imm_s(IntCC::Equal, shape, ic.shape_id as i64);
-                            b.ins().brif(shape_match, fast_store, &[], slow, &[]);
+                            b.ins().brif(shape_match, fast_store, &[], sec_ic, &[]);
 
                             b.switch_to_block(fast_store);
                             pic::emit_store_slot_guarded(
@@ -10842,13 +12161,44 @@ fn compile_boxed_body(
                                 slow,
                             );
                             b.ins().jump(done, &[]);
+
+                            b.switch_to_block(sec_ic);
+                            emit_runtime_2way_set_ic_given_obj(
+                                &mut b,
+                                ptr_ty,
+                                mem_trusted,
+                                vm_ptr,
+                                obj_addr,
+                                shape,
+                                val,
+                                cell_ptr,
+                                slow,
+                                sec_done,
+                            );
+                            b.switch_to_block(sec_done);
+                            if !prop_val_cache.is_empty() {
+                                let emp = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                                for pv in &prop_val_cache {
+                                    b.def_var(pv.var, emp);
+                                }
+                            }
+                            b.ins().jump(done, &[]);
                         }
 
                         b.switch_to_block(slow);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
                         let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
-                        let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
-                        let status = b.inst_results(call)[0];
+                        let status = if let Some(cptr_u) = sec_cell_ptr {
+                            let cptr_c = b.ins().iconst(ptr_ty, cptr_u as i64);
+                            let call = b.ins().call(
+                                h.set_prop_fill_ic,
+                                &[vm_ptr, obj, val, ic_c, site_c, cptr_c],
+                            );
+                            b.inst_results(call)[0]
+                        } else {
+                            let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
+                            b.inst_results(call)[0]
+                        };
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
                         b.ins().jump(done, &[]);
@@ -10995,6 +12345,91 @@ fn compile_boxed_body(
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
                         let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
                         let call = b.ins().call(h.set_prop, &[vm_ptr, obj, val, ic_c, site_c]);
+                        let status = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, status);
+                        on_vm_mutating_call(&mut b);
+                        b.ins().jump(done, &[]);
+
+                        b.switch_to_block(done);
+                    } else if ins.op == Op::SetProp && ic.state == 0 {
+                        // Self-healing 2-way MRU runtime inline cache for cold (`ic.state == 0`) SetProp.
+                        let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
+                        let cell_ptr = cell.as_mut_ptr() as usize;
+                        ic_cells.push(cell);
+                        let objs_ptr = b.use_var(objs_ptr_var);
+                        let slow = b.create_block();
+                        b.set_cold_block(slow);
+                        let hit_done = b.create_block();
+                        let done = b.create_block();
+
+                        let (obj_addr, obj_shape) =
+                            if let Some((ridx, rc)) = reg_obj_cache
+                                .iter()
+                                .enumerate()
+                                .find(|(_, rc)| rc.reg == ins.dst)
+                            {
+                                let ca = b.use_var(rc.addr_var);
+                                let cs = b.use_var(rc.shape_var);
+                                let has_c = b.ins().icmp_imm_s(IntCC::NotEqual, ca, 0);
+                                if (verified_reg_objs_at_pc[pc] & (1u8 << ridx)) != 0 {
+                                    let got = b.create_block();
+                                    b.ins().brif(has_c, got, &[], slow, &[]);
+                                    b.switch_to_block(got);
+                                    (ca, cs)
+                                } else {
+                                    let cold = b.create_block();
+                                    let got = b.create_block();
+                                    b.append_block_param(got, ptr_ty);
+                                    b.append_block_param(got, types::I32);
+                                    b.ins()
+                                        .brif(has_c, got, &[ca.into(), cs.into()], cold, &[]);
+
+                                    b.switch_to_block(cold);
+                                    let (a, s) = pic::emit_unbox_obj_addr_and_shape(
+                                        &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
+                                    );
+                                    b.def_var(rc.addr_var, a);
+                                    b.def_var(rc.shape_var, s);
+                                    b.ins().jump(got, &[a.into(), s.into()]);
+
+                                    b.switch_to_block(got);
+                                    (b.block_params(got)[0], b.block_params(got)[1])
+                                }
+                            } else {
+                                pic::emit_unbox_obj_addr_and_shape(
+                                    &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
+                                )
+                            };
+                        emit_runtime_2way_set_ic_given_obj(
+                            &mut b,
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            obj_addr,
+                            obj_shape,
+                            val,
+                            cell_ptr,
+                            slow,
+                            hit_done,
+                        );
+
+                        b.switch_to_block(hit_done);
+                        if !prop_val_cache.is_empty() {
+                            let emp = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                            for pv in &prop_val_cache {
+                                b.def_var(pv.var, emp);
+                            }
+                        }
+                        b.ins().jump(done, &[]);
+
+                        b.switch_to_block(slow);
+                        let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
+                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let cptr_c = b.ins().iconst(ptr_ty, cell_ptr as i64);
+                        let call = b.ins().call(
+                            h.set_prop_fill_ic,
+                            &[vm_ptr, obj, val, ic_c, site_c, cptr_c],
+                        );
                         let status = b.inst_results(call)[0];
                         emit_check_exc(&mut b, status);
                         on_vm_mutating_call(&mut b);
@@ -12573,21 +14008,23 @@ fn compile_boxed_body(
                             types::I64,
                             (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
                         );
-                        let call = b.ins().call(
-                            h.call,
-                            &[vm_ptr, callee, undef_this, buf_ptr, argc_c, site_c],
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            callee,
+                            undef_this,
+                            false,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
                         );
-                        let sres = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, sres);
-                        on_vm_mutating_call(&mut b);
-                        b.ins().jump(done_blk, &[sres.into()]);
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     } else {
-                        // Step 4B: generic direct JIT-to-JIT dispatch for ANY compiled JS closure
+                        // Compact generic direct JIT-to-JIT dispatch for ANY compiled JS closure
                         // (including closures with upvalues!), avoiding `jit_call_at` round-trip.
                         let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
                         for i in 0..argc {
@@ -12595,140 +14032,22 @@ fn compile_boxed_body(
                             b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
-
-                        let chk_closure = b.create_block();
-                        let chk_jit = b.create_block();
-                        let load_fn = b.create_block();
-                        let chk_depth = b.create_block();
-                        let do_direct = b.create_block();
-                        let slow_call = b.create_block();
-                        let done_blk = b.create_block();
-                        b.append_block_param(done_blk, types::I64);
-
-                        let is_obj = emit_is_tag(&mut b, callee, TAG_OBJ);
-                        b.ins().brif(is_obj, chk_closure, &[], slow_call, &[]);
-
-                        b.switch_to_block(chk_closure);
-                        let oid32 = b.ins().ireduce(types::I32, callee);
-                        let oid = b.ins().uextend(ptr_ty, oid32);
-                        let objs_ptr = b.use_var(objs_ptr_var);
-                        let obj_off = b.ins().ishl_imm_u(oid, 6);
-                        let obj_addr = b.ins().iadd(objs_ptr, obj_off);
-                        let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
-                        let is_cl = b.ins().icmp_imm_s(
-                            IntCC::Equal,
-                            kind,
-                            kodra_vm::ObjKind::Closure as i64,
-                        );
-                        b.ins().brif(is_cl, chk_jit, &[], slow_call, &[]);
-
-                        b.switch_to_block(chk_jit);
-                        let cid32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
-                        let cid = b.ins().uextend(ptr_ty, cid32);
-                        let chdrs_ptr = b.ins().load(
-                            ptr_ty,
-                            mem_trusted,
-                            vm_ptr,
-                            VM_CLOSURE_HEADERS_PTR_OFFSET,
-                        );
-                        let hdr_off = b.ins().ishl_imm_u(cid, 4);
-                        let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
-                        let c_chunk32 = b.ins().load(types::I32, mem_trusted, hdr_addr, 0);
-                        let c_chunk = b.ins().uextend(ptr_ty, c_chunk32);
-                        let jit_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
-                        let in_b = b.ins().icmp(IntCC::UnsignedLessThan, c_chunk, jit_len);
-                        b.ins().brif(in_b, load_fn, &[], slow_call, &[]);
-
-                        b.switch_to_block(load_fn);
-                        let jit_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
-                        let fn_off = b.ins().ishl_imm_u(c_chunk, 3);
-                        let fn_slot = b.ins().iadd(jit_ptr, fn_off);
-                        let fn_ptr = b.ins().load(ptr_ty, mem_trusted, fn_slot, 0);
-                        let has_fn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
-                        b.ins().brif(has_fn, chk_depth, &[], slow_call, &[]);
-
-                        b.switch_to_block(chk_depth);
-                        let cur_depth =
-                            b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                        let max_d_const = b.ins().iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
-                        let vm_max_d = b.ins().load(
-                            ptr_ty,
-                            mem_trusted,
-                            vm_ptr,
-                            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
-                        );
-                        let max_d = b.ins().umin(max_d_const, vm_max_d);
-                        let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, cur_depth, max_d);
-                        b.ins().brif(depth_ok, do_direct, &[], slow_call, &[]);
-
-                        b.switch_to_block(do_direct);
-                        let do_direct_go = b.create_block();
-                        let iwp = load_int_word_ptr(&mut b);
-                        pic::emit_interrupt_poll_to_block(
-                            &mut b,
-                            vm_ptr,
-                            iwp,
-                            h.check_interrupt,
-                            1,
-                            exc_block,
-                            do_direct_go,
-                        );
-                        b.switch_to_block(do_direct_go);
-                        let prev_cobj =
-                            b.ins()
-                                .load(types::I32, mem_trusted, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
-                        let prev_uvp = b.ins().load(
-                            ptr_ty,
-                            mem_trusted,
-                            vm_ptr,
-                            VM_JIT_CLOSURE_UV_PTR_OFFSET,
-                        );
-                        let callee_uvp = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
-                        b.ins()
-                            .store(mem_trusted, oid32, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
-                        b.ins().store(
-                            mem_trusted,
-                            callee_uvp,
-                            vm_ptr,
-                            VM_JIT_CLOSURE_UV_PTR_OFFSET,
-                        );
-                        let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
-                        b.ins()
-                            .store(mem_trusted, next_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                        let sig_ref = jit_fn_sig_ref.unwrap();
-                        let dcall = b.ins().call_indirect(
-                            sig_ref,
-                            fn_ptr,
-                            &[vm_ptr, undef_this, buf_ptr, argc_c],
-                        );
-                        let dres = b.inst_results(dcall)[0];
-                        b.ins()
-                            .store(mem_trusted, cur_depth, vm_ptr, VM_JIT_DEPTH_OFFSET);
-                        b.ins()
-                            .store(mem_trusted, prev_cobj, vm_ptr, VM_JIT_CLOSURE_OBJ_OFFSET);
-                        b.ins().store(
-                            mem_trusted,
-                            prev_uvp,
-                            vm_ptr,
-                            VM_JIT_CLOSURE_UV_PTR_OFFSET,
-                        );
-                        emit_check_exc(&mut b, dres);
-                        on_vm_mutating_call(&mut b);
-                        b.ins().jump(done_blk, &[dres.into()]);
-
-                        b.switch_to_block(slow_call);
                         let site_c = b.ins().iconst(
                             types::I64,
                             (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
                         );
-                        let call = b.ins().call(
-                            h.call,
-                            &[vm_ptr, callee, undef_this, buf_ptr, argc_c, site_c],
+                        let done_blk = b.create_block();
+                        b.append_block_param(done_blk, types::I64);
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            callee,
+                            undef_this,
+                            false,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
                         );
-                        let sres = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, sres);
-                        on_vm_mutating_call(&mut b);
-                        b.ins().jump(done_blk, &[sres.into()]);
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
@@ -12757,6 +14076,7 @@ fn compile_boxed_body(
                         let done_blk = b.create_block();
                         b.append_block_param(done_blk, types::I64);
 
+                        let mut proto_self_heal_cell: Option<(u64, usize)> = None;
                         match &fused_plan.kind {
                             BoxedFusedCallKind::OwnBuiltin {
                                 expected_recv_bits,
@@ -12851,6 +14171,18 @@ fn compile_boxed_body(
                                         )
                                     };
 
+                                if targets.len() == 1 {
+                                    if let BoxedMethodTarget::DirectJit {
+                                        expected_fn_bits, ..
+                                    } = targets[0].1
+                                    {
+                                        let mut cell = Box::new([u32::MAX; 4]);
+                                        let ptr = cell.as_mut_ptr() as usize;
+                                        ic_cells.push(cell);
+                                        proto_self_heal_cell = Some((expected_fn_bits, ptr));
+                                    }
+                                }
+
                                 for (ti, (shape_id, target)) in targets.iter().enumerate() {
                                     let is_last = ti + 1 == targets.len();
                                     let m = b
@@ -12862,7 +14194,31 @@ fn compile_boxed_body(
                                     } else {
                                         b.create_block()
                                     };
-                                    b.ins().brif(m, hit, &[], next, &[]);
+                                    if ti == 0 {
+                                        if let Some((_, cell_ptr_u)) = proto_self_heal_cell {
+                                            let chk_cell = b.create_block();
+                                            b.ins().brif(m, hit, &[], chk_cell, &[]);
+                                            b.switch_to_block(chk_cell);
+                                            let cptr = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
+                                            let c0 = b.ins().load(types::I32, mem_trusted, cptr, 0);
+                                            let c1 = b.ins().load(types::I32, mem_trusted, cptr, 4);
+                                            let c2 = b.ins().load(types::I32, mem_trusted, cptr, 8);
+                                            let c3 =
+                                                b.ins().load(types::I32, mem_trusted, cptr, 12);
+                                            let mc0 = b.ins().icmp(IntCC::Equal, recv_shape, c0);
+                                            let mc1 = b.ins().icmp(IntCC::Equal, recv_shape, c1);
+                                            let mc2 = b.ins().icmp(IntCC::Equal, recv_shape, c2);
+                                            let mc3 = b.ins().icmp(IntCC::Equal, recv_shape, c3);
+                                            let m01 = b.ins().bor(mc0, mc1);
+                                            let m23 = b.ins().bor(mc2, mc3);
+                                            let m_any = b.ins().bor(m01, m23);
+                                            b.ins().brif(m_any, hit, &[], slow_call, &[]);
+                                        } else {
+                                            b.ins().brif(m, hit, &[], next, &[]);
+                                        }
+                                    } else {
+                                        b.ins().brif(m, hit, &[], next, &[]);
+                                    }
 
                                     b.switch_to_block(hit);
                                     match target {
@@ -12899,7 +14255,11 @@ fn compile_boxed_body(
                                                 done_blk,
                                             );
                                         }
-                                        BoxedMethodTarget::DirectJit(callee_chunk_idx) => {
+                                        BoxedMethodTarget::DirectJit {
+                                            callee_chunk_idx,
+                                            closure_ctx,
+                                            ..
+                                        } => {
                                             let jit_len =
                                                 b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
                                             let idx_c = b
@@ -12908,10 +14268,10 @@ fn compile_boxed_body(
                                             let in_b = b
                                                 .ins()
                                                 .icmp(IntCC::UnsignedLessThan, idx_c, jit_len);
-                                            let load_fn = b.create_block();
-                                            b.ins().brif(in_b, load_fn, &[], slow_call, &[]);
+                                            let chk_exec = b.create_block();
+                                            b.ins().brif(in_b, chk_exec, &[], slow_call, &[]);
 
-                                            b.switch_to_block(load_fn);
+                                            b.switch_to_block(chk_exec);
                                             let jit_ptr =
                                                 b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
                                             let fn_ptr = b.ins().load(
@@ -12922,20 +14282,29 @@ fn compile_boxed_body(
                                             );
                                             let has_fn =
                                                 b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
-                                            let do_call = b.create_block();
-                                            b.ins().brif(has_fn, do_call, &[], slow_call, &[]);
-
-                                            b.switch_to_block(do_call);
                                             let cur_depth = b.ins().load(
                                                 ptr_ty,
                                                 mem_trusted,
                                                 vm_ptr,
                                                 VM_JIT_DEPTH_OFFSET,
                                             );
+                                            let eff_depth = if let Some(rem_d) = fast_self_rem_depth
+                                            {
+                                                let rem_p = b.ins().uextend(ptr_ty, rem_d);
+                                                let max_p = b
+                                                    .ins()
+                                                    .iconst(ptr_ty, self_max_depth as i64);
+                                                let d = b.ins().isub(max_p, rem_p);
+                                                b.ins().umax(cur_depth, d)
+                                            } else {
+                                                cur_depth
+                                            };
                                             let callee_max = max_jit_depth_for_boxed_chunk(
                                                 &vm.program.chunks[*callee_chunk_idx],
                                             );
-                                            let eff_max = self_max_depth.min(callee_max);
+                                            let eff_max = self_max_depth
+                                                .min(callee_max)
+                                                .min(MAX_GENERIC_JIT_CALL_DEPTH);
                                             let max_d_const =
                                                 b.ins().iconst(ptr_ty, eff_max as i64);
                                             let vm_max_d = b.ins().load(
@@ -12947,22 +14316,35 @@ fn compile_boxed_body(
                                             let max_d = b.ins().umin(max_d_const, vm_max_d);
                                             let depth_ok = b.ins().icmp(
                                                 IntCC::UnsignedLessThan,
-                                                cur_depth,
+                                                eff_depth,
                                                 max_d,
                                             );
+                                            let can_call = b.ins().band(has_fn, depth_ok);
                                             let call_ok_blk = b.create_block();
-                                            let ovf_blk = b.create_block();
+                                            let depth_fail_blk = b.create_block();
+                                            b.set_cold_block(depth_fail_blk);
                                             b.ins().brif(
-                                                depth_ok,
+                                                can_call,
                                                 call_ok_blk,
                                                 &[],
-                                                ovf_blk,
+                                                depth_fail_blk,
                                                 &[],
                                             );
 
-                                            b.switch_to_block(ovf_blk);
-                                            b.ins().call(h.throw_stack_overflow, &[vm_ptr]);
-                                            b.ins().jump(exc_block, &[]);
+                                            b.switch_to_block(depth_fail_blk);
+                                            let hit_vm_max = b.ins().icmp(
+                                                IntCC::UnsignedGreaterThanOrEqual,
+                                                eff_depth,
+                                                vm_max_d,
+                                            );
+                                            let need_ovf = b.ins().band(has_fn, hit_vm_max);
+                                            b.ins().brif(
+                                                need_ovf,
+                                                stack_ovf_block,
+                                                &[],
+                                                slow_call,
+                                                &[],
+                                            );
 
                                             b.switch_to_block(call_ok_blk);
                                             let m_proceed_blk = b.create_block();
@@ -12977,7 +14359,52 @@ fn compile_boxed_body(
                                                 m_proceed_blk,
                                             );
                                             b.switch_to_block(m_proceed_blk);
-                                            let next_depth = b.ins().iadd_imm_s(cur_depth, 1);
+                                            let saved_uv_ctx =
+                                                if let Some((fn_oid, cid)) = *closure_ctx {
+                                                    let prev_cobj = b.ins().load(
+                                                        types::I32,
+                                                        mem_trusted,
+                                                        vm_ptr,
+                                                        VM_JIT_CLOSURE_OBJ_OFFSET,
+                                                    );
+                                                    let prev_uvp = b.ins().load(
+                                                        ptr_ty,
+                                                        mem_trusted,
+                                                        vm_ptr,
+                                                        VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                                    );
+                                                    let chdrs_ptr = b.ins().load(
+                                                        ptr_ty,
+                                                        mem_trusted,
+                                                        vm_ptr,
+                                                        VM_CLOSURE_HEADERS_PTR_OFFSET,
+                                                    );
+                                                    let hdr_off = b
+                                                        .ins()
+                                                        .iconst(ptr_ty, ((cid as u64) * 16) as i64);
+                                                    let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+                                                    let callee_uvp = b
+                                                        .ins()
+                                                        .load(ptr_ty, mem_trusted, hdr_addr, 8);
+                                                    let fn_oid_c =
+                                                        b.ins().iconst(types::I32, fn_oid as i64);
+                                                    b.ins().store(
+                                                        mem_trusted,
+                                                        fn_oid_c,
+                                                        vm_ptr,
+                                                        VM_JIT_CLOSURE_OBJ_OFFSET,
+                                                    );
+                                                    b.ins().store(
+                                                        mem_trusted,
+                                                        callee_uvp,
+                                                        vm_ptr,
+                                                        VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                                    );
+                                                    Some((prev_cobj, prev_uvp))
+                                                } else {
+                                                    None
+                                                };
+                                            let next_depth = b.ins().iadd_imm_s(eff_depth, 1);
                                             b.ins().store(
                                                 mem_trusted,
                                                 next_depth,
@@ -13008,6 +14435,20 @@ fn compile_boxed_body(
                                                 vm_ptr,
                                                 VM_JIT_DEPTH_OFFSET,
                                             );
+                                            if let Some((prev_cobj, prev_uvp)) = saved_uv_ctx {
+                                                b.ins().store(
+                                                    mem_trusted,
+                                                    prev_cobj,
+                                                    vm_ptr,
+                                                    VM_JIT_CLOSURE_OBJ_OFFSET,
+                                                );
+                                                b.ins().store(
+                                                    mem_trusted,
+                                                    prev_uvp,
+                                                    vm_ptr,
+                                                    VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                                );
+                                            }
                                             emit_check_exc(&mut b, dres);
                                             on_vm_mutating_call(&mut b);
                                             b.ins().jump(done_blk, &[dres.into()]);
@@ -13069,9 +14510,21 @@ fn compile_boxed_body(
                         b.switch_to_block(slow_call);
                         let ic_c = b.ins().iconst(types::I32, fused_plan.ic_idx as i64);
                         let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
-                        let gp = b.ins().call(h.get_prop, &[vm_ptr, recv, ic_c, site_c]);
+                        let gp = if let Some((exp_fn_bits, cell_ptr_u)) = proto_self_heal_cell {
+                            let exp_fn_c = b.ins().iconst(types::I64, exp_fn_bits as i64);
+                            let exp_ep_c =
+                                b.ins().iconst(types::I64, expected_proto_epoch as i64);
+                            let cptr_c = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
+                            b.ins().call(
+                                h.get_prop_fill_proto_cell,
+                                &[vm_ptr, recv, ic_c, site_c, exp_fn_c, exp_ep_c, cptr_c],
+                            )
+                        } else {
+                            b.ins().call(h.get_prop, &[vm_ptr, recv, ic_c, site_c])
+                        };
                         let fn_val = b.inst_results(gp)[0];
                         emit_check_exc(&mut b, fn_val);
+                        on_vm_mutating_call(&mut b);
                         let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
                         for (ai, &av) in arg_vals.iter().enumerate() {
                             let v = if ai == 0 {
@@ -13090,13 +14543,18 @@ fn compile_boxed_body(
                             b.ins().store(mem_trusted, v, buf_ptr, (ai * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
-                        let call = b
-                            .ins()
-                            .call(h.call, &[vm_ptr, fn_val, recv, buf_ptr, argc_c, site_c]);
-                        let sres = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, sres);
-                        on_vm_mutating_call(&mut b);
-                        b.ins().jump(done_blk, &[sres.into()]);
+                        // Even when a fused Proto site misses shape/epoch/fn_ptr, keep JS closure
+                        // calls native JIT-to-JIT instead of paying a Rust `jit_call_at` round-trip!
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            fn_val,
+                            recv,
+                            true,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
+                        );
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
@@ -13194,8 +14652,15 @@ fn compile_boxed_body(
                             } => {
                                 let exp_c = b.ins().iconst(types::I64, *expected_bits as i64);
                                 let matched = b.ins().icmp(IntCC::Equal, callee, exp_c);
+                                let callee_ch = &vm.program.chunks[*callee_chunk_idx];
+                                let ok_cond = if callee_ch.is_strict || callee_ch.is_arrow {
+                                    matched
+                                } else {
+                                    let recv_obj = emit_is_tag(&mut b, recv, TAG_OBJ);
+                                    b.ins().band(matched, recv_obj)
+                                };
                                 let chk_jit = b.create_block();
-                                b.ins().brif(matched, chk_jit, &[], slow_call, &[]);
+                                b.ins().brif(ok_cond, chk_jit, &[], slow_call, &[]);
 
                                 b.switch_to_block(chk_jit);
                                 let jit_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
@@ -13299,33 +14764,302 @@ fn compile_boxed_body(
                             types::I64,
                             (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
                         );
-                        let call = b
-                            .ins()
-                            .call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c, site_c]);
-                        let sres = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, sres);
-                        on_vm_mutating_call(&mut b);
-                        b.ins().jump(done_blk, &[sres.into()]);
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            callee,
+                            recv,
+                            true,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
+                        );
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     } else {
+                        // v0.6: Polymorphic `call_feedback` specialization + compact generic direct
+                        // native JIT-to-JIT dispatch for ANY compiled JS closure (strict, arrow, or
+                        // sloppy-with-object-`this`, WITH or WITHOUT upvalues!).
                         let callee = b.use_var(reg_vars[ins.a as usize]);
-                        let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                        let mut arg_vals = Vec::with_capacity(argc);
                         for i in 0..argc {
-                            let av = b.use_var(reg_vars[arg_base + i]);
-                            b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
+                            arg_vals.push(b.use_var(reg_vars[arg_base + i]));
+                        }
+                        let done_blk = b.create_block();
+                        b.append_block_param(done_blk, types::I64);
+
+                        if let Some(poly_targets) = poly_feedback_calls.get(&pc) {
+                            let generic_blk = b.create_block();
+                            let objs_ptr = b.use_var(objs_ptr_var);
+                            let ov_hdrs_ptr = ov_hdrs_ptr_var.map_or(zero_ptr, |v| b.use_var(v));
+                            let cur_ep = b.ins().load(types::I64, mem_trusted, vm_ptr, 56);
+                            let exp_ep = b.ins().iconst(types::I64, expected_proto_epoch as i64);
+                            let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, exp_ep);
+                            let after_ep = b.create_block();
+                            b.ins().brif(ep_ok, after_ep, &[], generic_blk, &[]);
+                            b.switch_to_block(after_ep);
+
+                            let (recv_addr, recv_shape) = pic::emit_unbox_obj_addr_and_shape(
+                                &mut b,
+                                ptr_ty,
+                                mem_trusted,
+                                recv,
+                                objs_ptr,
+                                generic_blk,
+                            );
+
+                            for (ti, target) in poly_targets.iter().enumerate() {
+                                let is_last = ti + 1 == poly_targets.len();
+                                let next_blk = if is_last {
+                                    generic_blk
+                                } else {
+                                    b.create_block()
+                                };
+                                let (t_shape, t_fn_bits) = match target {
+                                    PolyFeedbackCallTarget::Inlined {
+                                        recv_shape,
+                                        expected_fn_bits,
+                                        ..
+                                    }
+                                    | PolyFeedbackCallTarget::DirectJit {
+                                        recv_shape,
+                                        expected_fn_bits,
+                                        ..
+                                    } => (*recv_shape, *expected_fn_bits),
+                                };
+                                let sm = b.ins().icmp_imm_s(IntCC::Equal, recv_shape, t_shape as i64);
+                                let exp_fn = b.ins().iconst(types::I64, t_fn_bits as i64);
+                                let fm = b.ins().icmp(IntCC::Equal, callee, exp_fn);
+                                let both_m = b.ins().band(sm, fm);
+                                let hit_blk = b.create_block();
+                                b.ins().brif(both_m, hit_blk, &[], next_blk, &[]);
+
+                                b.switch_to_block(hit_blk);
+                                match target {
+                                    PolyFeedbackCallTarget::Inlined {
+                                        needs_recv_shape_guard,
+                                        plan,
+                                        ..
+                                    } => {
+                                        let r_addr = if *needs_recv_shape_guard {
+                                            recv_addr
+                                        } else {
+                                            zero_ptr
+                                        };
+                                        let res = inline_method::emit_inlined_boxed_method(
+                                            &mut b,
+                                            vm,
+                                            ptr_ty,
+                                            mem_trusted,
+                                            mem_plain,
+                                            vm_ptr,
+                                            objs_ptr,
+                                            ov_hdrs_ptr,
+                                            generic_blk,
+                                            recv,
+                                            r_addr,
+                                            &arg_vals,
+                                            plan,
+                                        );
+                                        b.ins().jump(done_blk, &[res.into()]);
+                                    }
+                                    PolyFeedbackCallTarget::DirectJit {
+                                        callee_chunk_idx,
+                                        closure_ctx,
+                                        ..
+                                    } => {
+                                        let jit_len =
+                                            b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
+                                        let idx_c =
+                                            b.ins().iconst(ptr_ty, *callee_chunk_idx as i64);
+                                        let in_b =
+                                            b.ins().icmp(IntCC::UnsignedLessThan, idx_c, jit_len);
+                                        let chk_exec = b.create_block();
+                                        b.ins().brif(in_b, chk_exec, &[], generic_blk, &[]);
+
+                                        b.switch_to_block(chk_exec);
+                                        let jit_ptr =
+                                            b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
+                                        let fn_ptr = b.ins().load(
+                                            ptr_ty,
+                                            mem_trusted,
+                                            jit_ptr,
+                                            (*callee_chunk_idx as i32) * 8,
+                                        );
+                                        let has_fn =
+                                            b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+                                        let cur_depth = b.ins().load(
+                                            ptr_ty,
+                                            mem_trusted,
+                                            vm_ptr,
+                                            VM_JIT_DEPTH_OFFSET,
+                                        );
+                                        let eff_depth = if let Some(rem_d) = fast_self_rem_depth {
+                                            let rem_p = b.ins().uextend(ptr_ty, rem_d);
+                                            let max_p =
+                                                b.ins().iconst(ptr_ty, self_max_depth as i64);
+                                            let d = b.ins().isub(max_p, rem_p);
+                                            b.ins().umax(cur_depth, d)
+                                        } else {
+                                            cur_depth
+                                        };
+                                        let max_d_const = b
+                                            .ins()
+                                            .iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
+                                        let vm_max_d = b.ins().load(
+                                            ptr_ty,
+                                            mem_trusted,
+                                            vm_ptr,
+                                            VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                                        );
+                                        let max_d = b.ins().umin(max_d_const, vm_max_d);
+                                        let depth_ok = b.ins().icmp(
+                                            IntCC::UnsignedLessThan,
+                                            eff_depth,
+                                            max_d,
+                                        );
+                                        let can_call = b.ins().band(has_fn, depth_ok);
+                                        let do_call = b.create_block();
+                                        b.ins().brif(can_call, do_call, &[], generic_blk, &[]);
+
+                                        b.switch_to_block(do_call);
+                                        let go_blk = b.create_block();
+                                        let iwp = load_int_word_ptr(&mut b);
+                                        pic::emit_interrupt_poll_to_block(
+                                            &mut b,
+                                            vm_ptr,
+                                            iwp,
+                                            h.check_interrupt,
+                                            1,
+                                            exc_block,
+                                            go_blk,
+                                        );
+                                        b.switch_to_block(go_blk);
+                                        let saved_uv = if let Some((fn_oid, cid)) = *closure_ctx {
+                                            let prev_cobj = b.ins().load(
+                                                types::I32,
+                                                mem_trusted,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_OBJ_OFFSET,
+                                            );
+                                            let prev_uvp = b.ins().load(
+                                                ptr_ty,
+                                                mem_trusted,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                            );
+                                            let chdrs_ptr = b.ins().load(
+                                                ptr_ty,
+                                                mem_trusted,
+                                                vm_ptr,
+                                                VM_CLOSURE_HEADERS_PTR_OFFSET,
+                                            );
+                                            let hdr_off = b
+                                                .ins()
+                                                .iconst(ptr_ty, ((cid as u64) * 16) as i64);
+                                            let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+                                            let callee_uvp =
+                                                b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+                                            let fn_oid_c =
+                                                b.ins().iconst(types::I32, fn_oid as i64);
+                                            b.ins().store(
+                                                mem_trusted,
+                                                fn_oid_c,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_OBJ_OFFSET,
+                                            );
+                                            b.ins().store(
+                                                mem_trusted,
+                                                callee_uvp,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                            );
+                                            Some((prev_cobj, prev_uvp))
+                                        } else {
+                                            None
+                                        };
+                                        let next_depth = b.ins().iadd_imm_s(eff_depth, 1);
+                                        b.ins().store(
+                                            mem_trusted,
+                                            next_depth,
+                                            vm_ptr,
+                                            VM_JIT_DEPTH_OFFSET,
+                                        );
+                                        let buf_ptr =
+                                            b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                                        for (ai, &av) in arg_vals.iter().enumerate() {
+                                            b.ins().store(
+                                                mem_trusted,
+                                                av,
+                                                buf_ptr,
+                                                (ai * 8) as i32,
+                                            );
+                                        }
+                                        let argc_c = b.ins().iconst(types::I32, argc as i64);
+                                        let sig_ref = jit_fn_sig_ref.unwrap();
+                                        let dcall = b.ins().call_indirect(
+                                            sig_ref,
+                                            fn_ptr,
+                                            &[vm_ptr, recv, buf_ptr, argc_c],
+                                        );
+                                        let dres = b.inst_results(dcall)[0];
+                                        b.ins().store(
+                                            mem_trusted,
+                                            cur_depth,
+                                            vm_ptr,
+                                            VM_JIT_DEPTH_OFFSET,
+                                        );
+                                        if let Some((prev_cobj, prev_uvp)) = saved_uv {
+                                            b.ins().store(
+                                                mem_trusted,
+                                                prev_cobj,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_OBJ_OFFSET,
+                                            );
+                                            b.ins().store(
+                                                mem_trusted,
+                                                prev_uvp,
+                                                vm_ptr,
+                                                VM_JIT_CLOSURE_UV_PTR_OFFSET,
+                                            );
+                                        }
+                                        emit_check_exc(&mut b, dres);
+                                        on_vm_mutating_call(&mut b);
+                                        b.ins().jump(done_blk, &[dres.into()]);
+                                    }
+                                }
+                                if !is_last {
+                                    b.switch_to_block(next_blk);
+                                }
+                            }
+                            b.switch_to_block(generic_blk);
+                        }
+
+                        let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                        for (ai, &av) in arg_vals.iter().enumerate() {
+                            b.ins().store(mem_trusted, av, buf_ptr, (ai * 8) as i32);
                         }
                         let argc_c = b.ins().iconst(types::I32, argc as i64);
-                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
-                        let call = b
-                            .ins()
-                            .call(h.call, &[vm_ptr, callee, recv, buf_ptr, argc_c, site_c]);
-                        let res = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, res);
-                        on_vm_mutating_call(&mut b);
+                        let site_c = b.ins().iconst(
+                            types::I64,
+                            (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                        );
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            callee,
+                            recv,
+                            true,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
+                        );
+
+                        b.switch_to_block(done_blk);
+                        let res = b.block_params(done_blk)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     }
@@ -13408,6 +15142,238 @@ fn compile_boxed_body(
                     let u = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
                     b.ins().return_(&[u]);
                     terminated = true;
+                }
+                Op::Throw => {
+                    let err_v = b.use_var(reg_vars[ins.a as usize]);
+                    b.ins().call(h.throw, &[vm_ptr, err_v]);
+                    b.ins().jump(exc_block, &[]);
+                    terminated = true;
+                }
+                Op::PushHandler => {
+                    if let (Some(hsp_var), Some(hslot)) = (handler_sp_var, handler_stack_slot) {
+                        let hid = push_handler_id_by_pc[&pc];
+                        let sp = b.use_var(hsp_var);
+                        let can_push = b.ins().icmp_imm_s(
+                            IntCC::SignedLessThan,
+                            sp,
+                            MAX_JIT_TRY_HANDLERS as i64,
+                        );
+                        let do_push = b.create_block();
+                        let after_push = b.create_block();
+                        b.ins().brif(can_push, do_push, &[], after_push, &[]);
+                        b.switch_to_block(do_push);
+                        let hbase = b.ins().stack_addr(ptr_ty, hslot, 0);
+                        let sp_p = b.ins().uextend(ptr_ty, sp);
+                        let sp_off = b.ins().ishl_imm_u(sp_p, 2);
+                        let haddr = b.ins().iadd(hbase, sp_off);
+                        let hid_c = b.ins().iconst(types::I32, hid as i64);
+                        b.ins().store(mem_trusted, hid_c, haddr, 0);
+                        let next_sp = b.ins().iadd_imm_s(sp, 1);
+                        b.def_var(hsp_var, next_sp);
+                        b.ins().jump(after_push, &[]);
+                        b.switch_to_block(after_push);
+                    }
+                }
+                Op::PopHandler => {
+                    if let Some(hsp_var) = handler_sp_var {
+                        let sp = b.use_var(hsp_var);
+                        let gt0 = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, sp, 0);
+                        let sp_m1 = b.ins().iadd_imm_s(sp, -1);
+                        let new_sp = b.ins().select(gt0, sp_m1, zero_i32);
+                        b.def_var(hsp_var, new_sp);
+                    }
+                }
+                Op::TypeofGlobal => {
+                    let atom_c = b.ins().iconst(types::I32, ins.get_u32() as i64);
+                    let call = b.ins().call(h.typeof_global, &[vm_ptr, atom_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Pow => {
+                    let av = b.use_var(reg_vars[ins.a as usize]);
+                    let bv = b.use_var(reg_vars[ins.b as usize]);
+                    let call = b.ins().call(h.pow, &[vm_ptr, av, bv]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::In => {
+                    let kv = b.use_var(reg_vars[ins.a as usize]);
+                    let ov = b.use_var(reg_vars[ins.b as usize]);
+                    let call = b.ins().call(h.op_in, &[vm_ptr, kv, ov]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::Instanceof => {
+                    let lv = b.use_var(reg_vars[ins.a as usize]);
+                    let rv = b.use_var(reg_vars[ins.b as usize]);
+                    let call = b.ins().call(h.instanceof, &[vm_ptr, lv, rv]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::ArrayPush => {
+                    let arr_v = b.use_var(reg_vars[ins.dst as usize]);
+                    let val_v = b.use_var(reg_vars[ins.a as usize]);
+                    let _ = b.ins().call(h.array_push, &[vm_ptr, arr_v, val_v]);
+                    on_vm_mutating_call(&mut b);
+                }
+                Op::ArraySpread => {
+                    let arr_v = b.use_var(reg_vars[ins.dst as usize]);
+                    let src_v = b.use_var(reg_vars[ins.a as usize]);
+                    let call = b.ins().call(h.array_spread, &[vm_ptr, arr_v, src_v]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                }
+                Op::ObjectSpread => {
+                    let dst_v = b.use_var(reg_vars[ins.dst as usize]);
+                    let src_v = b.use_var(reg_vars[ins.a as usize]);
+                    let call = b.ins().call(h.object_spread, &[vm_ptr, dst_v, src_v]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                }
+                Op::DeleteProp => {
+                    let obj_v = b.use_var(reg_vars[ins.a as usize]);
+                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                    let ic_c = b.ins().iconst(types::I32, ins.b as i64);
+                    let call = b.ins().call(h.delete_prop, &[vm_ptr, obj_v, ch_c, ic_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::DeleteElem => {
+                    let obj_v = b.use_var(reg_vars[ins.a as usize]);
+                    let key_v = b.use_var(reg_vars[ins.b as usize]);
+                    let strict_c = b.ins().iconst(types::I32, i64::from(chunk.is_strict));
+                    let call = b
+                        .ins()
+                        .call(h.delete_elem, &[vm_ptr, obj_v, key_v, strict_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::CallSpread => {
+                    let callee = b.use_var(reg_vars[ins.a as usize]);
+                    let is_method = ins.flags != 0;
+                    let recv = if is_method {
+                        b.use_var(reg_vars[ins.dst as usize])
+                    } else {
+                        undef_c
+                    };
+                    let args_v = b.use_var(reg_vars[ins.b as usize]);
+                    let is_method_c = b.ins().iconst(types::I32, i64::from(is_method));
+                    let site_c = b.ins().iconst(
+                        types::I64,
+                        (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                    );
+                    let call = b.ins().call(
+                        h.call_spread,
+                        &[vm_ptr, callee, recv, args_v, is_method_c, site_c],
+                    );
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::ConstructSpread => {
+                    let callee = b.use_var(reg_vars[ins.a as usize]);
+                    let args_v = b.use_var(reg_vars[ins.b as usize]);
+                    let fl_c = b.ins().iconst(types::I32, ins.flags as i64);
+                    let call = b
+                        .ins()
+                        .call(h.construct_spread, &[vm_ptr, callee, args_v, fl_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::ForInKeys => {
+                    let obj_v = b.use_var(reg_vars[ins.a as usize]);
+                    let call = b.ins().call(h.for_in_keys, &[vm_ptr, obj_v]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::RequireObjectCoercible => {
+                    let val_v = b.use_var(reg_vars[ins.a as usize]);
+                    let null_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                    let is_null = b.ins().icmp(IntCC::Equal, val_v, null_c);
+                    let is_undef = b.ins().icmp(IntCC::Equal, val_v, undef_c);
+                    let is_nullish = b.ins().bor(is_null, is_undef);
+                    let throw_blk = b.create_block();
+                    b.set_cold_block(throw_blk);
+                    let ok_blk = b.create_block();
+                    b.ins().brif(is_nullish, throw_blk, &[], ok_blk, &[]);
+                    b.switch_to_block(throw_blk);
+                    let _ = b
+                        .ins()
+                        .call(h.require_object_coercible, &[vm_ptr, val_v]);
+                    b.ins().jump(exc_block, &[]);
+                    b.switch_to_block(ok_blk);
+                }
+                Op::CreateClass => {
+                    let ctor_v = b.use_var(reg_vars[ins.a as usize]);
+                    let has_super = ins.b != 0xFFFF;
+                    let super_v = if has_super {
+                        b.use_var(reg_vars[ins.b as usize])
+                    } else {
+                        undef_c
+                    };
+                    let has_super_c = b.ins().iconst(types::I32, i64::from(has_super));
+                    let call = b
+                        .ins()
+                        .call(h.create_class, &[vm_ptr, ctor_v, super_v, has_super_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                    b.def_var(reg_vars[ins.dst as usize], res);
+                    invalidate_reg(&mut b, ins.dst);
+                }
+                Op::DefineMethod => {
+                    let target_v = b.use_var(reg_vars[ins.dst as usize]);
+                    let fn_v = b.use_var(reg_vars[ins.a as usize]);
+                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                    let ic_c = b.ins().iconst(types::I32, ins.b as i64);
+                    let fl_c = b.ins().iconst(types::I32, ins.flags as i64);
+                    let call = b
+                        .ins()
+                        .call(h.define_method, &[vm_ptr, target_v, fn_v, ch_c, ic_c, fl_c]);
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
+                }
+                Op::DefineComputedProp => {
+                    let obj_v = b.use_var(reg_vars[ins.dst as usize]);
+                    let key_v = b.use_var(reg_vars[ins.a as usize]);
+                    let val_v = b.use_var(reg_vars[ins.b as usize]);
+                    let fl_c = b.ins().iconst(types::I32, ins.flags as i64);
+                    let call = b.ins().call(
+                        h.define_computed_prop,
+                        &[vm_ptr, obj_v, key_v, val_v, fl_c],
+                    );
+                    let res = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, res);
+                    on_vm_mutating_call(&mut b);
                 }
                 _ => return None,
             }
@@ -13720,6 +15686,10 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         | Op::Typeof
         | Op::GetLength
         | Op::GetProp
+        | Op::DeleteProp
+        | Op::ForInKeys
+        | Op::RequireObjectCoercible
+        | Op::Throw
         | Op::Return
         | Op::SetUpvalue
         | Op::IterInit
@@ -13731,6 +15701,7 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         | Op::Mul
         | Op::Div
         | Op::Mod
+        | Op::Pow
         | Op::BitAnd
         | Op::BitOr
         | Op::BitXor
@@ -13745,7 +15716,11 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         | Op::Lte
         | Op::Gt
         | Op::Gte
+        | Op::In
+        | Op::Instanceof
         | Op::GetElem
+        | Op::DeleteElem
+        | Op::ConstructSpread
         | Op::IterClose => {
             out.push(ins.a);
             if ins.b != ins.a {
@@ -13754,6 +15729,10 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         }
         Op::SetProp
         | Op::DefineProp
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::DefineMethod
         | Op::LtJumpFalse
         | Op::LteJumpFalse
         | Op::GtJumpFalse
@@ -13765,12 +15744,27 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
                 out.push(ins.a);
             }
         }
-        Op::SetElem => {
+        Op::SetElem | Op::DefineComputedProp => {
             out.push(ins.dst);
             if ins.a != ins.dst {
                 out.push(ins.a);
             }
             if ins.b != ins.dst && ins.b != ins.a {
+                out.push(ins.b);
+            }
+        }
+        Op::CallSpread => {
+            out.push(ins.a);
+            if ins.b != ins.a {
+                out.push(ins.b);
+            }
+            if ins.flags != 0 && ins.dst != ins.a && ins.dst != ins.b {
+                out.push(ins.dst);
+            }
+        }
+        Op::CreateClass => {
+            out.push(ins.a);
+            if ins.b != 0xFFFF && ins.b != ins.a {
                 out.push(ins.b);
             }
         }
@@ -13822,10 +15816,13 @@ fn collect_instr_read_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         | Op::LoadConst
         | Op::LoadThis
         | Op::GetGlobal
+        | Op::TypeofGlobal
         | Op::GetUpvalue
         | Op::NewObject
         | Op::CreateClosure
         | Op::CloseUpvalues
+        | Op::PushHandler
+        | Op::PopHandler
         | Op::Jump
         | Op::ReturnUndefined => {}
         _ => {}
@@ -13848,7 +15845,17 @@ fn collect_instr_written_regs(ins: kodra_bytecode::Instr, out: &mut Vec<u16>) {
         | Op::DefineGlobal
         | Op::SetProp
         | Op::DefineProp
+        | Op::DefineMethod
+        | Op::DefineComputedProp
         | Op::SetElem
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::RequireObjectCoercible
+        | Op::PushHandler
+        | Op::PopHandler
+        | Op::Throw
+        | Op::EndFinally
         | Op::Jump
         | Op::JumpIfFalse
         | Op::JumpIfTrue
@@ -13912,7 +15919,7 @@ fn compute_live_in_regs(chunk: &Chunk) -> Vec<Vec<u64>> {
             let mut succs = [usize::MAX; 2];
             let mut nsucc = 0usize;
             match ins.op {
-                Op::Return | Op::ReturnUndefined => {}
+                Op::Return | Op::ReturnUndefined | Op::Throw => {}
                 Op::Jump => {
                     let t = ins.get_u32() as usize;
                     if t < n {
@@ -14875,10 +16882,22 @@ impl CraneliftJit {
         chunk: &Chunk,
         force_opt: bool,
     ) -> (bool /*use_opt*/, bool /*use_single_pass*/) {
-        let has_heavy_runtime_ops = chunk
-            .code
-            .iter()
-            .any(|ins| matches!(ins.op, Op::IterInit | Op::IterNext | Op::ConcatStr));
+        let has_heavy_runtime_ops = chunk.code.iter().any(|ins| {
+            matches!(
+                ins.op,
+                Op::IterInit
+                    | Op::IterNext
+                    | Op::ConcatStr
+                    | Op::CreateClass
+                    | Op::DefineMethod
+                    | Op::ForInKeys
+                    | Op::PushHandler
+                    | Op::ObjectSpread
+                    | Op::ArraySpread
+                    | Op::CallSpread
+                    | Op::ConstructSpread
+            )
+        });
         let has_ta_or_dv_global = chunk.code.iter().any(|ins| {
             ins.op == Op::GetGlobal
                 && matches!(
@@ -14922,16 +16941,35 @@ impl CraneliftJit {
             | Op::StrictNeqJumpFalse => (ins.b as usize) <= pc,
             _ => false,
         });
-        let has_calls = chunk.code.iter().any(|ins| {
-            matches!(
-                ins.op,
-                Op::CreateClosure | Op::Call | Op::CallThis | Op::Construct
-            )
-        });
+        let call_count = chunk
+            .code
+            .iter()
+            .filter(|ins| {
+                matches!(
+                    ins.op,
+                    Op::CreateClosure
+                        | Op::Call
+                        | Op::CallThis
+                        | Op::CallSpread
+                        | Op::Construct
+                        | Op::ConstructSpread
+                )
+            })
+            .count();
+        let has_calls = call_count > 0;
         let use_opt = force_opt
-            || (has_backedge && chunk.code.len() <= 64 && !has_heavy_runtime_ops)
-            || (!has_backedge && chunk.code.len() <= 28 && !has_heavy_runtime_ops)
-            || (chunk.prop_ics.is_empty() && chunk.code.len() <= 64 && !has_heavy_runtime_ops)
+            || (has_backedge
+                && chunk.code.len() <= 64
+                && call_count <= 2
+                && !has_heavy_runtime_ops)
+            || (!has_backedge
+                && chunk.code.len() <= 28
+                && call_count <= 2
+                && !has_heavy_runtime_ops)
+            || (chunk.prop_ics.is_empty()
+                && chunk.code.len() <= 64
+                && call_count <= 2
+                && !has_heavy_runtime_ops)
             || ((has_ta_or_dv_global || has_fast_collection_ic)
                 && (has_backedge || chunk.code.len() <= 48)
                 && chunk.code.len() <= 256);
@@ -14961,8 +16999,12 @@ impl CraneliftJit {
         if !leaders.contains(&osr_pc) {
             return None;
         }
-        // Reject OSR when locals are captured by nested closures (prevents open-upvalue desync).
+        // Reject OSR when locals are captured by nested closures (prevents open-upvalue desync)
+        // or when `try/catch` handlers exist (interpreter `vm.handlers` wouldn't populate JIT stack).
         for ins in &chunk.code {
+            if ins.op == Op::PushHandler {
+                return None;
+            }
             if ins.op == Op::CreateClosure {
                 let target = ins.get_u32() as usize;
                 if vm.program.chunks[target].upvalues.iter().any(|u| u.is_local) {
@@ -15254,7 +17296,7 @@ impl CraneliftJit {
         let mut cmp2_id_opt: Option<FuncId> = None;
         if let (Some(sg), true) = (
             self_global,
-            has_call && param_count <= 4 && ta_kernel_id.is_none(),
+            has_call && !chunk.has_rest_param && param_count <= 4 && ta_kernel_id.is_none(),
         ) {
             let mut fast_sig = module.make_signature();
             fast_sig.params.push(AbiParam::new(ptr_ty));
@@ -15303,7 +17345,11 @@ impl CraneliftJit {
                 self_max_depth,
                 chunk_uses_load_this,
             )?;
-            if !chunk_uses_load_this && i32_kernel_info.is_none() && param_count <= 2 {
+            if !chunk_uses_load_this
+                && !chunk.has_rest_param
+                && i32_kernel_info.is_none()
+                && param_count <= 2
+            {
                 let n_reg = if param_count == 2 { 2 } else { 1 };
                 let mut rsig = module.make_signature();
                 rsig.params.push(AbiParam::new(ptr_ty));
@@ -15332,6 +17378,7 @@ impl CraneliftJit {
                 }
             }
         } else if !chunk_uses_load_this
+            && !chunk.has_rest_param
             && i32_kernel_info.is_none()
             && ta_kernel_id.is_none()
             && param_count <= 2
