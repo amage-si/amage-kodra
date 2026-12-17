@@ -518,8 +518,14 @@ pub fn scan_callee_guarded_calls(
                     }
                 }
             }
-            // Direct JIT-to-JIT dispatch for sibling chunks (self-recursion already handled via `self_bits_opt`)
-            if callee_chunk_idx != chunk_idx {
+            // Direct JIT-to-JIT dispatch for sibling chunks (self-recursion already handled via `self_bits_opt`).
+            // For plain `Op::Call`, require strict/arrow or no `LoadThis` so sloppy `this` coercion stays exact.
+            let callee_ch = &vm.program.chunks[callee_chunk_idx];
+            let call_this_ok = is_call_this
+                || callee_ch.is_strict
+                || callee_ch.is_arrow
+                || !callee_ch.code.iter().any(|ci| ci.op == Op::LoadThis);
+            if callee_chunk_idx != chunk_idx && call_this_ok {
                 out.insert(
                     pc,
                     CalleeGuardedTarget::DirectJitClosure {

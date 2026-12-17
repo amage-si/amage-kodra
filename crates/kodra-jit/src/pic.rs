@@ -149,6 +149,17 @@ pub struct ResolvedMethodTarget {
     pub callee_chunk_idx: usize,
 }
 
+/// Resolved compile-time JS closure metadata (including module closures with upvalues and rest params)
+/// for direct native JIT-to-JIT dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedDirectClosure {
+    pub callee_chunk_idx: usize,
+    pub fn_oid: u32,
+    pub cid: u32,
+    pub has_upvalues: bool,
+    pub can_inline_method: bool,
+}
+
 /// Fast 2-instruction NaN-box tag check (`(v >> 48) == (tag >> 48)`), avoiding 64-bit `movabs`.
 #[inline]
 pub fn emit_is_tag(b: &mut FunctionBuilder, v: ClVal, tag: u64) -> ClVal {
@@ -314,6 +325,7 @@ pub fn extract_upvalue_free_closure_chunk(vm: &Vm, val: Value) -> Option<usize> 
     if ch.has_rest_param
         || ch.is_async
         || ch.is_generator
+        || ch.is_class_ctor
         || ch.uses_arguments
         || !ch.upvalues.is_empty()
         || ch.code.is_empty()
@@ -321,6 +333,73 @@ pub fn extract_upvalue_free_closure_chunk(vm: &Vm, val: Value) -> Option<usize> 
         return None;
     }
     Some(cidx)
+}
+
+/// Extracts a direct-JIT-callable JS closure target from `val` (including ES module closures
+/// that capture upvalues or use `...rest` parameters, excluding async/generator/class constructors).
+pub fn extract_direct_jit_closure(vm: &Vm, val: Value) -> Option<ResolvedDirectClosure> {
+    let fn_oid = val.as_obj_id()?;
+    let fn_obj = vm.heap.objects.get(fn_oid as usize)?;
+    if fn_obj.kind != ObjKind::Closure {
+        return None;
+    }
+    let cid = fn_obj.extra;
+    let cd = vm.heap.closures.get(cid as usize)?;
+    let cidx = cd.chunk_idx as usize;
+    let ch = vm.program.chunks.get(cidx)?;
+    if ch.is_async || ch.is_generator || ch.is_class_ctor || ch.code.is_empty() {
+        return None;
+    }
+    let has_upvalues = !cd.upvalues.is_empty() || !ch.upvalues.is_empty();
+    let can_inline_method = !has_upvalues && !ch.has_rest_param && !ch.uses_arguments;
+    Some(ResolvedDirectClosure {
+        callee_chunk_idx: cidx,
+        fn_oid,
+        cid,
+        has_upvalues,
+        can_inline_method,
+    })
+}
+
+/// Resolves a `GetProp` `PropIc` (`state == 3` mono proto OR `state == 4` poly where all entries
+/// have `kind == 3`) into direct-JIT-callable closure targets (including closures with upvalues!).
+pub fn resolve_ic_proto_methods_any(
+    vm: &Vm,
+    ic: PropIc,
+) -> Option<Vec<(u32, ResolvedDirectClosure)>> {
+    let mut out = Vec::new();
+    match ic.state {
+        3 => {
+            let (proto_obj, slot, val) = resolve_proto_prop_for_shape(vm, ic.shape_id, ic.atom)?;
+            if proto_obj != ic.proto_obj || slot != ic.slot {
+                return None;
+            }
+            let dc = extract_direct_jit_closure(vm, val)?;
+            out.push((ic.shape_id, dc));
+            Some(out)
+        }
+        4 => {
+            let n = ic.pic_len as usize;
+            if n == 0 || n > ic.entries.len() {
+                return None;
+            }
+            for i in 0..n {
+                let e = ic.entries[i];
+                if e.kind != 3 {
+                    return None;
+                }
+                let (proto_obj, slot, val) =
+                    resolve_proto_prop_for_shape(vm, e.shape_id, ic.atom)?;
+                if proto_obj != e.proto_obj || slot != e.slot {
+                    return None;
+                }
+                let dc = extract_direct_jit_closure(vm, val)?;
+                out.push((e.shape_id, dc));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Validates that all prototype entries in `ic` (for non-call `GetProp`) have `FLAG_IS_PROTO`
@@ -554,6 +633,17 @@ pub fn is_reg_dead_after(chunk: &Chunk, call_pc: usize, reg: u16) -> bool {
     let mut visited = vec![false; code_len];
     let mut stack = vec![call_pc + 1];
     visited[call_pc + 1] = true;
+    // Conservatively treat any catch landing pad in the chunk as potentially reachable after
+    // `call_pc` so exception edges never observe an eliminated temporary register.
+    for ins in &chunk.code {
+        if ins.op == Op::PushHandler && ins.a != 0xFFFF {
+            let cpc = ins.a as usize;
+            if cpc < code_len && !visited[cpc] {
+                visited[cpc] = true;
+                stack.push(cpc);
+            }
+        }
+    }
 
     while let Some(pc) = stack.pop() {
         let ins = chunk.code[pc];
