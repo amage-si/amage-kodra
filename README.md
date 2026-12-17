@@ -117,7 +117,7 @@ Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) co
 | `16_bigint_crypto_math` — 256-bit `BigInt` | 26.37 ms | 11.09 ms | **9.98 ms** | **2.64×** | **1.11×** |
 | `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 34.56 ms | 12.99 ms | **14.66 ms** | **2.36×** | 0.89× |
 | `18_date_billing_schedule` — `Date` + ISO-8601 | 39.00 ms | 16.25 ms | **14.68 ms** | **2.66×** | **1.11×** |
-| `19_generator_stream_etl` — 60k generator ETL | 20.48 ms | 13.36 | 20.74 ms | 0.99× | 0.64× |
+| `19_generator_stream_etl` — 60k generator ETL | 20.48 ms | 13.36 ms | 20.74 ms | 0.99× | 0.64× |
 | `20_typescript_real_service.ts` — native TS | 16.81 ms | 13.65 ms | **12.31 ms** | **1.37×** | **1.11×** |
 
 ### Cold Process Startup (median of 15 runs)
