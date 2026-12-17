@@ -909,6 +909,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodra-baseline"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-bytecode",
+ "kodra-diag",
+ "kodra-vm",
+]
+
+[[package]]
 name = "kodra-bytecode"
 version = "0.1.0"
 dependencies = [
@@ -950,6 +960,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "kodra-ast",
+ "kodra-baseline",
  "kodra-bytecode",
  "kodra-diag",
  "kodra-vm",

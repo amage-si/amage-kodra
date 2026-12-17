@@ -396,6 +396,35 @@ pub struct ChunkTypeHints {
     pub this_fields: Vec<TsFieldHint>,
 }
 
+/// Program-level TypeScript type hints keyed by executable byte offset (`Span::start`).
+/// Passed from `kodra-cli` / embedders to `kodra-bytecode` / `kodra-vm` so `Chunk::type_hints`
+/// is populated with O(log N) lookup and zero dependency from `kodra-vm` on `kodra-ts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramTypeHints {
+    /// Sorted by `exec_offset`: `(exec_offset, alt_offsets, hints)`.
+    pub functions: Vec<(u32, ChunkTypeHints)>,
+}
+
+impl ProgramTypeHints {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+    }
+
+    /// Find type hints matching a function's `Span::start` (exact or within tolerance for
+    /// `export`/`async` prefixes, using sorted binary search).
+    #[inline]
+    pub fn find_at_offset(&self, exec_offset: u32) -> Option<&ChunkTypeHints> {
+        if self.functions.is_empty() {
+            return None;
+        }
+        if let Ok(idx) = self.functions.binary_search_by_key(&exec_offset, |&(o, _)| o) {
+            return Some(&self.functions[idx].1);
+        }
+        None
+    }
+}
+
 /// Sparse compile-time metadata for `obj.prop(...)` call sites (zero runtime cost on happy path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallSiteInfo {

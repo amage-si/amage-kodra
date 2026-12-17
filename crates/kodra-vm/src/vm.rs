@@ -485,6 +485,23 @@ pub struct Vm {
     pub jit_tier_counters_ptr: *mut i32,
     /// Lazy per-chunk polymorphic call-target feedback (`CallSiteFeedback`) for Tier-2 inlining.
     pub call_feedback: Vec<Vec<kodra_bytecode::CallSiteFeedback>>,
+    /// Optional TypeScript type hints attached before the next `eval_with_source` call.
+    pub pending_type_hints: Option<kodra_bytecode::ProgramTypeHints>,
+}
+
+/// Snapshot entry for `kodra profile` hotspot reporting.
+#[derive(Debug, Clone)]
+pub struct ChunkProfileEntry {
+    pub chunk_idx: usize,
+    pub name: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub hot_count: u32,
+    pub tier: u8,
+    pub bytecode_len: usize,
+    pub prop_ic_count: usize,
+    pub megamorphic_ics: usize,
+    pub has_type_hints: bool,
 }
 
 const MAX_CALL_DEPTH: usize = 4096;
@@ -782,6 +799,7 @@ impl Vm {
             jit_tier_counters: Vec::new(),
             jit_tier_counters_ptr: std::ptr::null_mut(),
             call_feedback: Vec::new(),
+            pending_type_hints: None,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
@@ -1390,6 +1408,75 @@ impl Vm {
             f |= JIT_ENTRY_FLAG_ASYNC_OR_GEN;
         }
         f
+    }
+
+    /// Attach extracted TypeScript type hints to be applied on the next `eval_with_source` call.
+    pub fn set_pending_type_hints(&mut self, hints: Option<kodra_bytecode::ProgramTypeHints>) {
+        self.pending_type_hints = hints.filter(|h| !h.is_empty());
+    }
+
+    /// Return the top `top_n` hottest compiled chunks sorted by execution activity for `kodra profile`.
+    pub fn profile_hot_chunks(&self, top_n: usize) -> Vec<ChunkProfileEntry> {
+        let mut out: Vec<ChunkProfileEntry> = self
+            .program
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ch)| {
+                let tier = self.jit_tiers.get(idx).copied().unwrap_or(JIT_TIER_NONE);
+                let init = JIT_TIER_COUNTER_INIT;
+                let rem = self.jit_tier_counters.get(idx).copied().unwrap_or(init);
+                let tier1_ticks = if rem < init {
+                    init.saturating_sub(rem) as u32
+                } else {
+                    0
+                };
+                let fb_hits: u32 = self
+                    .call_feedback
+                    .get(idx)
+                    .map(|v| v.iter().map(|s| s.total_hits).fold(0u32, u32::saturating_add))
+                    .unwrap_or(0);
+                let eff_hot = ch.hot_count.saturating_add(tier1_ticks).max(fb_hits);
+                if eff_hot == 0 && tier == JIT_TIER_NONE {
+                    return None;
+                }
+                let name = ch
+                    .name
+                    .map(|a| self.interner.resolve(a).to_owned())
+                    .unwrap_or_else(|| format!("<chunk#{idx}>"));
+                let (file, line) = if ch.source_id.is_valid() && ch.span.is_valid() {
+                    if let Some(sf) = self.sources.get(ch.source_id) {
+                        let lc = sf.line_col_exec(ch.span.start);
+                        (Some(sf.name.clone()), Some(lc.line))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let megamorphic_ics = ch.prop_ics.iter().filter(|ic| ic.state == 255).count();
+                Some(ChunkProfileEntry {
+                    chunk_idx: idx,
+                    name,
+                    file,
+                    line,
+                    hot_count: eff_hot,
+                    tier,
+                    bytecode_len: ch.code.len(),
+                    prop_ic_count: ch.prop_ics.len(),
+                    megamorphic_ics,
+                    has_type_hints: ch.type_hints.is_some(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.hot_count
+                .cmp(&a.hot_count)
+                .then_with(|| b.tier.cmp(&a.tier))
+                .then_with(|| b.bytecode_len.cmp(&a.bytecode_len))
+        });
+        out.truncate(top_n);
+        out
     }
 
     /// Record polymorphic call-target feedback at `(caller_chunk, pc)` for Tier-2 inlining.

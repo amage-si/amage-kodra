@@ -36,6 +36,8 @@ pub struct LoadedModule {
     /// Original source text displayed in diagnostic snippets & stack traces (e.g. `.ts`).
     pub original_source: String,
     pub transform: SourceTransform,
+    /// Optional TypeScript type hints extracted by `kodra-ts` for guarded Tier-2 specialization.
+    pub type_hints: Option<kodra_bytecode::ProgramTypeHints>,
 }
 
 impl LoadedModule {
@@ -43,6 +45,7 @@ impl LoadedModule {
         Self {
             original_source: source,
             transform: SourceTransform::Identity,
+            type_hints: None,
         }
     }
 
@@ -50,6 +53,7 @@ impl LoadedModule {
         Self {
             original_source,
             transform: SourceTransform::Erased { executable },
+            type_hints: None,
         }
     }
 
@@ -57,7 +61,15 @@ impl LoadedModule {
         Self {
             original_source,
             transform: SourceTransform::Lowered { executable, map },
+            type_hints: None,
         }
+    }
+
+    pub fn with_type_hints(mut self, hints: kodra_bytecode::ProgramTypeHints) -> Self {
+        if !hints.is_empty() {
+            self.type_hints = Some(hints);
+        }
+        self
     }
 
     #[inline]
