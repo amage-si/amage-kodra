@@ -1526,10 +1526,24 @@ pub(crate) fn construct_ab_with_proto(
 }
 
 fn array_buffer_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor ArrayBuffer requires 'new'",
+        ));
+    }
     ab_ctor_common(vm, this, args, false, None)
 }
 
 fn shared_array_buffer_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor SharedArrayBuffer requires 'new'",
+        ));
+    }
     ab_ctor_common(vm, this, args, true, None)
 }
 
@@ -2010,6 +2024,13 @@ fn ta_ctor_common(
     args: &[Value],
     kind: TypedArrayKind,
 ) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            format!("Constructor {} requires 'new'", kind.name()),
+        ));
+    }
     ta_ctor_with_proto(vm, this, args, kind, None)
 }
 
@@ -4315,6 +4336,13 @@ fn data_view_bounds(vm: &Vm, dv_oid: u32) -> Option<(usize, usize, usize)> {
 }
 
 fn data_view_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor DataView requires 'new'",
+        ));
+    }
     data_view_ctor_with_proto(vm, this, args, None)
 }
 

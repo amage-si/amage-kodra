@@ -199,6 +199,22 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
 
     match res {
         Ok(val) => {
+            if !is_mod {
+                if let Some(diag) = unhandled_rejected_promise_diag(&vm, val) {
+                    return emit_run_error(
+                        "run",
+                        opts.json,
+                        opts.color,
+                        &diag,
+                        &vm.sources,
+                        Some(&vm),
+                        opts.show_stats,
+                        opts.trace_jit,
+                        started,
+                        EXIT_CODE_ERROR,
+                    );
+                }
+            }
             if opts.json {
                 let mut w = JsonWriter::new();
                 w.begin_obj();
@@ -260,6 +276,28 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
             )
         }
     }
+}
+
+fn unhandled_rejected_promise_diag(vm: &Vm, val: kodra_vm::Value) -> Option<Diagnostic> {
+    let oid = val.as_obj_id()?;
+    let obj = vm.heap.objects.get(oid as usize)?;
+    if obj.kind != kodra_vm::heap::ObjKind::Promise {
+        return None;
+    }
+    let pd = vm.heap.promises.get(obj.extra as usize)?;
+    if pd.state != kodra_vm::heap::PromiseState::Rejected {
+        return None;
+    }
+    if kodra_vm::builtins::is_promise_handled(vm, oid) {
+        return None;
+    }
+    let reason_str = vm.val_to_rust_string(pd.result);
+    Some(Diagnostic::error(
+        "UnhandledPromiseRejection",
+        kodra_diag::Phase::Runtime,
+        Some(kodra_diag::codes::E3007_UNCAUGHT_ERROR),
+        format!("Unhandled promise rejection: {reason_str}"),
+    ))
 }
 
 pub fn cmd_eval(opts: EvalOpts) -> i32 {
@@ -375,6 +413,22 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
 
     match res {
         Ok(val) => {
+            if !is_mod {
+                if let Some(diag) = unhandled_rejected_promise_diag(&vm, val) {
+                    return emit_run_error(
+                        "eval",
+                        opts.json,
+                        opts.color,
+                        &diag,
+                        &vm.sources,
+                        Some(&vm),
+                        opts.show_stats,
+                        opts.trace_jit,
+                        started,
+                        EXIT_CODE_ERROR,
+                    );
+                }
+            }
             if opts.json {
                 let mut w = JsonWriter::new();
                 w.begin_obj();

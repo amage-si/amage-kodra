@@ -60,7 +60,7 @@ fn version_help_explain_and_strict_json_cli_errors() {
     assert_eq!(ver.status.code(), Some(0));
     let s = stdout_str(&ver);
     assert!(s.contains("\"schema_version\":1"));
-    assert!(s.contains("\"version\":\"0.4.0\""));
+    assert!(s.contains("\"version\":\"0.5.0\""));
     assert!(s.contains("\"typescript\""));
 
     let help = run_kodra(&["--help", "--json"]);
@@ -78,6 +78,13 @@ fn version_help_explain_and_strict_json_cli_errors() {
     assert!(bs.trim().starts_with('{') && bs.trim().ends_with('}'));
     assert!(bs.contains("\"ok\":false"));
     assert!(bs.contains("\"exit_code\":2"));
+
+    // Unhandled rejected top-level promise MUST exit non-zero, while handled one exits 0!
+    let unrej = run_kodra(&["eval", "Promise.reject(new Error('boom'))", "--json"]);
+    assert_eq!(unrej.status.code(), Some(1), "got: {}", stdout_str(&unrej));
+    assert!(stdout_str(&unrej).contains("UnhandledPromiseRejection"));
+    let hrej = run_kodra(&["eval", "const p = Promise.reject('ok'); p.catch(() => {}); p"]);
+    assert_eq!(hrej.status.code(), Some(0), "stderr: {}", stderr_str(&hrej));
 }
 
 #[test]
