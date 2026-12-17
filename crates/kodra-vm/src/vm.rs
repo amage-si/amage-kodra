@@ -4991,18 +4991,7 @@ impl Vm {
                 }
             }
 
-            let has_jit_string_prop = ch.prop_ics.iter().any(|ic| {
-                matches!(
-                    self.interner.resolve(ic.atom),
-                    "trim" | "toLowerCase" | "join" | "replaceAll" | "charCodeAt"
-                )
-            });
-
             let is_orchestrator = !has_jit_container_global
-                && !(has_concat_in_loop
-                    && has_jit_string_prop
-                    && !has_bulk_json
-                    && !has_iter_in_loop)
                 && (has_bulk_json
                     || has_iter_in_loop
                     || (has_concat_in_loop && any_loop_calls >= 3)

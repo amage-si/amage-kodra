@@ -21281,7 +21281,8 @@ fn regexp_sym_replace_direct(
         let s_sid = arg0.as_str_id().unwrap();
         let r_sid = repl_arg.as_str_id().unwrap();
         if is_ascii_fast(vm.heap.str_ref(s_sid).as_bytes()) {
-            let res = {
+            let res: Result<(bool, Option<String>, usize), String> = REGEXP_VM_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
                 let r = &vm.heap.regexps[ex];
                 let stored_li = r.last_index;
                 let s = vm.heap.str_ref(s_sid);
@@ -21289,15 +21290,15 @@ fn regexp_sym_replace_direct(
                 let repl = vm.heap.str_ref(r_sid);
                 let rb = repl.as_bytes();
                 let has_dollar = find_byte_fast(rb, b'$').is_some();
-                regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |compiled| {
-                    let global = compiled.flags.global;
-                    let sticky = compiled.flags.sticky;
-                    let update_li = global || sticky;
-                    let start_pos = if !global && sticky { stored_li } else { 0 };
-                    if start_pos > bytes.len() {
-                        return (update_li, None, 0usize);
-                    }
-                    if !has_dollar {
+                let compiled = cache.get_or_compile(&r.pattern, &r.flags)?;
+                let global = compiled.flags.global;
+                let sticky = compiled.flags.sticky;
+                let update_li = global || sticky;
+                let start_pos = if !global && sticky { stored_li } else { 0 };
+                if start_pos > bytes.len() {
+                    return Ok((update_li, None, 0usize));
+                }
+                Ok(if !has_dollar {
                         if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky)
                         {
                             let second = if global {
@@ -21416,8 +21417,8 @@ fn regexp_sym_replace_direct(
                     } else {
                         (update_li, None, 0usize)
                     }
-                })
-            };
+                )
+            });
 
             let (update_li, out_opt, final_li) =
                 res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;

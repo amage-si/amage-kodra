@@ -920,14 +920,19 @@ pub fn analyze_ta_i32_kernel(
                 let Constant::Float(f) = *chunk.consts.get(ci)? else {
                     return None;
                 };
-                if !bitwise_only_regs[ins.dst as usize]
-                    || !f.is_finite()
+                if !f.is_finite()
                     || f.fract() != 0.0
+                    || (f == 0.0 && f.is_sign_negative())
                     || !(-2147483648.0..=4294967295.0).contains(&f)
                 {
                     return None;
                 }
-                state[ins.dst as usize] = TaRegTy::Int;
+                state[ins.dst as usize] =
+                    if f > 2147483647.0 && !bitwise_only_regs[ins.dst as usize] {
+                        TaRegTy::U32
+                    } else {
+                        TaRegTy::Int
+                    };
                 if pc + 1 < code_len {
                     succs[0] = Some(pc + 1);
                     succ_n = 1;

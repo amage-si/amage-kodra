@@ -14921,13 +14921,13 @@ impl CraneliftJit {
             || (chunk.prop_ics.is_empty() && chunk.code.len() <= 64 && !has_heavy_runtime_ops)
             || ((has_ta_or_dv_global || has_fast_collection_ic)
                 && (has_backedge || chunk.code.len() <= 48)
-                && chunk.code.len() <= 128);
+                && chunk.code.len() <= 256);
         let use_single_pass = if use_opt {
             false
-        } else if chunk.code.len() > 128 {
-            true
         } else if has_ta_or_dv_global || has_fast_collection_ic {
             !has_backedge && has_calls
+        } else if chunk.code.len() > 128 {
+            true
         } else {
             has_heavy_runtime_ops || has_calls
         };
