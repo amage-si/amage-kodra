@@ -2,6 +2,9 @@
 //! walker that erases TypeScript types (preserving 1:1 byte offsets & ASI boundaries)
 //! and cleanly lowers standard `enum`s and safe constructor parameter properties.
 
+use crate::hints::{
+    parse_type_ref, TsFieldDef, TsFnHint, TsInterfaceDef, TsParamDef, TsTypeRef, TsTypeTable,
+};
 use crate::lexer::{Lexer, TokKind, Token, TsError, TsSpan};
 use crate::patch::{
     contains_line_terminator, extract_newlines, PatchBuilder, PatchMark, ReplacePiece,
@@ -17,6 +20,7 @@ pub struct StripResult {
     pub code: String,
     pub offset_segments: Vec<TsOffsetSegment>,
     pub has_ts_syntax: bool,
+    pub type_table: TsTypeTable,
 }
 
 #[derive(Clone, Copy)]
@@ -26,12 +30,185 @@ struct Checkpoint {
     prev_end: u32,
     patch_mark: PatchMark,
     depth: u16,
+    table_lens: (usize, usize, usize, usize),
 }
 
 #[derive(Debug, Clone)]
 struct ParamProp {
     name: String,
     span: TsSpan,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RawParam {
+    name_start: u32,
+    name_end: u32,
+    type_start: u32,
+    type_end: u32,
+    optional: bool,
+    is_rest: bool,
+    is_param_prop: bool,
+    prop_span: TsSpan,
+}
+
+/// Zero-heap-allocation parameter accumulator for up to 16 parameters.
+struct RawParamList {
+    inline: [RawParam; 16],
+    inline_len: u8,
+    overflow: Vec<RawParam>,
+    has_ts_annotation: bool,
+    has_param_props: bool,
+}
+
+impl RawParamList {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [RawParam::default(); 16],
+            inline_len: 0,
+            overflow: Vec::new(),
+            has_ts_annotation: false,
+            has_param_props: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, p: RawParam) {
+        if (self.inline_len as usize) < self.inline.len() {
+            self.inline[self.inline_len as usize] = p;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(p);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len as usize + self.overflow.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RawParam> {
+        self.inline[..self.inline_len as usize]
+            .iter()
+            .chain(self.overflow.iter())
+    }
+
+    fn to_ts_params(&self, src: &str) -> Vec<TsParamDef> {
+        let mut out = Vec::with_capacity(self.len());
+        for p in self.iter() {
+            let name = if p.name_start < p.name_end {
+                src[p.name_start as usize..p.name_end as usize].to_owned()
+            } else {
+                String::new()
+            };
+            let ty = if p.type_start < p.type_end {
+                parse_type_ref(&src[p.type_start as usize..p.type_end as usize])
+            } else {
+                TsTypeRef::Unknown
+            };
+            out.push(TsParamDef {
+                name,
+                ty,
+                optional: p.optional,
+                is_rest: p.is_rest,
+            });
+        }
+        out
+    }
+
+    fn to_param_props(&self, src: &str) -> Vec<ParamProp> {
+        let mut props = Vec::new();
+        for p in self.iter() {
+            if p.is_param_prop {
+                props.push(ParamProp {
+                    name: src[p.name_start as usize..p.name_end as usize].to_owned(),
+                    span: p.prop_span,
+                });
+            }
+        }
+        props
+    }
+
+    fn collect_param_prop_fields(&self, out: &mut RawClassFields) {
+        for p in self.iter() {
+            if p.is_param_prop {
+                out.push(RawField {
+                    name_start: p.name_start,
+                    name_end: p.name_end,
+                    type_start: p.type_start,
+                    type_end: p.type_end,
+                    optional: p.optional,
+                    unquote: false,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RawField {
+    name_start: u32,
+    name_end: u32,
+    type_start: u32,
+    type_end: u32,
+    optional: bool,
+    unquote: bool,
+}
+
+/// Zero-heap-allocation class field accumulator for up to 24 fields.
+struct RawClassFields {
+    inline: [RawField; 24],
+    inline_len: u8,
+    overflow: Vec<RawField>,
+    has_ts: bool,
+}
+
+impl RawClassFields {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [RawField::default(); 24],
+            inline_len: 0,
+            overflow: Vec::new(),
+            has_ts: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, f: RawField) {
+        if (self.inline_len as usize) < self.inline.len() {
+            self.inline[self.inline_len as usize] = f;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(f);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len as usize + self.overflow.len()
+    }
+
+    fn to_ts_fields(&self, src: &str) -> Vec<TsFieldDef> {
+        let mut out = Vec::with_capacity(self.len());
+        for f in self.inline[..self.inline_len as usize]
+            .iter()
+            .chain(self.overflow.iter())
+        {
+            let name = extract_key_name(src, f.name_start, f.name_end, f.unquote);
+            let ty = if f.type_start < f.type_end {
+                parse_type_ref(&src[f.type_start as usize..f.type_end as usize])
+            } else {
+                TsTypeRef::Unknown
+            };
+            out.push(TsFieldDef {
+                name,
+                ty,
+                optional: f.optional,
+            });
+        }
+        out
+    }
 }
 
 pub struct Stripper<'a> {
@@ -41,6 +218,7 @@ pub struct Stripper<'a> {
     prev_end: u32,
     patches: PatchBuilder,
     depth: u16,
+    type_table: TsTypeTable,
 }
 
 impl<'a> Stripper<'a> {
@@ -54,14 +232,18 @@ impl<'a> Stripper<'a> {
             prev_end: 0,
             patches: PatchBuilder::new(),
             depth: 0,
+            type_table: TsTypeTable::default(),
         };
         s.walk_program()?;
         let has_ts_syntax = s.patches.has_ts_syntax();
         let (code, offset_segments) = s.patches.apply(src);
+        let mut type_table = s.type_table;
+        type_table.finalize(&offset_segments, code.len() as u32);
         Ok(StripResult {
             code,
             offset_segments,
             has_ts_syntax,
+            type_table,
         })
     }
 
@@ -83,6 +265,7 @@ impl<'a> Stripper<'a> {
             prev_end: self.prev_end,
             patch_mark: self.patches.mark(),
             depth: self.depth,
+            table_lens: self.type_table.checkpoint_lens(),
         }
     }
 
@@ -93,6 +276,7 @@ impl<'a> Stripper<'a> {
         self.prev_end = cp.prev_end;
         self.patches.rollback(cp.patch_mark);
         self.depth = cp.depth;
+        self.type_table.rollback_lens(cp.table_lens);
     }
 
     #[inline]
@@ -178,6 +362,30 @@ impl<'a> Stripper<'a> {
         Ok(end)
     }
 
+    /// Consume a `type Alias = ...` right-hand side, extracting object-literal shapes into
+    /// `interfaces` or simple non-generic aliases into `type_aliases` in the same single pass.
+    fn consume_type_alias_rhs(
+        &mut self,
+        alias_name: &'a str,
+        has_type_params: bool,
+    ) -> Result<usize, TsError> {
+        let rhs_start = self.cur.span.start as usize;
+        let mut tp = TypeParser::at(self.src, rhs_start)?;
+        let (end, maybe_fields) = tp.parse_type_alias_rhs()?;
+        self.resync_at(end)?;
+        if let Some(fields) = maybe_fields {
+            self.type_table.interfaces.push(TsInterfaceDef {
+                name: alias_name.to_owned(),
+                extends: Vec::new(),
+                fields,
+            });
+        } else if !has_type_params {
+            let ty = parse_type_ref(&self.src[rhs_start..end]);
+            self.type_table.type_aliases.push((alias_name.to_owned(), ty));
+        }
+        Ok(end)
+    }
+
     /// Consume a TypeScript `<TypeArgs>` list starting at current `<` token.
     fn consume_type_args(&mut self) -> Result<usize, TsError> {
         let start = self.cur.span.start as usize;
@@ -247,8 +455,8 @@ impl<'a> Stripper<'a> {
                 self.walk_var_decl(true)
             }
             TokKind::Let | TokKind::Var => self.walk_var_decl(true),
-            TokKind::Function => self.walk_function_decl(false, self.cur.span.start as usize),
-            TokKind::Class => self.walk_class(false),
+            TokKind::Function => self.walk_function_decl(None, self.cur.span.start as usize),
+            TokKind::Class => self.walk_class(false, false),
             TokKind::If => {
                 self.bump()?;
                 self.walk_paren_expr()?;
@@ -352,12 +560,14 @@ impl<'a> Stripper<'a> {
             let cp = self.checkpoint();
             self.bump()?;
             if !self.cur.line_before && is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
+                let name_tok = self.bump()?;
                 if matches!(self.cur.kind, TokKind::Lt | TokKind::Extends | TokKind::LBrace) {
                     let tp_start = self.cur.span.start as usize;
                     let mut tp = TypeParser::at(self.src, tp_start)?;
-                    let end = tp.parse_interface_after_name()?;
+                    let (end, def) =
+                        tp.parse_interface_after_name_with_def(name_tok.text(self.src).to_owned())?;
                     self.resync_at(end)?;
+                    self.type_table.interfaces.push(def);
                     self.patches.blank_stmt(start, end);
                     return Ok(());
                 }
@@ -370,13 +580,17 @@ impl<'a> Stripper<'a> {
             let cp = self.checkpoint();
             self.bump()?;
             if !self.cur.line_before && is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
+                let name_tok = self.bump()?;
                 if matches!(self.cur.kind, TokKind::Lt | TokKind::Assign) {
-                    if self.cur.kind == TokKind::Lt {
+                    let has_type_params = if self.cur.kind == TokKind::Lt {
                         self.consume_type_params()?;
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     if self.eat(TokKind::Assign)? {
-                        let _ = self.consume_type()?;
+                        let _ = self
+                            .consume_type_alias_rhs(name_tok.text(self.src), has_type_params)?;
                         self.eat_optional_semi()?;
                         self.patches.blank_stmt(start, self.prev_end as usize);
                         return Ok(());
@@ -406,7 +620,7 @@ impl<'a> Stripper<'a> {
             if !self.cur.line_before && self.cur.kind == TokKind::Class {
                 self.patches
                     .blank(abs_span.start as usize, abs_span.end as usize);
-                return self.walk_class(false);
+                return self.walk_class(false, true);
             }
             self.restore(cp);
         }
@@ -414,9 +628,10 @@ impl<'a> Stripper<'a> {
         // `async function ...`
         if self.is_ident("async") {
             let cp = self.checkpoint();
+            let async_start = self.cur.span.start;
             self.bump()?;
             if !self.cur.line_before && self.cur.kind == TokKind::Function {
-                return self.walk_function_decl(true, start);
+                return self.walk_function_decl(Some(async_start), start);
             }
             self.restore(cp);
         }
@@ -497,25 +712,42 @@ impl<'a> Stripper<'a> {
         }
         if self.is_ident("interface") {
             self.bump()?;
-            if is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
-            }
+            let iface_name = if is_type_ident_or_keyword(self.cur.kind) {
+                Some(self.bump()?.text(self.src).to_owned())
+            } else {
+                None
+            };
             let tp_start = self.cur.span.start as usize;
             let mut tp = TypeParser::at(self.src, tp_start)?;
-            let end = tp.parse_interface_after_name()?;
+            let end = if let Some(name) = iface_name {
+                let (end, def) = tp.parse_interface_after_name_with_def(name)?;
+                self.type_table.interfaces.push(def);
+                end
+            } else {
+                tp.parse_interface_after_name()?
+            };
             self.resync_at(end)?;
             return Ok(end);
         }
         if self.is_ident("type") {
             self.bump()?;
-            if is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
-            }
-            if self.cur.kind == TokKind::Lt {
+            let alias_name = if is_type_ident_or_keyword(self.cur.kind) {
+                Some(self.bump()?.text(self.src))
+            } else {
+                None
+            };
+            let has_type_params = if self.cur.kind == TokKind::Lt {
                 self.consume_type_params()?;
-            }
+                true
+            } else {
+                false
+            };
             if self.eat(TokKind::Assign)? {
-                let _ = self.consume_type()?;
+                if let Some(name) = alias_name {
+                    let _ = self.consume_type_alias_rhs(name, has_type_params)?;
+                } else {
+                    let _ = self.consume_type()?;
+                }
             }
             self.eat_optional_semi()?;
             return Ok(self.prev_end as usize);
@@ -981,12 +1213,16 @@ impl<'a> Stripper<'a> {
             }
             // `export type Foo<T> = ...;`
             if !self.cur.line_before && is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
-                if self.cur.kind == TokKind::Lt {
+                let name_tok = self.bump()?;
+                let has_type_params = if self.cur.kind == TokKind::Lt {
                     self.consume_type_params()?;
-                }
+                    true
+                } else {
+                    false
+                };
                 if self.eat(TokKind::Assign)? {
-                    let _ = self.consume_type()?;
+                    let _ =
+                        self.consume_type_alias_rhs(name_tok.text(self.src), has_type_params)?;
                     self.eat_optional_semi()?;
                     self.patches.blank_stmt(exp_start, self.prev_end as usize);
                     return Ok(());
@@ -1000,12 +1236,14 @@ impl<'a> Stripper<'a> {
             let cp = self.checkpoint();
             self.bump()?;
             if !self.cur.line_before && is_type_ident_or_keyword(self.cur.kind) {
-                self.bump()?;
+                let name_tok = self.bump()?;
                 if matches!(self.cur.kind, TokKind::Lt | TokKind::Extends | TokKind::LBrace) {
                     let tp_start = self.cur.span.start as usize;
                     let mut tp = TypeParser::at(self.src, tp_start)?;
-                    let end = tp.parse_interface_after_name()?;
+                    let (end, def) =
+                        tp.parse_interface_after_name_with_def(name_tok.text(self.src).to_owned())?;
                     self.resync_at(end)?;
+                    self.type_table.interfaces.push(def);
                     self.patches.blank_stmt(exp_start, end);
                     return Ok(());
                 }
@@ -1033,7 +1271,7 @@ impl<'a> Stripper<'a> {
             if !self.cur.line_before && self.cur.kind == TokKind::Class {
                 self.patches
                     .blank(abs_span.start as usize, abs_span.end as usize);
-                return self.walk_class(false);
+                return self.walk_class(false, true);
             }
             self.restore(cp);
         }
@@ -1045,12 +1283,15 @@ impl<'a> Stripper<'a> {
                 let cp = self.checkpoint();
                 self.bump()?;
                 if !self.cur.line_before && is_type_ident_or_keyword(self.cur.kind) {
-                    self.bump()?;
+                    let name_tok = self.bump()?;
                     if matches!(self.cur.kind, TokKind::Lt | TokKind::Extends | TokKind::LBrace) {
                         let tp_start = self.cur.span.start as usize;
                         let mut tp = TypeParser::at(self.src, tp_start)?;
-                        let end = tp.parse_interface_after_name()?;
+                        let (end, def) = tp.parse_interface_after_name_with_def(
+                            name_tok.text(self.src).to_owned(),
+                        )?;
                         self.resync_at(end)?;
+                        self.type_table.interfaces.push(def);
                         self.patches.blank_stmt(exp_start, end);
                         return Ok(());
                     }
@@ -1065,23 +1306,24 @@ impl<'a> Stripper<'a> {
                 if !self.cur.line_before && self.cur.kind == TokKind::Class {
                     self.patches
                         .blank(abs_span.start as usize, abs_span.end as usize);
-                    return self.walk_class(false);
+                    return self.walk_class(false, true);
                 }
                 self.restore(cp);
             }
             if self.cur.kind == TokKind::Function {
-                return self.walk_function_decl(false, exp_start);
+                return self.walk_function_decl(None, exp_start);
             }
             if self.is_ident("async") {
                 let cp = self.checkpoint();
+                let async_start = self.cur.span.start;
                 self.bump()?;
                 if !self.cur.line_before && self.cur.kind == TokKind::Function {
-                    return self.walk_function_decl(true, exp_start);
+                    return self.walk_function_decl(Some(async_start), exp_start);
                 }
                 self.restore(cp);
             }
             if self.cur.kind == TokKind::Class {
-                return self.walk_class(false);
+                return self.walk_class(false, false);
             }
             self.walk_assign_expr(true)?;
             return self.eat_optional_semi();
@@ -1127,13 +1369,14 @@ impl<'a> Stripper<'a> {
 
         // `export function ...` / `export async function ...` (handles overload erasure!)
         if self.cur.kind == TokKind::Function {
-            return self.walk_function_decl(false, exp_start);
+            return self.walk_function_decl(None, exp_start);
         }
         if self.is_ident("async") {
             let cp = self.checkpoint();
+            let async_start = self.cur.span.start;
             self.bump()?;
             if !self.cur.line_before && self.cur.kind == TokKind::Function {
-                return self.walk_function_decl(true, exp_start);
+                return self.walk_function_decl(Some(async_start), exp_start);
             }
             self.restore(cp);
         }
@@ -1506,25 +1749,53 @@ impl<'a> Stripper<'a> {
 
     // ==================== Functions & Parameters ====================
 
-    fn walk_function_decl(&mut self, _is_async: bool, decl_start: usize) -> Result<(), TsError> {
-        self.expect(TokKind::Function)?;
+    fn walk_function_decl(
+        &mut self,
+        async_start: Option<u32>,
+        decl_start: usize,
+    ) -> Result<(), TsError> {
+        let fn_kw = self.expect(TokKind::Function)?;
         let _ = self.eat(TokKind::Star)?;
-        if self.cur.kind != TokKind::LParen && self.cur.kind != TokKind::Lt {
-            let _ = self.bump()?;
-        }
+        let fn_name = if self.cur.kind != TokKind::LParen && self.cur.kind != TokKind::Lt {
+            let name_tok = self.bump()?;
+            Some(name_tok.text(self.src))
+        } else {
+            None
+        };
         if self.cur.kind == TokKind::Lt {
             let start = self.cur.span.start as usize;
             let end = self.consume_type_params()?;
             self.patches.blank(start, end);
         }
-        self.walk_param_list(false)?;
-        if self.cur.kind == TokKind::Colon {
+        let raw_params = self.walk_param_list(false)?;
+        let ret_ty_span = if self.cur.kind == TokKind::Colon {
             let colon_start = self.cur.span.start as usize;
             self.bump()?;
+            let ty_start = self.cur.span.start as usize;
             let end = self.consume_return_type()?;
             self.patches.blank(colon_start, end);
-        }
+            Some((ty_start, end))
+        } else {
+            None
+        };
         if self.cur.kind == TokKind::LBrace {
+            if raw_params.has_ts_annotation || ret_ty_span.is_some() {
+                let exec_offset = fn_kw.span.start;
+                let return_ty = ret_ty_span
+                    .map(|(s, e)| parse_type_ref(&self.src[s..e]))
+                    .unwrap_or(TsTypeRef::Unknown);
+                self.type_table.functions.push(TsFnHint {
+                    name: fn_name.map(str::to_owned),
+                    owner_class: None,
+                    exec_offset,
+                    params: raw_params.to_ts_params(self.src),
+                    return_ty,
+                });
+                self.type_table.push_alt_offset(decl_start as u32, exec_offset);
+                if let Some(a) = async_start {
+                    self.type_table.push_alt_offset(a, exec_offset);
+                }
+            }
             self.walk_block()?;
         } else {
             // Function overload signature (no body): erase entire declaration with ASI `;` barrier!
@@ -1534,35 +1805,59 @@ impl<'a> Stripper<'a> {
         Ok(())
     }
 
-    fn walk_function_expr(&mut self) -> Result<(), TsError> {
-        self.expect(TokKind::Function)?;
+    fn walk_function_expr(&mut self, async_start: Option<u32>) -> Result<(), TsError> {
+        let fn_kw = self.expect(TokKind::Function)?;
         let _ = self.eat(TokKind::Star)?;
-        if self.cur.kind != TokKind::LParen && self.cur.kind != TokKind::Lt {
-            let _ = self.bump()?;
-        }
+        let fn_name = if self.cur.kind != TokKind::LParen && self.cur.kind != TokKind::Lt {
+            let name_tok = self.bump()?;
+            Some(name_tok.text(self.src))
+        } else {
+            None
+        };
         if self.cur.kind == TokKind::Lt {
             let start = self.cur.span.start as usize;
             let end = self.consume_type_params()?;
             self.patches.blank(start, end);
         }
-        self.walk_param_list(false)?;
-        if self.cur.kind == TokKind::Colon {
+        let raw_params = self.walk_param_list(false)?;
+        let ret_ty_span = if self.cur.kind == TokKind::Colon {
             let colon_start = self.cur.span.start as usize;
             self.bump()?;
+            let ty_start = self.cur.span.start as usize;
             let end = self.consume_return_type()?;
             self.patches.blank(colon_start, end);
-        }
+            Some((ty_start, end))
+        } else {
+            None
+        };
         if self.cur.kind == TokKind::LBrace {
+            if raw_params.has_ts_annotation || ret_ty_span.is_some() {
+                let exec_offset = fn_kw.span.start;
+                let return_ty = ret_ty_span
+                    .map(|(s, e)| parse_type_ref(&self.src[s..e]))
+                    .unwrap_or(TsTypeRef::Unknown);
+                self.type_table.functions.push(TsFnHint {
+                    name: fn_name.map(str::to_owned),
+                    owner_class: None,
+                    exec_offset,
+                    params: raw_params.to_ts_params(self.src),
+                    return_ty,
+                });
+                if let Some(a) = async_start {
+                    self.type_table.push_alt_offset(a, exec_offset);
+                }
+            }
             self.walk_block()?;
         }
         Ok(())
     }
 
-    /// Walk `(...)` parameter list. If `allow_param_props` is true (class constructor),
-    /// collects any `public`/`private`/`protected`/`readonly` parameter properties.
-    fn walk_param_list(&mut self, allow_param_props: bool) -> Result<Vec<ParamProp>, TsError> {
+    /// Walk `(...)` parameter list into a zero-allocation stack accumulator.
+    /// If `allow_param_props` is true (class constructor), records any
+    /// `public`/`private`/`protected`/`readonly`/`override` parameter properties.
+    fn walk_param_list(&mut self, allow_param_props: bool) -> Result<RawParamList, TsError> {
         self.expect(TokKind::LParen)?;
-        let mut param_props = Vec::new();
+        let mut raw_params = RawParamList::new();
         let mut is_first = true;
 
         while self.cur.kind != TokKind::RParen && self.cur.kind != TokKind::Eof {
@@ -1625,38 +1920,61 @@ impl<'a> Stripper<'a> {
                 }
             }
 
-            let _ = self.eat(TokKind::DotDotDot)?;
+            let is_rest = self.eat(TokKind::DotDotDot)?;
 
             let name_tok = self.cur;
-            if is_param_prop {
-                if name_tok.kind != TokKind::Ident {
-                    return Err(TsError::new(
-                        "KODRA_E2002",
-                        "Parameter property must be a simple identifier",
-                        name_tok.span,
-                    ));
-                }
-                param_props.push(ParamProp {
-                    name: name_tok.text(self.src).to_owned(),
-                    span: TsSpan::new(param_start as u32, name_tok.span.end),
-                });
+            if is_param_prop && name_tok.kind != TokKind::Ident {
+                return Err(TsError::new(
+                    "KODRA_E2002",
+                    "Parameter property must be a simple identifier",
+                    name_tok.span,
+                ));
             }
+            let (name_start, name_end) = if is_binding_ident(name_tok.kind) {
+                (name_tok.span.start, name_tok.span.end)
+            } else {
+                (0, 0)
+            };
+            let prop_span = TsSpan::new(param_start as u32, name_tok.span.end);
 
             self.walk_binding_pattern()?;
 
             // Optional parameter `?`
-            if self.cur.kind == TokKind::Question {
+            let optional = if self.cur.kind == TokKind::Question {
                 let q = self.bump()?;
                 self.patches.blank(q.span.start as usize, q.span.end as usize);
-            }
+                raw_params.has_ts_annotation = true;
+                true
+            } else {
+                false
+            };
 
             // Type annotation `: Type`
-            if self.cur.kind == TokKind::Colon {
+            let (type_start, type_end) = if self.cur.kind == TokKind::Colon {
                 let colon_start = self.cur.span.start as usize;
                 self.bump()?;
+                let ty_start = self.cur.span.start as usize;
                 let end = self.consume_type()?;
                 self.patches.blank(colon_start, end);
+                raw_params.has_ts_annotation = true;
+                (ty_start as u32, end as u32)
+            } else {
+                (0, 0)
+            };
+
+            if is_param_prop {
+                raw_params.has_param_props = true;
             }
+            raw_params.push(RawParam {
+                name_start,
+                name_end,
+                type_start,
+                type_end,
+                optional,
+                is_rest,
+                is_param_prop,
+                prop_span,
+            });
 
             // Default value `= Expr`
             if self.eat(TokKind::Assign)? {
@@ -1669,17 +1987,26 @@ impl<'a> Stripper<'a> {
         }
 
         let _ = self.eat(TokKind::RParen)?;
-        Ok(param_props)
+        Ok(raw_params)
     }
 
     // ==================== Classes ====================
 
-    fn walk_class(&mut self, _is_expr: bool) -> Result<(), TsError> {
+    fn walk_class(&mut self, _is_expr: bool, is_abstract_class: bool) -> Result<(), TsError> {
         self.expect(TokKind::Class)?;
 
         // Optional class name (not `extends`, `implements`, `<`, `{`)
-        if self.cur.kind == TokKind::Ident && !self.is_ident("implements") {
-            self.bump()?;
+        let class_name: Option<&'a str> =
+            if self.cur.kind == TokKind::Ident && !self.is_ident("implements") {
+                let tok = self.bump()?;
+                Some(tok.text(self.src))
+            } else {
+                None
+            };
+
+        let mut class_fields = RawClassFields::new();
+        if is_abstract_class {
+            class_fields.has_ts = true;
         }
 
         // Optional generic type parameters `<T extends U>`
@@ -1687,11 +2014,16 @@ impl<'a> Stripper<'a> {
             let start = self.cur.span.start as usize;
             let end = self.consume_type_params()?;
             self.patches.blank(start, end);
+            class_fields.has_ts = true;
         }
 
         // Optional `extends BaseExpr<T>`
+        let mut base_class: Option<&'a str> = None;
         let has_extends = if self.eat(TokKind::Extends)? {
+            let ext_start = self.cur.span.start as usize;
             self.walk_class_heritage_expr()?;
+            let ext_end = self.prev_end as usize;
+            base_class = extract_simple_base_ident(&self.src[ext_start..ext_end]);
             true
         } else {
             false
@@ -1711,9 +2043,23 @@ impl<'a> Stripper<'a> {
                 }
             }
             self.patches.blank(imp_start, self.prev_end as usize);
+            class_fields.has_ts = true;
         }
 
-        self.walk_class_body(has_extends)
+        self.walk_class_body(has_extends, class_name, &mut class_fields)?;
+
+        if class_fields.has_ts {
+            if let Some(cname) = class_name {
+                let extends = base_class.map(|b| vec![b.to_owned()]).unwrap_or_default();
+                let fields = class_fields.to_ts_fields(self.src);
+                self.type_table.interfaces.push(TsInterfaceDef {
+                    name: cname.to_owned(),
+                    extends,
+                    fields,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Parse the expression in `extends Expr<TypeArgs>` without confusing `<TypeArgs>` for `<`.
@@ -1728,7 +2074,12 @@ impl<'a> Stripper<'a> {
         Ok(())
     }
 
-    fn walk_class_body(&mut self, has_extends: bool) -> Result<(), TsError> {
+    fn walk_class_body(
+        &mut self,
+        has_extends: bool,
+        owner_class: Option<&'a str>,
+        class_fields: &mut RawClassFields,
+    ) -> Result<(), TsError> {
         self.enter_depth()?;
         self.expect(TokKind::LBrace)?;
         while self.cur.kind != TokKind::RBrace && self.cur.kind != TokKind::Eof {
@@ -1743,14 +2094,19 @@ impl<'a> Stripper<'a> {
                 )
                 .with_hint("Apply decorators manually or use helper functions."));
             }
-            self.walk_class_member(has_extends)?;
+            self.walk_class_member(has_extends, owner_class, class_fields)?;
         }
         let _ = self.eat(TokKind::RBrace)?;
         self.leave_depth();
         Ok(())
     }
 
-    fn walk_class_member(&mut self, has_extends: bool) -> Result<(), TsError> {
+    fn walk_class_member(
+        &mut self,
+        has_extends: bool,
+        owner_class: Option<&'a str>,
+        class_fields: &mut RawClassFields,
+    ) -> Result<(), TsError> {
         let member_start = self.cur.span.start as usize;
 
         // `static { ... }` static initialization block
@@ -1765,8 +2121,11 @@ impl<'a> Stripper<'a> {
 
         // Collect modifiers: TS-only (`declare`, `abstract`, `public`, `private`, `protected`,
         // `readonly`, `override`) and JS (`static`, `async`, `accessor`).
+        let mut is_static = false;
         let mut is_declare = false;
         let mut is_abstract = false;
+        let mut first_js_start: Option<u32> = None;
+        let mut async_start: Option<u32> = None;
         let mut ts_mod_spans: Vec<(usize, usize)> = Vec::new();
 
         loop {
@@ -1785,7 +2144,8 @@ impl<'a> Stripper<'a> {
             let tok = self.bump()?;
             // If followed by `(`, `=`, `:`, `?`, `!`, `;`, `}`, `<`, or newline (for async/declare),
             // then this keyword is actually the member's NAME (e.g., `private() {}`, `readonly = 1;`)!
-            let is_async_kw = tok.text(self.src) == "async";
+            let txt = tok.text(self.src);
+            let is_async_kw = txt == "async";
             let is_member_name = matches!(
                 self.cur.kind,
                 TokKind::LParen
@@ -1803,13 +2163,19 @@ impl<'a> Stripper<'a> {
                 break;
             }
             if is_ts_mod {
-                let txt = tok.text(self.src);
                 if txt == "declare" {
                     is_declare = true;
                 } else if txt == "abstract" {
                     is_abstract = true;
                 }
                 ts_mod_spans.push((tok.span.start as usize, tok.span.end as usize));
+            } else {
+                first_js_start.get_or_insert(tok.span.start);
+                if txt == "static" {
+                    is_static = true;
+                } else if is_async_kw {
+                    async_start = Some(tok.span.start);
+                }
             }
         }
 
@@ -1829,6 +2195,7 @@ impl<'a> Stripper<'a> {
                     }
                     self.eat_optional_semi()?;
                     self.patches.blank_stmt(member_start, self.prev_end as usize);
+                    class_fields.has_ts = true;
                     return Ok(());
                 }
             }
@@ -1836,10 +2203,13 @@ impl<'a> Stripper<'a> {
         }
 
         // Generator `*` or `get` / `set` accessor
-        let _ = self.eat(TokKind::Star)?;
+        if self.cur.kind == TokKind::Star {
+            let star = self.bump()?;
+            first_js_start.get_or_insert(star.span.start);
+        }
         if self.is_ident("get") || self.is_ident("set") {
             let cp = self.checkpoint();
-            self.bump()?;
+            let gs = self.bump()?;
             if matches!(
                 self.cur.kind,
                 TokKind::LParen
@@ -1852,12 +2222,17 @@ impl<'a> Stripper<'a> {
                     | TokKind::Lt
             ) {
                 self.restore(cp);
+            } else {
+                first_js_start.get_or_insert(gs.span.start);
             }
         }
 
         // Property / method key
         let mut is_constructor = false;
+        let key_start = self.cur.span.start;
+        let key_name: Option<(u32, u32, bool)>;
         if self.cur.kind == TokKind::LBracket {
+            key_name = None;
             self.bump()?;
             self.walk_expr(true)?;
             let _ = self.eat(TokKind::RBracket)?;
@@ -1869,7 +2244,9 @@ impl<'a> Stripper<'a> {
             if self.is_ident("constructor") && !is_declare && !is_abstract {
                 is_constructor = true;
             }
-            self.bump()?;
+            let unquote = self.cur.kind == TokKind::Str;
+            let ktok = self.bump()?;
+            key_name = Some((ktok.span.start, ktok.span.end, unquote));
         } else {
             // Unexpected token; bump to avoid infinite loop and let kodra-parser diagnose cleanly
             self.bump()?;
@@ -1877,6 +2254,7 @@ impl<'a> Stripper<'a> {
         }
 
         // Optional `?` or definite `!` on field/method
+        let is_question = self.cur.kind == TokKind::Question;
         let opt_or_bang = if matches!(self.cur.kind, TokKind::Question | TokKind::Bang) {
             let t = self.bump()?;
             Some((t.span.start as usize, t.span.end as usize))
@@ -1890,30 +2268,65 @@ impl<'a> Stripper<'a> {
                 let start = self.cur.span.start as usize;
                 let end = self.consume_type_params()?;
                 self.patches.blank(start, end);
+                class_fields.has_ts = true;
             }
-            let param_props = self.walk_param_list(is_constructor)?;
-            if self.cur.kind == TokKind::Colon {
+            let raw_params = self.walk_param_list(is_constructor)?;
+            let ret_ty_span = if self.cur.kind == TokKind::Colon {
                 let colon_start = self.cur.span.start as usize;
                 self.bump()?;
+                let ty_start = self.cur.span.start as usize;
                 let end = self.consume_return_type()?;
                 self.patches.blank(colon_start, end);
-            }
+                Some((ty_start, end))
+            } else {
+                None
+            };
 
             if self.cur.kind == TokKind::LBrace && !is_declare && !is_abstract {
                 // Real method / constructor body!
+                if !ts_mod_spans.is_empty() || opt_or_bang.is_some() {
+                    class_fields.has_ts = true;
+                }
                 for (s, e) in ts_mod_spans {
                     self.patches.blank(s, e);
                 }
                 if let Some((s, e)) = opt_or_bang {
                     self.patches.blank(s, e);
                 }
-                if is_constructor && !param_props.is_empty() {
+                if is_constructor && raw_params.has_param_props {
+                    raw_params.collect_param_prop_fields(class_fields);
+                    class_fields.has_ts = true;
+                }
+                if raw_params.has_ts_annotation || ret_ty_span.is_some() {
+                    class_fields.has_ts = true;
+                    let exec_offset = first_js_start.unwrap_or(key_start);
+                    let name = key_name.map(|(s, e, u)| extract_key_name(self.src, s, e, u));
+                    let return_ty = ret_ty_span
+                        .map(|(s, e)| parse_type_ref(&self.src[s..e]))
+                        .unwrap_or(TsTypeRef::Unknown);
+                    self.type_table.functions.push(TsFnHint {
+                        name,
+                        owner_class: owner_class.map(str::to_owned),
+                        exec_offset,
+                        params: raw_params.to_ts_params(self.src),
+                        return_ty,
+                    });
+                    self.type_table
+                        .push_alt_offset(member_start as u32, exec_offset);
+                    self.type_table.push_alt_offset(key_start, exec_offset);
+                    if let Some(a) = async_start {
+                        self.type_table.push_alt_offset(a, exec_offset);
+                    }
+                }
+                if is_constructor && raw_params.has_param_props {
+                    let param_props = raw_params.to_param_props(self.src);
                     self.walk_constructor_body_with_param_props(has_extends, &param_props)?;
                 } else {
                     self.walk_block()?;
                 }
             } else {
                 // Method overload / abstract method / ambient method -> erase whole member!
+                class_fields.has_ts = true;
                 self.eat_optional_semi()?;
                 self.patches.blank_stmt(member_start, self.prev_end as usize);
             }
@@ -1924,8 +2337,9 @@ impl<'a> Stripper<'a> {
         let type_span = if self.cur.kind == TokKind::Colon {
             let colon_start = self.cur.span.start as usize;
             self.bump()?;
+            let ty_start = self.cur.span.start as usize;
             let end = self.consume_type()?;
-            Some((colon_start, end))
+            Some((colon_start, ty_start, end))
         } else {
             None
         };
@@ -1934,6 +2348,25 @@ impl<'a> Stripper<'a> {
             self.walk_assign_expr(true)?;
         }
         self.eat_optional_semi()?;
+
+        if !ts_mod_spans.is_empty() || opt_or_bang.is_some() || type_span.is_some() {
+            class_fields.has_ts = true;
+        }
+        if !is_static {
+            if let Some((ks, ke, unquote)) = key_name {
+                let (ts, te) = type_span
+                    .map(|(_, s, e)| (s as u32, e as u32))
+                    .unwrap_or((0, 0));
+                class_fields.push(RawField {
+                    name_start: ks,
+                    name_end: ke,
+                    type_start: ts,
+                    type_end: te,
+                    optional: is_question,
+                    unquote,
+                });
+            }
+        }
 
         if is_declare || is_abstract {
             // Erase entire `declare` / `abstract` field so it does NOT create `this.x = undefined`!
@@ -1945,7 +2378,7 @@ impl<'a> Stripper<'a> {
             if let Some((s, e)) = opt_or_bang {
                 self.patches.blank(s, e);
             }
-            if let Some((s, e)) = type_span {
+            if let Some((s, _, e)) = type_span {
                 self.patches.blank(s, e);
             }
         }
@@ -2103,15 +2536,16 @@ impl<'a> Stripper<'a> {
         let cp = self.checkpoint();
 
         // Optional `async`
-        let is_async = if self.is_ident("async") {
+        let async_start = if self.is_ident("async") {
+            let a_start = self.cur.span.start;
             self.bump()?;
             if self.cur.line_before {
                 self.restore(cp);
                 return Ok(false);
             }
-            true
+            Some(a_start)
         } else {
-            false
+            None
         };
 
         // Case A: single unparenthesized identifier `x => ...` or `async x => ...`
@@ -2126,10 +2560,9 @@ impl<'a> Stripper<'a> {
         }
 
         // Case B: optional `<TypeParams>` followed by `(` params `)` [`: ReturnType`] `=>`
-        let mut had_type_params = false;
-        let mut lt_span = TsSpan::default();
+        let mut lt_start: Option<u32> = None;
         if self.cur.kind == TokKind::Lt {
-            lt_span = self.cur.span;
+            lt_start = Some(self.cur.span.start);
             let start = self.cur.span.start as usize;
             let Ok(mut tp) = TypeParser::at_speculative(self.src, start, SPECULATIVE_TYPE_BUDGET)
             else {
@@ -2146,22 +2579,22 @@ impl<'a> Stripper<'a> {
                 return Ok(false);
             }
             self.patches.blank(start, end);
-            had_type_params = true;
         }
 
         if self.cur.kind != TokKind::LParen {
             self.restore(cp);
             return Ok(false);
         }
+        let lparen_start = self.cur.span.start;
 
         // Parse parameter list speculatively
-        if self.walk_param_list(false).is_err() {
+        let Ok(raw_params) = self.walk_param_list(false) else {
             self.restore(cp);
             return Ok(false);
-        }
+        };
 
         // Optional `: ReturnType` before `=>`
-        let mut ret_info: Option<(usize, usize)> = None;
+        let mut ret_info: Option<(usize, usize, usize)> = None;
         if self.cur.kind == TokKind::Colon {
             let colon_start = self.cur.span.start as usize;
             self.bump()?;
@@ -2177,18 +2610,17 @@ impl<'a> Stripper<'a> {
                 return Ok(false);
             };
             self.resync_at(end)?;
-            ret_info = Some((colon_start, end));
+            ret_info = Some((colon_start, tp_start, end));
         }
 
         if self.cur.kind != TokKind::Arrow {
             // If we had `async <T>(...)` or `<T>(...)` without `=>`, roll back cleanly
-            let _ = (is_async, had_type_params, lt_span);
             self.restore(cp);
             return Ok(false);
         }
 
         let arrow_tok = self.bump()?;
-        if let Some((colon_start, ret_end)) = ret_info {
+        if let Some((colon_start, _, ret_end)) = ret_info {
             // Handle multi-line return type `(x: number):\n number => x + 1`!
             // JS forbids a LineTerminator between `)` and `=>`.
             let span_before_arrow = &self.src[colon_start..arrow_tok.span.start as usize];
@@ -2212,6 +2644,26 @@ impl<'a> Stripper<'a> {
                 );
             } else {
                 self.patches.blank(colon_start, ret_end);
+            }
+        }
+
+        if raw_params.has_ts_annotation || ret_info.is_some() {
+            let exec_offset = async_start.unwrap_or(lparen_start);
+            let return_ty = ret_info
+                .map(|(_, s, e)| parse_type_ref(&self.src[s..e]))
+                .unwrap_or(TsTypeRef::Unknown);
+            self.type_table.functions.push(TsFnHint {
+                name: None,
+                owner_class: None,
+                exec_offset,
+                params: raw_params.to_ts_params(self.src),
+                return_ty,
+            });
+            if let Some(lt) = lt_start {
+                self.type_table.push_alt_offset(lt, exec_offset);
+            }
+            if async_start.is_some() {
+                self.type_table.push_alt_offset(lparen_start, exec_offset);
             }
         }
 
@@ -2487,8 +2939,8 @@ impl<'a> Stripper<'a> {
                 Ok(())
             }
             TokKind::LBrace => self.walk_object_literal(),
-            TokKind::Function => self.walk_function_expr(),
-            TokKind::Class => self.walk_class(true),
+            TokKind::Function => self.walk_function_expr(None),
+            TokKind::Class => self.walk_class(true, false),
             TokKind::New => {
                 self.bump()?;
                 // `new.target`
@@ -2514,9 +2966,10 @@ impl<'a> Stripper<'a> {
             }
             TokKind::Ident if self.is_ident("async") => {
                 let cp = self.checkpoint();
+                let async_start = self.cur.span.start;
                 self.bump()?;
                 if !self.cur.line_before && self.cur.kind == TokKind::Function {
-                    return self.walk_function_expr();
+                    return self.walk_function_expr(Some(async_start));
                 }
                 self.restore(cp);
                 self.bump()?;
@@ -2595,6 +3048,7 @@ impl<'a> Stripper<'a> {
             }
 
             // Optional `async`, `*`, `get`, `set` method modifiers
+            let prop_start = self.cur.span.start;
             if self.is_ident("async") {
                 let cp = self.checkpoint();
                 self.bump()?;
@@ -2620,12 +3074,19 @@ impl<'a> Stripper<'a> {
             }
 
             // Property key
+            let key_start = self.cur.span.start;
+            let key_name: Option<(u32, u32, bool)>;
             if self.cur.kind == TokKind::LBracket {
+                key_name = None;
                 self.bump()?;
                 self.walk_expr(true)?;
                 let _ = self.eat(TokKind::RBracket)?;
             } else if self.cur.kind != TokKind::Eof {
-                self.bump()?;
+                let unquote = self.cur.kind == TokKind::Str;
+                let ktok = self.bump()?;
+                key_name = Some((ktok.span.start, ktok.span.end, unquote));
+            } else {
+                key_name = None;
             }
 
             // Method `{ foo<T>(x: T): R { ... } }`
@@ -2635,14 +3096,32 @@ impl<'a> Stripper<'a> {
                     let end = self.consume_type_params()?;
                     self.patches.blank(start, end);
                 }
-                self.walk_param_list(false)?;
-                if self.cur.kind == TokKind::Colon {
+                let raw_params = self.walk_param_list(false)?;
+                let ret_ty_span = if self.cur.kind == TokKind::Colon {
                     let colon_start = self.cur.span.start as usize;
                     self.bump()?;
+                    let ty_start = self.cur.span.start as usize;
                     let end = self.consume_return_type()?;
                     self.patches.blank(colon_start, end);
-                }
+                    Some((ty_start, end))
+                } else {
+                    None
+                };
                 if self.cur.kind == TokKind::LBrace {
+                    if raw_params.has_ts_annotation || ret_ty_span.is_some() {
+                        let name = key_name.map(|(s, e, u)| extract_key_name(self.src, s, e, u));
+                        let return_ty = ret_ty_span
+                            .map(|(s, e)| parse_type_ref(&self.src[s..e]))
+                            .unwrap_or(TsTypeRef::Unknown);
+                        self.type_table.functions.push(TsFnHint {
+                            name,
+                            owner_class: None,
+                            exec_offset: prop_start,
+                            params: raw_params.to_ts_params(self.src),
+                            return_ty,
+                        });
+                        self.type_table.push_alt_offset(key_start, prop_start);
+                    }
                     self.walk_block()?;
                 }
             } else if self.eat(TokKind::Colon)? {
@@ -2663,6 +3142,29 @@ impl<'a> Stripper<'a> {
 }
 
 // ==================== Helpers ====================
+
+fn extract_key_name(src: &str, start: u32, end: u32, unquote: bool) -> String {
+    let raw = &src[start as usize..end as usize];
+    if unquote && raw.len() >= 2 {
+        raw[1..raw.len() - 1].to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn extract_simple_base_ident(slice: &str) -> Option<&str> {
+    let mut lex = Lexer::new(slice);
+    let first = lex.next_type_token().ok()?;
+    if first.kind != TokKind::Ident || first.escaped {
+        return None;
+    }
+    let next = lex.next_type_token().ok()?;
+    if matches!(next.kind, TokKind::Eof | TokKind::Lt) {
+        Some(first.text(slice))
+    } else {
+        None
+    }
+}
 
 fn build_param_prop_pieces(param_props: &[ParamProp], needs_leading_semi: bool) -> Vec<ReplacePiece> {
     let mut pieces = Vec::with_capacity(param_props.len() + 1);

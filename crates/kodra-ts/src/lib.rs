@@ -14,11 +14,15 @@
 //!   runtime, decorators, JSX/TSX, `<Type>expr`, `import =` / `export =`, `.d.ts` execution,
 //!   conditional `super()` with parameter properties) — never silently miscompiling!
 
+pub mod hints;
 pub mod lexer;
 pub mod patch;
 pub mod stripper;
 pub mod types;
 
+pub use hints::{
+    parse_type_ref, TsFieldDef, TsFnHint, TsInterfaceDef, TsParamDef, TsTypeRef, TsTypeTable,
+};
 pub use lexer::{TsError, TsSpan};
 pub use patch::{map_offset, map_span, TsOffsetMapping, TsOffsetSegment};
 
@@ -41,6 +45,10 @@ pub struct StripOutput {
     pub is_byte_identity: bool,
     /// `true` if any TypeScript syntax was erased or lowered.
     pub has_ts_syntax: bool,
+    /// Structured TypeScript type hints (interfaces, classes, type aliases, and function
+    /// signatures keyed by executable JS byte offsets) extracted in the same single pass.
+    /// Empty (zero heap allocations) for plain JavaScript inputs.
+    pub type_table: TsTypeTable,
 }
 
 impl StripOutput {
@@ -93,6 +101,7 @@ pub fn strip_typescript_with_options(
         offset_segments: res.offset_segments,
         is_byte_identity,
         has_ts_syntax: res.has_ts_syntax,
+        type_table: res.type_table,
     })
 }
 
