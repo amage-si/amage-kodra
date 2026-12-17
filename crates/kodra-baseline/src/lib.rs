@@ -1,31 +1,67 @@
-//! `kodra-baseline` — Ultra-fast Tier-1 Deegen-style template / copy-and-patch baseline JIT.
+//! `kodra-baseline` — Ultra-fast Tier-1 Deegen-style Direct x86-64 Template Baseline JIT.
 //!
 //! Design goals:
 //! - Microsecond-scale compilation (~2–15 µs/chunk) directly to native machine code (zero IR/regalloc tax).
-//! - 100% bytecode opcode coverage (zero chunks rejected for `try/catch`, `throw`, `instanceof`, `in`, `...rest`, etc.).
-//! - Native direct `Call` / `CallThis` / `Construct` dispatch via `vm.jit_entries_ptr` & `vm.jit_entry_flags_ptr`
+//! - Complete bytecode opcode coverage (try/catch, throw, instanceof, in, ...rest, spreads, classes, closures).
+//! - Native direct `Call` / `CallThis` dispatch via `vm.jit_entries_ptr` & `vm.jit_entry_flags_ptr`
 //!   with zero Rust `invoke_jit` round-trips for hot OO/library call graphs (`acorn`, `zod`, `marked`, `yaml`).
+//! - 2-way runtime inline caches for `GetProp` (inline + overflow + prototype) and `SetProp`.
 //! - Built-in execution counters & `CallSiteFeedback` recording to promote truly hot functions to Tier-2 Cranelift.
+
+#[cfg(all(target_arch = "x86_64", unix))]
+mod compiler;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod exec_mem;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod helpers;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod x64;
 
 use kodra_vm::{JitCompileOutcome, Vm};
 
 /// Tier-1 direct native baseline JIT compiler.
+///
+/// Field drop order is significant: `exec_mem` is declared BEFORE `prop_ics` and `set_ics`
+/// so executable slabs are unmapped before the pinned runtime IC cells are freed.
+#[cfg(all(target_arch = "x86_64", unix))]
+#[derive(Default)]
+pub struct BaselineJit {
+    exec_mem: exec_mem::ExecMem,
+    prop_ics: Vec<Box<helpers::PropIcCell>>,
+    set_ics: Vec<Box<[u32; 4]>>,
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
 #[derive(Default)]
 pub struct BaselineJit;
 
 impl BaselineJit {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Returns `true` if the baseline native emitter is available on this host target.
     #[inline]
     pub fn is_supported(&self) -> bool {
-        false
+        cfg!(all(target_arch = "x86_64", unix))
     }
 
     /// Compile `chunk_idx` into Tier-1 baseline machine code (`JitFn` ABI).
-    pub fn compile_chunk(&mut self, _vm: &Vm, _chunk_idx: usize) -> JitCompileOutcome {
-        JitCompileOutcome::Ineligible("baseline_unimplemented")
+    pub fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            compiler::compile_chunk(
+                &mut self.exec_mem,
+                &mut self.prop_ics,
+                &mut self.set_ics,
+                vm,
+                chunk_idx,
+            )
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = (vm, chunk_idx);
+            JitCompileOutcome::Ineligible("unsupported_arch")
+        }
     }
 }
