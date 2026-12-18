@@ -28,7 +28,7 @@ use kodra_ast::atoms;
 use kodra_bytecode::{Chunk, Constant, Op, TsTypeHint};
 use kodra_vm::heap::{Heap, NO_OVERFLOW};
 use kodra_vm::{
-    ObjKind, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
+    jit_helpers, ObjKind, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -40,7 +40,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub const VM_TOTAL_GC_RUNS_OFFSET: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, total_gc_runs)) as i32;
 
+/// Byte offset of `vm.ic_valid_epoch` inside `Vm` (bumps on BOTH proto mutations and GC cycles).
+pub const VM_IC_VALID_EPOCH_OFFSET: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
+
 /// Single way in a 3-way plain-object string-key `GetElem` inline cache.
+///
+/// Encoding of `byte_off`:
+/// - `bit 31 == 0`: inline own slot byte offset (`16..=56`).
+/// - `bit 31 == 1`: overflow own slot byte offset = `0x8000_0000 | (((slot - INLINE_SLOTS) as u32) * 8)`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StrElemIcEntry {
@@ -50,7 +57,8 @@ pub struct StrElemIcEntry {
     pub _pad: u32,
 }
 
-/// Pinned 56-byte 3-way runtime `(shape_id, str_id, gc_gen) -> inline_byte_off` IC cell.
+/// Pinned 56-byte 3-way runtime `(shape_id, str_id, gc_gen) -> slot_enc` IC cell supporting
+/// BOTH inline (`< 6`) AND overflow (`>= 6`) own slots on `ObjKind::Plain` objects.
 /// Owned by `CraneliftJit` (declared AFTER `JITModule`s for drop-order safety).
 #[repr(C)]
 pub struct StrElemIcCell {
@@ -79,14 +87,38 @@ impl StrElemIcCell {
         gc_gen: u64::MAX,
         entries: [Self::EMPTY_ENTRY; 3],
     };
+
+    #[inline(always)]
+    fn insert_mru(&mut self, cur_gc: u64, shape_id: u32, str_id: u32, enc: u32) {
+        if self.gc_gen != cur_gc {
+            self.entries = [Self::EMPTY_ENTRY; 3];
+            self.gc_gen = cur_gc;
+        }
+        let pos = if self.entries[0].shape_id == shape_id && self.entries[0].str_id == str_id {
+            0
+        } else if self.entries[1].shape_id == shape_id && self.entries[1].str_id == str_id {
+            1
+        } else {
+            2
+        };
+        for i in (1..=pos).rev() {
+            self.entries[i] = self.entries[i - 1];
+        }
+        self.entries[0] = StrElemIcEntry {
+            shape_id,
+            str_id,
+            byte_off: enc,
+            _pad: 0,
+        };
+    }
 }
 
 /// Local `extern "C"` miss-fill helper for `StrElemIcCell`.
 ///
 /// Verifies `ObjKind::Plain && !shape.has_own_accessor`, checks `accessors`,
-/// resolves own data slot, fills MRU way (wiping stale entries when `gc_gen` changes),
-/// and returns the property `Value::bits()`. Returns `Value::EMPTY.bits()` on prototype/
-/// missing/accessor/non-plain so caller falls back cleanly to `h.get_elem`.
+/// resolves own data slot (inline `< 6` OR overflow `>= 6`), fills MRU way (wiping stale entries
+/// when `gc_gen` changes), and returns the property `Value::bits()`. Returns `Value::EMPTY.bits()`
+/// on prototype/missing/accessor/non-plain so caller falls back cleanly to `h.get_elem`.
 /// Never allocates, never throws, never invalidates JIT object pointers.
 pub extern "C" fn jit_get_str_elem_fill_ic(
     vm: *const Vm,
@@ -115,27 +147,26 @@ pub extern "C" fn jit_get_str_elem_fill_ic(
     let Some(slot) = vm_ref.heap.shapes.get(obj.shape).lookup(atom) else {
         return Value::EMPTY.bits();
     };
+    let cur_gc = vm_ref.heap.total_gc_runs as u64;
     if (slot as usize) < INLINE_SLOTS {
         let cell = unsafe { &mut *cell_ptr };
-        let cur_gc = vm_ref.heap.total_gc_runs as u64;
-        if cell.gc_gen != cur_gc {
-            cell.entries = [StrElemIcCell::EMPTY_ENTRY; 3];
-            cell.gc_gen = cur_gc;
-        }
-        cell.entries[2] = cell.entries[1];
-        cell.entries[1] = cell.entries[0];
-        cell.entries[0] = StrElemIcEntry {
-            shape_id: obj.shape,
-            str_id: sid,
-            byte_off: 16u32 + (slot as u32) * 8,
-            _pad: 0,
-        };
+        cell.insert_mru(cur_gc, obj.shape, sid, 16u32 + (slot as u32) * 8);
         return obj.inline_slots[slot as usize].bits();
     }
     let ov_idx = (slot as usize) - INLINE_SLOTS;
     if obj.overflow != NO_OVERFLOW {
         if let Some(ov) = vm_ref.heap.overflow_slots.get(obj.overflow as usize) {
             if let Some(&v) = ov.get(ov_idx) {
+                let ov_byte_off = ov_idx * 8;
+                if ov_byte_off <= 0x7FFF_FFFF {
+                    let cell = unsafe { &mut *cell_ptr };
+                    cell.insert_mru(
+                        cur_gc,
+                        obj.shape,
+                        sid,
+                        0x8000_0000u32 | (ov_byte_off as u32),
+                    );
+                }
                 return v.bits();
             }
         }
@@ -143,7 +174,8 @@ pub extern "C" fn jit_get_str_elem_fill_ic(
     Value::EMPTY.bits()
 }
 
-/// Emits the inline 3-way GC-sound plain-object string-key `GetElem` lookup.
+/// Emits the inline 3-way GC-sound plain-object string-key `GetElem` lookup supporting BOTH
+/// inline (`< 6`) AND overflow (`>= 6`) own slots.
 /// Assumes caller has ALREADY verified `is_obj(obj) && is_str(key)`.
 /// Jumps to `done(val)` on hit or filled miss, or `slow` for prototype/accessor/non-plain.
 #[allow(clippy::too_many_arguments)]
@@ -246,11 +278,45 @@ pub fn emit_str_elem_ic_lookup(
     }
 
     b.switch_to_block(hit_blk);
-    let byte_off32 = b.block_params(hit_blk)[0];
-    let byte_off = b.ins().uextend(ptr_ty, byte_off32);
+    let enc32 = b.block_params(hit_blk)[0];
+    let is_ov = b.ins().icmp_imm_s(IntCC::SignedLessThan, enc32, 0);
+    let inline_blk = b.create_block();
+    let ov_blk = b.create_block();
+    b.set_cold_block(ov_blk);
+    b.ins().brif(is_ov, ov_blk, &[], inline_blk, &[]);
+
+    b.switch_to_block(inline_blk);
+    let byte_off = b.ins().uextend(ptr_ty, enc32);
     let prop_ptr = b.ins().iadd(obj_addr, byte_off);
     let val = b.ins().load(types::I64, mem_trusted, prop_ptr, 0);
     b.ins().jump(done, &[val.into()]);
+
+    b.switch_to_block(ov_blk);
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+    let is_no_ov = b.ins().icmp_imm_s(IntCC::Equal, ov_id32, -1);
+    let chk_ov_len = b.create_block();
+    b.set_cold_block(chk_ov_len);
+    b.ins().brif(is_no_ov, slow, &[], chk_ov_len, &[]);
+
+    b.switch_to_block(chk_ov_len);
+    let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let ov_len_bytes = b.ins().ishl_imm_u(ov_len, 3);
+    let ov_byte_off32 = b.ins().band_imm_u(enc32, 0x7FFF_FFFF);
+    let ov_byte_off = b.ins().uextend(ptr_ty, ov_byte_off32);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_byte_off, ov_len_bytes);
+    let do_ov_load = b.create_block();
+    b.set_cold_block(do_ov_load);
+    b.ins().brif(in_bounds, do_ov_load, &[], slow, &[]);
+
+    b.switch_to_block(do_ov_load);
+    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+    let ov_elem_addr = b.ins().iadd(ov_ptr, ov_byte_off);
+    let ov_val = b.ins().load(types::I64, mem_trusted, ov_elem_addr, 0);
+    b.ins().jump(done, &[ov_val.into()]);
 
     b.switch_to_block(ic_miss);
     let call = b.ins().call(f_fill_ic, &[vm_ptr, obj, key, cptr]);
@@ -258,6 +324,363 @@ pub fn emit_str_elem_ic_lookup(
     let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
     let hit_fill = b.ins().icmp(IntCC::NotEqual, res, empty_c);
     b.ins().brif(hit_fill, done, &[res.into()], slow, &[]);
+}
+
+/// Entry in a 3-way GC- and proto-epoch-sound plain-object string-key `SetElem` inline cache.
+///
+/// Encoding of `byte_off`:
+/// - `bit 31 == 0 && bit 30 == 0`: existing writable own inline slot byte offset (`16..=56`).
+/// - `bit 31 == 1`: existing writable own overflow slot byte offset = `0x8000_0000 | ((slot - 6) * 8)`.
+/// - `bit 30 == 1`: inline own shape transition (`byte_off = enc & 0x3FFF_FFFF`, `obj.shape = new_shape`,
+///   `obj.slot_len = ((byte_off - 8) >> 3)`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SetStrElemIcEntry {
+    pub shape_id: u32,
+    pub str_id: u32,
+    pub byte_off: u32,
+    pub new_shape: u32,
+}
+
+/// Pinned 56-byte 3-way runtime `(shape_id, str_id, ic_valid_epoch)` IC cell for `Op::SetElem`
+/// on `Plain[str] = val` (inline overwrite, overflow overwrite, and inline shape transition).
+#[repr(C)]
+pub struct SetStrElemIcCell {
+    pub valid_epoch: u64,
+    pub entries: [SetStrElemIcEntry; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<SetStrElemIcEntry>() == 16);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcEntry, shape_id) == 0);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcEntry, str_id) == 4);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcEntry, byte_off) == 8);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcEntry, new_shape) == 12);
+const _: () = assert!(std::mem::size_of::<SetStrElemIcCell>() == 56);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcCell, valid_epoch) == 0);
+const _: () = assert!(std::mem::offset_of!(SetStrElemIcCell, entries) == 8);
+
+impl SetStrElemIcCell {
+    pub const EMPTY_ENTRY: SetStrElemIcEntry = SetStrElemIcEntry {
+        shape_id: u32::MAX,
+        str_id: u32::MAX,
+        byte_off: 0,
+        new_shape: u32::MAX,
+    };
+
+    pub const EMPTY: Self = Self {
+        valid_epoch: u64::MAX,
+        entries: [Self::EMPTY_ENTRY; 3],
+    };
+
+    #[inline(always)]
+    fn insert_mru(
+        &mut self,
+        valid_epoch: u64,
+        shape_id: u32,
+        str_id: u32,
+        byte_off: u32,
+        new_shape: u32,
+    ) {
+        if self.valid_epoch != valid_epoch {
+            self.entries = [Self::EMPTY_ENTRY; 3];
+            self.valid_epoch = valid_epoch;
+        }
+        let pos = if self.entries[0].shape_id == shape_id && self.entries[0].str_id == str_id {
+            0
+        } else if self.entries[1].shape_id == shape_id && self.entries[1].str_id == str_id {
+            1
+        } else {
+            2
+        };
+        for i in (1..=pos).rev() {
+            self.entries[i] = self.entries[i - 1];
+        }
+        self.entries[0] = SetStrElemIcEntry {
+            shape_id,
+            str_id,
+            byte_off,
+            new_shape,
+        };
+    }
+}
+
+/// Slow-path `SetElem` miss-fill helper for `Plain[str] = val`, populating a 3-way GC- and
+/// proto-epoch-sound `SetStrElemIcCell` for writable own inline/overflow slots AND inline
+/// shape transitions (with Bug C2 prototype-chain soundness checks).
+pub extern "C" fn jit_set_str_elem_fill_ic(
+    vm: *mut Vm,
+    obj_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+    cell_ptr: *mut SetStrElemIcCell,
+) -> u64 {
+    let pre_info = {
+        let vm_ref = unsafe { &*vm };
+        Value::from_bits(obj_bits).as_obj_id().and_then(|oid| {
+            if oid == vm_ref.global_obj {
+                return None;
+            }
+            let sid = Value::from_bits(key_bits).as_str_id()?;
+            let hdr = vm_ref.heap.objects.get(oid as usize)?;
+            (hdr.kind == ObjKind::Plain
+                && (hdr.flags & pic::SET_PROP_FORBIDDEN_FLAGS) == 0
+                && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor)
+                .then_some((oid, hdr.shape, sid))
+        })
+    };
+    let res = jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
+    if res == JIT_EXCEPTION_BITS {
+        return res;
+    }
+    let vm_ref = unsafe { &*vm };
+    let Some((oid, old_shape, sid)) = pre_info else {
+        return res;
+    };
+    let hdr = vm_ref.heap.objects[oid as usize];
+    if hdr.kind != ObjKind::Plain
+        || (hdr.flags & pic::SET_PROP_FORBIDDEN_FLAGS) != 0
+        || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
+    {
+        return res;
+    }
+    let s = vm_ref.heap.str_ref(sid);
+    if s == "__proto__"
+        || s.starts_with("__kodra_priv_")
+        || s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return res;
+    }
+    let Some(atom) = vm_ref.interner.lookup(s) else {
+        return res;
+    };
+    if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
+        return res;
+    }
+    let cell = unsafe { &mut *cell_ptr };
+    if hdr.shape == old_shape {
+        if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
+            let enc = if (slot as usize) < INLINE_SLOTS {
+                16u32 + (slot as u32) * 8
+            } else {
+                let ov_byte_off = ((slot as usize) - INLINE_SLOTS) * 8;
+                if ov_byte_off <= 0x7FFF_FFFF {
+                    0x8000_0000u32 | (ov_byte_off as u32)
+                } else {
+                    return res;
+                }
+            };
+            cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, old_shape);
+        }
+    } else {
+        let old_sh = vm_ref.heap.shapes.get(old_shape);
+        let new_sh = vm_ref.heap.shapes.get(hdr.shape);
+        if !old_sh.has_own_accessor
+            && !new_sh.has_own_accessor
+            && old_sh.proto == new_sh.proto
+            && old_sh.lookup(atom).is_none()
+            && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
+        {
+            if let Some(slot) = new_sh.lookup(atom) {
+                if (slot as usize) < INLINE_SLOTS
+                    && (slot as usize) == old_sh.prop_order.len()
+                    && hdr.slot_len == (slot as u16) + 1
+                    && pic::proto_chain_clean_for_transition(vm_ref, old_shape, atom)
+                {
+                    let enc = 0x4000_0000u32 | (16u32 + (slot as u32) * 8);
+                    cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, hdr.shape);
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Emits the inline 3-way `SetStrElemIcCell` store for `Plain[str] = val` (inline overwrite,
+/// overflow overwrite, and inline shape transition with GC-sound `slot_len` update).
+/// Assumes caller has ALREADY verified `is_obj(obj) && is_str(key)`.
+/// Jumps to `hit_overwrite` on overwrite, `hit_transition` on shape transition, `miss_fill`
+/// on IC miss/epoch mismatch (to call `jit_set_str_elem_fill_ic`), or `slow` on non-plain/restricted.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_set_str_elem_ic_store(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
+    objs_ptr: ClVal,
+    obj: ClVal,
+    key: ClVal,
+    val: ClVal,
+    cell_ptr_u: usize,
+    slow: Block,
+    miss_fill: Block,
+    hit_overwrite: Block,
+    hit_transition: Block,
+) {
+    let oid32 = b.ins().ireduce(types::I32, obj);
+    let oid = b.ins().uextend(ptr_ty, oid32);
+    let obj_off = b.ins().ishl_imm_u(oid, 6);
+    let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+
+    let chk_ep = b.create_block();
+    #[cfg(target_endian = "little")]
+    {
+        let kf16 = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
+        let masked = b.ins().band_imm_u(kf16, pic::SET_PROP_KIND_FLAGS_MASK as i64);
+        let ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+        b.ins().brif(ok, chk_ep, &[], slow, &[]);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+        let flags = b.ins().uload8(types::I32, mem_trusted, obj_addr, 5);
+        let is_plain = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
+        let restr = b.ins().band_imm_u(flags, pic::SET_PROP_FORBIDDEN_FLAGS as i64);
+        let ok_flags = b.ins().icmp_imm_s(IntCC::Equal, restr, 0);
+        let ok = b.ins().band(is_plain, ok_flags);
+        b.ins().brif(ok, chk_ep, &[], slow, &[]);
+    }
+
+    b.switch_to_block(chk_ep);
+    let cptr = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
+    let cur_ep = b
+        .ins()
+        .load(types::I64, mem_trusted, vm_ptr, VM_IC_VALID_EPOCH_OFFSET);
+    let cell_ep = b.ins().load(types::I64, mem_trusted, cptr, 0);
+    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, cell_ep);
+    let chk0 = b.create_block();
+    b.ins().brif(ep_ok, chk0, &[], miss_fill, &[]);
+
+    b.switch_to_block(chk0);
+    let shape32 = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
+    let sid32 = b.ins().ireduce(types::I32, key);
+    let hit_blk = b.create_block();
+    b.append_block_param(hit_blk, types::I32); // enc
+    b.append_block_param(hit_blk, types::I32); // new_shape
+    let chk1 = b.create_block();
+    let chk2 = b.create_block();
+
+    #[cfg(target_endian = "little")]
+    {
+        let shape64 = b.ins().uextend(types::I64, shape32);
+        let sid64 = b.ins().uextend(types::I64, sid32);
+        let sid_hi = b.ins().ishl_imm_u(sid64, 32);
+        let pair = b.ins().bor(sid_hi, shape64);
+
+        let p0 = b.ins().load(types::I64, mem_trusted, cptr, 8);
+        let o0 = b.ins().load(types::I32, mem_trusted, cptr, 16);
+        let n0 = b.ins().load(types::I32, mem_trusted, cptr, 20);
+        let m0 = b.ins().icmp(IntCC::Equal, pair, p0);
+        b.ins().brif(m0, hit_blk, &[o0.into(), n0.into()], chk1, &[]);
+
+        b.switch_to_block(chk1);
+        let p1 = b.ins().load(types::I64, mem_trusted, cptr, 24);
+        let o1 = b.ins().load(types::I32, mem_trusted, cptr, 32);
+        let n1 = b.ins().load(types::I32, mem_trusted, cptr, 36);
+        let m1 = b.ins().icmp(IntCC::Equal, pair, p1);
+        b.ins().brif(m1, hit_blk, &[o1.into(), n1.into()], chk2, &[]);
+
+        b.switch_to_block(chk2);
+        let p2 = b.ins().load(types::I64, mem_trusted, cptr, 40);
+        let o2 = b.ins().load(types::I32, mem_trusted, cptr, 48);
+        let n2 = b.ins().load(types::I32, mem_trusted, cptr, 52);
+        let m2 = b.ins().icmp(IntCC::Equal, pair, p2);
+        b.ins()
+            .brif(m2, hit_blk, &[o2.into(), n2.into()], miss_fill, &[]);
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        let s0 = b.ins().load(types::I32, mem_trusted, cptr, 8);
+        let k0 = b.ins().load(types::I32, mem_trusted, cptr, 12);
+        let o0 = b.ins().load(types::I32, mem_trusted, cptr, 16);
+        let n0 = b.ins().load(types::I32, mem_trusted, cptr, 20);
+        let ms0 = b.ins().icmp(IntCC::Equal, shape32, s0);
+        let mk0 = b.ins().icmp(IntCC::Equal, sid32, k0);
+        let m0 = b.ins().band(ms0, mk0);
+        b.ins().brif(m0, hit_blk, &[o0.into(), n0.into()], chk1, &[]);
+
+        b.switch_to_block(chk1);
+        let s1 = b.ins().load(types::I32, mem_trusted, cptr, 24);
+        let k1 = b.ins().load(types::I32, mem_trusted, cptr, 28);
+        let o1 = b.ins().load(types::I32, mem_trusted, cptr, 32);
+        let n1 = b.ins().load(types::I32, mem_trusted, cptr, 36);
+        let ms1 = b.ins().icmp(IntCC::Equal, shape32, s1);
+        let mk1 = b.ins().icmp(IntCC::Equal, sid32, k1);
+        let m1 = b.ins().band(ms1, mk1);
+        b.ins().brif(m1, hit_blk, &[o1.into(), n1.into()], chk2, &[]);
+
+        b.switch_to_block(chk2);
+        let s2 = b.ins().load(types::I32, mem_trusted, cptr, 40);
+        let k2 = b.ins().load(types::I32, mem_trusted, cptr, 44);
+        let o2 = b.ins().load(types::I32, mem_trusted, cptr, 48);
+        let n2 = b.ins().load(types::I32, mem_trusted, cptr, 52);
+        let ms2 = b.ins().icmp(IntCC::Equal, shape32, s2);
+        let mk2 = b.ins().icmp(IntCC::Equal, sid32, k2);
+        let m2 = b.ins().band(ms2, mk2);
+        b.ins()
+            .brif(m2, hit_blk, &[o2.into(), n2.into()], miss_fill, &[]);
+    }
+
+    b.switch_to_block(hit_blk);
+    let enc32 = b.block_params(hit_blk)[0];
+    let new_shape = b.block_params(hit_blk)[1];
+    let is_ov = b.ins().icmp_imm_s(IntCC::SignedLessThan, enc32, 0);
+    let non_ov_blk = b.create_block();
+    let ov_blk = b.create_block();
+    b.set_cold_block(ov_blk);
+    b.ins().brif(is_ov, ov_blk, &[], non_ov_blk, &[]);
+
+    b.switch_to_block(non_ov_blk);
+    let trans_bit = b.ins().band_imm_u(enc32, 0x4000_0000);
+    let is_trans = b.ins().icmp_imm_s(IntCC::NotEqual, trans_bit, 0);
+    let inline_ow_blk = b.create_block();
+    let trans_blk = b.create_block();
+    b.ins().brif(is_trans, trans_blk, &[], inline_ow_blk, &[]);
+
+    b.switch_to_block(inline_ow_blk);
+    let byte_off = b.ins().uextend(ptr_ty, enc32);
+    let prop_ptr = b.ins().iadd(obj_addr, byte_off);
+    b.ins().store(mem_trusted, val, prop_ptr, 0);
+    b.ins().jump(hit_overwrite, &[]);
+
+    b.switch_to_block(trans_blk);
+    let t_off32 = b.ins().band_imm_u(enc32, 0x3FFF_FFFF);
+    let t_off = b.ins().uextend(ptr_ty, t_off32);
+    let t_ptr = b.ins().iadd(obj_addr, t_off);
+    b.ins().store(mem_trusted, val, t_ptr, 0);
+    b.ins().store(mem_trusted, new_shape, obj_addr, 0);
+    let sl_sub = b.ins().iadd_imm_s(t_off32, -8);
+    let sl_32 = b.ins().ushr_imm_u(sl_sub, 3);
+    let sl_16 = b.ins().ireduce(types::I16, sl_32);
+    b.ins().store(mem_trusted, sl_16, obj_addr, 6);
+    b.ins().jump(hit_transition, &[]);
+
+    b.switch_to_block(ov_blk);
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
+    let is_no_ov = b.ins().icmp_imm_s(IntCC::Equal, ov_id32, -1);
+    let chk_ov_len = b.create_block();
+    b.set_cold_block(chk_ov_len);
+    b.ins().brif(is_no_ov, slow, &[], chk_ov_len, &[]);
+
+    b.switch_to_block(chk_ov_len);
+    let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let ov_len_bytes = b.ins().ishl_imm_u(ov_len, 3);
+    let ov_byte_off32 = b.ins().band_imm_u(enc32, 0x7FFF_FFFF);
+    let ov_byte_off = b.ins().uextend(ptr_ty, ov_byte_off32);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_byte_off, ov_len_bytes);
+    let do_ov_store = b.create_block();
+    b.set_cold_block(do_ov_store);
+    b.ins().brif(in_bounds, do_ov_store, &[], slow, &[]);
+
+    b.switch_to_block(do_ov_store);
+    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+    let ov_elem_addr = b.ins().iadd(ov_ptr, ov_byte_off);
+    b.ins().store(mem_trusted, val, ov_elem_addr, 0);
+    b.ins().jump(hit_overwrite, &[]);
 }
 
 // ============================================================================

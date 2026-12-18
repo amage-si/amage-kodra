@@ -4,7 +4,8 @@ use crate::pic::{
     emit_load_ic_given_obj, emit_load_slot, emit_unbox_obj_addr_and_shape,
     extract_upvalue_free_closure_chunk, find_fused_method_calls, flush_deferred_bail,
     has_accessor_on_shape_chain, record_deferred_bail, resolve_proto_prop_for_shape,
-    sample_ic_num_kind, sample_shape_slot_kind, validate_get_prop_ic_for_inline, FusedCallMap,
+    sample_ic_num_kind, sample_shape_slot_kind, validate_get_prop_ic_for_inline,
+    validate_set_prop_overwrite_for_inline, validate_set_prop_transition_for_inline, FusedCallMap,
     SlotSpecKind,
 };
 use crate::{collect_block_leaders, compute_bitwise_only_regs, needs_spec_coercion, SpecType};
@@ -1757,8 +1758,8 @@ pub struct BoxedInlinePlan {
     pub ret_literal_alloc_pcs: FxHashSet<usize>,
     /// `this` property slots resolved statically when `known_this_shape.is_some()`.
     pub this_prop_slots: FxHashMap<usize, u16>,
-    /// `SetProp` own slots (`(shape_id, slot)`) resolved statically.
-    pub set_prop_slots: FxHashMap<usize, (u32, u16)>,
+    /// `SetProp` own slots (`(shape_id, slot, target_shape_opt)`) resolved statically.
+    pub set_prop_slots: FxHashMap<usize, (u32, u16, Option<u32>)>,
     pub fused_get_pcs: FxHashSet<usize>,
     pub math_global_bits: FxHashMap<usize, u64>,
     pub subcalls: FxHashMap<usize, BoxedSubcall>,
@@ -2052,7 +2053,7 @@ pub fn analyze_boxed_inline_plan(
     let mut has_bitwise = false;
 
     let mut this_prop_slots: FxHashMap<usize, u16> = FxHashMap::default();
-    let mut set_prop_slots: FxHashMap<usize, (u32, u16)> = FxHashMap::default();
+    let mut set_prop_slots: FxHashMap<usize, (u32, u16, Option<u32>)> = FxHashMap::default();
     let mut fused_get_pcs: FxHashSet<usize> = FxHashSet::default();
     let mut math_global_bits: FxHashMap<usize, u64> = FxHashMap::default();
     let mut subcalls: FxHashMap<usize, BoxedSubcall> = FxHashMap::default();
@@ -2215,20 +2216,45 @@ pub fn analyze_boxed_inline_plan(
                 let ic = chunk.prop_ics.get(ins.b as usize)?;
                 if is_this[ins.dst as usize] {
                     if let Some(this_sh) = known_this_shape {
-                        if has_accessor_on_shape_chain(vm, this_sh, ic.atom) {
+                        let slot = vm.heap.shapes.get(this_sh).lookup(ic.atom)?;
+                        if !validate_set_prop_overwrite_for_inline(vm, this_sh, slot, ic.atom) {
                             return None;
                         }
-                        let slot = vm.heap.shapes.get(this_sh).lookup(ic.atom)?;
-                        set_prop_slots.insert(pc, (this_sh, slot));
+                        set_prop_slots.insert(pc, (this_sh, slot, None));
                         uses_this_props = true;
-                    } else if ic.state == 1 && !has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom)
+                    } else if ic.state == 1
+                        && validate_set_prop_overwrite_for_inline(vm, ic.shape_id, ic.slot, ic.atom)
                     {
-                        set_prop_slots.insert(pc, (ic.shape_id, ic.slot));
+                        set_prop_slots.insert(pc, (ic.shape_id, ic.slot, None));
+                    } else if ic.state == 2
+                        && validate_set_prop_transition_for_inline(
+                            vm,
+                            ic.shape_id,
+                            ic.target_shape_id,
+                            ic.slot,
+                            ic.atom,
+                        )
+                    {
+                        set_prop_slots.insert(pc, (ic.shape_id, ic.slot, Some(ic.target_shape_id)));
+                        uses_proto_epoch = true;
                     } else {
                         return None;
                     }
-                } else if ic.state == 1 && !has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom) {
-                    set_prop_slots.insert(pc, (ic.shape_id, ic.slot));
+                } else if ic.state == 1
+                    && validate_set_prop_overwrite_for_inline(vm, ic.shape_id, ic.slot, ic.atom)
+                {
+                    set_prop_slots.insert(pc, (ic.shape_id, ic.slot, None));
+                } else if ic.state == 2
+                    && validate_set_prop_transition_for_inline(
+                        vm,
+                        ic.shape_id,
+                        ic.target_shape_id,
+                        ic.slot,
+                        ic.atom,
+                    )
+                {
+                    set_prop_slots.insert(pc, (ic.shape_id, ic.slot, Some(ic.target_shape_id)));
+                    uses_proto_epoch = true;
                 } else {
                     return None;
                 }
@@ -2951,7 +2977,7 @@ pub fn emit_boxed_inline_plan(
                 b.def_var(vars[ins.dst as usize], out);
             }
             Op::SetProp => {
-                let (expected_shape, slot) = plan.set_prop_slots[&pc];
+                let (expected_shape, slot, target_shape_opt) = plan.set_prop_slots[&pc];
                 let obj = b.use_var(vars[ins.dst as usize]);
                 let val = b.use_var(vars[ins.a as usize]);
                 let objs_ptr = b.use_var(ctx.objs_ptr_var);
@@ -2959,6 +2985,15 @@ pub fn emit_boxed_inline_plan(
                 let slow_sp = b.create_block();
                 b.set_cold_block(slow_sp);
                 let done_sp = b.create_block();
+
+                if target_shape_opt.is_some() {
+                    let cur_ep = b.ins().load(types::I64, mem_trusted, vm_ptr, 56);
+                    let exp_ep = b.ins().iconst(types::I64, ctx.expected_proto_epoch as i64);
+                    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, exp_ep);
+                    let after_ep = b.create_block();
+                    b.ins().brif(ep_ok, after_ep, &[], slow_sp, &[]);
+                    b.switch_to_block(after_ep);
+                }
 
                 let (obj_addr, obj_shape) =
                     emit_unbox_obj_addr_and_shape(b, ptr_ty, mem_trusted, obj, objs_ptr, slow_sp);
@@ -2977,6 +3012,12 @@ pub fn emit_boxed_inline_plan(
                 if (slot as usize) < INLINE_SLOTS {
                     b.ins()
                         .store(mem_trusted, val, obj_addr, 16 + (slot as i32) * 8);
+                    if let Some(target_shape) = target_shape_opt {
+                        let ts = b.ins().iconst(types::I32, target_shape as i64);
+                        b.ins().store(mem_trusted, ts, obj_addr, 0);
+                        let new_len = b.ins().iconst(types::I16, (slot + 1) as i64);
+                        b.ins().store(mem_trusted, new_len, obj_addr, 6);
+                    }
                     b.ins().jump(done_sp, &[]);
                 } else {
                     let ov_id32 = b.ins().load(types::I32, mem_trusted, obj_addr, 12);
@@ -2987,8 +3028,14 @@ pub fn emit_boxed_inline_plan(
                     let ov_id = b.ins().uextend(ptr_ty, ov_id32);
                     let ov_off = b.ins().ishl_imm_u(ov_id, 4);
                     let ov_hdr = b.ins().iadd(ov_hdrs_ptr, ov_off);
-                    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, ov_hdr, 0);
+                    let ov_len = b.ins().load(ptr_ty, mem_trusted, ov_hdr, 8);
                     let ov_idx = (slot as usize) - INLINE_SLOTS;
+                    let ov_idx_c = b.ins().iconst(ptr_ty, ov_idx as i64);
+                    let in_b = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx_c, ov_len);
+                    let do_ov = b.create_block();
+                    b.ins().brif(in_b, do_ov, &[], slow_sp, &[]);
+                    b.switch_to_block(do_ov);
+                    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, ov_hdr, 0);
                     b.ins()
                         .store(mem_trusted, val, ov_ptr, (ov_idx * 8) as i32);
                     b.ins().jump(done_sp, &[]);

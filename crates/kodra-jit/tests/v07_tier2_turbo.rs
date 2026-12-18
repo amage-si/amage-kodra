@@ -925,3 +925,475 @@ out.join("|");
 
     run_parity_both_backends("v07_string_cmp_sort", src, true);
 }
+
+// ============================================================================
+// 11. Phase 1C: Compile-Time `SetProp` `ic.state == 2` Transitions + GC `slot_len` Soundness
+// ============================================================================
+
+#[test]
+fn setprop_state2_transition_ast_builder_50k_nodes_gc_soundness_and_proto_invalidation() {
+    let src = r#"
+function AstNode(start) {
+    this.type = "";
+    this.start = start;
+    this.end = 0;
+}
+
+// Boxed-inlined helper performing an `ic.state == 2` inline shape transition!
+function attachTag(node, tag) {
+    node.tag = tag;
+    return node;
+}
+
+function buildAstBatch(count, keepStride) {
+    const kept = [];
+    let spanSum = 0;
+    for (let i = 0; i < count; i++) {
+        // 3 transitions inside constructor (slots 0..2) + 3 more here (slots 3..5) = 6 inline props!
+        // Stores freshly allocated strings & sub-objects into EVERY newly transitioned slot so GC
+        // MUST trace `obj.slot_len == slot + 1` accurately across thousands of allocations!
+        const node = new AstNode(i);
+        node.name = "id_" + (i & 255);
+        node.payload = { v: i, label: "lbl_" + (i & 63) };
+        attachTag(node, "tag_" + (i & 31));
+        node.type = "Identifier";
+        node.end = i + 4;
+
+        spanSum = (spanSum + (node.end - node.start) + node.payload.v) | 0;
+        if ((i & keepStride) === 0) {
+            kept.push(node);
+        }
+    }
+    // Verify EVERY retained node survived multiple mark-sweep GC cycles with intact transitioned slots!
+    let verify = 0;
+    for (let j = 0; j < kept.length; j++) {
+        const n = kept[j];
+        const idx = n.start;
+        if (n.type !== "Identifier") throw new Error("bad type at " + idx);
+        if (n.end !== idx + 4) throw new Error("bad end at " + idx);
+        if (n.name !== "id_" + (idx & 255)) throw new Error("GC corrupted name at " + idx);
+        if (n.payload.v !== idx || n.payload.label !== "lbl_" + (idx & 63)) {
+            throw new Error("GC corrupted payload at " + idx);
+        }
+        if (n.tag !== "tag_" + (idx & 31)) throw new Error("GC corrupted tag at " + idx);
+        verify = (verify + n.name.length + n.payload.label.length + n.tag.length) | 0;
+    }
+    return spanSum + ":" + verify + ":" + kept.length;
+}
+
+// Warm up + run 50,000 AST nodes (triggers multiple mark-sweep GC runs!)
+const r1 = buildAstBatch(500, 63);
+const r2 = buildAstBatch(50000, 255);
+
+// Now install a setter on `AstNode.prototype` mid-run -> MUST invalidate `ic.state == 2` via `proto_epoch`!
+let setterHits = 0;
+Object.defineProperty(AstNode.prototype, "name", {
+    set(v) {
+        setterHits++;
+        this._capturedName = v;
+    },
+    get() {
+        return this._capturedName;
+    },
+    configurable: true,
+});
+const r3 = buildAstBatch(20, 7);
+delete AstNode.prototype.name;
+
+// Install a non-writable data property on `AstNode.prototype` -> strict assignment MUST throw TypeError!
+Object.defineProperty(AstNode.prototype, "roField", {
+    value: 99,
+    writable: false,
+    configurable: true,
+});
+function strictSetRo(n, v) {
+    "use strict";
+    n.roField = v;
+}
+function warmAndTestRo() {
+    let threw = 0;
+    const plain = { a: 1 };
+    for (let i = 0; i < 40; i++) {
+        const o = {};
+        strictSetRo(o, i);
+    }
+    const inst = new AstNode(7);
+    try {
+        strictSetRo(inst, 123);
+    } catch (e) {
+        if (e instanceof TypeError) threw++;
+    }
+    return threw + ":" + inst.roField;
+}
+const r4 = warmAndTestRo();
+delete AstNode.prototype.roField;
+
+r1 + "|" + r2 + "|" + r3 + "|setter=" + setterHits + "|ro=" + r4;
+"#;
+
+    let (vm_c, _vm_l) = run_parity_both_backends("v07_setprop_state2_ast_gc", src, true);
+    assert!(
+        vm_c.heap.total_gc_runs >= 1,
+        "expected >= 1 mark-sweep GC cycle during 50k AST node allocation (got {})",
+        vm_c.heap.total_gc_runs
+    );
+}
+
+// ============================================================================
+// 12. Phase 1C: 2-Way Runtime `JitSetPropIcCell` (Poly Transitions, Overflow, Proxy, Frozen/Sealed)
+// ============================================================================
+
+#[test]
+fn setprop_runtime_2way_ic_poly_transitions_overflow_proxy_proto_and_restricted_bailouts() {
+    let src = r#"
+// 1. Cold (`ic.state == 0`) & Megamorphic (`ic.state == 255`) SetProp exercising ALL 3 runtime IC modes:
+//    inline overwrite, overflow overwrite (>= 6 props), AND inline shape transitions across shapes!
+function setColdProp(o, v, take) {
+    if (!take) return 0;
+    o.dyn = v;
+    return o.dyn;
+}
+
+function setMegaProp(o, v) {
+    o.shared = v;
+    return o.shared;
+}
+
+// Warm `setColdProp` with take=false so `o.dyn = v` compiles with `ic.state == 0`!
+for (let i = 0; i < 60; i++) {
+    setColdProp({}, i, false);
+}
+
+// Exercise polymorphic inline transitions + inline overwrites + overflow overwrites on `setColdProp`
+let acc = 0;
+const kept = [];
+for (let i = 0; i < 3000; i++) {
+    // Shape A -> transition adding `dyn` at inline slot 1 (with freshly allocated payload for GC!)
+    const a = { k0: i };
+    setColdProp(a, { n: i }, true);
+    // Shape B -> transition adding `dyn` at inline slot 2
+    const b = { x0: 1, x1: i };
+    setColdProp(b, { n: i + 1 }, true);
+    // Shape C -> overflow overwrite (`dyn` at slot 8 >= 6)
+    const c = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, dyn: 0 };
+    setColdProp(c, i + 2, true);
+    // Overwrite on `a` (existing inline slot 1)
+    setColdProp(a, { n: i + 10 }, true);
+
+    acc = (acc + a.dyn.n + b.dyn.n + c.dyn) | 0;
+    if ((i & 255) === 0) kept.push([a, b, c]);
+}
+
+// Verify GC traced transitioned slots written by `JitSetPropIcCell`
+let gcCheck = 0;
+for (let j = 0; j < kept.length; j++) {
+    gcCheck = (gcCheck + kept[j][0].dyn.n + kept[j][1].dyn.n + kept[j][2].dyn) | 0;
+}
+
+// Warm `setMegaProp` with >6 distinct shapes so `ic.state == 255` (megamorphic runtime IC!)
+const megaObjs = [
+    { a0: 1, shared: 0 },
+    { a1: 1, a2: 2, shared: 0 },
+    { a3: 1, a4: 2, a5: 3, shared: 0 },
+    { a6: 1, a7: 2, a8: 3, a9: 4, shared: 0 },
+    { b0: 1, b1: 2, b2: 3, b3: 4, b4: 5, b5: 6, b6: 7, shared: 0 }, // overflow!
+    { c0: 1 }, // transition!
+    { d0: 1, d1: 2 }, // transition!
+];
+for (let i = 0; i < 120; i++) {
+    const o = i % 7 >= 5 ? (i % 7 === 5 ? { c0: i } : { d0: i, d1: i + 1 }) : megaObjs[i % 5];
+    acc = (acc + setMegaProp(o, i)) | 0;
+}
+
+// 2. CRITICAL BUG C2 SOUNDNESS: Proxy in prototype chain MUST NEVER be bypassed!
+let proxySetCalls = 0;
+const protoProxy = new Proxy({}, {
+    set(target, prop, value, receiver) {
+        proxySetCalls++;
+        target[prop] = value * 2;
+        return true;
+    }
+});
+
+// Test Proxy prototype on cold (`state == 0`), monomorphic transition (`state == 2`), AND megamorphic (`state == 255`)!
+function setState2Proxy(o, v) {
+    o.pVal = v;
+}
+for (let i = 0; i < 60; i++) {
+    // Warm with plain objects so `setState2Proxy` compiles with `ic.state == 2`!
+    const plain = { base: i };
+    setState2Proxy(plain, i);
+}
+const proxyChild1 = Object.create(protoProxy);
+const proxyChild2 = Object.create(protoProxy);
+const proxyChild3 = Object.create(protoProxy);
+for (let i = 0; i < 20; i++) {
+    setColdProp(Object.create(protoProxy), i + 1, true);
+    setMegaProp(Object.create(protoProxy), i + 1);
+    setState2Proxy(Object.create(protoProxy), i + 1);
+}
+setColdProp(proxyChild1, 5, true);
+setMegaProp(proxyChild2, 7);
+setState2Proxy(proxyChild3, 9);
+
+// 3. Frozen / Sealed / Non-Extensible / Own-Accessor bailouts (strict & sloppy)!
+function strictWrite(o, v) {
+    "use strict";
+    o.x = v;
+}
+function sloppyWrite(o, v) {
+    o.x = v;
+}
+for (let i = 0; i < 60; i++) {
+    const w1 = { y: i };
+    strictWrite(w1, i);
+    const w2 = { y: i };
+    sloppyWrite(w2, i);
+}
+
+const frozenExisting = Object.freeze({ x: 11 });
+const frozenMissing = Object.freeze({ y: 22 });
+const sealedMissing = Object.seal({ y: 33 });
+const sealedExisting = Object.seal({ x: 44 });
+const nonExtMissing = Object.preventExtensions({ y: 55 });
+let accSetterSum = 0;
+const withSetter = {};
+Object.defineProperty(withSetter, "x", {
+    set(v) { accSetterSum += v; },
+    get() { return accSetterSum; },
+    configurable: true,
+});
+
+let strictErrors = 0;
+for (const target of [frozenExisting, frozenMissing, sealedMissing, nonExtMissing]) {
+    try { strictWrite(target, 999); } catch (e) { if (e instanceof TypeError) strictErrors++; }
+    sloppyWrite(target, 888);
+}
+strictWrite(sealedExisting, 77); // sealed existing writable property MUST succeed!
+strictWrite(withSetter, 12);
+sloppyWrite(withSetter, 30);
+
+[
+    acc,
+    gcCheck,
+    proxySetCalls,
+    protoProxy.dyn,
+    protoProxy.shared,
+    protoProxy.pVal,
+    strictErrors,
+    frozenExisting.x,
+    frozenMissing.x === undefined,
+    sealedMissing.x === undefined,
+    sealedExisting.x,
+    nonExtMissing.x === undefined,
+    accSetterSum,
+].join("|");
+"#;
+
+    run_parity_both_backends("v07_setprop_runtime_ic_c2_proxy_and_restricted", src, true);
+}
+
+// ============================================================================
+// 13. Phase 1C: `StrElemIcCell` (Inline & Overflow >= 6) + `SetStrElemIcCell` + GC Invalidation
+// ============================================================================
+
+#[test]
+fn str_elem_ic_inline_and_overflow_slots_set_str_elem_and_gc_invalidation() {
+    let src = r#"
+// 12-property AST-like plain objects (slots 0..5 inline, slots 6..11 overflow!)
+function makeWideNode(base) {
+    return {
+        p0: base + 0, p1: base + 1, p2: base + 2, p3: base + 3,
+        p4: base + 4, p5: base + 5, p6: base + 6, p7: base + 7,
+        p8: base + 8, p9: base + 9, p10: base + 10, p11: base + 11,
+    };
+}
+
+function readNodeKeys(node, keys) {
+    let s = 0;
+    const t = typeof node; // keep in Tier-2 BoxedOpt (not SpecLoop)
+    if (t !== "object") return 0;
+    for (let i = 0; i < keys.length; i++) {
+        s = (s + node[keys[i]]) | 0;
+    }
+    return s;
+}
+
+// Plain[str] = val exercising inline overwrite, overflow overwrite, AND inline shape transition!
+function buildAndMutateDynamic(keys, seed) {
+    const o = {};
+    o[keys[0]] = { tag: "t0_" + seed, n: seed };
+    o[keys[1]] = { tag: "t1_" + seed, n: seed + 1 };
+    o[keys[2]] = { tag: "t2_" + seed, n: seed + 2 };
+    o[keys[0]] = { tag: "t0_ow_" + seed, n: seed + 10 };
+    return o;
+}
+
+function mutateOverflowDynamic(obj, keys, delta) {
+    obj[keys[0]] = obj[keys[0]] + delta;
+    obj[keys[1]] = obj[keys[1]] + delta;
+    obj[keys[2]] = obj[keys[2]] + delta;
+    return obj[keys[0]] + obj[keys[1]] + obj[keys[2]];
+}
+
+const n1 = makeWideNode(10);
+const n2 = makeWideNode(100);
+n2.extra = 7; // second distinct shape with 13 properties!
+
+// 3 keys: 1 inline (slot 2) + 2 overflow (slots 7 and 11)
+const hotKeys = ["p2", "p7", "p11"];
+const dynKeys = ["alpha", "beta", "gamma"];
+
+let sum = 0;
+for (let i = 0; i < 200; i++) {
+    sum = (sum + readNodeKeys(i & 1 ? n1 : n2, hotKeys)) | 0;
+    sum = (sum + mutateOverflowDynamic(i & 1 ? n1 : n2, hotKeys, 1)) | 0;
+    const d = buildAndMutateDynamic(dynKeys, i);
+    sum = (sum + d.alpha.n + d.beta.n + d.gamma.n) | 0;
+}
+
+// Force heavy string + object allocation to trigger multiple GC cycles & recycle string IDs!
+const keptDyn = [];
+for (let i = 0; i < 45000; i++) {
+    const tmp = "gc_churn_str_long_prefix_" + i + "_" + (i * 7);
+    const junk = { a: i, b: tmp };
+    if (i % 500 === 0) {
+        const d = buildAndMutateDynamic(dynKeys, i);
+        keptDyn.push(d);
+    }
+    if (junk.b.length === 0) sum += 1;
+}
+
+// Re-allocate freshly constructed non-interned dynamic key strings AFTER GC (`str_id` reuse test!)
+const freshKeys = ["p" + (1 + 1), "p" + (3 + 4), "p" + (5 + 6)];
+const freshDiffKeys = ["p" + (0 + 1), "p" + (4 + 4), "p" + (5 + 5)]; // p1, p8, p10
+for (let i = 0; i < 100; i++) {
+    sum = (sum + readNodeKeys(n1, freshKeys)) | 0;
+    sum = (sum + readNodeKeys(n2, freshDiffKeys)) | 0;
+    sum = (sum + mutateOverflowDynamic(n1, freshDiffKeys, 2)) | 0;
+}
+
+// Verify GC traced transitioned slots created by `SetStrElemIcCell`!
+let keptSum = 0;
+for (let i = 0; i < keptDyn.length; i++) {
+    const d = keptDyn[i];
+    if (!d.alpha.tag.startsWith("t0_ow_") || !d.beta.tag.startsWith("t1_") || !d.gamma.tag.startsWith("t2_")) {
+        throw new Error("GC corrupted SetStrElemIcCell transitioned slot!");
+    }
+    keptSum = (keptSum + d.alpha.n + d.beta.n + d.gamma.n) | 0;
+}
+
+// Verify `SetStrElemIcCell` NEVER bypasses Proxy prototype, frozen objects, or `__proto__`!
+let proxyHits = 0;
+const pProto = new Proxy({}, {
+    set(t, k, v) { proxyHits++; t[k] = v; return true; }
+});
+function setDynGeneric(o, k, v) {
+    o[k] = v;
+}
+for (let i = 0; i < 60; i++) {
+    const tmp = {};
+    setDynGeneric(tmp, "k", i);
+    setDynGeneric(tmp, "k", i + 1);
+}
+const pObj = Object.create(pProto);
+setDynGeneric(pObj, "k", 42);
+const frz = Object.freeze({ k: 5 });
+setDynGeneric(frz, "k", 99);
+const protoTarget = { inherited: 123 };
+const protoTest = {};
+setDynGeneric(protoTest, "__proto__", protoTarget);
+
+[sum, keptSum, proxyHits, pProto.k, frz.k, protoTest.inherited].join("|");
+"#;
+
+    let (vm_c, _vm_l) = run_parity_both_backends("v07_str_elem_ic_overflow_and_gc", src, true);
+    assert!(
+        vm_c.heap.total_gc_runs >= 1,
+        "expected >= 1 GC run to exercise StrElemIcCell/SetStrElemIcCell GC invalidation"
+    );
+}
+
+// ============================================================================
+// 14. Phase 1C: Mixed `PropIc` `state == 4` (`kind == 1/2/3`) + `LoopShapeSpec` Sanity
+// ============================================================================
+
+#[test]
+fn mixed_state4_pic_own_missing_proto_in_boxed_inline_and_spec_loop() {
+    let src = r#"
+const ProtoBase = {
+    tag: 70,
+    ovProto: 90,
+};
+// Ensure ProtoBase has overflow slots too!
+ProtoBase.f0 = 1; ProtoBase.f1 = 2; ProtoBase.f2 = 3; ProtoBase.f3 = 4;
+ProtoBase.f4 = 5; ProtoBase.f5 = 6; ProtoBase.f6 = 7; ProtoBase.ovProp = 55;
+
+// 4 distinct shapes for the SAME GetProp sites (`x`, `tag`, `ovProp`):
+// - Shape 0: owns `x` (inline), owns `tag` (inline), owns `ovProp` (overflow)
+// - Shape 1: owns `x` (inline), inherits `tag` & `ovProp` from ProtoBase (kind == 3!)
+// - Shape 2: owns `x` (inline), NO `tag` & NO `ovProp` (kind == 2 missing -> undefined!)
+// - Shape 3: owns `y` then `x` (different slot!), owns `tag`, missing `ovProp`
+function makeItems() {
+    const s0 = { x: 10, tag: 11, a: 1, b: 2, c: 3, d: 4, ovProp: 101 };
+    const s1 = Object.create(ProtoBase);
+    s1.x = 20;
+    const s2 = { x: 30, z: 1 };
+    const s3 = { y: 1, x: 40, tag: 44 };
+    const arr = [];
+    for (let i = 0; i < 64; i++) {
+        arr.push(i % 4 === 0 ? s0 : i % 4 === 1 ? s1 : i % 4 === 2 ? s2 : s3);
+    }
+    return arr;
+}
+
+// Inline helper called across all 4 shapes (exercises `inline_method.rs` mixed PIC!)
+function readHelper(o) {
+    const t = o.tag;
+    const op = o.ovProp;
+    return o.x + (t === undefined ? 1 : t) + (op === undefined ? 2 : op);
+}
+
+// Hot loop eligible for `LoopShapeSpec` (exercises `e.kind == 1, 2, 3` inside specialized loop!)
+function sumLoopMixedPic(arr) {
+    let total = 0;
+    for (let i = 0; i < arr.length; i++) {
+        const o = arr[i];
+        const a = o.x;
+        const b = o.tag;
+        const c = o.ovProp;
+        total += a + (b === undefined ? 3 : b) + (c === undefined ? 5 : c);
+    }
+    return total;
+}
+
+function sumViaHelper(arr) {
+    let total = 0;
+    for (let i = 0; i < arr.length; i++) {
+        total += readHelper(arr[i]);
+    }
+    return total;
+}
+
+const items = makeItems();
+let out = 0;
+for (let r = 0; r < 60; r++) {
+    out = (out + sumLoopMixedPic(items) + sumViaHelper(items)) | 0;
+}
+
+// Mutate prototype mid-run to prove mixed `state == 4` PICs properly invalidate via `proto_epoch`!
+Object.prototype.tag = 500;
+ProtoBase.ovProp = 777;
+for (let r = 0; r < 10; r++) {
+    out = (out + sumLoopMixedPic(items) + sumViaHelper(items)) | 0;
+}
+delete Object.prototype.tag;
+ProtoBase.ovProp = 55;
+for (let r = 0; r < 10; r++) {
+    out = (out + sumLoopMixedPic(items) + sumViaHelper(items)) | 0;
+}
+out;
+"#;
+
+    run_parity_both_backends("v07_mixed_state4_pic_own_missing_proto", src, true);
+}

@@ -4,10 +4,19 @@ use cranelift_frontend::FunctionBuilder;
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Op, PropIc};
 use kodra_vm::{
-    JitFn, ObjKind, Value, Vm, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
-    FLAG_NON_EXTENSIBLE, INLINE_SLOTS, TAG_INT, TAG_OBJ, TAG_PRIM,
+    JitFn, ObjKind, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META,
+    FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, TAG_INT, TAG_OBJ, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Mask of `JsObject.flags` bits that disqualify an object from direct in-place `SetProp` /
+/// `SetElem` IC writes or inline shape transitions (matching Tier-1 Baseline).
+pub const SET_PROP_FORBIDDEN_FLAGS: u8 =
+    FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS | FLAG_HAS_OWN_META;
+
+/// Little-endian 16-bit mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 ensuring
+/// `obj.kind == ObjKind::Plain (0)` AND `(obj.flags & SET_PROP_FORBIDDEN_FLAGS) == 0`.
+pub const SET_PROP_KIND_FLAGS_MASK: u16 = ((SET_PROP_FORBIDDEN_FLAGS as u16) << 8) | 0x00FFu16;
 
 /// Non-hoistable volatile load flags for cross-thread `AtomicU32` interrupt-word polling.
 /// Compiles to a plain aligned load on x86-64/ARM64 (no barrier, no trap) while preventing
@@ -456,6 +465,87 @@ pub fn is_shape_clean_missing(vm: &Vm, shape_id: u32, atom: Atom) -> bool {
     cur == u32::MAX
 }
 
+/// Verifies that the entire prototype chain of `shape_id` is clean for adding a new own data
+/// property `atom` via an inline shape transition (strictly rejecting `Proxy`, `ModuleNamespace`,
+/// `TypedArray`, non-`FLAG_IS_PROTO` prototypes, accessors, and any existing property `atom` on
+/// any prototype along the chain, as well as `"__proto__"`, private fields, and numeric keys).
+#[inline]
+pub fn proto_chain_clean_for_transition(vm: &Vm, shape_id: u32, atom: Atom) -> bool {
+    let s = vm.interner.resolve(atom);
+    if s == "__proto__"
+        || s.starts_with("__kodra_priv_")
+        || s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let mut cur = vm.heap.shapes.get(shape_id).proto;
+    let mut depth = 0usize;
+    while cur != u32::MAX && depth < 64 {
+        let Some(pobj) = vm.heap.objects.get(cur as usize) else {
+            return false;
+        };
+        if matches!(
+            pobj.kind,
+            ObjKind::Proxy | ObjKind::ModuleNamespace | ObjKind::TypedArray
+        ) {
+            return false;
+        }
+        if (pobj.flags & FLAG_IS_PROTO) == 0 {
+            return false;
+        }
+        if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(cur, atom)) {
+            return false;
+        }
+        let psh = vm.heap.shapes.get(pobj.shape);
+        if psh.lookup(atom).is_some() {
+            return false;
+        }
+        cur = psh.proto;
+        depth += 1;
+    }
+    cur == u32::MAX
+}
+
+/// Validates at compile time that an `Op::SetProp` overwrite (`shape_id`, `slot`, `atom`) is
+/// eligible for direct inline storage on a `Plain` object with `(flags & SET_PROP_FORBIDDEN_FLAGS) == 0`.
+#[inline]
+pub fn validate_set_prop_overwrite_for_inline(vm: &Vm, shape_id: u32, slot: u16, atom: Atom) -> bool {
+    if shape_id == u32::MAX || vm.interner.resolve(atom) == "__proto__" {
+        return false;
+    }
+    let sh = vm.heap.shapes.get(shape_id);
+    !sh.has_own_accessor && sh.lookup(atom) == Some(slot)
+}
+
+/// Validates at compile time that an `Op::SetProp` inline shape transition (`old_shape -> new_shape`,
+/// `slot`, `atom`) is 100% sound for direct inline emission (guarded at runtime by `vm.proto_epoch`).
+#[inline]
+pub fn validate_set_prop_transition_for_inline(
+    vm: &Vm,
+    old_shape: u32,
+    new_shape: u32,
+    slot: u16,
+    atom: Atom,
+) -> bool {
+    if (slot as usize) >= INLINE_SLOTS
+        || old_shape == u32::MAX
+        || new_shape == u32::MAX
+        || old_shape == new_shape
+    {
+        return false;
+    }
+    let old_sh = vm.heap.shapes.get(old_shape);
+    let new_sh = vm.heap.shapes.get(new_shape);
+    !old_sh.has_own_accessor
+        && !new_sh.has_own_accessor
+        && old_sh.proto == new_sh.proto
+        && old_sh.lookup(atom).is_none()
+        && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
+        && new_sh.lookup(atom) == Some(slot)
+        && (slot as usize) == old_sh.prop_order.len()
+        && proto_chain_clean_for_transition(vm, old_shape, atom)
+}
+
 /// Validates that all prototype / negative entries in `ic` (for non-call `GetProp`) have
 /// `FLAG_IS_PROTO` on their chain and no accessors. Returns `Some(uses_proto_guard)` if `ic`
 /// can be lowered inline.
@@ -890,11 +980,13 @@ pub fn emit_load_slot(
 }
 
 /// Stores `val` into `obj_addr`'s property `slot` (inline `< 6` or overflow `>= 6`),
-/// checking `(obj.flags & FLAG_IS_PROTO) == 0` first so prototype mutations ALWAYS go through
-/// the slow path and bump `vm.proto_epoch`.
+/// checking `obj.kind == ObjKind::Plain && (obj.flags & SET_PROP_FORBIDDEN_FLAGS) == 0` first
+/// so non-plain, prototype, frozen, sealed, non-extensible, arguments, or metadata-restricted
+/// mutations ALWAYS go through the slow path.
 ///
 /// When `target_shape_opt` is `Some(target_shape)`, performs an inline shape transition
-/// (only valid for `slot < INLINE_SLOTS`), updating `shape` and `slot_len`.
+/// (only valid for `slot < INLINE_SLOTS`), storing `val`, updating `shape`, and updating `slot_len`
+/// for GC soundness. Caller MUST guard `vm.proto_epoch` before transitions.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_store_slot_guarded(
     b: &mut FunctionBuilder,
@@ -907,16 +999,26 @@ pub fn emit_store_slot_guarded(
     target_shape_opt: Option<u32>,
     fail_blk: Block,
 ) {
-    // Guard: never mutate a prototype, frozen, non-extensible, or descriptor-restricted object inline.
-    let flags8 = b.ins().load(types::I8, mem_trusted, obj_addr, 5);
-    let flags32 = b.ins().uextend(types::I32, flags8);
-    let restricted_mask =
-        (FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META) as i64;
-    let proto_bit = b.ins().band_imm_u(flags32, restricted_mask);
-    let is_proto = b.ins().icmp_imm_s(IntCC::NotEqual, proto_bit, 0);
-    let not_proto = b.create_block();
-    b.ins().brif(is_proto, fail_blk, &[], not_proto, &[]);
-    b.switch_to_block(not_proto);
+    // Guard: Plain object with none of SET_PROP_FORBIDDEN_FLAGS set (single 16-bit load & mask on LE).
+    let plain_writable = b.create_block();
+    #[cfg(target_endian = "little")]
+    {
+        let kf16 = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
+        let masked = b.ins().band_imm_u(kf16, SET_PROP_KIND_FLAGS_MASK as i64);
+        let ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+        b.ins().brif(ok, plain_writable, &[], fail_blk, &[]);
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+        let flags = b.ins().uload8(types::I32, mem_trusted, obj_addr, 5);
+        let is_plain = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
+        let restr = b.ins().band_imm_u(flags, SET_PROP_FORBIDDEN_FLAGS as i64);
+        let ok_flags = b.ins().icmp_imm_s(IntCC::Equal, restr, 0);
+        let ok = b.ins().band(is_plain, ok_flags);
+        b.ins().brif(ok, plain_writable, &[], fail_blk, &[]);
+    }
+    b.switch_to_block(plain_writable);
 
     emit_store_slot_unchecked(
         b,
@@ -932,7 +1034,7 @@ pub fn emit_store_slot_guarded(
 }
 
 /// Stores `val` into `obj_addr`'s property `slot` (inline `< 6` or overflow `>= 6`)
-/// when the caller has ALREADY dominatingly verified `(obj.flags & restricted_mask) == 0`!
+/// when the caller has ALREADY dominatingly verified `Plain && (obj.flags & SET_PROP_FORBIDDEN_FLAGS) == 0`!
 #[allow(clippy::too_many_arguments)]
 pub fn emit_store_slot_unchecked(
     b: &mut FunctionBuilder,
@@ -947,14 +1049,14 @@ pub fn emit_store_slot_unchecked(
 ) {
     let idx = slot as usize;
     if idx < INLINE_SLOTS {
+        let off = 16 + (idx as i32) * 8;
+        b.ins().store(mem_trusted, val, obj_addr, off);
         if let Some(target_shape) = target_shape_opt {
             let ts = b.ins().iconst(types::I32, target_shape as i64);
             b.ins().store(mem_trusted, ts, obj_addr, 0);
             let new_len = b.ins().iconst(types::I16, (slot + 1) as i64);
             b.ins().store(mem_trusted, new_len, obj_addr, 6);
         }
-        let off = 16 + (idx as i32) * 8;
-        b.ins().store(mem_trusted, val, obj_addr, off);
     } else {
         debug_assert!(target_shape_opt.is_none());
         let ov_idx = idx - INLINE_SLOTS;
