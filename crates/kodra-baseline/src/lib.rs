@@ -31,6 +31,9 @@ pub struct BaselineJit {
     set_ics: Vec<Box<helpers::SetPropIcCell>>,
     str_const_cells: Vec<Box<helpers::StrConstCell>>,
     str_elem_ics: Vec<Box<helpers::StrElemIcCell>>,
+    instanceof_ics: Vec<Box<kodra_vm::InstanceofIcCell>>,
+    construct_ics: Vec<Box<kodra_vm::ConstructIcCell>>,
+    call_fb_counts: Vec<Box<u8>>,
 }
 
 #[cfg(not(all(target_arch = "x86_64", unix)))]
@@ -58,6 +61,9 @@ impl BaselineJit {
                 &mut self.set_ics,
                 &mut self.str_const_cells,
                 &mut self.str_elem_ics,
+                &mut self.instanceof_ics,
+                &mut self.construct_ics,
+                &mut self.call_fb_counts,
                 vm,
                 chunk_idx,
             )

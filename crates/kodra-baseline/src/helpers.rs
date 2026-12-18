@@ -4,7 +4,7 @@
 //! returns `Value::bits()` (or `0` for void ops) on success, or `JIT_EXCEPTION_BITS`
 //! after storing the thrown `Value` in `vm.pending_exception_bits` and syncing JIT pointers.
 
-use kodra_ast::Atom;
+use kodra_ast::{atoms, Atom};
 use kodra_vm::heap::{ObjKind, UpvalueState, NO_OVERFLOW};
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
@@ -212,6 +212,9 @@ fn resolve_proto_slot_clean(vm_ref: &Vm, shape_id: u32, atom: Atom) -> Option<(u
     let mut depth = 0u32;
     while cur != INVALID_OBJ && depth < 64 {
         let pobj = vm_ref.heap.objects.get(cur as usize)?;
+        if matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+            return None;
+        }
         if (pobj.flags & FLAG_IS_PROTO) == 0 {
             return None;
         }
@@ -219,10 +222,7 @@ fn resolve_proto_slot_clean(vm_ref: &Vm, shape_id: u32, atom: Atom) -> Option<(u
             return None;
         }
         if let Some(slot) = vm_ref.heap.shapes.get(pobj.shape).lookup(atom) {
-            if pobj.kind == ObjKind::Plain && (pobj.flags & FLAG_HAS_OWN_META) == 0 {
-                return Some((cur, slot));
-            }
-            return None;
+            return Some((cur, slot));
         }
         cur = vm_ref.heap.shapes.get(pobj.shape).proto;
         depth += 1;
@@ -253,7 +253,8 @@ fn proto_chain_clean_for_transition(vm_ref: &Vm, shape_id: u32, atom: Atom) -> b
     depth < 64
 }
 
-/// Slow-path `GetProp` that populates a 2-way MRU `PropIcCell` (inline own, overflow own, or prototype).
+/// Slow-path `GetProp` that populates a 4-way MRU `PropIcCell` (inline own, overflow own, or prototype)
+/// AND records into the VM-wide `PropStubCache` for megamorphic sites.
 pub extern "C" fn baseline_get_prop_fill_ic(
     vm: *mut Vm,
     obj: u64,
@@ -265,12 +266,16 @@ pub extern "C" fn baseline_get_prop_fill_ic(
     if res == JIT_EXCEPTION_BITS {
         return res;
     }
-    let vm_ref = unsafe { &*vm };
+    let vm_ref = unsafe { &mut *vm };
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     if let Some(oid) = Value::from_bits(obj).as_obj_id() {
         let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind == ObjKind::Plain && (hdr.flags & FLAG_HAS_OWN_META) == 0 {
+        if (hdr.kind as u8) < (ObjKind::Proxy as u8)
+            && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
+        {
             let chunk_idx = (site >> 32) as usize;
             let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+            let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
             if !vm_ref.heap.accessors.is_empty()
                 && vm_ref.heap.accessors.contains_key(&(oid, atom))
             {
@@ -278,16 +283,22 @@ pub extern "C" fn baseline_get_prop_fill_ic(
             }
             let cell = unsafe { &mut *cell_ptr };
             if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                let enc = if (slot as usize) < INLINE_SLOTS {
-                    16u32 + (slot as u32) * 8
-                } else {
-                    0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-                };
-                cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
-            } else if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom)
-            {
-                let enc = 0x4000_0000 | (slot as u32);
-                cell.insert_mru(hdr.shape, enc, proto_oid, vm_ref.proto_epoch);
+                if !is_special || hdr.kind == ObjKind::Plain {
+                    let enc = if (slot as usize) < INLINE_SLOTS {
+                        16u32 + (slot as u32) * 8
+                    } else {
+                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                    };
+                    cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
+                    vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, oid, oid);
+                }
+            } else if !is_special {
+                if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom) {
+                    let enc = 0x4000_0000 | (slot as u32);
+                    let epoch = vm_ref.proto_epoch;
+                    cell.insert_mru(hdr.shape, enc, proto_oid, epoch);
+                    vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, proto_oid, oid);
+                }
             }
         }
     }
@@ -316,10 +327,11 @@ pub extern "C" fn baseline_set_prop_fill_ic(
     if res == JIT_EXCEPTION_BITS {
         return res;
     }
+    let vm_ref = unsafe { &mut *vm };
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     let Some((oid, old_shape)) = pre_info else {
         return res;
     };
-    let vm_ref = unsafe { &*vm };
     let hdr = vm_ref.heap.objects[oid as usize];
     if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
         return res;
@@ -920,4 +932,39 @@ pub extern "C" fn baseline_throw_tdz(vm: *mut Vm) -> u64 {
     let err = vm.throw_reference_error("Cannot access variable before initialization");
     vm.sync_jit_ptrs();
     fail(vm, err)
+}
+
+/// Slow-path `Op::Add` keeping `vm.strings_ptr` synced after string concatenation allocations.
+pub extern "C" fn baseline_add_slow(vm: *mut Vm, a: u64, b: u64) -> u64 {
+    let res = jit_helpers::jit_add(vm, a, b);
+    let vm_ref = unsafe { &mut *vm };
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+    res
+}
+
+/// Slow-path `Op::ConcatStr` keeping `vm.strings_ptr` synced after string allocations.
+pub extern "C" fn baseline_concat_str(vm: *mut Vm, vals_ptr: *const u64, count: u32) -> u64 {
+    let res = jit_helpers::jit_concat_str(vm, vals_ptr, count);
+    let vm_ref = unsafe { &mut *vm };
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+    res
+}
+
+/// Record polymorphic `CallSiteFeedback` from Tier-1 direct JS calls (sampled up to 4× per site).
+/// Never allocates JS heap objects and never throws.
+#[cold]
+pub extern "C" fn baseline_record_call_feedback(
+    vm: *mut Vm,
+    caller_chunk: u32,
+    pc: u32,
+    callee_chunk: u32,
+    recv_val: u64,
+) {
+    let vm_ref = unsafe { &mut *vm };
+    let recv_shape = Value::from_bits(recv_val)
+        .as_obj_id()
+        .and_then(|oid| vm_ref.heap.objects.get(oid as usize))
+        .map(|o| o.shape)
+        .unwrap_or(u32::MAX);
+    vm_ref.record_call_feedback(caller_chunk as usize, pc, callee_chunk, recv_shape);
 }
