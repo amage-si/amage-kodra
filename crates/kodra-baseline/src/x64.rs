@@ -949,5 +949,14 @@ mod tests {
             a.finish().unwrap(),
             vec![0x41, 0x0F, 0xB6, 0x4C, 0x0C, 0x04]
         );
+
+        // xor rcx, r8 => 4C 31 C1; mov ecx, dword ptr [r8 + rcx*4] => 41 8B 0C 88
+        let mut a = Assembler::with_capacity(64);
+        a.xor_rr(Reg::Rcx, Reg::R8);
+        a.mov_rm32_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 4, 0);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x4C, 0x31, 0xC1, 0x41, 0x8B, 0x0C, 0x88]
+        );
     }
 }
