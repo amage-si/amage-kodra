@@ -316,6 +316,9 @@ pub(crate) struct BindingCell {
     pub is_const: bool,
     pub initialized: bool,
     pub ns_targets: Vec<(u32, Atom)>,
+    /// Importer `(imp_oid, local_atom)` bindings waiting for this `is_const` cell to initialize
+    /// so their getter accessor can be materialized into a plain non-writable data property.
+    pub imp_targets: Vec<(u32, Atom)>,
 }
 
 #[derive(Debug, Clone)]
@@ -450,15 +453,31 @@ fn native_cell_set(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value
     Ok(Value::UNDEFINED)
 }
 
+#[inline]
+fn materialize_const_binding(vm: &mut Vm, oid: u32, atom: Atom, val: Value) {
+    vm.heap.remove_accessor(oid, atom);
+    vm.heap.set_own_prop(oid, atom, val);
+    builtins::set_prop_attrs(vm, oid, atom, false, true, false);
+    vm.heap.maybe_clear_obj_accessor(oid);
+}
+
 fn native_cell_init(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let idx = this_val.as_int().unwrap_or(0) as usize;
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let (env_oid, local_atom) = {
+    let (env_oid, local_atom, is_const) = {
         let c = &mut vm.module_state.cells[idx];
         c.initialized = true;
-        (c.env_oid, c.local_atom)
+        (c.env_oid, c.local_atom, c.is_const)
     };
-    vm.heap.set_own_prop(env_oid, local_atom, val);
+    if is_const {
+        materialize_const_binding(vm, env_oid, local_atom, val);
+        let imp_targets = std::mem::take(&mut vm.module_state.cells[idx].imp_targets);
+        for (imp_oid, imp_local) in imp_targets {
+            materialize_const_binding(vm, imp_oid, imp_local, val);
+        }
+    } else {
+        vm.heap.set_own_prop(env_oid, local_atom, val);
+    }
     let targets = vm.module_state.cells[idx].ns_targets.clone();
     for (ns_oid, export_atom) in targets {
         vm.heap.set_own_prop(ns_oid, export_atom, val);
@@ -1244,27 +1263,28 @@ fn link_batch(
                 is_const,
                 initialized: false,
                 ns_targets: Vec::new(),
+                imp_targets: Vec::new(),
             });
             vm.heap.set_own_prop(env_oid, name, Value::EMPTY);
             let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
             let set_fn = alloc_bound_cell_fn(vm, helpers.set_fn_oid, cell_idx);
             let init_fn = alloc_bound_cell_fn(vm, helpers.init_fn_oid, cell_idx);
-            vm.heap.accessors.insert(
-                (env_oid, name),
+            vm.heap.insert_accessor(
+                env_oid,
+                name,
                 Accessor {
                     getter: Some(get_fn),
                     setter: Some(set_fn),
                 },
             );
-            vm.heap.mark_obj_accessor(env_oid);
-            vm.heap.accessors.insert(
-                (init_oid, name),
+            vm.heap.insert_accessor(
+                init_oid,
+                name,
                 Accessor {
                     getter: None,
                     setter: Some(init_fn),
                 },
             );
-            vm.heap.mark_obj_accessor(init_oid);
             local_env_names.insert(name);
             local_cells.insert(name, cell_idx);
             cell_idx
@@ -1369,7 +1389,8 @@ fn link_batch(
                         ExportDefaultKind::ClassDecl(cls) => cls.name.unwrap_or(default_slot_atom),
                         ExportDefaultKind::Expr(_) => default_slot_atom,
                     };
-                    let cell = add_local_cell(vm, slot_atom, false);
+                    let is_const = slot_atom == default_slot_atom;
+                    let cell = add_local_cell(vm, slot_atom, is_const);
                     direct_exports.insert(atoms::DEFAULT, cell);
                 }
                 StmtKind::ExportNamed(decl) => {
@@ -1514,18 +1535,12 @@ fn link_batch(
             };
             let (kind, local, dep_id, imported, imp_span) = entry;
             if kind == 1 {
-                // `import * as ns from "./dep"`
+                // `import * as ns from "./dep"` — namespace object is immutable & already initialized!
                 let dep_ns_oid = lookup_ns_oid(vm, &infos, &info_idx_by_id, &dep_id);
-                let cell_idx = get_or_create_ns_cell(vm, env_oid, dep_ns_oid);
-                let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
-                vm.heap.accessors.insert(
-                    (imp_oid, local),
-                    Accessor {
-                        getter: Some(get_fn),
-                        setter: Some(imp_err_val),
-                    },
-                );
-                vm.heap.mark_obj_accessor(imp_oid);
+                let _ = get_or_create_ns_cell(vm, env_oid, dep_ns_oid);
+                vm.heap
+                    .set_own_prop(imp_oid, local, Value::from_obj_id(dep_ns_oid));
+                builtins::set_prop_attrs(vm, imp_oid, local, false, true, false);
             } else {
                 let mut visited = FxHashSet::default();
                 let target_cell = match resolve_export_in_graph(
@@ -1590,15 +1605,33 @@ fn link_batch(
                         ));
                     }
                 };
-                let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, target_cell);
-                vm.heap.accessors.insert(
-                    (imp_oid, local),
-                    Accessor {
-                        getter: Some(get_fn),
-                        setter: Some(imp_err_val),
-                    },
-                );
-                vm.heap.mark_obj_accessor(imp_oid);
+                let (t_is_const, t_initialized, t_env_oid, t_local_atom) = {
+                    let c = &vm.module_state.cells[target_cell];
+                    (c.is_const, c.initialized, c.env_oid, c.local_atom)
+                };
+                if t_is_const && t_initialized {
+                    let val = vm
+                        .heap
+                        .get_own_prop(t_env_oid, t_local_atom)
+                        .unwrap_or(Value::UNDEFINED);
+                    vm.heap.set_own_prop(imp_oid, local, val);
+                    builtins::set_prop_attrs(vm, imp_oid, local, false, true, false);
+                } else {
+                    if t_is_const {
+                        vm.module_state.cells[target_cell]
+                            .imp_targets
+                            .push((imp_oid, local));
+                    }
+                    let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, target_cell);
+                    vm.heap.insert_accessor(
+                        imp_oid,
+                        local,
+                        Accessor {
+                            getter: Some(get_fn),
+                            setter: Some(imp_err_val),
+                        },
+                    );
+                }
             }
         }
     }
@@ -1701,6 +1734,7 @@ fn get_or_create_ns_cell(vm: &mut Vm, holder_env_oid: u32, dep_ns_oid: u32) -> u
         is_const: true,
         initialized: true,
         ns_targets: Vec::new(),
+        imp_targets: Vec::new(),
     });
     vm.heap
         .set_own_prop(holder_env_oid, slot_atom, Value::from_obj_id(dep_ns_oid));

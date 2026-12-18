@@ -110,6 +110,8 @@ pub const JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL: u8 = 1 << 4;
 pub const PROP_STUB_CACHE_LEN: usize = 2048;
 pub const PROP_STUB_CACHE_MASK: usize = PROP_STUB_CACHE_LEN - 1;
 pub const PROP_STUB_HASH_MULT: u32 = 0x9E37_79B9;
+/// Sentinel `PropStubEntry::proto_oid` marking a verified negative-lookup ("property absent -> `undefined`").
+pub const PROP_STUB_MISSING: u32 = u32::MAX - 1;
 
 /// Direct-mapped 16-byte entry in `Vm::prop_stub_cache` consulted inline by Tier-1 and Tier-2 JITs.
 #[repr(C)]
@@ -584,6 +586,32 @@ pub struct Vm {
     pub(crate) async_resume_fn_oid: u32,
     /// Cached settled dummy Promise OID used as `Microtask::target_promise` for async resumes.
     pub(crate) async_dummy_prom_oid: u32,
+    // v0.7 Wave-2 JIT & VM fast-path contracts (strictly at END of Vm so offsets 0..=72 never move!)
+    /// Move-stable raw pointer to 128 pinned single-byte ASCII string IDs (`ascii_char_sids_buf`).
+    pub ascii_char_sids_ptr: *const u32,
+    ascii_char_sids_buf: Box<[u32; 128]>,
+    /// Gates populating `PROP_STUB_MISSING` into `prop_stub_cache` (`false` in Wave 1 until Wave 2
+    /// updates Baseline & Tier-2 `prop_stub_cache` probes to check `proto_oid == PROP_STUB_MISSING`).
+    pub missing_stub_enabled: bool,
+    /// `proto_epoch` snapshot at which `Array.prototype[Symbol.iterator]` and
+    /// `%ArrayIteratorPrototype%.next` were verified unmodified (auto-refreshed in `bump_proto_epoch`).
+    pub array_iter_clean_epoch: u64,
+    pub(crate) orig_iter_next: Option<Value>,
+    pub(crate) arr_iter_proto: u32,
+    pub(crate) orig_arr_iter_next: Option<Value>,
+    /// `proto_epoch` snapshot at which `RegExp.prototype.{exec,test,lastIndex}` were verified clean.
+    pub(crate) regexp_proto_clean_epoch: u64,
+    /// Original built-in function OIDs for Wave-2 direct native JIT dispatch.
+    pub orig_regexp_exec_oid: u32,
+    pub orig_str_slice_oid: u32,
+    pub orig_str_char_code_at_oid: u32,
+    pub orig_str_index_of_oid: u32,
+    pub orig_str_starts_with_oid: u32,
+    pub orig_array_pop_oid: u32,
+    pub orig_object_keys_oid: u32,
+    pub orig_reflect_own_keys_oid: u32,
+    pub orig_map_get_oid: u32,
+    pub orig_set_has_oid: u32,
 }
 
 /// Snapshot entry for `kodra profile` hotspot reporting.
@@ -755,6 +783,23 @@ const _: () = assert!(std::mem::offset_of!(Vm, proto_epoch) == 56);
 const _: () = assert!(std::mem::offset_of!(Vm, jit_entries_ptr) == 64);
 const _: () = assert!(std::mem::offset_of!(Vm, jit_entries_len) == 72);
 
+// Wave-2 JIT field offsets (strictly after fast header `0..=72`).
+pub const VM_ASCII_CHAR_SIDS_PTR_OFF: usize = std::mem::offset_of!(Vm, ascii_char_sids_ptr);
+pub const VM_ARRAY_ITER_CLEAN_EPOCH_OFF: usize = std::mem::offset_of!(Vm, array_iter_clean_epoch);
+pub const VM_ORIG_REGEXP_EXEC_OID_OFF: usize = std::mem::offset_of!(Vm, orig_regexp_exec_oid);
+pub const VM_ORIG_STR_SLICE_OID_OFF: usize = std::mem::offset_of!(Vm, orig_str_slice_oid);
+pub const VM_ORIG_STR_CHAR_CODE_AT_OID_OFF: usize =
+    std::mem::offset_of!(Vm, orig_str_char_code_at_oid);
+pub const VM_ORIG_STR_INDEX_OF_OID_OFF: usize = std::mem::offset_of!(Vm, orig_str_index_of_oid);
+pub const VM_ORIG_STR_STARTS_WITH_OID_OFF: usize =
+    std::mem::offset_of!(Vm, orig_str_starts_with_oid);
+pub const VM_ORIG_ARRAY_POP_OID_OFF: usize = std::mem::offset_of!(Vm, orig_array_pop_oid);
+pub const VM_ORIG_OBJECT_KEYS_OID_OFF: usize = std::mem::offset_of!(Vm, orig_object_keys_oid);
+pub const VM_ORIG_REFLECT_OWN_KEYS_OID_OFF: usize =
+    std::mem::offset_of!(Vm, orig_reflect_own_keys_oid);
+pub const VM_ORIG_MAP_GET_OID_OFF: usize = std::mem::offset_of!(Vm, orig_map_get_oid);
+pub const VM_ORIG_SET_HAS_OID_OFF: usize = std::mem::offset_of!(Vm, orig_set_has_oid);
+
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
@@ -917,9 +962,29 @@ impl Vm {
             unhandled_rejected_pids: Vec::new(),
             async_resume_fn_oid: INVALID_OBJ,
             async_dummy_prom_oid: INVALID_OBJ,
+            ascii_char_sids_ptr: std::ptr::null(),
+            ascii_char_sids_buf: Box::new([0u32; 128]),
+            missing_stub_enabled: false,
+            array_iter_clean_epoch: 0,
+            orig_iter_next: None,
+            arr_iter_proto: INVALID_OBJ,
+            orig_arr_iter_next: None,
+            regexp_proto_clean_epoch: 0,
+            orig_regexp_exec_oid: INVALID_OBJ,
+            orig_str_slice_oid: INVALID_OBJ,
+            orig_str_char_code_at_oid: INVALID_OBJ,
+            orig_str_index_of_oid: INVALID_OBJ,
+            orig_str_starts_with_oid: INVALID_OBJ,
+            orig_array_pop_oid: INVALID_OBJ,
+            orig_object_keys_oid: INVALID_OBJ,
+            orig_reflect_own_keys_oid: INVALID_OBJ,
+            orig_map_get_oid: INVALID_OBJ,
+            orig_set_has_oid: INVALID_OBJ,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
+        *vm.ascii_char_sids_buf = vm.heap.ascii_char_sids;
+        vm.ascii_char_sids_ptr = vm.ascii_char_sids_buf.as_ptr();
         for (slot, name) in [
             "undefined",
             "object",
@@ -939,11 +1004,65 @@ impl Vm {
         if vm.heap.regexp_proto != INVALID_OBJ {
             let rp = vm.heap.regexp_proto;
             vm.orig_regexp_exec_val = vm.heap.get_own_prop(rp, atoms::EXEC).unwrap_or(Value::EMPTY);
+            vm.orig_regexp_exec_oid = vm.orig_regexp_exec_val.as_obj_id().unwrap_or(INVALID_OBJ);
             vm.orig_regexp_test_val = vm.heap.get_own_prop(rp, atoms::TEST).unwrap_or(Value::EMPTY);
             vm.orig_regexp_test_oid = vm.orig_regexp_test_val.as_obj_id().unwrap_or(INVALID_OBJ);
             if let Some(acc) = vm.heap.accessors.get(&(rp, atoms::LAST_INDEX)) {
                 vm.orig_regexp_li_getter = acc.getter.unwrap_or(Value::EMPTY);
                 vm.orig_regexp_li_setter = acc.setter.unwrap_or(Value::EMPTY);
+            }
+        }
+        if vm.heap.string_proto != INVALID_OBJ {
+            let sp = vm.heap.string_proto;
+            vm.orig_str_slice_oid = vm
+                .heap
+                .get_own_prop(sp, atoms::SLICE)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+            vm.orig_str_char_code_at_oid = vm
+                .heap
+                .get_own_prop(sp, atoms::CHAR_CODE_AT)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+            vm.orig_str_index_of_oid = vm
+                .heap
+                .get_own_prop(sp, atoms::INDEX_OF)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+            vm.orig_str_starts_with_oid = vm
+                .heap
+                .get_own_prop(sp, atoms::STARTS_WITH)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+        }
+        if let Some(obj_ctor) = vm.get_global(atoms::OBJECT).and_then(Value::as_obj_id) {
+            vm.orig_object_keys_oid = vm
+                .heap
+                .get_own_prop(obj_ctor, atoms::KEYS)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+        }
+        if vm.heap.map_proto != INVALID_OBJ {
+            vm.orig_map_get_oid = vm
+                .heap
+                .get_own_prop(vm.heap.map_proto, atoms::GET)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+        }
+        if vm.heap.set_proto != INVALID_OBJ {
+            vm.orig_set_has_oid = vm
+                .heap
+                .get_own_prop(vm.heap.set_proto, atoms::HAS)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+        }
+        if vm.heap.iterator_proto != INVALID_OBJ {
+            vm.orig_iter_next = vm.heap.get_own_prop(vm.heap.iterator_proto, atoms::NEXT);
+        }
+        if let Some(a_aip) = vm.interner.lookup("\x01arr_iter_proto") {
+            if let Some(aip) = vm.get_global(a_aip).and_then(Value::as_obj_id) {
+                vm.arr_iter_proto = aip;
+                vm.orig_arr_iter_next = vm.heap.get_own_prop(aip, atoms::NEXT);
             }
         }
         if let Some(arr_ctor) = vm.get_global(atoms::ARRAY).and_then(Value::as_obj_id) {
@@ -976,6 +1095,11 @@ impl Vm {
             {
                 vm.orig_array_push_oid = oid;
             }
+            vm.orig_array_pop_oid = vm
+                .heap
+                .get_own_prop(vm.heap.array_proto, atoms::POP)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
         }
         if vm.heap.weak_map_proto != INVALID_OBJ {
             if let Some(oid) = vm
@@ -1008,6 +1132,12 @@ impl Vm {
             {
                 vm.orig_reflect_set_oid = oid;
             }
+            let own_keys_atom = vm.interner.intern("ownKeys");
+            vm.orig_reflect_own_keys_oid = vm
+                .heap
+                .get_own_prop(reflect_oid, own_keys_atom)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
         }
         vm.hydrate_builtin_protos();
         vm.init_generator_protos();
@@ -1086,6 +1216,8 @@ impl Vm {
             vm.clean_object_proto_shape = vm.heap.objects[vm.heap.object_proto as usize].shape;
         }
         vm.array_or_obj_proto_has_accessor = false;
+        vm.heap.sync_accessor_tracking();
+        vm.refresh_array_iter_clean_epoch();
         vm.heap.alloc_since_gc = 0;
         vm.sync_jit_ptrs();
         vm
@@ -1870,15 +2002,204 @@ impl Vm {
 
     #[inline(always)]
     pub fn bump_proto_epoch(&mut self) {
-        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        let next = self.proto_epoch.wrapping_add(1);
+        self.proto_epoch = if next == 0 { 1 } else { next };
         self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+        if self.orig_array_iter.is_some() {
+            self.refresh_array_iter_clean_epoch();
+        }
     }
 
     #[inline(always)]
     pub fn note_proto_mutation(&mut self, oid: u32) {
+        if self.heap.accessors.len() != self.heap.accessors_tracked_len {
+            self.heap.sync_accessor_tracking();
+        }
         if self.heap.is_proto(oid) {
             self.bump_proto_epoch();
         }
+    }
+
+    /// Re-verify whether `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next`
+    /// remain unmodified and sync `array_iter_clean_epoch = proto_epoch` when clean.
+    pub fn refresh_array_iter_clean_epoch(&mut self) -> bool {
+        let clean = self.check_array_iter_unmodified();
+        if clean {
+            self.array_iter_clean_epoch = self.proto_epoch;
+        } else {
+            self.array_iter_clean_epoch = 0;
+        }
+        clean
+    }
+
+    fn check_array_iter_unmodified(&self) -> bool {
+        let Some(sym_atom) = self.sym_iter_atom else {
+            return false;
+        };
+        let Some(orig_arr_it) = self.orig_array_iter else {
+            return false;
+        };
+        let ap = self.heap.array_proto;
+        if ap == INVALID_OBJ
+            || !self.heap.is_proto(ap)
+            || self.heap.accessors.contains_key(&(ap, sym_atom))
+            || self.heap.get_own_prop(ap, sym_atom) != Some(orig_arr_it)
+        {
+            return false;
+        }
+        let ip = self.heap.iterator_proto;
+        if ip != INVALID_OBJ {
+            if !self.heap.is_proto(ip)
+                || self.heap.accessors.contains_key(&(ip, atoms::NEXT))
+                || self.heap.get_own_prop(ip, atoms::NEXT) != self.orig_iter_next
+            {
+                return false;
+            }
+        }
+        let aip = self.arr_iter_proto;
+        if aip != INVALID_OBJ {
+            if !self.heap.is_proto(aip)
+                || self.heap.accessors.contains_key(&(aip, atoms::NEXT))
+                || self.heap.get_own_prop(aip, atoms::NEXT) != self.orig_arr_iter_next
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verify that `oid`'s entire prototype chain is clean and lacks `atom` (no Proxy, no
+    /// ModuleNamespace, no accessor, no own/inherited slot), marking every prototype object
+    /// in the chain with `FLAG_IS_PROTO` so any future mutation bumps `proto_epoch`.
+    pub fn proto_chain_is_clean_missing(&mut self, oid: u32, atom: Atom) -> bool {
+        let obj = self.heap.objects[oid as usize];
+        if (obj.kind as u8) >= (ObjKind::Proxy as u8) {
+            return false;
+        }
+        if matches!(
+            atom,
+            atoms::LENGTH | atoms::NAME | atoms::SIZE | atoms::LAST_INDEX
+        ) {
+            return false;
+        }
+        let resolved = self.interner.resolve(atom);
+        if resolved.starts_with("__kodra_priv_") {
+            return false;
+        }
+        if matches!(obj.kind, ObjKind::Array | ObjKind::TypedArray)
+            && parse_canonical_array_index(resolved).is_some()
+        {
+            return false;
+        }
+        let check_all_acc = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+        let bloom_hit = !self.heap.accessors.is_empty()
+            && (check_all_acc
+                || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
+        let mut cur = oid;
+        let mut depth = 0usize;
+        while cur != INVALID_OBJ && depth < 64 {
+            let co = self.heap.objects[cur as usize];
+            if matches!(co.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+                || (cur != oid && co.kind == ObjKind::TypedArray)
+            {
+                return false;
+            }
+            if cur != oid {
+                self.heap.mark_as_proto(cur);
+            }
+            let sh = self.heap.shapes.get(co.shape);
+            if bloom_hit
+                && (check_all_acc || sh.has_own_accessor)
+                && self.heap.accessors.contains_key(&(cur, atom))
+            {
+                return false;
+            }
+            if sh.lookup(atom).is_some() {
+                return false;
+            }
+            cur = sh.proto;
+            depth += 1;
+        }
+        cur == INVALID_OBJ
+    }
+
+    /// Record a verified negative lookup ("property absent -> `Value::UNDEFINED`") into the
+    /// VM-wide 2048-entry `PropStubCache` (`proto_oid = PROP_STUB_MISSING`).
+    #[inline]
+    pub fn record_prop_stub_missing(&mut self, obj_kind: ObjKind, shape_id: u32, atom: Atom) {
+        if (obj_kind as u8) >= (ObjKind::Proxy as u8) || obj_kind == ObjKind::TypedArray {
+            return;
+        }
+        if self.heap.shapes.get(shape_id).has_own_accessor {
+            return;
+        }
+        if matches!(
+            atom,
+            atoms::LENGTH | atoms::NAME | atoms::SIZE | atoms::LAST_INDEX
+        ) {
+            return;
+        }
+        let resolved = self.interner.resolve(atom);
+        if resolved.starts_with("__kodra_priv_") {
+            return;
+        }
+        if obj_kind == ObjKind::Array && parse_canonical_array_index(resolved).is_some() {
+            return;
+        }
+        if self.prop_stub_epoch != self.proto_epoch {
+            for e in self.prop_stub_cache.iter_mut() {
+                if e.proto_oid != INVALID_OBJ {
+                    *e = PropStubEntry::EMPTY;
+                }
+            }
+            self.prop_stub_epoch = self.proto_epoch;
+        }
+        let idx = prop_stub_index(shape_id, atom.0);
+        self.prop_stub_cache[idx] = PropStubEntry {
+            shape_id,
+            atom_id: atom.0,
+            enc: 0,
+            proto_oid: PROP_STUB_MISSING,
+        };
+    }
+
+    /// Ensure `shape_id` is cached in `heap.shape_own_keys_cache` (returns `true` iff clean:
+    /// `!has_own_accessor`, zero internal/symbol keys, zero canonical array index keys, and fits
+    /// within the 4096-entry cache cap).
+    #[inline]
+    pub(crate) fn ensure_shape_own_keys_cache(&mut self, shape_id: crate::shape::ShapeId) -> bool {
+        if self.heap.shape_own_keys_cache.contains_key(&shape_id) {
+            return true;
+        }
+        self.populate_shape_own_keys_cache_cold(shape_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn populate_shape_own_keys_cache_cold(&mut self, shape_id: crate::shape::ShapeId) -> bool {
+        if self.heap.shape_own_keys_cache.len() >= 4096 {
+            return false;
+        }
+        let sh = self.heap.shapes.get(shape_id);
+        if sh.has_own_accessor {
+            return false;
+        }
+        for &atom in &sh.prop_order {
+            let s = self.interner.resolve(atom);
+            if s.starts_with('\x01') || parse_canonical_array_index(s).is_some() {
+                return false;
+            }
+        }
+        let atoms_vec = sh.prop_order.clone();
+        let mut sids = Vec::with_capacity(atoms_vec.len());
+        for &atom in &atoms_vec {
+            let v = self.atom_to_str_val(atom);
+            sids.push(v.as_str_id().unwrap());
+        }
+        self.heap
+            .shape_own_keys_cache
+            .insert(shape_id, (atoms_vec, sids));
+        true
     }
 
     /// Record a clean data property lookup into the VM-wide 2048-entry `PropStubCache`.
@@ -3584,11 +3905,23 @@ impl Vm {
                 let slot = ic.slot;
                 return Ok(self.heap.get_slot(oid, slot));
             }
-            // Monomorphic prototype-method IC HIT!
-            if ic.state == 3 && ic.shape_id == obj_shape {
+            // Monomorphic prototype-method IC HIT (epoch-guarded)!
+            if ic.state == 3
+                && ic.shape_id == obj_shape
+                && ic.target_shape_id == (self.proto_epoch as u32)
+                && (self.proto_epoch >> 32) == 0
+            {
                 let proto_obj = ic.proto_obj;
                 let slot = ic.slot;
                 return Ok(self.heap.get_slot(proto_obj, slot));
+            }
+            // Monomorphic negative-lookup ("absent -> undefined") IC HIT (epoch-guarded)!
+            if ic.state == 5
+                && ic.shape_id == obj_shape
+                && ic.target_shape_id == (self.proto_epoch as u32)
+                && (self.proto_epoch >> 32) == 0
+            {
+                return Ok(Value::UNDEFINED);
             }
             // 4-way Polymorphic IC HIT!
             if ic.state == 4 {
@@ -3596,11 +3929,20 @@ impl Vm {
                 for i in 0..n {
                     let e = ic.entries[i];
                     if e.shape_id == obj_shape {
-                        return Ok(if e.kind == 1 {
-                            self.heap.get_slot(oid, e.slot)
-                        } else {
-                            self.heap.get_slot(e.proto_obj, e.slot)
-                        });
+                        if e.kind == 1 {
+                            return Ok(self.heap.get_slot(oid, e.slot));
+                        } else if e.kind == 3
+                            && e.target_shape_id == (self.proto_epoch as u32)
+                            && (self.proto_epoch >> 32) == 0
+                        {
+                            return Ok(self.heap.get_slot(e.proto_obj, e.slot));
+                        } else if e.kind == 2
+                            && e.target_shape_id == (self.proto_epoch as u32)
+                            && (self.proto_epoch >> 32) == 0
+                        {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        break;
                     }
                 }
             }
@@ -3637,23 +3979,53 @@ impl Vm {
                     return Ok(Value::from_str_id(self.heap.alloc_string(s)));
                 }
             }
-            // Check getter accessor (slow path -> set exact op_pc before invoking JS!)
-            if let Some(acc) = self.find_accessor(oid, atom) {
-                if let Some(getter) = acc.getter {
-                    if op_pc != PC_UNKNOWN {
-                        self.set_top_frame_pc(op_pc);
+            // Single-pass prototype chain walk: skips `accessors` completely when bloom misses,
+            // and checks both `has_own_accessor` + `shape.lookup` in ONE walk when bloom hits!
+            let check_all_acc = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+            let maybe_accessor = !self.heap.accessors.is_empty()
+                && (check_all_acc
+                    || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
+            let found_prop: Option<(Value, u32, u16)> = if !maybe_accessor {
+                self.heap.get_prop_chain(oid, atom)
+            } else {
+                let mut cur = oid;
+                let mut depth = 0usize;
+                let mut hit = None;
+                let mut hit_acc: Option<crate::heap::Accessor> = None;
+                while cur != INVALID_OBJ && depth < 64 {
+                    let shape_id = self.heap.objects[cur as usize].shape;
+                    let shape = self.heap.shapes.get(shape_id);
+                    if check_all_acc || shape.has_own_accessor {
+                        if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
+                            hit_acc = Some(acc.clone());
+                            break;
+                        }
                     }
-                    return self.call_value(getter, obj_val, &[]);
+                    if let Some(slot) = shape.lookup(atom) {
+                        hit = Some((self.heap.get_slot(cur, slot), cur, slot));
+                        break;
+                    }
+                    cur = shape.proto;
+                    depth += 1;
                 }
-                if self.interner.resolve(atom).starts_with("__kodra_priv_") {
-                    return Err(self.throw_type_error(
-                        "Cannot read private member from an object whose class has only a setter",
-                    ));
+                if let Some(acc) = hit_acc {
+                    if let Some(getter) = acc.getter {
+                        if op_pc != PC_UNKNOWN {
+                            self.set_top_frame_pc(op_pc);
+                        }
+                        return self.call_value(getter, obj_val, &[]);
+                    }
+                    if self.interner.resolve(atom).starts_with("__kodra_priv_") {
+                        return Err(self.throw_type_error(
+                            "Cannot read private member from an object whose class has only a setter",
+                        ));
+                    }
+                    return Ok(Value::UNDEFINED);
                 }
-                return Ok(Value::UNDEFINED);
-            }
-            // Full prototype chain lookup + IC populate (mono -> 4-way PIC -> mega)
-            if let Some((val, owner, slot)) = self.heap.get_prop_chain(oid, atom) {
+                hit
+            };
+            // IC populate (mono -> 4-way PIC -> mega)
+            if let Some((val, owner, slot)) = found_prop {
                 // Never cache Function.prototype.{length,name} on Closure/BoundFn shape (virtual own props!)
                 if (atom == atoms::LENGTH || atom == atoms::NAME)
                     && matches!(obj_kind, ObjKind::Closure | ObjKind::BoundFn)
@@ -3667,43 +4039,73 @@ impl Vm {
                 if !self.heap.shapes.get(obj_shape).has_own_accessor {
                     self.record_prop_stub(obj_kind, obj_shape, atom, slot, owner, oid);
                     let kind = if owner == oid { 1u8 } else { 3u8 };
-                    let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
-                    match ic_mut.state {
-                        0 => {
-                            ic_mut.shape_id = obj_shape;
-                            ic_mut.slot = slot;
-                            ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
-                            ic_mut.state = kind;
-                            ic_mut.pic_len = 1;
-                            ic_mut.entries[0] = PicEntry {
-                                shape_id: obj_shape,
-                                target_shape_id: obj_shape,
-                                proto_obj: ic_mut.proto_obj,
-                                slot,
-                                kind,
-                                _pad: 0,
-                            };
-                        }
-                        1 | 3 if ic_mut.shape_id != obj_shape => {
-                            ic_mut.entries[1] = PicEntry {
-                                shape_id: obj_shape,
-                                target_shape_id: obj_shape,
-                                proto_obj: if kind == 3 { owner } else { u32::MAX },
-                                slot,
-                                kind,
-                                _pad: 0,
-                            };
-                            ic_mut.pic_len = 2;
-                            ic_mut.state = 4;
-                        }
-                        4 => {
-                            let len = ic_mut.pic_len as usize;
-                            let already = (0..len).any(|i| ic_mut.entries[i].shape_id == obj_shape);
-                            if !already {
-                                if len < PIC_MAX {
+                    if kind == 1 || (self.proto_epoch >> 32) == 0 {
+                        let target_val = if kind == 3 {
+                            self.proto_epoch as u32
+                        } else {
+                            obj_shape
+                        };
+                        let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
+                        match ic_mut.state {
+                            0 | 5 => {
+                                ic_mut.shape_id = obj_shape;
+                                ic_mut.target_shape_id = target_val;
+                                ic_mut.slot = slot;
+                                ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                                ic_mut.state = kind;
+                                ic_mut.pic_len = 1;
+                                ic_mut.entries[0] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: target_val,
+                                    proto_obj: ic_mut.proto_obj,
+                                    slot,
+                                    kind,
+                                    _pad: 0,
+                                };
+                            }
+                            3 if ic_mut.shape_id == obj_shape => {
+                                ic_mut.target_shape_id = target_val;
+                                ic_mut.slot = slot;
+                                ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                                ic_mut.state = kind;
+                                ic_mut.entries[0] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: target_val,
+                                    proto_obj: ic_mut.proto_obj,
+                                    slot,
+                                    kind,
+                                    _pad: 0,
+                                };
+                            }
+                            1 | 3 if ic_mut.shape_id != obj_shape => {
+                                ic_mut.entries[1] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: target_val,
+                                    proto_obj: if kind == 3 { owner } else { u32::MAX },
+                                    slot,
+                                    kind,
+                                    _pad: 0,
+                                };
+                                ic_mut.pic_len = 2;
+                                ic_mut.state = 4;
+                            }
+                            4 => {
+                                let len = ic_mut.pic_len as usize;
+                                if let Some(pos) =
+                                    (0..len).find(|&i| ic_mut.entries[i].shape_id == obj_shape)
+                                {
+                                    ic_mut.entries[pos] = PicEntry {
+                                        shape_id: obj_shape,
+                                        target_shape_id: target_val,
+                                        proto_obj: if kind == 3 { owner } else { u32::MAX },
+                                        slot,
+                                        kind,
+                                        _pad: 0,
+                                    };
+                                } else if len < PIC_MAX {
                                     ic_mut.entries[len] = PicEntry {
                                         shape_id: obj_shape,
-                                        target_shape_id: obj_shape,
+                                        target_shape_id: target_val,
                                         proto_obj: if kind == 3 { owner } else { u32::MAX },
                                         slot,
                                         kind,
@@ -3714,8 +4116,8 @@ impl Vm {
                                     ic_mut.state = 255;
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 return Ok(val);
@@ -3727,6 +4129,102 @@ impl Vm {
                 return Err(self.throw_type_error(
                     "Cannot read private member from an object whose class did not declare it",
                 ));
+            }
+            // Cache verified negative lookup (`undefined`) when the prototype chain is completely clean.
+            if self.proto_chain_is_clean_missing(oid, atom) {
+                if self.missing_stub_enabled {
+                    self.record_prop_stub_missing(obj_kind, obj_shape, atom);
+                }
+                if obj_kind == ObjKind::Plain && (self.proto_epoch >> 32) == 0 {
+                    let ep32 = self.proto_epoch as u32;
+                    let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
+                    match ic_mut.state {
+                        0 => {
+                            ic_mut.shape_id = obj_shape;
+                            ic_mut.target_shape_id = ep32;
+                            ic_mut.slot = 0;
+                            ic_mut.proto_obj = INVALID_OBJ;
+                            ic_mut.state = 5;
+                            ic_mut.pic_len = 1;
+                            ic_mut.entries[0] = PicEntry {
+                                shape_id: obj_shape,
+                                target_shape_id: ep32,
+                                proto_obj: INVALID_OBJ,
+                                slot: 0,
+                                kind: 2,
+                                _pad: 0,
+                            };
+                        }
+                        3 if ic_mut.shape_id == obj_shape && ic_mut.target_shape_id != ep32 => {
+                            ic_mut.target_shape_id = ep32;
+                            ic_mut.slot = 0;
+                            ic_mut.proto_obj = INVALID_OBJ;
+                            ic_mut.state = 5;
+                            ic_mut.pic_len = 1;
+                            ic_mut.entries[0] = PicEntry {
+                                shape_id: obj_shape,
+                                target_shape_id: ep32,
+                                proto_obj: INVALID_OBJ,
+                                slot: 0,
+                                kind: 2,
+                                _pad: 0,
+                            };
+                        }
+                        5 => {
+                            if ic_mut.shape_id == obj_shape {
+                                ic_mut.target_shape_id = ep32;
+                                ic_mut.entries[0].target_shape_id = ep32;
+                            } else {
+                                ic_mut.entries[1] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: ep32,
+                                    proto_obj: INVALID_OBJ,
+                                    slot: 0,
+                                    kind: 2,
+                                    _pad: 0,
+                                };
+                                ic_mut.pic_len = 2;
+                                ic_mut.state = 4;
+                            }
+                        }
+                        4 => {
+                            let len = ic_mut.pic_len as usize;
+                            if (0..len).all(|i| ic_mut.entries[i].kind == 2) {
+                                if let Some(pos) =
+                                    (0..len).find(|&i| ic_mut.entries[i].shape_id == obj_shape)
+                                {
+                                    ic_mut.entries[pos].target_shape_id = ep32;
+                                } else if len < PIC_MAX {
+                                    ic_mut.entries[len] = PicEntry {
+                                        shape_id: obj_shape,
+                                        target_shape_id: ep32,
+                                        proto_obj: INVALID_OBJ,
+                                        slot: 0,
+                                        kind: 2,
+                                        _pad: 0,
+                                    };
+                                    ic_mut.pic_len = (len + 1) as u8;
+                                } else {
+                                    ic_mut.state = 255;
+                                }
+                            } else if let Some(pos) = (0..len).find(|&i| {
+                                ic_mut.entries[i].shape_id == obj_shape
+                                    && ic_mut.entries[i].kind == 3
+                                    && ic_mut.entries[i].target_shape_id != ep32
+                            }) {
+                                ic_mut.entries[pos] = PicEntry {
+                                    shape_id: obj_shape,
+                                    target_shape_id: ep32,
+                                    proto_obj: INVALID_OBJ,
+                                    slot: 0,
+                                    kind: 2,
+                                    _pad: 0,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             return Ok(Value::UNDEFINED);
         }
@@ -4437,20 +4935,40 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn find_accessor(&self, obj_id: u32, atom: Atom) -> Option<crate::heap::Accessor> {
         if self.heap.accessors.is_empty() {
             return None;
         }
+        let check_all = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+        if !check_all && (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) == 0 {
+            return None;
+        }
+        self.find_accessor_slow(obj_id, atom, check_all)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_accessor_slow(
+        &self,
+        obj_id: u32,
+        atom: Atom,
+        check_all: bool,
+    ) -> Option<crate::heap::Accessor> {
         let mut cur = obj_id;
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
-            if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
-                return Some(acc.clone());
+            let shape_id = self.heap.objects[cur as usize].shape;
+            let shape = self.heap.shapes.get(shape_id);
+            if check_all || shape.has_own_accessor {
+                if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
+                    return Some(acc.clone());
+                }
             }
-            if self.heap.get_own_prop(cur, atom).is_some() {
+            if shape.lookup(atom).is_some() {
                 return None;
             }
-            cur = self.heap.get_proto(cur);
+            cur = shape.proto;
             depth += 1;
         }
         None
@@ -4603,8 +5121,18 @@ impl Vm {
         if let Some(sid) = obj_val.as_str_id() {
             if let Some(idx) = key_val.as_int() {
                 if idx >= 0 {
-                    let s = self.heap.str_ref(sid);
-                    if let Some(ch) = s.chars().nth(idx as usize) {
+                    let u = idx as usize;
+                    let js = &self.heap.strings[sid as usize];
+                    if js.is_ascii_fast() {
+                        let bytes = js.as_bytes();
+                        if u < bytes.len() {
+                            let b = unsafe { *bytes.get_unchecked(u) };
+                            return Ok(Value::from_str_id(self.heap.ascii_char_sids[b as usize]));
+                        }
+                        return Ok(Value::UNDEFINED);
+                    }
+                    let s = js.as_str();
+                    if let Some(ch) = s.chars().nth(u) {
                         let mut buf = [0u8; 4];
                         let cs = ch.encode_utf8(&mut buf);
                         return Ok(Value::from_str_id(self.heap.alloc_str(cs)));
@@ -4614,8 +5142,18 @@ impl Vm {
             }
             let key_str = self.val_to_rust_string(key_val);
             if let Some(idx) = parse_canonical_array_index(&key_str) {
-                let s = self.heap.str_ref(sid);
-                if let Some(ch) = s.chars().nth(idx as usize) {
+                let u = idx as usize;
+                let js = &self.heap.strings[sid as usize];
+                if js.is_ascii_fast() {
+                    let bytes = js.as_bytes();
+                    if u < bytes.len() {
+                        let b = unsafe { *bytes.get_unchecked(u) };
+                        return Ok(Value::from_str_id(self.heap.ascii_char_sids[b as usize]));
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                let s = js.as_str();
+                if let Some(ch) = s.chars().nth(u) {
                     let mut buf = [0u8; 4];
                     let cs = ch.encode_utf8(&mut buf);
                     return Ok(Value::from_str_id(self.heap.alloc_str(cs)));
@@ -4834,8 +5372,8 @@ impl Vm {
                     return self.set_array_index(oid, obj.extra as usize, idx, val, false);
                 }
             }
-            if !self.heap.accessors.is_empty() {
-                self.heap.accessors.remove(&(oid, atom));
+            if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
+                self.heap.maybe_clear_obj_accessor(oid);
             }
             self.heap.set_own_prop(oid, atom, val);
             if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
@@ -4848,8 +5386,8 @@ impl Vm {
         };
         if let Some(sym_id) = key_prim.as_sym_id() {
             let atom = self.symbol_key_atom(sym_id);
-            if !self.heap.accessors.is_empty() {
-                self.heap.accessors.remove(&(oid, atom));
+            if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
+                self.heap.maybe_clear_obj_accessor(oid);
             }
             self.heap.set_own_prop(oid, atom, val);
             if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
@@ -4881,8 +5419,8 @@ impl Vm {
             }
         }
         let atom = self.interner.intern(&key_str);
-        if !self.heap.accessors.is_empty() {
-            self.heap.accessors.remove(&(oid, atom));
+        if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
+            self.heap.maybe_clear_obj_accessor(oid);
         }
         self.heap.set_own_prop(oid, atom, val);
         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
@@ -7773,11 +8311,23 @@ impl Vm {
                                 self.regs[base + ins.dst as usize] = self.heap.get_slot(oid, slot);
                                 continue;
                             }
-                            if ic.state == 3 && ic.shape_id == o.shape {
+                            if ic.state == 3
+                                && ic.shape_id == o.shape
+                                && ic.target_shape_id == (self.proto_epoch as u32)
+                                && (self.proto_epoch >> 32) == 0
+                            {
                                 let proto_obj = ic.proto_obj;
                                 let slot = ic.slot;
                                 self.regs[base + ins.dst as usize] =
                                     self.heap.get_slot(proto_obj, slot);
+                                continue;
+                            }
+                            if ic.state == 5
+                                && ic.shape_id == o.shape
+                                && ic.target_shape_id == (self.proto_epoch as u32)
+                                && (self.proto_epoch >> 32) == 0
+                            {
+                                self.regs[base + ins.dst as usize] = Value::UNDEFINED;
                                 continue;
                             }
                         }
@@ -7857,8 +8407,10 @@ impl Vm {
                                 try_or_throw!(Err(err));
                             }
                         }
-                        if !self.heap.accessors.is_empty() {
-                            self.heap.accessors.remove(&(oid, atom));
+                        if !self.heap.accessors.is_empty()
+                            && self.heap.remove_accessor(oid, atom).is_some()
+                        {
+                            self.heap.maybe_clear_obj_accessor(oid);
                         }
                         self.heap.set_own_prop(oid, atom, val);
                         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
@@ -8835,7 +9387,9 @@ impl Vm {
             Ok(false)
         } else {
             self.note_proto_mutation(oid);
-            self.heap.accessors.remove(&(oid, atom));
+            if self.heap.remove_accessor(oid, atom).is_some() {
+                self.heap.maybe_clear_obj_accessor(oid);
+            }
             let _ = self.heap.delete_own_prop(oid, atom);
             if oid == self.global_obj {
                 self.clear_global_slot(atom);
@@ -8889,7 +9443,9 @@ impl Vm {
                 Ok(false)
             } else {
                 self.note_proto_mutation(oid);
-                self.heap.accessors.remove(&(oid, atom));
+                if self.heap.remove_accessor(oid, atom).is_some() {
+                    self.heap.maybe_clear_obj_accessor(oid);
+                }
                 Ok(self.heap.delete_own_prop(oid, atom))
             }
         } else {
@@ -8934,7 +9490,9 @@ impl Vm {
                 } else {
                     self.heap.arrays[o_extra as usize][idx] = Value::EMPTY;
                     if let Some(a) = self.interner.lookup(&k) {
-                        self.heap.accessors.remove(&(oid, a));
+                        if self.heap.remove_accessor(oid, a).is_some() {
+                            self.heap.maybe_clear_obj_accessor(oid);
+                        }
                     }
                     Ok(true)
                 }
@@ -9123,6 +9681,40 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn exec_for_in_keys(&mut self, obj: Value) -> Result<Value, Value> {
+        if let Some(oid) = obj.as_obj_id() {
+            let o = self.heap.objects[oid as usize];
+            if o.kind == ObjKind::Plain
+                && (o.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+                && o.shape != 0
+            {
+                let proto = self.heap.shapes.get(o.shape).proto;
+                let proto_clean = proto == INVALID_OBJ
+                    || (proto == self.heap.object_proto
+                        && self.heap.objects[proto as usize].shape
+                            == self.clean_object_proto_shape);
+                if proto_clean && self.ensure_shape_own_keys_cache(o.shape) {
+                    let n = self.heap.shape_own_keys_cache[&o.shape].1.len();
+                    if n <= 64 {
+                        let mut stack = [Value::UNDEFINED; 64];
+                        {
+                            let sids = &self.heap.shape_own_keys_cache[&o.shape].1;
+                            for (i, &sid) in sids.iter().enumerate() {
+                                stack[i] = Value::from_str_id(sid);
+                            }
+                        }
+                        return Ok(Value::from_obj_id(
+                            self.heap.alloc_array_from_slice(&stack[..n]),
+                        ));
+                    }
+                    let vals: Vec<Value> = self.heap.shape_own_keys_cache[&o.shape]
+                        .1
+                        .iter()
+                        .map(|&sid| Value::from_str_id(sid))
+                        .collect();
+                    return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
+                }
+            }
+        }
         let mut keys = Vec::new();
         if let Some(oid) = obj.as_obj_id() {
             let (o_kind, o_extra) = {
@@ -10872,8 +11464,10 @@ impl Vm {
                     let val = cg_get!(ins.a);
                     let atom = self.program.chunks[cur_chunk_idx].prop_ics[ins.b as usize].atom;
                     if let Some(oid) = obj.as_obj_id() {
-                        if !self.heap.accessors.is_empty() {
-                            self.heap.accessors.remove(&(oid, atom));
+                        if !self.heap.accessors.is_empty()
+                            && self.heap.remove_accessor(oid, atom).is_some()
+                        {
+                            self.heap.maybe_clear_obj_accessor(oid);
                         }
                         self.heap.set_own_prop(oid, atom, val);
                         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
@@ -11918,7 +12512,11 @@ impl Vm {
                                 }
                                 continue;
                             }
-                            if ic.state == 3 && ic.shape_id == o_shape {
+                            if ic.state == 3
+                                && ic.shape_id == o_shape
+                                && ic.target_shape_id == (self.proto_epoch as u32)
+                                && (self.proto_epoch >> 32) == 0
+                            {
                                 let po = unsafe {
                                     self.heap.objects.get_unchecked(ic.proto_obj as usize)
                                 };
@@ -12922,7 +13520,7 @@ impl Vm {
         match kind {
             0 => {
                 let has_meta = (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
-                if has_meta && self.heap.accessors.remove(&(oid, atom)).is_some() {
+                if has_meta && self.heap.remove_accessor(oid, atom).is_some() {
                     self.heap.maybe_clear_obj_accessor(oid);
                 }
                 self.heap.set_own_prop(oid, atom, func);
@@ -12936,16 +13534,7 @@ impl Vm {
             }
             1 => {
                 self.heap.delete_own_prop(oid, atom);
-                let acc = self
-                    .heap
-                    .accessors
-                    .entry((oid, atom))
-                    .or_insert(crate::heap::Accessor {
-                        getter: None,
-                        setter: None,
-                    });
-                acc.getter = Some(func);
-                self.heap.mark_obj_accessor(oid);
+                self.heap.set_accessor_getter(oid, atom, func);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
                     self.array_or_obj_proto_has_accessor = true;
                 }
@@ -12953,16 +13542,7 @@ impl Vm {
             }
             2 => {
                 self.heap.delete_own_prop(oid, atom);
-                let acc = self
-                    .heap
-                    .accessors
-                    .entry((oid, atom))
-                    .or_insert(crate::heap::Accessor {
-                        getter: None,
-                        setter: None,
-                    });
-                acc.setter = Some(func);
-                self.heap.mark_obj_accessor(oid);
+                self.heap.set_accessor_setter(oid, atom, func);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
                     self.array_or_obj_proto_has_accessor = true;
                 }

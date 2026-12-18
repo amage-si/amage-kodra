@@ -56,6 +56,42 @@ fn str_pool_bucket_for_cap(cap: usize) -> Option<usize> {
     }
 }
 
+/// Fast single-pass SSE2 check for pure ASCII (`0x00..=0x7F`, 64 bytes/iter on x86_64).
+#[inline(always)]
+pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            use std::arch::x86_64::*;
+            unsafe {
+                let ptr = bytes.as_ptr();
+                let mut i = 0usize;
+                while i + 64 <= len {
+                    let c0 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let c1 = _mm_loadu_si128(ptr.add(i + 16) as *const __m128i);
+                    let c2 = _mm_loadu_si128(ptr.add(i + 32) as *const __m128i);
+                    let c3 = _mm_loadu_si128(ptr.add(i + 48) as *const __m128i);
+                    let or_all = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
+                    if _mm_movemask_epi8(or_all) != 0 {
+                        return false;
+                    }
+                    i += 64;
+                }
+                while i + 16 <= len {
+                    let c = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    if _mm_movemask_epi8(c) != 0 {
+                        return false;
+                    }
+                    i += 16;
+                }
+                return bytes[i..].is_ascii();
+            }
+        }
+    }
+    bytes.is_ascii()
+}
+
 /// Tag byte at offset 23:
 /// - `0xFF`: HEAP-allocated `(ptr, len, cap)` (`JsStrHeapRepr`).
 /// - `0xFE`: ZERO-COPY SLICE `(ptr, len, owner_sid)` borrowing from a `0xFF` root (`JsStrSliceRepr`).
@@ -210,12 +246,19 @@ impl JsStr {
     #[inline(always)]
     unsafe fn from_slice_raw(ptr: *const u8, len: u32, owner_sid: u32, ascii_flag: u8) -> Self {
         debug_assert!((len as usize) >= JS_STR_SLICE_MIN_LEN);
+        let flag = if ascii_flag != 0 {
+            ascii_flag
+        } else if is_ascii_simd(unsafe { std::slice::from_raw_parts(ptr, len as usize) }) {
+            1
+        } else {
+            2
+        };
         Self(JsStrInner {
             slice: JsStrSliceRepr {
                 ptr,
                 len,
                 owner_sid,
-                ascii_flag,
+                ascii_flag: flag,
                 _pad: [0; 6],
                 tag: JS_STR_SLICE_TAG,
             },
@@ -282,24 +325,34 @@ impl JsStr {
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
-    /// O(1) amortized ASCII check: inline strings (<= 24B) check inline bytes in 3 cycles;
-    /// heap (`0xFF`) and slice (`0xFE`) strings compute `is_ascii()` at most once and cache in byte 16.
+    /// Zero-TLS O(1) pure-ASCII check (`&self`, zero `&mut` needed!):
+    /// - Inline strings (`0..=24B`): branchless 3-word SWAR mask (4 cycles).
+    /// - Heap (`0xFF`) and slice (`0xFE`) strings: single byte load (`bytes[16] == 1`, always
+    ///   populated on construction so `ascii_flag` is strictly `1` or `2`).
     #[inline(always)]
-    pub fn is_ascii_cached(&mut self) -> bool {
+    pub fn is_ascii_fast(&self) -> bool {
         unsafe {
             if self.0.bytes[23] < JS_STR_SLICE_TAG {
-                self.as_bytes().is_ascii()
-            } else {
-                let f = self.0.bytes[16];
-                if f != 0 {
-                    f == 1
-                } else {
-                    let ascii = self.as_bytes().is_ascii();
-                    self.0.bytes[16] = if ascii { 1 } else { 2 };
-                    ascii
+                #[cfg(target_endian = "little")]
+                {
+                    let w = self.0.words;
+                    ((w[0] | w[1] | (w[2] & 0x00FF_FFFF_FFFF_FFFF)) & 0x8080_8080_8080_8080) == 0
                 }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    self.as_bytes().is_ascii()
+                }
+            } else {
+                debug_assert!(self.0.bytes[16] == 1 || self.0.bytes[16] == 2);
+                self.0.bytes[16] == 1
             }
         }
+    }
+
+    /// O(1) ASCII check (delegates directly to zero-TLS `is_ascii_fast()`).
+    #[inline(always)]
+    pub fn is_ascii_cached(&mut self) -> bool {
+        self.is_ascii_fast()
     }
 
     #[inline(always)]
@@ -339,6 +392,13 @@ impl JsStr {
     fn steal_heap_string_with_ascii(mut s: String, ascii_flag: u8) -> Self {
         debug_assert!(!Self::fits_inline(s.as_bytes()));
         assert!(s.len() <= u32::MAX as usize, "JS string exceeds 4 GiB limit");
+        let resolved_ascii = if ascii_flag != 0 {
+            ascii_flag
+        } else if is_ascii_simd(s.as_bytes()) {
+            1
+        } else {
+            2
+        };
         if (s.capacity() > 4096 && s.capacity() > s.len().saturating_mul(2))
             || s.capacity() > u32::MAX as usize
         {
@@ -350,7 +410,7 @@ impl JsStr {
                 ptr: s.as_mut_ptr(),
                 len: s.len() as u32,
                 cap: s.capacity() as u32,
-                ascii_flag,
+                ascii_flag: resolved_ascii,
                 _pad: [0; 6],
                 tag: JS_STR_HEAP_TAG,
             },
@@ -1197,6 +1257,12 @@ pub struct Heap {
     pub module_namespaces: Vec<ModuleNamespaceData>,
     pub symbols: Vec<Option<Box<str>>>,
     pub accessors: FxHashMap<(u32, Atom), Accessor>,
+    /// 64-bit bloom filter of `Atom`s currently present in `self.accessors` (`1u64 << (atom.0 & 63)`).
+    /// Enables 1-cycle rejection in `Vm::find_accessor` when no object in the heap defines an accessor for `atom`.
+    pub accessor_atoms_bloom: u64,
+    /// Last `self.accessors.len()` observed by `insert_accessor`/`remove_accessor`/`sync_accessor_tracking`.
+    /// Guards against external crates inserting directly into `heap.accessors` without updating the bloom filter.
+    pub(crate) accessors_tracked_len: usize,
     pub shapes: ShapeTable,
 
     // Built-in prototype object IDs (initialized on VM startup)
@@ -1343,6 +1409,12 @@ pub struct Heap {
     /// Shape-indexed cache of enumerable own string key `str_id`s for fast `Object.keys` on clean
     /// plain objects (cleared unconditionally in `gc.rs` `collect_garbage()` so no stale `str_id` survives GC).
     pub shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
+    /// Shape-indexed cache of `(Vec<Atom>, Vec<u32>)` own property keys for clean `ObjKind::Plain`
+    /// objects (`Reflect.ownKeys`, `own_property_keys_ordered`, `Object.values`/`entries`, `for..in`).
+    /// Cleared unconditionally in `gc.rs` `collect_garbage()` and capped at 4096 entries.
+    pub shape_own_keys_cache: FxHashMap<ShapeId, (Vec<Atom>, Vec<u32>)>,
+    /// Permanently GC-rooted single-byte ASCII string IDs (`0..128`) for O(1) zero-alloc `str[i]`/`charAt`.
+    pub ascii_char_sids: [u32; 128],
     /// Shapes verified safe for O(1) direct-copy `{ ...src }` spread (`proto == object_proto`,
     /// `!has_own_accessor`, no internal `\x01` keys other than `\x01sym:`). Shapes are immutable so this never stales.
     pub clean_spread_shapes: FxHashSet<ShapeId>,
@@ -1363,9 +1435,9 @@ impl Heap {
             objects: Vec::with_capacity(1536),
             overflow_slots: Vec::with_capacity(64),
             overflow_headers: Vec::with_capacity(64),
-            // Startup interns ~392 strings: 512 avoids waste while preventing startup reallocs.
-            strings: Vec::with_capacity(512),
-            str_intern: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            // Startup interns ~392 strings + 128 pinned ASCII chars: 768 avoids startup reallocs.
+            strings: Vec::with_capacity(768),
+            str_intern: FxHashMap::with_capacity_and_hasher(768, Default::default()),
             arrays: Vec::with_capacity(32),
             array_headers: Vec::with_capacity(32),
             array_sparse_lengths: FxHashMap::default(),
@@ -1396,6 +1468,8 @@ impl Heap {
             module_namespaces: Vec::new(),
             symbols: Vec::with_capacity(16),
             accessors: FxHashMap::default(),
+            accessor_atoms_bloom: 0,
+            accessors_tracked_len: 0,
             shapes: ShapeTable::new(),
             object_proto: INVALID_OBJ,
             array_proto: INVALID_OBJ,
@@ -1516,12 +1590,24 @@ impl Heap {
             str_pool_demand_mask: 0,
             has_str_slices: false,
             shape_keys_cache: FxHashMap::default(),
+            shape_own_keys_cache: FxHashMap::default(),
+            ascii_char_sids: [0u32; 128],
             clean_spread_shapes: FxHashSet::default(),
             gc_scratch: crate::gc::GcScratch::default(),
         };
         // String 0 is always empty string ""
         heap.strings.push(JsStr::EMPTY);
         heap.str_intern.insert(JsStr::EMPTY, 0);
+        // Strings 1..=128 are the permanently GC-rooted single-byte ASCII table (0x00..=0x7F).
+        for b in 0u8..128u8 {
+            let buf = [b];
+            let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+            let js = JsStr::from_str_inline(s);
+            let sid = heap.strings.len() as u32;
+            heap.strings.push(js.clone());
+            heap.str_intern.insert(js, sid);
+            heap.ascii_char_sids[b as usize] = sid;
+        }
         // BigInt 0 is always `0n` and BigInt 1 is always `1n` (pinned GC roots)
         heap.bigint_zero_id = heap.alloc_bigint(BigIntVal::zero());
         heap.bigint_one_id = heap.alloc_bigint(BigIntVal::from_u64(1));
@@ -1931,6 +2017,12 @@ impl Heap {
         if len == 0 {
             return 0;
         }
+        if len == 1 {
+            let b = unsafe { *s.as_bytes().get_unchecked(0) };
+            if b < 128 {
+                return self.ascii_char_sids[b as usize];
+            }
+        }
         if len <= STR_INTERN_MAX_LEN {
             let sb = s.as_bytes();
             let (slot, tag) = Self::str_l1_slot_tag(sb);
@@ -1965,6 +2057,12 @@ impl Heap {
         let len = s.len();
         if len == 0 {
             return 0;
+        }
+        if len == 1 {
+            let b = unsafe { *s.as_bytes().get_unchecked(0) };
+            if b < 128 {
+                return self.ascii_char_sids[b as usize];
+            }
         }
         if len <= STR_INTERN_MAX_LEN {
             let sb = s.as_bytes();
@@ -2003,6 +2101,33 @@ impl Heap {
             s,
         );
         self.alloc_string_slot(js)
+    }
+
+    /// Zero-copy-capable slice allocator for `self.strings[input_sid][start..end]`:
+    /// - Empty -> `0`
+    /// - 1-byte ASCII -> pinned `ascii_char_sids[b]` (zero alloc, zero hash!)
+    /// - Full string -> `input_sid`
+    /// - `>= 48B` -> depth-1 zero-copy `0xFE` slice (`alloc_str_slice_from_parent`)
+    /// - `<= 32B` -> canonical interned inline/short string
+    #[inline]
+    pub fn alloc_str_slice(&mut self, input_sid: u32, start: usize, end: usize) -> u32 {
+        let slice_len = end - start;
+        if slice_len == 0 {
+            return 0;
+        }
+        if slice_len == 1 {
+            let b = unsafe {
+                *self
+                    .strings
+                    .get_unchecked(input_sid as usize)
+                    .as_bytes()
+                    .get_unchecked(start)
+            };
+            if b < 128 {
+                return self.ascii_char_sids[b as usize];
+            }
+        }
+        self.alloc_str_slice_from_parent(input_sid, start, end)
     }
 
     /// Allocate a depth-1 zero-copy `0xFE` slice of `self.strings[parent_sid][byte_start..byte_end]`
@@ -2594,6 +2719,77 @@ impl Heap {
                 self.objects[obj_id as usize].shape = self.shapes.clear_accessor_shape(cur);
             }
         }
+    }
+
+    /// Record an accessor on `(oid, atom)`, updating `accessor_atoms_bloom`, `has_own_accessor`,
+    /// and `accessors_tracked_len` in one atomic operation.
+    #[inline]
+    pub fn insert_accessor(&mut self, oid: u32, atom: Atom, acc: Accessor) {
+        self.accessors.insert((oid, atom), acc);
+        self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
+        self.mark_obj_accessor(oid);
+        self.accessors_tracked_len = self.accessors.len();
+    }
+
+    /// Set or update the getter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
+    #[inline]
+    pub fn set_accessor_getter(&mut self, oid: u32, atom: Atom, getter: Value) {
+        let entry = self.accessors.entry((oid, atom)).or_insert(Accessor {
+            getter: None,
+            setter: None,
+        });
+        entry.getter = Some(getter);
+        self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
+        self.mark_obj_accessor(oid);
+        self.accessors_tracked_len = self.accessors.len();
+    }
+
+    /// Set or update the setter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
+    #[inline]
+    pub fn set_accessor_setter(&mut self, oid: u32, atom: Atom, setter: Value) {
+        let entry = self.accessors.entry((oid, atom)).or_insert(Accessor {
+            getter: None,
+            setter: None,
+        });
+        entry.setter = Some(setter);
+        self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
+        self.mark_obj_accessor(oid);
+        self.accessors_tracked_len = self.accessors.len();
+    }
+
+    /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` synchronized.
+    #[inline]
+    pub fn remove_accessor(&mut self, oid: u32, atom: Atom) -> Option<Accessor> {
+        let prev = self.accessors.remove(&(oid, atom));
+        if prev.is_some() {
+            if self.accessors.is_empty() {
+                self.accessor_atoms_bloom = 0;
+            }
+            self.accessors_tracked_len = self.accessors.len();
+        }
+        prev
+    }
+
+    /// Rebuild `accessor_atoms_bloom`, ensure every owner in `self.accessors` has `has_own_accessor`,
+    /// and synchronize `accessors_tracked_len`. Called once after startup builtins, after GC pruning,
+    /// and defensively if an external crate inserts directly into `self.accessors`.
+    pub fn sync_accessor_tracking(&mut self) {
+        let mut bloom = 0u64;
+        let mut unmarked: Vec<u32> = Vec::new();
+        for &(oid, atom) in self.accessors.keys() {
+            bloom |= 1u64 << (atom.0 & 63);
+            if oid != INVALID_OBJ && (oid as usize) < self.objects.len() {
+                let sh = self.objects[oid as usize].shape;
+                if !self.shapes.get(sh).has_own_accessor {
+                    unmarked.push(oid);
+                }
+            }
+        }
+        for oid in unmarked {
+            self.mark_obj_accessor(oid);
+        }
+        self.accessor_atoms_bloom = bloom;
+        self.accessors_tracked_len = self.accessors.len();
     }
 
     #[inline]

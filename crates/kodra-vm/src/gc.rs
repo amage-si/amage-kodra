@@ -868,6 +868,10 @@ impl Vm {
 
         // String 0 is always the pinned empty string `""` (referenced directly as str_id 0).
         ms.marked_strings.set(0);
+        // Permanently pinned single-byte ASCII table (0x00..=0x7F).
+        for &sid in &self.heap.ascii_char_sids {
+            ms.marked_strings.set(sid as usize);
+        }
         // Pinned `0n` and `1n` BigInt singletons are always live.
         ms.marked_bigints.set(self.heap.bigint_zero_id as usize);
         ms.marked_bigints.set(self.heap.bigint_one_id as usize);
@@ -1005,13 +1009,15 @@ impl Vm {
             self.orig_set_iter,
             self.orig_iter_proto_iter,
             self.orig_gen_next,
+            self.orig_iter_next,
+            self.orig_arr_iter_next,
         ]
         .into_iter()
         .flatten()
         {
             ms.mark_value(v);
         }
-        // v0.6.1 pinned `typeof` string singletons & built-in fast-path function OIDs
+        // v0.6.1 / v0.7 pinned `typeof` string singletons & built-in fast-path function OIDs
         for &bits in &self.typeof_str_bits {
             if bits != 0 {
                 ms.mark_value(Value::from_bits(bits));
@@ -1022,6 +1028,17 @@ impl Vm {
             self.orig_array_is_array_oid,
             self.orig_regexp_test_oid,
             self.orig_fn_has_instance_oid,
+            self.arr_iter_proto,
+            self.orig_regexp_exec_oid,
+            self.orig_str_slice_oid,
+            self.orig_str_char_code_at_oid,
+            self.orig_str_index_of_oid,
+            self.orig_str_starts_with_oid,
+            self.orig_array_pop_oid,
+            self.orig_object_keys_oid,
+            self.orig_reflect_own_keys_oid,
+            self.orig_map_get_oid,
+            self.orig_set_has_oid,
         ] {
             if oid != INVALID_OBJ {
                 ms.mark_obj(oid);
@@ -1225,9 +1242,18 @@ impl Vm {
 
         // Prune dead accessor entries (owner object was not marked live -> drop entry & reclaim table)
         if !self.heap.accessors.is_empty() {
+            let before = self.heap.accessors.len();
             self.heap
                 .accessors
                 .retain(|&(oid, _), _| ms.marked_objects.get(oid as usize));
+            if self.heap.accessors.len() != before {
+                let mut bloom = 0u64;
+                for &(_, atom) in self.heap.accessors.keys() {
+                    bloom |= 1u64 << (atom.0 & 63);
+                }
+                self.heap.accessor_atoms_bloom = bloom;
+                self.heap.accessors_tracked_len = self.heap.accessors.len();
+            }
             if self.heap.accessors.capacity() > 512
                 && self.heap.accessors.len().saturating_mul(4) < self.heap.accessors.capacity()
             {
@@ -1571,6 +1597,9 @@ impl Vm {
 
         if !self.heap.shape_keys_cache.is_empty() {
             self.heap.shape_keys_cache.clear();
+        }
+        if !self.heap.shape_own_keys_cache.is_empty() {
+            self.heap.shape_own_keys_cache.clear();
         }
 
         if under_oom_pressure {

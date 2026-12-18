@@ -1473,7 +1473,9 @@ fn obj_delete(vm: &mut Vm, oid: u32, key: Value) -> Result<bool, Value> {
     }
 
     vm.note_proto_mutation(oid);
-    vm.heap.accessors.remove(&(oid, atom));
+    if vm.heap.remove_accessor(oid, atom).is_some() {
+        vm.heap.maybe_clear_obj_accessor(oid);
+    }
     vm.heap.delete_own_prop(oid, atom);
 
     // Prevent implicit `length`/`name` re-synthesis after deletion on functions.
@@ -1510,6 +1512,14 @@ fn obj_own_keys(vm: &mut Vm, oid: u32) -> Result<Vec<Value>, Value> {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Proxy {
         return proxy_own_keys(vm, oid);
+    }
+    if obj.kind == ObjKind::Plain
+        && (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+        && obj.shape != 0
+        && vm.ensure_shape_own_keys_cache(obj.shape)
+    {
+        let sids = &vm.heap.shape_own_keys_cache[&obj.shape].1;
+        return Ok(sids.iter().map(|&s| Value::from_str_id(s)).collect());
     }
 
     let mut seen: FxHashSet<Atom> = FxHashSet::default();
@@ -3660,6 +3670,32 @@ fn reflect_is_extensible(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Va
 
 fn reflect_own_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let (oid, _) = require_reflect_target(vm, args, "ownKeys")?;
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Plain
+        && (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+        && obj.shape != 0
+        && vm.ensure_shape_own_keys_cache(obj.shape)
+    {
+        let n = vm.heap.shape_own_keys_cache[&obj.shape].1.len();
+        if n <= 64 {
+            let mut stack = [Value::UNDEFINED; 64];
+            {
+                let sids = &vm.heap.shape_own_keys_cache[&obj.shape].1;
+                for (i, &sid) in sids.iter().enumerate() {
+                    stack[i] = Value::from_str_id(sid);
+                }
+            }
+            return Ok(Value::from_obj_id(
+                vm.heap.alloc_array_from_slice(&stack[..n]),
+            ));
+        }
+        let vals: Vec<Value> = vm.heap.shape_own_keys_cache[&obj.shape]
+            .1
+            .iter()
+            .map(|&sid| Value::from_str_id(sid))
+            .collect();
+        return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&vals)));
+    }
     let keys = obj_own_keys(vm, oid)?;
     Ok(Value::from_obj_id(vm.heap.alloc_array(keys)))
 }
@@ -5606,8 +5642,7 @@ fn wrap_realm_proto_accessors_and_methods(
                     s,
                 )?);
             }
-            vm.heap.accessors.insert((err_proto, a_stack), acc);
-            vm.heap.mark_obj_accessor(err_proto);
+            vm.heap.insert_accessor(err_proto, a_stack, acc);
         }
     }
 
@@ -5638,8 +5673,7 @@ fn wrap_realm_proto_accessors_and_methods(
                         g,
                     )?);
                 }
-                vm.heap.accessors.insert((re_proto, a), acc);
-                vm.heap.mark_obj_accessor(re_proto);
+                vm.heap.insert_accessor(re_proto, a, acc);
             }
         }
     }
@@ -5700,8 +5734,7 @@ fn copy_own_props_and_accessors(vm: &mut Vm, src_oid: u32, dst_oid: u32) {
         .collect();
     for (a, acc) in accs {
         let attrs = get_prop_attrs(vm, src_oid, a);
-        vm.heap.accessors.insert((dst_oid, a), acc);
-        vm.heap.mark_obj_accessor(dst_oid);
+        vm.heap.insert_accessor(dst_oid, a, acc);
         vm.heap.objects[dst_oid as usize].flags |= FLAG_HAS_OWN_META;
         if let Some((w, e, c)) = attrs {
             set_prop_attrs(vm, dst_oid, a, w, e, c);
