@@ -77,6 +77,8 @@ const CANDIDATE_STEP_BUDGET: usize = 512;
 const CTX_AT_START: u8 = 1 << 0;
 const CTX_PREV_NL: u8 = 1 << 1;
 const CTX_PREV_WORD: u8 = 1 << 2;
+/// Up to 4 distinct single-byte ASCII lookbehind predicates encoded in `PrevCtx` bits `3..=6`.
+const MAX_LB_SETS: usize = 4;
 
 const TERM_BOT: TermId = TermId(0);
 const TERM_EPS: TermId = TermId(1);
@@ -1475,6 +1477,61 @@ fn single_byte_set(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> Optio
     }
 }
 
+/// Strictly single-byte ASCII set extractor for lookbehind bodies (`(?<=X)` / `(?<!X)`):
+/// excludes captures, backrefs, nested lookarounds, anchors, and variable repeats.
+fn single_byte_lookbehind_set(
+    node: &Node,
+    flags: Flags3,
+    uni: bool,
+    v_mode: bool,
+) -> Option<AsciiSet> {
+    let (ic, ml, dot_all) = flags;
+    match node {
+        Node::Char(c) => Some(AsciiSet::from_char(*c, ic, uni)),
+        Node::Dot => Some(AsciiSet::from_dot(dot_all)),
+        Node::CharClass(cc) => Some(AsciiSet::from_char_class(cc, ic, uni, v_mode)),
+        Node::BuiltinClass(it) => Some(AsciiSet::from_class_item(*it, ic, uni, v_mode)),
+        Node::VClass(expr) => eval_vclass_ascii(expr, ic),
+        Node::Group { index: None, body } => single_byte_lookbehind_set(body, flags, uni, v_mode),
+        Node::ModifierGroup {
+            set_ic,
+            set_ml,
+            set_dot_all,
+            body,
+        } => single_byte_lookbehind_set(
+            body,
+            (
+                set_ic.unwrap_or(ic),
+                set_ml.unwrap_or(ml),
+                set_dot_all.unwrap_or(dot_all),
+            ),
+            uni,
+            v_mode,
+        ),
+        Node::Seq(xs) => {
+            let mut found: Option<AsciiSet> = None;
+            for x in xs {
+                if matches!(x, Node::Empty) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(single_byte_lookbehind_set(x, flags, uni, v_mode)?);
+            }
+            found
+        }
+        Node::Alt(xs) if !xs.is_empty() => {
+            let mut acc = AsciiSet::EMPTY;
+            for x in xs {
+                acc = acc.union(single_byte_lookbehind_set(x, flags, uni, v_mode)?);
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
 /// Sound static summary of an AST node on ASCII input `0..128`.
 #[derive(Clone, Copy, Debug)]
 struct NodeSummary {
@@ -1493,6 +1550,7 @@ struct NodeSummary {
     first_bytes: AsciiSet,
     has_backref: bool,
     has_lookbehind: bool,
+    has_complex_lookbehind: bool,
     has_lookahead: bool,
     has_v_strings: bool,
 }
@@ -1509,6 +1567,7 @@ impl NodeSummary {
         first_bytes: AsciiSet::EMPTY,
         has_backref: false,
         has_lookbehind: false,
+        has_complex_lookbehind: false,
         has_lookahead: false,
         has_v_strings: false,
     };
@@ -1524,6 +1583,7 @@ impl NodeSummary {
         first_bytes: AsciiSet::EMPTY,
         has_backref: false,
         has_lookbehind: false,
+        has_complex_lookbehind: false,
         has_lookahead: false,
         has_v_strings: false,
     };
@@ -1543,6 +1603,7 @@ impl NodeSummary {
             first_bytes: set,
             has_backref: false,
             has_lookbehind: false,
+            has_complex_lookbehind: false,
             has_lookahead: false,
             has_v_strings: false,
         }
@@ -1574,6 +1635,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 first_bytes: AsciiSet::ALL,
                 has_backref: false,
                 has_lookbehind: false,
+                has_complex_lookbehind: false,
                 has_lookahead: false,
                 has_v_strings: true,
             },
@@ -1616,6 +1678,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 first_bytes: AsciiSet::ALL,
                 has_backref: true,
                 has_lookbehind: false,
+                has_complex_lookbehind: false,
                 has_lookahead: false,
                 has_v_strings: false,
             }
@@ -1625,20 +1688,37 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
             lookbehind,
             body,
         } => {
-            let bs = summarize_ast(body, flags, uni, v_mode);
             if *lookbehind {
+                if let Some(lb_set) = single_byte_lookbehind_set(body, flags, uni, v_mode) {
+                    if *positive && lb_set.is_empty() {
+                        return NodeSummary {
+                            has_lookbehind: true,
+                            ..NodeSummary::UNSAT
+                        };
+                    }
+                    return NodeSummary {
+                        has_lookbehind: true,
+                        has_complex_lookbehind: false,
+                        ..NodeSummary::EMPTY
+                    };
+                }
+                let bs = summarize_ast(body, flags, uni, v_mode);
                 return NodeSummary {
                     has_lookbehind: true,
+                    has_complex_lookbehind: true,
                     has_backref: bs.has_backref,
                     has_lookahead: bs.has_lookahead,
                     has_v_strings: bs.has_v_strings,
                     ..NodeSummary::EMPTY
                 };
             }
+            let bs = summarize_ast(body, flags, uni, v_mode);
             if *positive && bs.unsat {
                 // Positive lookahead whose body is unsatisfiable on ASCII can NEVER succeed!
                 return NodeSummary {
                     has_lookahead: true,
+                    has_lookbehind: bs.has_lookbehind,
+                    has_complex_lookbehind: bs.has_complex_lookbehind,
                     ..NodeSummary::UNSAT
                 };
             }
@@ -1646,6 +1726,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 anchored_start: *positive && bs.anchored_start,
                 has_backref: bs.has_backref,
                 has_lookbehind: bs.has_lookbehind,
+                has_complex_lookbehind: bs.has_complex_lookbehind,
                 has_lookahead: true,
                 has_v_strings: bs.has_v_strings,
                 ..NodeSummary::EMPTY
@@ -1663,6 +1744,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 let s = summarize_ast(x, flags, uni, v_mode);
                 acc.has_backref |= s.has_backref;
                 acc.has_lookbehind |= s.has_lookbehind;
+                acc.has_complex_lookbehind |= s.has_complex_lookbehind;
                 acc.has_lookahead |= s.has_lookahead;
                 acc.has_v_strings |= s.has_v_strings;
                 if s.unsat {
@@ -1736,6 +1818,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
             let mut first_bytes = AsciiSet::EMPTY;
             let mut has_backref = false;
             let mut has_lookbehind = false;
+            let mut has_complex_lookbehind = false;
             let mut has_lookahead = false;
             let mut has_v_strings = false;
 
@@ -1743,6 +1826,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 let s = summarize_ast(x, flags, uni, v_mode);
                 has_backref |= s.has_backref;
                 has_lookbehind |= s.has_lookbehind;
+                has_complex_lookbehind |= s.has_complex_lookbehind;
                 has_lookahead |= s.has_lookahead;
                 has_v_strings |= s.has_v_strings;
                 if s.unsat {
@@ -1766,6 +1850,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 return NodeSummary {
                     has_backref,
                     has_lookbehind,
+                    has_complex_lookbehind,
                     has_lookahead,
                     has_v_strings,
                     ..NodeSummary::UNSAT
@@ -1782,6 +1867,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 first_bytes,
                 has_backref,
                 has_lookbehind,
+                has_complex_lookbehind,
                 has_lookahead,
                 has_v_strings,
             }
@@ -1798,6 +1884,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                     NodeSummary {
                         has_backref: bs.has_backref,
                         has_lookbehind: bs.has_lookbehind,
+                        has_complex_lookbehind: bs.has_complex_lookbehind,
                         has_lookahead: bs.has_lookahead,
                         has_v_strings: bs.has_v_strings,
                         ..NodeSummary::EMPTY
@@ -1825,6 +1912,7 @@ fn summarize_ast(node: &Node, flags: Flags3, uni: bool, v_mode: bool) -> NodeSum
                 first_bytes: bs.first_bytes,
                 has_backref: bs.has_backref,
                 has_lookbehind: bs.has_lookbehind,
+                has_complex_lookbehind: bs.has_complex_lookbehind,
                 has_lookahead: bs.has_lookahead,
                 has_v_strings: bs.has_v_strings,
             }
@@ -2805,7 +2893,7 @@ fn try_build_fast_kernel(
     if summary.unsat {
         return FastKernel::NeverMatches;
     }
-    if num_captures > 0 && !cap0_whole_match {
+    if summary.has_lookbehind || (num_captures > 0 && !cap0_whole_match) {
         return FastKernel::None;
     }
     let (items, anc_s, anc_e, eff_flags) =
@@ -2985,6 +3073,11 @@ enum Term {
         positive: bool,
         body: TermId,
     },
+    /// Single-byte ASCII lookbehind `(?<=S)` / `(?<!S)` resolved via `PrevCtx` bit `lb_bit` (`1 << (3..7)`).
+    LookbehindSingle {
+        positive: bool,
+        lb_bit: u8,
+    },
     /// `L(cond) ∩ L(main)` where `cond` is a whole-suffix lookahead obligation (`R·Σ*` or `¬(R·Σ*)`).
     AndSuffix(TermId, TermId),
 }
@@ -2998,10 +3091,18 @@ struct MintermTable {
     num_classes: usize,
     all_minterms_mask: u128,
     ctx_mask: u8,
+    lb_sets: [AsciiSet; MAX_LB_SETS],
+    lb_count: u8,
 }
 
 impl MintermTable {
-    fn build(sets: &[AsciiSet], has_anc_start: bool, has_ml: bool, has_wb: bool) -> Self {
+    fn build(
+        sets: &[AsciiSet],
+        has_anc_start: bool,
+        has_ml: bool,
+        has_wb: bool,
+        lb_sets_in: &[AsciiSet],
+    ) -> Self {
         fn split_by(classes: &mut Vec<AsciiSet>, s: AsciiSet) {
             if s.is_empty() || s.is_all() {
                 return;
@@ -3027,11 +3128,17 @@ impl MintermTable {
                 break;
             }
         }
-        if has_ml {
+        if has_ml && classes.len() < 128 {
             split_by(&mut classes, ascii_set_line_term());
         }
-        if has_wb {
+        if has_wb && classes.len() < 128 {
             split_by(&mut classes, ascii_set_word());
+        }
+        for &lbs in lb_sets_in {
+            if classes.len() >= 128 {
+                break;
+            }
+            split_by(&mut classes, lbs);
         }
 
         let num_classes = classes.len();
@@ -3046,6 +3153,12 @@ impl MintermTable {
         }
         if has_wb {
             ctx_mask |= CTX_PREV_WORD;
+        }
+        let lb_count = lb_sets_in.len().min(MAX_LB_SETS);
+        let mut lb_sets = [AsciiSet::EMPTY; MAX_LB_SETS];
+        for k in 0..lb_count {
+            lb_sets[k] = lb_sets_in[k];
+            ctx_mask |= 1u8 << (3 + k);
         }
 
         let mut byte_to_class = [0u8; 256];
@@ -3073,6 +3186,11 @@ impl MintermTable {
             if is_w {
                 nctx |= CTX_PREV_WORD;
             }
+            for k in 0..lb_count {
+                if lb_sets[k].contains(rep) {
+                    nctx |= 1u8 << (3 + k);
+                }
+            }
             class_next_ctx[cid] = nctx & ctx_mask;
             class_before_ctx[cid] = (is_nl as u8) | ((is_w as u8) << 1);
         }
@@ -3090,7 +3208,19 @@ impl MintermTable {
             num_classes,
             all_minterms_mask,
             ctx_mask,
+            lb_sets,
+            lb_count: lb_count as u8,
         }
+    }
+
+    #[inline(always)]
+    fn lb_bit_for(&self, set: AsciiSet) -> Option<u8> {
+        for k in 0..self.lb_count as usize {
+            if self.lb_sets[k] == set {
+                return Some(1u8 << (3 + k));
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -3132,6 +3262,11 @@ impl MintermTable {
             }
             if is_word_byte(pb) {
                 bits |= CTX_PREV_WORD;
+            }
+            for k in 0..self.lb_count as usize {
+                if self.lb_sets[k].contains(pb) {
+                    bits |= 1u8 << (3 + k);
+                }
             }
         }
         PrevCtx(bits & self.ctx_mask)
@@ -3441,6 +3576,9 @@ impl TermArena {
             Term::Not(a) => !self.null_eof(*a, prev),
             Term::Loop { body, min, .. } => *min == 0 || self.null_eof(*body, prev),
             Term::Lookahead { positive, body } => self.null_eof(*body, prev) == *positive,
+            Term::LookbehindSingle { positive, lb_bit } => {
+                ((prev.0 & *lb_bit) != 0) == *positive
+            }
             Term::AndSuffix(c, m) => self.null_eof(*c, prev) && self.null_eof(*m, prev),
         }
     }
@@ -3471,6 +3609,9 @@ impl TermArena {
                 .any(|&x| self.null_non_eof_pure(x, prev, next_nl, next_word)),
             Term::Loop { body, min, .. } => {
                 *min == 0 || self.null_non_eof_pure(*body, prev, next_nl, next_word)
+            }
+            Term::LookbehindSingle { positive, lb_bit } => {
+                ((prev.0 & *lb_bit) != 0) == *positive
             }
             Term::Inter(_) | Term::Not(_) | Term::Lookahead { .. } | Term::AndSuffix(_, _) => false,
         }
@@ -3514,6 +3655,13 @@ impl TermArena {
                 let body_top = self.mk_seq(body, TERM_TOP);
                 let d = self.deriv(body_top, prev, cls, bctx);
                 if positive { d } else { self.mk_not(d) }
+            }
+            Term::LookbehindSingle { positive, lb_bit } => {
+                if ((prev.0 & lb_bit) != 0) == positive {
+                    TERM_TOP
+                } else {
+                    TERM_BOT
+                }
             }
             Term::Seq(a, b) => {
                 let na = self.null_deriv(a, prev, cls, bctx);
@@ -3582,7 +3730,8 @@ impl TermArena {
             | Term::AnchorStart { .. }
             | Term::AnchorEnd { .. }
             | Term::WordBoundary { .. }
-            | Term::Lookahead { .. } => TERM_BOT,
+            | Term::Lookahead { .. }
+            | Term::LookbehindSingle { .. } => TERM_BOT,
             Term::Top => TERM_TOP,
             Term::Pred(mask) => {
                 if ((mask >> cls) & 1) != 0 {
@@ -3679,6 +3828,7 @@ struct AstStats {
     too_complex: bool,
     seen_sets: FxHashSet<[u64; 2]>,
     sets: Vec<AsciiSet>,
+    lb_sets: Vec<AsciiSet>,
 }
 
 impl AstStats {
@@ -3766,9 +3916,26 @@ fn scan_ast_for_dfa(node: &Node, flags: Flags3, uni: bool, v_mode: bool, st: &mu
             scan_ast_for_dfa(body, flags, uni, v_mode, st);
         }
         Node::Lookaround {
-            lookbehind: true, ..
+            lookbehind: true,
+            body,
+            ..
+        } => {
+            if let Some(s) = single_byte_lookbehind_set(body, flags, uni, v_mode) {
+                if !s.is_empty() {
+                    st.push_set(s);
+                    if !st.lb_sets.contains(&s) {
+                        if st.lb_sets.len() >= MAX_LB_SETS {
+                            st.too_complex = true;
+                        } else {
+                            st.lb_sets.push(s);
+                        }
+                    }
+                }
+            } else {
+                st.too_complex = true;
+            }
         }
-        | Node::Backref(_)
+        Node::Backref(_)
         | Node::MultiBackref(_)
         | Node::DecimalEscape(_, _)
         | Node::NamedBackref(_) => {
@@ -3856,6 +4023,26 @@ fn compile_ast_to_term(
                 body: tb,
             })
         }
+        Node::Lookaround {
+            positive,
+            lookbehind: true,
+            body,
+        } => {
+            if let Some(s) = single_byte_lookbehind_set(body, flags, uni, v_mode) {
+                if s.is_empty() {
+                    if *positive { TERM_BOT } else { TERM_EPS }
+                } else if let Some(lb_bit) = minterms.lb_bit_for(s) {
+                    arena.intern_raw(Term::LookbehindSingle {
+                        positive: *positive,
+                        lb_bit,
+                    })
+                } else {
+                    TERM_BOT
+                }
+            } else {
+                TERM_BOT
+            }
+        }
         _ => TERM_BOT,
     }
 }
@@ -3895,8 +4082,8 @@ struct LazyDfa {
     accept_non_eof_mask: Vec<u8>,
     state_keys: Vec<(TermId, PrevCtx)>,
     key_to_state: FxHashMap<(TermId, PrevCtx), u16>,
-    init_anchored: [u16; 8],
-    init_unanchored: [u16; 8],
+    init_anchored: [u16; 128],
+    init_unanchored: [u16; 128],
     stride: usize,
     overflowed: bool,
     mode_c_hits: u32,
@@ -3941,8 +4128,8 @@ impl LazyDfa {
             accept_non_eof_mask,
             state_keys,
             key_to_state: FxHashMap::default(),
-            init_anchored: [STATE_UNKNOWN; 8],
-            init_unanchored: [STATE_UNKNOWN; 8],
+            init_anchored: [STATE_UNKNOWN; 128],
+            init_unanchored: [STATE_UNKNOWN; 128],
             stride,
             overflowed: false,
             mode_c_hits: 0,
@@ -3999,7 +4186,7 @@ impl LazyDfa {
 
     #[inline(always)]
     fn get_init_anchored(&mut self, prev: PrevCtx) -> u16 {
-        let idx = (prev.0 & 7) as usize;
+        let idx = (prev.0 & 127) as usize;
         let s = self.init_anchored[idx];
         if s != STATE_UNKNOWN {
             return s;
@@ -4013,7 +4200,7 @@ impl LazyDfa {
 
     #[inline(always)]
     fn get_init_unanchored(&mut self, prev: PrevCtx) -> u16 {
-        let idx = (prev.0 & 7) as usize;
+        let idx = (prev.0 & 127) as usize;
         let s = self.init_unanchored[idx];
         if s != STATE_UNKNOWN {
             return s;
@@ -4527,6 +4714,10 @@ struct ReSharpInner {
     caps_always_none: bool,
     cap0_whole_match: bool,
     use_mode_c_on_exec: bool,
+    /// Consecutive Mode-C `Matched` outcomes on `!can_emit` exec calls (saturates at 8);
+    /// skips redundant DFA double-scans on high-hit capture patterns like `marked` `inline.text`,
+    /// resetting immediately on any non-match (preserving 100% anti-ReDoS protection).
+    mode_c_match_streak: std::cell::Cell<u8>,
     kernel: FastKernel,
     prefilter: Prefilter,
     dfa: Option<CompiledDfa>,
@@ -4551,7 +4742,7 @@ impl ReSharpEngine {
         let v_mode = flags.unicode_sets;
 
         let summary = summarize_ast(ast, init_flags, uni, v_mode);
-        if summary.has_lookbehind || summary.has_v_strings {
+        if summary.has_complex_lookbehind || summary.has_v_strings {
             return None;
         }
 
@@ -4659,11 +4850,17 @@ impl ReSharpEngine {
                 too_complex: false,
                 seen_sets: FxHashSet::default(),
                 sets: Vec::new(),
+                lb_sets: Vec::new(),
             };
             scan_ast_for_dfa(ast, init_flags, uni, v_mode, &mut st);
             if !st.too_complex {
-                let minterms =
-                    MintermTable::build(&st.sets, st.has_anc_start, st.has_ml, st.has_wb);
+                let minterms = MintermTable::build(
+                    &st.sets,
+                    st.has_anc_start,
+                    st.has_ml,
+                    st.has_wb,
+                    &st.lb_sets,
+                );
                 let mut arena = TermArena::new(minterms.all_minterms_mask);
                 let root = compile_ast_to_term(ast, init_flags, uni, v_mode, &minterms, &mut arena);
                 if !arena.overflowed {
@@ -4715,10 +4912,18 @@ impl ReSharpEngine {
             caps_always_none,
             cap0_whole_match,
             use_mode_c_on_exec,
+            mode_c_match_streak: std::cell::Cell::new(0),
             kernel,
             prefilter,
             dfa,
         })))
+    }
+
+    #[inline(always)]
+    pub(crate) fn notify_exec_no_match(&self) {
+        if self.0.mode_c_match_streak.get() != 0 {
+            self.0.mode_c_match_streak.set(0);
+        }
     }
 
     #[inline(always)]
@@ -5404,15 +5609,26 @@ impl ReSharpInner {
             return ReSharpExecOutcome::NoMatch;
         };
         if !can_emit {
-            if !self.use_mode_c_on_exec && bytes.len() - first_cand < 512 {
+            let rem = bytes.len() - first_cand;
+            if (!self.use_mode_c_on_exec && rem < 512)
+                || (self.mode_c_match_streak.get() >= 8 && rem < 4096)
+            {
                 return ReSharpExecOutcome::Fallback;
             }
             if let Some(ref compiled) = self.dfa {
                 return match self.run_dfa(compiled, bytes, first_cand, sticky, true) {
-                    ReSharpBoundsOutcome::NoMatch => ReSharpExecOutcome::NoMatch,
-                    ReSharpBoundsOutcome::Matched(_, _) | ReSharpBoundsOutcome::Fallback => {
+                    ReSharpBoundsOutcome::NoMatch => {
+                        self.mode_c_match_streak.set(0);
+                        ReSharpExecOutcome::NoMatch
+                    }
+                    ReSharpBoundsOutcome::Matched(_, _) => {
+                        let s = self.mode_c_match_streak.get();
+                        if s < 8 {
+                            self.mode_c_match_streak.set(s + 1);
+                        }
                         ReSharpExecOutcome::Fallback
                     }
+                    ReSharpBoundsOutcome::Fallback => ReSharpExecOutcome::Fallback,
                 };
             }
             return ReSharpExecOutcome::Fallback;

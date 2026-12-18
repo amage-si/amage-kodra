@@ -1457,6 +1457,15 @@ pub fn install_builtins(vm: &mut Vm) {
     let arr_proto = vm.heap.alloc_plain_obj();
     vm.heap.array_proto = arr_proto;
     vm.heap.array_root_shape = vm.heap.shapes.root_for_proto(arr_proto);
+    {
+        let a_index = vm.interner.intern("index");
+        let a_input = vm.interner.intern("input");
+        let a_groups = vm.interner.intern("groups");
+        vm.heap.regexp_match_shape = vm
+            .heap
+            .shapes
+            .shape_for_keys(arr_proto, &[a_index, a_input, a_groups]);
+    }
 
     let str_proto = vm.heap.alloc_plain_obj();
     vm.heap.string_proto = str_proto;
@@ -9143,15 +9152,557 @@ fn arr_reverse(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value
     Ok(o)
 }
 
+#[derive(Clone, Copy)]
+struct RadixObjItem {
+    keys: [u32; 4],
+    val: Value,
+}
+
 thread_local! {
     /// Pooled sort buffers `(defined_buf, merge_scratch)` reused across `Array.prototype.sort` calls
     /// with ZERO `malloc`/`free`. Taken via `mem::take` so re-entrant `.sort()` inside comparators is 100% safe.
     static SORT_BUF_POOL: std::cell::RefCell<(Vec<Value>, Vec<Value>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// Pooled LSD radix scratch buffers for pure numeric and multi-field object comparators.
+    static SORT_RADIX_U32_POOL: std::cell::RefCell<(Vec<u32>, Vec<u32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static SORT_RADIX_OBJ_POOL: std::cell::RefCell<(Vec<RadixObjItem>, Vec<RadixObjItem>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 const SORT_POOL_MAX_CAP: usize = 262_144;
 const TIMSORT_MIN_GALLOP: usize = 7;
+const SORT_MAX_REENTRANT_JIT_DEPTH: usize = 1536;
+
+/// Panic-safe, exception-safe RAII guard hoisting JIT closure entry/exit outside an entire
+/// `Array.prototype.sort` call (zero per-comparison frame/closure sync overhead).
+struct JitClosureGuard<'a> {
+    vm: &'a mut Vm,
+    prev: (u32, *const u32),
+}
+
+impl<'a> JitClosureGuard<'a> {
+    #[inline(always)]
+    fn enter(vm: &'a mut Vm, cb_oid: u32) -> Self {
+        let prev = enter_jit_closure(vm, cb_oid);
+        Self { vm, prev }
+    }
+}
+
+impl Drop for JitClosureGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        leave_jit_closure(self.vm, self.prev);
+    }
+}
+
+/// Inner RAII guard used ONLY on the cold `to_number_checked` fallback inside a JIT comparator loop
+/// so `jit_depth` is guaranteed restored even if `to_number_checked` unwinds.
+struct JitClosurePauseGuard<'a> {
+    vm: &'a mut Vm,
+    cb_oid: u32,
+}
+
+impl<'a> JitClosurePauseGuard<'a> {
+    #[inline(always)]
+    fn pause(vm: &'a mut Vm, prev: (u32, *const u32), cb_oid: u32) -> Self {
+        leave_jit_closure(vm, prev);
+        Self { vm, cb_oid }
+    }
+}
+
+impl Drop for JitClosurePauseGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = enter_jit_closure(self.vm, self.cb_oid);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PureSortPlan {
+    /// `(a, b) => a - b` (`desc = false`) or `(a, b) => b - a` (`desc = true`).
+    Numeric { desc: bool },
+    /// Pure 1..=4 field tie-breaking object comparator (each entry is `(prop_atom, desc)`).
+    ObjFields { keys: [(Atom, bool); 4], len: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureCmpReg {
+    Unknown,
+    Param(u8),
+    Prop(u8, Atom),
+    DiffParam(bool),
+    DiffProp(Atom, bool),
+    Zero,
+    NeqProp(Atom),
+    NeqZeroDiff(Atom, bool),
+}
+
+/// Inspect a 2-param, upvalue-free closure's bytecode to recognize 100% pure numeric or
+/// multi-field object subtraction comparators (zero globals, calls, mutations, or side effects).
+fn analyze_pure_sort_comparator(vm: &Vm, cb: Value) -> Option<PureSortPlan> {
+    use kodra_bytecode::Op;
+    let oid = cb.as_obj_id()?;
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::Closure {
+        return None;
+    }
+    let cl = &vm.heap.closures[obj.extra as usize];
+    if !cl.upvalues.is_empty() {
+        return None;
+    }
+    let chunk = vm.program.chunks.get(cl.chunk_idx as usize)?;
+    if chunk.param_count != 2
+        || chunk.is_async
+        || chunk.is_generator
+        || chunk.has_rest_param
+        || chunk.uses_arguments
+        || chunk.max_regs > 16
+        || chunk.code.is_empty()
+        || chunk.code.len() > 64
+    {
+        return None;
+    }
+    let code = &chunk.code;
+    let prop_ics = &chunk.prop_ics;
+
+    // Helper: symbolically execute a straight-line then-branch `[start..end)` that MUST end in
+    // `Op::Return` returning `DiffProp(expected_atom, desc)` (with no jumps or side effects).
+    let eval_then_branch = |start: usize,
+                            end: usize,
+                            mut r: [PureCmpReg; 16],
+                            expected_atom: Atom|
+     -> Option<bool> {
+        if start >= end || end > code.len() {
+            return None;
+        }
+        for (idx, &ins) in code[start..end].iter().enumerate() {
+            let is_last = idx + 1 == end - start;
+            match ins.op {
+                Op::Move => {
+                    if is_last || ins.dst >= 16 || ins.a >= 16 {
+                        return None;
+                    }
+                    r[ins.dst as usize] = r[ins.a as usize];
+                }
+                Op::GetProp => {
+                    if is_last || ins.dst >= 16 || ins.a >= 16 {
+                        return None;
+                    }
+                    let PureCmpReg::Param(p) = r[ins.a as usize] else {
+                        return None;
+                    };
+                    let atom = prop_ics.get(ins.b as usize)?.atom;
+                    if atom != expected_atom {
+                        return None;
+                    }
+                    r[ins.dst as usize] = PureCmpReg::Prop(p, atom);
+                }
+                Op::Sub => {
+                    if is_last || ins.dst >= 16 || ins.a >= 16 || ins.b >= 16 {
+                        return None;
+                    }
+                    r[ins.dst as usize] = match (r[ins.a as usize], r[ins.b as usize]) {
+                        (PureCmpReg::Prop(0, a1), PureCmpReg::Prop(1, a2))
+                            if a1 == expected_atom && a2 == expected_atom =>
+                        {
+                            PureCmpReg::DiffProp(a1, false)
+                        }
+                        (PureCmpReg::Prop(1, a1), PureCmpReg::Prop(0, a2))
+                            if a1 == expected_atom && a2 == expected_atom =>
+                        {
+                            PureCmpReg::DiffProp(a1, true)
+                        }
+                        _ => return None,
+                    };
+                }
+                Op::Return => {
+                    if !is_last || ins.a >= 16 {
+                        return None;
+                    }
+                    return match r[ins.a as usize] {
+                        PureCmpReg::DiffProp(a, desc) if a == expected_atom => Some(desc),
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut regs = [PureCmpReg::Unknown; 16];
+    regs[0] = PureCmpReg::Param(0);
+    regs[1] = PureCmpReg::Param(1);
+    let mut keys = [(Atom(0), false); 4];
+    let mut key_len = 0usize;
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+
+    while pc < code.len() && steps < 64 {
+        steps += 1;
+        let ins = code[pc];
+        match ins.op {
+            Op::Move => {
+                if ins.dst >= 16 || ins.a >= 16 {
+                    return None;
+                }
+                regs[ins.dst as usize] = regs[ins.a as usize];
+                pc += 1;
+            }
+            Op::LoadInt => {
+                if ins.dst >= 16 || ins.get_i32() != 0 {
+                    return None;
+                }
+                regs[ins.dst as usize] = PureCmpReg::Zero;
+                pc += 1;
+            }
+            Op::GetProp => {
+                if ins.dst >= 16 || ins.a >= 16 {
+                    return None;
+                }
+                let PureCmpReg::Param(p) = regs[ins.a as usize] else {
+                    return None;
+                };
+                let atom = prop_ics.get(ins.b as usize)?.atom;
+                regs[ins.dst as usize] = PureCmpReg::Prop(p, atom);
+                pc += 1;
+            }
+            Op::Sub => {
+                if ins.dst >= 16 || ins.a >= 16 || ins.b >= 16 {
+                    return None;
+                }
+                regs[ins.dst as usize] = match (regs[ins.a as usize], regs[ins.b as usize]) {
+                    (PureCmpReg::Param(0), PureCmpReg::Param(1)) => PureCmpReg::DiffParam(false),
+                    (PureCmpReg::Param(1), PureCmpReg::Param(0)) => PureCmpReg::DiffParam(true),
+                    (PureCmpReg::Prop(0, a1), PureCmpReg::Prop(1, a2)) if a1 == a2 => {
+                        PureCmpReg::DiffProp(a1, false)
+                    }
+                    (PureCmpReg::Prop(1, a1), PureCmpReg::Prop(0, a2)) if a1 == a2 => {
+                        PureCmpReg::DiffProp(a1, true)
+                    }
+                    _ => return None,
+                };
+                pc += 1;
+            }
+            Op::StrictNeq | Op::Neq => {
+                if ins.dst >= 16 || ins.a >= 16 || ins.b >= 16 {
+                    return None;
+                }
+                regs[ins.dst as usize] = match (regs[ins.a as usize], regs[ins.b as usize]) {
+                    (PureCmpReg::Prop(0, a1), PureCmpReg::Prop(1, a2))
+                    | (PureCmpReg::Prop(1, a1), PureCmpReg::Prop(0, a2))
+                        if a1 == a2 =>
+                    {
+                        PureCmpReg::NeqProp(a1)
+                    }
+                    (PureCmpReg::DiffProp(a, desc), PureCmpReg::Zero)
+                    | (PureCmpReg::Zero, PureCmpReg::DiffProp(a, desc)) => {
+                        PureCmpReg::NeqZeroDiff(a, desc)
+                    }
+                    _ => return None,
+                };
+                pc += 1;
+            }
+            Op::StrictNeqJumpFalse => {
+                if ins.dst >= 16 || ins.a >= 16 {
+                    return None;
+                }
+                let target = ins.b as usize;
+                if target <= pc + 1 || target >= code.len() || key_len >= 4 {
+                    return None;
+                }
+                let expected = match (regs[ins.dst as usize], regs[ins.a as usize]) {
+                    (PureCmpReg::Prop(0, a1), PureCmpReg::Prop(1, a2))
+                    | (PureCmpReg::Prop(1, a1), PureCmpReg::Prop(0, a2))
+                        if a1 == a2 =>
+                    {
+                        (a1, None)
+                    }
+                    (PureCmpReg::DiffProp(a, d), PureCmpReg::Zero)
+                    | (PureCmpReg::Zero, PureCmpReg::DiffProp(a, d)) => (a, Some(d)),
+                    _ => return None,
+                };
+                let desc = eval_then_branch(pc + 1, target, regs, expected.0)?;
+                if let Some(exp_d) = expected.1 {
+                    if desc != exp_d {
+                        return None;
+                    }
+                }
+                keys[key_len] = (expected.0, desc);
+                key_len += 1;
+                pc = target;
+            }
+            Op::JumpIfFalse => {
+                if ins.dst >= 16 {
+                    return None;
+                }
+                let target = ins.get_u32() as usize;
+                if target <= pc + 1 || target >= code.len() || key_len >= 4 {
+                    return None;
+                }
+                let (atom, exp_desc) = match regs[ins.dst as usize] {
+                    PureCmpReg::NeqProp(a) => (a, None),
+                    PureCmpReg::DiffProp(a, d) | PureCmpReg::NeqZeroDiff(a, d) => (a, Some(d)),
+                    _ => return None,
+                };
+                let desc = eval_then_branch(pc + 1, target, regs, atom)?;
+                if let Some(ed) = exp_desc {
+                    if desc != ed {
+                        return None;
+                    }
+                }
+                keys[key_len] = (atom, desc);
+                key_len += 1;
+                pc = target;
+            }
+            Op::Return => {
+                if ins.a >= 16 {
+                    return None;
+                }
+                return match regs[ins.a as usize] {
+                    PureCmpReg::DiffParam(desc) if key_len == 0 => {
+                        Some(PureSortPlan::Numeric { desc })
+                    }
+                    PureCmpReg::DiffProp(atom, desc) if key_len < 4 => {
+                        keys[key_len] = (atom, desc);
+                        key_len += 1;
+                        Some(PureSortPlan::ObjFields { keys, len: key_len })
+                    }
+                    PureCmpReg::Zero if key_len > 0 => {
+                        Some(PureSortPlan::ObjFields { keys, len: key_len })
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Losslessly convert a JS `Value` (`i32` or exact-`i32` `f64`, including `-0.0 -> 0`) into an
+/// order-preserving `u32` radix key (`^ 0x8000_0000` asc, `^ 0x7FFF_FFFF` desc).
+#[inline(always)]
+fn value_to_sortable_i32_u32(v: Value, xor_mask: u32) -> Option<u32> {
+    if v.is_int() {
+        return Some((v.as_int_unchecked() as u32) ^ xor_mask);
+    }
+    if let Some(d) = v.as_f64() {
+        let i = d as i32;
+        if (i as f64) == d {
+            return Some((i as u32) ^ xor_mask);
+        }
+    }
+    None
+}
+
+/// 100% ECMA-262 ES2019 stable 8-bit LSD radix sort fast path for pure numeric and monomorphic
+/// multi-field `i32` object comparators (`n >= 32`). Bails seamlessly (returns `false` with ZERO
+/// mutations or side effects) on any shape/type/getter/Proxy mismatch so `timsort_with_cmp` handles it.
+fn try_fast_pure_cmp_sort(vm: &Vm, defined: &mut [Value], cb: Value) -> bool {
+    let n = defined.len();
+    if n < 32 || n > (1 << 28) {
+        return false;
+    }
+    let Some(plan) = analyze_pure_sort_comparator(vm, cb) else {
+        return false;
+    };
+    match plan {
+        PureSortPlan::Numeric { desc } => {
+            let xor_mask = if desc { 0x7FFF_FFFFu32 } else { 0x8000_0000u32 };
+            let first_v = defined[0];
+            if !first_v.is_int() {
+                return false;
+            }
+            let first_k = (first_v.as_int_unchecked() as u32) ^ xor_mask;
+            let (mut src, mut dst) = SORT_RADIX_U32_POOL.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            src.clear();
+            src.reserve(n);
+            let mut hists = [[0u32; 256]; 4];
+            let mut or_diff = 0u32;
+            let mut ok = true;
+            for &v in defined.iter() {
+                if !v.is_int() {
+                    ok = false;
+                    break;
+                }
+                let k = (v.as_int_unchecked() as u32) ^ xor_mask;
+                or_diff |= k ^ first_k;
+                hists[0][(k & 0xFF) as usize] += 1;
+                hists[1][((k >> 8) & 0xFF) as usize] += 1;
+                hists[2][((k >> 16) & 0xFF) as usize] += 1;
+                hists[3][(k >> 24) as usize] += 1;
+                src.push(k);
+            }
+            if ok && or_diff != 0 {
+                dst.resize(n, 0);
+                for (pass, hist) in hists.iter().enumerate() {
+                    let shift = pass * 8;
+                    if ((or_diff >> shift) & 0xFF) == 0 {
+                        continue;
+                    }
+                    let mut offsets = [0usize; 256];
+                    let mut sum = 0usize;
+                    for b in 0..256 {
+                        offsets[b] = sum;
+                        sum += hist[b] as usize;
+                    }
+                    for &k in src.iter() {
+                        let bucket = ((k >> shift) & 0xFF) as usize;
+                        let pos = offsets[bucket];
+                        offsets[bucket] = pos + 1;
+                        unsafe { *dst.get_unchecked_mut(pos) = k };
+                    }
+                    std::mem::swap(&mut src, &mut dst);
+                }
+                for (out, &k) in defined.iter_mut().zip(src.iter()) {
+                    *out = Value::from_int((k ^ xor_mask) as i32);
+                }
+            }
+            SORT_RADIX_U32_POOL.with(|c| {
+                let mut pool = c.borrow_mut();
+                if src.capacity() <= SORT_POOL_MAX_CAP && src.capacity() > pool.0.capacity() {
+                    src.clear();
+                    pool.0 = src;
+                }
+                if dst.capacity() <= SORT_POOL_MAX_CAP && dst.capacity() > pool.1.capacity() {
+                    dst.clear();
+                    pool.1 = dst;
+                }
+            });
+            ok
+        }
+        PureSortPlan::ObjFields { keys, len } => {
+            let Some(oid0) = defined[0].as_obj_id() else {
+                return false;
+            };
+            let objects = &vm.heap.objects;
+            let obj0 = objects[oid0 as usize];
+            if obj0.kind != ObjKind::Plain || (obj0.flags & FLAG_HAS_OWN_META) != 0 {
+                return false;
+            }
+            let expected_shape = obj0.shape;
+            let mut slots = [0usize; 4];
+            let mut xor_masks = [0u32; 4];
+            let shape_ref = vm.heap.shapes.get(expected_shape);
+            for f in 0..len {
+                let Some(slot) = shape_ref.lookup(keys[f].0) else {
+                    return false;
+                };
+                if (slot as usize) >= crate::heap::INLINE_SLOTS {
+                    return false;
+                }
+                slots[f] = slot as usize;
+                xor_masks[f] = if keys[f].1 {
+                    0x7FFF_FFFFu32
+                } else {
+                    0x8000_0000u32
+                };
+            }
+            let (mut src, mut dst) = SORT_RADIX_OBJ_POOL.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            src.clear();
+            src.reserve(n);
+            let mut hists = [[[0u32; 256]; 4]; 4];
+            let mut first_keys = [0u32; 4];
+            let mut or_diff = [0u32; 4];
+            let mut ok = true;
+            for (idx, &v) in defined.iter().enumerate() {
+                let Some(oid) = v.as_obj_id() else {
+                    ok = false;
+                    break;
+                };
+                let obj = unsafe { objects.get_unchecked(oid as usize) };
+                if obj.kind != ObjKind::Plain
+                    || obj.shape != expected_shape
+                    || (obj.flags & FLAG_HAS_OWN_META) != 0
+                {
+                    ok = false;
+                    break;
+                }
+                let mut item_keys = [0u32; 4];
+                for f in 0..len {
+                    let sv = unsafe { *obj.inline_slots.get_unchecked(slots[f]) };
+                    let Some(k) = value_to_sortable_i32_u32(sv, xor_masks[f]) else {
+                        ok = false;
+                        break;
+                    };
+                    item_keys[f] = k;
+                    if idx == 0 {
+                        first_keys[f] = k;
+                    } else {
+                        or_diff[f] |= k ^ first_keys[f];
+                    }
+                    hists[f][0][(k & 0xFF) as usize] += 1;
+                    hists[f][1][((k >> 8) & 0xFF) as usize] += 1;
+                    hists[f][2][((k >> 16) & 0xFF) as usize] += 1;
+                    hists[f][3][(k >> 24) as usize] += 1;
+                }
+                if !ok {
+                    break;
+                }
+                src.push(RadixObjItem {
+                    keys: item_keys,
+                    val: v,
+                });
+            }
+            if ok {
+                let any_diff = or_diff[..len].iter().any(|&d| d != 0);
+                if any_diff {
+                    dst.resize(
+                        n,
+                        RadixObjItem {
+                            keys: [0; 4],
+                            val: Value::UNDEFINED,
+                        },
+                    );
+                    // LSD order: least-significant field down to most-significant field, byte 0..4.
+                    for f in (0..len).rev() {
+                        let diff = or_diff[f];
+                        if diff == 0 {
+                            continue;
+                        }
+                        for pass in 0..4usize {
+                            let shift = pass * 8;
+                            if ((diff >> shift) & 0xFF) == 0 {
+                                continue;
+                            }
+                            let mut offsets = [0usize; 256];
+                            let mut sum = 0usize;
+                            let hist = &hists[f][pass];
+                            for b in 0..256 {
+                                offsets[b] = sum;
+                                sum += hist[b] as usize;
+                            }
+                            for item in src.iter() {
+                                let bucket = ((item.keys[f] >> shift) & 0xFF) as usize;
+                                let pos = offsets[bucket];
+                                offsets[bucket] = pos + 1;
+                                unsafe { *dst.get_unchecked_mut(pos) = *item };
+                            }
+                            std::mem::swap(&mut src, &mut dst);
+                        }
+                    }
+                    for (out, item) in defined.iter_mut().zip(src.iter()) {
+                        *out = item.val;
+                    }
+                }
+            }
+            SORT_RADIX_OBJ_POOL.with(|c| {
+                let mut pool = c.borrow_mut();
+                if src.capacity() <= SORT_POOL_MAX_CAP && src.capacity() > pool.0.capacity() {
+                    src.clear();
+                    pool.0 = src;
+                }
+                if dst.capacity() <= SORT_POOL_MAX_CAP && dst.capacity() > pool.1.capacity() {
+                    dst.clear();
+                    pool.1 = dst;
+                }
+            });
+            ok
+        }
+    }
+}
 
 #[inline(always)]
 fn cmp_ord_le(vm: &mut Vm, ord: Value) -> Result<bool, Value> {
@@ -9697,7 +10248,15 @@ fn sort_defined_values_with_scratch(
         return Ok(());
     }
     if let Some(cb) = cmp {
+        if try_fast_pure_cmp_sort(vm, defined.as_mut_slice(), cb) {
+            return Ok(());
+        }
         let jit_info = resolve_jit_chunk(vm, cb);
+        if let Some((_, c)) = jit_info {
+            if n >= 32 && vm.jit_tiers.get(c) == Some(&crate::JIT_TIER_BASELINE) {
+                let _ = vm.promote_chunk_to_opt(c);
+            }
+        }
         let mut jit_entry = jit_info.and_then(|(_, c)| resolve_jit_reduce_entry(vm, c));
         let mut sorted_prefix = 0usize;
 
@@ -9710,84 +10269,97 @@ fn sort_defined_values_with_scratch(
                 cmp_ord_le(vm, ord)
             })?;
             sorted_prefix = warm_n;
+            if let Some((_, c)) = jit_info {
+                if n >= 32 && vm.jit_tiers.get(c) == Some(&crate::JIT_TIER_BASELINE) {
+                    let _ = vm.promote_chunk_to_opt(c);
+                }
+            }
             jit_entry = jit_info.and_then(|(_, c)| resolve_jit_reduce_entry(vm, c));
         }
 
         if let (Some(entry), Some((cb_oid, _))) = (jit_entry, jit_info) {
-            let prev = enter_jit_closure(vm, cb_oid);
-            let sort_res = match entry {
-                JitHofEntry::Cmp2(f2) => {
-                    timsort_with_cmp(vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
-                        let ord_bits = f2(vm as *mut Vm, a.bits(), b.bits());
-                        let ord = Value::from_bits(ord_bits);
-                        // Fast tag check proves BOTH `i32` AND `!= JIT_EXCEPTION_BITS` in 1 branch!
-                        if ord.is_int() {
-                            return Ok(ord.as_int_unchecked() <= 0);
-                        }
-                        if ord_bits == JIT_EXCEPTION_BITS {
-                            let err = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            return Err(err);
-                        }
-                        if let Some(d) = ord.as_f64() {
-                            return Ok(d <= 0.0 || d.is_nan());
-                        }
-                        leave_jit_closure(vm, prev);
-                        let res = to_number_checked(vm, ord);
-                        let _ = enter_jit_closure(vm, cb_oid);
-                        let d = res?;
-                        Ok(d <= 0.0 || d.is_nan())
-                    })
-                }
-                JitHofEntry::Fn1(f1) => {
-                    timsort_with_cmp(vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, _b| {
-                        let ord_bits = f1(vm as *mut Vm, a.bits());
-                        let ord = Value::from_bits(ord_bits);
-                        if ord.is_int() {
-                            return Ok(ord.as_int_unchecked() <= 0);
-                        }
-                        if ord_bits == JIT_EXCEPTION_BITS {
-                            let err = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            return Err(err);
-                        }
-                        if let Some(d) = ord.as_f64() {
-                            return Ok(d <= 0.0 || d.is_nan());
-                        }
-                        leave_jit_closure(vm, prev);
-                        let res = to_number_checked(vm, ord);
-                        let _ = enter_jit_closure(vm, cb_oid);
-                        let d = res?;
-                        Ok(d <= 0.0 || d.is_nan())
-                    })
-                }
-                JitHofEntry::Generic(f) => {
-                    let undef_bits = Value::UNDEFINED.bits();
-                    timsort_with_cmp(vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
-                        let call_args = [a.bits(), b.bits()];
-                        let ord_bits = f(vm as *mut Vm, undef_bits, call_args.as_ptr(), 2);
-                        let ord = Value::from_bits(ord_bits);
-                        if ord.is_int() {
-                            return Ok(ord.as_int_unchecked() <= 0);
-                        }
-                        if ord_bits == JIT_EXCEPTION_BITS {
-                            let err = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            return Err(err);
-                        }
-                        if let Some(d) = ord.as_f64() {
-                            return Ok(d <= 0.0 || d.is_nan());
-                        }
-                        leave_jit_closure(vm, prev);
-                        let res = to_number_checked(vm, ord);
-                        let _ = enter_jit_closure(vm, cb_oid);
-                        let d = res?;
-                        Ok(d <= 0.0 || d.is_nan())
-                    })
-                }
-            };
-            leave_jit_closure(vm, prev);
-            sort_res?;
+            if vm.jit_depth < SORT_MAX_REENTRANT_JIT_DEPTH {
+                let guard = JitClosureGuard::enter(vm, cb_oid);
+                let prev = guard.prev;
+                let sort_res = match entry {
+                    JitHofEntry::Cmp2(f2) => {
+                        timsort_with_cmp(guard.vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
+                            let ord_bits = f2(vm as *mut Vm, a.bits(), b.bits());
+                            let ord = Value::from_bits(ord_bits);
+                            // Fast tag check proves BOTH `i32` AND `!= JIT_EXCEPTION_BITS` in 1 branch!
+                            if ord.is_int() {
+                                return Ok(ord.as_int_unchecked() <= 0);
+                            }
+                            if ord_bits == JIT_EXCEPTION_BITS {
+                                let err = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                return Err(err);
+                            }
+                            if let Some(d) = ord.as_f64() {
+                                return Ok(d <= 0.0 || d.is_nan());
+                            }
+                            let d = {
+                                let pause = JitClosurePauseGuard::pause(vm, prev, cb_oid);
+                                to_number_checked(pause.vm, ord)?
+                            };
+                            Ok(d <= 0.0 || d.is_nan())
+                        })
+                    }
+                    JitHofEntry::Fn1(f1) => {
+                        timsort_with_cmp(guard.vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, _b| {
+                            let ord_bits = f1(vm as *mut Vm, a.bits());
+                            let ord = Value::from_bits(ord_bits);
+                            if ord.is_int() {
+                                return Ok(ord.as_int_unchecked() <= 0);
+                            }
+                            if ord_bits == JIT_EXCEPTION_BITS {
+                                let err = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                return Err(err);
+                            }
+                            if let Some(d) = ord.as_f64() {
+                                return Ok(d <= 0.0 || d.is_nan());
+                            }
+                            let d = {
+                                let pause = JitClosurePauseGuard::pause(vm, prev, cb_oid);
+                                to_number_checked(pause.vm, ord)?
+                            };
+                            Ok(d <= 0.0 || d.is_nan())
+                        })
+                    }
+                    JitHofEntry::Generic(f) => {
+                        let undef_bits = Value::UNDEFINED.bits();
+                        timsort_with_cmp(guard.vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
+                            let call_args = [a.bits(), b.bits()];
+                            let ord_bits = f(vm as *mut Vm, undef_bits, call_args.as_ptr(), 2);
+                            let ord = Value::from_bits(ord_bits);
+                            if ord.is_int() {
+                                return Ok(ord.as_int_unchecked() <= 0);
+                            }
+                            if ord_bits == JIT_EXCEPTION_BITS {
+                                let err = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                return Err(err);
+                            }
+                            if let Some(d) = ord.as_f64() {
+                                return Ok(d <= 0.0 || d.is_nan());
+                            }
+                            let d = {
+                                let pause = JitClosurePauseGuard::pause(vm, prev, cb_oid);
+                                to_number_checked(pause.vm, ord)?
+                            };
+                            Ok(d <= 0.0 || d.is_nan())
+                        })
+                    }
+                };
+                drop(guard);
+                sort_res?;
+            } else {
+                timsort_with_cmp(vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
+                    let ord = vm.call_value(cb, Value::UNDEFINED, &[a, b])?;
+                    cmp_ord_le(vm, ord)
+                })?;
+            }
         } else {
             timsort_with_cmp(vm, defined.as_mut_slice(), sorted_prefix, scratch, &mut |vm, a, b| {
                 let ord = vm.call_value(cb, Value::UNDEFINED, &[a, b])?;
@@ -9871,40 +10443,66 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         if total <= 1 {
             return Ok(this);
         }
-        if !vm.heap.arrays[aid].contains(&Value::EMPTY) {
+        // Single-pass hole + undefined filter directly into pooled `defined` buffer
+        // (eliminates 2 separate full-array scans before sorting!).
         let (mut defined, mut scratch) = SORT_BUF_POOL.with(|c| std::mem::take(&mut *c.borrow_mut()));
         defined.clear();
+        defined.reserve(total);
         let mut undef_count = 0usize;
+        let mut has_hole = false;
         {
             let arr = &vm.heap.arrays[aid];
-            if !arr.iter().any(|&v| v.is_undefined()) {
-                defined.extend_from_slice(arr);
-            } else {
-                defined.reserve(total);
-                for &v in arr {
-                    if v.is_undefined() {
-                        undef_count += 1;
-                    } else {
-                        defined.push(v);
-                    }
+            let empty_bits = Value::EMPTY.bits();
+            let undef_bits = Value::UNDEFINED.bits();
+            let dst_ptr = defined.as_mut_ptr();
+            let mut out_len = 0usize;
+            for &v in arr {
+                let vb = v.bits();
+                if vb == empty_bits {
+                    has_hole = true;
+                    break;
+                }
+                if vb == undef_bits {
+                    undef_count += 1;
+                } else {
+                    unsafe { *dst_ptr.add(out_len) = v };
+                    out_len += 1;
                 }
             }
-        }
-        let sort_res = sort_defined_values_with_scratch(vm, &mut defined, &mut scratch, cmp);
-        if sort_res.is_ok() {
-            if undef_count > 0 {
-                defined.resize(defined.len() + undef_count, Value::UNDEFINED);
-            }
-            let dst = &mut vm.heap.arrays[aid];
-            if dst.len() == defined.len() {
-                dst.copy_from_slice(&defined);
-            } else {
-                dst.clear();
-                dst.extend_from_slice(&defined);
-                vm.heap.sync_array_header(aid);
+            if !has_hole {
+                unsafe { defined.set_len(out_len) };
             }
         }
-        // Return pooled scratch buffers (zero malloc/free on subsequent sorts!)
+        if !has_hole {
+            let sort_res = sort_defined_values_with_scratch(vm, &mut defined, &mut scratch, cmp);
+            if sort_res.is_ok() {
+                if undef_count > 0 {
+                    defined.resize(defined.len() + undef_count, Value::UNDEFINED);
+                }
+                let dst = &mut vm.heap.arrays[aid];
+                if dst.len() == defined.len() {
+                    dst.copy_from_slice(&defined);
+                } else {
+                    dst.clear();
+                    dst.extend_from_slice(&defined);
+                    vm.heap.sync_array_header(aid);
+                }
+            }
+            // Return pooled scratch buffers (zero malloc/free on subsequent sorts!)
+            SORT_BUF_POOL.with(|c| {
+                let mut pool = c.borrow_mut();
+                if defined.capacity() <= SORT_POOL_MAX_CAP && defined.capacity() > pool.0.capacity() {
+                    defined.clear();
+                    pool.0 = defined;
+                }
+                if scratch.capacity() <= SORT_POOL_MAX_CAP && scratch.capacity() > pool.1.capacity() {
+                    scratch.clear();
+                    pool.1 = scratch;
+                }
+            });
+            sort_res?;
+            return Ok(this);
+        }
         SORT_BUF_POOL.with(|c| {
             let mut pool = c.borrow_mut();
             if defined.capacity() <= SORT_POOL_MAX_CAP && defined.capacity() > pool.0.capacity() {
@@ -9916,9 +10514,6 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 pool.1 = scratch;
             }
         });
-        sort_res?;
-        return Ok(this);
-        }
     }
 
     let o = box_primitive_obj(vm, this)?;
@@ -11786,10 +12381,8 @@ fn str_split_inner(
             if limit == Some(0) {
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
             }
-            let pat = vm.heap.regexps[obj.extra as usize].pattern.clone();
-            let flags_raw = vm.heap.regexps[obj.extra as usize].flags.clone();
-            let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            let ex = obj.extra as usize;
+            let compiled = compile_regexp_extra(vm, ex)?;
             let lim = limit.unwrap_or(u32::MAX as usize);
             let input = regexp_engine::InputText::new(&s);
             let mut parts: Vec<Value> = Vec::new();
@@ -12723,21 +13316,27 @@ fn str_match_inner(
         return vm.call_value(matcher, rx, &[s_val]);
     }
     let s = require_str_this(vm, this)?;
-    let (pat, flags_raw, rx_extra) = if let Some(oid) = rx_arg.as_obj_id() {
+    let (compiled, rx_extra) = if let Some(oid) = rx_arg.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
         if obj.kind == ObjKind::RegExp {
-            let r = &vm.heap.regexps[obj.extra as usize];
-            (r.pattern.clone(), r.flags.clone(), Some(obj.extra as usize))
+            let ex = obj.extra as usize;
+            (compile_regexp_extra(vm, ex)?, Some(ex))
         } else {
-            (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from(""), None)
+            let pat = to_string_checked(vm, rx_arg)?;
+            let c = regexp_engine::CompiledRegex::compile(&pat, "")
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            (c, None)
         }
     } else if rx_arg.is_undefined() {
-        (Box::from(""), Box::from(""), None)
+        let c = regexp_engine::CompiledRegex::compile("", "")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        (c, None)
     } else {
-        (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from(""), None)
+        let pat = to_string_checked(vm, rx_arg)?;
+        let c = regexp_engine::CompiledRegex::compile(&pat, "")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        (c, None)
     };
-    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
     let input = regexp_engine::InputText::new(&s);
     if !compiled.flags.global {
         let start_u16 = if compiled.flags.sticky {
@@ -12848,21 +13447,28 @@ fn str_match_all_inner(
         return vm.call_value(matcher, rx, &[s_val]);
     }
     let s = require_str_this(vm, this)?;
-    let (pat, flags_raw, start_u16) = if let Some(oid) = rx_arg.as_obj_id() {
+    let (compiled, start_u16) = if let Some(oid) = rx_arg.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
         if obj.kind == ObjKind::RegExp {
-            let r = &vm.heap.regexps[obj.extra as usize];
-            (r.pattern.clone(), r.flags.clone(), r.last_index)
+            let ex = obj.extra as usize;
+            let li = vm.heap.regexps[ex].last_index;
+            (compile_regexp_extra(vm, ex)?, li)
         } else {
-            (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from("g"), 0)
+            let pat = to_string_checked(vm, rx_arg)?;
+            let c = regexp_engine::CompiledRegex::compile(&pat, "g")
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            (c, 0)
         }
     } else if rx_arg.is_undefined() {
-        (Box::from(""), Box::from("g"), 0)
+        let c = regexp_engine::CompiledRegex::compile("", "g")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        (c, 0)
     } else {
-        (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from("g"), 0)
+        let pat = to_string_checked(vm, rx_arg)?;
+        let c = regexp_engine::CompiledRegex::compile(&pat, "g")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        (c, 0)
     };
-    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
     let input = regexp_engine::InputText::new(&s);
     let mut matches = Vec::new();
     if let Some(mut pos) = input.utf16_to_char_pos(start_u16) {
@@ -12936,21 +13542,23 @@ fn str_search_inner(
         return vm.call_value(searcher, rx, &[s_val]);
     }
     let s = require_str_this(vm, this)?;
-    let (pat, flags_raw) = if let Some(oid) = rx_arg.as_obj_id() {
+    let compiled = if let Some(oid) = rx_arg.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
         if obj.kind == ObjKind::RegExp {
-            let r = &vm.heap.regexps[obj.extra as usize];
-            (r.pattern.clone(), r.flags.clone())
+            compile_regexp_extra(vm, obj.extra as usize)?
         } else {
-            (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from(""))
+            let pat = to_string_checked(vm, rx_arg)?;
+            regexp_engine::CompiledRegex::compile(&pat, "")
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?
         }
     } else if rx_arg.is_undefined() {
-        (Box::from(""), Box::from(""))
+        regexp_engine::CompiledRegex::compile("", "")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?
     } else {
-        (to_string_checked(vm, rx_arg)?.into_boxed_str(), Box::from(""))
+        let pat = to_string_checked(vm, rx_arg)?;
+        regexp_engine::CompiledRegex::compile(&pat, "")
+            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?
     };
-    let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
     let input = regexp_engine::InputText::new(&s);
     match compiled.find_from(&input, 0, compiled.flags.sticky) {
         Some(m) => Ok(Value::from_int(input.utf16_offsets[m.start] as i32)),
@@ -13230,8 +13838,29 @@ fn str_replace_impl(
 
     if dispatch_sym {
         if let Some(oid) = search_arg.as_obj_id() {
-            if !all && is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_REPLACE) {
-                return regexp_sym_replace_direct(vm, oid, this, repl_arg);
+            let mask = is_default_regexp_sym_mask(vm, oid);
+            if !all && (mask & REGEXP_SYM_BIT_REPLACE) != 0 {
+                return regexp_sym_replace_direct(
+                    vm,
+                    oid,
+                    this,
+                    repl_arg,
+                    (mask & REGEXP_SYM_BIT_EXEC_CLEAN) != 0,
+                );
+            }
+            if all
+                && (mask & (REGEXP_SYM_BIT_REPLACE | REGEXP_SYM_BIT_EXEC_CLEAN))
+                    == (REGEXP_SYM_BIT_REPLACE | REGEXP_SYM_BIT_EXEC_CLEAN)
+            {
+                let ex = vm.heap.objects[oid as usize].extra as usize;
+                if !vm.heap.regexps[ex].flags.contains('g') {
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "String.prototype.replaceAll called with a non-global RegExp argument",
+                    ));
+                }
+                return regexp_sym_replace_direct(vm, oid, this, repl_arg, true);
             }
             if all && is_regexp_es(vm, search_arg)? {
                 let fl = get_prop_atom_checked(vm, oid, atoms::FLAGS)?;
@@ -13270,10 +13899,7 @@ fn str_replace_impl(
     if is_regexp {
         let oid = search_arg.as_obj_id().unwrap();
         let ex = vm.heap.objects[oid as usize].extra as usize;
-        let pat = vm.heap.regexps[ex].pattern.clone();
-        let flags_raw = vm.heap.regexps[ex].flags.clone();
-        let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
-            .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        let compiled = compile_regexp_extra(vm, ex)?;
         if all && !compiled.flags.global {
             return Err(throw_error_kind(
                 vm,
@@ -19222,11 +19848,10 @@ fn get_regexp_extra(vm: &mut Vm, this: Value, method: &str) -> Result<usize, Val
 
 #[inline]
 fn compile_regexp_extra(vm: &mut Vm, ex: usize) -> Result<regexp_engine::CompiledRegex, Value> {
-    let res = {
-        let r = &vm.heap.regexps[ex];
-        regexp_engine::CompiledRegex::compile(&r.pattern, &r.flags)
-    };
-    res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))
+    vm.heap
+        .get_or_compile_regexp_ref(ex)
+        .cloned()
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))
 }
 
 const REGEXP_SYM_BIT_REPLACE: u8 = 1 << 0;
@@ -19244,22 +19869,32 @@ thread_local! {
 }
 
 #[inline(always)]
-fn is_default_regexp_sym(vm: &mut Vm, oid: u32, bit: u8) -> bool {
-    let obj = vm.heap.objects[oid as usize];
-    if obj.kind != ObjKind::RegExp
-        || obj.shape != vm.heap.regexp_root_shape
-        || (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) != 0
-    {
-        return false;
-    }
+fn regexp_proto_sym_mask(vm: &mut Vm) -> u8 {
     let vm_ptr = vm as *const Vm as usize;
     let epoch = vm.proto_epoch;
     let rproto = vm.heap.regexp_proto;
     let cached = REGEXP_SYM_CACHE.with(|c| c.get());
     if cached.0 == vm_ptr && cached.1 == epoch && cached.2 == rproto {
-        return (cached.3 & bit) != 0;
+        return cached.3;
     }
-    is_default_regexp_sym_slow(vm, vm_ptr, epoch, rproto, bit)
+    is_default_regexp_sym_slow(vm, vm_ptr, epoch, rproto)
+}
+
+#[inline(always)]
+fn is_default_regexp_sym_mask(vm: &mut Vm, oid: u32) -> u8 {
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::RegExp
+        || obj.shape != vm.heap.regexp_root_shape
+        || (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) != 0
+    {
+        return 0;
+    }
+    regexp_proto_sym_mask(vm)
+}
+
+#[inline(always)]
+fn is_default_regexp_sym(vm: &mut Vm, oid: u32, bit: u8) -> bool {
+    (is_default_regexp_sym_mask(vm, oid) & bit) != 0
 }
 
 #[cold]
@@ -19269,10 +19904,9 @@ fn is_default_regexp_sym_slow(
     vm_ptr: usize,
     epoch: u64,
     rproto: u32,
-    bit: u8,
-) -> bool {
+) -> u8 {
     if rproto == INVALID_OBJ || !vm.heap.is_proto(rproto) {
-        return false;
+        return 0;
     }
     let is_native_fn_val = |vm: &Vm, v: Value, expected: NativeFnPtr| -> bool {
         v.as_obj_id().is_some_and(|foid| {
@@ -19355,7 +19989,7 @@ fn is_default_regexp_sym_slow(
         mask |= REGEXP_SYM_BIT_EXEC_CLEAN;
     }
     REGEXP_SYM_CACHE.with(|c| c.set((vm_ptr, epoch, rproto, mask)));
-    (mask & bit) != 0
+    mask
 }
 
 /// Fast inline byte-slice equality specialized for `0..=32` byte strings (ZERO `bcmp` PLT call).
@@ -19611,15 +20245,11 @@ fn alloc_short_slice_l1(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
     })
 }
 
-const REGEXP_STR_L1_MASK: usize = 8191; // 8192 4-way buckets = 32768 tagged entries (256 KB, L2 friendly!)
+const REGEXP_STR_L1_MASK: usize = 16383; // 16384 4-way buckets = 65536 tagged entries (512 KB, L2 friendly!)
 
 struct RegExpVmCache {
     vm_ptr: usize,
     last_strings_len: usize,
-    match_shape: Option<(usize, u32, Atom, Atom, Atom, crate::shape::ShapeId)>,
-    /// 2-slot MRU cache of compiled RegExps inside `RegExpVmCache` so `regexp_exec` only touches
-    /// ONE thread-local (`REGEXP_VM_CACHE`), skipping the second `REGEX_CACHE` TLS + `RefCell::borrow_mut`.
-    compiled_mru: [Option<(Box<str>, Box<str>, regexp_engine::CompiledRegex)>; 2],
     /// Reusable stack-free `AsciiMatch` scratch buffer (keeps hot 176B struct in L1D,
     /// avoiding repeated 128B init & copy on every `RegExp.prototype.exec`!).
     match_buf: regexp_engine::AsciiMatch,
@@ -19632,8 +20262,6 @@ impl RegExpVmCache {
         Self {
             vm_ptr: 0,
             last_strings_len: 0,
-            match_shape: None,
-            compiled_mru: [None, None],
             match_buf: regexp_engine::AsciiMatch::empty(),
             str_l1: Box::new([[0u64; 4]; REGEXP_STR_L1_MASK + 1]),
         }
@@ -19647,30 +20275,6 @@ impl RegExpVmCache {
         }
         self.last_strings_len = strings_len;
     }
-
-    #[inline(always)]
-    fn get_or_compile(
-        &mut self,
-        pattern: &str,
-        flags: &str,
-    ) -> Result<&regexp_engine::CompiledRegex, String> {
-        let pb = pattern.as_bytes();
-        let fb = flags.as_bytes();
-        if let Some((ref p0, ref f0, _)) = self.compiled_mru[0] {
-            if p0.len() == pb.len() && f0.as_bytes() == fb && p0.as_bytes() == pb {
-                return Ok(&self.compiled_mru[0].as_ref().unwrap().2);
-            }
-        }
-        if let Some((ref p1, ref f1, _)) = self.compiled_mru[1] {
-            if p1.len() == pb.len() && f1.as_bytes() == fb && p1.as_bytes() == pb {
-                return Ok(&self.compiled_mru[1].as_ref().unwrap().2);
-            }
-        }
-        let compiled = regexp_engine::CompiledRegex::compile(pattern, flags)?;
-        self.compiled_mru[1] = self.compiled_mru[0].take();
-        self.compiled_mru[0] = Some((pattern.into(), flags.into(), compiled));
-        Ok(&self.compiled_mru[0].as_ref().unwrap().2)
-    }
 }
 
 /// Zero-malloc RegExp match array allocation from a stack slice using `Heap`'s recycled `free_arrays` pool.
@@ -19683,13 +20287,8 @@ fn alloc_match_array_from_slice(
     input_sid: u32,
     groups_val: Value,
 ) -> Value {
-    let arr_oid = vm.heap.alloc_array_with_shape_from_slice(match_shape, elems);
-    let obj = &mut vm.heap.objects[arr_oid as usize];
-    obj.slot_len = 3;
-    obj.inline_slots[0] = Value::from_int(index);
-    obj.inline_slots[1] = Value::from_str_id(input_sid);
-    obj.inline_slots[2] = groups_val;
-    Value::from_obj_id(arr_oid)
+    vm.heap
+        .alloc_regexp_match_array(match_shape, elems, index, input_sid, groups_val)
 }
 
 thread_local! {
@@ -19779,22 +20378,15 @@ fn insert_str_l1_4way(
     b[0] = entry;
 }
 
+/// Multi-VM-safe, multi-realm-safe O(1) cached `ShapeId` for RegExp match result arrays (`[index, input, groups]`).
 #[inline(always)]
-fn resolve_match_array_shape_in_cache(
-    vm: &mut Vm,
-    cache: &mut RegExpVmCache,
-) -> crate::shape::ShapeId {
-    let vm_ptr = vm as *const Vm as usize;
-    if let Some((c_vm, proto, ai, ain, ag, sh)) = cache.match_shape {
-        if c_vm == vm_ptr
-            && proto == vm.heap.array_proto
-            && (sh as usize) < vm.heap.shapes.shapes.len()
-        {
-            let shape = &vm.heap.shapes.shapes[sh as usize];
-            if shape.proto == proto && shape.prop_order.as_slice() == [ai, ain, ag] {
-                return sh;
-            }
-        }
+fn get_regexp_match_array_shape(vm: &mut Vm) -> crate::shape::ShapeId {
+    let sh = vm.heap.regexp_match_shape;
+    if sh != 0
+        && (sh as usize) < vm.heap.shapes.shapes.len()
+        && vm.heap.shapes.shapes[sh as usize].proto == vm.heap.array_proto
+    {
+        return sh;
     }
     let a_index = vm.interner.intern("index");
     let a_input = vm.interner.intern("input");
@@ -19803,17 +20395,8 @@ fn resolve_match_array_shape_in_cache(
         .heap
         .shapes
         .shape_for_keys(vm.heap.array_proto, &[a_index, a_input, a_groups]);
-    cache.match_shape = Some((vm_ptr, vm.heap.array_proto, a_index, a_input, a_groups, sh));
+    vm.heap.regexp_match_shape = sh;
     sh
-}
-
-/// Multi-VM-safe cached `ShapeId` for RegExp match result arrays (`[index, input, groups]`).
-#[inline]
-fn get_regexp_match_array_shape(vm: &mut Vm) -> crate::shape::ShapeId {
-    REGEXP_VM_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        resolve_match_array_shape_in_cache(vm, &mut cache)
-    })
 }
 
 #[inline(always)]
@@ -19823,15 +20406,7 @@ fn alloc_short_interned_slice_32(
     cs: usize,
     ce: usize,
 ) -> u32 {
-    let slen = ce - cs;
-    let mut stack = MaybeUninit::<[u8; 32]>::uninit();
-    unsafe {
-        let dst = stack.as_mut_ptr() as *mut u8;
-        let src = heap.str_ref(input_sid).as_bytes().as_ptr().add(cs);
-        std::ptr::copy_nonoverlapping(src, dst, slen);
-        let seg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, slen));
-        heap.alloc_str(seg)
-    }
+    heap.alloc_short_ascii_slice_interned(input_sid, cs, ce)
 }
 
 #[inline(always)]
@@ -19926,17 +20501,14 @@ fn regexp_create_internal(vm: &mut Vm, pattern: Value, flags: Value) -> Result<V
     let compiled = regexp_engine::CompiledRegex::compile(&p, &f)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
     let canonical_flags = compiled.flags.canonical();
-    let rid = vm.heap.regexps.len() as u32;
-    vm.heap.regexps.push(crate::heap::RegExpData {
-        pattern: p.into_boxed_str(),
-        flags: canonical_flags.into_boxed_str(),
-        last_index: 0,
-    });
-    Ok(Value::from_obj_id(vm.heap.alloc_obj(
-        vm.heap.regexp_root_shape,
-        ObjKind::RegExp,
-        rid,
-    )))
+    let shape = vm.heap.regexp_root_shape;
+    let oid = vm.heap.alloc_regexp_with_compiled(
+        p.into_boxed_str(),
+        canonical_flags.into_boxed_str(),
+        Some(compiled),
+        shape,
+    );
+    Ok(Value::from_obj_id(oid))
 }
 
 fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -19996,22 +20568,18 @@ fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
     let compiled = regexp_engine::CompiledRegex::compile(&pat, &flags_raw)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
     let canonical_flags = compiled.flags.canonical();
-    let rid = vm.heap.regexps.len() as u32;
-    vm.heap.regexps.push(crate::heap::RegExpData {
-        pattern: pat.into_boxed_str(),
-        flags: canonical_flags.into_boxed_str(),
-        last_index: 0,
-    });
     let shape = if proto == vm.heap.regexp_proto {
         vm.heap.regexp_root_shape
     } else {
         vm.heap.shapes.root_for_proto(proto)
     };
-    Ok(Value::from_obj_id(vm.heap.alloc_obj(
+    let oid = vm.heap.alloc_regexp_with_compiled(
+        pat.into_boxed_str(),
+        canonical_flags.into_boxed_str(),
+        Some(compiled),
         shape,
-        ObjKind::RegExp,
-        rid,
-    )))
+    );
+    Ok(Value::from_obj_id(oid))
 }
 
 fn regexp_source_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -20518,10 +21086,10 @@ fn build_regexp_match_array_ascii_fast(
 ) -> Value {
     let vm_ptr = vm as *const Vm as usize;
     let strings_len = vm.heap.strings.len();
+    let match_shape = get_regexp_match_array_shape(vm);
     REGEXP_VM_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.ensure_vm(vm_ptr, strings_len);
-        let match_shape = resolve_match_array_shape_in_cache(vm, &mut cache);
         build_regexp_match_array_ascii_in_cache(
             vm,
             match_shape,
@@ -20793,32 +21361,50 @@ fn regexp_get_substitution(
 }
 
 fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let ex = get_regexp_extra(vm, this, "exec")?;
-    let oid = this.as_obj_id().unwrap();
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method RegExp.prototype.exec called on incompatible receiver",
+        ));
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::RegExp {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method RegExp.prototype.exec called on incompatible receiver",
+        ));
+    }
+    let ex = obj.extra as usize;
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
 
-    // Ultra-fast zero-copy, zero-Rc::clone ASCII path when receiver is a clean built-in RegExp
-    // and argument is already a JS string (preserves 100% of `08_regexp` hot-loop speed).
-    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
+    // Ultra-fast zero-copy, zero-hash, zero-Rc::clone ASCII path when receiver is a clean built-in
+    // RegExp and argument is already a JS string (uses already-loaded `obj`, zero redundant load!).
+    if obj.shape == vm.heap.regexp_root_shape
+        && (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) == 0
+        && (regexp_proto_sym_mask(vm) & REGEXP_SYM_BIT_EXEC_CLEAN) != 0
+    {
         if let Some(input_sid) = arg0.as_str_id() {
-            let input_bytes = vm.heap.str_ref(input_sid).as_bytes();
-            if is_ascii_fast(input_bytes) {
-                let s_len = input_bytes.len();
-                let vm_ptr = vm as *const Vm as usize;
-                let strings_len = vm.heap.strings.len();
+            if vm.heap.strings[input_sid as usize].is_ascii_cached() {
+                if !vm.heap.has_regexp_compiled(ex) {
+                    vm.heap
+                        .populate_regexp_compiled(ex)
+                        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+                }
+                let s_len = vm.heap.strings[input_sid as usize].len();
                 return REGEXP_VM_CACHE.with(|cell| {
                     let mut cache = cell.borrow_mut();
-                    cache.ensure_vm(vm_ptr, strings_len);
                     let (update_li, has_named, has_indices, matched) = {
-                        let r = &vm.heap.regexps[ex];
-                        let s_bytes = vm.heap.str_ref(input_sid).as_bytes();
-                        let stored_li = r.last_index;
-                        let c = match cache.get_or_compile(&r.pattern, &r.flags) {
-                            Ok(c) => c as *const regexp_engine::CompiledRegex,
-                            Err(e) => return Err(throw_error_kind(vm, "SyntaxError", e)),
+                        let c = unsafe {
+                            vm.heap
+                                .regexp_compiled
+                                .get_unchecked(ex)
+                                .as_ref()
+                                .unwrap_unchecked()
                         };
-                        // SAFETY: `c` points into `cache.compiled_mru` which is not mutated while `match_buf` is written.
-                        let c = unsafe { &*c };
+                        let s_bytes = vm.heap.strings[input_sid as usize].as_bytes();
+                        let stored_li = vm.heap.regexps[ex].last_index;
                         let global = c.flags.global;
                         let sticky = c.flags.sticky;
                         let li = if global || sticky { stored_li } else { 0 };
@@ -20840,12 +21426,15 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
                     if update_li {
                         vm.heap.regexps[ex].last_index = cache.match_buf.end;
                     }
-                    let match_shape = resolve_match_array_shape_in_cache(vm, &mut cache);
+                    let vm_ptr = vm as *const Vm as usize;
+                    let strings_len = vm.heap.strings.len();
+                    cache.ensure_vm(vm_ptr, strings_len);
+                    let match_shape = get_regexp_match_array_shape(vm);
                     let RegExpVmCache {
                         match_buf, str_l1, ..
                     } = &mut *cache;
                     let compiled_opt = if has_named || has_indices {
-                        Some(compile_regexp_extra(vm, ex)?)
+                        vm.heap.regexp_compiled[ex].clone()
                     } else {
                         None
                     };
@@ -20866,7 +21455,8 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
                                         name,
                                         |idx| match_buf.get_capture(idx).is_some(),
                                     );
-                                    let val = match matched_idx.and_then(|idx| match_buf.get_capture(idx))
+                                    let val = match matched_idx
+                                        .and_then(|idx| match_buf.get_capture(idx))
                                     {
                                         Some((cs, ce)) => alloc_str_slice_from_sid_l1(
                                             &mut vm.heap,
@@ -21004,18 +21594,35 @@ fn regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
     if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
         let ex = vm.heap.objects[oid as usize].extra as usize;
         if let Some(input_sid) = arg0.as_str_id() {
-            let res = {
-                let r = &vm.heap.regexps[ex];
-                let s = vm.heap.str_ref(input_sid);
-                let stored_li = r.last_index;
-                regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
-                    let update_li = c.flags.global || c.flags.sticky;
-                    let li = if update_li { stored_li } else { 0 };
-                    let matched = c.test_str(s, li, c.flags.sticky);
-                    (update_li, matched)
-                })
+            if !vm.heap.has_regexp_compiled(ex) {
+                vm.heap
+                    .populate_regexp_compiled(ex)
+                    .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            }
+            let is_ascii = vm.heap.strings[input_sid as usize].is_ascii_cached();
+            let (update_li, matched) = {
+                let c = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                let s = vm.heap.strings[input_sid as usize].as_str();
+                let stored_li = vm.heap.regexps[ex].last_index;
+                let update_li = c.flags.global || c.flags.sticky;
+                let li = if update_li { stored_li } else { 0 };
+                let matched = if is_ascii {
+                    if li <= s.len() {
+                        c.find_ascii_bounds(s.as_bytes(), li, c.flags.sticky)
+                    } else {
+                        None
+                    }
+                } else {
+                    c.test_str(s, li, c.flags.sticky)
+                };
+                (update_li, matched)
             };
-            let (update_li, matched) = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
             if update_li {
                 vm.heap.regexps[ex].last_index = matched.map_or(0, |(_, end_u16)| end_u16);
             }
@@ -21049,28 +21656,88 @@ fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     };
     let s_sid = s_val.as_str_id().unwrap();
     if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN)
-        && vm.heap.str_ref(s_sid).is_ascii()
+        && vm.heap.strings[s_sid as usize].is_ascii_cached()
     {
         let ex = vm.heap.objects[oid as usize].extra as usize;
-        let compiled = compile_regexp_extra(vm, ex)?;
-        if !compiled.flags.has_indices {
-            let s_len = vm.heap.str_ref(s_sid).len();
-            if !compiled.flags.global {
-                let start = if compiled.flags.sticky {
+        if !vm.heap.has_regexp_compiled(ex) {
+            vm.heap
+                .populate_regexp_compiled(ex)
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        }
+        let (has_indices, global, sticky, has_named) = {
+            let c = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            (
+                c.flags.has_indices,
+                c.flags.global,
+                c.flags.sticky,
+                c.has_named_groups(),
+            )
+        };
+        if !has_indices {
+            let s_len = vm.heap.strings[s_sid as usize].len();
+            if !global {
+                let start = if sticky {
                     vm.heap.regexps[ex].last_index
                 } else {
                     0
                 };
+                if !has_named {
+                    return REGEXP_VM_CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        let matched = {
+                            let c = unsafe {
+                                vm.heap
+                                    .regexp_compiled
+                                    .get_unchecked(ex)
+                                    .as_ref()
+                                    .unwrap_unchecked()
+                            };
+                            let bytes = vm.heap.strings[s_sid as usize].as_bytes();
+                            start <= s_len
+                                && c.find_ascii_into(bytes, start, sticky, &mut cache.match_buf)
+                        };
+                        if sticky {
+                            vm.heap.regexps[ex].last_index =
+                                if matched { cache.match_buf.end } else { 0 };
+                        }
+                        if !matched {
+                            return Ok(Value::NULL);
+                        }
+                        let vm_ptr = vm as *const Vm as usize;
+                        let strings_len = vm.heap.strings.len();
+                        cache.ensure_vm(vm_ptr, strings_len);
+                        let match_shape = get_regexp_match_array_shape(vm);
+                        let RegExpVmCache {
+                            match_buf, str_l1, ..
+                        } = &mut *cache;
+                        Ok(build_regexp_match_array_ascii_in_cache(
+                            vm,
+                            match_shape,
+                            str_l1,
+                            s_sid,
+                            s_len,
+                            Value::UNDEFINED,
+                            match_buf,
+                        ))
+                    });
+                }
+                let compiled = vm.heap.regexp_compiled[ex].clone().unwrap();
                 let m_opt = if start <= s_len {
                     compiled.find_ascii(
-                        vm.heap.str_ref(s_sid).as_bytes(),
+                        vm.heap.strings[s_sid as usize].as_bytes(),
                         start,
-                        compiled.flags.sticky,
+                        sticky,
                     )
                 } else {
                     None
                 };
-                if compiled.flags.sticky {
+                if sticky {
                     vm.heap.regexps[ex].last_index = m_opt.as_ref().map_or(0, |m| m.end);
                 }
                 return match m_opt {
@@ -21083,12 +21750,17 @@ fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             vm.heap.regexps[ex].last_index = 0;
             let mut spans: Vec<(usize, usize)> = Vec::new();
             {
-                let bytes = vm.heap.str_ref(s_sid).as_bytes();
+                let compiled = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                let bytes = vm.heap.strings[s_sid as usize].as_bytes();
                 let mut pos = 0usize;
                 loop {
-                    let Some((ms, me)) =
-                        compiled.find_ascii_bounds(bytes, pos, compiled.flags.sticky)
-                    else {
+                    let Some((ms, me)) = compiled.find_ascii_bounds(bytes, pos, sticky) else {
                         break;
                     };
                     spans.push((ms, me));
@@ -21271,163 +21943,197 @@ fn regexp_sym_replace_direct(
     oid: u32,
     arg0: Value,
     repl_arg: Value,
+    exec_clean: bool,
 ) -> Result<Value, Value> {
-    if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN)
-        && arg0.is_str()
-        && repl_arg.is_str()
-    {
-        let obj = vm.heap.objects[oid as usize];
-        let ex = obj.extra as usize;
+    if exec_clean && arg0.is_str() && repl_arg.is_str() {
+        let ex = vm.heap.objects[oid as usize].extra as usize;
         let s_sid = arg0.as_str_id().unwrap();
         let r_sid = repl_arg.as_str_id().unwrap();
-        if is_ascii_fast(vm.heap.str_ref(s_sid).as_bytes()) {
-            let res: Result<(bool, Option<String>, usize), String> = REGEXP_VM_CACHE.with(|cell| {
-                let mut cache = cell.borrow_mut();
-                let r = &vm.heap.regexps[ex];
-                let stored_li = r.last_index;
-                let s = vm.heap.str_ref(s_sid);
+        if vm.heap.strings[s_sid as usize].is_ascii_cached() {
+            if !vm.heap.has_regexp_compiled(ex) {
+                vm.heap
+                    .populate_regexp_compiled(ex)
+                    .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            }
+            enum ReplacePlan {
+                NoMatch {
+                    update_li: bool,
+                },
+                Single3Part {
+                    update_li: bool,
+                    li: usize,
+                    ms: usize,
+                    me: usize,
+                },
+                Owned {
+                    update_li: bool,
+                    li: usize,
+                    out: String,
+                },
+            }
+            let plan = {
+                let compiled = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                let stored_li = vm.heap.regexps[ex].last_index;
+                let s = vm.heap.strings[s_sid as usize].as_str();
                 let bytes = s.as_bytes();
-                let repl = vm.heap.str_ref(r_sid);
+                let repl = vm.heap.strings[r_sid as usize].as_str();
                 let rb = repl.as_bytes();
                 let has_dollar = find_byte_fast(rb, b'$').is_some();
-                let compiled = cache.get_or_compile(&r.pattern, &r.flags)?;
                 let global = compiled.flags.global;
                 let sticky = compiled.flags.sticky;
                 let update_li = global || sticky;
                 let start_pos = if !global && sticky { stored_li } else { 0 };
                 if start_pos > bytes.len() {
-                    return Ok((update_li, None, 0usize));
-                }
-                Ok(if !has_dollar {
-                        if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky)
-                        {
-                            let second = if global {
-                                let next_pos = if me == ms {
-                                    if me >= bytes.len() {
-                                        None
-                                    } else {
-                                        Some(me + 1)
-                                    }
+                    ReplacePlan::NoMatch { update_li }
+                } else if !has_dollar {
+                    if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky) {
+                        let second = if global {
+                            let next_pos = if me == ms {
+                                if me >= bytes.len() {
+                                    None
                                 } else {
-                                    Some(me)
-                                };
-                                next_pos.and_then(|np| {
-                                    compiled.find_ascii_bounds(bytes, np, sticky)
-                                })
+                                    Some(me + 1)
+                                }
                             } else {
-                                None
+                                Some(me)
                             };
-                            if let Some((mut ms2, mut me2)) = second {
-                                let mut out =
-                                    String::with_capacity(s.len().saturating_add(repl.len() * 2));
-                                out.push_str(&s[..ms]);
-                                out.push_str(repl);
-                                let mut cursor = me;
-                                loop {
-                                    out.push_str(&s[cursor..ms2]);
-                                    out.push_str(repl);
-                                    cursor = me2;
-                                    let next_pos = if me2 == ms2 {
-                                        if me2 >= bytes.len() {
-                                            break;
-                                        }
-                                        me2 + 1
-                                    } else {
-                                        me2
-                                    };
-                                    let Some((ns, ne)) =
-                                        compiled.find_ascii_bounds(bytes, next_pos, sticky)
-                                    else {
-                                        break;
-                                    };
-                                    ms2 = ns;
-                                    me2 = ne;
-                                }
-                                out.push_str(&s[cursor..]);
-                                (update_li, Some(out), 0usize)
-                            } else {
-                                let tail_len = bytes.len() - me;
-                                let exact_len = ms + rb.len() + tail_len;
-                                let mut out_bytes = Vec::<u8>::with_capacity(exact_len);
-                                unsafe {
-                                    let dst = out_bytes.as_mut_ptr();
-                                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, ms);
-                                    std::ptr::copy_nonoverlapping(rb.as_ptr(), dst.add(ms), rb.len());
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr().add(me),
-                                        dst.add(ms + rb.len()),
-                                        tail_len,
-                                    );
-                                    out_bytes.set_len(exact_len);
-                                }
-                                // SAFETY: `bytes` and `rb` are valid UTF-8 and sliced on ASCII boundaries.
-                                let out = unsafe { String::from_utf8_unchecked(out_bytes) };
-                                let li = if global {
-                                    0
-                                } else if sticky {
-                                    me
-                                } else {
-                                    0
-                                };
-                                (update_li, Some(out), li)
-                            }
+                            next_pos.and_then(|np| compiled.find_ascii_bounds(bytes, np, sticky))
                         } else {
-                            (update_li, None, 0usize)
-                        }
-                    } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
-                        let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
-                        let mut cursor = 0usize;
-                        let mut last_end;
-                        loop {
-                            out.push_str(&s[cursor..m.start]);
-                            regexp_engine::push_expanded_ascii(
-                                &mut out,
-                                repl,
-                                s,
-                                &m,
-                                &compiled.group_names,
-                            );
-                            cursor = m.end;
-                            last_end = m.end;
-                            if !global {
-                                break;
-                            }
-                            let next_pos = if m.end == m.start {
-                                if m.end >= bytes.len() {
-                                    break;
-                                }
-                                m.end + 1
-                            } else {
-                                m.end
-                            };
-                            let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
-                                break;
-                            };
-                            m = nm;
-                        }
-                        out.push_str(&s[cursor..]);
-                        let li = if global {
-                            0
-                        } else if sticky {
-                            last_end
-                        } else {
-                            0
+                            None
                         };
-                        (update_li, Some(out), li)
+                        if let Some((mut ms2, mut me2)) = second {
+                            let mut out =
+                                String::with_capacity(s.len().saturating_add(repl.len() * 2));
+                            out.push_str(&s[..ms]);
+                            out.push_str(repl);
+                            let mut cursor = me;
+                            loop {
+                                out.push_str(&s[cursor..ms2]);
+                                out.push_str(repl);
+                                cursor = me2;
+                                let next_pos = if me2 == ms2 {
+                                    if me2 >= bytes.len() {
+                                        break;
+                                    }
+                                    me2 + 1
+                                } else {
+                                    me2
+                                };
+                                let Some((ns, ne)) =
+                                    compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                                else {
+                                    break;
+                                };
+                                ms2 = ns;
+                                me2 = ne;
+                            }
+                            out.push_str(&s[cursor..]);
+                            ReplacePlan::Owned {
+                                update_li,
+                                li: 0,
+                                out,
+                            }
+                        } else {
+                            let li = if global {
+                                0
+                            } else if sticky {
+                                me
+                            } else {
+                                0
+                            };
+                            ReplacePlan::Single3Part {
+                                update_li,
+                                li,
+                                ms,
+                                me,
+                            }
+                        }
                     } else {
-                        (update_li, None, 0usize)
+                        ReplacePlan::NoMatch { update_li }
                     }
-                )
-            });
+                } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
+                    let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                    let mut cursor = 0usize;
+                    let mut last_end;
+                    loop {
+                        out.push_str(&s[cursor..m.start]);
+                        regexp_engine::push_expanded_ascii(
+                            &mut out,
+                            repl,
+                            s,
+                            &m,
+                            &compiled.group_names,
+                        );
+                        cursor = m.end;
+                        last_end = m.end;
+                        if !global {
+                            break;
+                        }
+                        let next_pos = if m.end == m.start {
+                            if m.end >= bytes.len() {
+                                break;
+                            }
+                            m.end + 1
+                        } else {
+                            m.end
+                        };
+                        let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
+                            break;
+                        };
+                        m = nm;
+                    }
+                    out.push_str(&s[cursor..]);
+                    let li = if global {
+                        0
+                    } else if sticky {
+                        last_end
+                    } else {
+                        0
+                    };
+                    ReplacePlan::Owned {
+                        update_li,
+                        li,
+                        out,
+                    }
+                } else {
+                    ReplacePlan::NoMatch { update_li }
+                }
+            };
 
-            let (update_li, out_opt, final_li) =
-                res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
-            if update_li {
-                vm.heap.regexps[ex].last_index = final_li;
-            }
-            return match out_opt {
-                Some(out) => Ok(Value::from_str_id(vm.heap.alloc_string(out))),
-                None => Ok(arg0),
+            return match plan {
+                ReplacePlan::NoMatch { update_li } => {
+                    if update_li && vm.heap.regexps[ex].last_index != 0 {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                    Ok(arg0)
+                }
+                ReplacePlan::Single3Part {
+                    update_li,
+                    li,
+                    ms,
+                    me,
+                } => {
+                    if update_li && vm.heap.regexps[ex].last_index != li {
+                        vm.heap.regexps[ex].last_index = li;
+                    }
+                    let repl_is_ascii = vm.heap.strings[r_sid as usize].is_ascii_cached();
+                    let sid = vm
+                        .heap
+                        .alloc_replace_3part_pooled(s_sid, ms, r_sid, me, repl_is_ascii);
+                    Ok(Value::from_str_id(sid))
+                }
+                ReplacePlan::Owned { update_li, li, out } => {
+                    if update_li && vm.heap.regexps[ex].last_index != li {
+                        vm.heap.regexps[ex].last_index = li;
+                    }
+                    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+                }
             };
         }
     }
@@ -21584,7 +22290,8 @@ fn regexp_sym_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
     };
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let repl_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    regexp_sym_replace_direct(vm, oid, arg0, repl_arg)
+    let exec_clean = is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN);
+    regexp_sym_replace_direct(vm, oid, arg0, repl_arg, exec_clean)
 }
 
 fn regexp_sym_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -21598,20 +22305,37 @@ fn regexp_sym_search(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) {
         let ex = vm.heap.objects[oid as usize].extra as usize;
-        let res = if let Some(s_sid) = arg0.as_str_id() {
-            let r = &vm.heap.regexps[ex];
-            let s = vm.heap.str_ref(s_sid);
-            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+        if !vm.heap.has_regexp_compiled(ex) {
+            vm.heap
+                .populate_regexp_compiled(ex)
+                .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+        }
+        let hit = if let Some(s_sid) = arg0.as_str_id() {
+            let is_ascii = vm.heap.strings[s_sid as usize].is_ascii_cached();
+            let c = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            let s = vm.heap.strings[s_sid as usize].as_str();
+            if is_ascii {
+                c.find_ascii_bounds(s.as_bytes(), 0, c.flags.sticky)
+            } else {
                 c.test_str(s, 0, c.flags.sticky)
-            })
+            }
         } else {
             let s = to_string_checked(vm, arg0)?;
-            let r = &vm.heap.regexps[ex];
-            regexp_engine::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
-                c.test_str(&s, 0, c.flags.sticky)
-            })
+            let c = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            c.test_str(&s, 0, c.flags.sticky)
         };
-        let hit = res.map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
         return Ok(Value::from_int(
             hit.map_or(-1, |(start_u16, _)| start_u16 as i32),
         ));
@@ -21652,7 +22376,7 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     let limit_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_regexp_sym(vm, oid, REGEXP_SYM_BIT_EXEC_CLEAN) && arg0.is_str() {
         let s_sid = arg0.as_str_id().unwrap();
-        if vm.heap.str_ref(s_sid).is_ascii() {
+        if vm.heap.strings[s_sid as usize].is_ascii_cached() {
             let limit = if !limit_arg.is_undefined() {
                 Some(to_uint32_checked(vm, limit_arg)? as usize)
             } else {
@@ -21662,19 +22386,40 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
             }
             let ex = vm.heap.objects[oid as usize].extra as usize;
-            let compiled = compile_regexp_extra(vm, ex)?;
+            if !vm.heap.has_regexp_compiled(ex) {
+                vm.heap
+                    .populate_regexp_compiled(ex)
+                    .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            }
             let lim = limit.unwrap_or(u32::MAX as usize);
-            let s_len = vm.heap.str_ref(s_sid).len();
+            let s_len = vm.heap.strings[s_sid as usize].len();
             if s_len == 0 {
+                let matched_empty = {
+                    let compiled = unsafe {
+                        vm.heap
+                            .regexp_compiled
+                            .get_unchecked(ex)
+                            .as_ref()
+                            .unwrap_unchecked()
+                    };
+                    compiled.find_ascii_bounds(b"", 0, false).is_some()
+                };
                 let mut parts = Vec::new();
-                if compiled.find_ascii_bounds(b"", 0, false).is_none() {
+                if !matched_empty {
                     parts.push(Value::from_str_id(0));
                 }
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(parts)));
             }
             let mut segs: Vec<Option<(usize, usize)>> = Vec::new();
             {
-                let bytes = vm.heap.str_ref(s_sid).as_bytes();
+                let compiled = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                let bytes = vm.heap.strings[s_sid as usize].as_bytes();
                 let mut p = 0usize;
                 let mut q = 0usize;
                 let mut hit_lim = false;
@@ -22255,14 +23000,13 @@ fn structured_clone_inner(
             Ok(new_val)
         }
         ObjKind::RegExp => {
-            let r = vm.heap.regexps[obj.extra as usize].clone();
-            let rid = vm.heap.regexps.len() as u32;
-            vm.heap.regexps.push(crate::heap::RegExpData {
-                pattern: r.pattern,
-                flags: r.flags,
-                last_index: 0,
-            });
-            let new_oid = vm.heap.alloc_obj(vm.heap.regexp_root_shape, ObjKind::RegExp, rid);
+            let ex = obj.extra as usize;
+            let r = vm.heap.regexps[ex].clone();
+            let compiled = vm.heap.regexp_compiled.get(ex).cloned().flatten();
+            let shape = vm.heap.regexp_root_shape;
+            let new_oid = vm
+                .heap
+                .alloc_regexp_with_compiled(r.pattern, r.flags, compiled, shape);
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);
             Ok(new_val)

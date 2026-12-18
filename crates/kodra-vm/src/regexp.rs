@@ -5398,6 +5398,113 @@ fn compose_follow(first: FollowSet, second: FollowSet) -> FollowSet {
     }
 }
 
+/// Extracts a fixed-width sequence of ASCII byte classes from `node` if `node` has NO captures,
+/// NO backrefs, NO assertions/lookarounds, NO v-strings, and NO variable-length repeats.
+fn extract_fixed_ascii_sets(
+    node: &Node,
+    flags: (bool, bool, bool),
+    unicode: bool,
+    v_mode: bool,
+    out: &mut Vec<AsciiSet>,
+) -> bool {
+    if out.len() > 64 {
+        return false;
+    }
+    let (ic, ml, dot_all) = flags;
+    match node {
+        Node::Empty => true,
+        Node::Char(c) => {
+            out.push(AsciiSet::from_char(*c, ic, unicode));
+            true
+        }
+        Node::Dot => {
+            out.push(AsciiSet::from_dot(dot_all));
+            true
+        }
+        Node::CharClass(cc) => {
+            out.push(AsciiSet::from_char_class(cc, ic, unicode, v_mode));
+            true
+        }
+        Node::BuiltinClass(item) => {
+            out.push(AsciiSet::from_class_item(*item, ic, unicode, v_mode));
+            true
+        }
+        Node::VClass(expr) => {
+            let vs = expr.eval(ic);
+            if vs.has_strings() {
+                false
+            } else {
+                out.push(AsciiSet::from_v_char_set(&vs));
+                true
+            }
+        }
+        Node::Group { index: None, body } => {
+            extract_fixed_ascii_sets(body, flags, unicode, v_mode, out)
+        }
+        Node::ModifierGroup {
+            set_ic,
+            set_ml,
+            set_dot_all,
+            body,
+        } => extract_fixed_ascii_sets(
+            body,
+            (
+                set_ic.unwrap_or(ic),
+                set_ml.unwrap_or(ml),
+                set_dot_all.unwrap_or(dot_all),
+            ),
+            unicode,
+            v_mode,
+            out,
+        ),
+        Node::Seq(xs) => {
+            for x in xs {
+                if !extract_fixed_ascii_sets(x, flags, unicode, v_mode, out) || out.len() > 64 {
+                    return false;
+                }
+            }
+            true
+        }
+        Node::Repeat {
+            body,
+            min,
+            max: Some(mx),
+            first_cap,
+            last_cap,
+            ..
+        } if *min == *mx && *first_cap == *last_cap && *min <= 16 => {
+            if *min == 0 {
+                return true;
+            }
+            let mut sub = Vec::new();
+            if !extract_fixed_ascii_sets(body, flags, unicode, v_mode, &mut sub) {
+                return false;
+            }
+            if out.len().saturating_add(sub.len().saturating_mul(*min)) > 64 {
+                return false;
+            }
+            for _ in 0..*min {
+                out.extend_from_slice(&sub);
+            }
+            true
+        }
+        Node::Alt(xs) if !xs.is_empty() => {
+            let mut acc = AsciiSet::EMPTY;
+            for x in xs {
+                let mut sub = Vec::new();
+                if !extract_fixed_ascii_sets(x, flags, unicode, v_mode, &mut sub) || sub.len() != 1
+                {
+                    return false;
+                }
+                acc = acc.union(sub[0]);
+            }
+            out.push(acc);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// If `node` consumes strictly one ASCII byte matching `AsciiSet` (with NO captures/asserts),
 /// returns that `AsciiSet`.
 fn node_single_ascii_set(
@@ -6077,10 +6184,36 @@ enum AsciiInst {
         sub_pc: u32,
         after_pc: u32,
     },
+    LookaheadByte {
+        positive: bool,
+        byte: u8,
+    },
+    LookaheadClass {
+        positive: bool,
+        cid: u16,
+    },
+    LookaheadTemplate {
+        positive: bool,
+        off: u32,
+        len: u16,
+    },
     Lookbehind {
         positive: bool,
         sub_pc: u32,
         after_pc: u32,
+    },
+    LookbehindByte {
+        positive: bool,
+        byte: u8,
+    },
+    LookbehindClass {
+        positive: bool,
+        cid: u16,
+    },
+    LookbehindTemplate {
+        positive: bool,
+        off: u32,
+        len: u16,
     },
     Match,
 }
@@ -6453,6 +6586,100 @@ impl AsciiCompiler {
                 lookbehind,
                 body,
             } => {
+                // Zero-alloc fixed-width ASCII lookbehind / lookahead fast path:
+                // avoids `force_unicode_engine` (Vec<u32> alloc per call) AND avoids nested NFA
+                // sub-execs for single-byte and fixed-width ASCII assertions!
+                let mut fixed_sets = Vec::new();
+                if extract_fixed_ascii_sets(body, flags, self.unicode, self.v_mode, &mut fixed_sets)
+                {
+                    if fixed_sets.is_empty() {
+                        if !*positive {
+                            self.code.push(AsciiInst::Fail);
+                        }
+                        return;
+                    }
+                    if fixed_sets.iter().any(|s| s.is_empty()) {
+                        if *positive {
+                            self.code.push(AsciiInst::Fail);
+                        }
+                        return;
+                    }
+                    if fixed_sets.len() == 1 {
+                        let set = fixed_sets[0];
+                        if let Some(byte) = set.singleton() {
+                            self.code.push(if *lookbehind {
+                                AsciiInst::LookbehindByte {
+                                    positive: *positive,
+                                    byte,
+                                }
+                            } else {
+                                AsciiInst::LookaheadByte {
+                                    positive: *positive,
+                                    byte,
+                                }
+                            });
+                        } else {
+                            let cid = self.intern_class(set);
+                            self.code.push(if *lookbehind {
+                                AsciiInst::LookbehindClass {
+                                    positive: *positive,
+                                    cid,
+                                }
+                            } else {
+                                AsciiInst::LookaheadClass {
+                                    positive: *positive,
+                                    cid,
+                                }
+                            });
+                        }
+                        return;
+                    }
+                    // Multi-byte fixed-width template (`2..=64` bytes): encode using `templates` table
+                    let mut tpl = Vec::with_capacity(fixed_sets.len());
+                    let mut ok = true;
+                    for set in fixed_sets {
+                        if let Some(b) = set.singleton() {
+                            tpl.push(b);
+                        } else if set.is_all() {
+                            tpl.push(TPL_ANY);
+                        } else if set == AsciiSet::from_dot(false) {
+                            tpl.push(TPL_DOT_NO_NL);
+                        } else if set.is_digits() {
+                            tpl.push(TPL_DIGIT);
+                        } else if set.is_space() {
+                            tpl.push(TPL_SPACE);
+                        } else if set.is_word() {
+                            tpl.push(TPL_WORD);
+                        } else {
+                            let cid = self.intern_class(set);
+                            if (cid as usize) < (255 - TPL_CLASS_BASE as usize) {
+                                tpl.push(TPL_CLASS_BASE + cid as u8);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let off = self.templates.len() as u32;
+                        let len = tpl.len() as u16;
+                        self.templates.extend_from_slice(&tpl);
+                        self.code.push(if *lookbehind {
+                            AsciiInst::LookbehindTemplate {
+                                positive: *positive,
+                                off,
+                                len,
+                            }
+                        } else {
+                            AsciiInst::LookaheadTemplate {
+                                positive: *positive,
+                                off,
+                                len,
+                            }
+                        });
+                        return;
+                    }
+                }
                 if *lookbehind {
                     self.has_lookbehind = true;
                     self.force_unicode_engine = true;
@@ -7289,8 +7516,10 @@ impl AsciiCompiler {
             }
         }
         // Fallback: First-byte bitset prefilter if pattern cannot match empty
+        // (zero-width assertions such as `(?<=...)` / `(?!...)` / `\b` never consume bytes,
+        // so `!sum.can_match_empty` still guarantees the first consumed byte at `pos` is in `first_bytes`!)
         let sum = summarize_node(ast, flags, self.unicode, self.v_mode);
-        if !sum.can_match_empty && !sum.has_assert && !sum.first_bytes.is_all() {
+        if !sum.can_match_empty && !sum.first_bytes.is_all() {
             if let Some(b) = sum.first_bytes.singleton() {
                 return Prefilter::SingleByte(b);
             }
@@ -7670,6 +7899,26 @@ impl ExecScratch {
 
 thread_local! {
     static EXEC_SCRATCH: RefCell<ExecScratch> = RefCell::new(ExecScratch::new());
+    /// Pooled nested `ExecScratch` buffers for zero-alloc lookahead/lookbehind NFA sub-evaluations.
+    static EXEC_SCRATCH_POOL: RefCell<Vec<ExecScratch>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_nested_exec_scratch() -> ExecScratch {
+    EXEC_SCRATCH_POOL
+        .with(|cell| cell.borrow_mut().pop())
+        .unwrap_or_else(ExecScratch::new)
+}
+
+#[inline]
+fn return_nested_exec_scratch(mut scratch: ExecScratch) {
+    scratch.shrink_if_oversized();
+    EXEC_SCRATCH_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(scratch);
+        }
+    });
 }
 
 // ============================================================================
@@ -8347,7 +8596,11 @@ impl CompiledRegex {
         let (ascii_linear_ops, ascii_linear_all_caps_written) =
             ascii_comp.compile_linear_det(ascii_linear_entry_pc, num_captures);
 
-        let resharp = if !force_unicode_engine {
+        let resharp = if !force_unicode_engine
+            && !(ascii_deterministic
+                && !ascii_linear_ops.is_empty()
+                && matches!(prefilter, Prefilter::AnchoredStart))
+        {
             crate::regexp_resharp::ReSharpEngine::try_compile(&ast, flags, num_captures)
         } else {
             None
@@ -8513,8 +8766,9 @@ impl CompiledRegexInner {
             let m = self.find_ascii_via_unicode(bytes, start_pos, sticky)?;
             return Some((m.start, m.end));
         }
+        let enforced_limit = active_regexp_step_limit();
         if let Some(ref re_sharp) = self.resharp {
-            if active_regexp_step_limit() == 0 {
+            if enforced_limit == 0 {
                 match re_sharp.find_ascii_bounds(bytes, start_pos, sticky) {
                     crate::regexp_resharp::ReSharpBoundsOutcome::Matched(s, e) => {
                         return Some((s, e));
@@ -8525,7 +8779,11 @@ impl CompiledRegexInner {
             }
         }
         if self.ascii_deterministic && !self.has_backrefs_ascii() {
-            return self.find_ascii_bounds_det(bytes, start_pos, sticky);
+            return if enforced_limit != 0 {
+                self.find_ascii_bounds_det_impl::<true>(bytes, start_pos, sticky, enforced_limit)
+            } else {
+                self.find_ascii_bounds_det_impl::<false>(bytes, start_pos, sticky, 0)
+            };
         }
         let m = self.find_ascii(bytes, start_pos, sticky)?;
         Some((m.start, m.end))
@@ -8534,20 +8792,6 @@ impl CompiledRegexInner {
     #[inline(always)]
     fn has_backrefs_ascii(&self) -> bool {
         !self.ascii_can_memo && self.ascii_num_loops == 0
-    }
-
-    #[inline]
-    fn find_ascii_bounds_det(
-        &self,
-        bytes: &[u8],
-        start_pos: usize,
-        sticky: bool,
-    ) -> Option<(usize, usize)> {
-        let enforced_limit = active_regexp_step_limit();
-        if enforced_limit != 0 {
-            return self.find_ascii_bounds_det_impl::<true>(bytes, start_pos, sticky, enforced_limit);
-        }
-        self.find_ascii_bounds_det_impl::<false>(bytes, start_pos, sticky, 0)
     }
 
     #[inline]
@@ -8758,8 +9002,9 @@ impl CompiledRegexInner {
             }
             return false;
         }
+        let enforced_limit = active_regexp_step_limit();
         if let Some(ref re_sharp) = self.resharp {
-            if active_regexp_step_limit() == 0 {
+            if enforced_limit == 0 {
                 match re_sharp.find_ascii_into(bytes, start_pos, sticky, out) {
                     crate::regexp_resharp::ReSharpExecOutcome::Matched => return true,
                     crate::regexp_resharp::ReSharpExecOutcome::NoMatch => return false,
@@ -8767,30 +9012,24 @@ impl CompiledRegexInner {
                 }
             }
         }
-        if self.ascii_deterministic {
-            return self.find_ascii_det_into(bytes, start_pos, sticky, out);
-        }
-        if let Some(m) = self.find_ascii_nfa(bytes, start_pos, sticky) {
+        let matched = if self.ascii_deterministic {
+            if enforced_limit != 0 {
+                self.find_ascii_det_into_impl::<true>(bytes, start_pos, sticky, out, enforced_limit)
+            } else {
+                self.find_ascii_det_into_impl::<false>(bytes, start_pos, sticky, out, 0)
+            }
+        } else if let Some(m) = self.find_ascii_nfa(bytes, start_pos, sticky) {
             *out = m;
             true
         } else {
             false
+        };
+        if !matched {
+            if let Some(ref re_sharp) = self.resharp {
+                re_sharp.notify_exec_no_match();
+            }
         }
-    }
-
-    #[inline]
-    fn find_ascii_det_into(
-        &self,
-        bytes: &[u8],
-        start_pos: usize,
-        sticky: bool,
-        out: &mut AsciiMatch,
-    ) -> bool {
-        let enforced_limit = active_regexp_step_limit();
-        if enforced_limit != 0 {
-            return self.find_ascii_det_into_impl::<true>(bytes, start_pos, sticky, out, enforced_limit);
-        }
-        self.find_ascii_det_into_impl::<false>(bytes, start_pos, sticky, out, 0)
+        matched
     }
 
     #[inline]
@@ -10430,6 +10669,74 @@ impl CompiledRegexInner {
                         pc += 1;
                     }
                 }
+                AsciiInst::LookaheadByte { positive, byte } => {
+                    let hit = pos < len && bytes[pos] == byte;
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookaheadClass { positive, cid } => {
+                    let hit = pos < len && classes[cid as usize].contains(bytes[pos]);
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookaheadTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos + l <= len
+                        && match_template(
+                            &bytes[pos..pos + l],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindByte { positive, byte } => {
+                    let hit = pos > 0 && bytes[pos - 1] == byte;
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindClass { positive, cid } => {
+                    let hit = pos > 0 && classes[cid as usize].contains(bytes[pos - 1]);
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos >= l
+                        && match_template(
+                            &bytes[pos - l..pos],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
                 AsciiInst::Lookahead {
                     positive,
                     sub_pc,
@@ -11147,6 +11454,74 @@ impl CompiledRegexInner {
                 }
                 AsciiInst::SaveStart(_) | AsciiInst::SaveEnd(_) => {
                     pc += 1;
+                }
+                AsciiInst::LookaheadByte { positive, byte } => {
+                    let hit = pos < len && bytes[pos] == byte;
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookaheadClass { positive, cid } => {
+                    let hit = pos < len && classes[cid as usize].contains(bytes[pos]);
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookaheadTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos + l <= len
+                        && match_template(
+                            &bytes[pos..pos + l],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindByte { positive, byte } => {
+                    let hit = pos > 0 && bytes[pos - 1] == byte;
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindClass { positive, cid } => {
+                    let hit = pos > 0 && classes[cid as usize].contains(bytes[pos - 1]);
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                AsciiInst::LookbehindTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos >= l
+                        && match_template(
+                            &bytes[pos - l..pos],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                    } else {
+                        return None;
+                    }
                 }
                 AsciiInst::Lookahead {
                     positive,
@@ -12185,19 +12560,101 @@ impl CompiledRegexInner {
                         false
                     }
                 }
+                AsciiInst::LookaheadByte { positive, byte } => {
+                    let hit = pos < len && bytes[pos] == byte;
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                AsciiInst::LookaheadClass { positive, cid } => {
+                    let hit = pos < len && classes[cid as usize].contains(bytes[pos]);
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                AsciiInst::LookaheadTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos + l <= len
+                        && match_template(
+                            &bytes[pos..pos + l],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                AsciiInst::LookbehindByte { positive, byte } => {
+                    let hit = pos > 0 && bytes[pos - 1] == byte;
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                AsciiInst::LookbehindClass { positive, cid } => {
+                    let hit = pos > 0 && classes[cid as usize].contains(bytes[pos - 1]);
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                AsciiInst::LookbehindTemplate {
+                    positive,
+                    off,
+                    len: llen,
+                } => {
+                    let l = llen as usize;
+                    let hit = pos >= l
+                        && match_template(
+                            &bytes[pos - l..pos],
+                            &templates[off as usize..off as usize + l],
+                            classes,
+                        );
+                    if hit == positive {
+                        pc += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
                 AsciiInst::Lookahead {
                     positive,
                     sub_pc,
                     after_pc,
                 } => {
-                    let mut sub_caps = caps.to_vec();
-                    let mut sub_scratch = ExecScratch::new();
+                    let mut sub_caps_inline = [u32::MAX; INLINE_CAPS_MAX * 2];
+                    let mut sub_caps_heap;
+                    let sub_caps: &mut [u32] = if caps.len() <= INLINE_CAPS_MAX * 2 {
+                        sub_caps_inline[..caps.len()].copy_from_slice(caps);
+                        &mut sub_caps_inline[..caps.len()]
+                    } else {
+                        sub_caps_heap = caps.to_vec();
+                        &mut sub_caps_heap
+                    };
+                    let mut sub_scratch = take_nested_exec_scratch();
                     let sub = self.run_ascii_nfa(
                         bytes,
                         sub_pc as usize,
                         pos,
                         None,
-                        &mut sub_caps,
+                        sub_caps,
                         &mut sub_scratch,
                         steps,
                         backtracks,
@@ -12205,6 +12662,7 @@ impl CompiledRegexInner {
                         bt_limit,
                         enforced_limit,
                     );
+                    return_nested_exec_scratch(sub_scratch);
                     if *steps > step_limit || *backtracks > bt_limit {
                         mark_regexp_step_limit_exceeded(enforced_limit);
                         return None;
@@ -12231,9 +12689,10 @@ impl CompiledRegexInner {
                     after_pc,
                 } => {
                     let mut matched_caps: Option<Vec<u32>> = None;
-                    let mut sub_scratch = ExecScratch::new();
+                    let mut sub_scratch = take_nested_exec_scratch();
                     for s_pos in 0..=pos {
                         if *steps >= step_limit || *backtracks >= bt_limit {
+                            return_nested_exec_scratch(sub_scratch);
                             mark_regexp_step_limit_exceeded(enforced_limit);
                             return None;
                         }
@@ -12258,10 +12717,12 @@ impl CompiledRegexInner {
                             break;
                         }
                         if *steps > step_limit || *backtracks > bt_limit {
+                            return_nested_exec_scratch(sub_scratch);
                             mark_regexp_step_limit_exceeded(enforced_limit);
                             return None;
                         }
                     }
+                    return_nested_exec_scratch(sub_scratch);
                     match (positive, matched_caps) {
                         (true, Some(sub_caps)) => {
                             let has_bt = !scratch.bt_stack.is_empty();
