@@ -1286,8 +1286,8 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
             let vm = caller.data_mut().vm_mut();
             let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
             if let Some(oid) = Value::from_bits(obj as u64).as_obj_id() {
-                if !vm.heap.accessors.is_empty() {
-                    vm.heap.accessors.remove(&(oid, atom));
+                if !vm.heap.accessors.is_empty() && vm.heap.remove_accessor(oid, atom).is_some() {
+                    vm.heap.maybe_clear_obj_accessor(oid);
                 }
                 vm.heap
                     .set_own_prop(oid, atom, Value::from_bits(val as u64));
@@ -1317,28 +1317,18 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                 }
                 match flags & 3 {
                     0 => {
-                        if !vm.heap.accessors.is_empty() {
-                            vm.heap.accessors.remove(&(oid, atom));
+                        if !vm.heap.accessors.is_empty()
+                            && vm.heap.remove_accessor(oid, atom).is_some()
+                        {
+                            vm.heap.maybe_clear_obj_accessor(oid);
                         }
                         vm.heap.set_own_prop(oid, atom, func_val);
                     }
                     1 => {
-                        let entry = vm.heap.accessors.entry((oid, atom)).or_insert(
-                            kodra_vm::heap::Accessor {
-                                getter: None,
-                                setter: None,
-                            },
-                        );
-                        entry.getter = Some(func_val);
+                        vm.heap.set_accessor_getter(oid, atom, func_val);
                     }
                     2 => {
-                        let entry = vm.heap.accessors.entry((oid, atom)).or_insert(
-                            kodra_vm::heap::Accessor {
-                                getter: None,
-                                setter: None,
-                            },
-                        );
-                        entry.setter = Some(func_val);
+                        vm.heap.set_accessor_setter(oid, atom, func_val);
                     }
                     _ => {}
                 }
@@ -1377,9 +1367,12 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                     vm.heap.get_own_prop(oid, atom).is_none()
                         && !vm.heap.accessors.contains_key(&(oid, atom))
                 } else {
+                    if vm.heap.remove_accessor(oid, atom).is_some() {
+                        vm.heap.maybe_clear_obj_accessor(oid);
+                    }
+                    let ok = vm.heap.delete_own_prop(oid, atom);
                     vm.note_proto_mutation(oid);
-                    vm.heap.accessors.remove(&(oid, atom));
-                    vm.heap.delete_own_prop(oid, atom)
+                    ok
                 }
             } else {
                 true
@@ -1432,9 +1425,12 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                         vm.heap.get_own_prop(oid, atom).is_none()
                             && !vm.heap.accessors.contains_key(&(oid, atom))
                     } else {
+                        if vm.heap.remove_accessor(oid, atom).is_some() {
+                            vm.heap.maybe_clear_obj_accessor(oid);
+                        }
+                        let ok = vm.heap.delete_own_prop(oid, atom);
                         vm.note_proto_mutation(oid);
-                        vm.heap.accessors.remove(&(oid, atom));
-                        vm.heap.delete_own_prop(oid, atom)
+                        ok
                     }
                 } else {
                     let k = vm.val_to_rust_string(key_v);
@@ -1449,6 +1445,11 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                         } else {
                             let idx = parse_canonical_array_index(&k).unwrap() as usize;
                             vm.heap.arrays[o.extra as usize][idx] = Value::EMPTY;
+                            if let Some(atom) = vm.interner.lookup(&k) {
+                                if vm.heap.remove_accessor(oid, atom).is_some() {
+                                    vm.heap.maybe_clear_obj_accessor(oid);
+                                }
+                            }
                             true
                         }
                     } else if let Some(atom) = vm.interner.lookup(&k) {
@@ -1456,9 +1457,12 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                             vm.heap.get_own_prop(oid, atom).is_none()
                                 && !vm.heap.accessors.contains_key(&(oid, atom))
                         } else {
+                            if vm.heap.remove_accessor(oid, atom).is_some() {
+                                vm.heap.maybe_clear_obj_accessor(oid);
+                            }
+                            let ok = vm.heap.delete_own_prop(oid, atom);
                             vm.note_proto_mutation(oid);
-                            vm.heap.accessors.remove(&(oid, atom));
-                            vm.heap.delete_own_prop(oid, atom)
+                            ok
                         }
                     } else {
                         true

@@ -347,11 +347,28 @@ impl GcScratch {
         let idx = iid as usize;
         if self.marked_iters.test_and_set(idx) {
             match heap.iters[idx].kind {
-                IterKind::Array(aid) => self.mark_array(heap, aid),
+                IterKind::Array { aid, oid } => {
+                    self.mark_array(heap, aid);
+                    if oid != INVALID_OBJ {
+                        self.mark_obj(oid);
+                    }
+                }
                 IterKind::String(sid) => self.marked_strings.set(sid as usize),
                 IterKind::Map(mid) => self.mark_map(heap, mid),
                 IterKind::Set(sid) => self.mark_set(heap, sid),
                 IterKind::Empty => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_error(&mut self, heap: &Heap, eid: u32) {
+        let idx = eid as usize;
+        if self.marked_errors.test_and_set(idx) {
+            if !heap.prepared_error_stacks.is_empty() {
+                if let Some(&v) = heap.prepared_error_stacks.get(&eid) {
+                    self.mark_value(v);
+                }
             }
         }
     }
@@ -374,11 +391,13 @@ impl GcScratch {
             if let Some(v) = g.yield_star_next {
                 self.mark_value(v);
             }
-            if let Some(v) = g.pending_finally_err {
-                self.mark_value(v);
-            }
-            if let Some(v) = g.pending_finally_ret {
-                self.mark_value(v);
+            for pf in &g.pending_finally_stack {
+                if let Some(v) = pf.err {
+                    self.mark_value(v);
+                }
+                if let Some(v) = pf.ret {
+                    self.mark_value(v);
+                }
             }
             if g.state != GeneratorState::Executing {
                 for &v in &g.saved_regs {
@@ -435,7 +454,7 @@ impl GcScratch {
                 ObjKind::Set => self.mark_set(heap, extra),
                 ObjKind::Date => self.marked_dates.set(extra as usize),
                 ObjKind::RegExp => self.marked_regexps.set(extra as usize),
-                ObjKind::Error => self.marked_errors.set(extra as usize),
+                ObjKind::Error => self.mark_error(heap, extra),
                 ObjKind::Promise => self.mark_promise(extra),
                 ObjKind::Iterator => self.mark_iter(heap, extra),
                 ObjKind::Generator => self.mark_generator(heap, extra),
@@ -876,6 +895,28 @@ impl Vm {
         ms.marked_bigints.set(self.heap.bigint_zero_id as usize);
         ms.marked_bigints.set(self.heap.bigint_one_id as usize);
 
+        // Preserve `shape_keys_cache` & `shape_own_keys_cache` across GC by marking their cached
+        // string IDs (evicting only under OOM pressure or when exceeding the 4096-entry cap).
+        let under_oom_pressure_phase1 = self.heap.max_heap_bytes != 0 && self.heap.oom_triggered;
+        if under_oom_pressure_phase1 || self.heap.shape_keys_cache.len() > 4096 {
+            self.heap.shape_keys_cache.clear();
+        } else if !self.heap.shape_keys_cache.is_empty() {
+            for sids in self.heap.shape_keys_cache.values() {
+                for &sid in sids {
+                    ms.marked_strings.set(sid as usize);
+                }
+            }
+        }
+        if under_oom_pressure_phase1 || self.heap.shape_own_keys_cache.len() > 4096 {
+            self.heap.shape_own_keys_cache.clear();
+        } else if !self.heap.shape_own_keys_cache.is_empty() {
+            for (_, sids) in self.heap.shape_own_keys_cache.values() {
+                for &sid in sids {
+                    ms.marked_strings.set(sid as usize);
+                }
+            }
+        }
+
         // Built-in prototypes & global object
         for proto in [
             self.heap.object_proto,
@@ -990,12 +1031,14 @@ impl Vm {
             }
         }
 
-        // Pending exception / finally error / finally return
-        if let Some(v) = self.pending_finally_err {
-            ms.mark_value(v);
-        }
-        if let Some(v) = self.pending_finally_ret {
-            ms.mark_value(v);
+        // Pending exception / finally stack
+        for pf in &self.pending_finally_stack {
+            if let Some(v) = pf.err {
+                ms.mark_value(v);
+            }
+            if let Some(v) = pf.ret {
+                ms.mark_value(v);
+            }
         }
         if self.pending_exception_bits != 0 {
             ms.mark_value(Value::from_bits(self.pending_exception_bits));
@@ -1039,6 +1082,8 @@ impl Vm {
             self.orig_reflect_own_keys_oid,
             self.orig_map_get_oid,
             self.orig_set_has_oid,
+            self.error_ctor_oid,
+            self.callsite_proto,
         ] {
             if oid != INVALID_OBJ {
                 ms.mark_obj(oid);
@@ -1246,7 +1291,9 @@ impl Vm {
             self.heap
                 .accessors
                 .retain(|&(oid, _), _| ms.marked_objects.get(oid as usize));
-            if self.heap.accessors.len() != before {
+            if self.heap.accessors.len() != before
+                || self.heap.accessors.len() != self.heap.accessors_tracked_len
+            {
                 let mut bloom = 0u64;
                 for &(_, atom) in self.heap.accessors.keys() {
                     bloom |= 1u64 << (atom.0 & 63);
@@ -1595,13 +1642,6 @@ impl Vm {
             }
         }
 
-        if !self.heap.shape_keys_cache.is_empty() {
-            self.heap.shape_keys_cache.clear();
-        }
-        if !self.heap.shape_own_keys_cache.is_empty() {
-            self.heap.shape_own_keys_cache.clear();
-        }
-
         if under_oom_pressure {
             for bucket in &mut self.heap.str_buf_pool {
                 bucket.clear();
@@ -1720,8 +1760,12 @@ impl Vm {
         });
 
         // 3m. Errors
+        let has_prep_stacks = !self.heap.prepared_error_stacks.is_empty();
         for_each_dead_slot!(self.heap.errors.len(), ms.marked_errors, &self.heap.free_errors, |i| {
             self.heap.errors[i] = ErrorData::default();
+            if has_prep_stacks {
+                self.heap.prepared_error_stacks.remove(&(i as u32));
+            }
             self.heap.free_errors.push(i as u32);
         });
 

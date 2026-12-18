@@ -1,12 +1,14 @@
 use crate::builtins;
 use crate::gc::INITIAL_GC_THRESHOLD;
 use crate::heap::{
-    map_key_hash, ArrayHeader, ClosureHeader, ErrorData, GeneratorData, GeneratorState, Heap,
-    IterKind, JsObject, NativeFnPtr, ObjKind, PromiseData, PromiseState, RawStackFrame,
-    UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
-    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN, NO_EXTRA, NO_OVERFLOW,
+    map_key_hash, ArrayBufferData, ArrayHeader, ClosureHeader, ErrorData, GeneratorData,
+    GeneratorState, Heap, IterKind, JsObject, NativeFnPtr, ObjKind, PendingFinally, PromiseData,
+    PromiseState, RawStackFrame, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE,
+    FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
+    MAX_DENSE_ARRAY_LEN, NO_EXTRA, NO_OVERFLOW, RAW_FRAME_ASYNC, RAW_FRAME_CONSTRUCT,
+    RAW_FRAME_JIT, RAW_FRAME_MODULE, RAW_FRAME_NATIVE,
 };
-use crate::shape::INVALID_OBJ;
+use crate::shape::{ShapeId, INVALID_OBJ};
 use crate::value::{format_js_number, Value, JIT_BAILOUT_BITS, JIT_EXCEPTION_BITS};
 use kodra_ast::{atoms, Atom, Interner};
 use kodra_bytecode::{
@@ -14,9 +16,10 @@ use kodra_bytecode::{
 };
 use kodra_diag::codes;
 use kodra_diag::{
-    JitStats, JitTier, JitTraceOutcome, OffsetMap, OutputEvent, Phase, SourceKind, SourceSpan,
-    SourceTable, TraceBuffer,
+    JitStats, JitTier, JitTraceOutcome, OffsetMap, OutputEvent, Phase, SourceId, SourceKind,
+    SourceSpan, SourceTable, TraceBuffer,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -391,8 +394,7 @@ pub struct Vm {
     pub reg_top: usize,
     pub open_upvalues: Vec<(usize, u32)>,
     handlers: Vec<ExceptionHandler>,
-    pub pending_finally_err: Option<Value>,
-    pub pending_finally_ret: Option<Value>,
+    pub(crate) pending_finally_stack: Vec<PendingFinally>,
     pub(crate) microtasks: VecDeque<Microtask>,
 
     // Optional native JIT compiler and dispatch table
@@ -477,7 +479,7 @@ pub struct Vm {
     orig_weak_map_set_oid: u32,
     orig_reflect_get_oid: u32,
     orig_reflect_set_oid: u32,
-    pub(crate) reflect_slot_cache: [(u32, u32, u32, u16); 16],
+    pub(crate) reflect_slot_cache: Box<[(u32, u32, u32, u16); REFLECT_SLOT_CACHE_LEN]>,
     pub(crate) proxy_handler_cache: [(u32, u16, u16, bool, u64); 4],
 
     // Wave 3 shared JIT ABI contracts (strictly after pinned offsets 0..=72)
@@ -612,7 +614,14 @@ pub struct Vm {
     pub orig_reflect_own_keys_oid: u32,
     pub orig_map_get_oid: u32,
     pub orig_set_has_oid: u32,
+    // v0.7 Phase 1A hardening & V8 Stack Trace API fields (strictly at END of Vm)
+    pub(crate) error_ctor_oid: u32,
+    pub(crate) callsite_proto: u32,
+    pub(crate) in_prepare_stack_trace: bool,
 }
+
+pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
+const REFLECT_SLOT_CACHE_MASK: u32 = (REFLECT_SLOT_CACHE_LEN - 1) as u32;
 
 /// Snapshot entry for `kodra profile` hotspot reporting.
 #[derive(Debug, Clone)]
@@ -835,8 +844,7 @@ impl Vm {
             reg_top: 0,
             open_upvalues: Vec::with_capacity(64),
             handlers: Vec::with_capacity(32),
-            pending_finally_err: None,
-            pending_finally_ret: None,
+            pending_finally_stack: Vec::new(),
             microtasks: VecDeque::new(),
             jit_enabled: true,
             jit_threshold: 2,
@@ -905,7 +913,7 @@ impl Vm {
             orig_weak_map_set_oid: INVALID_OBJ,
             orig_reflect_get_oid: INVALID_OBJ,
             orig_reflect_set_oid: INVALID_OBJ,
-            reflect_slot_cache: [(u32::MAX, u32::MAX, u32::MAX, 0); 16],
+            reflect_slot_cache: Box::new([(u32::MAX, u32::MAX, u32::MAX, 0); REFLECT_SLOT_CACHE_LEN]),
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
             jit_fn1_entries: Vec::new(),
             jit_cmp2_entries: Vec::new(),
@@ -980,6 +988,9 @@ impl Vm {
             orig_reflect_own_keys_oid: INVALID_OBJ,
             orig_map_get_oid: INVALID_OBJ,
             orig_set_has_oid: INVALID_OBJ,
+            error_ctor_oid: INVALID_OBJ,
+            callsite_proto: INVALID_OBJ,
+            in_prepare_stack_trace: false,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1654,8 +1665,21 @@ impl Vm {
         }
         self.heap.alloc_since_gc += count;
         if self.heap.max_heap_bytes != 0 {
-            self.heap
-                .charge_bytes(count.saturating_mul(std::mem::size_of::<JsObject>()));
+            let charge = count.saturating_mul(std::mem::size_of::<JsObject>());
+            if self.heap.would_exceed_memory_limit(charge) {
+                let next = self.heap.allocated_bytes.saturating_add(charge);
+                self.heap.allocated_bytes = next;
+                if next > self.heap.peak_allocated_bytes {
+                    self.heap.peak_allocated_bytes = next;
+                }
+                self.heap.bytes_since_gc = self.heap.bytes_since_gc.saturating_add(charge);
+                if self.heap.alloc_since_gc < (usize::MAX / 2) {
+                    self.heap.alloc_since_gc = usize::MAX / 2;
+                }
+                self.gc_requested = 1;
+            } else {
+                self.heap.charge_bytes(charge);
+            }
         }
         self.jit_free_buf_ptr = self.jit_free_buf.as_mut_ptr();
         self.jit_free_buf_len = count as u32;
@@ -2061,21 +2085,37 @@ impl Vm {
             return false;
         }
         let ip = self.heap.iterator_proto;
-        if ip != INVALID_OBJ {
-            if !self.heap.is_proto(ip)
-                || self.heap.accessors.contains_key(&(ip, atoms::NEXT))
-                || self.heap.get_own_prop(ip, atoms::NEXT) != self.orig_iter_next
-            {
-                return false;
-            }
-        }
         let aip = self.arr_iter_proto;
-        if aip != INVALID_OBJ {
-            if !self.heap.is_proto(aip)
-                || self.heap.accessors.contains_key(&(aip, atoms::NEXT))
-                || self.heap.get_own_prop(aip, atoms::NEXT) != self.orig_arr_iter_next
-            {
-                return false;
+        let op = self.heap.object_proto;
+        if ip == INVALID_OBJ || aip == INVALID_OBJ || op == INVALID_OBJ {
+            return false;
+        }
+        if !self.heap.is_proto(ip)
+            || !self.heap.is_proto(aip)
+            || !self.heap.is_proto(op)
+            || self.heap.get_proto(aip) != ip
+            || self.heap.get_proto(ip) != op
+            || self.heap.get_proto(op) != INVALID_OBJ
+        {
+            return false;
+        }
+        if self.heap.accessors.contains_key(&(ip, atoms::NEXT))
+            || self.heap.get_own_prop(ip, atoms::NEXT) != self.orig_iter_next
+        {
+            return false;
+        }
+        if self.heap.accessors.contains_key(&(aip, atoms::NEXT))
+            || self.heap.get_own_prop(aip, atoms::NEXT) != self.orig_arr_iter_next
+        {
+            return false;
+        }
+        if let Some(ret_atom) = self.interner.lookup("return") {
+            for proto in [aip, ip, op] {
+                if self.heap.get_own_prop(proto, ret_atom).is_some()
+                    || self.heap.accessors.contains_key(&(proto, ret_atom))
+                {
+                    return false;
+                }
             }
         }
         true
@@ -2104,7 +2144,7 @@ impl Vm {
         {
             return false;
         }
-        let check_all_acc = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+        let check_all_acc = self.heap.accessors.len() != self.heap.accessors_tracked_len;
         let bloom_hit = !self.heap.accessors.is_empty()
             && (check_all_acc
                 || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
@@ -2215,6 +2255,28 @@ impl Vm {
         true
     }
 
+    /// Walk EVERY intermediate prototype from `self.heap.get_proto(oid)` up to and including
+    /// `owner`, marking each node with `FLAG_IS_PROTO`. Returns `false` (abort caching) if any
+    /// intermediate node is `Proxy`/`ModuleNamespace` or `owner` cannot be reached within 64 hops.
+    #[inline]
+    fn mark_proto_chain_to_owner(&mut self, oid: u32, owner: u32) -> bool {
+        let mut cur = self.heap.get_proto(oid);
+        let mut depth = 0usize;
+        while cur != INVALID_OBJ && depth < 64 {
+            let ck = self.heap.objects[cur as usize].kind;
+            if matches!(ck, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+                return false;
+            }
+            self.heap.mark_as_proto(cur);
+            if cur == owner {
+                return true;
+            }
+            cur = self.heap.get_proto(cur);
+            depth += 1;
+        }
+        false
+    }
+
     /// Record a clean data property lookup into the VM-wide 2048-entry `PropStubCache`.
     #[inline]
     pub fn record_prop_stub(
@@ -2239,7 +2301,9 @@ impl Vm {
             return;
         }
         if is_proto {
-            self.heap.mark_as_proto(owner);
+            if !self.mark_proto_chain_to_owner(oid, owner) {
+                return;
+            }
             if self.prop_stub_epoch != self.proto_epoch {
                 for e in self.prop_stub_cache.iter_mut() {
                     if e.proto_oid != INVALID_OBJ {
@@ -2776,9 +2840,23 @@ impl Vm {
             return false;
         };
         let mut has_backedge = false;
-        let mut has_alloc = false;
+        let mut has_call = false;
         for (pc, ins) in ch.code.iter().enumerate() {
             match ins.op {
+                Op::NewObject
+                | Op::NewObjectLiteral
+                | Op::NewArray
+                | Op::ArrayPush
+                | Op::ArraySpread
+                | Op::ObjectSpread
+                | Op::ConcatStr
+                | Op::CreateClosure
+                | Op::Construct
+                | Op::ConstructSpread
+                | Op::IterInit
+                | Op::ForInKeys => {
+                    return true;
+                }
                 Op::Jump
                 | Op::JumpIfFalse
                 | Op::JumpIfTrue
@@ -2798,23 +2876,12 @@ impl Vm {
                         has_backedge = true;
                     }
                 }
-                Op::NewObject
-                | Op::NewObjectLiteral
-                | Op::NewArray
-                | Op::ArrayPush
-                | Op::ArraySpread
-                | Op::ConcatStr
-                | Op::CreateClosure
-                | Op::Construct
-                | Op::ConstructSpread
-                | Op::Call
-                | Op::CallThis
-                | Op::CallSpread => {
-                    has_alloc = true;
+                Op::Call | Op::CallThis | Op::CallSpread => {
+                    has_call = true;
                 }
                 _ => {}
             }
-            if has_backedge && has_alloc {
+            if has_backedge && has_call {
                 return true;
             }
         }
@@ -3993,22 +4060,38 @@ impl Vm {
                 }
             }
             // Single-pass prototype chain walk: skips `accessors` completely when bloom misses,
-            // and checks both `has_own_accessor` + `shape.lookup` in ONE walk when bloom hits!
-            let check_all_acc = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+            // invokes Proxy / ModuleNamespace prototypes per ECMA-262 §10.1.8.1, and checks
+            // `has_own_accessor` + `shape.lookup` in ONE walk!
+            let check_all_acc = self.heap.accessors.len() != self.heap.accessors_tracked_len;
             let maybe_accessor = !self.heap.accessors.is_empty()
                 && (check_all_acc
                     || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
-            let found_prop: Option<(Value, u32, u16)> = if !maybe_accessor {
-                self.heap.get_prop_chain(oid, atom)
-            } else {
+            let found_prop: Option<(Value, u32, u16)> = {
                 let mut cur = oid;
                 let mut depth = 0usize;
                 let mut hit = None;
                 let mut hit_acc: Option<crate::heap::Accessor> = None;
                 while cur != INVALID_OBJ && depth < 64 {
-                    let shape_id = self.heap.objects[cur as usize].shape;
-                    let shape = self.heap.shapes.get(shape_id);
-                    if check_all_acc || shape.has_own_accessor {
+                    let co = self.heap.objects[cur as usize];
+                    if cur != oid {
+                        if co.kind == ObjKind::Proxy {
+                            if op_pc != PC_UNKNOWN {
+                                self.set_top_frame_pc(op_pc);
+                            }
+                            let key_val = self.atom_to_str_val(atom);
+                            return crate::proxy_reflect::proxy_get_normalized(
+                                self, cur, key_val, obj_val,
+                            );
+                        }
+                        if co.kind == ObjKind::ModuleNamespace {
+                            if op_pc != PC_UNKNOWN {
+                                self.set_top_frame_pc(op_pc);
+                            }
+                            return crate::modules::module_ns_get(self, cur, atom);
+                        }
+                    }
+                    let shape = self.heap.shapes.get(co.shape);
+                    if maybe_accessor && (check_all_acc || shape.has_own_accessor) {
                         if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
                             hit_acc = Some(acc.clone());
                             break;
@@ -4046,10 +4129,12 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                if owner != oid {
-                    self.heap.mark_as_proto(owner);
-                }
-                if !self.heap.shapes.get(obj_shape).has_own_accessor {
+                let proto_chain_ok = if owner != oid {
+                    self.mark_proto_chain_to_owner(oid, owner)
+                } else {
+                    true
+                };
+                if proto_chain_ok && !self.heap.shapes.get(obj_shape).has_own_accessor {
                     self.record_prop_stub(obj_kind, obj_shape, atom, slot, owner, oid);
                     let kind = if owner == oid { 1u8 } else { 3u8 };
                     if kind == 1 || (self.proto_epoch >> 32) == 0 {
@@ -4058,47 +4143,49 @@ impl Vm {
                         } else {
                             obj_shape
                         };
+                        let new_entry = PicEntry {
+                            shape_id: obj_shape,
+                            target_shape_id: target_val,
+                            proto_obj: if kind == 3 { owner } else { u32::MAX },
+                            slot,
+                            kind,
+                            _pad: 0,
+                        };
                         let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
                         match ic_mut.state {
-                            0 | 5 => {
+                            0 => {
                                 ic_mut.shape_id = obj_shape;
                                 ic_mut.target_shape_id = target_val;
                                 ic_mut.slot = slot;
-                                ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                                ic_mut.proto_obj = new_entry.proto_obj;
                                 ic_mut.state = kind;
                                 ic_mut.pic_len = 1;
-                                ic_mut.entries[0] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: target_val,
-                                    proto_obj: ic_mut.proto_obj,
-                                    slot,
-                                    kind,
-                                    _pad: 0,
-                                };
+                                ic_mut.entries[0] = new_entry;
+                            }
+                            5 if ic_mut.shape_id == obj_shape => {
+                                ic_mut.shape_id = obj_shape;
+                                ic_mut.target_shape_id = target_val;
+                                ic_mut.slot = slot;
+                                ic_mut.proto_obj = new_entry.proto_obj;
+                                ic_mut.state = kind;
+                                ic_mut.pic_len = 1;
+                                ic_mut.entries[0] = new_entry;
+                            }
+                            5 => {
+                                // Promote monomorphic negative (5) + positive shape -> mixed 4-way PIC (4)!
+                                ic_mut.entries[1] = new_entry;
+                                ic_mut.pic_len = 2;
+                                ic_mut.state = 4;
                             }
                             3 if ic_mut.shape_id == obj_shape => {
                                 ic_mut.target_shape_id = target_val;
                                 ic_mut.slot = slot;
-                                ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                                ic_mut.proto_obj = new_entry.proto_obj;
                                 ic_mut.state = kind;
-                                ic_mut.entries[0] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: target_val,
-                                    proto_obj: ic_mut.proto_obj,
-                                    slot,
-                                    kind,
-                                    _pad: 0,
-                                };
+                                ic_mut.entries[0] = new_entry;
                             }
                             1 | 3 if ic_mut.shape_id != obj_shape => {
-                                ic_mut.entries[1] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: target_val,
-                                    proto_obj: if kind == 3 { owner } else { u32::MAX },
-                                    slot,
-                                    kind,
-                                    _pad: 0,
-                                };
+                                ic_mut.entries[1] = new_entry;
                                 ic_mut.pic_len = 2;
                                 ic_mut.state = 4;
                             }
@@ -4107,23 +4194,9 @@ impl Vm {
                                 if let Some(pos) =
                                     (0..len).find(|&i| ic_mut.entries[i].shape_id == obj_shape)
                                 {
-                                    ic_mut.entries[pos] = PicEntry {
-                                        shape_id: obj_shape,
-                                        target_shape_id: target_val,
-                                        proto_obj: if kind == 3 { owner } else { u32::MAX },
-                                        slot,
-                                        kind,
-                                        _pad: 0,
-                                    };
+                                    ic_mut.entries[pos] = new_entry;
                                 } else if len < PIC_MAX {
-                                    ic_mut.entries[len] = PicEntry {
-                                        shape_id: obj_shape,
-                                        target_shape_id: target_val,
-                                        proto_obj: if kind == 3 { owner } else { u32::MAX },
-                                        slot,
-                                        kind,
-                                        _pad: 0,
-                                    };
+                                    ic_mut.entries[len] = new_entry;
                                     ic_mut.pic_len = (len + 1) as u8;
                                 } else {
                                     ic_mut.state = 255;
@@ -4150,6 +4223,14 @@ impl Vm {
                 }
                 if obj_kind == ObjKind::Plain && (self.proto_epoch >> 32) == 0 {
                     let ep32 = self.proto_epoch as u32;
+                    let neg_entry = PicEntry {
+                        shape_id: obj_shape,
+                        target_shape_id: ep32,
+                        proto_obj: INVALID_OBJ,
+                        slot: 0,
+                        kind: 2,
+                        _pad: 0,
+                    };
                     let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
                     match ic_mut.state {
                         0 => {
@@ -4159,14 +4240,7 @@ impl Vm {
                             ic_mut.proto_obj = INVALID_OBJ;
                             ic_mut.state = 5;
                             ic_mut.pic_len = 1;
-                            ic_mut.entries[0] = PicEntry {
-                                shape_id: obj_shape,
-                                target_shape_id: ep32,
-                                proto_obj: INVALID_OBJ,
-                                slot: 0,
-                                kind: 2,
-                                _pad: 0,
-                            };
+                            ic_mut.entries[0] = neg_entry;
                         }
                         3 if ic_mut.shape_id == obj_shape && ic_mut.target_shape_id != ep32 => {
                             ic_mut.target_shape_id = ep32;
@@ -4174,65 +4248,40 @@ impl Vm {
                             ic_mut.proto_obj = INVALID_OBJ;
                             ic_mut.state = 5;
                             ic_mut.pic_len = 1;
-                            ic_mut.entries[0] = PicEntry {
-                                shape_id: obj_shape,
-                                target_shape_id: ep32,
-                                proto_obj: INVALID_OBJ,
-                                slot: 0,
-                                kind: 2,
-                                _pad: 0,
-                            };
+                            ic_mut.entries[0] = neg_entry;
+                        }
+                        1 | 3 if ic_mut.shape_id != obj_shape => {
+                            // Promote monomorphic positive (1|3) + negative shape -> mixed 4-way PIC (4)!
+                            ic_mut.entries[1] = neg_entry;
+                            ic_mut.pic_len = 2;
+                            ic_mut.state = 4;
                         }
                         5 => {
                             if ic_mut.shape_id == obj_shape {
                                 ic_mut.target_shape_id = ep32;
                                 ic_mut.entries[0].target_shape_id = ep32;
                             } else {
-                                ic_mut.entries[1] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: ep32,
-                                    proto_obj: INVALID_OBJ,
-                                    slot: 0,
-                                    kind: 2,
-                                    _pad: 0,
-                                };
+                                ic_mut.entries[1] = neg_entry;
                                 ic_mut.pic_len = 2;
                                 ic_mut.state = 4;
                             }
                         }
                         4 => {
                             let len = ic_mut.pic_len as usize;
-                            if (0..len).all(|i| ic_mut.entries[i].kind == 2) {
-                                if let Some(pos) =
-                                    (0..len).find(|&i| ic_mut.entries[i].shape_id == obj_shape)
+                            if let Some(pos) =
+                                (0..len).find(|&i| ic_mut.entries[i].shape_id == obj_shape)
+                            {
+                                if ic_mut.entries[pos].kind == 2
+                                    || (ic_mut.entries[pos].kind == 3
+                                        && ic_mut.entries[pos].target_shape_id != ep32)
                                 {
-                                    ic_mut.entries[pos].target_shape_id = ep32;
-                                } else if len < PIC_MAX {
-                                    ic_mut.entries[len] = PicEntry {
-                                        shape_id: obj_shape,
-                                        target_shape_id: ep32,
-                                        proto_obj: INVALID_OBJ,
-                                        slot: 0,
-                                        kind: 2,
-                                        _pad: 0,
-                                    };
-                                    ic_mut.pic_len = (len + 1) as u8;
-                                } else {
-                                    ic_mut.state = 255;
+                                    ic_mut.entries[pos] = neg_entry;
                                 }
-                            } else if let Some(pos) = (0..len).find(|&i| {
-                                ic_mut.entries[i].shape_id == obj_shape
-                                    && ic_mut.entries[i].kind == 3
-                                    && ic_mut.entries[i].target_shape_id != ep32
-                            }) {
-                                ic_mut.entries[pos] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: ep32,
-                                    proto_obj: INVALID_OBJ,
-                                    slot: 0,
-                                    kind: 2,
-                                    _pad: 0,
-                                };
+                            } else if len < PIC_MAX {
+                                ic_mut.entries[len] = neg_entry;
+                                ic_mut.pic_len = (len + 1) as u8;
+                            } else {
+                                ic_mut.state = 255;
                             }
                         }
                         _ => {}
@@ -4953,7 +5002,7 @@ impl Vm {
         if self.heap.accessors.is_empty() {
             return None;
         }
-        let check_all = self.heap.accessors.len() > self.heap.accessors_tracked_len;
+        let check_all = self.heap.accessors.len() != self.heap.accessors_tracked_len;
         if !check_all && (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) == 0 {
             return None;
         }
@@ -5029,7 +5078,7 @@ impl Vm {
             if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
                 if let Some(sid) = key_val.as_str_id() {
                     let shape = obj.shape;
-                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                     let gc_gen = self.heap.total_gc_runs as u32;
                     let e = self.reflect_slot_cache[idx];
                     if e.0 == shape && e.1 == sid && e.2 == gc_gen {
@@ -5256,7 +5305,7 @@ impl Vm {
         {
             if let Some(sid) = key_val.as_str_id() {
                 let shape = obj.shape;
-                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                 let gc_gen = self.heap.total_gc_runs as u32;
                 let e = self.reflect_slot_cache[idx];
                 let slot_opt = if e.0 == shape && e.1 == sid && e.2 == gc_gen {
@@ -6662,14 +6711,7 @@ impl Vm {
             flags: 0,
         });
         let root_mark = self.temp_roots.len();
-        let prev_p_err = self.pending_finally_err.take();
-        let prev_p_ret = self.pending_finally_ret.take();
-        if let Some(v) = prev_p_err {
-            self.temp_roots.push(v);
-        }
-        if let Some(v) = prev_p_ret {
-            self.temp_roots.push(v);
-        }
+        let finally_mark = self.pending_finally_stack.len();
         self.gc_requested = 0;
         self.maybe_collect_garbage_safe();
 
@@ -6689,8 +6731,9 @@ impl Vm {
         );
         self.jit_osr_reenter_pending = false;
 
-        self.pending_finally_err = prev_p_err;
-        self.pending_finally_ret = prev_p_ret;
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
         if self.temp_roots.len() != root_mark {
             self.temp_roots.truncate(root_mark);
         }
@@ -6735,8 +6778,10 @@ impl Vm {
             .handlers
             .last()
             .is_some_and(|h| h.frame_depth == self.call_depth)
-            || self.pending_finally_err.is_some()
-            || self.pending_finally_ret.is_some()
+            || self
+                .pending_finally_stack
+                .last()
+                .is_some_and(|pf| pf.frame_depth == self.call_depth)
         {
             return None;
         }
@@ -6867,8 +6912,7 @@ impl Vm {
             self.pending_exception_bits = 0;
             return Some(Err(err));
         }
-        self.pending_finally_err = None;
-        self.pending_finally_ret = None;
+        self.clear_frame_pending_finally();
         Some(Ok(OsrOutcome::Finished(ExecOutcome::Returned(
             Value::from_bits(ret_bits),
         ))))
@@ -7022,15 +7066,7 @@ impl Vm {
         if args.len() > param_count {
             self.temp_roots.extend_from_slice(&args[param_count..]);
         }
-        // Root saved pending finally error/return across nested calls (prevents GC sweep during finally!).
-        let prev_p_err = self.pending_finally_err.take();
-        let prev_p_ret = self.pending_finally_ret.take();
-        if let Some(v) = prev_p_err {
-            self.temp_roots.push(v);
-        }
-        if let Some(v) = prev_p_ret {
-            self.temp_roots.push(v);
-        }
+        let finally_mark = self.pending_finally_stack.len();
         if self.heap.alloc_since_gc >= self.gc_threshold {
             self.maybe_collect_garbage_safe();
         }
@@ -7048,8 +7084,9 @@ impl Vm {
             None,
         );
 
-        self.pending_finally_err = prev_p_err;
-        self.pending_finally_ret = prev_p_ret;
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
         if self.temp_roots.len() != root_mark {
             self.temp_roots.truncate(root_mark);
         }
@@ -8710,13 +8747,11 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Return => {
-                    self.pending_finally_err = None;
-                    self.pending_finally_ret = None;
+                    self.clear_frame_pending_finally();
                     return Ok(ExecOutcome::Returned(self.regs[base + ins.a as usize]));
                 }
                 Op::ReturnUndefined => {
-                    self.pending_finally_err = None;
-                    self.pending_finally_ret = None;
+                    self.clear_frame_pending_finally();
                     return Ok(ExecOutcome::Returned(Value::UNDEFINED));
                 }
                 Op::PushHandler => {
@@ -8747,16 +8782,52 @@ impl Vm {
                     try_or_throw!(Err(err_val));
                 }
                 Op::EndFinally => {
+                    let cur_pc = (pc - 1) as u16;
                     if ins.flags != 0 {
-                        self.pending_finally_err = None;
-                        self.pending_finally_ret = None;
-                    } else if let Some(err_val) = self.pending_finally_err.take() {
-                        try_or_throw!(Err(err_val));
-                    } else if let Some(ret_val) = self.pending_finally_ret.take() {
-                        if let Some(next_pc) = self.unwind_return(ret_val) {
-                            pc = next_pc;
-                        } else {
-                            return Ok(ExecOutcome::Returned(ret_val));
+                        // Early abrupt exit (`break`/`continue`/`return`) out of a `finally` block:
+                        // pop ONLY the enclosing finally entries whose PC range does NOT contain the
+                        // jump target (preserving any outer `finally` that stays active!).
+                        let code = &self.program.chunks[chunk_idx].code;
+                        let mut target_pc: Option<u16> = None;
+                        let mut scan = pc;
+                        let limit = (pc + 16).min(code.len());
+                        while scan < limit {
+                            let s = code[scan];
+                            if s.op == Op::Jump {
+                                target_pc = Some(s.get_u32() as u16);
+                                break;
+                            }
+                            if matches!(s.op, Op::Return | Op::ReturnUndefined) {
+                                break;
+                            }
+                            scan += 1;
+                        }
+                        if let Some(tpc) = target_pc {
+                            self.pop_exited_pending_finally(tpc);
+                        } else if self
+                            .pending_finally_stack
+                            .last()
+                            .is_some_and(|pf| pf.frame_depth == self.call_depth)
+                        {
+                            self.pending_finally_stack.pop();
+                        }
+                    } else {
+                        // Normal end of a `finally` block at `cur_pc`:
+                        // first prune any bypassed inner entries whose range does not cover `cur_pc`.
+                        self.pop_exited_pending_finally(cur_pc);
+                        if self.pending_finally_stack.last().is_some_and(|pf| {
+                            pf.frame_depth == self.call_depth && pf.end_pc == cur_pc
+                        }) {
+                            let top = self.pending_finally_stack.pop().unwrap();
+                            if let Some(err_val) = top.err {
+                                try_or_throw!(Err(err_val));
+                            } else if let Some(ret_val) = top.ret {
+                                if let Some(next_pc) = self.unwind_return(ret_val) {
+                                    pc = next_pc;
+                                } else {
+                                    return Ok(ExecOutcome::Returned(ret_val));
+                                }
+                            }
                         }
                     }
                 }
@@ -9058,8 +9129,10 @@ impl Vm {
                                 if self.handlers.last().is_none_or(|h| h.frame_depth != self.call_depth)
                                     && self.open_upvalues.is_empty()
                                     && cached_arguments.is_none()
-                                    && self.pending_finally_err.is_none()
-                                    && self.pending_finally_ret.is_none()
+                                    && self
+                                        .pending_finally_stack
+                                        .last()
+                                        .is_none_or(|pf| pf.frame_depth != self.call_depth)
                                     && self.heap.generators[gid].saved_args.is_empty()
                                     && self.heap.generators[gid].args_obj.is_none()
                                 {
@@ -9399,11 +9472,11 @@ impl Vm {
         {
             Ok(false)
         } else {
-            self.note_proto_mutation(oid);
             if self.heap.remove_accessor(oid, atom).is_some() {
                 self.heap.maybe_clear_obj_accessor(oid);
             }
             let _ = self.heap.delete_own_prop(oid, atom);
+            self.note_proto_mutation(oid);
             if oid == self.global_obj {
                 self.clear_global_slot(atom);
             }
@@ -9455,11 +9528,12 @@ impl Vm {
             {
                 Ok(false)
             } else {
-                self.note_proto_mutation(oid);
                 if self.heap.remove_accessor(oid, atom).is_some() {
                     self.heap.maybe_clear_obj_accessor(oid);
                 }
-                Ok(self.heap.delete_own_prop(oid, atom))
+                let ok = self.heap.delete_own_prop(oid, atom);
+                self.note_proto_mutation(oid);
+                Ok(ok)
             }
         } else {
             let k = self.val_to_rust_string(key);
@@ -9523,9 +9597,11 @@ impl Vm {
                 {
                     Ok(false)
                 } else {
-                    self.note_proto_mutation(oid);
-                    self.heap.accessors.remove(&(oid, atom));
+                    if self.heap.remove_accessor(oid, atom).is_some() {
+                        self.heap.maybe_clear_obj_accessor(oid);
+                    }
                     let _ = self.heap.delete_own_prop(oid, atom);
+                    self.note_proto_mutation(oid);
                     if oid == self.global_obj {
                         self.clear_global_slot(atom);
                     }
@@ -9683,11 +9759,23 @@ impl Vm {
         args_val: Value,
         new_target: Value,
     ) -> Result<Value, Value> {
-        let args = self.collect_strict_iterable(args_val)?;
+        let pushed_jit_frame = self.maybe_push_active_jit_closure_frame();
+        let args = match self.collect_strict_iterable(args_val) {
+            Ok(a) => a,
+            Err(e) => {
+                if pushed_jit_frame {
+                    self.active_frames.pop();
+                }
+                return Err(e);
+            }
+        };
         let root_mark = self.temp_roots.len();
         self.temp_roots.extend_from_slice(&args);
         let res = self.construct_value_with_new_target(callee, &args, new_target);
         self.temp_roots.truncate(root_mark);
+        if pushed_jit_frame {
+            self.active_frames.pop();
+        }
         res
     }
 
@@ -10157,8 +10245,59 @@ impl Vm {
         Ok(ctor_val)
     }
 
+    #[inline]
+    fn clear_frame_pending_finally(&mut self) {
+        let depth = self.call_depth;
+        while self
+            .pending_finally_stack
+            .last()
+            .is_some_and(|pf| pf.frame_depth == depth)
+        {
+            self.pending_finally_stack.pop();
+        }
+    }
+
+    #[inline]
+    fn pop_exited_pending_finally(&mut self, target_pc: u16) {
+        let depth = self.call_depth;
+        while let Some(&top) = self.pending_finally_stack.last() {
+            if top.frame_depth != depth {
+                break;
+            }
+            if top.finally_pc <= target_pc && target_pc <= top.end_pc {
+                break;
+            }
+            self.pending_finally_stack.pop();
+        }
+    }
+
+    /// Find the exact `Op::EndFinally(flags=0)` PC matching a `finally` block starting at `finally_pc`.
+    fn find_matching_end_finally_pc(&self, finally_pc: u16) -> u16 {
+        let Some(frame) = self.active_frames.last() else {
+            return finally_pc;
+        };
+        let Some(ch) = self.program.chunks.get(frame.chunk_idx as usize) else {
+            return finally_pc;
+        };
+        let code = &ch.code;
+        let mut p = finally_pc as usize;
+        let mut depth = 0usize;
+        while p < code.len() {
+            let ins = code[p];
+            if ins.op == Op::PushHandler && ins.b != 0xFFFF {
+                depth += 1;
+            } else if ins.op == Op::EndFinally && ins.flags == 0 {
+                if depth == 0 {
+                    return p as u16;
+                }
+                depth -= 1;
+            }
+            p += 1;
+        }
+        finally_pc
+    }
+
     fn unwind_local(&mut self, err_val: Value) -> Option<usize> {
-        self.pending_finally_ret = None;
         if self.is_sandbox_terminated() {
             // Sandbox terminations are UNCATCHABLE by JS `try`/`catch`/`finally`!
             while let Some(&h) = self.handlers.last() {
@@ -10167,11 +10306,12 @@ impl Vm {
                 }
                 self.handlers.pop();
             }
-            self.pending_finally_err = None;
+            self.clear_frame_pending_finally();
             return None;
         }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
+                self.clear_frame_pending_finally();
                 return None;
             }
             self.handlers.pop();
@@ -10179,6 +10319,7 @@ impl Vm {
                 self.with_stack.truncate(h.with_len as usize);
             }
             if h.catch_pc != 0xFFFF {
+                self.pop_exited_pending_finally(h.catch_pc);
                 self.regs[h.base + h.err_reg as usize] = err_val;
                 if h.finally_pc != 0xFFFF {
                     self.handlers.push(ExceptionHandler {
@@ -10193,15 +10334,23 @@ impl Vm {
                 return Some(h.catch_pc as usize);
             }
             if h.finally_pc != 0xFFFF {
-                self.pending_finally_err = Some(err_val);
+                self.pop_exited_pending_finally(h.finally_pc);
+                let end_pc = self.find_matching_end_finally_pc(h.finally_pc);
+                self.pending_finally_stack.push(PendingFinally {
+                    frame_depth: self.call_depth,
+                    finally_pc: h.finally_pc,
+                    end_pc,
+                    err: Some(err_val),
+                    ret: None,
+                });
                 return Some(h.finally_pc as usize);
             }
         }
+        self.clear_frame_pending_finally();
         None
     }
 
     fn unwind_return(&mut self, ret_val: Value) -> Option<usize> {
-        self.pending_finally_err = None;
         if self.is_sandbox_terminated() {
             while let Some(&h) = self.handlers.last() {
                 if h.frame_depth != self.call_depth {
@@ -10209,11 +10358,12 @@ impl Vm {
                 }
                 self.handlers.pop();
             }
-            self.pending_finally_ret = None;
+            self.clear_frame_pending_finally();
             return None;
         }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
+                self.clear_frame_pending_finally();
                 return None;
             }
             self.handlers.pop();
@@ -10221,10 +10371,19 @@ impl Vm {
                 self.with_stack.truncate(h.with_len as usize);
             }
             if h.finally_pc != 0xFFFF {
-                self.pending_finally_ret = Some(ret_val);
+                self.pop_exited_pending_finally(h.finally_pc);
+                let end_pc = self.find_matching_end_finally_pc(h.finally_pc);
+                self.pending_finally_stack.push(PendingFinally {
+                    frame_depth: self.call_depth,
+                    finally_pc: h.finally_pc,
+                    end_pc,
+                    err: None,
+                    ret: Some(ret_val),
+                });
                 return Some(h.finally_pc as usize);
             }
         }
+        self.clear_frame_pending_finally();
         None
     }
 
@@ -10762,8 +10921,7 @@ impl Vm {
             yield_star_next: None,
             yield_star_async: false,
             yield_star_sync_wrap: false,
-            pending_finally_err: None,
-            pending_finally_ret: None,
+            pending_finally_stack: Vec::new(),
             is_async,
             state: GeneratorState::SuspendedStart,
             is_simple,
@@ -10803,8 +10961,11 @@ impl Vm {
         } else {
             None
         };
-        let p_err = self.pending_finally_err.take();
-        let p_ret = self.pending_finally_ret.take();
+        let mut fin_split = self.pending_finally_stack.len();
+        while fin_split > 0 && self.pending_finally_stack[fin_split - 1].frame_depth == self.call_depth
+        {
+            fin_split -= 1;
+        }
         let g = &mut self.heap.generators[gid];
         g.pc = next_pc;
         g.yield_dst = yield_dst;
@@ -10836,8 +10997,11 @@ impl Vm {
         g.yield_star_next = yield_star_next;
         g.yield_star_async = yield_star_async;
         g.yield_star_sync_wrap = yield_star_sync_wrap;
-        g.pending_finally_err = p_err;
-        g.pending_finally_ret = p_ret;
+        g.pending_finally_stack.clear();
+        if fin_split < self.pending_finally_stack.len() {
+            g.pending_finally_stack
+                .extend(self.pending_finally_stack.drain(fin_split..));
+        }
         g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
         g.state = GeneratorState::SuspendedYield;
         g.is_simple = !g.is_async
@@ -10846,8 +11010,7 @@ impl Vm {
             && g.args_obj.is_none()
             && g.saved_args.is_empty()
             && g.yield_star_iter.is_none()
-            && g.pending_finally_err.is_none()
-            && g.pending_finally_ret.is_none();
+            && g.pending_finally_stack.is_empty();
     }
 
     /// GC entry point that roots any direct-executing zero-copy generator chain frames
@@ -12884,12 +13047,7 @@ impl Vm {
         }
         self.regs[base + yield_dst as usize] = Value::UNDEFINED;
 
-        let had_finally = self.pending_finally_err.is_some() || self.pending_finally_ret.is_some();
-        let (prev_p_err, prev_p_ret) = if had_finally {
-            (self.pending_finally_err.take(), self.pending_finally_ret.take())
-        } else {
-            (None, None)
-        };
+        let finally_mark = self.pending_finally_stack.len();
 
         let handler_mark = self.handlers.len();
         self.active_frames.push(CallFrame {
@@ -12901,14 +13059,6 @@ impl Vm {
         });
         let root_mark = self.temp_roots.len();
         self.temp_roots.push(Value::from_obj_id(gen_oid));
-        if had_finally {
-            if let Some(v) = prev_p_err {
-                self.temp_roots.push(v);
-            }
-            if let Some(v) = prev_p_ret {
-                self.temp_roots.push(v);
-            }
-        }
 
         let outcome = self.exec_loop(
             closure_obj,
@@ -12922,9 +13072,8 @@ impl Vm {
             None,
         );
 
-        if had_finally {
-            self.pending_finally_err = prev_p_err;
-            self.pending_finally_ret = prev_p_ret;
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
         }
         self.temp_roots.truncate(root_mark);
         self.active_frames.pop();
@@ -13056,8 +13205,7 @@ impl Vm {
             yield_star_next,
             yield_star_async,
             yield_star_sync_wrap,
-            gen_p_err,
-            gen_p_ret,
+            has_gen_finally,
             async_iter_done_reg,
         ) = {
             let g = &mut self.heap.generators[gid];
@@ -13079,8 +13227,7 @@ impl Vm {
                 g.yield_star_next.take(),
                 g.yield_star_async,
                 g.yield_star_sync_wrap,
-                g.pending_finally_err.take(),
-                g.pending_finally_ret.take(),
+                !g.pending_finally_stack.is_empty(),
                 done_reg,
             )
         };
@@ -13104,10 +13251,15 @@ impl Vm {
             self.restore_open_upvalues(base, &saved_upvalues);
         }
 
-        let prev_p_err = self.pending_finally_err.take();
-        let prev_p_ret = self.pending_finally_ret.take();
-        self.pending_finally_err = gen_p_err;
-        self.pending_finally_ret = gen_p_ret;
+        let finally_mark = self.pending_finally_stack.len();
+        if has_gen_finally {
+            let depth = self.call_depth;
+            let g = &mut self.heap.generators[gid];
+            for mut pf in g.pending_finally_stack.drain(..) {
+                pf.frame_depth = depth;
+                self.pending_finally_stack.push(pf);
+            }
+        }
 
         let handler_mark = self.handlers.len();
         if has_handlers {
@@ -13137,12 +13289,6 @@ impl Vm {
         let root_mark = self.temp_roots.len();
         let this_gen = Value::from_obj_id(gen_oid);
         self.temp_roots.push(this_gen);
-        if let Some(v) = prev_p_err {
-            self.temp_roots.push(v);
-        }
-        if let Some(v) = prev_p_ret {
-            self.temp_roots.push(v);
-        }
         if let Some(aoid) = args_obj {
             self.temp_roots.push(Value::from_obj_id(aoid));
         }
@@ -13268,7 +13414,6 @@ impl Vm {
                                 }));
                             }
                             Err(err_val) => {
-                                self.pending_finally_err = None;
                                 if let Some(next_pc) = self.unwind_local(err_val) {
                                     start_pc = next_pc;
                                 } else {
@@ -13281,7 +13426,6 @@ impl Vm {
                     }
                 }
                 GenResume::Throw(err_val) => {
-                    self.pending_finally_err = None;
                     if let Some(next_pc) = self.unwind_local(err_val) {
                         start_pc = next_pc;
                     } else {
@@ -13313,8 +13457,9 @@ impl Vm {
             ),
         };
 
-        self.pending_finally_err = prev_p_err;
-        self.pending_finally_ret = prev_p_ret;
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
         if self.temp_roots.len() != root_mark {
             self.temp_roots.truncate(root_mark);
         }
@@ -13857,13 +14002,17 @@ impl Vm {
                     }
                     ObjKind::Array
                         if proto == self.heap.array_proto
+                            && self.array_iter_clean_epoch == self.proto_epoch
                             && !self.proto_iter_overridden(
                                 self.heap.array_proto,
                                 self.orig_array_iter,
                                 sym_iter_atom,
                             ) =>
                     {
-                        return Ok(Value::from_obj_id(self.heap.alloc_iter(IterKind::Array(o.extra))));
+                        return Ok(Value::from_obj_id(self.heap.alloc_iter(IterKind::Array {
+                            aid: o.extra,
+                            oid,
+                        })));
                     }
                     ObjKind::Map
                         if proto == self.heap.map_proto
@@ -14009,8 +14158,13 @@ impl Vm {
                 && self.heap.get_own_prop(iter_oid, atoms::NEXT).is_some();
             let has_acc_next = !self.heap.accessors.is_empty()
                 && self.heap.accessors.contains_key(&(iter_oid, atoms::NEXT));
-            if !has_own_next && !has_acc_next {
-                return Ok(self.step_iterator(iter_obj.extra as usize));
+            let is_arr_iter = matches!(
+                self.heap.iters[iter_obj.extra as usize].kind,
+                IterKind::Array { .. }
+            );
+            let proto_next_ok = !is_arr_iter || self.array_iter_clean_epoch == self.proto_epoch;
+            if !has_own_next && !has_acc_next && proto_next_ok {
+                return self.step_iterator(iter_obj.extra as usize);
             }
         }
 
@@ -14347,19 +14501,26 @@ impl Vm {
         Err(self.throw_type_error("Value is not iterable"))
     }
 
-    fn step_iterator(&mut self, iter_id: usize) -> (Value, bool) {
+    fn step_iterator(&mut self, iter_id: usize) -> Result<(Value, bool), Value> {
         let kind = self.heap.iters[iter_id].kind.clone();
         let idx = self.heap.iters[iter_id].index;
         match kind {
-            IterKind::Array(aid) => {
+            IterKind::Array { aid, oid } => {
                 let dense_len = self.heap.arrays[aid as usize].len();
                 if idx < dense_len {
                     let v = self.heap.arrays[aid as usize][idx];
                     self.heap.iters[iter_id].index = idx + 1;
                     if v != Value::EMPTY {
-                        (v, false)
+                        Ok((v, false))
+                    } else if oid != INVALID_OBJ {
+                        let k = if idx <= i32::MAX as usize {
+                            Value::from_int(idx as i32)
+                        } else {
+                            Value::from_f64(idx as f64)
+                        };
+                        Ok((self.get_elem(Value::from_obj_id(oid), k)?, false))
                     } else {
-                        // Hole in dense backing: check Array.prototype before returning undefined!
+                        // Fallback when no array object ID is attached: check Array.prototype
                         let mut found = Value::UNDEFINED;
                         if self.heap.array_proto != INVALID_OBJ {
                             let mut buf = [0u8; 16];
@@ -14372,26 +14533,28 @@ impl Vm {
                                 }
                             }
                         }
-                        (found, false)
+                        Ok((found, false))
                     }
                 } else if !self.heap.array_sparse_lengths.is_empty() {
-                    if let Some(&(sparse_len, arr_oid)) = self.heap.array_sparse_lengths.get(&aid) {
+                    if let Some(&(sparse_len, sparse_oid)) =
+                        self.heap.array_sparse_lengths.get(&aid)
+                    {
                         if idx < sparse_len as usize {
                             self.heap.iters[iter_id].index = idx + 1;
-                            let mut buf = [0u8; 16];
-                            let s = format_u32_stack(idx as u32, &mut buf);
-                            let v = self
-                                .interner
-                                .lookup(s)
-                                .and_then(|atom| self.heap.get_prop_chain(arr_oid, atom))
-                                .map(|(v, _, _)| v)
-                                .unwrap_or(Value::UNDEFINED);
-                            return (v, false);
+                            let target_oid = if oid != INVALID_OBJ { oid } else { sparse_oid };
+                            let k = if idx <= i32::MAX as usize {
+                                Value::from_int(idx as i32)
+                            } else {
+                                Value::from_f64(idx as f64)
+                            };
+                            return Ok((self.get_elem(Value::from_obj_id(target_oid), k)?, false));
                         }
                     }
-                    (Value::UNDEFINED, true)
+                    self.heap.iters[iter_id].kind = IterKind::Empty;
+                    Ok((Value::UNDEFINED, true))
                 } else {
-                    (Value::UNDEFINED, true)
+                    self.heap.iters[iter_id].kind = IterKind::Empty;
+                    Ok((Value::UNDEFINED, true))
                 }
             }
             IterKind::String(sid) => {
@@ -14400,9 +14563,9 @@ impl Vm {
                     self.heap.iters[iter_id].index = idx + 1;
                     let mut buf = [0u8; 4];
                     let cs = ch.encode_utf8(&mut buf);
-                    (Value::from_str_id(self.heap.alloc_str(cs)), false)
+                    Ok((Value::from_str_id(self.heap.alloc_str(cs)), false))
                 } else {
-                    (Value::UNDEFINED, true)
+                    Ok((Value::UNDEFINED, true))
                 }
             }
             IterKind::Set(set_id) => {
@@ -14414,9 +14577,9 @@ impl Vm {
                 if i < items.len() {
                     let v = items[i];
                     self.heap.iters[iter_id].index = i + 1;
-                    (v, false)
+                    Ok((v, false))
                 } else {
-                    (Value::UNDEFINED, true)
+                    Ok((Value::UNDEFINED, true))
                 }
             }
             IterKind::Map(map_id) => {
@@ -14429,12 +14592,12 @@ impl Vm {
                     let (k, v) = entries[i];
                     self.heap.iters[iter_id].index = i + 1;
                     let pair = self.heap.alloc_array(vec![k, v]);
-                    (Value::from_obj_id(pair), false)
+                    Ok((Value::from_obj_id(pair), false))
                 } else {
-                    (Value::UNDEFINED, true)
+                    Ok((Value::UNDEFINED, true))
                 }
             }
-            IterKind::Empty => (Value::UNDEFINED, true),
+            IterKind::Empty => Ok((Value::UNDEFINED, true)),
         }
     }
 
@@ -14637,8 +14800,13 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let p_err = self.pending_finally_err.take();
-        let p_ret = self.pending_finally_ret.take();
+        let mut fin_split = self.pending_finally_stack.len();
+        while fin_split > 0 && self.pending_finally_stack[fin_split - 1].frame_depth == self.call_depth
+        {
+            fin_split -= 1;
+        }
+        let pending_finally_stack: Vec<PendingFinally> =
+            self.pending_finally_stack.drain(fin_split..).collect();
         let gen_data = GeneratorData {
             closure_obj,
             chunk_idx: chunk_idx as u32,
@@ -14654,8 +14822,7 @@ impl Vm {
             yield_star_next: None,
             yield_star_async: false,
             yield_star_sync_wrap: false,
-            pending_finally_err: p_err,
-            pending_finally_ret: p_ret,
+            pending_finally_stack,
             is_async: true,
             state: GeneratorState::SuspendedYield,
             is_simple: false,
@@ -15475,7 +15642,7 @@ pub mod jit_helpers {
             } else if o.kind == ObjKind::Plain && (o.flags & FLAG_HAS_OWN_META) == 0 {
                 if let Some(sid) = key_val.as_str_id() {
                     let shape = o.shape;
-                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                     let gc_gen = vm.heap.total_gc_runs as u32;
                     let e = vm.reflect_slot_cache[idx];
                     if e.0 == shape && e.1 == sid && e.2 == gc_gen {
@@ -15534,7 +15701,7 @@ pub mod jit_helpers {
                 && (o_flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_HAS_OWN_META)) == 0
             {
                 if let Some(sid) = key_val.as_str_id() {
-                    let idx = ((o_shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                    let idx = ((o_shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                     let gc_gen = vm.heap.total_gc_runs as u32;
                     let e = vm.reflect_slot_cache[idx];
                     let slot_opt = if e.0 == o_shape && e.1 == sid && e.2 == gc_gen {
@@ -15666,12 +15833,17 @@ pub mod jit_helpers {
         argc: u32,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
+        let pushed_jit_frame = vm.maybe_push_active_jit_closure_frame();
         let args = if argc == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
         };
-        match vm.call_value(Value::from_bits(callee), Value::from_bits(this_val), args) {
+        let r = vm.call_value(Value::from_bits(callee), Value::from_bits(this_val), args);
+        if pushed_jit_frame {
+            vm.active_frames.pop();
+        }
+        match r {
             Ok(v) => {
                 vm.sync_jit_ptrs();
                 v.bits()
@@ -15685,12 +15857,17 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_construct(vm: *mut Vm, callee: u64, args_ptr: *const u64, argc: u32) -> u64 {
         let vm = unsafe { &mut *vm };
+        let pushed_jit_frame = vm.maybe_push_active_jit_closure_frame();
         let args = if argc == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
         };
-        match vm.construct_value(Value::from_bits(callee), args) {
+        let r = vm.construct_value(Value::from_bits(callee), args);
+        if pushed_jit_frame {
+            vm.active_frames.pop();
+        }
+        match r {
             Ok(v) => {
                 vm.sync_jit_ptrs();
                 v.bits()
@@ -15831,7 +16008,7 @@ pub mod jit_helpers {
                         let obj = unsafe { vm.heap.objects.get_unchecked(t_oid as usize) };
                         if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
                             let shape = obj.shape;
-                            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & 15) as usize;
+                            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                             let gc_gen = vm.heap.total_gc_runs as u32;
                             let e = vm.reflect_slot_cache[idx];
                             if e.0 == shape && e.1 == sid && e.2 == gc_gen {
@@ -16591,7 +16768,7 @@ fn arguments_values_iter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Va
     vm.temp_roots.truncate(root_mark);
     let tmp_arr = vm.heap.alloc_array(elems);
     let aid = vm.heap.objects[tmp_arr as usize].extra;
-    let iter = vm.heap.alloc_iter(IterKind::Array(aid));
+    let iter = vm.heap.alloc_iter(IterKind::Array { aid, oid: tmp_arr });
     Ok(Value::from_obj_id(iter))
 }
 
@@ -16710,6 +16887,1659 @@ fn guarded_array_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
         return orig(vm, this, args);
     }
     Ok(Value::from_obj_id(vm.heap.alloc_array(args.to_vec())))
+}
+
+// ============================================================================
+// v0.7 Phase 1A: Stack Capture Skipping, BaseRuntimeImage, RequestCheckpoint,
+// and Zero-JSON Direct Value / Shape Embedder Primitives
+// ============================================================================
+
+#[derive(Clone)]
+struct HeapImage {
+    objects: Vec<JsObject>,
+    overflow_slots: Vec<Vec<Value>>,
+    strings: Vec<crate::heap::JsStr>,
+    str_intern: FxHashMap<crate::heap::JsStr, u32>,
+    arrays: Vec<Vec<Value>>,
+    array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
+    closures: Vec<crate::heap::ClosureData>,
+    upvalues: Vec<UpvalueState>,
+    native_fns: Vec<crate::heap::NativeFnData>,
+    bound_fns: Vec<crate::heap::BoundFnData>,
+    maps: Vec<crate::heap::MapData>,
+    sets: Vec<crate::heap::SetData>,
+    dates: Vec<f64>,
+    regexps: Vec<crate::heap::RegExpData>,
+    regexp_match_shape: ShapeId,
+    errors: Vec<ErrorData>,
+    prepared_error_stacks: FxHashMap<u32, Value>,
+    promises: Vec<PromiseData>,
+    iters: Vec<crate::heap::IterData>,
+    generators: Vec<GeneratorData>,
+    bigints: Vec<crate::bigint::BigIntVal>,
+    array_buffers: Vec<ArrayBufferData>,
+    typed_arrays: Vec<crate::heap::TypedArrayData>,
+    data_views: Vec<crate::heap::DataViewData>,
+    proxies: Vec<crate::heap::ProxyData>,
+    weak_maps: Vec<crate::heap::WeakMapData>,
+    weak_sets: Vec<crate::heap::WeakSetData>,
+    weak_refs: Vec<crate::heap::WeakRefData>,
+    module_namespaces: Vec<crate::heap::ModuleNamespaceData>,
+    symbols: Vec<Option<Box<str>>>,
+    accessors: FxHashMap<(u32, Atom), crate::heap::Accessor>,
+    accessor_atoms_bloom: u64,
+    accessors_tracked_len: usize,
+    shapes: crate::shape::ShapeTable,
+
+    object_proto: u32,
+    array_proto: u32,
+    function_proto: u32,
+    string_proto: u32,
+    number_proto: u32,
+    map_proto: u32,
+    set_proto: u32,
+    date_proto: u32,
+    regexp_proto: u32,
+    error_proto: u32,
+    type_error_proto: u32,
+    reference_error_proto: u32,
+    range_error_proto: u32,
+    syntax_error_proto: u32,
+    uri_error_proto: u32,
+    eval_error_proto: u32,
+    promise_proto: u32,
+    iterator_proto: u32,
+    async_iterator_proto: u32,
+    generator_proto: u32,
+    generator_fn_proto: u32,
+    async_fn_proto: u32,
+    async_generator_proto: u32,
+    async_generator_fn_proto: u32,
+    boolean_proto: u32,
+    symbol_proto: u32,
+    bigint_proto: u32,
+    array_buffer_proto: u32,
+    shared_array_buffer_proto: u32,
+    typed_array_proto: u32,
+    typed_array_protos: [u32; crate::heap::TypedArrayKind::COUNT],
+    data_view_proto: u32,
+    weak_map_proto: u32,
+    weak_set_proto: u32,
+    weak_ref_proto: u32,
+    finalization_registry_proto: u32,
+    suppressed_error_proto: u32,
+    disposable_stack_proto: u32,
+    async_disposable_stack_proto: u32,
+    finalization_registries: Vec<crate::heap::FinalizationRegistryData>,
+    finalization_registry_by_oid: FxHashMap<u32, usize>,
+    pending_finalizers: Vec<(Value, Value)>,
+    disposable_stacks: Vec<crate::heap::DisposableStackData>,
+    disposable_stack_by_oid: FxHashMap<u32, usize>,
+
+    plain_root_shape: ShapeId,
+    array_root_shape: ShapeId,
+    fn_root_shape: ShapeId,
+    map_root_shape: ShapeId,
+    set_root_shape: ShapeId,
+    date_root_shape: ShapeId,
+    regexp_root_shape: ShapeId,
+    error_root_shape: ShapeId,
+    type_error_root_shape: ShapeId,
+    reference_error_root_shape: ShapeId,
+    range_error_root_shape: ShapeId,
+    syntax_error_root_shape: ShapeId,
+    uri_error_root_shape: ShapeId,
+    eval_error_root_shape: ShapeId,
+    promise_root_shape: ShapeId,
+    iterator_root_shape: ShapeId,
+    arr_iter_root_shape: ShapeId,
+    generator_root_shape: ShapeId,
+    generator_fn_root_shape: ShapeId,
+    async_generator_root_shape: ShapeId,
+    async_generator_fn_root_shape: ShapeId,
+    array_buffer_root_shape: ShapeId,
+    shared_array_buffer_root_shape: ShapeId,
+    typed_array_root_shapes: [ShapeId; crate::heap::TypedArrayKind::COUNT],
+    data_view_root_shape: ShapeId,
+    weak_map_root_shape: ShapeId,
+    weak_set_root_shape: ShapeId,
+    weak_ref_root_shape: ShapeId,
+    iter_result_shape: ShapeId,
+    bigint_zero_id: u32,
+    bigint_one_id: u32,
+    has_heap_bigints: bool,
+
+    free_objects: Vec<u32>,
+    free_arrays: Vec<u32>,
+    free_overflow: Vec<u32>,
+    free_strings: Vec<u32>,
+    free_closures: Vec<u32>,
+    free_upvalues: Vec<u32>,
+    free_maps: Vec<u32>,
+    free_sets: Vec<u32>,
+    free_dates: Vec<u32>,
+    free_regexps: Vec<u32>,
+    free_errors: Vec<u32>,
+    free_promises: Vec<u32>,
+    free_iters: Vec<u32>,
+    free_generators: Vec<u32>,
+    free_bigints: Vec<u32>,
+    free_array_buffers: Vec<u32>,
+    free_typed_arrays: Vec<u32>,
+    free_data_views: Vec<u32>,
+    free_proxies: Vec<u32>,
+    free_weak_maps: Vec<u32>,
+    free_weak_sets: Vec<u32>,
+    free_weak_refs: Vec<u32>,
+    free_module_namespaces: Vec<u32>,
+    free_bound_fns: Vec<u32>,
+    free_native_fns: Vec<u32>,
+
+    str_l1: [[u64; 2]; 256],
+    ascii_char_sids: [u32; 128],
+    clean_spread_shapes: FxHashSet<ShapeId>,
+    shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
+    shape_own_keys_cache: FxHashMap<ShapeId, (Vec<Atom>, Vec<u32>)>,
+}
+
+/// Move-safe, `Send + Sync` immutable clone of a post-bootstrap `Vm` image (e.g. post-`setup.js`).
+///
+/// Constructing fresh isolates via [`Vm::from_base_image`] skips 100% of bootstrap parsing,
+/// bytecode compilation, and script evaluation while re-establishing all internal JIT/heap pointers.
+#[derive(Clone)]
+pub struct BaseRuntimeImage {
+    heap: HeapImage,
+    interner: Interner,
+    program: CompiledProgram,
+    global_slots: Vec<Value>,
+    global_obj: u32,
+    proto_epoch: u64,
+    arguments_iter_fn: u32,
+    orig_define_property: Option<NativeFnPtr>,
+    orig_define_properties: Option<NativeFnPtr>,
+    orig_array_ctor: Option<NativeFnPtr>,
+    orig_array_iter: Option<Value>,
+    orig_string_iter: Option<Value>,
+    orig_map_iter: Option<Value>,
+    orig_set_iter: Option<Value>,
+    orig_iter_proto_iter: Option<Value>,
+    orig_gen_next: Option<Value>,
+    gen_next_clean_epoch: u64,
+    clean_proxy_proto_epoch: u64,
+    proxy_trap_atoms: [Atom; 13],
+    sym_iter_atom: Option<Atom>,
+    atom_get_own_prop_desc: Atom,
+    sources_snapshot: Vec<(String, String, SourceKind, Option<OffsetMap>)>,
+    orig_array_push_oid: u32,
+    orig_weak_map_get_oid: u32,
+    orig_weak_map_set_oid: u32,
+    orig_reflect_get_oid: u32,
+    orig_reflect_set_oid: u32,
+    web_apis_state: crate::web_apis::WebApisState,
+    web_streams_state: crate::web_streams::WebStreamsState,
+    clean_array_proto_shape: u32,
+    clean_object_proto_shape: u32,
+    array_or_obj_proto_has_accessor: bool,
+    orig_regexp_exec_val: Value,
+    orig_regexp_test_val: Value,
+    orig_regexp_li_getter: Value,
+    orig_regexp_li_setter: Value,
+    typeof_str_bits: [u64; 8],
+    orig_array_is_array_oid: u32,
+    orig_regexp_test_oid: u32,
+    orig_fn_has_instance_oid: u32,
+    async_resume_fn_oid: u32,
+    async_dummy_prom_oid: u32,
+    missing_stub_enabled: bool,
+    array_iter_clean_epoch: u64,
+    orig_iter_next: Option<Value>,
+    arr_iter_proto: u32,
+    orig_arr_iter_next: Option<Value>,
+    regexp_proto_clean_epoch: u64,
+    orig_regexp_exec_oid: u32,
+    orig_str_slice_oid: u32,
+    orig_str_char_code_at_oid: u32,
+    orig_str_index_of_oid: u32,
+    orig_str_starts_with_oid: u32,
+    orig_array_pop_oid: u32,
+    orig_object_keys_oid: u32,
+    orig_reflect_own_keys_oid: u32,
+    orig_map_get_oid: u32,
+    orig_set_has_oid: u32,
+    error_ctor_oid: u32,
+    callsite_proto: u32,
+    module_cache: FxHashMap<String, u32>,
+    module_meta_cache: FxHashMap<String, u32>,
+    module_env_roots: Vec<u32>,
+    module_records: FxHashMap<String, crate::modules::ModuleRecord>,
+    module_cells: Vec<crate::modules::BindingCell>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<BaseRuntimeImage>();
+};
+
+/// Fast per-request arena checkpoint captured after module evaluation on a warm `Vm`.
+///
+/// [`Vm::restore_request_checkpoint`] restores every pre-watermark mutable arena prefix and
+/// truncates post-watermark allocations while keeping `Heap::shapes` strictly monotonic and
+/// preserving 100% of compiled Baseline & Tier-2 JIT machine code hot across requests.
+#[derive(Clone)]
+pub struct RequestCheckpoint {
+    objects: Vec<JsObject>,
+    overflow_slots: Vec<Vec<Value>>,
+    strings: Vec<crate::heap::JsStr>,
+    str_intern: FxHashMap<crate::heap::JsStr, u32>,
+    str_l1: [[u64; 2]; 256],
+    arrays: Vec<Vec<Value>>,
+    array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
+    closures: Vec<crate::heap::ClosureData>,
+    upvalues: Vec<UpvalueState>,
+    native_fns: Vec<crate::heap::NativeFnData>,
+    bound_fns: Vec<crate::heap::BoundFnData>,
+    maps: Vec<crate::heap::MapData>,
+    sets: Vec<crate::heap::SetData>,
+    dates: Vec<f64>,
+    regexps: Vec<crate::heap::RegExpData>,
+    errors: Vec<ErrorData>,
+    prepared_error_stacks: FxHashMap<u32, Value>,
+    promises: Vec<PromiseData>,
+    iters: Vec<crate::heap::IterData>,
+    generators: Vec<GeneratorData>,
+    bigints: Vec<crate::bigint::BigIntVal>,
+    array_buffers: Vec<ArrayBufferData>,
+    typed_arrays: Vec<crate::heap::TypedArrayData>,
+    data_views: Vec<crate::heap::DataViewData>,
+    proxies: Vec<crate::heap::ProxyData>,
+    weak_maps: Vec<crate::heap::WeakMapData>,
+    weak_sets: Vec<crate::heap::WeakSetData>,
+    weak_refs: Vec<crate::heap::WeakRefData>,
+    module_namespaces: Vec<crate::heap::ModuleNamespaceData>,
+    symbols: Vec<Option<Box<str>>>,
+    accessors: FxHashMap<(u32, Atom), crate::heap::Accessor>,
+    accessor_atoms_bloom: u64,
+    accessors_tracked_len: usize,
+    finalization_registries: Vec<crate::heap::FinalizationRegistryData>,
+    finalization_registry_by_oid: FxHashMap<u32, usize>,
+    pending_finalizers: Vec<(Value, Value)>,
+    disposable_stacks: Vec<crate::heap::DisposableStackData>,
+    disposable_stack_by_oid: FxHashMap<u32, usize>,
+
+    free_objects: Vec<u32>,
+    free_arrays: Vec<u32>,
+    free_overflow: Vec<u32>,
+    free_strings: Vec<u32>,
+    free_closures: Vec<u32>,
+    free_upvalues: Vec<u32>,
+    free_maps: Vec<u32>,
+    free_sets: Vec<u32>,
+    free_dates: Vec<u32>,
+    free_regexps: Vec<u32>,
+    free_errors: Vec<u32>,
+    free_promises: Vec<u32>,
+    free_iters: Vec<u32>,
+    free_generators: Vec<u32>,
+    free_bigints: Vec<u32>,
+    free_array_buffers: Vec<u32>,
+    free_typed_arrays: Vec<u32>,
+    free_data_views: Vec<u32>,
+    free_proxies: Vec<u32>,
+    free_weak_maps: Vec<u32>,
+    free_weak_sets: Vec<u32>,
+    free_weak_refs: Vec<u32>,
+    free_module_namespaces: Vec<u32>,
+    free_bound_fns: Vec<u32>,
+    free_native_fns: Vec<u32>,
+
+    total_gc_runs: usize,
+    has_heap_bigints: bool,
+    has_sparse_arrays: u8,
+    alloc_since_gc: usize,
+    allocated_bytes: usize,
+    peak_allocated_bytes: usize,
+    oom_triggered: bool,
+    bytes_since_gc: usize,
+    gc_byte_budget: usize,
+    tracked_collection_bytes: usize,
+
+    global_slots: Vec<Value>,
+    proto_epoch: u64,
+    chunks_len: usize,
+    web_apis_state: crate::web_apis::WebApisState,
+    web_streams_state: crate::web_streams::WebStreamsState,
+    callsite_proto: u32,
+    module_cache: FxHashMap<String, u32>,
+    module_active_stack: Vec<String>,
+    module_meta_cache: FxHashMap<String, u32>,
+    module_env_roots: Vec<u32>,
+    module_records: FxHashMap<String, crate::modules::ModuleRecord>,
+    module_cells: Vec<crate::modules::BindingCell>,
+    rng_state: u64,
+}
+
+impl Vm {
+    /// If executing inside JIT (`jit_depth > 0`) and `jit_closure_obj` belongs to a chunk not
+    /// currently on top of `active_frames` (e.g. a DirectJit callee), push a temporary logical
+    /// frame so error stack capture and `Error.prepareStackTrace` always observe the active frame.
+    #[inline]
+    pub(crate) fn maybe_push_active_jit_closure_frame(&mut self) -> bool {
+        if self.jit_depth == 0 || self.jit_closure_obj == INVALID_OBJ {
+            return false;
+        }
+        let oid = self.jit_closure_obj;
+        if (oid as usize) >= self.heap.objects.len() {
+            return false;
+        }
+        let obj = self.heap.objects[oid as usize];
+        if obj.kind != ObjKind::Closure {
+            return false;
+        }
+        let cidx = self.heap.closures[obj.extra as usize].chunk_idx;
+        if self.active_frames.last().is_some_and(|f| f.chunk_idx == cidx) {
+            return false;
+        }
+        self.active_frames.push(CallFrame {
+            this_val: Value::UNDEFINED,
+            closure_obj: oid,
+            chunk_idx: cidx,
+            pc: PC_UNKNOWN,
+            flags: FRAME_JIT,
+        });
+        true
+    }
+
+    /// Capture raw stack frames for `Error.captureStackTrace(target, constructorOpt?)`, optionally
+    /// skipping all frames from the top up to and including `skip_ctor_oid`.
+    pub(crate) fn capture_raw_stack_skipping(
+        &self,
+        skip_ctor_oid: Option<u32>,
+    ) -> (Vec<RawStackFrame>, bool, u32) {
+        let Some(skip_oid) = skip_ctor_oid else {
+            return self.capture_raw_stack();
+        };
+        let skip_chunk = if (skip_oid as usize) < self.heap.objects.len()
+            && self.heap.objects[skip_oid as usize].kind == ObjKind::Closure
+        {
+            Some(self.heap.closures[self.heap.objects[skip_oid as usize].extra as usize].chunk_idx)
+        } else {
+            None
+        };
+
+        let cap = self.max_stack_frames.max(1);
+        let mut out = Vec::with_capacity(self.active_frames.len().min(cap));
+        let mut omitted = 0u32;
+        let mut found_skip = false;
+
+        for frame in self.active_frames.iter().rev() {
+            if !found_skip {
+                let matches_ctor = frame.closure_obj == skip_oid
+                    || skip_chunk.is_some_and(|c| frame.chunk_idx == c);
+                if matches_ctor {
+                    found_skip = true;
+                }
+                continue;
+            }
+            let is_native = (frame.flags & FRAME_NATIVE) != 0 || frame.chunk_idx == u32::MAX;
+            if !is_native {
+                if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
+                    if matches!(
+                        chunk.kind,
+                        ChunkKind::ModuleFactory | ChunkKind::InternalHelper
+                    ) {
+                        continue;
+                    }
+                    if chunk
+                        .name
+                        .is_some_and(|a| self.interner.resolve(a).starts_with('\x01'))
+                    {
+                        continue;
+                    }
+                }
+            }
+            if out.len() >= cap {
+                omitted = omitted.saturating_add(1);
+                continue;
+            }
+            let mut flags = 0u8;
+            if (frame.flags & FRAME_JIT) != 0 {
+                flags |= RAW_FRAME_JIT;
+            }
+            if (frame.flags & FRAME_CONSTRUCT) != 0 {
+                flags |= RAW_FRAME_CONSTRUCT;
+            }
+            if is_native {
+                flags |= RAW_FRAME_NATIVE;
+            } else if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
+                if chunk.kind == ChunkKind::ModuleBody {
+                    flags |= RAW_FRAME_MODULE;
+                }
+                if chunk.is_async {
+                    flags |= RAW_FRAME_ASYNC;
+                }
+            }
+            out.push(RawStackFrame {
+                chunk_idx: frame.chunk_idx,
+                pc: frame.pc,
+                native_name: Atom(0),
+                flags,
+            });
+        }
+        (out, omitted > 0, omitted)
+    }
+
+    /// Capture a deep, move-safe, `Send + Sync` clone of the current `Vm` state (e.g. post-`setup.js`).
+    pub fn capture_base_image(&self) -> BaseRuntimeImage {
+        let mut free_objects = self.heap.free_objects.clone();
+        if self.jit_free_buf_len > 0 {
+            free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
+        }
+        let mut sources_snapshot = Vec::with_capacity(self.sources.len());
+        for i in 0..self.sources.len() {
+            if let Some(sf) = self.sources.get(SourceId(i as u32)) {
+                sources_snapshot.push((
+                    sf.name.clone(),
+                    sf.source.clone(),
+                    sf.kind,
+                    sf.offset_map.clone(),
+                ));
+            }
+        }
+        let heap = HeapImage {
+            objects: self.heap.objects.clone(),
+            overflow_slots: self.heap.overflow_slots.clone(),
+            strings: self.heap.strings.clone(),
+            str_intern: self.heap.str_intern.clone(),
+            arrays: self.heap.arrays.clone(),
+            array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
+            closures: self.heap.closures.clone(),
+            upvalues: self.heap.upvalues.clone(),
+            native_fns: self.heap.native_fns.clone(),
+            bound_fns: self.heap.bound_fns.clone(),
+            maps: self.heap.maps.clone(),
+            sets: self.heap.sets.clone(),
+            dates: self.heap.dates.clone(),
+            regexps: self.heap.regexps.clone(),
+            regexp_match_shape: self.heap.regexp_match_shape,
+            errors: self.heap.errors.clone(),
+            prepared_error_stacks: self.heap.prepared_error_stacks.clone(),
+            promises: self.heap.promises.clone(),
+            iters: self.heap.iters.clone(),
+            generators: self.heap.generators.clone(),
+            bigints: self.heap.bigints.clone(),
+            array_buffers: self.heap.array_buffers.clone(),
+            typed_arrays: self.heap.typed_arrays.clone(),
+            data_views: self.heap.data_views.clone(),
+            proxies: self.heap.proxies.clone(),
+            weak_maps: self.heap.weak_maps.clone(),
+            weak_sets: self.heap.weak_sets.clone(),
+            weak_refs: self.heap.weak_refs.clone(),
+            module_namespaces: self.heap.module_namespaces.clone(),
+            symbols: self.heap.symbols.clone(),
+            accessors: self.heap.accessors.clone(),
+            accessor_atoms_bloom: self.heap.accessor_atoms_bloom,
+            accessors_tracked_len: self.heap.accessors_tracked_len,
+            shapes: self.heap.shapes.clone(),
+            object_proto: self.heap.object_proto,
+            array_proto: self.heap.array_proto,
+            function_proto: self.heap.function_proto,
+            string_proto: self.heap.string_proto,
+            number_proto: self.heap.number_proto,
+            map_proto: self.heap.map_proto,
+            set_proto: self.heap.set_proto,
+            date_proto: self.heap.date_proto,
+            regexp_proto: self.heap.regexp_proto,
+            error_proto: self.heap.error_proto,
+            type_error_proto: self.heap.type_error_proto,
+            reference_error_proto: self.heap.reference_error_proto,
+            range_error_proto: self.heap.range_error_proto,
+            syntax_error_proto: self.heap.syntax_error_proto,
+            uri_error_proto: self.heap.uri_error_proto,
+            eval_error_proto: self.heap.eval_error_proto,
+            promise_proto: self.heap.promise_proto,
+            iterator_proto: self.heap.iterator_proto,
+            async_iterator_proto: self.heap.async_iterator_proto,
+            generator_proto: self.heap.generator_proto,
+            generator_fn_proto: self.heap.generator_fn_proto,
+            async_fn_proto: self.heap.async_fn_proto,
+            async_generator_proto: self.heap.async_generator_proto,
+            async_generator_fn_proto: self.heap.async_generator_fn_proto,
+            boolean_proto: self.heap.boolean_proto,
+            symbol_proto: self.heap.symbol_proto,
+            bigint_proto: self.heap.bigint_proto,
+            array_buffer_proto: self.heap.array_buffer_proto,
+            shared_array_buffer_proto: self.heap.shared_array_buffer_proto,
+            typed_array_proto: self.heap.typed_array_proto,
+            typed_array_protos: self.heap.typed_array_protos,
+            data_view_proto: self.heap.data_view_proto,
+            weak_map_proto: self.heap.weak_map_proto,
+            weak_set_proto: self.heap.weak_set_proto,
+            weak_ref_proto: self.heap.weak_ref_proto,
+            finalization_registry_proto: self.heap.finalization_registry_proto,
+            suppressed_error_proto: self.heap.suppressed_error_proto,
+            disposable_stack_proto: self.heap.disposable_stack_proto,
+            async_disposable_stack_proto: self.heap.async_disposable_stack_proto,
+            finalization_registries: self.heap.finalization_registries.clone(),
+            finalization_registry_by_oid: self.heap.finalization_registry_by_oid.clone(),
+            pending_finalizers: self.heap.pending_finalizers.clone(),
+            disposable_stacks: self.heap.disposable_stacks.clone(),
+            disposable_stack_by_oid: self.heap.disposable_stack_by_oid.clone(),
+            plain_root_shape: self.heap.plain_root_shape,
+            array_root_shape: self.heap.array_root_shape,
+            fn_root_shape: self.heap.fn_root_shape,
+            map_root_shape: self.heap.map_root_shape,
+            set_root_shape: self.heap.set_root_shape,
+            date_root_shape: self.heap.date_root_shape,
+            regexp_root_shape: self.heap.regexp_root_shape,
+            error_root_shape: self.heap.error_root_shape,
+            type_error_root_shape: self.heap.type_error_root_shape,
+            reference_error_root_shape: self.heap.reference_error_root_shape,
+            range_error_root_shape: self.heap.range_error_root_shape,
+            syntax_error_root_shape: self.heap.syntax_error_root_shape,
+            uri_error_root_shape: self.heap.uri_error_root_shape,
+            eval_error_root_shape: self.heap.eval_error_root_shape,
+            promise_root_shape: self.heap.promise_root_shape,
+            iterator_root_shape: self.heap.iterator_root_shape,
+            arr_iter_root_shape: self.heap.arr_iter_root_shape,
+            generator_root_shape: self.heap.generator_root_shape,
+            generator_fn_root_shape: self.heap.generator_fn_root_shape,
+            async_generator_root_shape: self.heap.async_generator_root_shape,
+            async_generator_fn_root_shape: self.heap.async_generator_fn_root_shape,
+            array_buffer_root_shape: self.heap.array_buffer_root_shape,
+            shared_array_buffer_root_shape: self.heap.shared_array_buffer_root_shape,
+            typed_array_root_shapes: self.heap.typed_array_root_shapes,
+            data_view_root_shape: self.heap.data_view_root_shape,
+            weak_map_root_shape: self.heap.weak_map_root_shape,
+            weak_set_root_shape: self.heap.weak_set_root_shape,
+            weak_ref_root_shape: self.heap.weak_ref_root_shape,
+            iter_result_shape: self.heap.iter_result_shape,
+            bigint_zero_id: self.heap.bigint_zero_id,
+            bigint_one_id: self.heap.bigint_one_id,
+            has_heap_bigints: self.heap.has_heap_bigints,
+            free_objects,
+            free_arrays: self.heap.free_arrays.clone(),
+            free_overflow: self.heap.free_overflow.clone(),
+            free_strings: self.heap.free_strings.clone(),
+            free_closures: self.heap.free_closures.clone(),
+            free_upvalues: self.heap.free_upvalues.clone(),
+            free_maps: self.heap.free_maps.clone(),
+            free_sets: self.heap.free_sets.clone(),
+            free_dates: self.heap.free_dates.clone(),
+            free_regexps: self.heap.free_regexps.clone(),
+            free_errors: self.heap.free_errors.clone(),
+            free_promises: self.heap.free_promises.clone(),
+            free_iters: self.heap.free_iters.clone(),
+            free_generators: self.heap.free_generators.clone(),
+            free_bigints: self.heap.free_bigints.clone(),
+            free_array_buffers: self.heap.free_array_buffers.clone(),
+            free_typed_arrays: self.heap.free_typed_arrays.clone(),
+            free_data_views: self.heap.free_data_views.clone(),
+            free_proxies: self.heap.free_proxies.clone(),
+            free_weak_maps: self.heap.free_weak_maps.clone(),
+            free_weak_sets: self.heap.free_weak_sets.clone(),
+            free_weak_refs: self.heap.free_weak_refs.clone(),
+            free_module_namespaces: self.heap.free_module_namespaces.clone(),
+            free_bound_fns: self.heap.free_bound_fns.clone(),
+            free_native_fns: self.heap.free_native_fns.clone(),
+            str_l1: self.heap.str_l1,
+            ascii_char_sids: self.heap.ascii_char_sids,
+            clean_spread_shapes: self.heap.clean_spread_shapes.clone(),
+            shape_keys_cache: self.heap.shape_keys_cache.clone(),
+            shape_own_keys_cache: self.heap.shape_own_keys_cache.clone(),
+        };
+
+        BaseRuntimeImage {
+            heap,
+            interner: self.interner.clone(),
+            program: self.program.clone(),
+            global_slots: self.global_slots.clone(),
+            global_obj: self.global_obj,
+            proto_epoch: self.proto_epoch,
+            arguments_iter_fn: self.arguments_iter_fn,
+            orig_define_property: self.orig_define_property,
+            orig_define_properties: self.orig_define_properties,
+            orig_array_ctor: self.orig_array_ctor,
+            orig_array_iter: self.orig_array_iter,
+            orig_string_iter: self.orig_string_iter,
+            orig_map_iter: self.orig_map_iter,
+            orig_set_iter: self.orig_set_iter,
+            orig_iter_proto_iter: self.orig_iter_proto_iter,
+            orig_gen_next: self.orig_gen_next,
+            gen_next_clean_epoch: self.gen_next_clean_epoch,
+            clean_proxy_proto_epoch: self.clean_proxy_proto_epoch,
+            proxy_trap_atoms: self.proxy_trap_atoms,
+            sym_iter_atom: self.sym_iter_atom,
+            atom_get_own_prop_desc: self.atom_get_own_prop_desc,
+            sources_snapshot,
+            orig_array_push_oid: self.orig_array_push_oid,
+            orig_weak_map_get_oid: self.orig_weak_map_get_oid,
+            orig_weak_map_set_oid: self.orig_weak_map_set_oid,
+            orig_reflect_get_oid: self.orig_reflect_get_oid,
+            orig_reflect_set_oid: self.orig_reflect_set_oid,
+            web_apis_state: self.web_apis_state.clone(),
+            web_streams_state: self.web_streams_state.clone(),
+            clean_array_proto_shape: self.clean_array_proto_shape,
+            clean_object_proto_shape: self.clean_object_proto_shape,
+            array_or_obj_proto_has_accessor: self.array_or_obj_proto_has_accessor,
+            orig_regexp_exec_val: self.orig_regexp_exec_val,
+            orig_regexp_test_val: self.orig_regexp_test_val,
+            orig_regexp_li_getter: self.orig_regexp_li_getter,
+            orig_regexp_li_setter: self.orig_regexp_li_setter,
+            typeof_str_bits: self.typeof_str_bits,
+            orig_array_is_array_oid: self.orig_array_is_array_oid,
+            orig_regexp_test_oid: self.orig_regexp_test_oid,
+            orig_fn_has_instance_oid: self.orig_fn_has_instance_oid,
+            async_resume_fn_oid: self.async_resume_fn_oid,
+            async_dummy_prom_oid: self.async_dummy_prom_oid,
+            missing_stub_enabled: self.missing_stub_enabled,
+            array_iter_clean_epoch: self.array_iter_clean_epoch,
+            orig_iter_next: self.orig_iter_next,
+            arr_iter_proto: self.arr_iter_proto,
+            orig_arr_iter_next: self.orig_arr_iter_next,
+            regexp_proto_clean_epoch: self.regexp_proto_clean_epoch,
+            orig_regexp_exec_oid: self.orig_regexp_exec_oid,
+            orig_str_slice_oid: self.orig_str_slice_oid,
+            orig_str_char_code_at_oid: self.orig_str_char_code_at_oid,
+            orig_str_index_of_oid: self.orig_str_index_of_oid,
+            orig_str_starts_with_oid: self.orig_str_starts_with_oid,
+            orig_array_pop_oid: self.orig_array_pop_oid,
+            orig_object_keys_oid: self.orig_object_keys_oid,
+            orig_reflect_own_keys_oid: self.orig_reflect_own_keys_oid,
+            orig_map_get_oid: self.orig_map_get_oid,
+            orig_set_has_oid: self.orig_set_has_oid,
+            error_ctor_oid: self.error_ctor_oid,
+            callsite_proto: self.callsite_proto,
+            module_cache: self.module_state.cache.clone(),
+            module_meta_cache: self.module_state.meta_cache.clone(),
+            module_env_roots: self.module_state.env_roots.clone(),
+            module_records: self.module_state.records.clone(),
+            module_cells: self.module_state.cells.clone(),
+        }
+    }
+
+    /// Construct a fresh, independent `Vm` directly from a [`BaseRuntimeImage`], skipping 100%
+    /// of bootstrap parsing and evaluation.
+    pub fn from_base_image(img: &BaseRuntimeImage) -> Vm {
+        let hi = &img.heap;
+        let mut heap = Heap {
+            objects: hi.objects.clone(),
+            overflow_slots: hi.overflow_slots.clone(),
+            overflow_headers: Vec::with_capacity(hi.overflow_slots.len()),
+            strings: hi.strings.clone(),
+            str_intern: hi.str_intern.clone(),
+            arrays: hi.arrays.clone(),
+            array_headers: Vec::with_capacity(hi.arrays.len()),
+            array_sparse_lengths: hi.array_sparse_lengths.clone(),
+            closures: hi.closures.clone(),
+            closure_headers: Vec::with_capacity(hi.closures.len()),
+            upvalues: hi.upvalues.clone(),
+            native_fns: hi.native_fns.clone(),
+            bound_fns: hi.bound_fns.clone(),
+            maps: hi.maps.clone(),
+            sets: hi.sets.clone(),
+            dates: hi.dates.clone(),
+            regexps: hi.regexps.clone(),
+            regexp_compiled: vec![None; hi.regexps.len()],
+            regexp_match_shape: hi.regexp_match_shape,
+            errors: hi.errors.clone(),
+            prepared_error_stacks: hi.prepared_error_stacks.clone(),
+            promises: hi.promises.clone(),
+            iters: hi.iters.clone(),
+            generators: hi.generators.clone(),
+            bigints: hi.bigints.clone(),
+            array_buffers: hi.array_buffers.clone(),
+            typed_arrays: hi.typed_arrays.clone(),
+            data_views: hi.data_views.clone(),
+            proxies: hi.proxies.clone(),
+            weak_maps: hi.weak_maps.clone(),
+            weak_sets: hi.weak_sets.clone(),
+            weak_refs: hi.weak_refs.clone(),
+            module_namespaces: hi.module_namespaces.clone(),
+            symbols: hi.symbols.clone(),
+            accessors: hi.accessors.clone(),
+            accessor_atoms_bloom: hi.accessor_atoms_bloom,
+            accessors_tracked_len: hi.accessors_tracked_len,
+            shapes: hi.shapes.clone(),
+            object_proto: hi.object_proto,
+            array_proto: hi.array_proto,
+            function_proto: hi.function_proto,
+            string_proto: hi.string_proto,
+            number_proto: hi.number_proto,
+            map_proto: hi.map_proto,
+            set_proto: hi.set_proto,
+            date_proto: hi.date_proto,
+            regexp_proto: hi.regexp_proto,
+            error_proto: hi.error_proto,
+            type_error_proto: hi.type_error_proto,
+            reference_error_proto: hi.reference_error_proto,
+            range_error_proto: hi.range_error_proto,
+            syntax_error_proto: hi.syntax_error_proto,
+            uri_error_proto: hi.uri_error_proto,
+            eval_error_proto: hi.eval_error_proto,
+            promise_proto: hi.promise_proto,
+            iterator_proto: hi.iterator_proto,
+            async_iterator_proto: hi.async_iterator_proto,
+            generator_proto: hi.generator_proto,
+            generator_fn_proto: hi.generator_fn_proto,
+            async_fn_proto: hi.async_fn_proto,
+            async_generator_proto: hi.async_generator_proto,
+            async_generator_fn_proto: hi.async_generator_fn_proto,
+            boolean_proto: hi.boolean_proto,
+            symbol_proto: hi.symbol_proto,
+            bigint_proto: hi.bigint_proto,
+            array_buffer_proto: hi.array_buffer_proto,
+            shared_array_buffer_proto: hi.shared_array_buffer_proto,
+            typed_array_proto: hi.typed_array_proto,
+            typed_array_protos: hi.typed_array_protos,
+            data_view_proto: hi.data_view_proto,
+            weak_map_proto: hi.weak_map_proto,
+            weak_set_proto: hi.weak_set_proto,
+            weak_ref_proto: hi.weak_ref_proto,
+            finalization_registry_proto: hi.finalization_registry_proto,
+            suppressed_error_proto: hi.suppressed_error_proto,
+            disposable_stack_proto: hi.disposable_stack_proto,
+            async_disposable_stack_proto: hi.async_disposable_stack_proto,
+            finalization_registries: hi.finalization_registries.clone(),
+            finalization_registry_by_oid: hi.finalization_registry_by_oid.clone(),
+            pending_finalizers: hi.pending_finalizers.clone(),
+            disposable_stacks: hi.disposable_stacks.clone(),
+            disposable_stack_by_oid: hi.disposable_stack_by_oid.clone(),
+            plain_root_shape: hi.plain_root_shape,
+            array_root_shape: hi.array_root_shape,
+            fn_root_shape: hi.fn_root_shape,
+            map_root_shape: hi.map_root_shape,
+            set_root_shape: hi.set_root_shape,
+            date_root_shape: hi.date_root_shape,
+            regexp_root_shape: hi.regexp_root_shape,
+            error_root_shape: hi.error_root_shape,
+            type_error_root_shape: hi.type_error_root_shape,
+            reference_error_root_shape: hi.reference_error_root_shape,
+            range_error_root_shape: hi.range_error_root_shape,
+            syntax_error_root_shape: hi.syntax_error_root_shape,
+            uri_error_root_shape: hi.uri_error_root_shape,
+            eval_error_root_shape: hi.eval_error_root_shape,
+            promise_root_shape: hi.promise_root_shape,
+            iterator_root_shape: hi.iterator_root_shape,
+            arr_iter_root_shape: hi.arr_iter_root_shape,
+            generator_root_shape: hi.generator_root_shape,
+            generator_fn_root_shape: hi.generator_fn_root_shape,
+            async_generator_root_shape: hi.async_generator_root_shape,
+            async_generator_fn_root_shape: hi.async_generator_fn_root_shape,
+            array_buffer_root_shape: hi.array_buffer_root_shape,
+            shared_array_buffer_root_shape: hi.shared_array_buffer_root_shape,
+            typed_array_root_shapes: hi.typed_array_root_shapes,
+            data_view_root_shape: hi.data_view_root_shape,
+            weak_map_root_shape: hi.weak_map_root_shape,
+            weak_set_root_shape: hi.weak_set_root_shape,
+            weak_ref_root_shape: hi.weak_ref_root_shape,
+            iter_result_shape: hi.iter_result_shape,
+            bigint_zero_id: hi.bigint_zero_id,
+            bigint_one_id: hi.bigint_one_id,
+            has_heap_bigints: hi.has_heap_bigints,
+            free_objects: hi.free_objects.clone(),
+            free_arrays: hi.free_arrays.clone(),
+            free_overflow: hi.free_overflow.clone(),
+            free_strings: hi.free_strings.clone(),
+            free_closures: hi.free_closures.clone(),
+            free_upvalues: hi.free_upvalues.clone(),
+            free_maps: hi.free_maps.clone(),
+            free_sets: hi.free_sets.clone(),
+            free_dates: hi.free_dates.clone(),
+            free_regexps: hi.free_regexps.clone(),
+            free_errors: hi.free_errors.clone(),
+            free_promises: hi.free_promises.clone(),
+            free_iters: hi.free_iters.clone(),
+            free_generators: hi.free_generators.clone(),
+            free_bigints: hi.free_bigints.clone(),
+            free_array_buffers: hi.free_array_buffers.clone(),
+            free_typed_arrays: hi.free_typed_arrays.clone(),
+            free_data_views: hi.free_data_views.clone(),
+            free_proxies: hi.free_proxies.clone(),
+            free_weak_maps: hi.free_weak_maps.clone(),
+            free_weak_sets: hi.free_weak_sets.clone(),
+            free_weak_refs: hi.free_weak_refs.clone(),
+            free_module_namespaces: hi.free_module_namespaces.clone(),
+            free_bound_fns: hi.free_bound_fns.clone(),
+            free_native_fns: hi.free_native_fns.clone(),
+            alloc_since_gc: 0,
+            max_heap_bytes: 0,
+            max_string_bytes: 0,
+            max_regexp_steps: 0,
+            max_bigint_bits: 0,
+            allocated_bytes: 0,
+            peak_allocated_bytes: 0,
+            oom_triggered: false,
+            bytes_since_gc: 0,
+            gc_byte_budget: 0,
+            tracked_collection_bytes: 0,
+            total_gc_runs: 0,
+            total_freed_objects: 0,
+            total_freed_strings: 0,
+            str_l1: hi.str_l1,
+            str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            str_pool_demand_mask: 0,
+            has_str_slices: false,
+            shape_keys_cache: hi.shape_keys_cache.clone(),
+            shape_own_keys_cache: hi.shape_own_keys_cache.clone(),
+            ascii_char_sids: hi.ascii_char_sids,
+            clean_spread_shapes: hi.clean_spread_shapes.clone(),
+            gc_scratch: crate::gc::GcScratch::default(),
+        };
+        heap.sync_all_array_headers();
+        heap.sync_all_overflow_headers();
+        heap.sync_all_closure_headers();
+
+        let program = img.program.clone();
+        let n_chunks = program.chunks.len();
+        let mut jit_entry_flags = Vec::with_capacity(n_chunks);
+        for ch in &program.chunks {
+            jit_entry_flags.push(Self::compute_chunk_entry_flags(ch));
+        }
+
+        let mut sources = SourceTable::new();
+        for (name, src, kind, map) in &img.sources_snapshot {
+            sources.register(name.clone(), src.clone(), *kind, map.clone());
+        }
+
+        let mut module_state = crate::modules::ModuleState::default();
+        module_state.cache = img.module_cache.clone();
+        module_state.meta_cache = img.module_meta_cache.clone();
+        module_state.env_roots = img.module_env_roots.clone();
+        module_state.records = img.module_records.clone();
+        module_state.cells = img.module_cells.clone();
+
+        let sandbox = crate::sandbox::SandboxState::new();
+        let interrupt_word_ptr = sandbox.interrupt.as_ptr();
+        let has_sparse = (!heap.array_sparse_lengths.is_empty()) as u8;
+        let ascii_sids = heap.ascii_char_sids;
+
+        let mut vm = Self {
+            objects_ptr: std::ptr::null(),
+            objects_len: 0,
+            pending_exception_bits: 0,
+            global_slots_ptr: std::ptr::null(),
+            array_headers_ptr: std::ptr::null(),
+            global_slots_len: 0,
+            overflow_headers_ptr: std::ptr::null(),
+            proto_epoch: img.proto_epoch,
+            jit_entries_ptr: std::ptr::null(),
+            jit_entries_len: 0,
+            jit_closure_obj: INVALID_OBJ,
+            jit_closure_uv_ptr: std::ptr::null(),
+            upvalues_ptr: std::ptr::null_mut(),
+            closure_headers_ptr: std::ptr::null(),
+            regs_ptr: std::ptr::null_mut(),
+            heap,
+            interner: img.interner.clone(),
+            program,
+            global_slots: img.global_slots.clone(),
+            global_obj: img.global_obj,
+            regs: vec![Value::UNDEFINED; 16384],
+            reg_top: 0,
+            open_upvalues: Vec::with_capacity(64),
+            handlers: Vec::with_capacity(32),
+            pending_finally_stack: Vec::new(),
+            microtasks: VecDeque::new(),
+            jit_enabled: true,
+            jit_threshold: 2,
+            jit_entries: vec![None; n_chunks],
+            jit_attempted: vec![false; n_chunks],
+            jit: None,
+            jit_depth: 0,
+            capture_output: false,
+            output_lines: Vec::new(),
+            start_instant: Instant::now(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            call_depth: 0,
+            gc_threshold: INITIAL_GC_THRESHOLD,
+            active_frames: Vec::with_capacity(64),
+            temp_roots: Vec::with_capacity(16),
+            active_microtask_promises: Vec::with_capacity(16),
+            native_depth: 0,
+            arguments_iter_fn: img.arguments_iter_fn,
+            orig_define_property: img.orig_define_property,
+            orig_define_properties: img.orig_define_properties,
+            orig_array_ctor: img.orig_array_ctor,
+            orig_array_iter: img.orig_array_iter,
+            orig_string_iter: img.orig_string_iter,
+            orig_map_iter: img.orig_map_iter,
+            orig_set_iter: img.orig_set_iter,
+            orig_iter_proto_iter: img.orig_iter_proto_iter,
+            orig_gen_next: img.orig_gen_next,
+            gen_next_clean_epoch: img.gen_next_clean_epoch,
+            clean_proxy_proto_epoch: img.clean_proxy_proto_epoch,
+            proxy_trap_atoms: img.proxy_trap_atoms,
+            sym_iter_atom: img.sym_iter_atom,
+            atom_get_own_prop_desc: img.atom_get_own_prop_desc,
+            atom_str_cache: Vec::new(),
+            str_atom_cache: Vec::new(),
+            proxy_depth: 0,
+            bigint_div_cache: crate::bigint::BigIntDivCache::default(),
+            const_cache: vec![Vec::new(); n_chunks],
+            mul_mod_fuse: vec![None; n_chunks],
+            module_state,
+            sources,
+            max_stack_frames: 64,
+            separate_stderr: false,
+            stderr_lines: Vec::new(),
+            record_output_events: false,
+            max_output_bytes: 16 * 1024 * 1024,
+            output_events: Vec::new(),
+            output_bytes_recorded: 0,
+            output_truncated: false,
+            fail_on_pending_await: false,
+            unsettled_awaits: 0,
+            jit_stats: JitStats::default(),
+            trace_jit: false,
+            trace_jit_stderr: false,
+            jit_trace: TraceBuffer::default(),
+            gc_total_pause_us: 0,
+            gc_max_pause_us: 0,
+            microtasks_drained: 0,
+            last_throw_frames: Vec::new(),
+            last_throw_truncated: false,
+            last_throw_omitted: 0,
+            chunk_fast_gen: Vec::new(),
+            gen_chain_stack: Vec::with_capacity(16),
+            active_direct_gens: Vec::with_capacity(8),
+            orig_array_push_oid: img.orig_array_push_oid,
+            orig_weak_map_get_oid: img.orig_weak_map_get_oid,
+            orig_weak_map_set_oid: img.orig_weak_map_set_oid,
+            orig_reflect_get_oid: img.orig_reflect_get_oid,
+            orig_reflect_set_oid: img.orig_reflect_set_oid,
+            reflect_slot_cache: Box::new([(u32::MAX, u32::MAX, u32::MAX, 0); REFLECT_SLOT_CACHE_LEN]),
+            proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
+            jit_fn1_entries: vec![None; n_chunks],
+            jit_cmp2_entries: vec![None; n_chunks],
+            jit_osr_entries: vec![None; n_chunks],
+            jit_free_buf_ptr: std::ptr::null_mut(),
+            jit_free_buf_len: 0,
+            jit_free_buf: Box::new([0u32; 256]),
+            jit_osr_attempted: vec![false; n_chunks],
+            chunk_jit_profile: vec![JIT_PROF_UNKNOWN; n_chunks],
+            gen_fastmod_cache: [(0, 0); 16],
+            gen_child_cache: [GenChildCacheEntry::EMPTY; 4],
+            gen_child_cache_epoch: u64::MAX,
+            interrupt_word_ptr,
+            fuel_remaining: u64::MAX,
+            sandbox,
+            web_apis_state: img.web_apis_state.clone(),
+            web_streams_state: img.web_streams_state.clone(),
+            effective_max_call_depth: MAX_CALL_DEPTH,
+            current_new_target: Value::UNDEFINED,
+            pending_super_new_target: Value::UNDEFINED,
+            with_stack: Vec::new(),
+            clean_array_proto_shape: img.clean_array_proto_shape,
+            clean_object_proto_shape: img.clean_object_proto_shape,
+            array_or_obj_proto_has_accessor: img.array_or_obj_proto_has_accessor,
+            gc_requested: 0,
+            gc_bailout_pc: 0,
+            gc_bailout_regs: Vec::new(),
+            jit_osr_reenter_pending: false,
+            jit_deopt_counts: Vec::new(),
+            jit_tiers: vec![JIT_TIER_NONE; n_chunks],
+            jit_entry_flags,
+            jit_entry_flags_ptr: std::ptr::null(),
+            jit_tier_counters: vec![JIT_TIER_COUNTER_INIT; n_chunks],
+            jit_tier_counters_ptr: std::ptr::null_mut(),
+            call_feedback: Vec::new(),
+            pending_type_hints: None,
+            jit_tier_counter_inits: vec![0; n_chunks],
+            orig_regexp_exec_val: img.orig_regexp_exec_val,
+            orig_regexp_test_val: img.orig_regexp_test_val,
+            orig_regexp_li_getter: img.orig_regexp_li_getter,
+            orig_regexp_li_setter: img.orig_regexp_li_setter,
+            typeof_str_bits: img.typeof_str_bits,
+            strings_ptr: std::ptr::null(),
+            has_sparse_arrays: has_sparse,
+            ic_valid_epoch: 1,
+            prop_stub_cache_ptr: std::ptr::null_mut(),
+            prop_stub_epoch: img.proto_epoch,
+            prop_stub_cache: Box::new([PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]),
+            orig_array_is_array_oid: img.orig_array_is_array_oid,
+            orig_regexp_test_oid: img.orig_regexp_test_oid,
+            orig_fn_has_instance_oid: img.orig_fn_has_instance_oid,
+            host_data: None,
+            host_roots: Vec::new(),
+            unhandled_rejected_pids: Vec::new(),
+            async_resume_fn_oid: img.async_resume_fn_oid,
+            async_dummy_prom_oid: img.async_dummy_prom_oid,
+            ascii_char_sids_ptr: std::ptr::null(),
+            ascii_char_sids_buf: Box::new(ascii_sids),
+            missing_stub_enabled: img.missing_stub_enabled,
+            array_iter_clean_epoch: img.array_iter_clean_epoch,
+            orig_iter_next: img.orig_iter_next,
+            arr_iter_proto: img.arr_iter_proto,
+            orig_arr_iter_next: img.orig_arr_iter_next,
+            regexp_proto_clean_epoch: img.regexp_proto_clean_epoch,
+            orig_regexp_exec_oid: img.orig_regexp_exec_oid,
+            orig_str_slice_oid: img.orig_str_slice_oid,
+            orig_str_char_code_at_oid: img.orig_str_char_code_at_oid,
+            orig_str_index_of_oid: img.orig_str_index_of_oid,
+            orig_str_starts_with_oid: img.orig_str_starts_with_oid,
+            orig_array_pop_oid: img.orig_array_pop_oid,
+            orig_object_keys_oid: img.orig_object_keys_oid,
+            orig_reflect_own_keys_oid: img.orig_reflect_own_keys_oid,
+            orig_map_get_oid: img.orig_map_get_oid,
+            orig_set_has_oid: img.orig_set_has_oid,
+            error_ctor_oid: img.error_ctor_oid,
+            callsite_proto: img.callsite_proto,
+            in_prepare_stack_trace: false,
+        };
+        vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
+        vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
+        vm.ascii_char_sids_ptr = vm.ascii_char_sids_buf.as_ptr();
+        vm.refresh_array_iter_clean_epoch();
+        vm.sync_jit_ptrs();
+        vm
+    }
+
+    /// Capture a fast per-request checkpoint after module evaluation on a warm `Vm`.
+    pub fn capture_request_checkpoint(&self) -> RequestCheckpoint {
+        let mut free_objects = self.heap.free_objects.clone();
+        if self.jit_free_buf_len > 0 {
+            free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
+        }
+        RequestCheckpoint {
+            objects: self.heap.objects.clone(),
+            overflow_slots: self.heap.overflow_slots.clone(),
+            strings: self.heap.strings.clone(),
+            str_intern: self.heap.str_intern.clone(),
+            str_l1: self.heap.str_l1,
+            arrays: self.heap.arrays.clone(),
+            array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
+            closures: self.heap.closures.clone(),
+            upvalues: self.heap.upvalues.clone(),
+            native_fns: self.heap.native_fns.clone(),
+            bound_fns: self.heap.bound_fns.clone(),
+            maps: self.heap.maps.clone(),
+            sets: self.heap.sets.clone(),
+            dates: self.heap.dates.clone(),
+            regexps: self.heap.regexps.clone(),
+            errors: self.heap.errors.clone(),
+            prepared_error_stacks: self.heap.prepared_error_stacks.clone(),
+            promises: self.heap.promises.clone(),
+            iters: self.heap.iters.clone(),
+            generators: self.heap.generators.clone(),
+            bigints: self.heap.bigints.clone(),
+            array_buffers: self.heap.array_buffers.clone(),
+            typed_arrays: self.heap.typed_arrays.clone(),
+            data_views: self.heap.data_views.clone(),
+            proxies: self.heap.proxies.clone(),
+            weak_maps: self.heap.weak_maps.clone(),
+            weak_sets: self.heap.weak_sets.clone(),
+            weak_refs: self.heap.weak_refs.clone(),
+            module_namespaces: self.heap.module_namespaces.clone(),
+            symbols: self.heap.symbols.clone(),
+            accessors: self.heap.accessors.clone(),
+            accessor_atoms_bloom: self.heap.accessor_atoms_bloom,
+            accessors_tracked_len: self.heap.accessors_tracked_len,
+            finalization_registries: self.heap.finalization_registries.clone(),
+            finalization_registry_by_oid: self.heap.finalization_registry_by_oid.clone(),
+            pending_finalizers: self.heap.pending_finalizers.clone(),
+            disposable_stacks: self.heap.disposable_stacks.clone(),
+            disposable_stack_by_oid: self.heap.disposable_stack_by_oid.clone(),
+            free_objects,
+            free_arrays: self.heap.free_arrays.clone(),
+            free_overflow: self.heap.free_overflow.clone(),
+            free_strings: self.heap.free_strings.clone(),
+            free_closures: self.heap.free_closures.clone(),
+            free_upvalues: self.heap.free_upvalues.clone(),
+            free_maps: self.heap.free_maps.clone(),
+            free_sets: self.heap.free_sets.clone(),
+            free_dates: self.heap.free_dates.clone(),
+            free_regexps: self.heap.free_regexps.clone(),
+            free_errors: self.heap.free_errors.clone(),
+            free_promises: self.heap.free_promises.clone(),
+            free_iters: self.heap.free_iters.clone(),
+            free_generators: self.heap.free_generators.clone(),
+            free_bigints: self.heap.free_bigints.clone(),
+            free_array_buffers: self.heap.free_array_buffers.clone(),
+            free_typed_arrays: self.heap.free_typed_arrays.clone(),
+            free_data_views: self.heap.free_data_views.clone(),
+            free_proxies: self.heap.free_proxies.clone(),
+            free_weak_maps: self.heap.free_weak_maps.clone(),
+            free_weak_sets: self.heap.free_weak_sets.clone(),
+            free_weak_refs: self.heap.free_weak_refs.clone(),
+            free_module_namespaces: self.heap.free_module_namespaces.clone(),
+            free_bound_fns: self.heap.free_bound_fns.clone(),
+            free_native_fns: self.heap.free_native_fns.clone(),
+            total_gc_runs: self.heap.total_gc_runs,
+            has_heap_bigints: self.heap.has_heap_bigints,
+            has_sparse_arrays: self.has_sparse_arrays,
+            alloc_since_gc: self.heap.alloc_since_gc,
+            allocated_bytes: self.heap.allocated_bytes,
+            peak_allocated_bytes: self.heap.peak_allocated_bytes,
+            oom_triggered: self.heap.oom_triggered,
+            bytes_since_gc: self.heap.bytes_since_gc,
+            gc_byte_budget: self.heap.gc_byte_budget,
+            tracked_collection_bytes: self.heap.tracked_collection_bytes,
+            global_slots: self.global_slots.clone(),
+            proto_epoch: self.proto_epoch,
+            chunks_len: self.program.chunks.len(),
+            web_apis_state: self.web_apis_state.clone(),
+            web_streams_state: self.web_streams_state.clone(),
+            callsite_proto: self.callsite_proto,
+            module_cache: self.module_state.cache.clone(),
+            module_active_stack: self.module_state.active_stack.clone(),
+            module_meta_cache: self.module_state.meta_cache.clone(),
+            module_env_roots: self.module_state.env_roots.clone(),
+            module_records: self.module_state.records.clone(),
+            module_cells: self.module_state.cells.clone(),
+            rng_state: self.rng_state,
+        }
+    }
+
+    /// Restore all JS heap/global/module state back to `ckpt` while keeping `Heap::shapes`
+    /// strictly monotonic and preserving 100% of compiled Baseline & Tier-2 JIT machine code hot.
+    pub fn restore_request_checkpoint(&mut self, ckpt: &RequestCheckpoint) {
+        let obj_wm = ckpt.objects.len();
+        let str_wm = ckpt.strings.len();
+        let gc_ran = self.heap.total_gc_runs != ckpt.total_gc_runs;
+
+        // 1. Discard any dynamic chunks added during the request (`eval`/`new Function`), while
+        // keeping `0..ckpt.chunks_len` compiled Baseline & Tier-2 machine code 100% HOT!
+        if self.program.chunks.len() > ckpt.chunks_len {
+            let n = ckpt.chunks_len;
+            self.program.chunks.truncate(n);
+            self.jit_entries.truncate(n);
+            self.jit_fn1_entries.truncate(n);
+            self.jit_cmp2_entries.truncate(n);
+            self.jit_osr_entries.truncate(n);
+            self.jit_attempted.truncate(n);
+            self.jit_osr_attempted.truncate(n);
+            self.chunk_jit_profile.truncate(n);
+            self.const_cache.truncate(n);
+            self.mul_mod_fuse.truncate(n);
+            self.jit_tiers.truncate(n);
+            self.jit_entry_flags.truncate(n);
+            self.jit_tier_counters.truncate(n);
+            self.jit_tier_counter_inits.truncate(n);
+            if self.jit_deopt_counts.len() > n {
+                self.jit_deopt_counts.truncate(n);
+            }
+            if self.call_feedback.len() > n {
+                self.call_feedback.truncate(n);
+            }
+            if self.chunk_fast_gen.len() > n {
+                self.chunk_fast_gen.truncate(n);
+            }
+        }
+
+        // Scrub any PropIc referencing a post-watermark prototype object (prevent OOB after truncate).
+        for ch in &mut self.program.chunks {
+            for ic in &mut ch.prop_ics {
+                let bad_mono = ic.proto_obj != INVALID_OBJ && (ic.proto_obj as usize) >= obj_wm;
+                let bad_pic = ic
+                    .entries
+                    .iter()
+                    .any(|e| e.proto_obj != INVALID_OBJ && (e.proto_obj as usize) >= obj_wm);
+                if bad_mono || bad_pic {
+                    ic.state = 0;
+                    ic.pic_len = 0;
+                    ic.proto_obj = INVALID_OBJ;
+                    for e in &mut ic.entries {
+                        e.proto_obj = INVALID_OBJ;
+                    }
+                }
+            }
+        }
+
+        // 2. Restore objects & mutable arena prefixes (NOTE: `self.heap.shapes` is NEVER truncated!).
+        self.jit_free_buf_len = 0;
+        self.heap.objects.truncate(obj_wm);
+        self.heap.objects.copy_from_slice(&ckpt.objects);
+
+        self.heap.overflow_slots.clone_from(&ckpt.overflow_slots);
+        self.heap.sync_all_overflow_headers();
+
+        self.heap.arrays.clone_from(&ckpt.arrays);
+        self.heap.sync_all_array_headers();
+        self.heap
+            .array_sparse_lengths
+            .clone_from(&ckpt.array_sparse_lengths);
+
+        // Strings: zero-alloc fast path when no GC ran during the request; full restore if GC ran.
+        if !gc_ran {
+            self.heap.strings.truncate(str_wm);
+            for &fid in &ckpt.free_strings {
+                if (fid as usize) < str_wm {
+                    self.heap.strings[fid as usize] = crate::heap::JsStr::EMPTY;
+                }
+            }
+            let strings = &self.heap.strings;
+            self.heap.str_intern.retain(|_, &mut id| {
+                (id as usize) < str_wm && (id == 0 || !strings[id as usize].is_empty())
+            });
+            if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                self.heap.str_intern.clone_from(&ckpt.str_intern);
+            }
+        } else {
+            self.heap.strings.clone_from(&ckpt.strings);
+            self.heap.has_str_slices = false;
+            self.heap.str_intern.clone_from(&ckpt.str_intern);
+        }
+        self.heap.str_l1 = ckpt.str_l1;
+
+        self.heap.closures.clone_from(&ckpt.closures);
+        self.heap.sync_all_closure_headers();
+        self.heap.upvalues.clone_from(&ckpt.upvalues);
+        self.heap.native_fns.clone_from(&ckpt.native_fns);
+        self.heap.bound_fns.clone_from(&ckpt.bound_fns);
+        self.heap.maps.clone_from(&ckpt.maps);
+        self.heap.sets.clone_from(&ckpt.sets);
+        self.heap.dates.clone_from(&ckpt.dates);
+        self.heap.regexps.clone_from(&ckpt.regexps);
+        self.heap.regexp_compiled.truncate(ckpt.regexps.len());
+        for &fid in &ckpt.free_regexps {
+            if (fid as usize) < self.heap.regexp_compiled.len() {
+                self.heap.regexp_compiled[fid as usize] = None;
+            }
+        }
+        self.heap.errors.clone_from(&ckpt.errors);
+        self.heap
+            .prepared_error_stacks
+            .clone_from(&ckpt.prepared_error_stacks);
+        self.heap.promises.clone_from(&ckpt.promises);
+        self.heap.iters.clone_from(&ckpt.iters);
+        self.heap.generators.clone_from(&ckpt.generators);
+        self.heap.bigints.clone_from(&ckpt.bigints);
+        self.heap.array_buffers.clone_from(&ckpt.array_buffers);
+        self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
+        self.heap.data_views.clone_from(&ckpt.data_views);
+        self.heap.proxies.clone_from(&ckpt.proxies);
+        self.heap.weak_maps.clone_from(&ckpt.weak_maps);
+        self.heap.weak_sets.clone_from(&ckpt.weak_sets);
+        self.heap.weak_refs.clone_from(&ckpt.weak_refs);
+        self.heap
+            .module_namespaces
+            .clone_from(&ckpt.module_namespaces);
+        self.heap.symbols.clone_from(&ckpt.symbols);
+        self.heap.accessors.clone_from(&ckpt.accessors);
+        self.heap.accessor_atoms_bloom = ckpt.accessor_atoms_bloom;
+        self.heap.accessors_tracked_len = ckpt.accessors_tracked_len;
+        self.heap
+            .finalization_registries
+            .clone_from(&ckpt.finalization_registries);
+        self.heap
+            .finalization_registry_by_oid
+            .clone_from(&ckpt.finalization_registry_by_oid);
+        self.heap
+            .pending_finalizers
+            .clone_from(&ckpt.pending_finalizers);
+        self.heap
+            .disposable_stacks
+            .clone_from(&ckpt.disposable_stacks);
+        self.heap
+            .disposable_stack_by_oid
+            .clone_from(&ckpt.disposable_stack_by_oid);
+
+        self.heap.free_objects.clone_from(&ckpt.free_objects);
+        self.heap.free_arrays.clone_from(&ckpt.free_arrays);
+        self.heap.free_overflow.clone_from(&ckpt.free_overflow);
+        self.heap.free_strings.clone_from(&ckpt.free_strings);
+        self.heap.free_closures.clone_from(&ckpt.free_closures);
+        self.heap.free_upvalues.clone_from(&ckpt.free_upvalues);
+        self.heap.free_maps.clone_from(&ckpt.free_maps);
+        self.heap.free_sets.clone_from(&ckpt.free_sets);
+        self.heap.free_dates.clone_from(&ckpt.free_dates);
+        self.heap.free_regexps.clone_from(&ckpt.free_regexps);
+        self.heap.free_errors.clone_from(&ckpt.free_errors);
+        self.heap.free_promises.clone_from(&ckpt.free_promises);
+        self.heap.free_iters.clone_from(&ckpt.free_iters);
+        self.heap.free_generators.clone_from(&ckpt.free_generators);
+        self.heap.free_bigints.clone_from(&ckpt.free_bigints);
+        self.heap
+            .free_array_buffers
+            .clone_from(&ckpt.free_array_buffers);
+        self.heap
+            .free_typed_arrays
+            .clone_from(&ckpt.free_typed_arrays);
+        self.heap.free_data_views.clone_from(&ckpt.free_data_views);
+        self.heap.free_proxies.clone_from(&ckpt.free_proxies);
+        self.heap.free_weak_maps.clone_from(&ckpt.free_weak_maps);
+        self.heap.free_weak_sets.clone_from(&ckpt.free_weak_sets);
+        self.heap.free_weak_refs.clone_from(&ckpt.free_weak_refs);
+        self.heap
+            .free_module_namespaces
+            .clone_from(&ckpt.free_module_namespaces);
+        self.heap.free_bound_fns.clone_from(&ckpt.free_bound_fns);
+        self.heap.free_native_fns.clone_from(&ckpt.free_native_fns);
+
+        self.heap.has_heap_bigints = ckpt.has_heap_bigints;
+        self.has_sparse_arrays = ckpt.has_sparse_arrays;
+        self.heap.alloc_since_gc = ckpt.alloc_since_gc;
+        self.heap.allocated_bytes = ckpt.allocated_bytes;
+        self.heap.peak_allocated_bytes = ckpt.peak_allocated_bytes;
+        self.heap.oom_triggered = ckpt.oom_triggered;
+        self.heap.bytes_since_gc = ckpt.bytes_since_gc;
+        self.heap.gc_byte_budget = ckpt.gc_byte_budget;
+        self.heap.tracked_collection_bytes = ckpt.tracked_collection_bytes;
+
+        // 3. Monotonic epoch invalidation for string/OID caches without touching JIT machine code!
+        self.heap.total_gc_runs = self.heap.total_gc_runs.wrapping_add(1);
+        self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+        if self.proto_epoch != ckpt.proto_epoch {
+            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            self.regexp_proto_clean_epoch = 0;
+            self.gen_next_clean_epoch = 0;
+            self.clean_proxy_proto_epoch = 0;
+        }
+        self.prop_stub_cache.fill(PropStubEntry::EMPTY);
+        self.prop_stub_epoch = self.proto_epoch;
+        self.reflect_slot_cache
+            .fill((u32::MAX, u32::MAX, u32::MAX, 0));
+        self.proxy_handler_cache = [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4];
+        self.gen_fastmod_cache = [(0, 0); 16];
+        self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
+        self.gen_child_cache_epoch = u64::MAX;
+        self.heap.shape_keys_cache.clear();
+        self.heap.shape_own_keys_cache.clear();
+        self.atom_str_cache.clear();
+        if gc_ran {
+            self.str_atom_cache.clear();
+        } else if self.str_atom_cache.len() > str_wm {
+            self.str_atom_cache.truncate(str_wm);
+        }
+        for c in &mut self.const_cache {
+            c.clear();
+        }
+
+        // 4. Restore globals, module cells/state, web platform side tables, and reset transient stacks.
+        self.global_slots.clone_from(&ckpt.global_slots);
+        self.module_state.cache.clone_from(&ckpt.module_cache);
+        self.module_state
+            .active_stack
+            .clone_from(&ckpt.module_active_stack);
+        self.module_state
+            .meta_cache
+            .clone_from(&ckpt.module_meta_cache);
+        self.module_state
+            .env_roots
+            .clone_from(&ckpt.module_env_roots);
+        self.module_state.records.clone_from(&ckpt.module_records);
+        self.module_state.cells.clone_from(&ckpt.module_cells);
+        self.web_apis_state.clone_from(&ckpt.web_apis_state);
+        self.web_streams_state.clone_from(&ckpt.web_streams_state);
+        self.callsite_proto = ckpt.callsite_proto;
+        self.rng_state = ckpt.rng_state;
+
+        self.microtasks.clear();
+        self.pending_exception_bits = 0;
+        self.unhandled_rejected_pids.clear();
+        self.temp_roots.clear();
+        self.host_roots.clear();
+        self.active_frames.clear();
+        self.active_microtask_promises.clear();
+        self.handlers.clear();
+        self.pending_finally_stack.clear();
+        self.open_upvalues.clear();
+        self.with_stack.clear();
+        self.gen_chain_stack.clear();
+        self.active_direct_gens.clear();
+        self.reg_top = 0;
+        self.call_depth = 0;
+        self.gc_requested = 0;
+        self.gc_bailout_regs.clear();
+        self.current_new_target = Value::UNDEFINED;
+        self.pending_super_new_target = Value::UNDEFINED;
+        self.in_prepare_stack_trace = false;
+        self.last_throw_frames.clear();
+        self.last_throw_truncated = false;
+        self.last_throw_omitted = 0;
+        self.output_lines.clear();
+        self.stderr_lines.clear();
+        self.output_events.clear();
+        self.output_bytes_recorded = 0;
+        self.output_truncated = false;
+        self.unsettled_awaits = 0;
+
+        self.refresh_array_iter_clean_epoch();
+        self.sync_jit_ptrs();
+    }
+
+    // --- C15 Superpower #1: Zero-JSON Direct Value / Shape Embedder APIs ---
+
+    #[inline]
+    pub fn intern_atom(&mut self, s: &str) -> Atom {
+        self.interner.intern(s)
+    }
+
+    #[inline]
+    pub fn resolve_atom(&self, atom: Atom) -> &str {
+        self.interner.resolve(atom)
+    }
+
+    /// Walk or extend the plain-object shape tree for `atoms` with ZERO object allocations.
+    #[inline]
+    pub fn find_or_create_plain_shape(&mut self, atoms: &[Atom]) -> ShapeId {
+        let mut shape = self.heap.plain_root_shape;
+        for &atom in atoms {
+            let (next, _) = self.heap.shapes.transition_add(shape, atom);
+            shape = next;
+        }
+        shape
+    }
+
+    /// Allocate a plain JS object directly at `shape_id` populated from `slots` (zero shape transitions!).
+    #[inline]
+    pub fn alloc_plain_obj_with_shape(&mut self, shape_id: ShapeId, slots: &[Value]) -> Value {
+        let expected = self.heap.shapes.get(shape_id).prop_count();
+        if slots.len() >= expected {
+            Value::from_obj_id(self.heap.alloc_literal_obj(shape_id, &slots[..expected]))
+        } else {
+            let mut padded = Vec::with_capacity(expected);
+            padded.extend_from_slice(slots);
+            padded.resize(expected, Value::UNDEFINED);
+            Value::from_obj_id(self.heap.alloc_literal_obj(shape_id, &padded))
+        }
+    }
+
+    /// Allocate a dense JS `Array` directly from a slice of `Value`s.
+    #[inline]
+    pub fn alloc_array_from_slice_val(&mut self, vals: &[Value]) -> Value {
+        Value::from_obj_id(self.heap.alloc_array_from_slice(vals))
+    }
+
+    /// Allocate a JS `BigInt` directly from a signed 64-bit integer (reusing pinned `0n`/`1n`).
+    #[inline]
+    pub fn alloc_bigint_i64(&mut self, n: i64) -> Value {
+        if n == 0 {
+            return Value::from_bigint_id(self.heap.bigint_zero_id);
+        }
+        if n == 1 {
+            return Value::from_bigint_id(self.heap.bigint_one_id);
+        }
+        Value::from_bigint_id(self.heap.alloc_bigint(crate::bigint::BigIntVal::from_i64(n)))
+    }
+
+    /// Extract an exact `i64` from a JS `BigInt` value (`None` if non-BigInt or out of `i64` range).
+    #[inline]
+    pub fn as_bigint_i64(&self, v: Value) -> Option<i64> {
+        let bid = v.as_bigint_id()?;
+        let bi = self.heap.bigints.get(bid as usize)?;
+        let limbs = bi.limbs.as_slice();
+        if limbs.len() > 2 {
+            return None;
+        }
+        let lo = limbs.first().copied().unwrap_or(0) as u64;
+        let hi = limbs.get(1).copied().unwrap_or(0) as u64;
+        let mag = lo | (hi << 32);
+        if bi.neg {
+            if mag == (i64::MIN as u64) {
+                Some(i64::MIN)
+            } else if mag <= (i64::MAX as u64) {
+                Some(-(mag as i64))
+            } else {
+                None
+            }
+        } else if mag <= (i64::MAX as u64) {
+            Some(mag as i64)
+        } else {
+            None
+        }
+    }
+
+    /// Allocate a JS `ArrayBuffer` directly from raw bytes (zero Base64/JSON encoding).
+    #[inline]
+    pub fn alloc_array_buffer_from_bytes(&mut self, bytes: &[u8]) -> Value {
+        let oid = self.heap.alloc_array_buffer(ArrayBufferData {
+            data: bytes.to_vec(),
+            max_byte_length: None,
+            detached: false,
+            shared: false,
+        });
+        Value::from_obj_id(oid)
+    }
+
+    /// Borrow the raw bytes of a live (non-detached) JS `ArrayBuffer`.
+    #[inline]
+    pub fn as_array_buffer_bytes(&self, v: Value) -> Option<&[u8]> {
+        let oid = v.as_obj_id()?;
+        let obj = self.heap.objects.get(oid as usize)?;
+        if obj.kind != ObjKind::ArrayBuffer {
+            return None;
+        }
+        let buf = self.heap.array_buffers.get(obj.extra as usize)?;
+        if buf.detached {
+            return None;
+        }
+        Some(&buf.data)
+    }
+
+    #[inline]
+    pub fn is_array_buffer(&self, v: Value) -> bool {
+        v.as_obj_id()
+            .and_then(|oid| self.heap.objects.get(oid as usize))
+            .is_some_and(|obj| obj.kind == ObjKind::ArrayBuffer)
+    }
+
+    #[inline]
+    pub fn is_array(&self, v: Value) -> bool {
+        v.as_obj_id()
+            .and_then(|oid| self.heap.objects.get(oid as usize))
+            .is_some_and(|obj| {
+                obj.kind == ObjKind::Array && (obj.flags & builtins::FLAG_IS_ITERATOR) == 0
+            })
+    }
+
+    /// Borrow the dense element slice of a non-sparse JS `Array`.
+    #[inline]
+    pub fn array_slice(&self, v: Value) -> Option<&[Value]> {
+        let oid = v.as_obj_id()?;
+        let obj = self.heap.objects.get(oid as usize)?;
+        if obj.kind != ObjKind::Array || (obj.flags & builtins::FLAG_IS_ITERATOR) != 0 {
+            return None;
+        }
+        if !self.heap.array_sparse_lengths.is_empty()
+            && self.heap.array_sparse_lengths.contains_key(&obj.extra)
+        {
+            return None;
+        }
+        self.heap.arrays.get(obj.extra as usize).map(Vec::as_slice)
+    }
+
+    /// Read enumerable own string-keyed properties of `oid` into `out` (fast-pathing clean
+    /// `ObjKind::Plain` objects directly via `shape_own_keys_cache`, and falling back cleanly
+    /// for objects with accessors, custom property descriptors, or `Proxy` traps).
+    pub fn read_plain_own_props(
+        &mut self,
+        oid: u32,
+        out: &mut Vec<(Atom, Value)>,
+    ) -> Result<(), Value> {
+        out.clear();
+        let obj = self.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Plain
+            && (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+            && self.ensure_shape_own_keys_cache(obj.shape)
+        {
+            let atoms = &self.heap.shape_own_keys_cache[&obj.shape].0;
+            let n = atoms.len();
+            out.reserve(n);
+            let inline_n = n.min(INLINE_SLOTS);
+            for i in 0..inline_n {
+                out.push((atoms[i], obj.inline_slots[i]));
+            }
+            if n > INLINE_SLOTS {
+                let ov = &self.heap.overflow_slots[obj.overflow as usize];
+                for i in INLINE_SLOTS..n {
+                    out.push((atoms[i], ov[i - INLINE_SLOTS]));
+                }
+            }
+            return Ok(());
+        }
+        if obj.kind == ObjKind::Proxy {
+            let own = crate::proxy_reflect::proxy_own_keys(self, oid)?;
+            let enum_atom = self.interner.intern("enumerable");
+            let root_mark = self.temp_roots.len();
+            self.temp_roots.extend_from_slice(&own);
+            for k in own {
+                if k.is_sym() {
+                    continue;
+                }
+                let desc = match crate::proxy_reflect::proxy_get_own_prop_desc(self, oid, k) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.temp_roots.truncate(root_mark);
+                        return Err(e);
+                    }
+                };
+                let enumerable = desc
+                    .as_obj_id()
+                    .and_then(|doid| self.heap.get_prop_chain(doid, enum_atom))
+                    .is_some_and(|(v, _, _)| self.is_truthy(v));
+                if !enumerable {
+                    continue;
+                }
+                let val = match crate::proxy_reflect::proxy_get_normalized(
+                    self,
+                    oid,
+                    k,
+                    Value::from_obj_id(oid),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.temp_roots.truncate(root_mark);
+                        return Err(e);
+                    }
+                };
+                self.temp_roots.push(val);
+                let ks = self.val_to_rust_string(k);
+                let atom = self.interner.intern(&ks);
+                out.push((atom, val));
+            }
+            self.temp_roots.truncate(root_mark);
+            return Ok(());
+        }
+        let keys = builtins::own_property_keys_ordered(self, oid, false);
+        let root_mark = self.temp_roots.len();
+        for atom in keys {
+            if !builtins::is_own_prop_present_and_enumerable(self, oid, atom) {
+                continue;
+            }
+            let val = match builtins::get_prop_atom_checked(self, oid, atom) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.temp_roots.truncate(root_mark);
+                    return Err(e);
+                }
+            };
+            self.temp_roots.push(val);
+            out.push((atom, val));
+        }
+        self.temp_roots.truncate(root_mark);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn truncate_host_roots(&mut self, len: usize) {
+        self.host_roots.truncate(len);
+    }
+
+    #[inline]
+    pub fn host_roots_len(&self) -> usize {
+        self.host_roots.len()
+    }
 }
 
 // Keep `PropIc` imported cleanly

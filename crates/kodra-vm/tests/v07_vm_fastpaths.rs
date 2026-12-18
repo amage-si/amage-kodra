@@ -334,8 +334,9 @@ fn v07_shape_own_keys_cache_values_entries_for_in_and_edge_cases() {
 
     vm.collect_garbage();
     assert!(
-        vm.heap.shape_own_keys_cache.is_empty(),
-        "GC must clear shape_own_keys_cache"
+        vm.heap.shape_own_keys_cache.contains_key(&small_shape)
+            && vm.heap.shape_own_keys_cache.contains_key(&big_shape),
+        "GC must preserve shape_own_keys_cache when under 4096-entry cap"
     );
 
     // Re-running after GC repopulates accurately with valid string IDs

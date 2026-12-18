@@ -2383,7 +2383,10 @@ pub extern "C" fn jit_materialize_array_iter(vm: *mut Vm, arr_bits: u64, idx: u6
     if obj.kind != ObjKind::Array || (obj.flags & crate::builtins::FLAG_IS_ITERATOR) != 0 {
         return Value::EMPTY.bits();
     }
-    let iter_oid = vm_ref.heap.alloc_iter(crate::heap::IterKind::Array(obj.extra));
+    let iter_oid = vm_ref.heap.alloc_iter(crate::heap::IterKind::Array {
+        aid: obj.extra,
+        oid,
+    });
     let iid = unsafe { vm_ref.heap.objects.get_unchecked(iter_oid as usize).extra as usize };
     unsafe {
         vm_ref.heap.iters.get_unchecked_mut(iid).index = idx as usize;

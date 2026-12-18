@@ -29,7 +29,7 @@ use crate::vm::Vm;
 use kodra_ast::atoms;
 
 /// Per-VM state for Web Platform Core APIs (populated lazily to keep cold startup ~2 ms).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct WebApisState {
     pub url_proto: u32,
     pub url_search_params_proto: u32,
@@ -125,7 +125,9 @@ pub(crate) fn replace_global_native_fn(vm: &mut Vm, name: &str, arity: i32, func
 pub(crate) fn finalize_lazy_prototype(vm: &mut Vm, ctor_oid: u32, proto_oid: u32) {
     vm.heap.mark_as_proto(proto_oid);
     if is_valid_oid(ctor_oid) {
-        vm.heap.accessors.remove(&(ctor_oid, atoms::PROTOTYPE));
+        if vm.heap.remove_accessor(ctor_oid, atoms::PROTOTYPE).is_some() {
+            vm.heap.maybe_clear_obj_accessor(ctor_oid);
+        }
         vm.heap
             .set_own_prop(ctor_oid, atoms::PROTOTYPE, Value::from_obj_id(proto_oid));
         set_prop_attrs(vm, ctor_oid, atoms::PROTOTYPE, false, false, false);
