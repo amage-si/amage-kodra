@@ -874,9 +874,10 @@ fn v061_jit_array_push1_fast_and_edge_cases() {
     // Object.prototype numeric setter MUST bail out of BOTH jit_array_push1_fast and JS arr.push!
     vm.eval(
         r#"
-        globalThis.__setter_seen = [];
+        globalThis.__setter_val = 0;
+        globalThis.__setter_count = 0;
         Object.defineProperty(Object.prototype, "0", {
-            set(v) { globalThis.__setter_seen.push(v); },
+            set(v) { globalThis.__setter_val = v; globalThis.__setter_count++; },
             configurable: true,
         });
         globalThis.__fresh = [];
@@ -890,7 +891,7 @@ fn v061_jit_array_push1_fast_and_edge_cases() {
         "Object.prototype numeric setter must force slow path"
     );
     assert_eq!(
-        vm.eval("Array.prototype.push.call(__fresh, 55); __setter_seen.length === 1 && __setter_seen[0] === 55")
+        vm.eval("__fresh.push(55); __setter_count === 1 && __setter_val === 55")
             .unwrap(),
         Value::TRUE
     );
