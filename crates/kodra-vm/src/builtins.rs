@@ -18893,6 +18893,7 @@ fn promise_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
                     }));
                     if let Some(poid) = item.as_obj_id() {
                         let item_pid = vm.heap.objects[poid as usize].extra as usize;
+                        vm.mark_promise_handled_pid(item_pid as u32);
                         let st = vm.heap.promises[item_pid].state;
                         let res = vm.heap.promises[item_pid].result;
                         match st {
@@ -19581,6 +19582,7 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let on_rej_cb = if is_callable(vm, on_rej_arg) { on_rej_arg } else { Value::UNDEFINED };
     if !on_rej_cb.is_undefined() || vm.heap.promises[pid].state == PromiseState::Rejected {
         internal_map_set_u32(vm, STORE_PROM_HANDLED, oid, Value::TRUE);
+        vm.mark_promise_handled_pid(pid as u32);
     }
 
     // Fast path: standard unmodified Promise without subclass species override.

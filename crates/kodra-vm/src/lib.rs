@@ -28,10 +28,10 @@ pub use sandbox::{
 };
 pub use heap::{
     ArrayBufferData, ArrayHeader, DataViewData, ErrorData, GeneratorData, GeneratorState, Heap,
-    JsObject, ModuleNamespaceData, ObjKind, ProxyData, RawStackFrame, TypedArrayData,
-    TypedArrayKind, WeakMapData, WeakRefData, WeakSetData, FLAG_ARGUMENTS, FLAG_FROZEN,
-    FLAG_GC_FREE, FLAG_GC_MARK, FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE,
-    FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN,
+    JsObject, ModuleNamespaceData, NativeFnPtr, ObjKind, PromiseState, ProxyData, RawStackFrame,
+    TypedArrayData, TypedArrayKind, WeakMapData, WeakRefData, WeakSetData, FLAG_ARGUMENTS,
+    FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
+    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, MAX_DENSE_ARRAY_LEN,
 };
 pub use modules::{
     FileSystemModuleLoader, InMemoryModuleLoader, LoadedModule, ModuleLoadError,

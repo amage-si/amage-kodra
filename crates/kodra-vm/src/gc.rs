@@ -957,6 +957,19 @@ impl Vm {
         for &v in &self.temp_roots {
             ms.mark_value(v);
         }
+        // Embedder-owned roots (e.g. host pending promises / module namespaces across async turns)
+        for &v in &self.host_roots {
+            ms.mark_value(v);
+        }
+        if self.async_resume_fn_oid != INVALID_OBJ {
+            ms.mark_obj(self.async_resume_fn_oid);
+        }
+        if self.async_dummy_prom_oid != INVALID_OBJ {
+            ms.mark_obj(self.async_dummy_prom_oid);
+        }
+        for &pid in &self.unhandled_rejected_pids {
+            ms.mark_promise(pid);
+        }
         ms.mark_value(self.current_new_target);
         ms.mark_value(self.pending_super_new_target);
         for &oid in &self.with_stack {

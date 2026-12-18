@@ -287,6 +287,8 @@ enum ExecOutcome {
     /// Pre-boxed `{ value, done }` iterator result forwarded directly by sync `Op::YieldStar`.
     YieldedObj(Value),
     CreatedGen(u32),
+    /// An `async function` suspended at `Op::Await` on a pending `Promise` (`awaited_oid`).
+    SuspendedAwait { gen_oid: u32, awaited_oid: u32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -302,6 +304,13 @@ enum GenStepOut {
     YieldVal(Value),
     YieldObj(Value),
     Done(Value),
+    SuspendedAwait { gen_oid: u32, awaited_oid: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AwaitStep {
+    Ready(Value),
+    Suspend(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -554,6 +563,17 @@ pub struct Vm {
     pub orig_array_is_array_oid: u32,
     pub orig_regexp_test_oid: u32,
     pub orig_fn_has_instance_oid: u32,
+    // Embedding & async suspension state (strictly at end of Vm so fast-header offsets 0..=72 never move!)
+    /// Optional embedder-owned host state (e.g. Convex request host / syscall provider).
+    pub host_data: Option<Box<dyn std::any::Any>>,
+    /// Additional GC-rooted JS values held by an embedder across async turns / GC cycles.
+    pub host_roots: Vec<Value>,
+    /// Rejected promise IDs that had no rejection handler attached when rejected (cleared when handled).
+    pub(crate) unhandled_rejected_pids: Vec<u32>,
+    /// Cached internal native function OID for resuming suspended `async function` frames.
+    pub(crate) async_resume_fn_oid: u32,
+    /// Cached settled dummy Promise OID used as `Microtask::target_promise` for async resumes.
+    pub(crate) async_dummy_prom_oid: u32,
 }
 
 /// Snapshot entry for `kodra profile` hotspot reporting.
@@ -882,6 +902,11 @@ impl Vm {
             orig_array_is_array_oid: INVALID_OBJ,
             orig_regexp_test_oid: INVALID_OBJ,
             orig_fn_has_instance_oid: INVALID_OBJ,
+            host_data: None,
+            host_roots: Vec::new(),
+            unhandled_rejected_pids: Vec::new(),
+            async_resume_fn_oid: INVALID_OBJ,
+            async_dummy_prom_oid: INVALID_OBJ,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -6124,6 +6149,10 @@ impl Vm {
             Ok(ExecOutcome::Returned(v)) => Ok(v),
             Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
             Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => Ok(v),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
             Err(e) => Err(e),
         }
     }
@@ -6479,6 +6508,10 @@ impl Vm {
             Ok(ExecOutcome::Returned(v)) => Ok(v),
             Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
             Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => Ok(v),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
             Err(e) => {
                 if self.program.chunks[chunk_idx].is_async
                     && !self.program.chunks[chunk_idx].is_generator
@@ -8216,6 +8249,9 @@ impl Vm {
                                             self.regs[base + ins.dst as usize] = val;
                                             self.regs[base + ins.b as usize] = Value::FALSE;
                                         }
+                                        GenStepOut::SuspendedAwait { .. } => {
+                                            self.regs[base + ins.dst as usize] = Value::UNDEFINED;
+                                        }
                                     }
                                     continue;
                                 }
@@ -8275,13 +8311,15 @@ impl Vm {
                         if let Some(oid) = val.as_obj_id() {
                             let o = &self.heap.objects[oid as usize];
                             if o.kind == ObjKind::Promise {
-                                let pd = &self.heap.promises[o.extra as usize];
+                                let pid = o.extra;
+                                let pd = &self.heap.promises[pid as usize];
                                 if pd.state == PromiseState::Fulfilled {
                                     self.regs[base + ins.dst as usize] = pd.result;
                                     continue;
                                 }
                                 if pd.state == PromiseState::Rejected {
                                     let err = pd.result;
+                                    self.mark_promise_handled_pid(pid);
                                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                                     try_or_throw!(Err(err));
                                 }
@@ -8292,8 +8330,53 @@ impl Vm {
                         }
                     }
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
-                    let awaited = try_or_throw!(self.await_value(val));
-                    self.regs[base + ins.dst as usize] = awaited;
+                    let can_suspend = !self.fail_on_pending_await
+                        && self.program.chunks[chunk_idx].is_async
+                        && !self.program.chunks[chunk_idx].is_generator
+                        && self.with_stack.is_empty();
+                    if can_suspend {
+                        match try_or_throw!(self.resolve_awaitable_for_async(val)) {
+                            AwaitStep::Ready(awaited) => {
+                                self.regs[base + ins.dst as usize] = awaited;
+                            }
+                            AwaitStep::Suspend(awaited_oid) => {
+                                let g_oid = if let Some(existing) = gen_oid {
+                                    self.save_generator_suspension(
+                                        existing,
+                                        base,
+                                        frame_regs,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                        None,
+                                        None,
+                                        false,
+                                        false,
+                                    );
+                                    existing
+                                } else {
+                                    self.create_async_suspension_gen(
+                                        closure_obj,
+                                        chunk_idx,
+                                        base,
+                                        frame_regs,
+                                        this_val,
+                                        args,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                    )
+                                };
+                                return Ok(ExecOutcome::SuspendedAwait {
+                                    gen_oid: g_oid,
+                                    awaited_oid,
+                                });
+                            }
+                        }
+                    } else {
+                        let awaited = try_or_throw!(self.await_value(val));
+                        self.regs[base + ins.dst as usize] = awaited;
+                    }
                 }
                 Op::Yield => {
                     if ins.flags == 0 {
@@ -9507,7 +9590,10 @@ impl Vm {
             };
             return match state {
                 PromiseState::Fulfilled => Ok(result),
-                PromiseState::Rejected => Err(result),
+                PromiseState::Rejected => {
+                    self.mark_promise_handled_pid(obj.extra);
+                    Err(result)
+                }
                 PromiseState::Pending => {
                     self.unsettled_awaits += 1;
                     if self.fail_on_pending_await {
@@ -12134,6 +12220,13 @@ impl Vm {
         match outcome {
             Ok(ExecOutcome::YieldedVal(val)) => Ok(GenStepOut::YieldVal(val)),
             Ok(ExecOutcome::YieldedObj(iter_res)) => Ok(GenStepOut::YieldObj(iter_res)),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => Ok(GenStepOut::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }),
             Ok(ExecOutcome::Returned(ret_val)) => {
                 if !self.open_upvalues.is_empty() {
                     self.close_upvalues_from(base);
@@ -12179,6 +12272,10 @@ impl Vm {
             GenStepOut::YieldVal(v) => Ok(self.make_iter_result(v, false)),
             GenStepOut::YieldObj(obj_res) => Ok(obj_res),
             GenStepOut::Done(v) => Ok(self.make_iter_result(v, true)),
+            GenStepOut::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            } => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
         }
     }
 
@@ -12465,6 +12562,17 @@ impl Vm {
                 self.reg_top = prev_top;
                 self.call_depth -= 1;
                 Ok(GenStepOut::YieldObj(iter_res))
+            }
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => {
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                Ok(GenStepOut::SuspendedAwait {
+                    gen_oid,
+                    awaited_oid,
+                })
             }
             Ok(ExecOutcome::Returned(ret_val)) => {
                 if !self.open_upvalues.is_empty() {
@@ -13138,6 +13246,7 @@ impl Vm {
                         let val = self.get_prop_atom_val(res_obj, atoms::VALUE)?;
                         Ok((val, false))
                     }
+                    GenStepOut::SuspendedAwait { .. } => Ok((Value::UNDEFINED, true)),
                 };
             }
         }
@@ -13598,11 +13707,12 @@ impl Vm {
     }
 
     pub fn alloc_rejected_promise(&mut self, reason: Value) -> Value {
-        let (oid, _) = self.heap.alloc_promise_data(PromiseData {
+        let (oid, pid) = self.heap.alloc_promise_data(PromiseData {
             state: PromiseState::Rejected,
             result: reason,
             reactions: Vec::new(),
         });
+        self.unhandled_rejected_pids.push(pid);
         Value::from_obj_id(oid)
     }
 
@@ -13614,6 +13724,9 @@ impl Vm {
         pd.state = state;
         pd.result = result;
         let reactions = std::mem::take(&mut pd.reactions);
+        if state == PromiseState::Rejected && reactions.is_empty() {
+            self.unhandled_rejected_pids.push(pid);
+        }
         for r in reactions {
             let cb = match state {
                 PromiseState::Fulfilled => r.on_fulfilled,
@@ -13630,6 +13743,430 @@ impl Vm {
                 self.settle_promise(r.target_promise, state, result);
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn mark_promise_handled_pid(&mut self, pid: u32) {
+        if !self.unhandled_rejected_pids.is_empty() {
+            self.unhandled_rejected_pids.retain(|&p| p != pid);
+        }
+    }
+
+    fn resolve_awaitable_for_async(&mut self, val: Value) -> Result<AwaitStep, Value> {
+        if self.is_sandbox_terminated() {
+            return Err(self.termination_error_value());
+        }
+        let Some(oid) = val.as_obj_id() else {
+            if !self.microtasks.is_empty() {
+                self.drain_microtasks();
+                if self.is_sandbox_terminated() {
+                    return Err(self.termination_error_value());
+                }
+            }
+            return Ok(AwaitStep::Ready(val));
+        };
+        let obj = self.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Promise {
+            let pid = obj.extra;
+            let (state, result) = {
+                let pd = &self.heap.promises[pid as usize];
+                (pd.state, pd.result)
+            };
+            return match state {
+                PromiseState::Pending => Ok(AwaitStep::Suspend(oid)),
+                PromiseState::Fulfilled => {
+                    if !self.microtasks.is_empty() {
+                        self.drain_microtasks();
+                        if self.is_sandbox_terminated() {
+                            return Err(self.termination_error_value());
+                        }
+                    }
+                    Ok(AwaitStep::Ready(result))
+                }
+                PromiseState::Rejected => {
+                    self.mark_promise_handled_pid(pid);
+                    if !self.microtasks.is_empty() {
+                        self.drain_microtasks();
+                        if self.is_sandbox_terminated() {
+                            return Err(self.termination_error_value());
+                        }
+                    }
+                    Err(result)
+                }
+            };
+        }
+        // Custom thenable (`val.then`)
+        let then_val = self.get_prop_atom_val(val, atoms::THEN)?;
+        let is_callable = then_val.as_obj_id().is_some_and(|toid| {
+            matches!(
+                self.heap.objects[toid as usize].kind,
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+            )
+        });
+        if !is_callable {
+            return Ok(AwaitStep::Ready(val));
+        }
+        let (p_oid, pid) = self.alloc_pending_promise();
+        let res_nf = self
+            .heap
+            .alloc_native_fn(atoms::RESOLVE, internal_promise_resolve);
+        let rej_nf = self
+            .heap
+            .alloc_native_fn(atoms::REJECT, internal_promise_reject);
+        let res_bf = self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: res_nf,
+            bound_this: Value::from_int(pid as i32),
+            bound_args: Vec::new(),
+        });
+        let rej_bf = self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: rej_nf,
+            bound_this: Value::from_int(pid as i32),
+            bound_args: Vec::new(),
+        });
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(Value::from_obj_id(p_oid));
+        self.temp_roots.push(Value::from_obj_id(res_bf));
+        self.temp_roots.push(Value::from_obj_id(rej_bf));
+        let call_res = self.call_value(
+            then_val,
+            val,
+            &[Value::from_obj_id(res_bf), Value::from_obj_id(rej_bf)],
+        );
+        self.temp_roots.truncate(root_mark);
+        if let Err(e) = call_res {
+            if self.heap.promises[pid as usize].state == PromiseState::Pending {
+                return Err(e);
+            }
+        }
+        let (p_state, p_result) = {
+            let pd = &self.heap.promises[pid as usize];
+            (pd.state, pd.result)
+        };
+        match p_state {
+            PromiseState::Pending => Ok(AwaitStep::Suspend(p_oid)),
+            PromiseState::Fulfilled => {
+                if p_result.bits() != val.bits() && p_result.is_obj() {
+                    let r_oid = p_result.as_obj_id().unwrap();
+                    if self.heap.objects[r_oid as usize].kind == ObjKind::Promise {
+                        return self.resolve_awaitable_for_async(p_result);
+                    }
+                }
+                Ok(AwaitStep::Ready(p_result))
+            }
+            PromiseState::Rejected => {
+                self.mark_promise_handled_pid(pid);
+                Err(p_result)
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn create_async_suspension_gen(
+        &mut self,
+        closure_obj: u32,
+        chunk_idx: usize,
+        base: usize,
+        frame_regs: usize,
+        this_val: Value,
+        args: &[Value],
+        next_pc: usize,
+        yield_dst: u16,
+        cached_arguments: Option<u32>,
+    ) -> u32 {
+        let saved_regs = self.regs[base..base + frame_regs].to_vec();
+        let saved_handlers = self.snapshot_frame_handlers(self.call_depth);
+        let mut saved_upvalues = Vec::new();
+        self.snapshot_open_upvalues(base, &mut saved_upvalues);
+        let saved_args = if self.program.chunks[chunk_idx].uses_arguments {
+            args.to_vec()
+        } else {
+            Vec::new()
+        };
+        let p_err = self.pending_finally_err.take();
+        let p_ret = self.pending_finally_ret.take();
+        let gen_data = GeneratorData {
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            this_val,
+            pc: next_pc,
+            yield_dst,
+            saved_regs,
+            saved_handlers,
+            saved_upvalues,
+            args_obj: cached_arguments,
+            saved_args,
+            yield_star_iter: None,
+            yield_star_next: None,
+            yield_star_async: false,
+            yield_star_sync_wrap: false,
+            pending_finally_err: p_err,
+            pending_finally_ret: p_ret,
+            is_async: true,
+            state: GeneratorState::SuspendedYield,
+            is_simple: false,
+            cached_clean_shape: u32::MAX,
+            cached_clean_epoch: 0,
+        };
+        let proto = self.heap.async_generator_proto;
+        self.heap.alloc_generator(proto, gen_data)
+    }
+
+    fn finish_suspended_async(&mut self, gen_oid: u32, awaited_oid: u32) -> Value {
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(Value::from_obj_id(gen_oid));
+        self.temp_roots.push(Value::from_obj_id(awaited_oid));
+        let (out_prom_oid, _) = self.alloc_pending_promise();
+        self.temp_roots.push(Value::from_obj_id(out_prom_oid));
+        self.attach_async_resume_reaction(awaited_oid, gen_oid, out_prom_oid);
+        self.temp_roots.truncate(root_mark);
+        Value::from_obj_id(out_prom_oid)
+    }
+
+    fn ensure_async_resume_helpers(&mut self) -> (u32, u32) {
+        if self.async_resume_fn_oid == INVALID_OBJ {
+            let name = self.interner.intern("\x01async_resume");
+            self.async_resume_fn_oid = self.heap.alloc_native_fn(name, internal_async_resume);
+        }
+        if self.async_dummy_prom_oid == INVALID_OBJ {
+            let (oid, _) = self.heap.alloc_promise_data(PromiseData {
+                state: PromiseState::Fulfilled,
+                result: Value::UNDEFINED,
+                reactions: Vec::new(),
+            });
+            self.async_dummy_prom_oid = oid;
+        }
+        let dummy_pid = self.heap.objects[self.async_dummy_prom_oid as usize].extra;
+        (self.async_resume_fn_oid, dummy_pid)
+    }
+
+    fn attach_async_resume_reaction(&mut self, awaited_oid: u32, gen_oid: u32, out_prom_oid: u32) {
+        let (resume_fn_oid, dummy_pid) = self.ensure_async_resume_helpers();
+        let awaited_pid = self.heap.objects[awaited_oid as usize].extra;
+        self.mark_promise_handled_pid(awaited_pid);
+        let ful_cb = Value::from_obj_id(self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: resume_fn_oid,
+            bound_this: Value::from_obj_id(gen_oid),
+            bound_args: vec![Value::from_obj_id(out_prom_oid), Value::FALSE],
+        }));
+        let rej_cb = Value::from_obj_id(self.heap.alloc_bound_fn(crate::heap::BoundFnData {
+            target: resume_fn_oid,
+            bound_this: Value::from_obj_id(gen_oid),
+            bound_args: vec![Value::from_obj_id(out_prom_oid), Value::TRUE],
+        }));
+        let (state, result) = {
+            let pd = &self.heap.promises[awaited_pid as usize];
+            (pd.state, pd.result)
+        };
+        match state {
+            PromiseState::Pending => {
+                self.heap.promises[awaited_pid as usize].reactions.push(
+                    crate::heap::PromiseReaction {
+                        on_fulfilled: Some(ful_cb),
+                        on_rejected: Some(rej_cb),
+                        target_promise: dummy_pid,
+                    },
+                );
+            }
+            PromiseState::Fulfilled => {
+                self.enqueue_microtask(ful_cb, result, dummy_pid);
+            }
+            PromiseState::Rejected => {
+                self.enqueue_microtask(rej_cb, result, dummy_pid);
+            }
+        }
+    }
+
+    fn adopt_value_into_promise(&mut self, target_pid: u32, val: Value) {
+        if let Some(oid) = val.as_obj_id() {
+            let obj = self.heap.objects[oid as usize];
+            if obj.kind == ObjKind::Promise {
+                let inner_pid = obj.extra;
+                if inner_pid == target_pid {
+                    let err = self.throw_type_error("Chaining cycle detected for promise");
+                    self.settle_promise(target_pid, PromiseState::Rejected, err);
+                    return;
+                }
+                self.mark_promise_handled_pid(inner_pid);
+                let (state, res) = {
+                    let pd = &self.heap.promises[inner_pid as usize];
+                    (pd.state, pd.result)
+                };
+                match state {
+                    PromiseState::Fulfilled => {
+                        self.settle_promise(target_pid, PromiseState::Fulfilled, res);
+                    }
+                    PromiseState::Rejected => {
+                        self.settle_promise(target_pid, PromiseState::Rejected, res);
+                    }
+                    PromiseState::Pending => {
+                        self.heap.promises[inner_pid as usize].reactions.push(
+                            crate::heap::PromiseReaction {
+                                on_fulfilled: None,
+                                on_rejected: None,
+                                target_promise: target_pid,
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        self.settle_promise(target_pid, PromiseState::Fulfilled, val);
+    }
+
+    // ---------- Embedder Host API ----------
+
+    /// Attach arbitrary embedder-owned host state (e.g. Convex syscall/op host).
+    #[inline]
+    pub fn set_host_data(&mut self, data: Box<dyn std::any::Any>) {
+        self.host_data = Some(data);
+    }
+
+    /// Detach and return embedder-owned host state.
+    #[inline]
+    pub fn take_host_data(&mut self) -> Option<Box<dyn std::any::Any>> {
+        self.host_data.take()
+    }
+
+    /// Downcast mutable access to embedder-owned host state.
+    #[inline]
+    pub fn host_data_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.host_data.as_mut()?.downcast_mut::<T>()
+    }
+
+    /// Push a JS value onto the embedder GC root stack (preserved across microtasks & GC cycles).
+    #[inline]
+    pub fn push_host_root(&mut self, v: Value) -> usize {
+        let idx = self.host_roots.len();
+        self.host_roots.push(v);
+        idx
+    }
+
+    /// Clear all embedder GC roots.
+    #[inline]
+    pub fn clear_host_roots(&mut self) {
+        self.host_roots.clear();
+    }
+
+    /// Current monotonic prototype mutation epoch (changed whenever any prototype object mutates).
+    #[inline]
+    pub fn proto_epoch(&self) -> u64 {
+        self.proto_epoch
+    }
+
+    /// Allocate a JS string value from a Rust `&str`.
+    #[inline]
+    pub fn alloc_string_val(&mut self, s: &str) -> Value {
+        Value::from_str_id(self.heap.alloc_str(s))
+    }
+
+    /// Allocate a native JS Error object with the given error class name (e.g. `"Error"`, `"TypeError"`) and message.
+    #[inline]
+    pub fn alloc_error_with_name(&mut self, name: &str, message: &str) -> Value {
+        self.alloc_rich_error(name, message.to_owned(), None, None, None, None)
+    }
+
+    /// Returns `true` if `v` is an `ObjKind::Error` instance.
+    #[inline]
+    pub fn is_error_value(&self, v: Value) -> bool {
+        v.as_obj_id()
+            .is_some_and(|oid| self.heap.objects[oid as usize].kind == ObjKind::Error)
+    }
+
+    /// Read a string-keyed property from any JS value, including `ModuleNamespace`, `Proxy`, and accessors.
+    pub fn get_prop_str(&mut self, obj_val: Value, key: &str) -> Result<Value, Value> {
+        let atom = self.interner.intern(key);
+        if let Some(oid) = obj_val.as_obj_id() {
+            let kind = self.heap.objects[oid as usize].kind;
+            if kind == ObjKind::ModuleNamespace {
+                return crate::modules::module_ns_get(self, oid, atom);
+            }
+            if kind == ObjKind::Proxy {
+                let key_val = self.atom_to_str_val(atom);
+                return crate::proxy_reflect::proxy_get_normalized(self, oid, key_val, obj_val);
+            }
+        }
+        self.get_prop_atom_val(obj_val, atom)
+    }
+
+    /// Set an own data property on an object by Rust `&str` key.
+    #[inline]
+    pub fn set_own_prop_str(&mut self, oid: u32, key: &str, val: Value) {
+        let atom = self.interner.intern(key);
+        self.heap.set_own_prop(oid, atom, val);
+    }
+
+    /// Allocate a `NativeFn` and install it as an own property on `obj_oid`.
+    pub fn define_native_method(
+        &mut self,
+        obj_oid: u32,
+        name: &str,
+        arity: i32,
+        func: NativeFnPtr,
+    ) -> u32 {
+        let atom = self.interner.intern(name);
+        let fn_oid = self.heap.alloc_native_fn(atom, func);
+        let name_val = Value::from_str_id(self.heap.alloc_str(name));
+        self.heap.set_own_prop(fn_oid, atoms::NAME, name_val);
+        self.heap
+            .set_own_prop(fn_oid, atoms::LENGTH, Value::from_int(arity));
+        self.heap
+            .set_own_prop(obj_oid, atom, Value::from_obj_id(fn_oid));
+        fn_oid
+    }
+
+    /// Inspect a Promise object's `(PromiseState, result)` if `oid` is an `ObjKind::Promise`.
+    #[inline]
+    pub fn promise_state(&self, oid: u32) -> Option<(PromiseState, Value)> {
+        let obj = self.heap.objects.get(oid as usize)?;
+        if obj.kind != ObjKind::Promise || obj.extra == NO_EXTRA {
+            return None;
+        }
+        let pd = self.heap.promises.get(obj.extra as usize)?;
+        Some((pd.state, pd.result))
+    }
+
+    /// Settle a pending Promise object by its object ID (`oid`). Returns `true` if `oid` was a Promise.
+    #[inline]
+    pub fn settle_promise_obj(&mut self, oid: u32, state: PromiseState, result: Value) -> bool {
+        let Some(obj) = self.heap.objects.get(oid as usize).copied() else {
+            return false;
+        };
+        if obj.kind != ObjKind::Promise || obj.extra == NO_EXTRA {
+            return false;
+        }
+        self.settle_promise(obj.extra, state, result);
+        true
+    }
+
+    /// Parse a JSON string directly into a JS `Value` on this VM's heap.
+    #[inline]
+    pub fn parse_json_str(&mut self, src: &str) -> Result<Value, String> {
+        crate::json::json_parse(src, &mut self.heap, &mut self.interner)
+    }
+
+    /// Serialize a JS `Value` to JSON text using the VM's native JSON serializer.
+    #[inline]
+    pub fn stringify_json_val(&self, val: Value) -> Result<Option<String>, String> {
+        crate::json::json_stringify(val, &self.heap, &self.interner)
+    }
+
+    /// Return all currently unhandled rejected promises as `(promise_id, reason)` in rejection order.
+    pub fn unhandled_rejection_reasons(&self) -> Vec<(u32, Value)> {
+        self.unhandled_rejected_pids
+            .iter()
+            .filter_map(|&pid| {
+                let pd = self.heap.promises.get(pid as usize)?;
+                (pd.state == PromiseState::Rejected).then_some((pid, pd.result))
+            })
+            .collect()
+    }
+
+    /// Clear tracked unhandled rejected promise IDs (e.g. between requests on a warm VM).
+    #[inline]
+    pub fn clear_unhandled_rejections(&mut self) {
+        self.unhandled_rejected_pids.clear();
     }
 
     pub fn enqueue_microtask(&mut self, callback: Value, arg: Value, target_promise: u32) {
@@ -14901,6 +15438,9 @@ fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
                         GenStepOut::YieldVal(v) => vm.make_iter_result(v, false),
                         GenStepOut::YieldObj(obj_res) => obj_res,
                         GenStepOut::Done(v) => vm.make_iter_result(v, true),
+                        GenStepOut::SuspendedAwait { .. } => {
+                            vm.make_iter_result(Value::UNDEFINED, true)
+                        }
                     })
                 } else {
                     vm.resume_generator(this, GenResume::Next(arg), false)
@@ -14964,6 +15504,53 @@ fn internal_promise_reject(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     if let Some(pid) = this.as_int() {
         let r = args.first().copied().unwrap_or(Value::UNDEFINED);
         vm.settle_promise(pid as u32, PromiseState::Rejected, r);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn internal_async_resume(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(gen_oid) = this.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(out_prom_oid) = args.first().copied().and_then(Value::as_obj_id) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let is_throw = args.get(1).copied().unwrap_or(Value::FALSE) == Value::TRUE;
+    let resume_val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let out_pid = vm.heap.objects[out_prom_oid as usize].extra;
+    let gid = vm.heap.objects[gen_oid as usize].extra as usize;
+    let resume = if is_throw {
+        GenResume::Throw(resume_val)
+    } else {
+        GenResume::Next(resume_val)
+    };
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let step = vm.resume_generator_core(gen_oid, gid, resume, false);
+    if dec {
+        vm.native_depth += 1;
+    }
+    if vm.is_sandbox_terminated() {
+        return Ok(Value::UNDEFINED);
+    }
+    match step {
+        Ok(GenStepOut::Done(ret_val)) => {
+            vm.adopt_value_into_promise(out_pid, ret_val);
+        }
+        Ok(GenStepOut::SuspendedAwait {
+            gen_oid: next_gen_oid,
+            awaited_oid,
+        }) => {
+            vm.attach_async_resume_reaction(awaited_oid, next_gen_oid, out_prom_oid);
+        }
+        Ok(GenStepOut::YieldVal(v)) | Ok(GenStepOut::YieldObj(v)) => {
+            vm.adopt_value_into_promise(out_pid, v);
+        }
+        Err(err_val) => {
+            vm.settle_promise(out_pid, PromiseState::Rejected, err_val);
+        }
     }
     Ok(Value::UNDEFINED)
 }
