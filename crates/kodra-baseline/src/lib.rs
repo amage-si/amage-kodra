@@ -21,14 +21,16 @@ use kodra_vm::{JitCompileOutcome, Vm};
 
 /// Tier-1 direct native baseline JIT compiler.
 ///
-/// Field drop order is significant: `exec_mem` is declared BEFORE `prop_ics` and `set_ics`
+/// Field drop order is significant: `exec_mem` is declared BEFORE runtime IC cells
 /// so executable slabs are unmapped before the pinned runtime IC cells are freed.
 #[cfg(all(target_arch = "x86_64", unix))]
 #[derive(Default)]
 pub struct BaselineJit {
     exec_mem: exec_mem::ExecMem,
     prop_ics: Vec<Box<helpers::PropIcCell>>,
-    set_ics: Vec<Box<[u32; 4]>>,
+    set_ics: Vec<Box<helpers::SetPropIcCell>>,
+    str_const_cells: Vec<Box<helpers::StrConstCell>>,
+    str_elem_ics: Vec<Box<helpers::StrElemIcCell>>,
 }
 
 #[cfg(not(all(target_arch = "x86_64", unix)))]
@@ -54,6 +56,8 @@ impl BaselineJit {
                 &mut self.exec_mem,
                 &mut self.prop_ics,
                 &mut self.set_ics,
+                &mut self.str_const_cells,
+                &mut self.str_elem_ics,
                 vm,
                 chunk_idx,
             )

@@ -62,6 +62,148 @@ impl PropIcCell {
         epoch0: 0,
         epoch1: 0,
     };
+
+    #[inline(always)]
+    fn insert_mru(&mut self, shape: u32, off: u32, proto_oid: u32, epoch: u64) {
+        if self.shape0 == shape {
+            self.off0 = off;
+            self.proto_oid0 = proto_oid;
+            self.epoch0 = epoch;
+        } else if self.shape1 == shape {
+            self.shape1 = self.shape0;
+            self.off1 = self.off0;
+            self.proto_oid1 = self.proto_oid0;
+            self.epoch1 = self.epoch0;
+            self.shape0 = shape;
+            self.off0 = off;
+            self.proto_oid0 = proto_oid;
+            self.epoch0 = epoch;
+        } else {
+            self.shape1 = self.shape0;
+            self.off1 = self.off0;
+            self.proto_oid1 = self.proto_oid0;
+            self.epoch1 = self.epoch0;
+            self.shape0 = shape;
+            self.off0 = off;
+            self.proto_oid0 = proto_oid;
+            self.epoch0 = epoch;
+        }
+    }
+}
+
+/// 2-way runtime inline cache cell for `Op::SetProp` (supports in-place inline/overflow overwrite
+/// AND inline shape transitions `shape -> new_shape` guarded by `vm.proto_epoch`).
+///
+/// Encoding of `off0` / `off1`:
+/// - `bit 31 == 0 && bit 30 == 0`: inline own overwrite byte offset (`16..=56`).
+/// - `bit 31 == 1`: overflow own overwrite byte offset = `off & 0x7FFF_FFFF`.
+/// - `bit 30 == 1`: inline own shape transition (`byte_off = off & 0x3FFF_FFFF`,
+///   `obj.shape = new_shape`, guarded by `vm.proto_epoch == epoch`).
+#[repr(C)]
+pub struct SetPropIcCell {
+    pub shape0: u32,
+    pub new_shape0: u32,
+    pub off0: u32,
+    pub shape1: u32,
+    pub new_shape1: u32,
+    pub off1: u32,
+    pub epoch0: u64,
+    pub epoch1: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<SetPropIcCell>() == 40);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, shape0) == 0);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, new_shape0) == 4);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, off0) == 8);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, shape1) == 12);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, new_shape1) == 16);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, off1) == 20);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, epoch0) == 24);
+const _: () = assert!(std::mem::offset_of!(SetPropIcCell, epoch1) == 32);
+
+impl SetPropIcCell {
+    pub const EMPTY: Self = Self {
+        shape0: u32::MAX,
+        new_shape0: u32::MAX,
+        off0: 0,
+        shape1: u32::MAX,
+        new_shape1: u32::MAX,
+        off1: 0,
+        epoch0: 0,
+        epoch1: 0,
+    };
+
+    #[inline(always)]
+    fn insert_mru(&mut self, shape: u32, new_shape: u32, off: u32, epoch: u64) {
+        if self.shape0 == shape {
+            self.new_shape0 = new_shape;
+            self.off0 = off;
+            self.epoch0 = epoch;
+        } else {
+            self.shape1 = self.shape0;
+            self.new_shape1 = self.new_shape0;
+            self.off1 = self.off0;
+            self.epoch1 = self.epoch0;
+            self.shape0 = shape;
+            self.new_shape0 = new_shape;
+            self.off0 = off;
+            self.epoch0 = epoch;
+        }
+    }
+}
+
+/// GC-sound per-site string constant cache cell (`vm.heap.total_gc_runs == gc_gen`).
+#[repr(C)]
+pub struct StrConstCell {
+    pub val_bits: u64,
+    pub gc_gen: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<StrConstCell>() == 16);
+const _: () = assert!(std::mem::offset_of!(StrConstCell, val_bits) == 0);
+const _: () = assert!(std::mem::offset_of!(StrConstCell, gc_gen) == 8);
+
+impl StrConstCell {
+    pub const EMPTY: Self = Self {
+        val_bits: 0,
+        gc_gen: u64::MAX,
+    };
+}
+
+/// Entry in a 3-way GC-sound plain-object string-key `GetElem` inline cache.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StrElemIcEntry {
+    pub shape_id: u32,
+    pub str_id: u32,
+    pub byte_off: u32,
+    pub _pad: u32,
+}
+
+/// 3-way GC-sound runtime `(shape_id, str_id, gc_gen) -> inline_byte_off` IC cell for `GetElem`.
+#[repr(C)]
+pub struct StrElemIcCell {
+    pub gc_gen: u64,
+    pub entries: [StrElemIcEntry; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<StrElemIcEntry>() == 16);
+const _: () = assert!(std::mem::size_of::<StrElemIcCell>() == 56);
+const _: () = assert!(std::mem::offset_of!(StrElemIcCell, gc_gen) == 0);
+const _: () = assert!(std::mem::offset_of!(StrElemIcCell, entries) == 8);
+
+impl StrElemIcCell {
+    pub const EMPTY_ENTRY: StrElemIcEntry = StrElemIcEntry {
+        shape_id: u32::MAX,
+        str_id: u32::MAX,
+        byte_off: 0,
+        _pad: 0,
+    };
+
+    pub const EMPTY: Self = Self {
+        gc_gen: u64::MAX,
+        entries: [Self::EMPTY_ENTRY; 3],
+    };
 }
 
 #[inline(always)]
@@ -70,7 +212,54 @@ fn fail(vm: &mut Vm, err: Value) -> u64 {
     JIT_EXCEPTION_BITS
 }
 
-/// Slow-path `GetProp` that populates a 2-way `PropIcCell` (inline own, overflow own, or prototype).
+#[inline]
+fn resolve_proto_slot_clean(vm_ref: &Vm, shape_id: u32, atom: Atom) -> Option<(u32, u16)> {
+    let mut cur = vm_ref.heap.shapes.get(shape_id).proto;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let pobj = vm_ref.heap.objects.get(cur as usize)?;
+        if (pobj.flags & FLAG_IS_PROTO) == 0 {
+            return None;
+        }
+        if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(cur, atom)) {
+            return None;
+        }
+        if let Some(slot) = vm_ref.heap.shapes.get(pobj.shape).lookup(atom) {
+            if pobj.kind == ObjKind::Plain && (pobj.flags & FLAG_HAS_OWN_META) == 0 {
+                return Some((cur, slot));
+            }
+            return None;
+        }
+        cur = vm_ref.heap.shapes.get(pobj.shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+#[inline]
+fn proto_chain_clean_for_transition(vm_ref: &Vm, shape_id: u32, atom: Atom) -> bool {
+    let mut cur = vm_ref.heap.shapes.get(shape_id).proto;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let Some(pobj) = vm_ref.heap.objects.get(cur as usize) else {
+            return false;
+        };
+        if (pobj.flags & FLAG_IS_PROTO) == 0 {
+            return false;
+        }
+        if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(cur, atom)) {
+            return false;
+        }
+        if vm_ref.heap.shapes.get(pobj.shape).lookup(atom).is_some() {
+            return false;
+        }
+        cur = vm_ref.heap.shapes.get(pobj.shape).proto;
+        depth += 1;
+    }
+    depth < 64
+}
+
+/// Slow-path `GetProp` that populates a 2-way MRU `PropIcCell` (inline own, overflow own, or prototype).
 pub extern "C" fn baseline_get_prop_fill_ic(
     vm: *mut Vm,
     obj: u64,
@@ -87,8 +276,7 @@ pub extern "C" fn baseline_get_prop_fill_ic(
         let hdr = vm_ref.heap.objects[oid as usize];
         if hdr.kind == ObjKind::Plain && (hdr.flags & FLAG_HAS_OWN_META) == 0 {
             let chunk_idx = (site >> 32) as usize;
-            let ic = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize];
-            let atom = ic.atom;
+            let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
             if !vm_ref.heap.accessors.is_empty()
                 && vm_ref.heap.accessors.contains_key(&(oid, atom))
             {
@@ -101,54 +289,76 @@ pub extern "C" fn baseline_get_prop_fill_ic(
                 } else {
                     0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
                 };
-                if cell.shape0 == hdr.shape || cell.shape0 == u32::MAX {
-                    cell.shape0 = hdr.shape;
-                    cell.off0 = enc;
-                    cell.proto_oid0 = u32::MAX;
-                    cell.epoch0 = 0;
-                } else if cell.shape1 == hdr.shape || cell.shape1 == u32::MAX {
-                    cell.shape1 = hdr.shape;
-                    cell.off1 = enc;
-                    cell.proto_oid1 = u32::MAX;
-                    cell.epoch1 = 0;
-                }
+                cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
+            } else if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom)
+            {
+                let enc = 0x4000_0000 | (slot as u32);
+                cell.insert_mru(hdr.shape, enc, proto_oid, vm_ref.proto_epoch);
+            }
+        }
+    }
+    res
+}
+
+/// Slow-path `SetProp` that populates a 2-way MRU `SetPropIcCell` for BOTH in-place writable own
+/// properties (inline & overflow) AND inline shape transitions (`old_shape -> new_shape`).
+pub extern "C" fn baseline_set_prop_fill_ic(
+    vm: *mut Vm,
+    obj: u64,
+    val: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut SetPropIcCell,
+) -> u64 {
+    let pre_info = {
+        let vm_ref = unsafe { &*vm };
+        Value::from_bits(obj).as_obj_id().and_then(|oid| {
+            let hdr = vm_ref.heap.objects.get(oid as usize)?;
+            (hdr.kind == ObjKind::Plain && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0)
+                .then_some((oid, hdr.shape))
+        })
+    };
+    let res = jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site);
+    if res == JIT_EXCEPTION_BITS {
+        return res;
+    }
+    let Some((oid, old_shape)) = pre_info else {
+        return res;
+    };
+    let vm_ref = unsafe { &*vm };
+    let hdr = vm_ref.heap.objects[oid as usize];
+    if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
+        return res;
+    }
+    let chunk_idx = (site >> 32) as usize;
+    let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+    if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
+        return res;
+    }
+    let cell = unsafe { &mut *cell_ptr };
+    if hdr.shape == old_shape {
+        if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
+            let enc = if (slot as usize) < INLINE_SLOTS {
+                16u32 + (slot as u32) * 8
             } else {
-                // Check if `get_prop_ic` resolved a clean prototype property for this shape.
-                let proto_hit = if ic.state == 3 && ic.shape_id == hdr.shape {
-                    Some((ic.proto_obj, ic.slot))
-                } else if ic.state == 4 {
-                    let n = (ic.pic_len as usize).min(kodra_bytecode::PIC_MAX);
-                    ic.entries[..n]
-                        .iter()
-                        .find(|e| e.kind == 3 && e.shape_id == hdr.shape)
-                        .map(|e| (e.proto_obj, e.slot))
-                } else {
-                    None
-                };
-                if let Some((proto_oid, slot)) = proto_hit {
-                    if let Some(pobj) = vm_ref.heap.objects.get(proto_oid as usize) {
-                        if pobj.kind == ObjKind::Plain
-                            && (pobj.flags & FLAG_IS_PROTO) != 0
-                            && (pobj.flags & FLAG_HAS_OWN_META) == 0
-                            && (vm_ref.heap.accessors.is_empty()
-                                || !vm_ref.heap.accessors.contains_key(&(proto_oid, atom)))
-                            && vm_ref.heap.shapes.get(pobj.shape).lookup(atom) == Some(slot)
-                        {
-                            let enc = 0x4000_0000 | (slot as u32);
-                            let epoch = vm_ref.proto_epoch;
-                            if cell.shape0 == hdr.shape || cell.shape0 == u32::MAX {
-                                cell.shape0 = hdr.shape;
-                                cell.off0 = enc;
-                                cell.proto_oid0 = proto_oid;
-                                cell.epoch0 = epoch;
-                            } else if cell.shape1 == hdr.shape || cell.shape1 == u32::MAX {
-                                cell.shape1 = hdr.shape;
-                                cell.off1 = enc;
-                                cell.proto_oid1 = proto_oid;
-                                cell.epoch1 = epoch;
-                            }
-                        }
-                    }
+                0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+            };
+            cell.insert_mru(old_shape, old_shape, enc, 0);
+        }
+    } else {
+        let old_sh = vm_ref.heap.shapes.get(old_shape);
+        let new_sh = vm_ref.heap.shapes.get(hdr.shape);
+        if old_sh.proto == new_sh.proto
+            && old_sh.lookup(atom).is_none()
+            && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
+        {
+            if let Some(slot) = new_sh.lookup(atom) {
+                if (slot as usize) < INLINE_SLOTS
+                    && (slot as usize) == old_sh.prop_order.len()
+                    && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
+                {
+                    let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
+                    cell.insert_mru(old_shape, hdr.shape, enc, vm_ref.proto_epoch);
                 }
             }
         }
@@ -156,49 +366,68 @@ pub extern "C" fn baseline_get_prop_fill_ic(
     res
 }
 
-/// Slow-path `SetProp` that populates a 2-way `[shape0, off0, shape1, off1]` IC cell
-/// for in-place writable own data properties (both inline & overflow).
-pub extern "C" fn baseline_set_prop_fill_ic(
+/// GC-sound string constant loader backed by `vm.const_cache` (does not touch `objects_ptr`).
+pub extern "C" fn baseline_load_str_const_cached(
     vm: *mut Vm,
-    obj: u64,
-    val: u64,
-    ic_idx: u32,
-    site: u64,
-    cell_ptr: *mut [u32; 4],
+    chunk_idx: u32,
+    const_idx: u32,
+    cell_ptr: *mut StrConstCell,
 ) -> u64 {
-    let res = jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site);
-    if res == JIT_EXCEPTION_BITS {
-        return res;
-    }
+    let bits = jit_helpers::jit_load_const(vm, chunk_idx, const_idx);
     let vm_ref = unsafe { &*vm };
-    if let Some(oid) = Value::from_bits(obj).as_obj_id() {
-        let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind == ObjKind::Plain && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0 {
-            let chunk_idx = (site >> 32) as usize;
-            let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
-            if !vm_ref.heap.accessors.is_empty()
-                && vm_ref.heap.accessors.contains_key(&(oid, atom))
-            {
-                return res;
-            }
-            if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                let enc = if (slot as usize) < INLINE_SLOTS {
-                    16u32 + (slot as u32) * 8
-                } else {
-                    0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-                };
-                let cell = unsafe { &mut *cell_ptr };
-                if cell[0] == hdr.shape || cell[0] == u32::MAX {
-                    cell[0] = hdr.shape;
-                    cell[1] = enc;
-                } else if cell[2] == hdr.shape || cell[2] == u32::MAX {
-                    cell[2] = hdr.shape;
-                    cell[3] = enc;
-                }
-            }
-        }
+    let cell = unsafe { &mut *cell_ptr };
+    cell.val_bits = bits;
+    cell.gc_gen = vm_ref.heap.total_gc_runs as u64;
+    bits
+}
+
+/// GC-sound 3-way plain-object string-key `GetElem` IC fill helper.
+/// Returns `Value::EMPTY.bits()` on non-own/non-plain/accessor so caller falls back to `jit_get_elem`.
+/// Never allocates, never throws, never reallocates `objects_ptr`.
+pub extern "C" fn baseline_get_str_elem_fill_ic(
+    vm: *const Vm,
+    obj_bits: u64,
+    key_bits: u64,
+    cell_ptr: *mut StrElemIcCell,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(oid) = Value::from_bits(obj_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let Some(sid) = Value::from_bits(key_bits).as_str_id() else {
+        return Value::EMPTY.bits();
+    };
+    let hdr = vm_ref.heap.objects[oid as usize];
+    if hdr.kind != ObjKind::Plain || (hdr.flags & FLAG_HAS_OWN_META) != 0 {
+        return Value::EMPTY.bits();
     }
-    res
+    let s = vm_ref.heap.str_ref(sid);
+    let Some(atom) = vm_ref.interner.lookup(s) else {
+        return Value::EMPTY.bits();
+    };
+    if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
+        return Value::EMPTY.bits();
+    }
+    let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) else {
+        return Value::EMPTY.bits();
+    };
+    if (slot as usize) < INLINE_SLOTS {
+        let cell = unsafe { &mut *cell_ptr };
+        let cur_gc = vm_ref.heap.total_gc_runs as u64;
+        if cell.gc_gen != cur_gc {
+            cell.entries = [StrElemIcCell::EMPTY_ENTRY; 3];
+            cell.gc_gen = cur_gc;
+        }
+        cell.entries[2] = cell.entries[1];
+        cell.entries[1] = cell.entries[0];
+        cell.entries[0] = StrElemIcEntry {
+            shape_id: hdr.shape,
+            str_id: sid,
+            byte_off: 16u32 + (slot as u32) * 8,
+            _pad: 0,
+        };
+    }
+    vm_ref.heap.get_slot(oid, slot).bits()
 }
 
 /// `Op::DefineProp`: defines an own data property directly (including private field double-init check).
@@ -293,19 +522,6 @@ pub extern "C" fn baseline_define_global_hoist(vm: *mut Vm, atom_raw: u32) {
     if vm_ref.get_global(atom).is_none() && !has_on_obj {
         jit_helpers::jit_set_global(vm, atom_raw, Value::UNDEFINED.bits());
         vm_ref.sync_jit_ptrs();
-    }
-}
-
-/// Zero-clone string constant loader (does not touch `objects_ptr`).
-pub extern "C" fn baseline_load_str_const(vm: *mut Vm, chunk_idx: u32, const_idx: u32) -> u64 {
-    let vm = unsafe { &mut *vm };
-    if let kodra_bytecode::Constant::Str(ref s) =
-        vm.program.chunks[chunk_idx as usize].consts[const_idx as usize]
-    {
-        let sid = vm.heap.alloc_str(s);
-        Value::from_str_id(sid).bits()
-    } else {
-        Value::UNDEFINED.bits()
     }
 }
 

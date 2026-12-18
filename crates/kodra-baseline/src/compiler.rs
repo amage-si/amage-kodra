@@ -14,17 +14,18 @@
 use crate::exec_mem::ExecMem;
 use crate::helpers::{
     baseline_bit_op, baseline_create_closure_with_cells, baseline_define_global_hoist,
-    baseline_define_prop, baseline_eq_checked, baseline_get_prop_fill_ic, baseline_gt_checked,
-    baseline_gte_checked, baseline_iter_close, baseline_iter_init, baseline_iter_next,
-    baseline_load_str_const, baseline_lt_checked, baseline_lte_checked, baseline_set_global,
-    baseline_set_prop_fill_ic, baseline_throw_const_assign, baseline_throw_stack_overflow,
-    baseline_throw_tdz, baseline_to_number, PropIcCell, GET_PROP_KIND_FLAGS_MASK,
-    SET_PROP_KIND_FLAGS_MASK,
+    baseline_define_prop, baseline_eq_checked, baseline_get_prop_fill_ic,
+    baseline_get_str_elem_fill_ic, baseline_gt_checked, baseline_gte_checked, baseline_iter_close,
+    baseline_iter_init, baseline_iter_next, baseline_load_str_const_cached, baseline_lt_checked,
+    baseline_lte_checked, baseline_set_global, baseline_set_prop_fill_ic,
+    baseline_throw_const_assign, baseline_throw_stack_overflow, baseline_throw_tdz,
+    baseline_to_number, PropIcCell, SetPropIcCell, StrConstCell, StrElemIcCell,
+    GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK,
 };
 use crate::x64::{Assembler, Cc, Label, Reg};
 use kodra_bytecode::{Chunk, Constant, Op};
 use kodra_diag::JitTier;
-use kodra_vm::heap::{ArrayHeader, ClosureHeader, JsObject, ObjKind, UpvalueState};
+use kodra_vm::heap::{ArrayHeader, ClosureHeader, Heap, JsObject, ObjKind, UpvalueState};
 use kodra_vm::jit_fastpaths::{jit_gc_safepoint_prepare, JIT_GC_SAFEPOINT_BITS};
 use kodra_vm::jit_v06_helpers;
 use kodra_vm::{
@@ -58,6 +59,8 @@ const VM_INTERRUPT_WORD_PTR_OFF: i32 = std::mem::offset_of!(Vm, interrupt_word_p
 const VM_GC_REQUESTED_OFF: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
 const VM_JIT_ENTRY_FLAGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_entry_flags_ptr) as i32;
 const VM_JIT_TIER_COUNTERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_tier_counters_ptr) as i32;
+const VM_TOTAL_GC_RUNS_OFF: i32 =
+    (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, total_gc_runs)) as i32;
 
 const _: () = assert!(VM_OBJECTS_PTR_OFF == 0);
 const _: () = assert!(std::mem::offset_of!(Vm, objects_len) == 8);
@@ -298,7 +301,9 @@ const fn align_up(v: usize, align: usize) -> usize {
 pub fn compile_chunk(
     exec_mem: &mut ExecMem,
     prop_ics: &mut Vec<Box<PropIcCell>>,
-    set_ics: &mut Vec<Box<[u32; 4]>>,
+    set_ics: &mut Vec<Box<SetPropIcCell>>,
+    str_const_cells: &mut Vec<Box<StrConstCell>>,
+    str_elem_ics: &mut Vec<Box<StrElemIcCell>>,
     vm: &Vm,
     chunk_idx: usize,
 ) -> JitCompileOutcome {
@@ -346,6 +351,8 @@ pub fn compile_chunk(
         pc_labels: Vec::with_capacity(chunk.code.len()),
         prop_ics,
         set_ics,
+        str_const_cells,
+        str_elem_ics,
         vm,
     };
     c.epilogue_lbl = c.a.create_label();
@@ -399,7 +406,9 @@ struct Emitter<'a> {
     stack_ovf_lbl: Label,
     pc_labels: Vec<Label>,
     prop_ics: &'a mut Vec<Box<PropIcCell>>,
-    set_ics: &'a mut Vec<Box<[u32; 4]>>,
+    set_ics: &'a mut Vec<Box<SetPropIcCell>>,
+    str_const_cells: &'a mut Vec<Box<StrConstCell>>,
+    str_elem_ics: &'a mut Vec<Box<StrElemIcCell>>,
     vm: &'a Vm,
 }
 
@@ -594,7 +603,6 @@ impl<'a> Emitter<'a> {
         self.a.mov_r_imm32(Reg::Rsi, self.chunk_idx as u32);
         self.a
             .call_abs(jit_v06_helpers::jit_promote_chunk as *const () as usize);
-        self.reload_objs_ptr();
         self.a.bind_label(no_promo);
     }
 
@@ -957,11 +965,25 @@ impl<'a> Emitter<'a> {
                             .mov_r_imm64(Reg::Rax, Value::from_int(*fidx as i32).bits());
                     }
                     Constant::Str(_) => {
+                        let mut cell = Box::new(StrConstCell::EMPTY);
+                        let cell_ptr = (&mut *cell as *mut StrConstCell) as usize;
+                        self.str_const_cells.push(cell);
+                        let slow = self.a.create_label();
+                        let done = self.a.create_label();
+                        self.a.mov_r_imm64(Reg::Rcx, cell_ptr as u64);
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+                        self.a.cmp_rm64(Reg::Rdx, Reg::Rcx, 8);
+                        self.a.jcc(Cc::Ne, slow);
+                        self.a.mov_rm64(Reg::Rax, Reg::Rcx, 0);
+                        self.a.jmp(done);
+                        self.a.bind_label(slow);
                         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.a.mov_r_imm32(Reg::Rsi, self.chunk_idx as u32);
                         self.a.mov_r_imm32(Reg::Rdx, ci as u32);
+                        // RCX already holds cell_ptr!
                         self.a
-                            .call_abs(baseline_load_str_const as *const () as usize);
+                            .call_abs(baseline_load_str_const_cached as *const () as usize);
+                        self.a.bind_label(done);
                     }
                     Constant::BigInt(_) | Constant::RegExp(_, _) => {
                         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -1948,13 +1970,15 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
             }
             Op::SetProp => {
-                let mut cell = Box::new([u32::MAX, 0, u32::MAX, 0]);
-                let cell_ptr = (&mut *cell as *mut [u32; 4]) as usize;
+                let mut cell = Box::new(SetPropIcCell::EMPTY);
+                let cell_ptr = (&mut *cell as *mut SetPropIcCell) as usize;
                 self.set_ics.push(cell);
 
                 let try1 = self.a.create_label();
-                let hit = self.a.create_label();
                 let ov_store = self.a.create_label();
+                let trans0 = self.a.create_label();
+                let trans1 = self.a.create_label();
+                let do_trans = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
@@ -1976,20 +2000,47 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm32(Reg::R9, Reg::Rax, 0); // obj.shape
                 self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
 
+                // Way 0
                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                 self.a.jcc(Cc::Ne, try1);
-                self.a.mov_rm32(Reg::Rcx, Reg::R8, 4);
-                self.a.jmp(hit);
-
-                self.a.bind_label(try1);
-                self.a.cmp_rm32(Reg::R9, Reg::R8, 8);
-                self.a.jcc(Cc::Ne, slow);
-                self.a.mov_rm32(Reg::Rcx, Reg::R8, 12);
-
-                self.a.bind_label(hit);
+                self.a.mov_rm32(Reg::Rcx, Reg::R8, 8); // off0
                 self.a.test32_rr(Reg::Rcx, Reg::Rcx);
                 self.a.jcc(Cc::S, ov_store);
+                self.a.test32_ri(Reg::Rcx, 0x4000_0000);
+                self.a.jcc(Cc::Ne, trans0);
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
+                self.a.jmp(done);
+
+                self.a.bind_label(trans0);
+                self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                self.a.cmp_rm64(Reg::R10, Reg::R8, 24);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm32(Reg::R10, Reg::R8, 4); // new_shape0
+                self.a.jmp(do_trans);
+
+                // Way 1
+                self.a.bind_label(try1);
+                self.a.cmp_rm32(Reg::R9, Reg::R8, 12);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm32(Reg::Rcx, Reg::R8, 20); // off1
+                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::S, ov_store);
+                self.a.test32_ri(Reg::Rcx, 0x4000_0000);
+                self.a.jcc(Cc::Ne, trans1);
+                self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
+                self.a.jmp(done);
+
+                self.a.bind_label(trans1);
+                self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                self.a.cmp_rm64(Reg::R10, Reg::R8, 32);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm32(Reg::R10, Reg::R8, 16); // new_shape1
+
+                // Shared inline shape transition (`RAX` = obj_addr, `ECX` = 0x4000_0000|off, `R10D` = new_shape)
+                self.a.bind_label(do_trans);
+                self.a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);
+                self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
+                self.a.mov_mr32(Reg::Rax, 0, Reg::R10);
                 self.a.jmp(done);
 
                 self.a.bind_label(ov_store);
@@ -2039,21 +2090,32 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
             }
             Op::GetElem => {
+                let mut str_cell = Box::new(StrElemIcCell::EMPTY);
+                let str_cell_ptr = (&mut *str_cell as *mut StrElemIcCell) as usize;
+                self.str_elem_ics.push(str_cell);
+
+                let str_key = self.a.create_label();
+                let str_try1 = self.a.create_label();
+                let str_try2 = self.a.create_label();
+                let str_hit = self.a.create_label();
+                let str_miss = self.a.create_label();
+                let slow_reload = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
                 self.load_reg_val(Reg::Rsi, ins.a); // obj
                 self.load_reg_val(Reg::Rdx, ins.b); // key
 
-                // Guard obj == TAG_OBJ, key == TAG_INT && idx >= 0
+                // Guard obj == TAG_OBJ
                 self.a.mov_rr(Reg::Rcx, Reg::Rsi);
                 self.a.shr_ri(Reg::Rcx, 48);
                 self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
                 self.a.jcc(Cc::Ne, slow);
 
+                // Dispatch on key tag: TAG_INT (dense array) vs TAG_STR (3-way plain obj IC)
                 self.a.mov_rr(Reg::Rcx, Reg::Rdx);
                 self.a.shr_ri(Reg::Rcx, 48);
                 self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
-                self.a.jcc(Cc::Ne, slow);
+                self.a.jcc(Cc::Ne, str_key);
 
                 self.a.test32_rr(Reg::Rdx, Reg::Rdx);
                 self.a.jcc(Cc::S, slow);
@@ -2079,6 +2141,64 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                 self.a.jcc(Cc::Ne, done);
+                self.a.jmp(slow);
+
+                // Fast path 2: TAG_OBJ (Plain, no own meta) + TAG_STR -> 3-way GC-sound IC
+                self.a.bind_label(str_key);
+                self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
+                self.a.jcc(Cc::Ne, slow);
+
+                self.a.mov32_rr(Reg::Rcx, Reg::Rsi); // oid
+                self.a.shl_ri(Reg::Rcx, 6);
+                self.a.add_rr(Reg::Rcx, Reg::R12); // obj_addr
+                self.a.movzx_rm16(Reg::Rax, Reg::Rcx, 4);
+                self.a.test32_ri(Reg::Rax, GET_PROP_KIND_FLAGS_MASK as i32);
+                self.a.jcc(Cc::Ne, slow);
+
+                self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
+                self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+                self.a.cmp_rm64(Reg::Rax, Reg::R8, 0);
+                self.a.jcc(Cc::Ne, str_miss);
+
+                // Pack R9 = (str_id << 32) | shape_id (little-endian layout of StrElemIcEntry)
+                self.a.mov32_rr(Reg::R9, Reg::Rdx);
+                self.a.shl_ri(Reg::R9, 32);
+                self.a.mov_rm32(Reg::Rax, Reg::Rcx, 0);
+                self.a.or_rr(Reg::R9, Reg::Rax);
+
+                self.a.cmp_rm64(Reg::R9, Reg::R8, 8);
+                self.a.jcc(Cc::Ne, str_try1);
+                self.a.mov_rm32(Reg::Rax, Reg::R8, 16);
+                self.a.jmp(str_hit);
+
+                self.a.bind_label(str_try1);
+                self.a.cmp_rm64(Reg::R9, Reg::R8, 24);
+                self.a.jcc(Cc::Ne, str_try2);
+                self.a.mov_rm32(Reg::Rax, Reg::R8, 32);
+                self.a.jmp(str_hit);
+
+                self.a.bind_label(str_try2);
+                self.a.cmp_rm64(Reg::R9, Reg::R8, 40);
+                self.a.jcc(Cc::Ne, str_miss);
+                self.a.mov_rm32(Reg::Rax, Reg::R8, 48);
+
+                self.a.bind_label(str_hit);
+                self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 1, 0);
+                self.a.jmp(done);
+
+                self.a.bind_label(str_miss);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                // RSI = obj, RDX = key intact!
+                self.a.mov_rr(Reg::Rcx, Reg::R8); // cell_ptr
+                self.a
+                    .call_abs(baseline_get_str_elem_fill_ic as *const () as usize);
+                self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.a.jcc(Cc::Ne, done);
+
+                self.a.bind_label(slow_reload);
+                self.load_reg_val(Reg::Rsi, ins.a);
+                self.load_reg_val(Reg::Rdx, ins.b);
 
                 self.a.bind_label(slow);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);

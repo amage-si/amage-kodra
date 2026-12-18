@@ -1,8 +1,10 @@
 mod closure_inline;
+mod escape;
 mod i32_loop;
 mod inline_method;
 mod intrinsics;
 mod pic;
+mod ts_typed;
 mod typed_array;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -49,6 +51,7 @@ pub struct CraneliftJit {
     // Declared AFTER JITModules so executable code drops before pinned runtime cells.
     site_shape_cells: Vec<Box<u32>>,
     ic_cells: Vec<Box<[u32; 4]>>,
+    str_elem_ic_cells: Vec<Box<ts_typed::StrElemIcCell>>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +101,7 @@ struct HelperIds {
     weak_map_has_fast: FuncId,
     weak_map_set_fast: FuncId,
     get_own_str_prop_slot: FuncId,
+    get_str_elem_fill_ic: FuncId,
     set_own_str_prop: FuncId,
     refill_obj_slab: FuncId,
     resolve_obj_lit_shape: FuncId,
@@ -197,7 +201,9 @@ struct HelperRefs {
     weak_map_get_fast: FuncRef,
     weak_map_has_fast: FuncRef,
     weak_map_set_fast: FuncRef,
+    #[allow(dead_code)]
     get_own_str_prop_slot: FuncRef,
+    get_str_elem_fill_ic: FuncRef,
     set_own_str_prop: FuncRef,
     refill_obj_slab: FuncRef,
     resolve_obj_lit_shape: FuncRef,
@@ -298,6 +304,7 @@ impl HelperIds {
             weak_map_has_fast: module.declare_func_in_func(self.weak_map_has_fast, func),
             weak_map_set_fast: module.declare_func_in_func(self.weak_map_set_fast, func),
             get_own_str_prop_slot: module.declare_func_in_func(self.get_own_str_prop_slot, func),
+            get_str_elem_fill_ic: module.declare_func_in_func(self.get_str_elem_fill_ic, func),
             set_own_str_prop: module.declare_func_in_func(self.set_own_str_prop, func),
             refill_obj_slab: module.declare_func_in_func(self.refill_obj_slab, func),
             resolve_obj_lit_shape: module.declare_func_in_func(self.resolve_obj_lit_shape, func),
@@ -872,6 +879,10 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         intrinsics::jit_get_own_str_prop_slot as *const u8,
     );
     jb.symbol(
+        "kodra_jit_get_str_elem_fill_ic",
+        ts_typed::jit_get_str_elem_fill_ic as *const u8,
+    );
+    jb.symbol(
         "kodra_jit_set_own_str_prop",
         intrinsics::jit_set_own_str_prop as *const u8,
     );
@@ -1189,6 +1200,12 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         get_own_str_prop_slot: decl(
             &mut module,
             "kodra_jit_get_own_str_prop_slot",
+            &[ptr_ty, types::I64, types::I64, ptr_ty],
+            Some(types::I64),
+        )?,
+        get_str_elem_fill_ic: decl(
+            &mut module,
+            "kodra_jit_get_str_elem_fill_ic",
             &[ptr_ty, types::I64, types::I64, ptr_ty],
             Some(types::I64),
         )?,
@@ -1533,6 +1550,7 @@ impl CraneliftJit {
             last_cmp2: None,
             site_shape_cells: Vec::new(),
             ic_cells: Vec::new(),
+            str_elem_ic_cells: Vec::new(),
         })
     }
 }
@@ -5988,6 +6006,7 @@ enum BoxedEntryMode {
         self_func_id: FuncId,
         i32_kernel: Option<I32KernelInfo>,
         ta_kernel: Option<FuncId>,
+        ts_num_kernel: Option<FuncId>,
     },
     /// Direct 1-arg register-passed `JitFn1(vm, arg0) -> I64` (`!has_load_this && param_count <= 1`).
     DirectReg1 {
@@ -6220,6 +6239,10 @@ fn infer_reg_container_hints(
 
 enum BoxedMethodTarget {
     Inlined(inline_method::InlinedSpecMethodPlan),
+    BoxedInlined {
+        plan: inline_method::BoxedInlinePlan,
+        proto_closure_cid: Option<u32>,
+    },
     DirectJit {
         callee_chunk_idx: usize,
         /// Exact closure `Value::bits()` at compile time (used by self-healing shape cell).
@@ -6238,12 +6261,25 @@ enum PolyFeedbackCallTarget {
         needs_recv_shape_guard: bool,
         plan: inline_method::InlinedSpecMethodPlan,
     },
+    BoxedInlined {
+        expected_fn_bits: u64,
+        recv_shape: u32,
+        proto_closure_cid: Option<u32>,
+        plan: inline_method::BoxedInlinePlan,
+    },
     DirectJit {
         expected_fn_bits: u64,
         recv_shape: u32,
         callee_chunk_idx: usize,
         closure_ctx: Option<(u32, u32)>,
     },
+}
+
+/// Guarded 1- or 2-way `BoxedInlinePlan` target for plain `Op::Call` sites
+/// (guided by `vm.call_feedback` `state in 1..=2`, `GetUpvalue`, or `GetGlobal`).
+struct BoxedCallInlineTarget {
+    expected_chunk_idx: usize,
+    plan: inline_method::BoxedInlinePlan,
 }
 
 enum BoxedFusedCallKind {
@@ -7225,6 +7261,7 @@ fn compile_boxed_body(
     entry_mode: BoxedEntryMode,
     site_shape_cells: &mut Vec<Box<u32>>,
     ic_cells: &mut Vec<Box<[u32; 4]>>,
+    str_elem_ic_cells: &mut Vec<Box<ts_typed::StrElemIcCell>>,
 ) -> Option<()> {
     let target_config = module.target_config();
     let ptr_ty = target_config.pointer_type();
@@ -7300,6 +7337,13 @@ fn compile_boxed_body(
         } => Some(module.declare_func_in_func(kid, &mut ctx.func)),
         _ => None,
     };
+    let ts_num_direct_fref = match entry_mode {
+        BoxedEntryMode::JitFnDirect {
+            ts_num_kernel: Some(kid),
+            ..
+        } => Some(module.declare_func_in_func(kid, &mut ctx.func)),
+        _ => None,
+    };
     let self_bits_opt = match entry_mode {
         BoxedEntryMode::FastSelf { self_bits, .. } => Some(self_bits),
         BoxedEntryMode::JitFnDirect { self_global, .. }
@@ -7319,6 +7363,14 @@ fn compile_boxed_body(
     let mut boxed_fused_calls: FxHashMap<usize, BoxedFusedCallSite> = FxHashMap::default();
     let mut boxed_fused_get_pcs: FxHashSet<usize> = FxHashSet::default();
     let mut needs_indirect_jit_sig = false;
+    // Per-caller inline expansion budget so giant `>320`-op functions never blow up Cranelift IR!
+    let mut caller_inline_budget: usize = if chunk.code.len() <= 160 {
+        192
+    } else if chunk.code.len() <= 320 {
+        96
+    } else {
+        0
+    };
 
     // Index polymorphic call-site feedback (`state in 1..=4`) collected for this chunk (if any).
     let mut call_fb_by_pc: FxHashMap<usize, &kodra_bytecode::CallSiteFeedback> =
@@ -7376,6 +7428,30 @@ fn compile_boxed_body(
                     ) {
                         targets.push((shape_id, BoxedMethodTarget::Inlined(mplan)));
                         continue;
+                    }
+                }
+                if caller_inline_budget > 0 {
+                    if let Some(bplan) = inline_method::analyze_boxed_inline_plan(
+                        vm,
+                        dc.callee_chunk_idx,
+                        Some(shape_id),
+                        true,
+                        argc,
+                        0,
+                        &[chunk_idx],
+                        0,
+                    ) {
+                        if bplan.total_ops <= caller_inline_budget {
+                            caller_inline_budget -= bplan.total_ops;
+                            targets.push((
+                                shape_id,
+                                BoxedMethodTarget::BoxedInlined {
+                                    plan: bplan,
+                                    proto_closure_cid: dc.has_upvalues.then_some(dc.cid),
+                                },
+                            ));
+                            continue;
+                        }
                     }
                 }
                 needs_indirect_jit_sig = true;
@@ -7533,59 +7609,6 @@ fn compile_boxed_body(
         }
         _ => None,
     };
-    let mut non_mutating_calls: FxHashSet<usize> = FxHashSet::default();
-    for &cpc in inlined_closures.keys() {
-        non_mutating_calls.insert(cpc);
-    }
-    let mut has_any_dv_call = false;
-    for (&cpc, site) in &boxed_fused_calls {
-        match &site.kind {
-            BoxedFusedCallKind::Proto { targets } => {
-                if targets.iter().all(|(_, t)| {
-                    matches!(
-                        t,
-                        BoxedMethodTarget::Inlined(_) | BoxedMethodTarget::Builtin(_)
-                    )
-                }) {
-                    non_mutating_calls.insert(cpc);
-                }
-                for (_, t) in targets {
-                    if matches!(
-                        t,
-                        BoxedMethodTarget::Builtin(
-                            intrinsics::KnownBuiltin::DataViewGet(_)
-                                | intrinsics::KnownBuiltin::DataViewSet(_)
-                        )
-                    ) {
-                        has_any_dv_call = true;
-                    }
-                }
-            }
-            BoxedFusedCallKind::OwnBuiltin { .. } | BoxedFusedCallKind::StringProto { .. } => {
-                non_mutating_calls.insert(cpc);
-            }
-        }
-    }
-    for (&cpc, target) in &guarded_calls {
-        match target {
-            intrinsics::CalleeGuardedTarget::Builtin { builtin, .. } => {
-                non_mutating_calls.insert(cpc);
-                if matches!(
-                    builtin,
-                    intrinsics::KnownBuiltin::DataViewGet(_)
-                        | intrinsics::KnownBuiltin::DataViewSet(_)
-                ) {
-                    has_any_dv_call = true;
-                }
-            }
-            intrinsics::CalleeGuardedTarget::InlinedMethod { .. } => {
-                non_mutating_calls.insert(cpc);
-            }
-            intrinsics::CalleeGuardedTarget::DirectJitClosure { .. } => {
-                needs_indirect_jit_sig = true;
-            }
-        }
-    }
 
     // Build polymorphic `vm.call_feedback`-guided dispatch plans for non-fused `Op::CallThis` sites
     // (e.g. `this.outer(this.inner())` where argument evaluation prevents `GetProp` fusion).
@@ -7665,6 +7688,29 @@ fn compile_boxed_body(
                         continue;
                     }
                 }
+                if caller_inline_budget > 0 {
+                    if let Some(bplan) = inline_method::analyze_boxed_inline_plan(
+                        vm,
+                        dc.callee_chunk_idx,
+                        Some(e.recv_shape),
+                        true,
+                        argc,
+                        0,
+                        &[chunk_idx],
+                        0,
+                    ) {
+                        if bplan.total_ops <= caller_inline_budget {
+                            caller_inline_budget -= bplan.total_ops;
+                            targets.push(PolyFeedbackCallTarget::BoxedInlined {
+                                expected_fn_bits: fn_val.bits(),
+                                recv_shape: e.recv_shape,
+                                proto_closure_cid: dc.has_upvalues.then_some(dc.cid),
+                                plan: bplan,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 needs_indirect_jit_sig = true;
                 targets.push(PolyFeedbackCallTarget::DirectJit {
                     expected_fn_bits: fn_val.bits(),
@@ -7675,6 +7721,206 @@ fn compile_boxed_body(
             }
             if !targets.is_empty() {
                 poly_feedback_calls.insert(call_pc, targets);
+            }
+        }
+    }
+
+    // Wave 6B: Multi-level `BoxedInlinePlan` for plain `Op::Call` sites guided by
+    // `vm.call_feedback` (`state in 1..=2`), `GetUpvalue`, or `GetGlobal` (when not already
+    // handled by `inlined_closures` or `guarded_calls`).
+    let mut boxed_call_inlines: FxHashMap<usize, Vec<BoxedCallInlineTarget>> = FxHashMap::default();
+    if self_bits_opt.is_none() && caller_inline_budget > 0 {
+        for (call_pc, &cins) in chunk.code.iter().enumerate() {
+            if cins.op != Op::Call
+                || inlined_closures.contains_key(&call_pc)
+                || guarded_calls.contains_key(&call_pc)
+            {
+                continue;
+            }
+            let argc = cins.flags as usize;
+            let mut cand_chunks: Vec<usize> = Vec::new();
+            if let Some(&fb) = call_fb_by_pc.get(&call_pc) {
+                if (1..=2).contains(&fb.state) {
+                    let n = (fb.len as usize).min(2);
+                    for e in &fb.entries[..n] {
+                        if e.callee_chunk != u32::MAX {
+                            let c = e.callee_chunk as usize;
+                            if !cand_chunks.contains(&c) {
+                                cand_chunks.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+            if cand_chunks.is_empty() {
+                // Discover from `GetGlobal` or `GetUpvalue` in same BB!
+                let mut k = call_pc;
+                let mut cur_reg = cins.a;
+                while k > 0 && !leaders_pre.contains(&k) {
+                    k -= 1;
+                    let prev = chunk.code[k];
+                    if pic::instr_writes_reg(prev) == Some(cur_reg) {
+                        match prev.op {
+                            Op::Move => cur_reg = prev.a,
+                            Op::GetGlobal => {
+                                if let Some(gv) = vm.get_global(kodra_ast::Atom(prev.get_u32())) {
+                                    if let Some(dc) = pic::extract_direct_jit_closure(vm, gv) {
+                                        cand_chunks.push(dc.callee_chunk_idx);
+                                    }
+                                }
+                                break;
+                            }
+                            Op::GetUpvalue => {
+                                let uv_idx = prev.a as usize;
+                                let mut found: Option<usize> = None;
+                                let start = vm.heap.closures.len().saturating_sub(256);
+                                for cl in &vm.heap.closures[start..] {
+                                    if cl.chunk_idx as usize != chunk_idx
+                                        || uv_idx >= cl.upvalues.len()
+                                    {
+                                        continue;
+                                    }
+                                    let uv_id = cl.upvalues[uv_idx] as usize;
+                                    let Some(uv_val) = vm.heap.upvalues.get(uv_id).and_then(|u| {
+                                        match u {
+                                            UpvalueState::Closed(v) => Some(*v),
+                                            UpvalueState::Open(sl) => vm.regs.get(*sl).copied(),
+                                        }
+                                    }) else {
+                                        found = None;
+                                        break;
+                                    };
+                                    let Some(dc) = pic::extract_direct_jit_closure(vm, uv_val)
+                                    else {
+                                        found = None;
+                                        break;
+                                    };
+                                    match found {
+                                        None => found = Some(dc.callee_chunk_idx),
+                                        Some(p) if p == dc.callee_chunk_idx => {}
+                                        Some(_) => {
+                                            found = None;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(c) = found {
+                                    cand_chunks.push(c);
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            if cand_chunks.is_empty() {
+                continue;
+            }
+            let mut targets = Vec::with_capacity(cand_chunks.len());
+            for cidx in cand_chunks {
+                if caller_inline_budget == 0 {
+                    break;
+                }
+                if let Some(bplan) = inline_method::analyze_boxed_inline_plan(
+                    vm,
+                    cidx,
+                    None,
+                    false,
+                    argc,
+                    0,
+                    &[chunk_idx],
+                    0,
+                ) {
+                    if bplan.total_ops <= caller_inline_budget {
+                        caller_inline_budget -= bplan.total_ops;
+                        targets.push(BoxedCallInlineTarget {
+                            expected_chunk_idx: cidx,
+                            plan: bplan,
+                        });
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                boxed_call_inlines.insert(call_pc, targets);
+            }
+        }
+    }
+
+    // Also upgrade `guarded_calls` `DirectJitClosure` sites to `boxed_call_inlines` when the
+    // callee is small enough for `BoxedInlinePlan` (e.g. `GetGlobal` helper returning a literal!).
+    if self_bits_opt.is_none() && caller_inline_budget > 0 {
+        let mut upgrade_pcs: Vec<(usize, usize)> = guarded_calls
+            .iter()
+            .filter_map(|(&cpc, t)| {
+                if chunk.code[cpc].op == Op::Call {
+                    if let intrinsics::CalleeGuardedTarget::DirectJitClosure {
+                        callee_chunk_idx,
+                        ..
+                    } = t
+                    {
+                        return Some((cpc, *callee_chunk_idx));
+                    }
+                }
+                None
+            })
+            .collect();
+        upgrade_pcs.sort_unstable_by_key(|&(cpc, _)| cpc);
+        for (cpc, callee_cidx) in upgrade_pcs {
+            if caller_inline_budget == 0 {
+                break;
+            }
+            let argc = chunk.code[cpc].flags as usize;
+            if let Some(bplan) = inline_method::analyze_boxed_inline_plan(
+                vm,
+                callee_cidx,
+                None,
+                false,
+                argc,
+                0,
+                &[chunk_idx],
+                0,
+            ) {
+                if bplan.total_ops <= caller_inline_budget {
+                    caller_inline_budget -= bplan.total_ops;
+                    boxed_call_inlines.insert(
+                        cpc,
+                        vec![BoxedCallInlineTarget {
+                            expected_chunk_idx: callee_cidx,
+                            plan: bplan,
+                        }],
+                    );
+                }
+            }
+        }
+    }
+
+    // Collect monomorphic inlined call return-literal keys for Bonus Return-Literal SROA!
+    let mut inlined_ret_literals: FxHashMap<usize, Vec<kodra_ast::Atom>> = FxHashMap::default();
+    for (&cpc, site) in &boxed_fused_calls {
+        if let BoxedFusedCallKind::Proto { targets } = &site.kind {
+            if targets.len() == 1 {
+                if let BoxedMethodTarget::BoxedInlined { plan, .. } = &targets[0].1 {
+                    if let Some(ref keys) = plan.ret_literal_keys {
+                        inlined_ret_literals.insert(cpc, keys.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (&cpc, targets) in &poly_feedback_calls {
+        if targets.len() == 1 {
+            if let PolyFeedbackCallTarget::BoxedInlined { plan, .. } = &targets[0] {
+                if let Some(ref keys) = plan.ret_literal_keys {
+                    inlined_ret_literals.insert(cpc, keys.clone());
+                }
+            }
+        }
+    }
+    for (&cpc, targets) in &boxed_call_inlines {
+        if targets.len() == 1 {
+            if let Some(ref keys) = targets[0].plan.ret_literal_keys {
+                inlined_ret_literals.insert(cpc, keys.clone());
             }
         }
     }
@@ -7764,6 +8010,151 @@ fn compile_boxed_body(
         .map(|r| has_load_this[r] && !other_reg_write[r])
         .collect();
 
+    let osr_pc_opt = match entry_mode {
+        BoxedEntryMode::Osr { osr_pc, .. } => Some(osr_pc),
+        _ => None,
+    };
+    let mut osr_entries: Vec<usize> = Vec::new();
+    if let BoxedEntryMode::Osr { osr_pc, .. } = entry_mode {
+        osr_entries.push(osr_pc);
+        if !has_captured_locals && !has_try_handlers {
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                let back_tgt = match ins.op {
+                    Op::Jump
+                    | Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish => {
+                        let t = ins.get_u32() as usize;
+                        (t <= pc).then_some(t)
+                    }
+                    Op::LtJumpFalse
+                    | Op::LteJumpFalse
+                    | Op::GtJumpFalse
+                    | Op::GteJumpFalse
+                    | Op::StrictEqJumpFalse
+                    | Op::StrictNeqJumpFalse => {
+                        let t = ins.b as usize;
+                        (t <= pc).then_some(t)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = back_tgt {
+                    if t != 0 && leaders_pre.contains(&t) && !osr_entries.contains(&t) {
+                        osr_entries.push(t);
+                    }
+                }
+            }
+            osr_entries.sort_unstable();
+        }
+    }
+
+    // Wave 6B: Escape Analysis & Scalar Replacement of Aggregates (SROA)
+    let sroa_plan = escape::analyze_sroa(
+        vm,
+        chunk,
+        &prop_ics,
+        &captured_locals,
+        &osr_entries,
+        &inlined_ret_literals,
+    );
+
+    // Compute exact `non_mutating_calls` AFTER all inliners + SROA so pure inlined methods/
+    // closures (including SROA'd return-literal calls!) keep `objs_ptr` & `shape_cache` live!
+    let mut non_mutating_calls: FxHashSet<usize> = FxHashSet::default();
+    for &cpc in inlined_closures.keys() {
+        non_mutating_calls.insert(cpc);
+    }
+    let mut has_any_dv_call = false;
+    let mut any_boxed_inline_uses_upvalues = false;
+    for (&cpc, site) in &boxed_fused_calls {
+        match &site.kind {
+            BoxedFusedCallKind::Proto { targets } => {
+                let sroa_active = sroa_plan.call_ret_by_pc.contains_key(&cpc);
+                if targets.iter().all(|(_, t)| match t {
+                    BoxedMethodTarget::Inlined(_) | BoxedMethodTarget::Builtin(_) => true,
+                    BoxedMethodTarget::BoxedInlined { plan, .. } => {
+                        plan.is_vm_non_mutating(sroa_active)
+                    }
+                    BoxedMethodTarget::DirectJit { .. } => false,
+                }) {
+                    non_mutating_calls.insert(cpc);
+                }
+                for (_, t) in targets {
+                    match t {
+                        BoxedMethodTarget::Builtin(
+                            intrinsics::KnownBuiltin::DataViewGet(_)
+                                | intrinsics::KnownBuiltin::DataViewSet(_),
+                        ) => {
+                            has_any_dv_call = true;
+                        }
+                        BoxedMethodTarget::BoxedInlined { plan, .. } if plan.uses_upvalues => {
+                            any_boxed_inline_uses_upvalues = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            BoxedFusedCallKind::OwnBuiltin { .. } | BoxedFusedCallKind::StringProto { .. } => {
+                non_mutating_calls.insert(cpc);
+            }
+        }
+    }
+    for (&cpc, target) in &guarded_calls {
+        if boxed_call_inlines.contains_key(&cpc) {
+            continue;
+        }
+        match target {
+            intrinsics::CalleeGuardedTarget::Builtin { builtin, .. } => {
+                non_mutating_calls.insert(cpc);
+                if matches!(
+                    builtin,
+                    intrinsics::KnownBuiltin::DataViewGet(_)
+                        | intrinsics::KnownBuiltin::DataViewSet(_)
+                ) {
+                    has_any_dv_call = true;
+                }
+            }
+            intrinsics::CalleeGuardedTarget::InlinedMethod { .. } => {
+                non_mutating_calls.insert(cpc);
+            }
+            intrinsics::CalleeGuardedTarget::DirectJitClosure { .. } => {}
+        }
+    }
+    for (&cpc, targets) in &poly_feedback_calls {
+        let sroa_active = sroa_plan.call_ret_by_pc.contains_key(&cpc);
+        if targets.iter().all(|t| match t {
+            PolyFeedbackCallTarget::Inlined { .. } => true,
+            PolyFeedbackCallTarget::BoxedInlined { plan, .. } => {
+                plan.is_vm_non_mutating(sroa_active)
+            }
+            PolyFeedbackCallTarget::DirectJit { .. } => false,
+        }) {
+            non_mutating_calls.insert(cpc);
+        }
+        for t in targets {
+            if let PolyFeedbackCallTarget::BoxedInlined { plan, .. } = t {
+                if plan.uses_upvalues {
+                    any_boxed_inline_uses_upvalues = true;
+                }
+            }
+        }
+    }
+    for (&cpc, targets) in &boxed_call_inlines {
+        let sroa_active = sroa_plan.call_ret_by_pc.contains_key(&cpc);
+        if targets
+            .iter()
+            .all(|t| t.plan.is_vm_non_mutating(sroa_active))
+        {
+            non_mutating_calls.insert(cpc);
+        }
+        for t in targets {
+            if t.plan.uses_upvalues {
+                any_boxed_inline_uses_upvalues = true;
+            }
+        }
+    }
+
     let mut shape_counts: FxHashMap<(u16, u32), usize> = FxHashMap::default();
     let mut prop_val_counts: FxHashMap<(u16, u32, u16), usize> = FxHashMap::default();
     let mut reg_obj_counts: FxHashMap<u16, usize> = FxHashMap::default();
@@ -7772,7 +8163,10 @@ fn compile_boxed_body(
     let mut ta_counts: FxHashMap<u16, usize> = FxHashMap::default();
     for (pc, ins) in chunk.code.iter().enumerate() {
         match ins.op {
-            Op::GetProp if !boxed_fused_get_pcs.contains(&pc) => {
+            Op::GetProp
+                if !boxed_fused_get_pcs.contains(&pc)
+                    && !sroa_plan.get_prop_at.contains_key(&pc) =>
+            {
                 let ic = prop_ics[ins.b as usize];
                 if ic.state == 1 {
                     *shape_counts.entry((ins.a, ic.shape_id)).or_insert(0) += 1;
@@ -7787,7 +8181,7 @@ fn compile_boxed_body(
                     reg_obj_has_poly.insert(ins.a);
                 }
             }
-            Op::SetProp => {
+            Op::SetProp if !sroa_plan.set_prop_at.contains_key(&pc) => {
                 let ic = prop_ics[ins.b as usize];
                 if ic.state == 1 {
                     *shape_counts.entry((ins.dst, ic.shape_id)).or_insert(0) += 1;
@@ -7892,86 +8286,54 @@ fn compile_boxed_body(
                     .iter()
                     .any(|e| (e.slot as usize) >= INLINE_SLOTS))
     }) || boxed_fused_calls.values().any(|s| match &s.kind {
-        BoxedFusedCallKind::Proto { targets } => targets
-            .iter()
-            .any(|(_, t)| matches!(t, BoxedMethodTarget::Inlined(_))),
+        BoxedFusedCallKind::Proto { targets } => targets.iter().any(|(_, t)| {
+            matches!(
+                t,
+                BoxedMethodTarget::Inlined(_) | BoxedMethodTarget::BoxedInlined { .. }
+            )
+        }),
         BoxedFusedCallKind::OwnBuiltin { slot, .. } => (*slot as usize) >= INLINE_SLOTS,
         BoxedFusedCallKind::StringProto { .. } => false,
     }) || guarded_calls
         .values()
         .any(|t| matches!(t, intrinsics::CalleeGuardedTarget::InlinedMethod { .. }))
         || poly_feedback_calls.values().any(|ts| {
-            ts.iter()
-                .any(|t| matches!(t, PolyFeedbackCallTarget::Inlined { .. }))
-        });
+            ts.iter().any(|t| {
+                matches!(
+                    t,
+                    PolyFeedbackCallTarget::Inlined { .. }
+                        | PolyFeedbackCallTarget::BoxedInlined { .. }
+                )
+            })
+        })
+        || !boxed_call_inlines.is_empty();
 
-    let osr_pc_opt = match entry_mode {
-        BoxedEntryMode::Osr { osr_pc, .. } => Some(osr_pc),
-        _ => None,
-    };
-    let chunk_may_alloc = chunk.code.iter().any(|ins| {
-        matches!(
-            ins.op,
-            Op::NewObject
-                | Op::NewObjectLiteral
-                | Op::NewArray
-                | Op::ArrayPush
-                | Op::ArraySpread
-                | Op::ObjectSpread
-                | Op::ConcatStr
-                | Op::CreateClosure
-                | Op::CreateClass
-                | Op::DefineMethod
-                | Op::DefineComputedProp
-                | Op::Call
-                | Op::CallThis
-                | Op::CallSpread
-                | Op::Construct
-                | Op::ConstructSpread
-                | Op::IterInit
-                | Op::IterNext
-                | Op::ForInKeys
-                | Op::Add
-        )
+    let chunk_may_alloc = chunk.code.iter().enumerate().any(|(pc, ins)| match ins.op {
+        Op::NewObjectLiteral => !sroa_plan.alloc_by_pc.contains_key(&pc),
+        Op::Call | Op::CallThis => !non_mutating_calls.contains(&pc),
+        Op::NewObject
+        | Op::NewArray
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::ConcatStr
+        | Op::CreateClosure
+        | Op::CreateClass
+        | Op::DefineMethod
+        | Op::DefineComputedProp
+        | Op::CallSpread
+        | Op::Construct
+        | Op::ConstructSpread
+        | Op::IterInit
+        | Op::IterNext
+        | Op::ForInKeys
+        | Op::Add => true,
+        _ => false,
     });
     let enable_gc_safepoint = !has_captured_locals
         && !has_try_handlers
         && chunk_may_alloc
         && !matches!(entry_mode, BoxedEntryMode::FastSelf { .. });
-    let mut osr_entries: Vec<usize> = Vec::new();
-    if let BoxedEntryMode::Osr { osr_pc, .. } = entry_mode {
-        osr_entries.push(osr_pc);
-        if enable_gc_safepoint {
-            for (pc, &ins) in chunk.code.iter().enumerate() {
-                let back_tgt = match ins.op {
-                    Op::Jump
-                    | Op::JumpIfFalse
-                    | Op::JumpIfTrue
-                    | Op::JumpIfNullish
-                    | Op::JumpIfNotNullish => {
-                        let t = ins.get_u32() as usize;
-                        (t <= pc).then_some(t)
-                    }
-                    Op::LtJumpFalse
-                    | Op::LteJumpFalse
-                    | Op::GtJumpFalse
-                    | Op::GteJumpFalse
-                    | Op::StrictEqJumpFalse
-                    | Op::StrictNeqJumpFalse => {
-                        let t = ins.b as usize;
-                        (t <= pc).then_some(t)
-                    }
-                    _ => None,
-                };
-                if let Some(t) = back_tgt {
-                    if t != 0 && leaders_pre.contains(&t) && !osr_entries.contains(&t) {
-                        osr_entries.push(t);
-                    }
-                }
-            }
-            osr_entries.sort_unstable();
-        }
-    }
     let verified_info = compute_verified_prop_info(
         vm,
         chunk,
@@ -8104,33 +8466,10 @@ fn compile_boxed_body(
             8,
             3,
         ));
-        let str_prop_slot_out = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            4,
-            2,
-        ));
-
-        // Stack slots for single 24B MRU DataView cache (`obj_bits@0, ptr@8, len@16`),
-        // 3-entry LRU plain-obj string-prop cache (48B), and per-site constant-string
-        // negative-eq cache (16B each). Keeping these in ExplicitSlots avoids SSA PHI webs!
         let dv_cache_slot = if has_any_dv_call {
             Some(b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 24,
-                3,
-            )))
-        } else {
-            None
-        };
-        let has_get_elem = chunk.code.iter().any(|ins| ins.op == Op::GetElem);
-        let has_str_const = chunk
-            .consts
-            .iter()
-            .any(|c| matches!(c, kodra_bytecode::Constant::Str(_)));
-        let str_prop_cache_slot = if has_get_elem && has_str_const && chunk.code.len() <= 128 {
-            Some(b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                48,
                 3,
             )))
         } else {
@@ -8274,7 +8613,10 @@ fn compile_boxed_body(
 
         // Step 4B: preload own closure upvalue byte offsets (`uv_id * 16`) & cached `upvalues_ptr`
         let has_own_upvalues = !chunk.upvalues.is_empty();
-        let has_upvalue_ops = has_own_upvalues || has_captured_locals || !inlined_closures.is_empty();
+        let has_upvalue_ops = has_own_upvalues
+            || has_captured_locals
+            || !inlined_closures.is_empty()
+            || any_boxed_inline_uses_upvalues;
         let upvalues_ptr_var: Option<Variable> = if has_upvalue_ops {
             let v = b.declare_var(ptr_ty);
             let init_uvp = b.ins().load(ptr_ty, mem_trusted, vm_ptr, VM_UPVALUES_PTR_OFFSET);
@@ -8383,6 +8725,30 @@ fn compile_boxed_body(
             reg_vars.push(var);
         }
 
+        // Wave 6B SROA: scalar SSA variables per non-escaping virtual object literal (+ optional
+        // `fallback_obj_var` initialized to `Value::EMPTY` for monomorphic inlined call returns).
+        let empty_val_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+        let mut sroa_field_vars: Vec<Vec<Variable>> = Vec::with_capacity(sroa_plan.sites.len());
+        let mut sroa_fallback_vars: Vec<Option<Variable>> =
+            Vec::with_capacity(sroa_plan.sites.len());
+        for site in &sroa_plan.sites {
+            let mut fvs = Vec::with_capacity(site.keys.len());
+            for _ in 0..site.keys.len() {
+                let fv = b.declare_var(types::I64);
+                b.def_var(fv, undef_c);
+                fvs.push(fv);
+            }
+            sroa_field_vars.push(fvs);
+            let fb_var = if site.is_call_return {
+                let v = b.declare_var(types::I64);
+                b.def_var(v, empty_val_c);
+                Some(v)
+            } else {
+                None
+            };
+            sroa_fallback_vars.push(fb_var);
+        }
+
         // SSA verified object address cache for repeated monomorphic property reads/writes
         let mut shape_cache: Vec<ShapeCacheEntry> = Vec::with_capacity(hot_shapes.len());
         for &((reg, shape_id), _) in &hot_shapes {
@@ -8393,7 +8759,6 @@ fn compile_boxed_body(
 
         // SSA inline property value cache for dominated redundant `GetProp` elimination (CSE).
         // Initialized/invalidated with `Value::EMPTY` (which no valid JS value can ever equal).
-        let empty_val_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
         let mut prop_val_cache: Vec<PropValCacheEntry> = Vec::with_capacity(hot_prop_vals.len());
         for &((reg, shape_id, slot), _) in &hot_prop_vals {
             let var = b.declare_var(types::I64);
@@ -8467,15 +8832,6 @@ fn compile_boxed_body(
         if let Some(dslot) = dv_cache_slot {
             let dbase = b.ins().stack_addr(ptr_ty, dslot, 0);
             b.ins().store(mem_trusted, zero_i64, dbase, 0);
-        }
-
-        // Initialize 3-entry LRU plain-obj string-prop cache stack slot (`shape_id = u32::MAX`)
-        if let Some(spslot) = str_prop_cache_slot {
-            let spbase = b.ins().stack_addr(ptr_ty, spslot, 0);
-            let empty_shape_i32 = b.ins().iconst(types::I32, u32::MAX as i64);
-            b.ins().store(mem_trusted, empty_shape_i32, spbase, 0);
-            b.ins().store(mem_trusted, empty_shape_i32, spbase, 16);
-            b.ins().store(mem_trusted, empty_shape_i32, spbase, 32);
         }
 
         // Per-site 2-entry negative equality cache (`neq0@0, neq1@8`, init to 0) for `StrictEq*`
@@ -8891,6 +9247,24 @@ fn compile_boxed_body(
                     b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
                     b.switch_to_block(ok_ret);
                     b.ins().return_(&[tres]);
+                } else if let Some(ts_fref) = ts_num_direct_fref {
+                    let fallback_blk = pc_blocks[&0];
+                    let mut ts_args = Vec::with_capacity(1 + param_count);
+                    ts_args.push(vm_ptr);
+                    ts_args.extend_from_slice(&unpacked);
+                    let tcall = b.ins().call(ts_fref, &ts_args);
+                    let tres = b.inst_results(tcall)[0];
+                    let exc_c = b.ins().iconst(types::I64, JIT_EXCEPTION_BITS as i64);
+                    let is_exc = b.ins().icmp(IntCC::Equal, tres, exc_c);
+                    let not_exc = b.create_block();
+                    b.ins().brif(is_exc, exc_block, &[], not_exc, &[]);
+                    b.switch_to_block(not_exc);
+                    let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                    let is_bail = b.ins().icmp(IntCC::Equal, tres, empty_c);
+                    let ok_ret = b.create_block();
+                    b.ins().brif(is_bail, fallback_blk, &[], ok_ret, &[]);
+                    b.switch_to_block(ok_ret);
+                    b.ins().return_(&[tres]);
                 } else {
                     b.ins().jump(pc_blocks[&0], &[]);
                 }
@@ -8950,9 +9324,41 @@ fn compile_boxed_body(
 
                         b.switch_to_block(gc_spill_blk);
                         let live_bits = &live_in[tgt_pc];
+                        // Materialize any live local-literal SROA objects ONCE per site before spilling!
+                        let mut materialized_sroa: FxHashMap<usize, ClVal> = FxHashMap::default();
+                        let mut reg_to_sroa: FxHashMap<usize, usize> = FxHashMap::default();
+                        if let Some(live_list) = sroa_plan.live_at_backedge.get(&tgt_pc) {
+                            let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                            for &(r, sid) in live_list {
+                                reg_to_sroa.insert(r, sid);
+                                if !materialized_sroa.contains_key(&sid) {
+                                    let site = &sroa_plan.sites[sid];
+                                    let fvs = &sroa_field_vars[sid];
+                                    for (fi, &fv) in fvs.iter().enumerate() {
+                                        let v = b.use_var(fv);
+                                        b.ins().store(mem_trusted, v, buf_ptr, (fi * 8) as i32);
+                                    }
+                                    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+                                    let site_c = b
+                                        .ins()
+                                        .iconst(types::I32, site.obj_site_idx.unwrap() as i64);
+                                    let cnt_c = b.ins().iconst(types::I32, fvs.len() as i64);
+                                    let mcall = b.ins().call(
+                                        h.new_object_literal,
+                                        &[vm_ptr, ch_c, site_c, buf_ptr, cnt_c],
+                                    );
+                                    let mobj = b.inst_results(mcall)[0];
+                                    materialized_sroa.insert(sid, mobj);
+                                }
+                            }
+                        }
                         for r in 0..max_regs {
                             if (live_bits[r / 64] & (1u64 << (r % 64))) != 0 {
-                                let rv = b.use_var(reg_vars[r]);
+                                let rv = if let Some(&sid) = reg_to_sroa.get(&r) {
+                                    materialized_sroa[&sid]
+                                } else {
+                                    b.use_var(reg_vars[r])
+                                };
                                 b.ins().store(mem_trusted, rv, spill_ptr, (r * 8) as i32);
                             }
                         }
@@ -9062,13 +9468,6 @@ fn compile_boxed_body(
                 let dbase = b.ins().stack_addr(ptr_ty, dslot, 0);
                 let z64 = b.ins().iconst(types::I64, 0);
                 b.ins().store(mem_trusted, z64, dbase, 0);
-            }
-            if let Some(spslot) = str_prop_cache_slot {
-                let spbase = b.ins().stack_addr(ptr_ty, spslot, 0);
-                let inv = b.ins().iconst(types::I32, u32::MAX as i64);
-                b.ins().store(mem_trusted, inv, spbase, 0);
-                b.ins().store(mem_trusted, inv, spbase, 16);
-                b.ins().store(mem_trusted, inv, spbase, 32);
             }
         };
 
@@ -9564,112 +9963,6 @@ fn compile_boxed_body(
             let flag = b.inst_results(call)[0];
             let eq_s = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
             b.ins().brif(eq_s, on_eq, &[], on_neq, &[]);
-        };
-
-        let emit_str_prop_slot_lookup = |b: &mut FunctionBuilder,
-                                         spslot: StackSlot,
-                                         obj: ClVal,
-                                         key: ClVal,
-                                         slow: Block,
-                                         done: Block| {
-            let sp_oid32 = b.ins().ireduce(types::I32, obj);
-            let sp_oid = b.ins().uextend(ptr_ty, sp_oid32);
-            let sp_objs = b.use_var(objs_ptr_var);
-            let sp_off = b.ins().ishl_imm_u(sp_oid, 6);
-            let sp_addr = b.ins().iadd(sp_objs, sp_off);
-            let sp_kind = b.ins().load(types::I8, mem_trusted, sp_addr, 4);
-            let sp_flags = b.ins().load(types::I8, mem_trusted, sp_addr, 5);
-            let is_plain = b.ins().icmp_imm_s(
-                IntCC::Equal,
-                sp_kind,
-                kodra_vm::ObjKind::Plain as i64,
-            );
-            let no_meta_bits = b
-                .ins()
-                .band_imm_u(sp_flags, kodra_vm::FLAG_HAS_OWN_META as i64);
-            let no_meta = b.ins().icmp_imm_s(IntCC::Equal, no_meta_bits, 0);
-            let plain_ok = b.ins().band(is_plain, no_meta);
-            let sp_chk0 = b.create_block();
-            b.ins().brif(plain_ok, sp_chk0, &[], slow, &[]);
-
-            b.switch_to_block(sp_chk0);
-            let sp_shape = b.ins().load(types::I32, mem_trusted, sp_addr, 0);
-            let spbase = b.ins().stack_addr(ptr_ty, spslot, 0);
-            let sp_hit_blk = b.create_block();
-            b.append_block_param(sp_hit_blk, types::I32);
-            let sp_chk1 = b.create_block();
-            let sp_chk2 = b.create_block();
-            let sp_miss = b.create_block();
-
-            let c0s = b.ins().load(types::I32, mem_trusted, spbase, 0);
-            let c0o = b.ins().load(types::I32, mem_trusted, spbase, 4);
-            let c0k = b.ins().load(types::I64, mem_trusted, spbase, 8);
-            let m0s = b.ins().icmp(IntCC::Equal, sp_shape, c0s);
-            let m0k = b.ins().icmp(IntCC::Equal, key, c0k);
-            let m0 = b.ins().band(m0s, m0k);
-            b.ins()
-                .brif(m0, sp_hit_blk, &[c0o.into()], sp_chk1, &[]);
-
-            b.switch_to_block(sp_chk1);
-            let c1s = b.ins().load(types::I32, mem_trusted, spbase, 16);
-            let c1o = b.ins().load(types::I32, mem_trusted, spbase, 20);
-            let c1k = b.ins().load(types::I64, mem_trusted, spbase, 24);
-            let m1s = b.ins().icmp(IntCC::Equal, sp_shape, c1s);
-            let m1k = b.ins().icmp(IntCC::Equal, key, c1k);
-            let m1 = b.ins().band(m1s, m1k);
-            b.ins()
-                .brif(m1, sp_hit_blk, &[c1o.into()], sp_chk2, &[]);
-
-            b.switch_to_block(sp_chk2);
-            let c2s = b.ins().load(types::I32, mem_trusted, spbase, 32);
-            let c2o = b.ins().load(types::I32, mem_trusted, spbase, 36);
-            let c2k = b.ins().load(types::I64, mem_trusted, spbase, 40);
-            let m2s = b.ins().icmp(IntCC::Equal, sp_shape, c2s);
-            let m2k = b.ins().icmp(IntCC::Equal, key, c2k);
-            let m2 = b.ins().band(m2s, m2k);
-            b.ins()
-                .brif(m2, sp_hit_blk, &[c2o.into()], sp_miss, &[]);
-
-            b.switch_to_block(sp_hit_blk);
-            let byte_off32 = b.block_params(sp_hit_blk)[0];
-            let byte_off = b.ins().uextend(ptr_ty, byte_off32);
-            let prop_ptr = b.ins().iadd(sp_addr, byte_off);
-            let loaded_v = b.ins().load(types::I64, mem_trusted, prop_ptr, 0);
-            b.ins().jump(done, &[loaded_v.into()]);
-
-            b.switch_to_block(sp_miss);
-            b.set_cold_block(sp_miss);
-            let slot_out_addr = b.ins().stack_addr(ptr_ty, str_prop_slot_out, 0);
-            let sp_call = b.ins().call(
-                h.get_own_str_prop_slot,
-                &[vm_ptr, obj, key, slot_out_addr],
-            );
-            let sp_res = b.inst_results(sp_call)[0];
-            let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
-            let sp_hit = b.ins().icmp(IntCC::NotEqual, sp_res, empty_c);
-            let sp_fill = b.create_block();
-            b.ins().brif(sp_hit, sp_fill, &[], slow, &[]);
-
-            b.switch_to_block(sp_fill);
-            let slot32 = b.ins().load(types::I32, mem_trusted, slot_out_addr, 0);
-            let can_cache = b.ins().icmp_imm_s(IntCC::NotEqual, slot32, -1);
-            let do_fill = b.create_block();
-            b.ins()
-                .brif(can_cache, do_fill, &[], done, &[sp_res.into()]);
-
-            b.switch_to_block(do_fill);
-            let slot_sh = b.ins().ishl_imm_u(slot32, 3);
-            let new_off32 = b.ins().iadd_imm_s(slot_sh, 16);
-            b.ins().store(mem_trusted, c1s, spbase, 32);
-            b.ins().store(mem_trusted, c1o, spbase, 36);
-            b.ins().store(mem_trusted, c1k, spbase, 40);
-            b.ins().store(mem_trusted, c0s, spbase, 16);
-            b.ins().store(mem_trusted, c0o, spbase, 20);
-            b.ins().store(mem_trusted, c0k, spbase, 24);
-            b.ins().store(mem_trusted, sp_shape, spbase, 0);
-            b.ins().store(mem_trusted, new_off32, spbase, 4);
-            b.ins().store(mem_trusted, key, spbase, 8);
-            b.ins().jump(done, &[sp_res.into()]);
         };
 
         let emit_known_builtin_call_this = |b: &mut FunctionBuilder,
@@ -11007,6 +11300,30 @@ fn compile_boxed_body(
                     invalidate_reg(&mut b, ins.dst);
                 }
                 Op::Not => {
+                    if let Some(&sid) = sroa_plan.truthy_or_coercible_at.get(&pc) {
+                        let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let cold = b.create_block();
+                            b.set_cold_block(cold);
+                            let done = b.create_block();
+                            b.append_block_param(done, types::I64);
+                            b.ins().brif(is_virt, done, &[f_c.into()], cold, &[]);
+                            b.switch_to_block(cold);
+                            let cond = emit_truthy_cond(&mut b, fb_v);
+                            let t_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                            let sres = b.ins().select(cond, f_c, t_c);
+                            b.ins().jump(done, &[sres.into()]);
+                            b.switch_to_block(done);
+                            let res = b.block_params(done)[0];
+                            b.def_var(reg_vars[ins.dst as usize], res);
+                        } else {
+                            b.def_var(reg_vars[ins.dst as usize], f_c);
+                        }
+                        invalidate_reg(&mut b, ins.dst);
+                        continue;
+                    }
                     let v = b.use_var(reg_vars[ins.a as usize]);
                     let cond = emit_truthy_cond(&mut b, v);
                     let f_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
@@ -11205,16 +11522,53 @@ fn compile_boxed_body(
                     terminated = true;
                 }
                 Op::JumpIfFalse | Op::JumpIfTrue => {
-                    let v = b.use_var(reg_vars[ins.dst as usize]);
-                    let cond = emit_truthy_cond(&mut b, v);
                     let tgt_pc = ins.get_u32() as usize;
                     let raw_target = pc_blocks[&tgt_pc];
+                    let fall = pc_blocks[&(pc + 1)];
+                    if let Some(&sid) = sroa_plan.truthy_or_coercible_at.get(&pc) {
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let cold = b.create_block();
+                            b.set_cold_block(cold);
+                            let target = if tgt_pc <= pc {
+                                b.create_block()
+                            } else {
+                                raw_target
+                            };
+                            if ins.op == Op::JumpIfFalse {
+                                b.ins().brif(is_virt, fall, &[], cold, &[]);
+                            } else {
+                                b.ins().brif(is_virt, target, &[], cold, &[]);
+                            }
+                            b.switch_to_block(cold);
+                            let cond = emit_truthy_cond(&mut b, fb_v);
+                            if ins.op == Op::JumpIfFalse {
+                                b.ins().brif(cond, fall, &[], target, &[]);
+                            } else {
+                                b.ins().brif(cond, target, &[], fall, &[]);
+                            }
+                            if tgt_pc <= pc {
+                                b.switch_to_block(target);
+                                emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
+                            }
+                        } else if ins.op == Op::JumpIfFalse {
+                            b.ins().jump(fall, &[]);
+                        } else if tgt_pc <= pc {
+                            emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
+                        } else {
+                            b.ins().jump(raw_target, &[]);
+                        }
+                        terminated = true;
+                        continue;
+                    }
+                    let v = b.use_var(reg_vars[ins.dst as usize]);
+                    let cond = emit_truthy_cond(&mut b, v);
                     let target = if tgt_pc <= pc {
                         b.create_block()
                     } else {
                         raw_target
                     };
-                    let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfFalse {
                         b.ins().brif(cond, fall, &[], target, &[]);
                     } else {
@@ -11227,20 +11581,61 @@ fn compile_boxed_body(
                     terminated = true;
                 }
                 Op::JumpIfNullish | Op::JumpIfNotNullish => {
+                    let tgt_pc = ins.get_u32() as usize;
+                    let raw_target = pc_blocks[&tgt_pc];
+                    let fall = pc_blocks[&(pc + 1)];
+                    if let Some(&sid) = sroa_plan.truthy_or_coercible_at.get(&pc) {
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let cold = b.create_block();
+                            b.set_cold_block(cold);
+                            let target = if tgt_pc <= pc {
+                                b.create_block()
+                            } else {
+                                raw_target
+                            };
+                            if ins.op == Op::JumpIfNullish {
+                                b.ins().brif(is_virt, fall, &[], cold, &[]);
+                            } else {
+                                b.ins().brif(is_virt, target, &[], cold, &[]);
+                            }
+                            b.switch_to_block(cold);
+                            let u_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
+                            let n_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                            let is_u = b.ins().icmp(IntCC::Equal, fb_v, u_c);
+                            let is_n = b.ins().icmp(IntCC::Equal, fb_v, n_c);
+                            let is_nullish = b.ins().bor(is_u, is_n);
+                            if ins.op == Op::JumpIfNullish {
+                                b.ins().brif(is_nullish, target, &[], fall, &[]);
+                            } else {
+                                b.ins().brif(is_nullish, fall, &[], target, &[]);
+                            }
+                            if tgt_pc <= pc {
+                                b.switch_to_block(target);
+                                emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
+                            }
+                        } else if ins.op == Op::JumpIfNullish {
+                            b.ins().jump(fall, &[]);
+                        } else if tgt_pc <= pc {
+                            emit_backedge_poll(&mut b, tgt_pc, raw_target, true);
+                        } else {
+                            b.ins().jump(raw_target, &[]);
+                        }
+                        terminated = true;
+                        continue;
+                    }
                     let v = b.use_var(reg_vars[ins.dst as usize]);
                     let u_c = b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64);
                     let n_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
                     let is_u = b.ins().icmp(IntCC::Equal, v, u_c);
                     let is_n = b.ins().icmp(IntCC::Equal, v, n_c);
                     let is_nullish = b.ins().bor(is_u, is_n);
-                    let tgt_pc = ins.get_u32() as usize;
-                    let raw_target = pc_blocks[&tgt_pc];
                     let target = if tgt_pc <= pc {
                         b.create_block()
                     } else {
                         raw_target
                     };
-                    let fall = pc_blocks[&(pc + 1)];
                     if ins.op == Op::JumpIfNullish {
                         b.ins().brif(is_nullish, target, &[], fall, &[]);
                     } else {
@@ -11360,6 +11755,15 @@ fn compile_boxed_body(
                     let count = ins.flags as usize;
                     let base_r = ins.b as usize;
                     let site_idx = ins.a as usize;
+                    if let Some(&sid) = sroa_plan.alloc_by_pc.get(&pc) {
+                        for i in 0..count {
+                            let fv = b.use_var(reg_vars[base_r + i]);
+                            b.def_var(sroa_field_vars[sid][i], fv);
+                        }
+                        b.def_var(reg_vars[ins.dst as usize], undef_c);
+                        invalidate_reg(&mut b, ins.dst);
+                        continue;
+                    }
                     let site_inline_ok = count <= INLINE_SLOTS
                         && chunk
                             .obj_sites
@@ -11433,6 +11837,38 @@ fn compile_boxed_body(
                 }
                 Op::GetProp => {
                     if boxed_fused_get_pcs.contains(&pc) {
+                        continue;
+                    }
+                    if let Some(&(sid, fidx)) = sroa_plan.get_prop_at.get(&pc) {
+                        let fval = b.use_var(sroa_field_vars[sid][fidx]);
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let cold = b.create_block();
+                            b.set_cold_block(cold);
+                            let done = b.create_block();
+                            b.append_block_param(done, types::I64);
+                            b.ins().brif(is_virt, done, &[fval.into()], cold, &[]);
+
+                            b.switch_to_block(cold);
+                            let ic_c = b.ins().iconst(types::I32, ins.b as i64);
+                            let site_c = b.ins().iconst(
+                                types::I64,
+                                (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                            );
+                            let call = b.ins().call(h.get_prop, &[vm_ptr, fb_v, ic_c, site_c]);
+                            let sres = b.inst_results(call)[0];
+                            emit_check_exc(&mut b, sres);
+                            on_vm_mutating_call(&mut b);
+                            b.ins().jump(done, &[sres.into()]);
+
+                            b.switch_to_block(done);
+                            let res = b.block_params(done)[0];
+                            b.def_var(reg_vars[ins.dst as usize], res);
+                        } else {
+                            b.def_var(reg_vars[ins.dst as usize], fval);
+                        }
+                        invalidate_reg(&mut b, ins.dst);
                         continue;
                     }
                     let ic_idx = ins.b as usize;
@@ -11973,6 +12409,41 @@ fn compile_boxed_body(
                     on_vm_mutating_call(&mut b);
                 }
                 Op::SetProp => {
+                    if let Some(&(sid, fidx)) = sroa_plan.set_prop_at.get(&pc) {
+                        let val = b.use_var(reg_vars[ins.a as usize]);
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let virt_blk = b.create_block();
+                            let cold = b.create_block();
+                            b.set_cold_block(cold);
+                            let done = b.create_block();
+                            b.ins().brif(is_virt, virt_blk, &[], cold, &[]);
+
+                            b.switch_to_block(virt_blk);
+                            b.def_var(sroa_field_vars[sid][fidx], val);
+                            b.ins().jump(done, &[]);
+
+                            b.switch_to_block(cold);
+                            let ic_c = b.ins().iconst(types::I32, ins.b as i64);
+                            let site_c = b.ins().iconst(
+                                types::I64,
+                                (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                            );
+                            let call = b
+                                .ins()
+                                .call(h.set_prop, &[vm_ptr, fb_v, val, ic_c, site_c]);
+                            let status = b.inst_results(call)[0];
+                            emit_check_exc(&mut b, status);
+                            on_vm_mutating_call(&mut b);
+                            b.ins().jump(done, &[]);
+
+                            b.switch_to_block(done);
+                        } else {
+                            b.def_var(sroa_field_vars[sid][fidx], val);
+                        }
+                        continue;
+                    }
                     let obj = b.use_var(reg_vars[ins.dst as usize]);
                     let val = b.use_var(reg_vars[ins.a as usize]);
                     let ic_idx = ins.b as usize;
@@ -12540,13 +13011,15 @@ fn compile_boxed_body(
                         let res = b.block_params(done)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
-                    } else if reg_plain_hints.get(ins.a as usize).copied().unwrap_or(false)
-                        && str_prop_cache_slot.is_some()
-                    {
-                        // Ultra-compact specialized plain-object string-key load (`out[cfg.plan]`),
-                        // skipping all dense-array & TypedArray blocks when `ins.a` is plain-only!
-                        let spslot = str_prop_cache_slot.unwrap();
+                    } else if reg_plain_hints.get(ins.a as usize).copied().unwrap_or(false) {
+                        // Ultra-compact specialized plain-object string-key load (`out[cfg.plan]`)
+                        // backed by a GC-sound 3-way runtime `(shape_id, str_id, gc_gen) -> byte_off` IC!
+                        let mut cell = Box::new(ts_typed::StrElemIcCell::EMPTY);
+                        let cell_ptr_u = (&mut *cell as *mut ts_typed::StrElemIcCell) as usize;
+                        str_elem_ic_cells.push(cell);
+
                         let slow = b.create_block();
+                        b.set_cold_block(slow);
                         let done = b.create_block();
                         b.append_block_param(done, types::I64);
 
@@ -12561,7 +13034,20 @@ fn compile_boxed_body(
                         b.ins().brif(is_obj_str, fast_str_prop, &[], slow, &[]);
 
                         b.switch_to_block(fast_str_prop);
-                        emit_str_prop_slot_lookup(&mut b, spslot, obj, key, slow, done);
+                        let sp_objs = b.use_var(objs_ptr_var);
+                        ts_typed::emit_str_elem_ic_lookup(
+                            &mut b,
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            sp_objs,
+                            obj,
+                            key,
+                            cell_ptr_u,
+                            h.get_str_elem_fill_ic,
+                            slow,
+                            done,
+                        );
 
                         b.switch_to_block(slow);
                         let call = b.ins().call(h.get_elem, &[vm_ptr, obj, key]);
@@ -12846,8 +13332,8 @@ fn compile_boxed_body(
                         &[],
                     );
 
-                    // Non-mutating plain-object string-key lookup (`out[cfg.plan]`)
-                    // with 3-entry LRU SSA `(shape_id, key_bits) -> inline_byte_offset` cache!
+                    // Non-mutating plain-object string-key lookup (`obj[k]`) backed by a
+                    // GC-sound 3-way runtime `(shape_id, str_id, gc_gen) -> byte_off` IC!
                     b.switch_to_block(chk_str_key);
                     let str_tag = b.ins().iconst(types::I64, TAG_STR as i64);
                     let x_skey = b.ins().bxor(key, str_tag);
@@ -12858,19 +13344,23 @@ fn compile_boxed_body(
                     b.ins().brif(is_obj_str, fast_str_prop, &[], slow, &[]);
 
                     b.switch_to_block(fast_str_prop);
-                    if let Some(spslot) = str_prop_cache_slot {
-                        emit_str_prop_slot_lookup(&mut b, spslot, obj, key, slow, done);
-                    } else {
-                        let slot_out_addr = b.ins().stack_addr(ptr_ty, str_prop_slot_out, 0);
-                        let sp_call = b.ins().call(
-                            h.get_own_str_prop_slot,
-                            &[vm_ptr, obj, key, slot_out_addr],
-                        );
-                        let sp_res = b.inst_results(sp_call)[0];
-                        let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
-                        let sp_hit = b.ins().icmp(IntCC::NotEqual, sp_res, empty_c);
-                        b.ins().brif(sp_hit, done, &[sp_res.into()], slow, &[]);
-                    }
+                    let mut cell = Box::new(ts_typed::StrElemIcCell::EMPTY);
+                    let cell_ptr_u = (&mut *cell as *mut ts_typed::StrElemIcCell) as usize;
+                    str_elem_ic_cells.push(cell);
+                    let sp_objs = b.use_var(objs_ptr_var);
+                    ts_typed::emit_str_elem_ic_lookup(
+                        &mut b,
+                        ptr_ty,
+                        mem_trusted,
+                        vm_ptr,
+                        sp_objs,
+                        obj,
+                        key,
+                        cell_ptr_u,
+                        h.get_str_elem_fill_ic,
+                        slow,
+                        done,
+                    );
 
                     b.switch_to_block(fast_load);
                     let dptr = b.block_params(fast_load)[0];
@@ -13871,6 +14361,155 @@ fn compile_boxed_body(
                         let res = b.block_params(done_blk)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
+                    } else if let Some(inline_targets) = boxed_call_inlines.get(&pc) {
+                        let mut arg_vals = Vec::with_capacity(argc);
+                        for i in 0..argc {
+                            arg_vals.push(b.use_var(reg_vars[arg_base + i]));
+                        }
+                        let call_sroa_sid = sroa_plan.call_ret_by_pc.get(&pc).copied();
+                        let slow_call = b.create_block();
+                        b.set_cold_block(slow_call);
+                        let done_blk = b.create_block();
+                        b.append_block_param(done_blk, types::I64);
+
+                        let is_obj = emit_is_tag(&mut b, callee, TAG_OBJ);
+                        let chk_cl = b.create_block();
+                        b.ins().brif(is_obj, chk_cl, &[], slow_call, &[]);
+
+                        b.switch_to_block(chk_cl);
+                        let objs_ptr = b.use_var(objs_ptr_var);
+                        let oid32 = b.ins().ireduce(types::I32, callee);
+                        let oid = b.ins().uextend(ptr_ty, oid32);
+                        let obj_off = b.ins().ishl_imm_u(oid, 6);
+                        let obj_addr = b.ins().iadd(objs_ptr, obj_off);
+                        let kind = b.ins().load(types::I8, mem_trusted, obj_addr, 4);
+                        let cid32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
+                        let is_cl = b.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            kind,
+                            kodra_vm::ObjKind::Closure as i64,
+                        );
+                        let chk_hdr = b.create_block();
+                        b.ins().brif(is_cl, chk_hdr, &[], slow_call, &[]);
+
+                        b.switch_to_block(chk_hdr);
+                        let cid = b.ins().uextend(ptr_ty, cid32);
+                        let chdrs_ptr = b.ins().load(
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            VM_CLOSURE_HEADERS_PTR_OFFSET,
+                        );
+                        let hdr_off = b.ins().ishl_imm_u(cid, 4);
+                        let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+                        let c_chunk32 = b.ins().load(types::I32, mem_trusted, hdr_addr, 0);
+
+                        for (ti, tgt) in inline_targets.iter().enumerate() {
+                            let is_last = ti + 1 == inline_targets.len();
+                            let next_blk = if is_last {
+                                slow_call
+                            } else {
+                                b.create_block()
+                            };
+                            let hit_blk = b.create_block();
+                            let cm = b.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                c_chunk32,
+                                tgt.expected_chunk_idx as i64,
+                            );
+                            b.ins().brif(cm, hit_blk, &[], next_blk, &[]);
+
+                            b.switch_to_block(hit_blk);
+                            let callee_uv_ptr = if tgt.plan.uses_upvalues {
+                                Some(b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8))
+                            } else {
+                                None
+                            };
+                            let sroa_vars =
+                                call_sroa_sid.map(|sid| sroa_field_vars[sid].as_slice());
+                            let mut bi_ctx = inline_method::BoxedInlineEmitCtx {
+                                vm,
+                                ptr_ty,
+                                mem_trusted,
+                                mem_plain,
+                                vm_ptr,
+                                objs_ptr_var,
+                                ov_hdrs_ptr_var,
+                                upvalues_ptr_var,
+                                scratch_slot,
+                                exc_block,
+                                expected_proto_epoch,
+                                f_add: h.add,
+                                f_sub: h.sub,
+                                f_mul: h.mul,
+                                f_div: h.div,
+                                f_rem: h.rem,
+                                f_inc_dec: h.inc_dec,
+                                f_neg_slow: h.neg_slow,
+                                f_lt: h.lt,
+                                f_lte: h.lte,
+                                f_strict_eq: h.strict_eq,
+                                f_is_truthy: h.is_truthy,
+                                f_get_global: h.get_global,
+                                f_get_prop: h.get_prop,
+                                f_set_prop: h.set_prop,
+                                f_load_str_const: h.load_str_const,
+                                f_call: h.call,
+                                f_refill_obj_slab: h.refill_obj_slab,
+                                f_resolve_obj_lit_shape: h.resolve_obj_lit_shape,
+                                site_shape_cells,
+                            };
+                            let res = inline_method::emit_boxed_inline_plan(
+                                &mut b,
+                                &mut bi_ctx,
+                                undef_this,
+                                None,
+                                callee_uv_ptr,
+                                &arg_vals,
+                                &tgt.plan,
+                                slow_call,
+                                sroa_vars,
+                            );
+                            if !tgt.plan.is_vm_non_mutating(sroa_vars.is_some()) {
+                                on_vm_mutating_call(&mut b);
+                            }
+                            b.ins().jump(done_blk, &[res.into()]);
+
+                            if !is_last {
+                                b.switch_to_block(next_blk);
+                            }
+                        }
+
+                        b.switch_to_block(slow_call);
+                        let buf_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, 0);
+                        for (ai, &av) in arg_vals.iter().enumerate() {
+                            b.ins().store(mem_trusted, av, buf_ptr, (ai * 8) as i32);
+                        }
+                        let argc_c = b.ins().iconst(types::I32, argc as i64);
+                        let site_c = b.ins().iconst(
+                            types::I64,
+                            (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                        );
+                        emit_compact_direct_jit_call(
+                            &mut b,
+                            callee,
+                            undef_this,
+                            false,
+                            buf_ptr,
+                            argc_c,
+                            site_c,
+                            done_blk,
+                        );
+
+                        b.switch_to_block(done_blk);
+                        let res = b.block_params(done_blk)[0];
+                        if let Some(sid) = call_sroa_sid {
+                            if let Some(fb_var) = sroa_fallback_vars[sid] {
+                                b.def_var(fb_var, res);
+                            }
+                        }
+                        b.def_var(reg_vars[ins.dst as usize], res);
+                        invalidate_reg(&mut b, ins.dst);
                     } else if let Some(target) = guarded_calls.get(&pc) {
                         let mut arg_vals = Vec::with_capacity(argc);
                         for i in 0..argc {
@@ -14060,6 +14699,7 @@ fn compile_boxed_body(
                     let recv = b.use_var(reg_vars[ins.b as usize]);
                     let arg_base = ins.b as usize + 1;
                     if let Some(fused_plan) = boxed_fused_calls.get(&pc) {
+                        let call_sroa_sid = sroa_plan.call_ret_by_pc.get(&pc).copied();
                         let deferred_ci = deferred_str_call_ci.get(&pc).copied();
                         let mut arg_vals = Vec::with_capacity(argc);
                         for i in 0..argc {
@@ -14238,6 +14878,73 @@ fn compile_boxed_body(
                                                 &arg_vals,
                                                 mplan,
                                             );
+                                            b.ins().jump(done_blk, &[res.into()]);
+                                        }
+                                        BoxedMethodTarget::BoxedInlined {
+                                            plan,
+                                            proto_closure_cid,
+                                        } => {
+                                            let callee_uv_ptr = proto_closure_cid.map(|cid| {
+                                                let chdrs_ptr = b.ins().load(
+                                                    ptr_ty,
+                                                    mem_trusted,
+                                                    vm_ptr,
+                                                    VM_CLOSURE_HEADERS_PTR_OFFSET,
+                                                );
+                                                let hdr_off = b
+                                                    .ins()
+                                                    .iconst(ptr_ty, ((cid as u64) * 16) as i64);
+                                                let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+                                                b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8)
+                                            });
+                                            let sroa_vars = call_sroa_sid
+                                                .map(|sid| sroa_field_vars[sid].as_slice());
+                                            let mut bi_ctx = inline_method::BoxedInlineEmitCtx {
+                                                vm,
+                                                ptr_ty,
+                                                mem_trusted,
+                                                mem_plain,
+                                                vm_ptr,
+                                                objs_ptr_var,
+                                                ov_hdrs_ptr_var,
+                                                upvalues_ptr_var,
+                                                scratch_slot,
+                                                exc_block,
+                                                expected_proto_epoch,
+                                                f_add: h.add,
+                                                f_sub: h.sub,
+                                                f_mul: h.mul,
+                                                f_div: h.div,
+                                                f_rem: h.rem,
+                                                f_inc_dec: h.inc_dec,
+                                                f_neg_slow: h.neg_slow,
+                                                f_lt: h.lt,
+                                                f_lte: h.lte,
+                                                f_strict_eq: h.strict_eq,
+                                                f_is_truthy: h.is_truthy,
+                                                f_get_global: h.get_global,
+                                                f_get_prop: h.get_prop,
+                                                f_set_prop: h.set_prop,
+                                                f_load_str_const: h.load_str_const,
+                                                f_call: h.call,
+                                                f_refill_obj_slab: h.refill_obj_slab,
+                                                f_resolve_obj_lit_shape: h.resolve_obj_lit_shape,
+                                                site_shape_cells,
+                                            };
+                                            let res = inline_method::emit_boxed_inline_plan(
+                                                &mut b,
+                                                &mut bi_ctx,
+                                                recv,
+                                                Some(recv_addr),
+                                                callee_uv_ptr,
+                                                &arg_vals,
+                                                plan,
+                                                slow_call,
+                                                sroa_vars,
+                                            );
+                                            if !plan.is_vm_non_mutating(sroa_vars.is_some()) {
+                                                on_vm_mutating_call(&mut b);
+                                            }
                                             b.ins().jump(done_blk, &[res.into()]);
                                         }
                                         BoxedMethodTarget::Builtin(kb) => {
@@ -14558,6 +15265,11 @@ fn compile_boxed_body(
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
+                        if let Some(sid) = call_sroa_sid {
+                            if let Some(fb_var) = sroa_fallback_vars[sid] {
+                                b.def_var(fb_var, res);
+                            }
+                        }
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     } else if let Some(target) = guarded_calls.get(&pc) {
@@ -14790,6 +15502,7 @@ fn compile_boxed_body(
                         }
                         let done_blk = b.create_block();
                         b.append_block_param(done_blk, types::I64);
+                        let call_sroa_sid = sroa_plan.call_ret_by_pc.get(&pc).copied();
 
                         if let Some(poly_targets) = poly_feedback_calls.get(&pc) {
                             let generic_blk = b.create_block();
@@ -14820,6 +15533,11 @@ fn compile_boxed_body(
                                 };
                                 let (t_shape, t_fn_bits) = match target {
                                     PolyFeedbackCallTarget::Inlined {
+                                        recv_shape,
+                                        expected_fn_bits,
+                                        ..
+                                    }
+                                    | PolyFeedbackCallTarget::BoxedInlined {
                                         recv_shape,
                                         expected_fn_bits,
                                         ..
@@ -14864,6 +15582,74 @@ fn compile_boxed_body(
                                             &arg_vals,
                                             plan,
                                         );
+                                        b.ins().jump(done_blk, &[res.into()]);
+                                    }
+                                    PolyFeedbackCallTarget::BoxedInlined {
+                                        proto_closure_cid,
+                                        plan,
+                                        ..
+                                    } => {
+                                        let callee_uv_ptr = proto_closure_cid.map(|cid| {
+                                            let chdrs_ptr = b.ins().load(
+                                                ptr_ty,
+                                                mem_trusted,
+                                                vm_ptr,
+                                                VM_CLOSURE_HEADERS_PTR_OFFSET,
+                                            );
+                                            let hdr_off = b
+                                                .ins()
+                                                .iconst(ptr_ty, ((cid as u64) * 16) as i64);
+                                            let hdr_addr = b.ins().iadd(chdrs_ptr, hdr_off);
+                                            b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8)
+                                        });
+                                        let sroa_vars = call_sroa_sid
+                                            .map(|sid| sroa_field_vars[sid].as_slice());
+                                        let mut bi_ctx = inline_method::BoxedInlineEmitCtx {
+                                            vm,
+                                            ptr_ty,
+                                            mem_trusted,
+                                            mem_plain,
+                                            vm_ptr,
+                                            objs_ptr_var,
+                                            ov_hdrs_ptr_var,
+                                            upvalues_ptr_var,
+                                            scratch_slot,
+                                            exc_block,
+                                            expected_proto_epoch,
+                                            f_add: h.add,
+                                            f_sub: h.sub,
+                                            f_mul: h.mul,
+                                            f_div: h.div,
+                                            f_rem: h.rem,
+                                            f_inc_dec: h.inc_dec,
+                                            f_neg_slow: h.neg_slow,
+                                            f_lt: h.lt,
+                                            f_lte: h.lte,
+                                            f_strict_eq: h.strict_eq,
+                                            f_is_truthy: h.is_truthy,
+                                            f_get_global: h.get_global,
+                                            f_get_prop: h.get_prop,
+                                            f_set_prop: h.set_prop,
+                                            f_load_str_const: h.load_str_const,
+                                            f_call: h.call,
+                                            f_refill_obj_slab: h.refill_obj_slab,
+                                            f_resolve_obj_lit_shape: h.resolve_obj_lit_shape,
+                                            site_shape_cells,
+                                        };
+                                        let res = inline_method::emit_boxed_inline_plan(
+                                            &mut b,
+                                            &mut bi_ctx,
+                                            recv,
+                                            Some(recv_addr),
+                                            callee_uv_ptr,
+                                            &arg_vals,
+                                            plan,
+                                            generic_blk,
+                                            sroa_vars,
+                                        );
+                                        if !plan.is_vm_non_mutating(sroa_vars.is_some()) {
+                                            on_vm_mutating_call(&mut b);
+                                        }
                                         b.ins().jump(done_blk, &[res.into()]);
                                     }
                                     PolyFeedbackCallTarget::DirectJit {
@@ -15060,6 +15846,11 @@ fn compile_boxed_body(
 
                         b.switch_to_block(done_blk);
                         let res = b.block_params(done_blk)[0];
+                        if let Some(sid) = call_sroa_sid {
+                            if let Some(fb_var) = sroa_fallback_vars[sid] {
+                                b.def_var(fb_var, res);
+                            }
+                        }
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     }
@@ -15315,6 +16106,29 @@ fn compile_boxed_body(
                     invalidate_reg(&mut b, ins.dst);
                 }
                 Op::RequireObjectCoercible => {
+                    if let Some(&sid) = sroa_plan.truthy_or_coercible_at.get(&pc) {
+                        if let Some(fb_var) = sroa_fallback_vars[sid] {
+                            let fb_v = b.use_var(fb_var);
+                            let is_virt = b.ins().icmp(IntCC::Equal, fb_v, empty_val_c);
+                            let chk_blk = b.create_block();
+                            b.set_cold_block(chk_blk);
+                            let ok_blk = b.create_block();
+                            b.ins().brif(is_virt, ok_blk, &[], chk_blk, &[]);
+                            b.switch_to_block(chk_blk);
+                            let null_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
+                            let is_null = b.ins().icmp(IntCC::Equal, fb_v, null_c);
+                            let is_undef = b.ins().icmp(IntCC::Equal, fb_v, undef_c);
+                            let is_nullish = b.ins().bor(is_null, is_undef);
+                            let throw_blk = b.create_block();
+                            b.set_cold_block(throw_blk);
+                            b.ins().brif(is_nullish, throw_blk, &[], ok_blk, &[]);
+                            b.switch_to_block(throw_blk);
+                            let _ = b.ins().call(h.require_object_coercible, &[vm_ptr, fb_v]);
+                            b.ins().jump(exc_block, &[]);
+                            b.switch_to_block(ok_blk);
+                        }
+                        continue;
+                    }
                     let val_v = b.use_var(reg_vars[ins.a as usize]);
                     let null_c = b.ins().iconst(types::I64, Value::NULL.bits() as i64);
                     let is_null = b.ins().icmp(IntCC::Equal, val_v, null_c);
@@ -16821,6 +17635,47 @@ impl JitBackend for LazyCraneliftJit {
     }
 
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
+            return JitCompileOutcome::Ineligible("chunk_oob");
+        };
+        if let Err(reason) = jittable_reason(vm, chunk) {
+            return JitCompileOutcome::Ineligible(reason);
+        }
+        if vm.jit_tiers.get(chunk_idx) == Some(&kodra_vm::JIT_TIER_BASELINE) {
+            let has_backedge = chunk.code.iter().enumerate().any(|(pc, ins)| match ins.op {
+                Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => (ins.get_u32() as usize) <= pc,
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => (ins.b as usize) <= pc,
+                _ => false,
+            });
+            if !has_backedge && chunk.type_hints.is_none() {
+                let self_global = detect_self_global(vm, chunk, chunk_idx);
+                let (use_opt, use_single_pass) =
+                    CraneliftJit::select_boxed_tier(vm, chunk, self_global.is_some());
+                if !use_opt && use_single_pass {
+                    let bitwise_only_regs = compute_bitwise_only_regs(chunk);
+                    let has_real_upgrade = analyze_pure_i32(chunk, self_global).is_some()
+                        || analyze_spec_loop_kernel(vm, chunk, chunk_idx).is_some()
+                        || typed_array::analyze_ta_i32_kernel(vm, chunk, &bitwise_only_regs)
+                            .is_some()
+                        || (chunk.param_count == 2 && analyze_pure_obj_cmp2(vm, chunk).is_some())
+                        || (chunk.code.len() <= 128
+                            && inline_method::has_actionable_call_feedback_inline(vm, chunk_idx))
+                        || escape::has_sroa_candidate(vm, chunk);
+                    if !has_real_upgrade {
+                        return JitCompileOutcome::Ineligible("stay_baseline");
+                    }
+                }
+            }
+        }
         self.compile_chunk_detailed(vm, chunk_idx)
     }
 
@@ -16957,7 +17812,19 @@ impl CraneliftJit {
             })
             .count();
         let has_calls = call_count > 0;
+        let has_ts_hints = chunk.type_hints.is_some() && chunk.code.len() <= 128;
+        let has_chained_replace = !has_backedge
+            && !has_heavy_runtime_ops
+            && chunk.code.len() <= 64
+            && call_count >= 3
+            && {
+                let leaders = collect_block_leaders(chunk);
+                let prop_ics = intrinsics::synthesize_cold_prop_ics(vm, chunk);
+                !intrinsics::scan_chained_replace_all3(vm, chunk, &prop_ics, &leaders).is_empty()
+            };
         let use_opt = force_opt
+            || has_ts_hints
+            || has_chained_replace
             || (has_backedge
                 && chunk.code.len() <= 64
                 && call_count <= 2
@@ -17012,12 +17879,13 @@ impl CraneliftJit {
                 }
             }
         }
-        // Defer Tier-2 unboxed kernel candidates (`PureI32` / `SpecLoop` / `TaI32`) so the VM
-        // compiles them into their unboxed kernels on call #2 instead of locking them in OSR.
+        // Defer Tier-2 unboxed kernel candidates (`PureI32` / `SpecLoop` / `TaI32` / `TsNum`) so
+        // the VM compiles them into their unboxed kernels on call #2 instead of locking them in OSR.
         let bitwise_only_regs = compute_bitwise_only_regs(chunk);
         if analyze_pure_i32(chunk, None).is_some()
             || analyze_spec_loop_kernel(vm, chunk, chunk_idx).is_some()
             || typed_array::analyze_ta_i32_kernel(vm, chunk, &bitwise_only_regs).is_some()
+            || ts_typed::analyze_ts_numeric_kernel(vm, chunk).is_some()
         {
             return None;
         }
@@ -17072,6 +17940,7 @@ impl CraneliftJit {
             BoxedEntryMode::Osr { osr_pc, has_this },
             &mut self.site_shape_cells,
             &mut self.ic_cells,
+            &mut self.str_elem_ic_cells,
         )?;
         module.finalize_definitions().ok()?;
         let ptr = module.get_finalized_function(osr_id);
@@ -17087,29 +17956,7 @@ impl CraneliftJit {
         // Only enable `self_global` / `FastSelf` when the chunk actually loads its own global name
         // (avoids compiling a redundant FastSelf wrapper and blocking direct/guarded calls in
         // non-recursive global functions like `runClosures`, `runBinaryWorkload`, `parseLogs`!).
-        let self_global: Option<(u32, u64)> = if chunk.upvalues.is_empty() {
-            chunk.name.and_then(|name| {
-                if !chunk
-                    .code
-                    .iter()
-                    .any(|ins| ins.op == Op::GetGlobal && ins.get_u32() == name.0)
-                {
-                    return None;
-                }
-                let v = vm.get_global(name)?;
-                let oid = v.as_obj_id()?;
-                let obj = vm.heap.objects[oid as usize];
-                if obj.kind == kodra_vm::ObjKind::Closure
-                    && vm.heap.closures[obj.extra as usize].chunk_idx as usize == chunk_idx
-                {
-                    Some((name.0, v.bits()))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let self_global: Option<(u32, u64)> = detect_self_global(vm, chunk, chunk_idx);
 
         let bitwise_only_regs = compute_bitwise_only_regs(chunk);
         let pure_i32_plan = analyze_pure_i32(chunk, self_global);
@@ -17175,12 +18022,22 @@ impl CraneliftJit {
             None
         };
 
+        // Pre-analyze TypeScript `ChunkTypeHints` guarded unboxed numeric kernel.
+        let ts_num_plan = if pure_i32_plan.is_none() && ta_plan.is_none() {
+            ts_typed::analyze_ts_numeric_kernel(vm, chunk)
+        } else {
+            None
+        };
+
         // 3-tier Cranelift selection (shared with OSR):
-        // - `opt` (`speed` + Ion): unboxed kernels (`pure_i32` / `ta_i32`), recursive functions,
-        //   and compact hot helpers/callbacks/comparators (`<= 44` ops).
+        // - `opt` (`speed` + Ion): unboxed kernels (`pure_i32` / `ta_i32` / `ts_num`), recursive
+        //   functions, TS-typed chunks (`<= 128` ops), and compact hot helpers/callbacks/comparators.
         // - `mid` (`none` + Ion): register-heavy numeric/TypedArray/Map/Set inner loops.
         // - `fast` (`none` + single_pass Fastalloc): native/iterator/RegExp/String orchestrators.
-        let force_opt = pure_i32_plan.is_some() || ta_plan.is_some() || self_global.is_some();
+        let force_opt = pure_i32_plan.is_some()
+            || ta_plan.is_some()
+            || ts_num_plan.is_some()
+            || self_global.is_some();
         let (use_opt, use_single_pass) = Self::select_boxed_tier(vm, chunk, force_opt);
         if use_opt {
             if self.opt.is_none() {
@@ -17276,6 +18133,32 @@ impl CraneliftJit {
             None
         };
 
+        // 1c. Optional TypeScript `ChunkTypeHints` unboxed numeric `f64` kernel
+        let ts_num_kernel_id: Option<FuncId> = if let Some(ref ts_plan) = ts_num_plan {
+            let mut nsig = module.make_signature();
+            nsig.params.push(AbiParam::new(ptr_ty));
+            for _ in 0..param_count {
+                nsig.params.push(AbiParam::new(types::I64));
+            }
+            nsig.returns.push(AbiParam::new(types::I64));
+            let nname = format!("kodra_tsnum_{chunk_idx}_{base_id}");
+            let nid = module
+                .declare_function(&nname, Linkage::Local, &nsig)
+                .ok()?;
+            ts_typed::compile_ts_numeric_kernel(
+                module,
+                &mut self.builder_ctx,
+                &mut self.ctx,
+                nid,
+                helpers.check_interrupt,
+                chunk,
+                ts_plan,
+            )?;
+            Some(nid)
+        } else {
+            None
+        };
+
         // 2. Declare exported `JitFn(vm, this, args_ptr, argc) -> i64`
         let mut wrapper_sig = module.make_signature();
         wrapper_sig.params.push(AbiParam::new(ptr_ty));
@@ -17296,7 +18179,11 @@ impl CraneliftJit {
         let mut cmp2_id_opt: Option<FuncId> = None;
         if let (Some(sg), true) = (
             self_global,
-            has_call && !chunk.has_rest_param && param_count <= 4 && ta_kernel_id.is_none(),
+            has_call
+                && !chunk.has_rest_param
+                && param_count <= 4
+                && ta_kernel_id.is_none()
+                && ts_num_kernel_id.is_none(),
         ) {
             let mut fast_sig = module.make_signature();
             fast_sig.params.push(AbiParam::new(ptr_ty));
@@ -17330,6 +18217,7 @@ impl CraneliftJit {
                 },
                 &mut self.site_shape_cells,
                 &mut self.ic_cells,
+                &mut self.str_elem_ic_cells,
             )?;
             compile_fast_self_wrapper(
                 module,
@@ -17381,6 +18269,7 @@ impl CraneliftJit {
             && !chunk.has_rest_param
             && i32_kernel_info.is_none()
             && ta_kernel_id.is_none()
+            && ts_num_kernel_id.is_none()
             && param_count <= 2
         {
             let n_reg = if param_count == 2 { 2 } else { 1 };
@@ -17430,6 +18319,7 @@ impl CraneliftJit {
                         mode,
                         &mut self.site_shape_cells,
                         &mut self.ic_cells,
+                        &mut self.str_elem_ic_cells,
                     )?;
                 }
             } else {
@@ -17446,6 +18336,7 @@ impl CraneliftJit {
                     mode,
                     &mut self.site_shape_cells,
                     &mut self.ic_cells,
+                    &mut self.str_elem_ic_cells,
                 )?;
             }
             compile_direct_reg_wrapper(
@@ -17477,9 +18368,11 @@ impl CraneliftJit {
                     self_func_id: func_id,
                     i32_kernel: i32_kernel_info,
                     ta_kernel: ta_kernel_id,
+                    ts_num_kernel: ts_num_kernel_id,
                 },
                 &mut self.site_shape_cells,
                 &mut self.ic_cells,
+                &mut self.str_elem_ic_cells,
             )?;
         }
 
@@ -17498,13 +18391,38 @@ impl CraneliftJit {
             JitTier::PureI32
         } else if ta_kernel_id.is_some() {
             JitTier::SpecLoop
-        } else if use_opt {
+        } else if use_opt || ts_num_kernel_id.is_some() {
             JitTier::BoxedOpt
         } else {
             JitTier::BoxedFast
         };
         Some((jit_fn, tier))
     }
+}
+
+fn detect_self_global(vm: &Vm, chunk: &Chunk, chunk_idx: usize) -> Option<(u32, u64)> {
+    if !chunk.upvalues.is_empty() {
+        return None;
+    }
+    chunk.name.and_then(|name| {
+        if !chunk
+            .code
+            .iter()
+            .any(|ins| ins.op == Op::GetGlobal && ins.get_u32() == name.0)
+        {
+            return None;
+        }
+        let v = vm.get_global(name)?;
+        let oid = v.as_obj_id()?;
+        let obj = vm.heap.objects[oid as usize];
+        if obj.kind == kodra_vm::ObjKind::Closure
+            && vm.heap.closures[obj.extra as usize].chunk_idx as usize == chunk_idx
+        {
+            Some((name.0, v.bits()))
+        } else {
+            None
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
