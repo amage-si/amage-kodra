@@ -7969,13 +7969,15 @@ impl Vm {
                                 let arr_obj = &self.heap.objects[arr_oid as usize];
                                 if arr_obj.kind == ObjKind::Array
                                     && (arr_obj.flags
-                                        & (FLAG_ARGUMENTS
+                                        & (FLAG_IS_PROTO
+                                            | FLAG_ARGUMENTS
                                             | FLAG_HAS_OWN_META
                                             | FLAG_FROZEN
                                             | FLAG_SEALED
                                             | FLAG_NON_EXTENSIBLE))
                                         == 0
                                     && self.heap.array_sparse_lengths.is_empty()
+                                    && !self.array_or_obj_proto_has_accessor
                                 {
                                     let aid = arr_obj.extra as usize;
                                     let val = self.regs[arg_start];
@@ -13827,7 +13829,9 @@ pub mod jit_helpers {
         let av = Value::from_bits(a);
         let bv = Value::from_bits(b);
         if (av.is_str() || av.is_number()) && (bv.is_str() || bv.is_number()) {
-            return vm.add_values(av, bv).bits();
+            let res = vm.add_values(av, bv).bits();
+            vm.strings_ptr = vm.heap.strings.as_ptr();
+            return res;
         }
         match vm.try_add_values(av, bv) {
             Ok(res) => {
@@ -14316,6 +14320,7 @@ pub mod jit_helpers {
         let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count as usize) };
         match vm.concat_values_slice(slice) {
             Ok(v) => {
+                vm.strings_ptr = vm.heap.strings.as_ptr();
                 vm.poll_jit_gc_request();
                 v.bits()
             }
@@ -14554,9 +14559,12 @@ pub mod jit_helpers {
                 }
                 ObjKind::NativeFn => {
                     let func = vm.heap.native_fns[extra as usize].func;
+                    let prev_nt = vm.current_new_target;
+                    vm.current_new_target = Value::UNDEFINED;
                     vm.native_depth += 1;
                     let out = func(vm, this_v, args);
                     vm.native_depth -= 1;
+                    vm.current_new_target = prev_nt;
                     vm.post_native_sandbox_check(out)
                 }
                 _ => vm.call_value(callee_v, this_v, args),
@@ -14683,6 +14691,7 @@ pub mod jit_helpers {
                             || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
                             || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
                             || vm.regs_ptr != vm.regs.as_mut_ptr()
+                            || vm.strings_ptr != vm.heap.strings.as_ptr()
                         {
                             vm.sync_jit_ptrs();
                         }
@@ -14705,6 +14714,7 @@ pub mod jit_helpers {
                     || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
                     || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
                     || vm.regs_ptr != vm.regs.as_mut_ptr()
+                    || vm.strings_ptr != vm.heap.strings.as_ptr()
                 {
                     vm.sync_jit_ptrs();
                 }
@@ -14750,6 +14760,7 @@ pub mod jit_helpers {
                             || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
                             || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
                             || vm.regs_ptr != vm.regs.as_mut_ptr()
+                            || vm.strings_ptr != vm.heap.strings.as_ptr()
                         {
                             vm.sync_jit_ptrs();
                         }
@@ -14772,6 +14783,7 @@ pub mod jit_helpers {
                     || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
                     || vm.upvalues_ptr != vm.heap.upvalues.as_mut_ptr()
                     || vm.regs_ptr != vm.regs.as_mut_ptr()
+                    || vm.strings_ptr != vm.heap.strings.as_ptr()
                 {
                     vm.sync_jit_ptrs();
                 }
