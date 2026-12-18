@@ -1182,6 +1182,34 @@ impl Vm {
             }
         }
 
+        // 2b. Depth-1 zero-copy `0xFE` string slice owner pinning: ONE pass over `ms.marked_strings`
+        // marks the backing `0xFF` `owner_sid` for every live slice BEFORE sweeping and sandbox memory
+        // reconciliation. Zero cost when no slices exist (`!self.heap.has_str_slices`).
+        if self.heap.has_str_slices {
+            let str_n = self.heap.strings.len();
+            let words = str_n.div_ceil(64);
+            let mut any_live_slice = false;
+            for w in 0..words {
+                let mut word = unsafe { *ms.marked_strings.words.get_unchecked(w) };
+                if (w + 1) * 64 > str_n {
+                    let rem = str_n - w * 64;
+                    word &= (1u64 << rem) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let idx = (w << 6) | bit;
+                    if let Some(owner_sid) =
+                        unsafe { self.heap.strings.get_unchecked(idx) }.slice_owner_sid()
+                    {
+                        any_live_slice = true;
+                        ms.marked_strings.set(owner_sid as usize);
+                    }
+                    word &= word - 1;
+                }
+            }
+            self.heap.has_str_slices = any_live_slice;
+        }
+
         // Prune dead accessor entries (owner object was not marked live -> drop entry & reclaim table)
         if !self.heap.accessors.is_empty() {
             self.heap
@@ -1462,11 +1490,14 @@ impl Vm {
                             let idx = (w << 6) | bit;
                             let slot = unsafe { strings.get_unchecked_mut(idx) };
                             if direct_prune {
-                                let s = slot.as_str();
-                                if s.len() <= crate::heap::STR_INTERN_MAX_LEN
-                                    && str_intern.get(s) == Some(&(idx as u32))
-                                {
-                                    str_intern.remove(s);
+                                // `0xFE` slices are never interned (`len >= 48 > 32`) and MUST NOT call
+                                // `as_str()` here because a dead `0xFF` owner at a higher index may already
+                                // have been swept in this reverse pass!
+                                if !slot.is_slice() && slot.len() <= crate::heap::STR_INTERN_MAX_LEN {
+                                    let s = slot.as_str();
+                                    if str_intern.get(s) == Some(&(idx as u32)) {
+                                        str_intern.remove(s);
+                                    }
                                 }
                                 slot.recycle_for_gc(str_buf_pool, demand_mask);
                             } else if slot.recycle_for_gc(str_buf_pool, demand_mask) {
@@ -1523,6 +1554,10 @@ impl Vm {
                     }
                 }
             }
+        }
+
+        if !self.heap.shape_keys_cache.is_empty() {
+            self.heap.shape_keys_cache.clear();
         }
 
         if under_oom_pressure {
@@ -1636,6 +1671,9 @@ impl Vm {
                 flags: Box::from(""),
                 last_index: 0,
             };
+            if i < self.heap.regexp_compiled.len() {
+                self.heap.regexp_compiled[i] = None;
+            }
             self.heap.free_regexps.push(i as u32);
         });
 

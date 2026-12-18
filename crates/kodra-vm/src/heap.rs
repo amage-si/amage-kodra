@@ -58,10 +58,17 @@ fn str_pool_bucket_for_cap(cap: usize) -> Option<usize> {
 
 /// Tag byte at offset 23:
 /// - `0xFF`: HEAP-allocated `(ptr, len, cap)` (`JsStrHeapRepr`).
+/// - `0xFE`: ZERO-COPY SLICE `(ptr, len, owner_sid)` borrowing from a `0xFF` root (`JsStrSliceRepr`).
 /// - `0x80..=0x97`: INLINE `0..=23` bytes (`len = tag & 0x7F`, unused bytes zeroed).
 /// - `0x00..=0x7F`: INLINE exact `24` bytes ending in ASCII (`len = 24`, `&bytes[0..24]`).
 const JS_STR_HEAP_TAG: u8 = 0xFF;
+const JS_STR_SLICE_TAG: u8 = 0xFE;
 const JS_STR_INLINE_LEN_BASE: u8 = 0x80;
+/// Minimum UTF-8 byte length eligible for zero-copy `JsStrSliceRepr` (`0xFE`).
+pub const JS_STR_SLICE_MIN_LEN: usize = 48;
+/// Root strings `<= 64 KiB` may be pinned unconditionally by `>= 48B` slices; larger roots require
+/// `slice_len * 4 >= root_len` so a tiny slice never pins a multi-megabyte buffer in memory.
+const JS_STR_SLICE_MAX_UNCOND_ROOT: usize = 65_536;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,14 +90,30 @@ struct JsStrHeapRepr {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct JsStrSliceRepr {
+    ptr: *const u8,
+    len: u32,
+    /// Arena `str_id` of the depth-1 `0xFF` root `JsStr` owning the backing buffer.
+    owner_sid: u32,
+    /// Cached ASCII status (`0` = unknown, `1` = pure ASCII, `2` = contains non-ASCII).
+    /// Must reside at the exact same offset (`16`) as `JsStrHeapRepr::ascii_flag`.
+    ascii_flag: u8,
+    _pad: [u8; 6],
+    tag: u8, // == JS_STR_SLICE_TAG (0xFE)
+}
+
+#[repr(C)]
 union JsStrInner {
     inline: JsStrInlineRepr,
     bytes: [u8; 24],
     heap: JsStrHeapRepr,
+    slice: JsStrSliceRepr,
     words: [u64; 3],
 }
 
-/// Compact 24-byte JavaScript string with 23-byte general + 24-byte ASCII-ending Small String Optimization (SSO).
+/// Compact 24-byte JavaScript string with 23-byte general + 24-byte ASCII-ending Small String Optimization (SSO)
+/// and depth-1 GC-tracked zero-copy slicing (`0xFE`).
 ///
 /// - `0..=23` UTF-8 bytes (`b[23] = 0x80 | len`): stored inline with zero `malloc`, zero `free`,
 ///   zero pointer chase, zero-padded tail bytes for 3-word register equality and 24-byte bitwise `Clone`.
@@ -98,6 +121,8 @@ union JsStrInner {
 ///   stored inline across all 24 bytes with zero `malloc` and exact 3-word register equality!
 /// - `24` UTF-8 bytes ending in multi-byte (`>= 0x80`) or `>= 25` bytes (`b[23] == 0xFF`):
 ///   steals `(ptr, len, cap)` directly from `String` with zero `realloc`.
+/// - `>= 48` UTF-8 byte subslice of a `0xFF` root (`b[23] == 0xFE`):
+///   borrows `(ptr, len)` directly with `owner_sid` pinned by GC and zero backing `malloc`/`memcpy`.
 /// - 100% drop-in compatible with `&str` / `Box<str>` via `Deref<Target = str>`, `AsRef<str>`,
 ///   `Borrow<str>`, `From<&str>`, `From<String>`, and `From<Box<str>>`.
 #[repr(transparent)]
@@ -105,8 +130,17 @@ pub struct JsStr(JsStrInner);
 
 const _: () = assert!(std::mem::size_of::<JsStr>() == 24);
 const _: () = assert!(std::mem::align_of::<JsStr>() == 8);
+const _: () = assert!(std::mem::size_of::<JsStrSliceRepr>() == 24);
 const _: () = assert!(std::mem::offset_of!(JsStrInlineRepr, tag) == 23);
 const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, tag) == 23);
+const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, tag) == 23);
+const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, ptr) == 0);
+const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, ptr) == 0);
+const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, len) == 8);
+const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, len) == 8);
+const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, owner_sid) == 12);
+const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, ascii_flag) == 16);
+const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, ascii_flag) == 16);
 
 // SAFETY: `JsStr` exclusively owns its heap buffer (identical ownership semantics to `String`).
 unsafe impl Send for JsStr {}
@@ -131,15 +165,69 @@ impl JsStr {
 
     #[inline(always)]
     pub fn is_heap(&self) -> bool {
-        // SAFETY: `tag` resides at byte offset 23 in all union variants (`0xFF` iff heap).
+        // SAFETY: `tag` resides at byte offset 23 in all union variants (`0xFF` iff owned heap buffer).
         unsafe { self.0.bytes[23] == JS_STR_HEAP_TAG }
     }
 
-    /// Heap backing buffer size in bytes (`0` for 0..=24B inline strings).
+    #[inline(always)]
+    pub fn is_slice(&self) -> bool {
+        // SAFETY: `tag` resides at byte offset 23 in all union variants (`0xFE` iff zero-copy slice).
+        unsafe { self.0.bytes[23] == JS_STR_SLICE_TAG }
+    }
+
+    #[inline(always)]
+    pub fn is_inline(&self) -> bool {
+        // SAFETY: inline tags are `0x00..=0x7F` (24B ASCII) and `0x80..=0x97` (0..=23B);
+        // non-inline tags are `0xFE` (slice) and `0xFF` (heap).
+        unsafe { self.0.bytes[23] < JS_STR_SLICE_TAG }
+    }
+
+    /// Returns `Some(owner_sid)` iff this string is a depth-1 zero-copy `0xFE` slice.
+    #[inline(always)]
+    pub fn slice_owner_sid(&self) -> Option<u32> {
+        unsafe {
+            if self.0.bytes[23] == JS_STR_SLICE_TAG {
+                Some(self.0.slice.owner_sid)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns cached ASCII flag (`0` = unknown, `1` = pure ASCII, `2` = non-ASCII) for `0xFF`/`0xFE`,
+    /// or `0` for inline strings.
+    #[inline(always)]
+    pub(crate) fn ascii_flag_raw(&self) -> u8 {
+        unsafe {
+            if self.0.bytes[23] >= JS_STR_SLICE_TAG {
+                self.0.bytes[16]
+            } else {
+                0
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn from_slice_raw(ptr: *const u8, len: u32, owner_sid: u32, ascii_flag: u8) -> Self {
+        debug_assert!((len as usize) >= JS_STR_SLICE_MIN_LEN);
+        Self(JsStrInner {
+            slice: JsStrSliceRepr {
+                ptr,
+                len,
+                owner_sid,
+                ascii_flag,
+                _pad: [0; 6],
+                tag: JS_STR_SLICE_TAG,
+            },
+        })
+    }
+
+    /// Heap backing buffer size in bytes (`0` for 0..=24B inline strings AND `0xFE` zero-copy slices,
+    /// whose backing memory is accounted on `owner_sid` to avoid double-counting under `max_heap_bytes`).
     #[inline(always)]
     pub fn heap_bytes(&self) -> usize {
         if self.is_heap() {
-            // SAFETY: `is_heap()` guarantees the `heap` union variant is active.
+            // SAFETY: `is_heap()` guarantees the `heap` (`0xFF`) union variant is active.
             unsafe { self.0.heap.cap as usize }
         } else {
             0
@@ -150,14 +238,15 @@ impl JsStr {
     pub fn len(&self) -> usize {
         unsafe {
             let tag = self.0.bytes[23];
-            if tag != JS_STR_HEAP_TAG {
+            if tag < JS_STR_SLICE_TAG {
                 if (tag as i8) >= 0 {
                     24
                 } else {
                     (tag & 0x7F) as usize
                 }
             } else {
-                self.0.heap.len as usize
+                // Both `0xFF` (`heap`) and `0xFE` (`slice`) store `len: u32` at byte offset 8.
+                self.0.slice.len as usize
             }
         }
     }
@@ -165,7 +254,7 @@ impl JsStr {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         // Only `len == 0` has byte 23 == `0x80` (`JS_STR_INLINE_LEN_BASE | 0`).
-        // 24B inline strings have `b[23] <= 0x7F`, 1..=23B have `0x81..=0x97`, heap has `0xFF`.
+        // 24B inline strings have `b[23] <= 0x7F`, 1..=23B have `0x81..=0x97`, slice has `0xFE`, heap has `0xFF`.
         unsafe { self.0.bytes[23] == JS_STR_INLINE_LEN_BASE }
     }
 
@@ -173,7 +262,7 @@ impl JsStr {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe {
             let tag = self.0.bytes[23];
-            if tag != JS_STR_HEAP_TAG {
+            if tag < JS_STR_SLICE_TAG {
                 let len = if (tag as i8) >= 0 {
                     24
                 } else {
@@ -181,31 +270,32 @@ impl JsStr {
                 };
                 std::slice::from_raw_parts(self.0.bytes.as_ptr(), len)
             } else {
-                std::slice::from_raw_parts(self.0.heap.ptr, self.0.heap.len as usize)
+                // Both `0xFF` (`heap`) and `0xFE` (`slice`) store `(ptr, len)` at byte offsets 0 and 8.
+                std::slice::from_raw_parts(self.0.slice.ptr, self.0.slice.len as usize)
             }
         }
     }
 
     #[inline(always)]
     pub fn as_str(&self) -> &str {
-        // SAFETY: Every `JsStr` constructor only accepts valid UTF-8 (`&str`, `String`, `Box<str>`).
+        // SAFETY: Every `JsStr` constructor only accepts valid UTF-8 (`&str`, `String`, `Box<str>`, or char-boundary subslice).
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
     /// O(1) amortized ASCII check: inline strings (<= 24B) check inline bytes in 3 cycles;
-    /// heap strings compute `is_ascii()` at most once and cache the result in `heap.ascii_flag`.
+    /// heap (`0xFF`) and slice (`0xFE`) strings compute `is_ascii()` at most once and cache in byte 16.
     #[inline(always)]
     pub fn is_ascii_cached(&mut self) -> bool {
         unsafe {
-            if self.0.bytes[23] != JS_STR_HEAP_TAG {
+            if self.0.bytes[23] < JS_STR_SLICE_TAG {
                 self.as_bytes().is_ascii()
             } else {
-                let f = self.0.heap.ascii_flag;
+                let f = self.0.bytes[16];
                 if f != 0 {
                     f == 1
                 } else {
                     let ascii = self.as_bytes().is_ascii();
-                    self.0.heap.ascii_flag = if ascii { 1 } else { 2 };
+                    self.0.bytes[16] = if ascii { 1 } else { 2 };
                     ascii
                 }
             }
@@ -296,10 +386,17 @@ impl JsStr {
         pool: &mut [Vec<String>; STR_POOL_BUCKETS],
         demand_mask: u8,
     ) -> bool {
-        if !self.is_heap() {
+        let tag = unsafe { self.0.bytes[23] };
+        if tag < JS_STR_SLICE_TAG {
             // Every inline string (`0..=24B`) is <= `STR_INTERN_MAX_LEN` and incurs ZERO `free()`.
             self.0.inline = EMPTY_INLINE_REPR;
             return true;
+        }
+        if tag == JS_STR_SLICE_TAG {
+            // Zero-copy slice (`len >= 48 > STR_INTERN_MAX_LEN`): NEVER frees backing memory, NEVER interned,
+            // and NEVER dereferences `slice.ptr` (which may refer to a dead owner already swept in this cycle!).
+            self.0.inline = EMPTY_INLINE_REPR;
+            return false;
         }
         self.recycle_heap_for_gc(pool, demand_mask)
     }
@@ -418,12 +515,14 @@ impl Default for JsStr {
 impl Clone for JsStr {
     #[inline(always)]
     fn clone(&self) -> Self {
-        if !self.is_heap() {
+        if self.is_inline() {
             // Inline: 24-byte bitwise copy, ZERO malloc!
             Self(JsStrInner {
                 words: unsafe { self.0.words },
             })
         } else {
+            // Both `0xFF` (heap) and `0xFE` (slice) materialize an owned `0xFF` `JsStr`
+            // so cloned values outside `Heap` never dangle!
             Self::from_str_heap(self.as_str())
         }
     }
@@ -465,19 +564,20 @@ impl PartialEq for JsStr {
         unsafe {
             let t1 = self.0.bytes[23];
             let t2 = other.0.bytes[23];
-            if (t1 & t2) != JS_STR_HEAP_TAG {
+            if ((t1 & t2) & JS_STR_SLICE_TAG) != JS_STR_SLICE_TAG {
                 // At least one side is inline (`0x00..=0x7F` for 24B ASCII-ending or `0x80..=0x97` for 0..=23B).
-                // Because `fits_inline` is deterministic and `0xFF` is disjoint from inline tags,
-                // 3-word register equality is exact for `(inline, inline)`, `(inline, heap)`, and `(heap, inline)`.
+                // Because `fits_inline` is deterministic and `0xFE`/`0xFF` are disjoint from inline tags,
+                // 3-word register equality is exact whenever either side is inline.
                 let a = self.0.words;
                 let b = other.0.words;
                 ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0
             } else {
-                let h1 = self.0.heap;
-                let h2 = other.0.heap;
-                h1.len == h2.len
-                    && std::slice::from_raw_parts(h1.ptr, h1.len as usize)
-                        == std::slice::from_raw_parts(h2.ptr, h2.len as usize)
+                // Both sides are non-inline (`0xFF` heap or `0xFE` slice): `(ptr, len)` live at offsets 0 and 8.
+                let s1 = self.0.slice;
+                let s2 = other.0.slice;
+                s1.len == s2.len
+                    && std::slice::from_raw_parts(s1.ptr, s1.len as usize)
+                        == std::slice::from_raw_parts(s2.ptr, s2.len as usize)
             }
         }
     }
@@ -1232,6 +1332,15 @@ pub struct Heap {
     pub(crate) str_buf_pool: [Vec<String>; STR_POOL_BUCKETS],
     /// Bitmask of `str_buf_pool` size classes actually demanded by `alloc_str*` callers.
     pub(crate) str_pool_demand_mask: u8,
+    /// `true` iff any `JsStr` in `self.strings` may currently be a zero-copy `0xFE` slice.
+    /// Avoids scanning `marked_strings` during GC when no slices exist.
+    pub(crate) has_str_slices: bool,
+    /// Shape-indexed cache of enumerable own string key `str_id`s for fast `Object.keys` on clean
+    /// plain objects (cleared unconditionally in `gc.rs` `collect_garbage()` so no stale `str_id` survives GC).
+    pub shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
+    /// Shapes verified safe for O(1) direct-copy `{ ...src }` spread (`proto == object_proto`,
+    /// `!has_own_accessor`, no internal `\x01` keys other than `\x01sym:`). Shapes are immutable so this never stales.
+    pub clean_spread_shapes: FxHashSet<ShapeId>,
     /// Reusable mark-sweep scratch buffers (empty on `Heap::new()` -> zero cold startup cost).
     pub(crate) gc_scratch: crate::gc::GcScratch,
 }
@@ -1400,6 +1509,9 @@ impl Heap {
             str_l1: [[0u64; 2]; 256],
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
+            has_str_slices: false,
+            shape_keys_cache: FxHashMap::default(),
+            clean_spread_shapes: FxHashSet::default(),
             gc_scratch: crate::gc::GcScratch::default(),
         };
         // String 0 is always empty string ""
@@ -1888,8 +2000,85 @@ impl Heap {
         self.alloc_string_slot(js)
     }
 
+    /// Allocate a depth-1 zero-copy `0xFE` slice of `self.strings[parent_sid][byte_start..byte_end]`
+    /// when eligible (`slice_len >= 48`, `0xFF`/`0xFE` parent resolving to a `0xFF` root with
+    /// `root_len <= 65_536 || slice_len * 4 >= root_len`), or fall back to canonical interning (`<= 32B`)
+    /// / pooled heap copy (`33..=47B` or giant-root tiny slices).
+    ///
+    /// Caller must ensure `byte_start <= byte_end <= parent.len()` on valid UTF-8 char boundaries.
+    #[inline]
+    pub fn alloc_str_slice_from_parent(
+        &mut self,
+        parent_sid: u32,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> u32 {
+        let slice_len = byte_end - byte_start;
+        if slice_len == 0 {
+            return 0;
+        }
+        let parent = &self.strings[parent_sid as usize];
+        let parent_len = parent.len();
+        debug_assert!(byte_start <= byte_end && byte_end <= parent_len);
+        debug_assert!(
+            parent.as_str().is_char_boundary(byte_start)
+                && parent.as_str().is_char_boundary(byte_end)
+        );
+        if slice_len == parent_len {
+            return parent_sid;
+        }
+        if slice_len <= STR_INTERN_MAX_LEN {
+            let mut stack = std::mem::MaybeUninit::<[u8; STR_INTERN_MAX_LEN]>::uninit();
+            let seg = unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                let src = parent.as_bytes().as_ptr().add(byte_start);
+                std::ptr::copy_nonoverlapping(src, dst, slice_len);
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, slice_len))
+            };
+            return self.alloc_str(seg);
+        }
+        let parent_ascii = parent.ascii_flag_raw();
+        if slice_len >= JS_STR_SLICE_MIN_LEN && !parent.is_inline() {
+            let root_sid = parent.slice_owner_sid().unwrap_or(parent_sid);
+            let root = &self.strings[root_sid as usize];
+            if root.is_heap() {
+                let root_len = root.len();
+                if root_len <= JS_STR_SLICE_MAX_UNCOND_ROOT
+                    || slice_len.saturating_mul(4) >= root_len
+                {
+                    let ascii_flag = if parent_ascii == 1 || root.ascii_flag_raw() == 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    let ptr = unsafe {
+                        self.strings
+                            .get_unchecked(parent_sid as usize)
+                            .as_bytes()
+                            .as_ptr()
+                            .add(byte_start)
+                    };
+                    let js =
+                        unsafe { JsStr::from_slice_raw(ptr, slice_len as u32, root_sid, ascii_flag) };
+                    self.has_str_slices = true;
+                    return self.alloc_string_slot(js);
+                }
+            }
+        }
+        let ascii_flag = if parent_ascii == 1 { 1 } else { 0 };
+        let sub = &self.strings[parent_sid as usize].as_str()[byte_start..byte_end];
+        let js = JsStr::from_str_heap_pooled_with_ascii(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            sub,
+            ascii_flag,
+        );
+        self.alloc_string_slot(js)
+    }
+
     /// Allocate a substring slice `heap.strings[src_sid][start..end]` directly without `str_intern`
-    /// or any intermediate `Box<str>`/`String` for inline-eligible slices.
+    /// or any intermediate `Box<str>`/`String` for inline-eligible slices (using depth-1 zero-copy
+    /// `0xFE` slices for `>= 48B` substrings when root pinning criteria are met).
     #[inline]
     pub fn alloc_str_slice_uninterned(&mut self, src_sid: u32, start: usize, end: usize) -> u32 {
         let slen = end - start;
@@ -1899,6 +2088,9 @@ impl Heap {
         let src = &self.strings[src_sid as usize];
         if slen == src.len() {
             return src_sid;
+        }
+        if slen >= JS_STR_SLICE_MIN_LEN {
+            return self.alloc_str_slice_from_parent(src_sid, start, end);
         }
         let js = JsStr::from_str_val_pooled(
             &mut self.str_buf_pool,
@@ -2064,6 +2256,50 @@ impl Heap {
             ov_id
         } else {
             let mut ov = elems.to_vec();
+            let hdr = ArrayHeader {
+                ptr: ov.as_mut_ptr(),
+                len: ov.len(),
+            };
+            let ov_id = self.overflow_slots.len() as u32;
+            self.overflow_slots.push(ov);
+            self.overflow_headers.push(hdr);
+            ov_id
+        }
+    }
+
+    /// Clone an existing live overflow slot vector directly into a pooled `free_overflow` slot
+    /// (ZERO intermediate `Vec`, ZERO `malloc` when pooled buffer has capacity).
+    #[inline]
+    pub fn clone_overflow_slot(&mut self, src_ov_id: u32) -> u32 {
+        let src_idx = src_ov_id as usize;
+        let len = self.overflow_slots[src_idx].len();
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + len.saturating_mul(std::mem::size_of::<Value>()));
+        }
+        if let Some(dst_ov_id) = self.free_overflow.pop() {
+            let dst_idx = dst_ov_id as usize;
+            debug_assert_ne!(src_idx, dst_idx);
+            let dst_cap = self.overflow_slots[dst_idx].capacity();
+            if dst_cap < len {
+                self.overflow_slots[dst_idx].clear();
+                self.overflow_slots[dst_idx].reserve(len);
+            }
+            unsafe {
+                let base = self.overflow_slots.as_mut_ptr();
+                let src_ptr = (*base.add(src_idx)).as_ptr();
+                let dst_vec = &mut *base.add(dst_idx);
+                if len > 0 {
+                    std::ptr::copy_nonoverlapping(src_ptr, dst_vec.as_mut_ptr(), len);
+                }
+                dst_vec.set_len(len);
+                *self.overflow_headers.get_unchecked_mut(dst_idx) = ArrayHeader {
+                    ptr: dst_vec.as_mut_ptr(),
+                    len,
+                };
+            }
+            dst_ov_id
+        } else {
+            let mut ov = self.overflow_slots[src_idx].clone();
             let hdr = ArrayHeader {
                 ptr: ov.as_mut_ptr(),
                 len: ov.len(),
@@ -2405,32 +2641,51 @@ impl Heap {
     /// reusing pooled `Vec` buffers in `free_arrays` with ZERO `malloc`!
     #[inline]
     pub fn alloc_array_with_shape_from_slice(&mut self, shape: ShapeId, elems: &[Value]) -> u32 {
+        let n = elems.len();
         if self.max_heap_bytes != 0 {
-            self.charge_bytes_cold(40 + elems.len().saturating_mul(std::mem::size_of::<Value>()));
+            self.charge_bytes_cold(40 + n.saturating_mul(std::mem::size_of::<Value>()));
         }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
                 self.array_sparse_lengths.remove(&id);
             }
-            let slot = &mut self.arrays[idx];
-            slot.clear();
-            slot.extend_from_slice(elems);
-            self.array_headers[idx] = ArrayHeader {
-                ptr: slot.as_mut_ptr(),
-                len: slot.len(),
-            };
+            let slot = unsafe { self.arrays.get_unchecked_mut(idx) };
+            if slot.capacity() >= n {
+                unsafe {
+                    if n > 0 {
+                        std::ptr::copy_nonoverlapping(elems.as_ptr(), slot.as_mut_ptr(), n);
+                    }
+                    slot.set_len(n);
+                }
+            } else {
+                slot.clear();
+                slot.extend_from_slice(elems);
+            }
+            unsafe {
+                *self.array_headers.get_unchecked_mut(idx) = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: n,
+                };
+            }
             id
         } else {
-            let mut v = elems.to_vec();
+            let mut v = if n == 0 { Vec::new() } else { elems.to_vec() };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
-                len: v.len(),
+                len: n,
             };
-            let id = self.arrays.len() as u32;
-            self.arrays.push(v);
-            self.array_headers.push(hdr);
-            id
+            let id = self.arrays.len();
+            if id == self.arrays.capacity() || id == self.array_headers.capacity() {
+                self.grow_arrays();
+            }
+            unsafe {
+                std::ptr::write(self.arrays.as_mut_ptr().add(id), v);
+                self.arrays.set_len(id + 1);
+                std::ptr::write(self.array_headers.as_mut_ptr().add(id), hdr);
+                self.array_headers.set_len(id + 1);
+            }
+            id as u32
         };
         self.alloc_obj(shape, ObjKind::Array, arr_id)
     }
@@ -3399,8 +3654,9 @@ pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
     }
     if let Some(sid) = v.as_str_id() {
         let js = &heap.strings[sid as usize];
-        // Fast path: 0..=23B inline strings are canonically interned -> single sign-bit check!
-        if !js.is_heap() {
+        // Fast path: 0..=24B inline strings are canonically interned -> single tag compare!
+        // (`0xFE` slices have `len >= 48` and `is_inline() == false`, so they fall through to content hash.)
+        if js.is_inline() {
             return v.bits();
         }
         // 24..=32B heap strings allocated via `alloc_str` / `alloc_string` are also interned.

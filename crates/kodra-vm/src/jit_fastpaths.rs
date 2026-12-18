@@ -248,7 +248,7 @@ fn fast_map_key_hash_insert(vm: &Vm, key_bits: u64) -> u64 {
     if (key_bits >> 48) == (TAG_STR >> 48) {
         let sid = key_bits as u32;
         let js = unsafe { vm.heap.strings.get_unchecked(sid as usize) };
-        if !js.is_heap() || js.len() <= STR_INTERN_MAX_LEN {
+        if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
             return key_bits;
         }
         return map_key_hash(&vm.heap, Value::from_bits(key_bits));
@@ -312,7 +312,7 @@ pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
             }
             let sid = key_bits as u32;
             let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-            if !js.is_heap() || js.len() <= STR_INTERN_MAX_LEN {
+            if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
                 return Value::UNDEFINED.bits();
             }
         }
@@ -376,7 +376,7 @@ pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
             }
             let sid = key_bits as u32;
             let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-            if !js.is_heap() || js.len() <= STR_INTERN_MAX_LEN {
+            if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
                 return Value::FALSE.bits();
             }
         }
@@ -510,7 +510,7 @@ pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) 
             }
             let str_id = val_bits as u32;
             let js = unsafe { vm_ref.heap.strings.get_unchecked(str_id as usize) };
-            if !js.is_heap() || js.len() <= STR_INTERN_MAX_LEN {
+            if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
                 return Value::FALSE.bits();
             }
         }
@@ -658,6 +658,10 @@ fn fast_str_is_ascii(vm: &Vm, sid: u32, bytes: &[u8]) -> bool {
     if bytes.len() <= 32 {
         return bytes.is_ascii();
     }
+    let af = unsafe { vm.heap.strings.get_unchecked(sid as usize) }.ascii_flag_raw();
+    if af != 0 {
+        return af == 1;
+    }
     let vm_addr = vm as *const Vm as usize;
     let gc_runs = vm.heap.total_gc_runs;
     STR_ASCII_CACHE.with(|cell| {
@@ -776,6 +780,7 @@ pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64
     let buf = [b];
     let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
     let sid = vm_ref.heap.alloc_str(cs);
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(sid).bits()
 }
@@ -798,8 +803,9 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
         let s = unsafe { std::str::from_utf8_unchecked(&buf[..tlen]) };
         vm.heap.alloc_str(s)
     } else {
-        vm.heap.alloc_str_slice_uninterned(src_sid, start, end)
+        vm.heap.alloc_str_slice_from_parent(src_sid, start, end)
     };
+    vm.strings_ptr = vm.heap.strings.as_ptr();
     vm.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
@@ -1131,6 +1137,7 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
         }
         let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
         let out_sid = vm_ref.heap.alloc_str(s);
+        vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
         vm_ref.poll_jit_gc_request();
         return Value::from_str_id(out_sid).bits();
     }
@@ -1188,6 +1195,7 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
     unsafe { out.set_len(len) };
     let lower = unsafe { String::from_utf8_unchecked(out) };
     let out_sid = vm_ref.heap.alloc_string(lower);
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
@@ -1246,6 +1254,7 @@ pub extern "C" fn jit_str_replace_all_fast(
         out.extend_from_slice(&hay[start..]);
         let s = unsafe { String::from_utf8_unchecked(out) };
         let out_sid = vm_ref.heap.alloc_string(s);
+        vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
         vm_ref.poll_jit_gc_request();
         return Value::from_str_id(out_sid).bits();
     }
@@ -1267,6 +1276,7 @@ pub extern "C" fn jit_str_replace_all_fast(
     out.extend_from_slice(&hay[cursor..]);
     let s = unsafe { String::from_utf8_unchecked(out) };
     let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
@@ -1378,6 +1388,7 @@ pub extern "C" fn jit_str_replace_all3_fast(
                 std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, pos))
             };
             let out_sid = vm_ref.heap.alloc_str(out_s);
+            vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
             vm_ref.poll_jit_gc_request();
             return Value::from_str_id(out_sid).bits();
         }
@@ -1413,6 +1424,7 @@ pub extern "C" fn jit_str_replace_all3_fast(
     }
     let s = unsafe { String::from_utf8_unchecked(out) };
     let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
@@ -1507,6 +1519,7 @@ pub extern "C" fn jit_arr_join_fast(vm: *mut Vm, arr_bits: u64, sep_bits: u64) -
     }
     let s = unsafe { String::from_utf8_unchecked(out) };
     let out_sid = vm_ref.heap.alloc_string(s);
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
@@ -1828,6 +1841,7 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     if obj.kind != ObjKind::RegExp
         || obj.shape != vm_ref.heap.regexp_root_shape
         || (obj.flags & (crate::heap::FLAG_HAS_OWN_META | crate::heap::FLAG_FROZEN)) != 0
+        || vm_ref.heap.max_regexp_steps != 0
     {
         return Value::EMPTY.bits();
     }
@@ -1835,19 +1849,33 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
         return Value::EMPTY.bits();
     }
     let ex = obj.extra as usize;
-    let res = {
-        let r = unsafe { vm_ref.heap.regexps.get_unchecked(ex) };
-        let s = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_str();
-        let stored_li = r.last_index;
-        crate::regexp::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
-            let update_li = c.flags.global || c.flags.sticky;
-            let li = if update_li { stored_li } else { 0 };
-            let matched = c.test_str(s, li, c.flags.sticky);
-            (update_li, matched)
-        })
-    };
-    let Ok((update_li, matched)) = res else {
+    if !vm_ref.heap.has_regexp_compiled(ex) && vm_ref.heap.populate_regexp_compiled(ex).is_err() {
         return Value::EMPTY.bits();
+    }
+    let is_ascii = unsafe { vm_ref.heap.strings.get_unchecked_mut(str_sid as usize) }.is_ascii_cached();
+    let (update_li, matched) = {
+        let c = unsafe {
+            vm_ref
+                .heap
+                .regexp_compiled
+                .get_unchecked(ex)
+                .as_ref()
+                .unwrap_unchecked()
+        };
+        let s = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_str();
+        let stored_li = unsafe { vm_ref.heap.regexps.get_unchecked(ex) }.last_index;
+        let update_li = c.flags.global || c.flags.sticky;
+        let li = if update_li { stored_li } else { 0 };
+        let matched = if is_ascii {
+            if li <= s.len() {
+                c.find_ascii_bounds(s.as_bytes(), li, c.flags.sticky)
+            } else {
+                None
+            }
+        } else {
+            c.test_str(s, li, c.flags.sticky)
+        };
+        (update_li, matched)
     };
     if update_li {
         unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index =
@@ -1921,7 +1949,8 @@ impl ConstructIcCell {
 }
 
 /// Fast C-ABI 1-arg `Array.prototype.push(val)` returning the new `Value::from_int(new_len)` bits
-/// or `Value::EMPTY.bits()` on slow-path conditions (non-Array, sparse/frozen/non-extensible, OOM).
+/// or `Value::EMPTY.bits()` on slow-path conditions (non-Array, sparse/frozen/non-extensible,
+/// custom prototype, accessor on `Array.prototype`/`Object.prototype`, or active sandbox heap limit).
 pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64) -> u64 {
     let Some(oid) = Value::from_bits(arr_bits).as_obj_id() else {
         return Value::EMPTY.bits();
@@ -1931,12 +1960,16 @@ pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64
     if obj.kind != ObjKind::Array
         || (obj.flags
             & (crate::builtins::FLAG_IS_ITERATOR
+                | crate::heap::FLAG_IS_PROTO
                 | crate::heap::FLAG_HAS_OWN_META
                 | crate::heap::FLAG_NON_EXTENSIBLE
                 | crate::heap::FLAG_SEALED
                 | crate::heap::FLAG_FROZEN))
             != 0
+        || (obj.shape != vm_ref.heap.array_root_shape
+            && vm_ref.heap.get_proto(oid) != vm_ref.heap.array_proto)
         || vm_ref.has_sparse_arrays != 0
+        || !vm_ref.heap.array_sparse_lengths.is_empty()
         || vm_ref.array_or_obj_proto_has_accessor
         || vm_ref.heap.max_heap_bytes != 0
     {
@@ -1974,20 +2007,133 @@ pub extern "C" fn jit_array_is_array_fast(vm: *mut Vm, val_bits: u64) -> u64 {
     match crate::proxy_reflect::proxy_is_array(vm_ref, oid) {
         Ok(b) => Value::from_bool(b).bits(),
         Err(e) => {
+            vm_ref.sync_jit_ptrs();
             vm_ref.pending_exception_bits = e.bits();
             crate::value::JIT_EXCEPTION_BITS
         }
     }
 }
 
-/// Fast C-ABI `Op::NewArray` (reusing pooled array buffers and avoiding full `sync_jit_ptrs` when
-/// arena Vecs did not reallocate).
+/// Fast C-ABI `Op::NewArray` reusing pooled `free_arrays` buffers and updating only the 3 arena
+/// fields `alloc_array_from_slice` can affect (`objects_ptr`, `objects_len`, `array_headers_ptr`).
 pub extern "C" fn jit_new_array_fast(vm: *mut Vm, vals_ptr: *const u64, len: u32) -> u64 {
-    crate::vm::jit_helpers::jit_new_array(vm, vals_ptr, len)
+    let vm_ref = unsafe { &mut *vm };
+    let slice: &[Value] = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) }
+    };
+    let id = vm_ref.heap.alloc_array_from_slice(slice);
+    vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+    vm_ref.objects_len = vm_ref.heap.objects.len();
+    vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+    vm_ref.poll_jit_gc_request();
+    Value::from_obj_id(id).bits()
+}
+
+#[inline]
+fn is_clean_spread_shape(vm: &mut Vm, shape_id: crate::shape::ShapeId) -> bool {
+    if vm.heap.clean_spread_shapes.contains(&shape_id) {
+        return true;
+    }
+    let shape = vm.heap.shapes.get(shape_id);
+    if shape.has_own_accessor || shape.proto != vm.heap.object_proto {
+        return false;
+    }
+    for &atom in &shape.prop_order {
+        let resolved = vm.interner.resolve(atom);
+        if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+            return false;
+        }
+    }
+    if vm.heap.clean_spread_shapes.len() < 4096 {
+        vm.heap.clean_spread_shapes.insert(shape_id);
+    }
+    true
 }
 
 /// Fast C-ABI `Op::ObjectSpread` (`{ ...src }` into `dst`).
+///
+/// Direct-clones `shape`, `slot_len`, `inline_slots`, and pooled `overflow` when `dst` is an empty
+/// plain object (`plain_root_shape`) and `src` is a clean plain object inheriting `Object.prototype`
+/// with no non-enumerable/accessor metadata — zero `Vec<Atom>` clone and zero `transition_add` loop!
 pub extern "C" fn jit_object_spread_fast(vm: *mut Vm, dst_bits: u64, src_bits: u64) -> u64 {
+    let src = Value::from_bits(src_bits);
+    // `null`, `undefined`, numbers, booleans, symbols, and BigInts have no own enumerable properties.
+    if !src.is_obj() && !src.is_str() {
+        return Value::UNDEFINED.bits();
+    }
+    let vm_ref = unsafe { &mut *vm };
+    if let (Some(doid), Some(soid)) = (Value::from_bits(dst_bits).as_obj_id(), src.as_obj_id()) {
+        let dobj = unsafe { *vm_ref.heap.objects.get_unchecked(doid as usize) };
+        let sobj = unsafe { *vm_ref.heap.objects.get_unchecked(soid as usize) };
+        if dobj.kind == ObjKind::Plain
+            && dobj.slot_len == 0
+            && dobj.shape == vm_ref.heap.plain_root_shape
+            && dobj.overflow == crate::heap::NO_OVERFLOW
+            && (dobj.flags
+                & (crate::heap::FLAG_IS_PROTO
+                    | crate::heap::FLAG_NON_EXTENSIBLE
+                    | crate::heap::FLAG_SEALED
+                    | crate::heap::FLAG_FROZEN
+                    | crate::heap::FLAG_HAS_OWN_META))
+                == 0
+            && sobj.kind == ObjKind::Plain
+            && (sobj.flags & (crate::heap::FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
+        {
+            if sobj.slot_len == 0 && !vm_ref.heap.shapes.get(sobj.shape).has_own_accessor {
+                return Value::UNDEFINED.bits();
+            }
+            if sobj.slot_len as usize == vm_ref.heap.shapes.get(sobj.shape).prop_order.len()
+                && is_clean_spread_shape(vm_ref, sobj.shape)
+            {
+                let new_ov = if sobj.overflow != crate::heap::NO_OVERFLOW {
+                    let ov = vm_ref.heap.clone_overflow_slot(sobj.overflow);
+                    vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
+                    ov
+                } else {
+                    crate::heap::NO_OVERFLOW
+                };
+                let dst_mut = unsafe { vm_ref.heap.objects.get_unchecked_mut(doid as usize) };
+                dst_mut.shape = sobj.shape;
+                dst_mut.slot_len = sobj.slot_len;
+                dst_mut.inline_slots = sobj.inline_slots;
+                dst_mut.overflow = new_ov;
+                vm_ref.poll_jit_gc_request();
+                return Value::UNDEFINED.bits();
+            }
+        } else if sobj.kind == ObjKind::Plain
+            && (sobj.flags & crate::heap::FLAG_ARGUMENTS) != 0
+            && (sobj.flags & crate::heap::FLAG_HAS_OWN_META) == 0
+            && !vm_ref.heap.shapes.get(sobj.shape).has_own_accessor
+        {
+            // ECMA-262 `CopyDataProperties` on `arguments`: skip non-enumerable `length`, `callee`, and `[Symbol.iterator]`.
+            let sym_iter_id = vm_ref.well_known_symbol_id("iterator");
+            let keys = vm_ref.heap.shapes.get(sobj.shape).prop_order.clone();
+            for (slot, k) in keys.into_iter().enumerate() {
+                if k == kodra_ast::atoms::LENGTH {
+                    continue;
+                }
+                let resolved = vm_ref.interner.resolve(k);
+                if resolved == "callee" {
+                    continue;
+                }
+                if resolved.starts_with('\x01') {
+                    if let Some(num) = resolved.strip_prefix("\x01sym:") {
+                        if sym_iter_id.is_some_and(|id| num.parse::<u32>().ok() == Some(id)) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                let v = vm_ref.heap.get_slot(soid, slot as u16);
+                vm_ref.heap.set_own_prop(doid, k, v);
+            }
+            vm_ref.sync_jit_ptrs();
+            return Value::UNDEFINED.bits();
+        }
+    }
     crate::jit_v06_helpers::jit_object_spread(vm, dst_bits, src_bits)
 }
 
@@ -2030,7 +2176,7 @@ pub extern "C" fn jit_instanceof_fill_ic(
                     cur = vm_ref.heap.shapes.get(cobj.shape).proto;
                     depth += 1;
                 }
-                if !found_proxy {
+                if !found_proxy && (matched || cur == crate::shape::INVALID_OBJ) {
                     cell_ref.lhs_shape = lobj.shape;
                     cell_ref.result = matched as u32;
                     return Value::from_bool(matched).bits();
@@ -2042,40 +2188,86 @@ pub extern "C" fn jit_instanceof_fill_ic(
         Ok(b) => {
             // Try to populate `cell` when `rhs` is a clean non-Proxy constructor using default `hasInstance`.
             if let Some(roid) = rhs.as_obj_id() {
-                let rkind = vm_ref.heap.objects[roid as usize].kind;
-                if matches!(rkind, ObjKind::Closure | ObjKind::NativeFn)
+                let robj = vm_ref.heap.objects[roid as usize];
+                if matches!(robj.kind, ObjKind::Closure | ObjKind::NativeFn)
                     && vm_ref.orig_fn_has_instance_oid != crate::shape::INVALID_OBJ
                 {
-                    if let Some(sym_id) = vm_ref.well_known_symbol_id("hasInstance") {
-                        let sym_atom = vm_ref.symbol_key_atom(sym_id);
-                        let default_hi = vm_ref.find_accessor(roid, sym_atom).is_none()
-                            && vm_ref
-                                .heap
-                                .get_prop_chain(roid, sym_atom)
-                                .and_then(|(v, _, _)| v.as_obj_id())
-                                == Some(vm_ref.orig_fn_has_instance_oid);
-                        if default_hi && vm_ref.find_accessor(roid, kodra_ast::atoms::PROTOTYPE).is_none()
-                        {
-                            if let Some(tp) = vm_ref
-                                .heap
-                                .get_prop_chain(roid, kodra_ast::atoms::PROTOTYPE)
-                                .and_then(|(v, _, _)| v.as_obj_id())
+                    // Ensure no `Proxy` sits on `rhs`'s own prototype chain (could intercept `hasInstance`/`prototype`).
+                    let mut rhs_chain_clean = true;
+                    let mut cur_r = vm_ref.heap.shapes.get(robj.shape).proto;
+                    let mut rdepth = 0u32;
+                    while cur_r != crate::shape::INVALID_OBJ && rdepth < 64 {
+                        let co = unsafe { *vm_ref.heap.objects.get_unchecked(cur_r as usize) };
+                        if co.kind == ObjKind::Proxy {
+                            rhs_chain_clean = false;
+                            break;
+                        }
+                        cur_r = vm_ref.heap.shapes.get(co.shape).proto;
+                        rdepth += 1;
+                    }
+                    if cur_r != crate::shape::INVALID_OBJ {
+                        rhs_chain_clean = false;
+                    }
+                    if rhs_chain_clean {
+                        if let Some(sym_id) = vm_ref.well_known_symbol_id("hasInstance") {
+                            let sym_atom = vm_ref.symbol_key_atom(sym_id);
+                            let default_hi = vm_ref.find_accessor(roid, sym_atom).is_none()
+                                && vm_ref
+                                    .heap
+                                    .get_prop_chain(roid, sym_atom)
+                                    .and_then(|(v, _, _)| v.as_obj_id())
+                                    == Some(vm_ref.orig_fn_has_instance_oid);
+                            if default_hi
+                                && vm_ref
+                                    .find_accessor(roid, kodra_ast::atoms::PROTOTYPE)
+                                    .is_none()
                             {
-                                vm_ref.heap.mark_as_proto(roid);
-                                cell_ref.rhs_oid = roid;
-                                cell_ref.target_proto = tp;
-                                cell_ref.epoch = vm_ref.ic_valid_epoch;
-                                if let Some(loid) = lhs.as_obj_id() {
-                                    let lobj = vm_ref.heap.objects[loid as usize];
-                                    if lobj.kind != ObjKind::Proxy {
-                                        cell_ref.lhs_shape = lobj.shape;
-                                        cell_ref.result = b as u32;
+                                if let Some(tp) = vm_ref
+                                    .heap
+                                    .get_prop_chain(roid, kodra_ast::atoms::PROTOTYPE)
+                                    .and_then(|(v, _, _)| v.as_obj_id())
+                                {
+                                    vm_ref.heap.mark_as_proto(roid);
+                                    cell_ref.rhs_oid = roid;
+                                    cell_ref.target_proto = tp;
+                                    cell_ref.epoch = vm_ref.ic_valid_epoch;
+                                    if let Some(loid) = lhs.as_obj_id() {
+                                        let lobj = vm_ref.heap.objects[loid as usize];
+                                        if lobj.kind != ObjKind::Proxy {
+                                            // Only cache `lhs_shape` when `lhs`'s prototype chain has no Proxy.
+                                            let mut cur = vm_ref.heap.shapes.get(lobj.shape).proto;
+                                            let mut depth = 0u32;
+                                            let mut lhs_chain_clean = true;
+                                            while cur != crate::shape::INVALID_OBJ && depth < 64 {
+                                                if cur == tp {
+                                                    break;
+                                                }
+                                                let co = unsafe {
+                                                    *vm_ref.heap.objects.get_unchecked(cur as usize)
+                                                };
+                                                if co.kind == ObjKind::Proxy {
+                                                    lhs_chain_clean = false;
+                                                    break;
+                                                }
+                                                cur = vm_ref.heap.shapes.get(co.shape).proto;
+                                                depth += 1;
+                                            }
+                                            if cur != crate::shape::INVALID_OBJ && cur != tp {
+                                                lhs_chain_clean = false;
+                                            }
+                                            if lhs_chain_clean {
+                                                cell_ref.lhs_shape = lobj.shape;
+                                                cell_ref.result = b as u32;
+                                            } else {
+                                                cell_ref.lhs_shape = u32::MAX;
+                                            }
+                                        } else {
+                                            cell_ref.lhs_shape = u32::MAX;
+                                        }
                                     } else {
                                         cell_ref.lhs_shape = u32::MAX;
+                                        cell_ref.result = 0;
                                     }
-                                } else {
-                                    cell_ref.lhs_shape = u32::MAX;
-                                    cell_ref.result = 0;
                                 }
                             }
                         }
@@ -2093,8 +2285,8 @@ pub extern "C" fn jit_instanceof_fill_ic(
     }
 }
 
-/// C-ABI `Op::Construct` slow/fill helper that populates `ConstructIcCell` for clean JS constructors
-/// (`Closure` with static `.prototype` object, non-derived, non-async/gen/arrow/method).
+/// C-ABI `Op::Construct` fast-hit + slow/fill helper that populates `ConstructIcCell` for clean JS
+/// constructors (`Closure` with static `.prototype` object, non-derived, non-async/gen/arrow/method).
 pub extern "C" fn jit_construct_fill_ic(
     vm: *mut Vm,
     cell: *mut ConstructIcCell,
@@ -2104,11 +2296,115 @@ pub extern "C" fn jit_construct_fill_ic(
     site: u64,
 ) -> u64 {
     let vm_ref = unsafe { &mut *vm };
+    let cell_ref = unsafe { &mut *cell };
+
+    // Fast C-ABI hit path: when `cell` matches `callee` at the active `ic_valid_epoch` and the
+    // constructor already has a compiled JIT entry, allocate directly with `cell.instance_shape`
+    // and invoke `jit_fn` without re-validating `.prototype` or `construct_value` dispatch!
+    if let Some(ctor_oid) = Value::from_bits(callee_bits).as_obj_id() {
+        if cell_ref.ctor_oid == ctor_oid
+            && cell_ref.epoch == vm_ref.ic_valid_epoch
+            && vm_ref.jit_enabled
+            && vm_ref.heap.max_heap_bytes == 0
+            && vm_ref.interrupt_word_fast() == 0
+            && vm_ref.jit_depth > 0
+            && vm_ref.jit_depth < 1024
+            && vm_ref.active_frames.len() + 2 < vm_ref.effective_max_call_depth
+        {
+            let cidx = cell_ref.ctor_chunk_idx as usize;
+            if let Some(jit_fn) = vm_ref.jit_entries.get(cidx).copied().flatten() {
+                let inst = vm_ref.heap.alloc_obj(
+                    cell_ref.instance_shape,
+                    ObjKind::Plain,
+                    crate::heap::NO_EXTRA,
+                );
+                let inst_val = Value::from_obj_id(inst);
+                vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+                vm_ref.objects_len = vm_ref.heap.objects.len();
+
+                let caller_chunk = (site >> 32) as u32;
+                let caller_pc = site as u32;
+                let saved_caller_pc = if let Some(top) = vm_ref.active_frames.last_mut() {
+                    if top.chunk_idx == caller_chunk {
+                        let prev = top.pc;
+                        top.pc = caller_pc;
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if saved_caller_pc.is_none() {
+                    vm_ref.active_frames.push(crate::vm::CallFrame {
+                        this_val: Value::UNDEFINED,
+                        closure_obj: crate::shape::INVALID_OBJ,
+                        chunk_idx: caller_chunk,
+                        pc: caller_pc,
+                        flags: crate::vm::FRAME_JIT,
+                    });
+                }
+                vm_ref.active_frames.push(crate::vm::CallFrame {
+                    this_val: inst_val,
+                    closure_obj: ctor_oid,
+                    chunk_idx: cidx as u32,
+                    pc: crate::vm::PC_UNKNOWN,
+                    flags: crate::vm::FRAME_JIT | crate::vm::FRAME_CONSTRUCT,
+                });
+
+                let cid =
+                    unsafe { vm_ref.heap.objects.get_unchecked(ctor_oid as usize).extra as usize };
+                let prev_cobj = vm_ref.jit_closure_obj;
+                let prev_uv = vm_ref.jit_closure_uv_ptr;
+                let prev_nt = vm_ref.current_new_target;
+                vm_ref.jit_closure_obj = ctor_oid;
+                vm_ref.jit_closure_uv_ptr = unsafe {
+                    vm_ref.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+                };
+                vm_ref.current_new_target = Value::from_bits(callee_bits);
+                vm_ref.pending_exception_bits = 0;
+                vm_ref.jit_depth += 1;
+                vm_ref.jit_stats.jit_entry_calls += 1;
+
+                let ret_bits = jit_fn(vm, inst_val.bits(), args_ptr, argc);
+
+                vm_ref.jit_depth -= 1;
+                vm_ref.current_new_target = prev_nt;
+                vm_ref.jit_closure_obj = prev_cobj;
+                vm_ref.jit_closure_uv_ptr = prev_uv;
+                vm_ref.active_frames.pop();
+                match saved_caller_pc {
+                    Some(prev_pc) => {
+                        if let Some(top) = vm_ref.active_frames.last_mut() {
+                            top.pc = prev_pc;
+                        }
+                    }
+                    None => {
+                        vm_ref.active_frames.pop();
+                    }
+                }
+                vm_ref.sync_jit_ptrs();
+                if ret_bits == crate::value::JIT_EXCEPTION_BITS {
+                    return crate::value::JIT_EXCEPTION_BITS;
+                }
+                let ret = Value::from_bits(ret_bits);
+                return if ret.is_obj() {
+                    ret_bits
+                } else {
+                    inst_val.bits()
+                };
+            }
+        }
+    }
+
     let res = crate::vm::jit_helpers::jit_construct_at(vm, callee_bits, args_ptr, argc, site);
     if res == crate::value::JIT_EXCEPTION_BITS {
         return res;
     }
     if let Some(ctor_oid) = Value::from_bits(callee_bits).as_obj_id() {
+        if cell_ref.ctor_oid == ctor_oid && cell_ref.epoch == vm_ref.ic_valid_epoch {
+            return res;
+        }
         let obj = vm_ref.heap.objects[ctor_oid as usize];
         if obj.kind == ObjKind::Closure
             && vm_ref.find_accessor(ctor_oid, kodra_ast::atoms::PROTOTYPE).is_none()
@@ -2136,16 +2432,37 @@ pub extern "C" fn jit_construct_fill_ic(
                 (elig, direct_ok)
             };
             if elig {
-                let proto = vm_ref
-                    .heap
-                    .get_prop_chain(ctor_oid, kodra_ast::atoms::PROTOTYPE)
-                    .and_then(|(v, _, _)| v.as_obj_id())
-                    .unwrap_or(vm_ref.heap.object_proto);
-                if proto != crate::shape::INVALID_OBJ {
+                // Verify no Proxy sits on `ctor_oid`'s prototype chain if `.prototype` is inherited.
+                let mut proto_lookup_clean = true;
+                let proto = if let Some(own_pv) =
+                    vm_ref.heap.get_own_prop(ctor_oid, kodra_ast::atoms::PROTOTYPE)
+                {
+                    own_pv.as_obj_id().unwrap_or(vm_ref.heap.object_proto)
+                } else {
+                    let mut cur_r = vm_ref.heap.shapes.get(obj.shape).proto;
+                    let mut rdepth = 0u32;
+                    while cur_r != crate::shape::INVALID_OBJ && rdepth < 64 {
+                        let co = unsafe { *vm_ref.heap.objects.get_unchecked(cur_r as usize) };
+                        if co.kind == ObjKind::Proxy {
+                            proto_lookup_clean = false;
+                            break;
+                        }
+                        cur_r = vm_ref.heap.shapes.get(co.shape).proto;
+                        rdepth += 1;
+                    }
+                    if cur_r != crate::shape::INVALID_OBJ {
+                        proto_lookup_clean = false;
+                    }
+                    vm_ref
+                        .heap
+                        .get_prop_chain(ctor_oid, kodra_ast::atoms::PROTOTYPE)
+                        .and_then(|(v, _, _)| v.as_obj_id())
+                        .unwrap_or(vm_ref.heap.object_proto)
+                };
+                if proto_lookup_clean && proto != crate::shape::INVALID_OBJ {
                     vm_ref.heap.mark_as_proto(ctor_oid);
                     vm_ref.heap.mark_as_proto(proto);
                     let inst_shape = vm_ref.heap.shapes.root_for_proto(proto);
-                    let cell_ref = unsafe { &mut *cell };
                     cell_ref.ctor_oid = ctor_oid;
                     cell_ref.instance_shape = inst_shape;
                     cell_ref.ctor_chunk_idx = cidx as u32;

@@ -3075,7 +3075,76 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         return Ok(Value::from_obj_id(vm.heap.alloc_array(keys)));
     }
     if let Some(oid) = target.as_obj_id() {
-        let kind = vm.heap.objects[oid as usize].kind;
+        let obj = vm.heap.objects[oid as usize];
+        let kind = obj.kind;
+        if kind == ObjKind::Plain
+            && (obj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
+            && obj.shape != 0
+        {
+            let shape_id = obj.shape;
+            if !vm.heap.shapes.get(shape_id).has_own_accessor {
+                if let Some(sids) = vm.heap.shape_keys_cache.get(&shape_id) {
+                    let n = sids.len();
+                    if n <= 64 {
+                        let mut stack = [Value::UNDEFINED; 64];
+                        for (i, &sid) in sids.iter().enumerate() {
+                            stack[i] = Value::from_str_id(sid);
+                        }
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&stack[..n]),
+                        ));
+                    }
+                    let vals: Vec<Value> = sids.iter().map(|&sid| Value::from_str_id(sid)).collect();
+                    return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&vals)));
+                }
+                let prop_order = &vm.heap.shapes.get(shape_id).prop_order;
+                let mut cacheable = true;
+                for &atom in prop_order {
+                    let s = vm.interner.resolve(atom);
+                    if is_internal_key(s) || parse_canonical_array_index(s).is_some() {
+                        cacheable = false;
+                        break;
+                    }
+                }
+                if cacheable {
+                    let n = prop_order.len();
+                    if n == 0 {
+                        if vm.heap.shape_keys_cache.len() < 4096 {
+                            vm.heap.shape_keys_cache.insert(shape_id, Vec::new());
+                        }
+                        return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
+                    }
+                    let mut sids = Vec::with_capacity(n);
+                    if n <= 64 {
+                        let mut atoms_buf = [Atom(0); 64];
+                        atoms_buf[..n].copy_from_slice(prop_order);
+                        let mut vals_buf = [Value::UNDEFINED; 64];
+                        for i in 0..n {
+                            let v = vm.atom_to_str_val(atoms_buf[i]);
+                            sids.push(v.as_str_id().unwrap());
+                            vals_buf[i] = v;
+                        }
+                        if vm.heap.shape_keys_cache.len() < 4096 {
+                            vm.heap.shape_keys_cache.insert(shape_id, sids);
+                        }
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&vals_buf[..n]),
+                        ));
+                    }
+                    let atoms_vec = prop_order.clone();
+                    let mut vals = Vec::with_capacity(n);
+                    for atom in atoms_vec {
+                        let v = vm.atom_to_str_val(atom);
+                        sids.push(v.as_str_id().unwrap());
+                        vals.push(v);
+                    }
+                    if vm.heap.shape_keys_cache.len() < 4096 {
+                        vm.heap.shape_keys_cache.insert(shape_id, sids);
+                    }
+                    return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&vals)));
+                }
+            }
+        }
         if kind == ObjKind::Proxy {
             let own = crate::proxy_reflect::proxy_own_keys(vm, oid)?;
             for k in own {
@@ -4987,6 +5056,8 @@ fn fast_dense_array_id(vm: &Vm, this: Value) -> Option<usize> {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Array
         && (obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META | FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE)) == 0
+        && !vm.array_or_obj_proto_has_accessor
+        && (obj.shape == vm.heap.array_root_shape || vm.heap.get_proto(oid) == vm.heap.array_proto)
         && (vm.heap.array_sparse_lengths.is_empty()
             || !vm.heap.array_sparse_lengths.contains_key(&obj.extra))
     {
@@ -11276,8 +11347,9 @@ fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
             if start == 0 && count == len {
                 return Ok(this);
             }
-            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[start..start + count]);
-            return Ok(sub.alloc(vm));
+            return Ok(Value::from_str_id(
+                vm.heap.alloc_str_slice_from_parent(sid, start, start + count),
+            ));
         }
     }
     let s = require_str_this(vm, this)?;
@@ -11661,9 +11733,44 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             if start == 0 && end == len {
                 return Ok(this);
             }
-            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[start..end]);
-            return Ok(sub.alloc(vm));
+            return Ok(Value::from_str_id(
+                vm.heap.alloc_str_slice_from_parent(sid, start, end),
+            ));
         }
+        let char_len = vm.heap.str_ref(sid).chars().count();
+        let start = match args.first().copied() {
+            Some(v) if !v.is_undefined() => {
+                to_relative_index(to_integer_or_infinity(vm, v)?, char_len)
+            }
+            _ => 0,
+        };
+        let end = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                to_relative_index(to_integer_or_infinity(vm, v)?, char_len)
+            }
+            _ => char_len,
+        };
+        if start >= end {
+            return Ok(Value::from_str_id(0));
+        }
+        if start == 0 && end == char_len {
+            return Ok(this);
+        }
+        let s = vm.heap.str_ref(sid);
+        let mut b_start = 0usize;
+        let mut b_end = s.len();
+        for (ci, (bi, _)) in s.char_indices().enumerate() {
+            if ci == start {
+                b_start = bi;
+            }
+            if ci == end {
+                b_end = bi;
+                break;
+            }
+        }
+        return Ok(Value::from_str_id(
+            vm.heap.alloc_str_slice_from_parent(sid, b_start, b_end),
+        ));
     }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
@@ -11734,9 +11841,47 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
             if a == 0 && b == len {
                 return Ok(this);
             }
-            let sub = SmallSub::from_str(&vm.heap.str_ref(sid)[a..b]);
-            return Ok(sub.alloc(vm));
+            return Ok(Value::from_str_id(
+                vm.heap.alloc_str_slice_from_parent(sid, a, b),
+            ));
         }
+        let char_len = vm.heap.str_ref(sid).chars().count();
+        let mut a = match args.first().copied() {
+            Some(v) if !v.is_undefined() => {
+                clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, char_len)
+            }
+            _ => 0,
+        };
+        let mut b = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, char_len)
+            }
+            _ => char_len,
+        };
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if a == b {
+            return Ok(Value::from_str_id(0));
+        }
+        if a == 0 && b == char_len {
+            return Ok(this);
+        }
+        let s = vm.heap.str_ref(sid);
+        let mut b_start = 0usize;
+        let mut b_end = s.len();
+        for (ci, (bi, _)) in s.char_indices().enumerate() {
+            if ci == a {
+                b_start = bi;
+            }
+            if ci == b {
+                b_end = bi;
+                break;
+            }
+        }
+        return Ok(Value::from_str_id(
+            vm.heap.alloc_str_slice_from_parent(sid, b_start, b_end),
+        ));
     }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
@@ -12756,7 +12901,7 @@ fn str_trim(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
             return Ok(Value::from_str_id(alloc_short_slice_l1(vm, sid, lo, lo + tlen)));
         }
         return Ok(Value::from_str_id(
-            vm.heap.alloc_str_slice_uninterned(sid, lo, lo + tlen),
+            vm.heap.alloc_str_slice_from_parent(sid, lo, lo + tlen),
         ));
     }
     let s = require_str_this(vm, this)?;
@@ -12788,7 +12933,7 @@ fn str_trim_start(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Va
             return Ok(Value::from_str_id(alloc_short_slice_l1(vm, sid, lo, lo + tlen)));
         }
         return Ok(Value::from_str_id(
-            vm.heap.alloc_str_slice_uninterned(sid, lo, lo + tlen),
+            vm.heap.alloc_str_slice_from_parent(sid, lo, lo + tlen),
         ));
     }
     let s = require_str_this(vm, this)?;
@@ -12820,7 +12965,7 @@ fn str_trim_end(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
             return Ok(Value::from_str_id(alloc_short_slice_l1(vm, sid, lo, lo + tlen)));
         }
         return Ok(Value::from_str_id(
-            vm.heap.alloc_str_slice_uninterned(sid, lo, lo + tlen),
+            vm.heap.alloc_str_slice_from_parent(sid, lo, lo + tlen),
         ));
     }
     let s = require_str_this(vm, this)?;
