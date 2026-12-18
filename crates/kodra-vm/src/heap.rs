@@ -241,7 +241,12 @@ impl JsStr {
     }
 
     #[inline(always)]
-    fn steal_heap_string(mut s: String) -> Self {
+    fn steal_heap_string(s: String) -> Self {
+        Self::steal_heap_string_with_ascii(s, 0)
+    }
+
+    #[inline(always)]
+    fn steal_heap_string_with_ascii(mut s: String, ascii_flag: u8) -> Self {
         debug_assert!(!Self::fits_inline(s.as_bytes()));
         assert!(s.len() <= u32::MAX as usize, "JS string exceeds 4 GiB limit");
         if (s.capacity() > 4096 && s.capacity() > s.len().saturating_mul(2))
@@ -255,7 +260,7 @@ impl JsStr {
                 ptr: s.as_mut_ptr(),
                 len: s.len() as u32,
                 cap: s.capacity() as u32,
-                ascii_flag: 0,
+                ascii_flag,
                 _pad: [0; 6],
                 tag: JS_STR_HEAP_TAG,
             },
@@ -330,11 +335,21 @@ impl JsStr {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn from_str_heap_pooled(
         pool: &mut [Vec<String>; STR_POOL_BUCKETS],
         demand_mask: &mut u8,
         s: &str,
+    ) -> Self {
+        Self::from_str_heap_pooled_with_ascii(pool, demand_mask, s, 0)
+    }
+
+    #[inline]
+    fn from_str_heap_pooled_with_ascii(
+        pool: &mut [Vec<String>; STR_POOL_BUCKETS],
+        demand_mask: &mut u8,
+        s: &str,
+        ascii_flag: u8,
     ) -> Self {
         debug_assert!(!Self::fits_inline(s.as_bytes()));
         let len = s.len();
@@ -348,10 +363,14 @@ impl JsStr {
                 }
                 None => String::with_capacity(STR_POOL_CAPS[b]),
             };
-            buf.push_str(s);
-            Self::steal_heap_string(buf)
+            unsafe {
+                let v = buf.as_mut_vec();
+                std::ptr::copy_nonoverlapping(s.as_ptr(), v.as_mut_ptr(), len);
+                v.set_len(len);
+            }
+            Self::steal_heap_string_with_ascii(buf, ascii_flag)
         } else {
-            Self::steal_heap_string(String::from(s))
+            Self::steal_heap_string_with_ascii(String::from(s), ascii_flag)
         }
     }
 
@@ -1053,6 +1072,11 @@ pub struct Heap {
     pub sets: Vec<SetData>,
     pub dates: Vec<f64>,
     pub regexps: Vec<RegExpData>,
+    /// Per-RegExp compiled cache parallel to `regexps` (niche-optimized 8B `Option<CompiledRegex>`).
+    /// Eliminates per-call `REGEX_CACHE` string hashing & comparison on clean built-in RegExp objects.
+    pub regexp_compiled: Vec<Option<crate::regexp::CompiledRegex>>,
+    /// Cached `ShapeId` for RegExp match result arrays (`[index, input, groups]` on `array_proto`).
+    pub regexp_match_shape: ShapeId,
     pub errors: Vec<ErrorData>,
     pub promises: Vec<PromiseData>,
     pub iters: Vec<IterData>,
@@ -1241,6 +1265,8 @@ impl Heap {
             sets: Vec::new(),
             dates: Vec::new(),
             regexps: Vec::new(),
+            regexp_compiled: Vec::new(),
+            regexp_match_shape: 0,
             errors: Vec::new(),
             promises: Vec::new(),
             iters: Vec::new(),
@@ -1511,8 +1537,26 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn grow_strings(&mut self) {
-        let additional = self.strings.capacity().max(2048);
+        let cap = self.strings.capacity();
+        let additional = if cap >= 4096 {
+            cap.saturating_mul(3)
+        } else {
+            cap.max(2048)
+        };
         self.strings.reserve(additional);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_arrays(&mut self) {
+        let cap = self.arrays.capacity();
+        let additional = if cap >= 2048 {
+            cap.saturating_mul(3)
+        } else {
+            cap.max(1024)
+        };
+        self.arrays.reserve(additional);
+        self.array_headers.reserve(additional);
     }
 
     #[inline(always)]
@@ -1589,33 +1633,149 @@ impl Heap {
 
     #[inline(never)]
     fn alloc_str_intern_miss(&mut self, s: &str, l1_slot: usize, l1_tag: u32) -> u32 {
+        if JsStr::fits_inline(s.as_bytes()) {
+            let key_js = JsStr::from_str_inline(s);
+            let id = match self.str_intern.entry(key_js) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let slot_js = v.key().clone();
+                    self.alloc_since_gc += 1;
+                    let id = if let Some(fid) = self.free_strings.pop() {
+                        unsafe {
+                            *self.strings.get_unchecked_mut(fid as usize) = slot_js;
+                        }
+                        fid
+                    } else {
+                        let idx = self.strings.len();
+                        if idx == self.strings.capacity() {
+                            let additional = self.strings.capacity().max(2048);
+                            self.strings.reserve(additional);
+                        }
+                        unsafe {
+                            std::ptr::write(self.strings.as_mut_ptr().add(idx), slot_js);
+                            self.strings.set_len(idx + 1);
+                        }
+                        idx as u32
+                    };
+                    v.insert(id);
+                    if self.max_heap_bytes != 0 {
+                        self.charge_bytes_cold(std::mem::size_of::<JsStr>() + 40);
+                    }
+                    id
+                }
+            };
+            self.insert_str_l1(l1_slot, l1_tag, id);
+            return id;
+        }
         if let Some(&id) = self.str_intern.get(s) {
             self.insert_str_l1(l1_slot, l1_tag, id);
             return id;
         }
-        let (slot_js, key_js) = if JsStr::fits_inline(s.as_bytes()) {
-            let js = JsStr::from_str_inline(s);
-            let copy = js.clone();
-            (js, copy)
-        } else {
-            let slot_js = JsStr::from_str_heap_pooled(
-                &mut self.str_buf_pool,
-                &mut self.str_pool_demand_mask,
-                s,
-            );
-            let key_js = JsStr::from_str_heap_pooled(
-                &mut self.str_buf_pool,
-                &mut self.str_pool_demand_mask,
-                s,
-            );
-            (slot_js, key_js)
-        };
+        let slot_js = JsStr::from_str_heap_pooled(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            s,
+        );
+        let key_js = JsStr::from_str_heap_pooled(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            s,
+        );
         let id = self.alloc_string_slot(slot_js);
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(40 + key_js.heap_bytes());
         }
         self.str_intern.insert(key_js, id);
         self.insert_str_l1(l1_slot, l1_tag, id);
+        id
+    }
+
+    /// Direct canonical interning for a known-ASCII `1..=32B` subslice of `self.strings[input_sid]`,
+    /// called after a caller-side L1 cache miss (skips redundant `heap.str_l1` hash/probe and uses
+    /// single-probe `str_intern.entry` with zero intermediate stack copy for `<= 24B` inline strings).
+    #[inline(never)]
+    pub fn alloc_short_ascii_slice_interned(
+        &mut self,
+        input_sid: u32,
+        start: usize,
+        end: usize,
+    ) -> u32 {
+        let slen = end - start;
+        debug_assert!(slen > 0 && slen <= STR_INTERN_MAX_LEN);
+        if slen <= JS_STR_INLINE_ASCII_CAP {
+            // SAFETY: caller guarantees `input_sid` is ASCII (`<= 24B` ASCII ALWAYS fits inline!).
+            let key_js = unsafe {
+                let ptr = self
+                    .strings
+                    .get_unchecked(input_sid as usize)
+                    .as_bytes()
+                    .as_ptr()
+                    .add(start);
+                let seg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, slen));
+                JsStr::from_str_inline(seg)
+            };
+            return match self.str_intern.entry(key_js) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let slot_js = v.key().clone();
+                    self.alloc_since_gc += 1;
+                    let id = if let Some(fid) = self.free_strings.pop() {
+                        unsafe {
+                            *self.strings.get_unchecked_mut(fid as usize) = slot_js;
+                        }
+                        fid
+                    } else {
+                        let idx = self.strings.len();
+                        if idx == self.strings.capacity() {
+                            let additional = self.strings.capacity().max(2048);
+                            self.strings.reserve(additional);
+                        }
+                        unsafe {
+                            std::ptr::write(self.strings.as_mut_ptr().add(idx), slot_js);
+                            self.strings.set_len(idx + 1);
+                        }
+                        idx as u32
+                    };
+                    v.insert(id);
+                    if self.max_heap_bytes != 0 {
+                        self.charge_bytes_cold(std::mem::size_of::<JsStr>() + 40);
+                    }
+                    id
+                }
+            };
+        }
+        let mut stack = std::mem::MaybeUninit::<[u8; STR_INTERN_MAX_LEN]>::uninit();
+        let seg = unsafe {
+            let dst = stack.as_mut_ptr() as *mut u8;
+            let src = self
+                .strings
+                .get_unchecked(input_sid as usize)
+                .as_bytes()
+                .as_ptr()
+                .add(start);
+            std::ptr::copy_nonoverlapping(src, dst, slen);
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, slen))
+        };
+        if let Some(&id) = self.str_intern.get(seg) {
+            return id;
+        }
+        let slot_js = JsStr::from_str_heap_pooled_with_ascii(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            seg,
+            1,
+        );
+        let key_js = JsStr::from_str_heap_pooled_with_ascii(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            seg,
+            1,
+        );
+        let id = self.alloc_string_slot(slot_js);
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + key_js.heap_bytes());
+        }
+        self.str_intern.insert(key_js, id);
         id
     }
 
@@ -1745,6 +1905,73 @@ impl Heap {
             &mut self.str_pool_demand_mask,
             &src.as_str()[start..end],
         );
+        self.alloc_string_slot(js)
+    }
+
+    /// Allocate `strings[s_sid][..prefix_len] + strings[r_sid] + strings[s_sid][tail_start..]`
+    /// directly into a pooled buffer (`str_buf_pool`) with ZERO intermediate heap allocation!
+    #[inline]
+    pub fn alloc_replace_3part_pooled(
+        &mut self,
+        s_sid: u32,
+        prefix_len: usize,
+        r_sid: u32,
+        tail_start: usize,
+        known_ascii: bool,
+    ) -> u32 {
+        let s_len = self.strings[s_sid as usize].len();
+        let r_len = self.strings[r_sid as usize].len();
+        let tail_len = s_len - tail_start;
+        let exact_len = prefix_len + r_len + tail_len;
+        if exact_len == 0 {
+            return 0;
+        }
+        if exact_len <= STR_INTERN_MAX_LEN {
+            let mut stack = std::mem::MaybeUninit::<[u8; STR_INTERN_MAX_LEN]>::uninit();
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                let sb = self.strings.get_unchecked(s_sid as usize).as_bytes().as_ptr();
+                let rb = self.strings.get_unchecked(r_sid as usize).as_bytes().as_ptr();
+                std::ptr::copy_nonoverlapping(sb, dst, prefix_len);
+                std::ptr::copy_nonoverlapping(rb, dst.add(prefix_len), r_len);
+                std::ptr::copy_nonoverlapping(
+                    sb.add(tail_start),
+                    dst.add(prefix_len + r_len),
+                    tail_len,
+                );
+                let out_s =
+                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, exact_len));
+                return self.alloc_str(out_s);
+            }
+        }
+        let mut buf = if let Some(b) = str_pool_bucket_for_len(exact_len) {
+            self.str_pool_demand_mask |= 1u8 << b;
+            match self.str_buf_pool[b].pop() {
+                Some(mut recycled) => {
+                    debug_assert!(recycled.capacity() >= exact_len);
+                    recycled.clear();
+                    recycled
+                }
+                None => String::with_capacity(STR_POOL_CAPS[b]),
+            }
+        } else {
+            String::with_capacity(exact_len)
+        };
+        unsafe {
+            let sb = self.strings.get_unchecked(s_sid as usize).as_bytes().as_ptr();
+            let rb = self.strings.get_unchecked(r_sid as usize).as_bytes().as_ptr();
+            let v = buf.as_mut_vec();
+            let dst = v.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(sb, dst, prefix_len);
+            std::ptr::copy_nonoverlapping(rb, dst.add(prefix_len), r_len);
+            std::ptr::copy_nonoverlapping(
+                sb.add(tail_start),
+                dst.add(prefix_len + r_len),
+                tail_len,
+            );
+            v.set_len(exact_len);
+        }
+        let js = JsStr::steal_heap_string_with_ascii(buf, if known_ascii { 1 } else { 0 });
         self.alloc_string_slot(js)
     }
 
@@ -2182,6 +2409,100 @@ impl Heap {
         self.alloc_obj(shape, ObjKind::Array, arr_id)
     }
 
+    /// Allocate a RegExp match array `[elems...]` with cached `shape` and inline properties
+    /// `(index, input, groups)` in a single 64-byte `JsObject` write using `free_arrays` pool!
+    #[inline(always)]
+    pub fn alloc_regexp_match_array(
+        &mut self,
+        shape: ShapeId,
+        elems: &[Value],
+        index: i32,
+        input_sid: u32,
+        groups_val: Value,
+    ) -> Value {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + elems.len().saturating_mul(std::mem::size_of::<Value>()));
+        }
+        let n = elems.len();
+        let arr_id = if let Some(id) = self.free_arrays.pop() {
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = unsafe { self.arrays.get_unchecked_mut(idx) };
+            if slot.capacity() >= n {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(elems.as_ptr(), slot.as_mut_ptr(), n);
+                    slot.set_len(n);
+                }
+            } else {
+                slot.clear();
+                slot.extend_from_slice(elems);
+            }
+            unsafe {
+                *self.array_headers.get_unchecked_mut(idx) = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: n,
+                };
+            }
+            id
+        } else {
+            let mut v = elems.to_vec();
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: n,
+            };
+            let id = self.arrays.len();
+            if id == self.arrays.capacity() || id == self.array_headers.capacity() {
+                self.grow_arrays();
+            }
+            unsafe {
+                std::ptr::write(self.arrays.as_mut_ptr().add(id), v);
+                self.arrays.set_len(id + 1);
+                std::ptr::write(self.array_headers.as_mut_ptr().add(id), hdr);
+                self.array_headers.set_len(id + 1);
+            }
+            id as u32
+        };
+        self.alloc_since_gc += 1;
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(std::mem::size_of::<JsObject>());
+        }
+        let obj = JsObject {
+            shape,
+            kind: ObjKind::Array,
+            flags: 0,
+            slot_len: 3,
+            extra: arr_id,
+            overflow: NO_OVERFLOW,
+            inline_slots: [
+                Value::from_int(index),
+                Value::from_str_id(input_sid),
+                groups_val,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+            ],
+        };
+        let oid = if let Some(id) = self.free_objects.pop() {
+            unsafe {
+                *self.objects.get_unchecked_mut(id as usize) = obj;
+            }
+            id
+        } else {
+            let id = self.objects.len();
+            if id == self.objects.capacity() {
+                self.grow_objects();
+            }
+            unsafe {
+                std::ptr::write(self.objects.as_mut_ptr().add(id), obj);
+                self.objects.set_len(id + 1);
+            }
+            id as u32
+        };
+        Value::from_obj_id(oid)
+    }
+
     /// Allocate a dense array of `len` copies of `fill`, reusing pooled `Vec` buffers in `free_arrays`.
     #[inline]
     pub fn alloc_array_with_len(&mut self, len: usize, fill: Value) -> u32 {
@@ -2447,6 +2768,17 @@ impl Heap {
 
     #[inline]
     pub fn alloc_regexp(&mut self, pattern: Box<str>, flags: Box<str>) -> u32 {
+        self.alloc_regexp_with_compiled(pattern, flags, None, self.regexp_root_shape)
+    }
+
+    #[inline]
+    pub fn alloc_regexp_with_compiled(
+        &mut self,
+        pattern: Box<str>,
+        flags: Box<str>,
+        compiled: Option<crate::regexp::CompiledRegex>,
+        shape: ShapeId,
+    ) -> u32 {
         // Keep thread-local anti-ReDoS step limit synchronized with the active VM's Heap.
         crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
         if self.max_heap_bytes != 0 {
@@ -2462,14 +2794,68 @@ impl Heap {
             last_index: 0,
         };
         let rid = if let Some(id) = self.free_regexps.pop() {
-            self.regexps[id as usize] = data;
+            let idx = id as usize;
+            self.regexps[idx] = data;
+            if idx < self.regexp_compiled.len() {
+                self.regexp_compiled[idx] = compiled;
+            } else if compiled.is_some() {
+                self.regexp_compiled.resize(idx + 1, None);
+                self.regexp_compiled[idx] = compiled;
+            }
             id
         } else {
             let id = self.regexps.len() as u32;
+            let idx = id as usize;
             self.regexps.push(data);
+            if idx < self.regexp_compiled.len() {
+                self.regexp_compiled[idx] = compiled;
+            } else if idx == self.regexp_compiled.len() {
+                self.regexp_compiled.push(compiled);
+            } else {
+                self.regexp_compiled.resize(idx, None);
+                self.regexp_compiled.push(compiled);
+            }
             id
         };
-        self.alloc_obj(self.regexp_root_shape, ObjKind::RegExp, rid)
+        self.alloc_obj(shape, ObjKind::RegExp, rid)
+    }
+
+    #[inline(always)]
+    pub fn has_regexp_compiled(&self, ex: usize) -> bool {
+        ex < self.regexp_compiled.len() && unsafe { self.regexp_compiled.get_unchecked(ex).is_some() }
+    }
+
+    #[inline(always)]
+    pub fn invalidate_regexp_compiled(&mut self, ex: usize) {
+        if ex < self.regexp_compiled.len() {
+            self.regexp_compiled[ex] = None;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn populate_regexp_compiled(&mut self, ex: usize) -> Result<(), String> {
+        let compiled = {
+            let r = &self.regexps[ex];
+            crate::regexp::CompiledRegex::compile(&r.pattern, &r.flags)?
+        };
+        if ex >= self.regexp_compiled.len() {
+            self.regexp_compiled.resize(ex + 1, None);
+        }
+        self.regexp_compiled[ex] = Some(compiled);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn get_or_compile_regexp_ref(
+        &mut self,
+        ex: usize,
+    ) -> Result<&crate::regexp::CompiledRegex, String> {
+        if !self.has_regexp_compiled(ex) {
+            self.populate_regexp_compiled(ex)?;
+        }
+        // SAFETY: `has_regexp_compiled(ex)` is guaranteed true above.
+        Ok(unsafe { self.regexp_compiled.get_unchecked(ex).as_ref().unwrap_unchecked() })
     }
 
     #[inline]

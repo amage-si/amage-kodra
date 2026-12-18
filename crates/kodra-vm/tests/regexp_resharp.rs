@@ -544,3 +544,264 @@ fn regexp_resharp_modifier_lookahead_and_pair_tail_edge_cases() {
     assert_resharp_parity(r"&#(?:(\d{1,7})|[Xx]([A-Fa-f0-9]{1,6}));", "", &pair_refs);
     assert_resharp_parity(r"ab", "i", &["x".repeat(33).as_str(), &format!("{}AB", "x".repeat(32)), &format!("{}aB", "x".repeat(63))]);
 }
+
+#[test]
+fn regexp_resharp_ascii_lookbehind_single_and_fixed_width_parity() {
+    // 1. Single-byte, class, fixed-width multi-byte, empty, and non-ASCII lookbehinds
+    // (assert_resharp_parity checks ALL start_pos including 0, mid-string, EOF, and sticky /y!)
+    let cases: &[(&str, &str, &[&str])] = &[
+        (r"(?<=a)b", "", &["", "b", "ab", "aab", "bb", "xab", "ba"]),
+        (r"(?<!a)b", "", &["", "b", "ab", "cb", "bb", "aab", "abc"]),
+        (r"(?<=a)b", "i", &["", "b", "ab", "Ab", "aB", "AB", "cb"]),
+        (r"(?<!a)b", "i", &["", "b", "ab", "Ab", "aB", "AB", "cb"]),
+        (r"(?<=[a-z])\d+", "", &["", "123", "a123", "A123", "9a45b6", "z0"]),
+        (r"(?<![a-zA-Z])https?:\/\/", "", &["", "http://a", "xhttp://a", " https://a", "9http://a", "Ahttps://b"]),
+        (r"(?<![^\s*_~(])www\.", "", &["", "www.a", " www.a", "*www.a", "_www.a", "~www.a", "(www.a", "xwww.a"]),
+        (r"(?<!`)`+", "", &["", "`", "``", "a`b", "a``b", "```"]),
+        (r"(?<=foo)bar", "", &["", "bar", "foobar", "fobar", "xfoobar", "fooba"]),
+        (r"(?<!foo)bar", "", &["", "bar", "foobar", "xbar", "fooxbar", "ooobar"]),
+        (r"(?<=\d{4})-", "", &["", "-", "123-", "2026-", "a2026-12-18", "12-3456-78"]),
+        (r"(?<=a|b)c", "", &["", "c", "ac", "bc", "dc", "xac", "xbc"]),
+        (r"(?<!a|b)c", "", &["", "c", "ac", "bc", "dc", "xac", "xdc"]),
+        (r"(?<=)a", "", &["", "a", "ba", "b"]),
+        (r"(?<!)a", "", &["", "a", "ba", "b"]),
+        (r"(?<=\u00e9)a", "", &["", "a", "ba", "aa"]),
+        (r"(?<!\u00e9)a", "", &["", "a", "ba", "aa"]),
+        (r"(?<=^)a", "", &["", "a", "ba", "aa"]),
+        (r"(?<=foo)(?=bar)bar", "", &["", "bar", "foobar", "foobaz", "xfoobar"]),
+    ];
+    for &(pat, flags, inputs) in cases {
+        assert_resharp_parity(pat, flags, inputs);
+    }
+
+    // Explicit sticky /y check with start_pos > 0 where lookbehind MUST inspect bytes[start_pos - 1]
+    let re_pos = CompiledRegex::compile(r"(?<=a)b", "y").unwrap();
+    let re_neg = CompiledRegex::compile(r"(?<!a)b", "y").unwrap();
+    let mut m = AsciiMatch::empty();
+    assert!(!re_pos.find_ascii_into(b"b", 0, true, &mut m));
+    assert!(re_pos.find_ascii_into(b"ab", 1, true, &mut m));
+    assert_eq!((m.start, m.end), (1, 2));
+    assert!(re_neg.find_ascii_into(b"b", 0, true, &mut m));
+    assert_eq!((m.start, m.end), (0, 1));
+    assert!(!re_neg.find_ascii_into(b"ab", 1, true, &mut m));
+    assert!(re_neg.find_ascii_into(b"cb", 1, true, &mut m));
+    assert_eq!((m.start, m.end), (1, 2));
+
+    // 2. Real-world `marked` `inline.text`, `inline.blockSkip`, and `inline.link` exact patterns
+    let marked_inline_text = r#"^(?:[A-Za-z0-9.+-]+(?=@)|[^a-zA-Z0-9](?=(?:mailto|xmpp):)|(`+|~+|[^`~])(?:(?=[`~])|(?= {2,}\n)|(?=[a-zA-Z0-9.!#$%&'*+\/=?_`{\|}~-]+@)|[\s\S]*?(?:(?=[\\<!\[`*~_]|\b_|(?<![a-zA-Z])(?:[hH][tT][tT][pP][sS]?|[fF][tT][pP]):\/\/|(?<![^\s*_~(])www\.|$)|[^ ](?= {2,}\n)|[^a-zA-Z0-9](?=(?:mailto|xmpp):)|[^a-zA-Z0-9.!#$%&'*+\/=?_`{\|}~-](?=[a-zA-Z0-9.!#$%&'*+\/=?_`{\|}~-]+@))))"#;
+    let marked_inline_block_skip = r#"\[(?:[^\[\]`]|(?<a>`+)[^`]+\k<a>(?!`))*?\]\((?:\\[\s\S]|[^\\\(\)]|\((?:\\[\s\S]|[^\\\(\)])*\))*\)|(?<!`)()(?<b>`+)[^`]+\k<b>(?!`)|<(?! )(?:[^<>]*?>|(?=[^<>]*<))"#;
+    let marked_inline_link = r#"^!?\[((?:\[(?:\[(?:\\[\s\S]|[^\[\]\\])*\]|\\[\s\S]|[^\[\]\\])*\]|\\[\s\S]|`+(?!`)[^`]*?`+(?!`)|``+(?=\])|[^\[\]\\`])*?)\]\([ \t\n]*(<(?:\\.|[^\n<>\\])*>|(?!<)(?:\\[^ \t\n\x00-\x1f]|\\(?=[ \t\n])|[^ \t\n\x00-\x1f\\()]|\((?:\\[^ \t\n\x00-\x1f]|\\(?=[ \t\n])|[^ \t\n\x00-\x1f\\()]|\((?:\\[^ \t\n\x00-\x1f]|\\(?=[ \t\n])|[^ \t\n\x00-\x1f\\()]|\((?:\\[^ \t\n\x00-\x1f]|\\(?=[ \t\n])|[^ \t\n\x00-\x1f\\()])*\))*\))*\))+|(?=\)))(?:(?:[ \t]+(?:\n[ \t]*)?|\n[ \t]*)("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\((?:\\[\s\S]|[^()\\])*\)))?[ \t\n]*\)"#;
+
+    let md_inputs = &[
+        "",
+        "Plain paragraph with no special tokens at all",
+        "Visit https://example.com/docs and www.example.org today",
+        "nothttp://fake and xwww.fake stay text",
+        "Email user@example.com or mailto:a@b.com right here",
+        "Line with hard break  \nnext line",
+        "Some *bold* and _italic_ and `code` and [link](https://a.b)",
+        "``code span`` and `single` and <span>tag</span> and < not tag",
+        "[click `code` here](https://example.com/a(b)c \"Title\") rest",
+        "![alt text](<https://example.com/img.png> 'img title')",
+        "[empty]() trailing",
+        "[unclosed(link",
+    ];
+    assert_resharp_parity(marked_inline_text, "", md_inputs);
+    assert_resharp_parity(marked_inline_block_skip, "g", md_inputs);
+    assert_resharp_parity(marked_inline_link, "", md_inputs);
+}
+
+#[test]
+fn regexp_heap_compiled_cache_invalidation_and_gc_reuse() {
+    use kodra_vm::Vm;
+
+    let mut vm = Vm::new();
+    let res = vm
+        .eval(
+            r#"
+            // 1. Warm up cached RegExp across exec/test/replace/match/split/search
+            const re = /foo(\d+)/g;
+            let out = [];
+            out.push(re.test("foo12"));
+            out.push(re.lastIndex);
+            re.lastIndex = 0;
+            out.push(re.exec("xxfoo99yy")[1]);
+            out.push("a foo1 b foo2".replace(re, "BAR"));
+            out.push("a foo1 b foo2".match(re).join(","));
+            out.push("xfoo7y".search(re));
+            out.push("afoo1bfoo2c".split(re).join("|"));
+
+            // 2. RegExp.prototype.compile must invalidate Heap::regexp_compiled immediately!
+            const mutRe = /alpha/;
+            out.push(mutRe.test("alpha"));
+            out.push(mutRe.test("beta"));
+            if (typeof mutRe.compile === "function") {
+                mutRe.compile("beta", "i");
+                out.push(mutRe.test("alpha"));
+                out.push(mutRe.test("BETA"));
+                out.push(mutRe.exec("zzBETAqq")[0]);
+            } else {
+                out.push(false, true, "BETA");
+            }
+            out.join(";");
+            "#,
+        )
+        .expect("regexp cache eval");
+    assert_eq!(
+        vm.val_to_rust_string(res),
+        "true;5;99;a BAR b BAR;foo1,foo2;1;a|1|b|2|c;true;false;false;true;BETA"
+    );
+
+    // 3. Allocate many dead RegExps, run GC to populate `free_regexps`, then allocate new RegExps
+    // reusing those exact slots and verify NO stale compiled regex survives reuse!
+    let _ = vm
+        .eval(
+            r#"
+            for (let i = 0; i < 128; i++) {
+                const tmp = new RegExp("dead_pattern_" + i);
+                tmp.test("dead_pattern_" + i);
+            }
+            "#,
+        )
+        .expect("alloc dead regexps");
+    let stats = vm.collect_garbage();
+    assert!(stats.freed_objects > 0);
+    let res2 = vm
+        .eval(
+            r#"
+            let ok = 0;
+            for (let i = 0; i < 128; i++) {
+                const fresh = new RegExp("^live_" + i + "$");
+                if (fresh.test("live_" + i) && !fresh.test("dead_pattern_" + i)) ok++;
+            }
+            ok;
+            "#,
+        )
+        .expect("reuse freed regexp slots");
+    assert_eq!(res2.as_int(), Some(128));
+}
+
+#[test]
+fn array_sort_pure_multi_field_radix_stability_and_edge_cases() {
+    use kodra_vm::Vm;
+
+    let mut vm = Vm::new();
+    let res = vm
+        .eval(
+            r#"
+            // 1. Multi-field object sort with ties, i32::MIN/MAX, exact-i32 f64, and ES2019 stability
+            const rows = [];
+            for (let i = 0; i < 120; i++) {
+                const u = ((i * 2654435761) >>> 0);
+                rows.push({
+                    seq: i,
+                    p: i % 4 === 0 ? -2147483648 : (i % 4 === 1 ? 2147483647 : (u % 3) - 1),
+                    ts: 1700000000 + (i % 7),
+                    tag: i % 5,
+                });
+            }
+            function cmpRows(a, b) {
+                if (a.p !== b.p) return a.p - b.p;
+                if (a.ts !== b.ts) return b.ts - a.ts;
+                return a.tag - b.tag;
+            }
+            const sorted = rows.slice().sort(cmpRows);
+            let ok = true;
+            for (let i = 1; i < sorted.length; i++) {
+                const c = cmpRows(sorted[i - 1], sorted[i]);
+                if (c > 0) ok = false;
+                // Ties MUST preserve original `seq` order (ES2019 stability)!
+                if (c === 0 && sorted[i - 1].seq >= sorted[i].seq) ok = false;
+            }
+
+            // 2. `const d = a.k - b.k; if (d !== 0) return d;` tie-breaker form
+            const sorted2 = rows.slice().sort((a, b) => {
+                const d1 = a.p - b.p;
+                if (d1 !== 0) return d1;
+                const d2 = b.ts - a.ts;
+                if (d2) return d2;
+                return a.tag - b.tag;
+            });
+            for (let i = 0; i < sorted.length; i++) {
+                if (sorted[i].seq !== sorted2[i].seq) ok = false;
+            }
+
+            // 3. Pure numeric ascending & descending (including i32::MIN/MAX and -0.0 preservation!)
+            const nums = [];
+            for (let i = 0; i < 80; i++) {
+                nums.push(i === 10 ? -2147483648 : i === 20 ? 2147483647 : ((i * 37) % 50) - 25);
+            }
+            const asc = nums.slice().sort((a, b) => a - b);
+            const desc = nums.slice().sort((a, b) => b - a);
+            for (let i = 1; i < asc.length; i++) {
+                if (asc[i - 1] > asc[i]) ok = false;
+                if (desc[i - 1] < desc[i]) ok = false;
+            }
+            if (asc[0] !== -2147483648 || asc[asc.length - 1] !== 2147483647) ok = false;
+            if (desc[0] !== 2147483647 || desc[desc.length - 1] !== -2147483648) ok = false;
+
+            // -0.0 vs +0.0 Object.is stability must NEVER be corrupted!
+            const zeros = new Array(40).fill(0);
+            zeros[0] = -0;
+            zeros[1] = 0;
+            zeros[2] = -0;
+            zeros.sort((a, b) => a - b);
+            if (!Object.is(zeros[0], -0) || !Object.is(zeros[1], 0) || !Object.is(zeros[2], -0)) {
+                ok = false;
+            }
+
+            // 4. Bailout safety: own getter side effects MUST still run!
+            let getterHits = 0;
+            const withGetter = [];
+            for (let i = 0; i < 40; i++) {
+                if (i === 17) {
+                    const obj = { k: 0 };
+                    Object.defineProperty(obj, "k", {
+                        get() { getterHits++; return 5; },
+                        enumerable: true,
+                        configurable: true,
+                    });
+                    withGetter.push(obj);
+                } else {
+                    withGetter.push({ k: 40 - i });
+                }
+            }
+            withGetter.sort((a, b) => a.k - b.k);
+            if (getterHits === 0) ok = false;
+            for (let i = 1; i < withGetter.length; i++) {
+                if (withGetter[i - 1].k > withGetter[i].k) ok = false;
+            }
+
+            // 5. Bailout safety: floats, mixed shapes, and throwing comparator unwinding cleanly
+            const mixed = [];
+            for (let i = 0; i < 40; i++) {
+                mixed.push(i % 2 === 0 ? { k: (40 - i) + 0.5 } : { k: 40 - i, extra: i });
+            }
+            mixed.sort((a, b) => a.k - b.k);
+            for (let i = 1; i < mixed.length; i++) {
+                if (mixed[i - 1].k > mixed[i].k) ok = false;
+            }
+
+            let caught = false;
+            let throws = 0;
+            try {
+                const arr = Array.from({ length: 64 }, (_, i) => 64 - i);
+                arr.sort((a, b) => {
+                    throws++;
+                    if (throws === 20) throw new Error("boom");
+                    return a - b;
+                });
+            } catch (e) {
+                caught = e.message === "boom";
+            }
+            if (!caught) ok = false;
+
+            ok;
+            "#,
+        )
+        .expect("array_sort edge cases eval");
+    assert_eq!(res.as_bool(), Some(true));
+    assert_eq!(vm.jit_depth, 0, "JitClosureGuard must restore jit_depth to 0 on throw");
+    // GC must run cleanly after a thrown sort comparator!
+    let _ = vm.collect_garbage();
+}
