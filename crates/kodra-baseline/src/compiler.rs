@@ -77,6 +77,7 @@ const _: () = assert!(std::mem::size_of::<JsObject>() == 64);
 const _: () = assert!(std::mem::offset_of!(JsObject, shape) == 0);
 const _: () = assert!(std::mem::offset_of!(JsObject, kind) == 4);
 const _: () = assert!(std::mem::offset_of!(JsObject, flags) == 5);
+const _: () = assert!(std::mem::offset_of!(JsObject, slot_len) == 6);
 const _: () = assert!(std::mem::offset_of!(JsObject, extra) == 8);
 const _: () = assert!(std::mem::offset_of!(JsObject, overflow) == 12);
 const _: () = assert!(std::mem::offset_of!(JsObject, inline_slots) == 16);
@@ -1934,10 +1935,14 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(proto_ov);
                 self.a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
                 self.a.mov_rm32(Reg::Rdx, Reg::Rax, 12); // proto.overflow
+                self.a.cmp32_ri(Reg::Rdx, -1); // NO_OVERFLOW guard
+                self.a.jcc(Cc::E, slow);
                 self.a.shl_ri(Reg::Rdx, 4);
                 self.a
                     .mov_rm64(Reg::Rax, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
                 self.a.add_rr(Reg::Rdx, Reg::Rax);
+                self.a.cmp_rm64(Reg::Rcx, Reg::Rdx, 8); // ov_idx < ov.len?
+                self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::Rdx, Reg::Rdx, 0); // ov.ptr
                 self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 8, 0);
                 self.a.jmp(done);
@@ -1946,10 +1951,16 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(ov_hit);
                 self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
                 self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12); // obj.overflow
+                self.a.cmp32_ri(Reg::Rax, -1); // NO_OVERFLOW guard
+                self.a.jcc(Cc::E, slow);
                 self.a.shl_ri(Reg::Rax, 4);
                 self.a
                     .mov_rm64(Reg::Rdx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
                 self.a.add_rr(Reg::Rax, Reg::Rdx);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rax, 8); // ov.len (elements)
+                self.a.shl_ri(Reg::Rdx, 3); // ov.len * 8 (bytes)
+                self.a.cmp_rr(Reg::Rcx, Reg::Rdx); // byte_off < len_bytes?
+                self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::Rax, Reg::Rax, 0); // ov.ptr
                 self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 1, 0);
                 self.a.jmp(done);
@@ -2040,16 +2051,27 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(do_trans);
                 self.a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
-                self.a.mov_mr32(Reg::Rax, 0, Reg::R10);
+                self.a.mov_mr32(Reg::Rax, 0, Reg::R10); // obj.shape = new_shape
+                // CRITICAL FOR GC: update `obj.slot_len` (offset 6, u16) = slot + 1 = (byte_off - 8) >> 3
+                // so GC mark traces the newly written inline slot!
+                self.a.sub32_ri(Reg::Rcx, 8);
+                self.a.shr_ri(Reg::Rcx, 3);
+                self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
                 self.a.jmp(done);
 
                 self.a.bind_label(ov_store);
                 self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
                 self.a.mov_rm32(Reg::Rax, Reg::Rax, 12); // obj.overflow
+                self.a.cmp32_ri(Reg::Rax, -1); // NO_OVERFLOW guard
+                self.a.jcc(Cc::E, slow);
                 self.a.shl_ri(Reg::Rax, 4);
                 self.a
                     .mov_rm64(Reg::R8, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
                 self.a.add_rr(Reg::Rax, Reg::R8);
+                self.a.mov_rm64(Reg::R8, Reg::Rax, 8); // ov.len (elements)
+                self.a.shl_ri(Reg::R8, 3); // ov.len * 8 (bytes)
+                self.a.cmp_rr(Reg::Rcx, Reg::R8); // byte_off < len_bytes?
+                self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::Rax, Reg::Rax, 0); // ov.ptr
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
                 self.a.jmp(done);

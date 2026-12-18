@@ -352,6 +352,15 @@ impl Assembler {
         self.emit_modrm_mem(src.code(), base, disp);
     }
 
+    /// `mov word ptr [base + disp], src16` (16-bit store; `0x66` precedes optional REX).
+    #[inline(always)]
+    pub fn mov_mr16(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, src.hi(), false, base.hi());
+        self.emit_u8(0x89);
+        self.emit_modrm_mem(src.code(), base, disp);
+    }
+
     /// `mov dword ptr [base + disp], imm32`.
     #[inline(always)]
     pub fn mov_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
@@ -851,5 +860,15 @@ mod tests {
             a.finish().unwrap(),
             vec![0x40, 0x0F, 0x9C, 0xC6, 0x40, 0x0F, 0xB6, 0xF6]
         );
+
+        // mov word ptr [rax + 6], cx => 66 89 48 06
+        let mut a = Assembler::with_capacity(64);
+        a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
+        assert_eq!(a.finish().unwrap(), vec![0x66, 0x89, 0x48, 0x06]);
+
+        // mov word ptr [r8 + 6], r9w => 66 45 89 48 06
+        let mut a = Assembler::with_capacity(64);
+        a.mov_mr16(Reg::R8, 6, Reg::R9);
+        assert_eq!(a.finish().unwrap(), vec![0x66, 0x45, 0x89, 0x48, 0x06]);
     }
 }

@@ -5,7 +5,7 @@
 //! after storing the thrown `Value` in `vm.pending_exception_bits` and syncing JIT pointers.
 
 use kodra_ast::Atom;
-use kodra_vm::heap::{ObjKind, UpvalueState};
+use kodra_vm::heap::{ObjKind, UpvalueState, NO_OVERFLOW};
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
     FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS,
@@ -355,6 +355,7 @@ pub extern "C" fn baseline_set_prop_fill_ic(
             if let Some(slot) = new_sh.lookup(atom) {
                 if (slot as usize) < INLINE_SLOTS
                     && (slot as usize) == old_sh.prop_order.len()
+                    && hdr.slot_len == (slot as u16) + 1
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
@@ -426,8 +427,17 @@ pub extern "C" fn baseline_get_str_elem_fill_ic(
             byte_off: 16u32 + (slot as u32) * 8,
             _pad: 0,
         };
+        return hdr.inline_slots[slot as usize].bits();
     }
-    vm_ref.heap.get_slot(oid, slot).bits()
+    let ov_idx = (slot as usize) - INLINE_SLOTS;
+    if hdr.overflow != NO_OVERFLOW {
+        if let Some(ov) = vm_ref.heap.overflow_slots.get(hdr.overflow as usize) {
+            if let Some(&v) = ov.get(ov_idx) {
+                return v.bits();
+            }
+        }
+    }
+    Value::EMPTY.bits()
 }
 
 /// `Op::DefineProp`: defines an own data property directly (including private field double-init check).

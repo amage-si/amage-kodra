@@ -528,3 +528,77 @@ fn tier1_to_tier2_promotion_and_gc_safepoint() {
         vm.jit_stats.baseline_chunks
     );
 }
+
+#[test]
+fn baseline_shape_transition_updates_slot_len_for_gc() {
+    // Regression test for R3_acorn & R6_yaml: Baseline inline shape transition (`SetProp`
+    // `do_trans`) MUST update `JsObject::slot_len` so GC marks all inline slots, including
+    // live strings and nested objects with overflow properties, across repeated GC cycles.
+    let (mut vm, bc, _) = make_baseline_vm();
+    vm.jit_threshold = 2;
+    vm.gc_threshold = 64;
+    vm.eval(
+        r#"
+            function makeOverflow(i) {
+                const ov = {};
+                ov.a = "a_" + i;
+                ov.b = "b_" + i;
+                ov.c = "c_" + i;
+                ov.d = "d_" + i;
+                ov.e = "e_" + i;
+                ov.f = "f_" + i;
+                ov.g = "g_" + i; // overflow slot 0 (slot 6)
+                ov.h = "h_" + i; // overflow slot 1 (slot 7)
+                return ov;
+            }
+            function makeNode(i) {
+                const o = {};
+                o.name = "node_" + i;
+                o.tag = "tag_" + (i % 7);
+                o.child = makeOverflow(i);
+                return o;
+            }
+            globalThis.__kept = [];
+            for (let i = 0; i < 400; i++) {
+                __kept.push(makeNode(i));
+            }
+        "#,
+    )
+    .unwrap();
+    // Force multiple GC cycles and allocate fresh objects/strings to overwrite any freed slots.
+    vm.collect_garbage();
+    vm.collect_garbage();
+    let res = vm
+        .eval(
+            r#"
+            for (let j = 0; j < 200; j++) {
+                let overwrite = { p: "clobber_" + j, q: "clobber2_" + j };
+                void overwrite;
+            }
+            let ok = 0;
+            const kG = "g";
+            const kName = "name";
+            for (let i = 0; i < __kept.length; i++) {
+                const n = __kept[i];
+                if (
+                    n[kName] === "node_" + i &&
+                    n.tag === "tag_" + (i % 7) &&
+                    n.child.a === "a_" + i &&
+                    n.child[kG] === "g_" + i &&
+                    n.child.h === "h_" + i
+                ) {
+                    ok++;
+                }
+            }
+            ok
+        "#,
+        )
+        .unwrap();
+    assert_eq!(res.as_int(), Some(400), "all 400 transitioned objects must survive GC");
+    assert!(bc.load(Ordering::Relaxed) >= 2, "expected baseline compilation");
+    assert!(
+        vm.heap.total_gc_runs >= 2,
+        "expected multiple GC cycles during transition stress (got {})",
+        vm.heap.total_gc_runs
+    );
+}

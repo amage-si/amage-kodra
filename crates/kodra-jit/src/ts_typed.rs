@@ -26,7 +26,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 use kodra_ast::atoms;
 use kodra_bytecode::{Chunk, Constant, Op, TsTypeHint};
-use kodra_vm::heap::Heap;
+use kodra_vm::heap::{Heap, NO_OVERFLOW};
 use kodra_vm::{
     ObjKind, Value, Vm, FLAG_HAS_OWN_META, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
 };
@@ -130,8 +130,17 @@ pub extern "C" fn jit_get_str_elem_fill_ic(
             byte_off: 16u32 + (slot as u32) * 8,
             _pad: 0,
         };
+        return obj.inline_slots[slot as usize].bits();
     }
-    vm_ref.heap.get_slot(oid, slot).bits()
+    let ov_idx = (slot as usize) - INLINE_SLOTS;
+    if obj.overflow != NO_OVERFLOW {
+        if let Some(ov) = vm_ref.heap.overflow_slots.get(obj.overflow as usize) {
+            if let Some(&v) = ov.get(ov_idx) {
+                return v.bits();
+            }
+        }
+    }
+    Value::EMPTY.bits()
 }
 
 /// Emits the inline 3-way GC-sound plain-object string-key `GetElem` lookup.
