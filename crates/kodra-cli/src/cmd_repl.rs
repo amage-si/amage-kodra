@@ -9,6 +9,7 @@ use crate::diag_bridge::{
     diag_from_compile_error, diag_from_parse_error, diag_from_ts_error, format_vm_stats_human,
     render_human, ts_offset_map,
 };
+use crate::ts_hints::convert_ts_type_table;
 use kodra_ast::Interner;
 use kodra_diag::{SourceKind, SourceTable};
 use kodra_parser::{classify_input, InputCompleteness};
@@ -250,9 +251,13 @@ fn handle_dot_command(
 
 fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64) {
     let vname = format!("<repl:{turn}>");
-    let (stripped, offset_map, transformed) = if ts_mode {
+    let (stripped, offset_map, type_hints, transformed) = if ts_mode {
         match strip_typescript(raw) {
-            Ok(out) => (out.code, ts_offset_map(&out.offset_segments), true),
+            Ok(out) => {
+                let hints = convert_ts_type_table(&out.type_table, &mut vm.interner);
+                let hints = if hints.is_empty() { None } else { Some(hints) };
+                (out.code, ts_offset_map(&out.offset_segments), hints, true)
+            }
             Err(e) => {
                 let sid = vm.sources.register(&vname, raw, SourceKind::Repl, None);
                 let d = diag_from_ts_error(&e, sid);
@@ -261,7 +266,7 @@ fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64
             }
         }
     } else {
-        (raw.to_owned(), None, false)
+        (raw.to_owned(), None, None, false)
     };
 
     // Rewrite top-level `let`/`const` declarations to `var` (exact same byte length: `const` -> `var  `)
@@ -282,6 +287,11 @@ fn eval_repl_input(vm: &mut Vm, raw: &str, ts_mode: bool, color: bool, turn: u64
         (prepared, true)
     };
 
+    if use_original {
+        if let Some(hints) = type_hints {
+            vm.set_pending_type_hints(Some(hints));
+        }
+    }
     let res = vm.eval_with_source(EvalSource {
         filename: &vname,
         executable: &final_exec,

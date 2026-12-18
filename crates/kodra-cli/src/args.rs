@@ -5,7 +5,7 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-pub const KODRA_VERSION: &str = "0.5.0";
+pub const KODRA_VERSION: &str = "0.6.0";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_CODE_ERROR: i32 = 1;
@@ -40,6 +40,7 @@ impl SandboxCliOpts {
 pub enum Command {
     Run(RunOpts),
     Eval(EvalOpts),
+    Profile(ProfileOpts),
     Check(CheckOpts),
     Test(TestOpts),
     TestWorker(TestWorkerOpts),
@@ -49,6 +50,24 @@ pub enum Command {
     Explain { code: String, json: bool, color: bool },
     Version { json: bool },
     Help { topic: Option<String>, json: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileOpts {
+    pub file: String,
+    pub top: usize,
+    pub force_ts: bool,
+    pub force_module: bool,
+    pub use_jit: bool,
+    pub json: bool,
+    pub color: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +193,25 @@ pub fn default_color(no_color_flag: bool, json: bool) -> bool {
     std::io::stderr().is_terminal()
 }
 
+pub fn resolve_color_mode(mode: ColorMode, json: bool) -> bool {
+    if json {
+        return false;
+    }
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => {
+            if env::var_os("NO_COLOR").is_some() {
+                return false;
+            }
+            if env::var("FORCE_COLOR").is_ok_and(|v| v != "0" && !v.is_empty()) {
+                return true;
+            }
+            std::io::stdout().is_terminal()
+        }
+    }
+}
+
 pub fn default_jobs() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 16))
@@ -204,6 +242,7 @@ pub fn parse_cli(raw_args: &[String]) -> Result<Command, CliArgError> {
         }
         "run" => parse_run(&raw_args[1..], false),
         "eval" | "-e" => parse_eval(&raw_args[1..]),
+        "profile" => parse_profile(&raw_args[1..]),
         "check" => parse_check(&raw_args[1..]),
         "test" => parse_test(&raw_args[1..]),
         "__test-worker" => parse_test_worker(&raw_args[1..]),
@@ -1235,6 +1274,168 @@ fn parse_explain(args: &[String]) -> Result<Command, CliArgError> {
     })
 }
 
+fn parse_profile(args: &[String]) -> Result<Command, CliArgError> {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut file: Option<String> = None;
+    let mut top: usize = 15;
+    let mut force_ts = false;
+    let mut force_module = false;
+    let mut use_jit = true;
+    let mut json = false;
+    let mut color_mode = ColorMode::Auto;
+    let mut after_dd = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        if !after_dd {
+            if raw == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            let (flag, inline_val) = match raw.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (raw, None),
+            };
+            match flag {
+                "--help" | "-h" => {
+                    return Ok(Command::Help {
+                        topic: Some("profile".to_owned()),
+                        json: want_json,
+                    });
+                }
+                "--top" => {
+                    let v = if let Some(v) = inline_val {
+                        v.to_owned()
+                    } else {
+                        i += 1;
+                        let Some(v) = args.get(i) else {
+                            return Err(CliArgError {
+                                command: "profile".to_owned(),
+                                message: "Missing value for `--top`".to_owned(),
+                                hint: Some("Provide a positive integer >= 1 (e.g. --top 10).".to_owned()),
+                                json: want_json,
+                            });
+                        };
+                        v.clone()
+                    };
+                    top = v.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                        CliArgError {
+                            command: "profile".to_owned(),
+                            message: format!("Invalid `--top` value '{v}'"),
+                            hint: Some("Provide a positive integer >= 1 (e.g. --top 10).".to_owned()),
+                            json: want_json,
+                        }
+                    })?;
+                    i += 1;
+                    continue;
+                }
+                "--color" => {
+                    let v = if let Some(v) = inline_val {
+                        v.to_owned()
+                    } else {
+                        i += 1;
+                        let Some(v) = args.get(i) else {
+                            return Err(CliArgError {
+                                command: "profile".to_owned(),
+                                message: "Missing value for `--color` (auto | always | never)".to_owned(),
+                                hint: None,
+                                json: want_json,
+                            });
+                        };
+                        v.clone()
+                    };
+                    color_mode = match v.as_str() {
+                        "auto" => ColorMode::Auto,
+                        "always" => ColorMode::Always,
+                        "never" => ColorMode::Never,
+                        _ => {
+                            return Err(CliArgError {
+                                command: "profile".to_owned(),
+                                message: format!("Invalid `--color` value '{v}'"),
+                                hint: Some("Use `--color auto`, `--color always`, or `--color never`.".to_owned()),
+                                json: want_json,
+                            });
+                        }
+                    };
+                    i += 1;
+                    continue;
+                }
+                "--no-color" if inline_val.is_none() => {
+                    color_mode = ColorMode::Never;
+                    i += 1;
+                    continue;
+                }
+                "--ts" if inline_val.is_none() => {
+                    force_ts = true;
+                    i += 1;
+                    continue;
+                }
+                "--module" | "--esm" if inline_val.is_none() => {
+                    force_module = true;
+                    i += 1;
+                    continue;
+                }
+                "--jit" if inline_val.is_none() => {
+                    use_jit = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-jit" if inline_val.is_none() => {
+                    use_jit = false;
+                    i += 1;
+                    continue;
+                }
+                "--json" if inline_val.is_none() => {
+                    json = true;
+                    i += 1;
+                    continue;
+                }
+                f if f.starts_with('-') => {
+                    return Err(CliArgError {
+                        command: "profile".to_owned(),
+                        message: format!("Unknown option '{raw}' for `kodra profile`"),
+                        hint: Some("Run `kodra profile --help` to see available options.".to_owned()),
+                        json: want_json,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if file.is_none() {
+            file = Some(raw.to_owned());
+        } else {
+            return Err(CliArgError {
+                command: "profile".to_owned(),
+                message: format!("Unexpected extra argument '{raw}' for `kodra profile`"),
+                hint: None,
+                json: want_json,
+            });
+        }
+        i += 1;
+    }
+
+    let Some(file) = file else {
+        return Err(CliArgError {
+            command: "profile".to_owned(),
+            message: "Missing file path for `kodra profile`".to_owned(),
+            hint: Some("Example: `kodra profile app.ts`".to_owned()),
+            json: want_json,
+        });
+    };
+
+    Ok(Command::Profile(ProfileOpts {
+        file,
+        top,
+        force_ts,
+        force_module,
+        use_jit,
+        json,
+        color: resolve_color_mode(color_mode, json),
+    }))
+}
+
 pub fn print_version(json: bool) {
     if json {
         let mut w = JsonWriter::new();
@@ -1245,14 +1446,28 @@ pub fn print_version(json: bool) {
         w.key_str("version", KODRA_VERSION);
         w.key_str("engine", "amage-kodra");
         w.key_arr("features", |w| {
-            for feat in ["typescript", "cranelift-jit", "wasm-aot", "esm", "test-runner", "repl", "diagnostics-v1"] {
+            for feat in [
+                "typescript",
+                "typed-ts",
+                "deegen-baseline",
+                "cranelift-jit",
+                "resharp-simd",
+                "wasm-aot",
+                "esm",
+                "profiler",
+                "test-runner",
+                "repl",
+                "diagnostics-v1",
+            ] {
                 w.str_val(feat);
             }
         });
         w.end_obj();
         println!("{}", w.finish());
     } else {
-        println!("kodra {KODRA_VERSION} (amage-kodra · Cranelift JIT · Native TS · Wasm AOT)");
+        println!(
+            "kodra {KODRA_VERSION} (amage-kodra · Deegen Baseline + Cranelift Tier-2 · RE# SIMD · Typed TS · Wasm AOT)"
+        );
     }
 }
 
@@ -1269,6 +1484,7 @@ pub fn print_help(topic: Option<&str>, json: bool) {
             for (name, summary) in [
                 ("run", "Execute a JavaScript or TypeScript file (.js, .mjs, .ts, .mts)"),
                 ("eval", "Evaluate inline JS/TS code or stdin (`-`)"),
+                ("profile", "Profile execution phases, JIT tiers, inline caches, and hot functions"),
                 ("check", "Validate syntax, modules, and bytecode compilation without executing"),
                 ("test", "Run isolated parallel JS/TS test suites with expect/assert"),
                 ("wasm build", "Compile JS/TS functions AOT to WebAssembly (.wasm)"),
@@ -1288,6 +1504,19 @@ pub fn print_help(topic: Option<&str>, json: bool) {
     }
 
     match topic {
+        Some("profile") => println!(
+            "kodra profile — Profile execution phases, JIT tiers, inline caches & hot functions\n\n\
+             USAGE:\n  \
+             kodra profile [OPTIONS] <file.js|mjs|ts|mts>\n\n\
+             OPTIONS:\n  \
+             --top <N>                    Show top N hot functions (default: 15)\n  \
+             --ts                         Strip/lower TypeScript regardless of extension\n  \
+             --module, --esm              Force ES module mode (automatic for .mjs/.mts)\n  \
+             --no-jit                     Run in interpreter-only mode\n  \
+             --json                       Emit strict single-JSON profile report on stdout\n  \
+             --color auto|always|never    Control ANSI colors (default: auto; respects NO_COLOR)\n  \
+             --no-color                   Alias for `--color never`"
+        ),
         Some("run") => println!(
             "kodra run — Execute a JavaScript or TypeScript file\n\n\
              USAGE:\n  \
@@ -1408,6 +1637,7 @@ pub fn print_help(topic: Option<&str>, json: bool) {
              COMMANDS:\n  \
              run         Execute a JS or TS file (.js, .mjs, .ts, .mts)\n  \
              eval, -e    Evaluate inline code or stdin (`-`)\n  \
+             profile     Profile execution phases, JIT tiers, ICs, and hot functions\n  \
              check       Fast syntax, module & bytecode validation (no execution)\n  \
              test        Parallel isolated test runner with expect/assert\n  \
              wasm build  Compile JS/TS AOT to WebAssembly (.wasm)\n  \

@@ -1,5 +1,6 @@
 mod args;
 mod cmd_check;
+mod cmd_profile;
 mod cmd_repl;
 mod cmd_run;
 mod cmd_test;
@@ -7,6 +8,7 @@ mod cmd_wasm;
 mod diag_bridge;
 mod json;
 mod loader;
+mod ts_hints;
 
 use args::{parse_cli, print_help, print_version, Command, EXIT_CLI_ERROR, EXIT_OK};
 use diag_bridge::{diag_cli_error, render_human};
@@ -21,6 +23,7 @@ fn main() {
         Ok(cmd) => match cmd {
             Command::Run(opts) => cmd_run::cmd_run(opts),
             Command::Eval(opts) => cmd_run::cmd_eval(opts),
+            Command::Profile(opts) => cmd_profile::cmd_profile(opts),
             Command::Check(opts) => cmd_check::cmd_check(opts),
             Command::Test(opts) => cmd_test::cmd_test(opts),
             Command::TestWorker(opts) => cmd_test::cmd_test_worker(opts),
