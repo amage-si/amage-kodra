@@ -1855,3 +1855,305 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     }
     Value::from_bool(matched.is_some()).bits()
 }
+
+// ============================================================================
+// v0.6.1 Shared C-ABI Fast Paths & Inline Cache Cells
+// ============================================================================
+
+/// Monomorphic 1-way inline cache cell for `Op::Instanceof` (`24 bytes`, `#[repr(C)]`).
+///
+/// Layout:
+/// - offset  0: `lhs_shape: u32` (last matched non-Proxy `lhs` shape)
+/// - offset  4: `rhs_oid: u32` (cached callable constructor OID with default `[Symbol.hasInstance]`)
+/// - offset  8: `target_proto: u32` (cached `rhs.prototype` OID for fast proto-chain walk)
+/// - offset 12: `result: u32` (`0` = `false`, `1` = `true` for `lhs_shape`)
+/// - offset 16: `epoch: u64` (`vm.ic_valid_epoch` snapshot; invalidates on ANY proto mutation or GC!)
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceofIcCell {
+    pub lhs_shape: u32,
+    pub rhs_oid: u32,
+    pub target_proto: u32,
+    pub result: u32,
+    pub epoch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<InstanceofIcCell>() == 24);
+
+impl InstanceofIcCell {
+    pub const EMPTY: Self = Self {
+        lhs_shape: u32::MAX,
+        rhs_oid: u32::MAX,
+        target_proto: u32::MAX,
+        result: 0,
+        epoch: 0,
+    };
+}
+
+/// Monomorphic 1-way inline cache cell for `Op::Construct` (`24 bytes`, `#[repr(C)]`).
+///
+/// Layout:
+/// - offset  0: `ctor_oid: u32` (cached constructor `Closure` OID)
+/// - offset  4: `instance_shape: u32` (root `ShapeId` for `ctor.prototype`)
+/// - offset  8: `ctor_chunk_idx: u32` (`ClosureData::chunk_idx`)
+/// - offset 12: `direct_ok: u32` (`1` iff eligible for direct inline alloc + native JIT call)
+/// - offset 16: `epoch: u64` (`vm.ic_valid_epoch` snapshot; invalidates on ANY proto mutation or GC!)
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ConstructIcCell {
+    pub ctor_oid: u32,
+    pub instance_shape: u32,
+    pub ctor_chunk_idx: u32,
+    pub direct_ok: u32,
+    pub epoch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<ConstructIcCell>() == 24);
+
+impl ConstructIcCell {
+    pub const EMPTY: Self = Self {
+        ctor_oid: u32::MAX,
+        instance_shape: u32::MAX,
+        ctor_chunk_idx: u32::MAX,
+        direct_ok: 0,
+        epoch: 0,
+    };
+}
+
+/// Fast C-ABI 1-arg `Array.prototype.push(val)` returning the new `Value::from_int(new_len)` bits
+/// or `Value::EMPTY.bits()` on slow-path conditions (non-Array, sparse/frozen/non-extensible, OOM).
+pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64) -> u64 {
+    let Some(oid) = Value::from_bits(arr_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::Array
+        || (obj.flags
+            & (crate::builtins::FLAG_IS_ITERATOR
+                | crate::heap::FLAG_HAS_OWN_META
+                | crate::heap::FLAG_NON_EXTENSIBLE
+                | crate::heap::FLAG_SEALED
+                | crate::heap::FLAG_FROZEN))
+            != 0
+        || vm_ref.has_sparse_arrays != 0
+        || vm_ref.array_or_obj_proto_has_accessor
+        || vm_ref.heap.max_heap_bytes != 0
+    {
+        return Value::EMPTY.bits();
+    }
+    let aid = obj.extra as usize;
+    let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(aid) };
+    if arr.len() >= crate::heap::MAX_DENSE_ARRAY_LEN {
+        return Value::EMPTY.bits();
+    }
+    arr.push(Value::from_bits(val_bits));
+    let new_len = arr.len();
+    let ptr = arr.as_mut_ptr();
+    unsafe {
+        let hdr = vm_ref.heap.array_headers.get_unchecked_mut(aid);
+        hdr.ptr = ptr;
+        hdr.len = new_len;
+    }
+    Value::from_int(new_len as i32).bits()
+}
+
+/// Fast C-ABI `Array.isArray(val)` (handles Proxy fallback cleanly with 100% ECMA-262 parity).
+pub extern "C" fn jit_array_is_array_fast(vm: *mut Vm, val_bits: u64) -> u64 {
+    let Some(oid) = Value::from_bits(val_bits).as_obj_id() else {
+        return Value::FALSE.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind == ObjKind::Array {
+        return Value::from_bool((obj.flags & crate::builtins::FLAG_IS_ITERATOR) == 0).bits();
+    }
+    if obj.kind != ObjKind::Proxy {
+        return Value::FALSE.bits();
+    }
+    match crate::proxy_reflect::proxy_is_array(vm_ref, oid) {
+        Ok(b) => Value::from_bool(b).bits(),
+        Err(e) => {
+            vm_ref.pending_exception_bits = e.bits();
+            crate::value::JIT_EXCEPTION_BITS
+        }
+    }
+}
+
+/// Fast C-ABI `Op::NewArray` (reusing pooled array buffers and avoiding full `sync_jit_ptrs` when
+/// arena Vecs did not reallocate).
+pub extern "C" fn jit_new_array_fast(vm: *mut Vm, vals_ptr: *const u64, len: u32) -> u64 {
+    crate::vm::jit_helpers::jit_new_array(vm, vals_ptr, len)
+}
+
+/// Fast C-ABI `Op::ObjectSpread` (`{ ...src }` into `dst`).
+pub extern "C" fn jit_object_spread_fast(vm: *mut Vm, dst_bits: u64, src_bits: u64) -> u64 {
+    crate::jit_v06_helpers::jit_object_spread(vm, dst_bits, src_bits)
+}
+
+/// C-ABI `Op::Instanceof` slow/fill helper that populates `InstanceofIcCell` for default
+/// constructors (`Function.prototype[Symbol.hasInstance]`) and performs fast prototype-chain walks.
+pub extern "C" fn jit_instanceof_fill_ic(
+    vm: *mut Vm,
+    cell: *mut InstanceofIcCell,
+    lhs_bits: u64,
+    rhs_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let lhs = Value::from_bits(lhs_bits);
+    let rhs = Value::from_bits(rhs_bits);
+    let cell_ref = unsafe { &mut *cell };
+    // Fast C-ABI hit when `rhs` matches cached clean constructor & `ic_valid_epoch` is intact
+    // (skips symbol lookup + `Function.prototype[Symbol.hasInstance]` call on polymorphic `lhs`!).
+    if let Some(roid) = rhs.as_obj_id() {
+        if cell_ref.rhs_oid == roid && cell_ref.epoch == vm_ref.ic_valid_epoch {
+            let Some(loid) = lhs.as_obj_id() else {
+                return Value::FALSE.bits();
+            };
+            let lobj = unsafe { *vm_ref.heap.objects.get_unchecked(loid as usize) };
+            if lobj.kind != ObjKind::Proxy {
+                let target_proto = cell_ref.target_proto;
+                let mut cur = vm_ref.heap.shapes.get(lobj.shape).proto;
+                let mut depth = 0u32;
+                let mut found_proxy = false;
+                let mut matched = false;
+                while cur != crate::shape::INVALID_OBJ && depth < 64 {
+                    if cur == target_proto {
+                        matched = true;
+                        break;
+                    }
+                    let cobj = unsafe { *vm_ref.heap.objects.get_unchecked(cur as usize) };
+                    if cobj.kind == ObjKind::Proxy {
+                        found_proxy = true;
+                        break;
+                    }
+                    cur = vm_ref.heap.shapes.get(cobj.shape).proto;
+                    depth += 1;
+                }
+                if !found_proxy {
+                    cell_ref.lhs_shape = lobj.shape;
+                    cell_ref.result = matched as u32;
+                    return Value::from_bool(matched).bits();
+                }
+            }
+        }
+    }
+    match vm_ref.eval_instanceof(lhs, rhs) {
+        Ok(b) => {
+            // Try to populate `cell` when `rhs` is a clean non-Proxy constructor using default `hasInstance`.
+            if let Some(roid) = rhs.as_obj_id() {
+                let rkind = vm_ref.heap.objects[roid as usize].kind;
+                if matches!(rkind, ObjKind::Closure | ObjKind::NativeFn)
+                    && vm_ref.orig_fn_has_instance_oid != crate::shape::INVALID_OBJ
+                {
+                    if let Some(sym_id) = vm_ref.well_known_symbol_id("hasInstance") {
+                        let sym_atom = vm_ref.symbol_key_atom(sym_id);
+                        let default_hi = vm_ref.find_accessor(roid, sym_atom).is_none()
+                            && vm_ref
+                                .heap
+                                .get_prop_chain(roid, sym_atom)
+                                .and_then(|(v, _, _)| v.as_obj_id())
+                                == Some(vm_ref.orig_fn_has_instance_oid);
+                        if default_hi && vm_ref.find_accessor(roid, kodra_ast::atoms::PROTOTYPE).is_none()
+                        {
+                            if let Some(tp) = vm_ref
+                                .heap
+                                .get_prop_chain(roid, kodra_ast::atoms::PROTOTYPE)
+                                .and_then(|(v, _, _)| v.as_obj_id())
+                            {
+                                vm_ref.heap.mark_as_proto(roid);
+                                cell_ref.rhs_oid = roid;
+                                cell_ref.target_proto = tp;
+                                cell_ref.epoch = vm_ref.ic_valid_epoch;
+                                if let Some(loid) = lhs.as_obj_id() {
+                                    let lobj = vm_ref.heap.objects[loid as usize];
+                                    if lobj.kind != ObjKind::Proxy {
+                                        cell_ref.lhs_shape = lobj.shape;
+                                        cell_ref.result = b as u32;
+                                    } else {
+                                        cell_ref.lhs_shape = u32::MAX;
+                                    }
+                                } else {
+                                    cell_ref.lhs_shape = u32::MAX;
+                                    cell_ref.result = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            vm_ref.sync_jit_ptrs();
+            Value::from_bool(b).bits()
+        }
+        Err(e) => {
+            vm_ref.sync_jit_ptrs();
+            vm_ref.pending_exception_bits = e.bits();
+            crate::value::JIT_EXCEPTION_BITS
+        }
+    }
+}
+
+/// C-ABI `Op::Construct` slow/fill helper that populates `ConstructIcCell` for clean JS constructors
+/// (`Closure` with static `.prototype` object, non-derived, non-async/gen/arrow/method).
+pub extern "C" fn jit_construct_fill_ic(
+    vm: *mut Vm,
+    cell: *mut ConstructIcCell,
+    callee_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    site: u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let res = crate::vm::jit_helpers::jit_construct_at(vm, callee_bits, args_ptr, argc, site);
+    if res == crate::value::JIT_EXCEPTION_BITS {
+        return res;
+    }
+    if let Some(ctor_oid) = Value::from_bits(callee_bits).as_obj_id() {
+        let obj = vm_ref.heap.objects[ctor_oid as usize];
+        if obj.kind == ObjKind::Closure
+            && vm_ref.find_accessor(ctor_oid, kodra_ast::atoms::PROTOTYPE).is_none()
+        {
+            let cidx = vm_ref.heap.closures[obj.extra as usize].chunk_idx as usize;
+            let (elig, direct_ok) = {
+                let ch = &vm_ref.program.chunks[cidx];
+                let elig = !ch.is_generator
+                    && !ch.is_arrow
+                    && !ch.is_async
+                    && !ch.is_method
+                    && !ch.is_derived_ctor;
+                let direct_ok = elig
+                    && ch.upvalues.is_empty()
+                    && !ch.uses_arguments
+                    && !ch.skip_jit
+                    && !ch.code.iter().any(|ins| {
+                        matches!(
+                            ins.op,
+                            kodra_bytecode::Op::LoadArguments
+                                | kodra_bytecode::Op::LoadSuperCtor
+                                | kodra_bytecode::Op::LoadSuperProto
+                        )
+                    });
+                (elig, direct_ok)
+            };
+            if elig {
+                let proto = vm_ref
+                    .heap
+                    .get_prop_chain(ctor_oid, kodra_ast::atoms::PROTOTYPE)
+                    .and_then(|(v, _, _)| v.as_obj_id())
+                    .unwrap_or(vm_ref.heap.object_proto);
+                if proto != crate::shape::INVALID_OBJ {
+                    vm_ref.heap.mark_as_proto(ctor_oid);
+                    vm_ref.heap.mark_as_proto(proto);
+                    let inst_shape = vm_ref.heap.shapes.root_for_proto(proto);
+                    let cell_ref = unsafe { &mut *cell };
+                    cell_ref.ctor_oid = ctor_oid;
+                    cell_ref.instance_shape = inst_shape;
+                    cell_ref.ctor_chunk_idx = cidx as u32;
+                    cell_ref.direct_ok = direct_ok as u32;
+                    cell_ref.epoch = vm_ref.ic_valid_epoch;
+                }
+            }
+        }
+    }
+    res
+}

@@ -1256,6 +1256,7 @@ fn link_batch(
                     setter: Some(set_fn),
                 },
             );
+            vm.heap.mark_obj_accessor(env_oid);
             vm.heap.accessors.insert(
                 (init_oid, name),
                 Accessor {
@@ -1263,6 +1264,7 @@ fn link_batch(
                     setter: Some(init_fn),
                 },
             );
+            vm.heap.mark_obj_accessor(init_oid);
             local_env_names.insert(name);
             local_cells.insert(name, cell_idx);
             cell_idx
@@ -1523,6 +1525,7 @@ fn link_batch(
                         setter: Some(imp_err_val),
                     },
                 );
+                vm.heap.mark_obj_accessor(imp_oid);
             } else {
                 let mut visited = FxHashSet::default();
                 let target_cell = match resolve_export_in_graph(
@@ -1595,6 +1598,7 @@ fn link_batch(
                         setter: Some(imp_err_val),
                     },
                 );
+                vm.heap.mark_obj_accessor(imp_oid);
             }
         }
     }

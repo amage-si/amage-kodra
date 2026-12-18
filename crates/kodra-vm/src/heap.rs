@@ -2329,6 +2329,32 @@ impl Heap {
             && (self.objects[obj_id as usize].flags & FLAG_IS_PROTO) != 0
     }
 
+    /// Transition `obj_id`'s shape to its `has_own_accessor = true` variant so `GetProp` ICs
+    /// targeting the clean shape automatically miss without requiring `FLAG_HAS_OWN_META == 0`.
+    #[inline]
+    pub fn mark_obj_accessor(&mut self, obj_id: u32) {
+        if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
+            let cur = self.objects[obj_id as usize].shape;
+            if !self.shapes.get(cur).has_own_accessor {
+                self.objects[obj_id as usize].shape = self.shapes.mark_accessor_shape(cur);
+            }
+        }
+    }
+
+    /// If `obj_id` currently has a `has_own_accessor = true` shape and no longer has ANY entry in
+    /// `self.accessors`, restore its clean shape so subsequent reads hit full-speed `GetProp` ICs.
+    #[inline]
+    pub fn maybe_clear_obj_accessor(&mut self, obj_id: u32) {
+        if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
+            let cur = self.objects[obj_id as usize].shape;
+            if self.shapes.get(cur).has_own_accessor
+                && !self.accessors.keys().any(|&(o, _)| o == obj_id)
+            {
+                self.objects[obj_id as usize].shape = self.shapes.clear_accessor_shape(cur);
+            }
+        }
+    }
+
     #[inline]
     pub fn alloc_array(&mut self, mut elems: Vec<Value>) -> u32 {
         if self.max_heap_bytes != 0 {

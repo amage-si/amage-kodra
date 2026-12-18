@@ -482,6 +482,7 @@ fn clone_value(
             vm.heap.sync_array_header(new_aid as usize);
             if let Some(slen) = sparse_len {
                 vm.heap.array_sparse_lengths.insert(new_aid, (slen, new_oid));
+                vm.has_sparse_arrays = 1;
             }
             clone_own_enumerable_props(vm, oid, new_oid, prop_order, seen, transfer_set, depth)?;
             Ok(new_val)

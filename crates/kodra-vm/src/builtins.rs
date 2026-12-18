@@ -388,6 +388,7 @@ pub(crate) fn def_accessor_atom(
             setter: set_val,
         },
     );
+    vm.heap.mark_obj_accessor(proto);
     set_prop_attrs(vm, proto, atom, false, false, true);
 }
 
@@ -1614,6 +1615,7 @@ pub fn install_builtins(vm: &mut Vm) {
                 setter: Some(thrower_fn),
             },
         );
+        vm.heap.mark_obj_accessor(fn_proto);
         set_prop_attrs(vm, fn_proto, a, false, false, true);
     }
     let fn_ctor = alloc_builtin_fn(vm, atoms::FUNCTION, 1, fn_ctor_fn);
@@ -3805,6 +3807,7 @@ fn array_set_length_spec(
                 vm.heap.sync_array_header(aid);
             } else {
                 vm.heap.array_sparse_lengths.insert(aid as u32, (new_len_u32, oid));
+                vm.has_sparse_arrays = 1;
             }
         }
         if !new_writable {
@@ -3860,6 +3863,7 @@ fn array_set_length_spec(
         vm.heap.array_sparse_lengths.remove(&(aid as u32));
     } else {
         vm.heap.array_sparse_lengths.insert(aid as u32, (final_len, oid));
+        vm.has_sparse_arrays = 1;
     }
     if !new_writable {
         set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
@@ -3944,6 +3948,7 @@ fn define_property_parsed(
         let new_len = idx + 1;
         if new_len > vm.heap.array_len_u32(aid) {
             vm.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+            vm.has_sparse_arrays = 1;
         }
     };
 
@@ -4039,6 +4044,7 @@ fn define_property_parsed(
                 (oid, atom),
                 crate::heap::Accessor { getter, setter },
             );
+            vm.heap.mark_obj_accessor(oid);
             if oid == vm.heap.array_proto || oid == vm.heap.object_proto {
                 vm.array_or_obj_proto_has_accessor = true;
             }
@@ -4055,7 +4061,9 @@ fn define_property_parsed(
             } else {
                 desc.writable.unwrap_or(cur_w)
             };
-            vm.heap.accessors.remove(&(oid, atom));
+            if vm.heap.accessors.remove(&(oid, atom)).is_some() {
+                vm.heap.maybe_clear_obj_accessor(oid);
+            }
             let val_to_write = if exists_acc {
                 Some(desc.value.unwrap_or(Value::UNDEFINED))
             } else {
@@ -4104,6 +4112,7 @@ fn define_property_parsed(
             (oid, atom),
             crate::heap::Accessor { getter, setter },
         );
+        vm.heap.mark_obj_accessor(oid);
         if oid == vm.heap.array_proto || oid == vm.heap.object_proto {
             vm.array_or_obj_proto_has_accessor = true;
         }
@@ -5227,6 +5236,7 @@ fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result
                 vm.heap.set_own_prop(oid, atom, val);
                 if idx + 1 > old_len {
                     vm.heap.array_sparse_lengths.insert(aid as u32, (idx + 1, oid));
+                    vm.has_sparse_arrays = 1;
                 }
                 vm.note_proto_mutation(oid);
                 return Ok(());
@@ -5322,6 +5332,7 @@ fn array_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             let oid = vm.heap.alloc_array(Vec::new());
             let aid = vm.heap.objects[oid as usize].extra;
             vm.heap.array_sparse_lengths.insert(aid, (len as u32, oid));
+            vm.has_sparse_arrays = 1;
             oid
         } else {
             vm.heap.alloc_array(vec![Value::EMPTY; len])
@@ -5902,6 +5913,7 @@ fn array_from_async_inner(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Va
         if len > 0 {
             let aid = vm.heap.objects[oid as usize].extra;
             vm.heap.array_sparse_lengths.insert(aid, (len as u32, oid));
+            vm.has_sparse_arrays = 1;
         }
         Value::from_obj_id(oid)
     };

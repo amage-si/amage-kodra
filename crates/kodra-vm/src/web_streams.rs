@@ -521,6 +521,7 @@ fn install_lazy_ctor(
             setter: None,
         },
     );
+    vm.heap.mark_obj_accessor(oid);
     set_prop_attrs(vm, oid, atoms::PROTOTYPE, false, false, false);
     let val = Value::from_obj_id(oid);
     vm.set_global(atom, val);
@@ -603,10 +604,11 @@ fn finalize_lazy_proto(vm: &mut Vm, ctor_oid: u32, proto_oid: u32, tag_name: &st
     set_prop_attrs(vm, proto_oid, k_tag, false, false, true);
 
     vm.heap.accessors.remove(&(ctor_oid, atoms::PROTOTYPE));
+    vm.heap.maybe_clear_obj_accessor(ctor_oid);
     vm.heap
         .set_own_prop(ctor_oid, atoms::PROTOTYPE, Value::from_obj_id(proto_oid));
     set_prop_attrs(vm, ctor_oid, atoms::PROTOTYPE, false, false, false);
-    vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+    vm.bump_proto_epoch();
 }
 
 fn lazy_proto_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {

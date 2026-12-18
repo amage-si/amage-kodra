@@ -101,6 +101,44 @@ pub const JIT_ENTRY_FLAG_STRICT_OR_ARROW: u8 = 1 << 0;
 pub const JIT_ENTRY_FLAG_CLASS_CTOR: u8 = 1 << 1;
 pub const JIT_ENTRY_FLAG_IS_BASELINE: u8 = 1 << 2;
 pub const JIT_ENTRY_FLAG_ASYNC_OR_GEN: u8 = 1 << 3;
+/// Sloppy non-arrow function that never observes `this`, `arguments`, `eval`, or `super`/`new.target`,
+/// so `Op::Call` (with `this = undefined`) can safely dispatch directly JIT->JIT without boxing `this`
+/// to `globalThis` (unlocks `$ZodObjectJIT`'s `new Function(...)` validators!).
+pub const JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL: u8 = 1 << 4;
+
+/// Number of slots in the VM-wide direct-mapped megamorphic `GetProp` cache (`2048 × 16 B = 32 KiB`).
+pub const PROP_STUB_CACHE_LEN: usize = 2048;
+pub const PROP_STUB_CACHE_MASK: usize = PROP_STUB_CACHE_LEN - 1;
+pub const PROP_STUB_HASH_MULT: u32 = 0x9E37_79B9;
+
+/// Direct-mapped 16-byte entry in `Vm::prop_stub_cache` consulted inline by Tier-1 and Tier-2 JITs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropStubEntry {
+    pub shape_id: u32,
+    pub atom_id: u32,
+    /// Slot index (`< INLINE_SLOTS` -> `inline_slots[enc]`, `>= INLINE_SLOTS` -> `overflow[enc - INLINE_SLOTS]`).
+    pub enc: u32,
+    /// `INVALID_OBJ` (`u32::MAX`) for own property reads, or prototype object ID for proto reads
+    /// (guarded by `vm.prop_stub_epoch == vm.proto_epoch`).
+    pub proto_oid: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PropStubEntry>() == 16);
+
+impl PropStubEntry {
+    pub const EMPTY: Self = Self {
+        shape_id: u32::MAX,
+        atom_id: u32::MAX,
+        enc: 0,
+        proto_oid: INVALID_OBJ,
+    };
+}
+
+#[inline(always)]
+pub const fn prop_stub_index(shape_id: u32, atom_id: u32) -> usize {
+    ((shape_id.wrapping_mul(PROP_STUB_HASH_MULT) ^ atom_id) as usize) & PROP_STUB_CACHE_MASK
+}
 
 /// Sentinel PC indicating that a frame's exact bytecode PC was not recorded (e.g. optimized JIT).
 pub const PC_UNKNOWN: u32 = u32::MAX;
@@ -413,7 +451,7 @@ pub struct Vm {
     chunk_fast_gen: Vec<u8>,
     gen_chain_stack: Vec<GenChainFrame>,
     active_direct_gens: Vec<(u32, u32)>,
-    orig_array_push_oid: u32,
+    pub orig_array_push_oid: u32,
     orig_weak_map_get_oid: u32,
     orig_weak_map_set_oid: u32,
     orig_reflect_get_oid: u32,
@@ -449,7 +487,7 @@ pub struct Vm {
     pub effective_max_call_depth: usize,
     /// Active `new.target` for the currently executing construct call (`Value::UNDEFINED` for plain calls).
     /// Strictly placed at the END of `Vm` so JIT fast-header offsets `0..=72` never move!
-    pub(crate) current_new_target: Value,
+    pub current_new_target: Value,
     /// Optional explicit `new.target` queued by an arrow function before `SuperConstruct`.
     pub(crate) pending_super_new_target: Value,
     /// Active `with (obj)` environment stack (GC-rooted; truncated on pop/return/unwind).
@@ -496,6 +534,26 @@ pub struct Vm {
     pub(crate) orig_regexp_test_val: Value,
     pub(crate) orig_regexp_li_getter: Value,
     pub(crate) orig_regexp_li_setter: Value,
+    // v0.6.1 shared JIT/VM fast-path contracts (strictly at end of Vm so offsets 0..=72 never move!)
+    /// GC-rooted NaN-boxed `TAG_STR` values for `typeof` results:
+    /// `[0]=undefined, [1]=object, [2]=boolean, [3]=number, [4]=string, [5]=symbol, [6]=bigint, [7]=function`.
+    pub typeof_str_bits: [u64; 8],
+    /// Raw pointer to `heap.strings` synced by `sync_jit_ptrs()` for inline ASCII `GetLength`.
+    pub strings_ptr: *const crate::heap::JsStr,
+    /// `0` iff `heap.array_sparse_lengths.is_empty()` (unlocks inline `len == 0` in `Op::GetLength`!).
+    pub has_sparse_arrays: u8,
+    /// Monotonic epoch bumped on BOTH `proto_epoch` mutations AND mark-sweep GC cycles so unrooted
+    /// JIT IC cells (`InstanceofIcCell`, `ConstructIcCell`) can validate cached `oid`s in 1 load.
+    pub ic_valid_epoch: u64,
+    /// Raw pointer to `prop_stub_cache` (`2048 × 16 B = 32 KiB`, direct-mapped megamorphic `GetProp` cache).
+    pub prop_stub_cache_ptr: *mut PropStubEntry,
+    /// `proto_epoch` snapshot at which prototype entries in `prop_stub_cache` were recorded.
+    pub prop_stub_epoch: u64,
+    pub(crate) prop_stub_cache: Box<[PropStubEntry; PROP_STUB_CACHE_LEN]>,
+    /// Original built-in `Array.isArray`, `RegExp.prototype.test`, and `Function.prototype[Symbol.hasInstance]` OIDs.
+    pub orig_array_is_array_oid: u32,
+    pub orig_regexp_test_oid: u32,
+    pub orig_fn_has_instance_oid: u32,
 }
 
 /// Snapshot entry for `kodra profile` hotspot reporting.
@@ -814,16 +872,64 @@ impl Vm {
             orig_regexp_test_val: Value::EMPTY,
             orig_regexp_li_getter: Value::EMPTY,
             orig_regexp_li_setter: Value::EMPTY,
+            typeof_str_bits: [0; 8],
+            strings_ptr: std::ptr::null(),
+            has_sparse_arrays: 0,
+            ic_valid_epoch: 1,
+            prop_stub_cache_ptr: std::ptr::null_mut(),
+            prop_stub_epoch: 1,
+            prop_stub_cache: Box::new([PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]),
+            orig_array_is_array_oid: INVALID_OBJ,
+            orig_regexp_test_oid: INVALID_OBJ,
+            orig_fn_has_instance_oid: INVALID_OBJ,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
+        vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
+        for (slot, name) in [
+            "undefined",
+            "object",
+            "boolean",
+            "number",
+            "string",
+            "symbol",
+            "bigint",
+            "function",
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.typeof_str_bits[slot] = Value::from_str_id(vm.heap.alloc_str(name)).bits();
+        }
         builtins::install_builtins(&mut vm);
         if vm.heap.regexp_proto != INVALID_OBJ {
             let rp = vm.heap.regexp_proto;
             vm.orig_regexp_exec_val = vm.heap.get_own_prop(rp, atoms::EXEC).unwrap_or(Value::EMPTY);
             vm.orig_regexp_test_val = vm.heap.get_own_prop(rp, atoms::TEST).unwrap_or(Value::EMPTY);
+            vm.orig_regexp_test_oid = vm.orig_regexp_test_val.as_obj_id().unwrap_or(INVALID_OBJ);
             if let Some(acc) = vm.heap.accessors.get(&(rp, atoms::LAST_INDEX)) {
                 vm.orig_regexp_li_getter = acc.getter.unwrap_or(Value::EMPTY);
                 vm.orig_regexp_li_setter = acc.setter.unwrap_or(Value::EMPTY);
+            }
+        }
+        if let Some(arr_ctor) = vm.get_global(atoms::ARRAY).and_then(Value::as_obj_id) {
+            if let Some(oid) = vm
+                .heap
+                .get_own_prop(arr_ctor, atoms::IS_ARRAY)
+                .and_then(Value::as_obj_id)
+            {
+                vm.orig_array_is_array_oid = oid;
+            }
+        }
+        if vm.heap.function_proto != INVALID_OBJ {
+            if let Some(sym_id) = vm.well_known_symbol_id("hasInstance") {
+                let sym_atom = vm.symbol_key_atom(sym_id);
+                if let Some(oid) = vm
+                    .heap
+                    .get_own_prop(vm.heap.function_proto, sym_atom)
+                    .and_then(Value::as_obj_id)
+                {
+                    vm.orig_fn_has_instance_oid = oid;
+                }
             }
         }
         if vm.heap.array_proto != INVALID_OBJ {
@@ -1415,6 +1521,8 @@ impl Vm {
         self.regs_ptr = self.regs.as_mut_ptr();
         self.jit_entry_flags_ptr = self.jit_entry_flags.as_ptr();
         self.jit_tier_counters_ptr = self.jit_tier_counters.as_mut_ptr();
+        self.strings_ptr = self.heap.strings.as_ptr();
+        self.has_sparse_arrays = (!self.heap.array_sparse_lengths.is_empty()) as u8;
         self.poll_jit_gc_request();
     }
 
@@ -1423,6 +1531,19 @@ impl Vm {
         let mut f = 0u8;
         if ch.is_strict || ch.is_arrow {
             f |= JIT_ENTRY_FLAG_STRICT_OR_ARROW;
+        } else if !ch.uses_arguments
+            && !ch.skip_jit
+            && !ch.code.iter().any(|ins| {
+                matches!(
+                    ins.op,
+                    Op::LoadThis
+                        | Op::LoadArguments
+                        | Op::LoadSuperCtor
+                        | Op::LoadSuperProto
+                )
+            })
+        {
+            f |= JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL;
         }
         if ch.is_class_ctor {
             f |= JIT_ENTRY_FLAG_CLASS_CTOR;
@@ -1713,10 +1834,59 @@ impl Vm {
     }
 
     #[inline(always)]
+    pub fn bump_proto_epoch(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+    }
+
+    #[inline(always)]
     pub fn note_proto_mutation(&mut self, oid: u32) {
         if self.heap.is_proto(oid) {
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            self.bump_proto_epoch();
         }
+    }
+
+    /// Record a clean data property lookup into the VM-wide 2048-entry `PropStubCache`.
+    #[inline]
+    pub fn record_prop_stub(
+        &mut self,
+        obj_kind: ObjKind,
+        shape_id: u32,
+        atom: Atom,
+        slot: u16,
+        owner: u32,
+        oid: u32,
+    ) {
+        if matches!(obj_kind, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+            return;
+        }
+        if self.heap.shapes.get(shape_id).has_own_accessor {
+            return;
+        }
+        let is_proto = owner != oid;
+        if matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE)
+            && (is_proto || obj_kind != ObjKind::Plain)
+        {
+            return;
+        }
+        if is_proto {
+            self.heap.mark_as_proto(owner);
+            if self.prop_stub_epoch != self.proto_epoch {
+                for e in self.prop_stub_cache.iter_mut() {
+                    if e.proto_oid != INVALID_OBJ {
+                        *e = PropStubEntry::EMPTY;
+                    }
+                }
+                self.prop_stub_epoch = self.proto_epoch;
+            }
+        }
+        let idx = prop_stub_index(shape_id, atom.0);
+        self.prop_stub_cache[idx] = PropStubEntry {
+            shape_id,
+            atom_id: atom.0,
+            enc: slot as u32,
+            proto_oid: if is_proto { owner } else { INVALID_OBJ },
+        };
     }
 
     /// O(1) epoch-cached check that `Object.prototype` has null proto and defines NONE of the
@@ -2918,31 +3088,30 @@ impl Vm {
     }
 
     pub fn js_typeof(&mut self, v: Value) -> Value {
-        let s = if v.is_undefined() {
-            "undefined"
+        let idx = if v.is_undefined() {
+            0
         } else if v.is_null() {
-            "object"
+            1
         } else if v.is_bool() {
-            "boolean"
+            2
         } else if v.is_number() {
-            "number"
+            3
         } else if v.is_str() {
-            "string"
+            4
         } else if v.is_sym() {
-            "symbol"
+            5
         } else if v.is_bigint() {
-            "bigint"
+            6
         } else if let Some(oid) = v.as_obj_id() {
             match self.heap.objects[oid as usize].kind {
-                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => "function",
-                ObjKind::Proxy if crate::proxy_reflect::proxy_is_callable(self, oid) => "function",
-                _ => "object",
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => 7,
+                ObjKind::Proxy if crate::proxy_reflect::proxy_is_callable(self, oid) => 7,
+                _ => 1,
             }
         } else {
-            "undefined"
+            0
         };
-        let id = self.heap.alloc_str(s);
-        Value::from_str_id(id)
+        Value::from_bits(self.typeof_str_bits[idx])
     }
 
     #[inline]
@@ -3457,59 +3626,62 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let kind = if owner == oid { 1u8 } else { 3u8 };
                 if owner != oid {
                     self.heap.mark_as_proto(owner);
                 }
-                let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
-                match ic_mut.state {
-                    0 => {
-                        ic_mut.shape_id = obj_shape;
-                        ic_mut.slot = slot;
-                        ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
-                        ic_mut.state = kind;
-                        ic_mut.pic_len = 1;
-                        ic_mut.entries[0] = PicEntry {
-                            shape_id: obj_shape,
-                            target_shape_id: obj_shape,
-                            proto_obj: ic_mut.proto_obj,
-                            slot,
-                            kind,
-                            _pad: 0,
-                        };
-                    }
-                    1 | 3 if ic_mut.shape_id != obj_shape => {
-                        ic_mut.entries[1] = PicEntry {
-                            shape_id: obj_shape,
-                            target_shape_id: obj_shape,
-                            proto_obj: if kind == 3 { owner } else { u32::MAX },
-                            slot,
-                            kind,
-                            _pad: 0,
-                        };
-                        ic_mut.pic_len = 2;
-                        ic_mut.state = 4;
-                    }
-                    4 => {
-                        let len = ic_mut.pic_len as usize;
-                        let already = (0..len).any(|i| ic_mut.entries[i].shape_id == obj_shape);
-                        if !already {
-                            if len < PIC_MAX {
-                                ic_mut.entries[len] = PicEntry {
-                                    shape_id: obj_shape,
-                                    target_shape_id: obj_shape,
-                                    proto_obj: if kind == 3 { owner } else { u32::MAX },
-                                    slot,
-                                    kind,
-                                    _pad: 0,
-                                };
-                                ic_mut.pic_len = (len + 1) as u8;
-                            } else {
-                                ic_mut.state = 255;
+                if !self.heap.shapes.get(obj_shape).has_own_accessor {
+                    self.record_prop_stub(obj_kind, obj_shape, atom, slot, owner, oid);
+                    let kind = if owner == oid { 1u8 } else { 3u8 };
+                    let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
+                    match ic_mut.state {
+                        0 => {
+                            ic_mut.shape_id = obj_shape;
+                            ic_mut.slot = slot;
+                            ic_mut.proto_obj = if kind == 3 { owner } else { u32::MAX };
+                            ic_mut.state = kind;
+                            ic_mut.pic_len = 1;
+                            ic_mut.entries[0] = PicEntry {
+                                shape_id: obj_shape,
+                                target_shape_id: obj_shape,
+                                proto_obj: ic_mut.proto_obj,
+                                slot,
+                                kind,
+                                _pad: 0,
+                            };
+                        }
+                        1 | 3 if ic_mut.shape_id != obj_shape => {
+                            ic_mut.entries[1] = PicEntry {
+                                shape_id: obj_shape,
+                                target_shape_id: obj_shape,
+                                proto_obj: if kind == 3 { owner } else { u32::MAX },
+                                slot,
+                                kind,
+                                _pad: 0,
+                            };
+                            ic_mut.pic_len = 2;
+                            ic_mut.state = 4;
+                        }
+                        4 => {
+                            let len = ic_mut.pic_len as usize;
+                            let already = (0..len).any(|i| ic_mut.entries[i].shape_id == obj_shape);
+                            if !already {
+                                if len < PIC_MAX {
+                                    ic_mut.entries[len] = PicEntry {
+                                        shape_id: obj_shape,
+                                        target_shape_id: obj_shape,
+                                        proto_obj: if kind == 3 { owner } else { u32::MAX },
+                                        slot,
+                                        kind,
+                                        _pad: 0,
+                                    };
+                                    ic_mut.pic_len = (len + 1) as u8;
+                                } else {
+                                    ic_mut.state = 255;
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 return Ok(val);
             }
@@ -4064,6 +4236,7 @@ impl Vm {
                 }
             } else {
                 self.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+                self.has_sparse_arrays = 1;
             }
             // Delete any sparse own properties with canonical array index >= new_len
             if self.heap.objects[oid as usize].slot_len > 0 {
@@ -4094,6 +4267,7 @@ impl Vm {
                 }
             } else {
                 self.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+                self.has_sparse_arrays = 1;
             }
         }
         Ok(())
@@ -4222,6 +4396,7 @@ impl Vm {
         let new_len = idx + 1;
         if new_len > self.heap.array_len_u32(aid) {
             self.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+            self.has_sparse_arrays = 1;
         }
         self.note_proto_mutation(oid);
         Ok(())
@@ -4511,7 +4686,7 @@ impl Vm {
                 if let Some(slot) = slot_opt {
                     self.heap.set_slot(oid, slot, val);
                     if (flags & FLAG_IS_PROTO) != 0 {
-                        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+                        self.bump_proto_epoch();
                     }
                     return Ok(());
                 }
@@ -7589,7 +7764,7 @@ impl Vm {
                                 let is_proto = (o.flags & FLAG_IS_PROTO) != 0;
                                 self.heap.set_slot(oid, slot, val);
                                 if is_proto {
-                                    self.proto_epoch = self.proto_epoch.wrapping_add(1);
+                                    self.bump_proto_epoch();
                                 }
                                 continue;
                             }
@@ -7600,7 +7775,7 @@ impl Vm {
                                 self.heap.objects[oid as usize].shape = target_shape;
                                 self.heap.set_slot(oid, slot, val);
                                 if is_proto {
-                                    self.proto_epoch = self.proto_epoch.wrapping_add(1);
+                                    self.bump_proto_epoch();
                                 }
                                 continue;
                             }
@@ -12476,8 +12651,8 @@ impl Vm {
         match kind {
             0 => {
                 let has_meta = (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
-                if has_meta {
-                    self.heap.accessors.remove(&(oid, atom));
+                if has_meta && self.heap.accessors.remove(&(oid, atom)).is_some() {
+                    self.heap.maybe_clear_obj_accessor(oid);
                 }
                 self.heap.set_own_prop(oid, atom, func);
                 if is_priv {
@@ -12499,6 +12674,7 @@ impl Vm {
                         setter: None,
                     });
                 acc.getter = Some(func);
+                self.heap.mark_obj_accessor(oid);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
                     self.array_or_obj_proto_has_accessor = true;
                 }
@@ -12515,6 +12691,7 @@ impl Vm {
                         setter: None,
                     });
                 acc.setter = Some(func);
+                self.heap.mark_obj_accessor(oid);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
                     self.array_or_obj_proto_has_accessor = true;
                 }
@@ -13983,7 +14160,7 @@ pub mod jit_helpers {
                         if (slot as usize) < INLINE_SLOTS {
                             vm.heap.objects[oid as usize].inline_slots[slot as usize] = val_v;
                             if (o_flags & FLAG_IS_PROTO) != 0 {
-                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                vm.bump_proto_epoch();
                             }
                             return 0;
                         }
@@ -15076,6 +15253,7 @@ fn guarded_array_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
             let oid = vm.heap.alloc_array(Vec::new());
             let aid = vm.heap.objects[oid as usize].extra;
             vm.heap.array_sparse_lengths.insert(aid, (u as u32, oid));
+            vm.has_sparse_arrays = 1;
             return Ok(Value::from_obj_id(oid));
         }
     }

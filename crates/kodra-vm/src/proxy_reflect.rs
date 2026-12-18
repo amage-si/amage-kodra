@@ -1266,7 +1266,7 @@ fn obj_set(
                     if roid == oid {
                         vm.heap.set_slot(oid, slot, val);
                         if (flags & FLAG_IS_PROTO) != 0 {
-                            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            vm.bump_proto_epoch();
                         }
                         return Ok(true);
                     }
@@ -1283,7 +1283,7 @@ fn obj_set(
                         {
                             vm.heap.set_slot(oid, slot, val);
                             if (flags & FLAG_IS_PROTO) != 0 {
-                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                vm.bump_proto_epoch();
                             }
                             return Ok(true);
                         }
@@ -3388,7 +3388,7 @@ fn reflect_set_slow(
                     if roid == oid {
                         vm.heap.set_slot(oid, slot, val);
                         if (flags & FLAG_IS_PROTO) != 0 {
-                            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                            vm.bump_proto_epoch();
                         }
                         return Ok((Value::TRUE, true));
                     }
@@ -3408,7 +3408,7 @@ fn reflect_set_slow(
                         {
                             vm.heap.set_slot(oid, slot, val);
                             if (flags & FLAG_IS_PROTO) != 0 {
-                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                vm.bump_proto_epoch();
                             }
                             return Ok((Value::TRUE, true));
                         }
@@ -3457,7 +3457,7 @@ pub(crate) fn reflect_set_inline_hit(
             vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
         }
         if (flags & FLAG_IS_PROTO) != 0 {
-            vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+            vm.bump_proto_epoch();
         }
         return Some(Value::TRUE.bits());
     }
@@ -3476,7 +3476,7 @@ pub(crate) fn reflect_set_inline_hit(
                 vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
             }
             if (flags & FLAG_IS_PROTO) != 0 {
-                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                vm.bump_proto_epoch();
             }
             return Some(Value::TRUE.bits());
         }
@@ -3518,7 +3518,7 @@ pub(crate) fn reflect_set_fast(
                                     val;
                             }
                             if (flags & FLAG_IS_PROTO) != 0 {
-                                vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                vm.bump_proto_epoch();
                             }
                             return Ok((Value::TRUE, true));
                         }
@@ -3541,7 +3541,7 @@ pub(crate) fn reflect_set_fast(
                                         [slot] = val;
                                 }
                                 if (flags & FLAG_IS_PROTO) != 0 {
-                                    vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+                                    vm.bump_proto_epoch();
                                 }
                                 return Ok((Value::TRUE, true));
                             }
@@ -5362,7 +5362,9 @@ fn sync_vm_realm_ptrs(vm: &mut Vm) {
     vm.global_slots_len = vm.global_slots.len();
     vm.array_headers_ptr = vm.heap.array_headers.as_ptr();
     vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
-    vm.proto_epoch = vm.proto_epoch.wrapping_add(1);
+    vm.strings_ptr = vm.heap.strings.as_ptr();
+    vm.has_sparse_arrays = (!vm.heap.array_sparse_lengths.is_empty()) as u8;
+    vm.bump_proto_epoch();
 }
 
 fn with_activated_realm<R>(
@@ -5605,6 +5607,7 @@ fn wrap_realm_proto_accessors_and_methods(
                 )?);
             }
             vm.heap.accessors.insert((err_proto, a_stack), acc);
+            vm.heap.mark_obj_accessor(err_proto);
         }
     }
 
@@ -5636,6 +5639,7 @@ fn wrap_realm_proto_accessors_and_methods(
                     )?);
                 }
                 vm.heap.accessors.insert((re_proto, a), acc);
+                vm.heap.mark_obj_accessor(re_proto);
             }
         }
     }
@@ -5697,6 +5701,7 @@ fn copy_own_props_and_accessors(vm: &mut Vm, src_oid: u32, dst_oid: u32) {
     for (a, acc) in accs {
         let attrs = get_prop_attrs(vm, src_oid, a);
         vm.heap.accessors.insert((dst_oid, a), acc);
+        vm.heap.mark_obj_accessor(dst_oid);
         vm.heap.objects[dst_oid as usize].flags |= FLAG_HAS_OWN_META;
         if let Some((w, e, c)) = attrs {
             set_prop_attrs(vm, dst_oid, a, w, e, c);

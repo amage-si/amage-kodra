@@ -27,6 +27,11 @@ pub struct Shape {
     pub proto: u32,
     fast_len: u8,
     lookup_hits: AtomicU8,
+    /// `true` iff any object with this shape may carry an own accessor in `Heap::accessors`.
+    /// Propagated through `transition_add`, `with_proto`, and `without_key` so `GetProp` ICs
+    /// can safely bypass `FLAG_HAS_OWN_META` (non-enumerable/non-writable data properties)
+    /// while remaining 100% sound on own getters/setters.
+    pub has_own_accessor: bool,
     pub prop_order: Vec<Atom>,
     fast_transitions: [(Atom, ShapeId); 4],
     prop_index: OnceLock<Box<FxHashMap<Atom, u16>>>,
@@ -42,6 +47,7 @@ impl fmt::Debug for Shape {
             .field("proto", &self.proto)
             .field("prop_order", &self.prop_order)
             .field("fast_len", &self.fast_len)
+            .field("has_own_accessor", &self.has_own_accessor)
             .field("has_prop_index", &self.prop_index.get().is_some())
             .finish()
     }
@@ -53,6 +59,7 @@ impl Clone for Shape {
             proto: self.proto,
             fast_len: self.fast_len,
             lookup_hits: AtomicU8::new(0),
+            has_own_accessor: self.has_own_accessor,
             prop_order: self.prop_order.clone(),
             fast_transitions: self.fast_transitions,
             prop_index: OnceLock::new(),
@@ -69,6 +76,7 @@ impl Shape {
             proto,
             fast_len: 0,
             lookup_hits: AtomicU8::new(0),
+            has_own_accessor: false,
             prop_order: Vec::new(),
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: OnceLock::new(),
@@ -141,6 +149,8 @@ impl Shape {
 pub struct ShapeTable {
     pub shapes: Vec<Shape>,
     root_by_proto: FxHashMap<u32, ShapeId>,
+    accessor_variants: FxHashMap<ShapeId, ShapeId>,
+    clean_variants: FxHashMap<ShapeId, ShapeId>,
 }
 
 impl Default for ShapeTable {
@@ -155,6 +165,8 @@ impl ShapeTable {
             // Startup registers ~1,155 built-in prototype shapes; 1,280 avoids 4 Vec reallocs on cold start.
             shapes: Vec::with_capacity(1280),
             root_by_proto: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            accessor_variants: FxHashMap::default(),
+            clean_variants: FxHashMap::default(),
         };
         // Shape 0: empty object with null prototype (patched/replaced once Object.prototype exists)
         table.root_for_proto(INVALID_OBJ);
@@ -216,11 +228,13 @@ impl ShapeTable {
         prop_order.extend_from_slice(&parent.prop_order);
         prop_order.push(key);
         let proto = parent.proto;
+        let has_own_accessor = parent.has_own_accessor;
         let next_id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape {
             proto,
             fast_len: 0,
             lookup_hits: AtomicU8::new(0),
+            has_own_accessor,
             prop_order,
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: OnceLock::new(),
@@ -241,6 +255,55 @@ impl ShapeTable {
         shape
     }
 
+    /// Transition to an identical layout with `has_own_accessor = true`.
+    /// Never mutates clean shapes in place so existing `GetProp` ICs on `from` automatically miss!
+    pub fn mark_accessor_shape(&mut self, from: ShapeId) -> ShapeId {
+        if self.shapes[from as usize].has_own_accessor {
+            return from;
+        }
+        if let Some(&cached) = self.accessor_variants.get(&from) {
+            return cached;
+        }
+        let proto = self.shapes[from as usize].proto;
+        let prop_order = self.shapes[from as usize].prop_order.clone();
+        let acc_id = self.shapes.len() as ShapeId;
+        self.shapes.push(Shape {
+            proto,
+            fast_len: 0,
+            lookup_hits: AtomicU8::new(0),
+            has_own_accessor: true,
+            prop_order,
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            prop_index: OnceLock::new(),
+            transitions: None,
+            proto_transitions: None,
+        });
+        self.accessor_variants.insert(from, acc_id);
+        self.clean_variants.insert(acc_id, from);
+        acc_id
+    }
+
+    /// Transition an accessor shape back to its clean (`has_own_accessor = false`) equivalent
+    /// once all own accessors have been removed or overwritten with data properties (e.g. Zod lazy getters).
+    pub fn clear_accessor_shape(&mut self, from: ShapeId) -> ShapeId {
+        if !self.shapes[from as usize].has_own_accessor {
+            return from;
+        }
+        if let Some(&cached) = self.clean_variants.get(&from) {
+            return cached;
+        }
+        let proto = self.shapes[from as usize].proto;
+        let clean = if self.shapes[from as usize].prop_order.is_empty() {
+            self.root_for_proto(proto)
+        } else {
+            let keys = self.shapes[from as usize].prop_order.clone();
+            self.shape_for_keys(proto, &keys)
+        };
+        self.clean_variants.insert(from, clean);
+        self.accessor_variants.entry(clean).or_insert(from);
+        clean
+    }
+
     /// Transition to an identical layout with a different prototype.
     pub fn with_proto(&mut self, from: ShapeId, new_proto: u32) -> ShapeId {
         if self.shapes[from as usize].proto == new_proto {
@@ -251,11 +314,17 @@ impl ShapeTable {
                 return cached;
             }
         }
-        let next = if self.shapes[from as usize].prop_order.is_empty() {
+        let had_acc = self.shapes[from as usize].has_own_accessor;
+        let base_next = if self.shapes[from as usize].prop_order.is_empty() {
             self.root_for_proto(new_proto)
         } else {
             let keys = self.shapes[from as usize].prop_order.clone();
             self.shape_for_keys(new_proto, &keys)
+        };
+        let next = if had_acc {
+            self.mark_accessor_shape(base_next)
+        } else {
+            base_next
         };
         self.shapes[from as usize]
             .proto_transitions
@@ -270,13 +339,19 @@ impl ShapeTable {
             return (from, None);
         };
         let proto = self.shapes[from as usize].proto;
+        let had_acc = self.shapes[from as usize].has_own_accessor;
         let remaining: Vec<Atom> = self.shapes[from as usize]
             .prop_order
             .iter()
             .copied()
             .filter(|&k| k != key)
             .collect();
-        let next = self.shape_for_keys(proto, &remaining);
+        let base_next = self.shape_for_keys(proto, &remaining);
+        let next = if had_acc {
+            self.mark_accessor_shape(base_next)
+        } else {
+            base_next
+        };
         (next, Some(removed_slot))
     }
 }

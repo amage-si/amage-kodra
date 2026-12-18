@@ -998,6 +998,32 @@ impl Vm {
         {
             ms.mark_value(v);
         }
+        // v0.6.1 pinned `typeof` string singletons & built-in fast-path function OIDs
+        for &bits in &self.typeof_str_bits {
+            if bits != 0 {
+                ms.mark_value(Value::from_bits(bits));
+            }
+        }
+        for oid in [
+            self.orig_array_push_oid,
+            self.orig_array_is_array_oid,
+            self.orig_regexp_test_oid,
+            self.orig_fn_has_instance_oid,
+        ] {
+            if oid != INVALID_OBJ {
+                ms.mark_obj(oid);
+            }
+        }
+        for v in [
+            self.orig_regexp_exec_val,
+            self.orig_regexp_test_val,
+            self.orig_regexp_li_getter,
+            self.orig_regexp_li_setter,
+        ] {
+            if v != Value::EMPTY {
+                ms.mark_value(v);
+            }
+        }
 
         // Queued FinalizationRegistry cleanup jobs (callback + heldValue)
         for &(cb, held) in &self.heap.pending_finalizers {
@@ -1826,6 +1852,8 @@ impl Vm {
         if pause_us > self.gc_max_pause_us {
             self.gc_max_pause_us = pause_us;
         }
+        self.prop_stub_cache.fill(crate::vm::PropStubEntry::EMPTY);
+        self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
         self.sync_jit_ptrs();
         self.heap.alloc_since_gc = 0;
         self.heap.total_gc_runs += 1;

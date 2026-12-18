@@ -5507,6 +5507,7 @@ fn install_intl_ctor(
             setter: None,
         },
     );
+    vm.heap.mark_obj_accessor(ctor);
 
     if with_supported_locales_of {
         def_fn_named_len(vm, ctor, "supportedLocalesOf", 1, intl_supported_locales_of);
