@@ -23,71 +23,65 @@ pub const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 
 /// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `GetProp` IC.
 pub const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_HAS_OWN_META as u32) << 8) | 0x00FF;
 
-/// 2-way runtime inline cache cell for `Op::GetProp` (supports inline own, overflow own, & prototype).
+/// 4-way runtime inline cache cell for `Op::GetProp` (supports inline own, overflow own, & prototype).
+/// Fits in a single 64-byte L1 cache line (56 bytes) with a shared `epoch` for prototype ways!
 ///
-/// Encoding of `off0` / `off1`:
+/// Encoding of `offs[w]`:
 /// - `bit 31 == 0 && bit 30 == 0`: inline own slot byte offset (`16..=56`).
 /// - `bit 31 == 1`: overflow own slot byte offset = `off & 0x7FFF_FFFF`.
 /// - `bit 30 == 1`: prototype property lookup (`slot = off & 0x3FFF_FFFF`, guarded by `vm.proto_epoch == epoch`).
 #[repr(C)]
 pub struct PropIcCell {
-    pub shape0: u32,
-    pub off0: u32,
-    pub proto_oid0: u32,
-    pub shape1: u32,
-    pub off1: u32,
-    pub proto_oid1: u32,
-    pub epoch0: u64,
-    pub epoch1: u64,
+    pub shapes: [u32; 4],
+    pub offs: [u32; 4],
+    pub proto_oids: [u32; 4],
+    pub epoch: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<PropIcCell>() == 40);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, shape0) == 0);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, off0) == 4);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, proto_oid0) == 8);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, shape1) == 12);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, off1) == 16);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, proto_oid1) == 20);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, epoch0) == 24);
-const _: () = assert!(std::mem::offset_of!(PropIcCell, epoch1) == 32);
+const _: () = assert!(std::mem::size_of::<PropIcCell>() == 56);
+const _: () = assert!(std::mem::offset_of!(PropIcCell, shapes) == 0);
+const _: () = assert!(std::mem::offset_of!(PropIcCell, offs) == 16);
+const _: () = assert!(std::mem::offset_of!(PropIcCell, proto_oids) == 32);
+const _: () = assert!(std::mem::offset_of!(PropIcCell, epoch) == 48);
 
 impl PropIcCell {
     pub const EMPTY: Self = Self {
-        shape0: u32::MAX,
-        off0: 0,
-        proto_oid0: u32::MAX,
-        shape1: u32::MAX,
-        off1: 0,
-        proto_oid1: u32::MAX,
-        epoch0: 0,
-        epoch1: 0,
+        shapes: [u32::MAX; 4],
+        offs: [0; 4],
+        proto_oids: [u32::MAX; 4],
+        epoch: 0,
     };
 
     #[inline(always)]
     fn insert_mru(&mut self, shape: u32, off: u32, proto_oid: u32, epoch: u64) {
-        if self.shape0 == shape {
-            self.off0 = off;
-            self.proto_oid0 = proto_oid;
-            self.epoch0 = epoch;
-        } else if self.shape1 == shape {
-            self.shape1 = self.shape0;
-            self.off1 = self.off0;
-            self.proto_oid1 = self.proto_oid0;
-            self.epoch1 = self.epoch0;
-            self.shape0 = shape;
-            self.off0 = off;
-            self.proto_oid0 = proto_oid;
-            self.epoch0 = epoch;
-        } else {
-            self.shape1 = self.shape0;
-            self.off1 = self.off0;
-            self.proto_oid1 = self.proto_oid0;
-            self.epoch1 = self.epoch0;
-            self.shape0 = shape;
-            self.off0 = off;
-            self.proto_oid0 = proto_oid;
-            self.epoch0 = epoch;
+        if (off & 0x4000_0000) != 0 && self.epoch != epoch {
+            // Prototype epoch bumped: invalidate any stale prototype entries before updating `self.epoch`.
+            for i in 0..4 {
+                if (self.offs[i] & 0x4000_0000) != 0 {
+                    self.shapes[i] = u32::MAX;
+                    self.offs[i] = 0;
+                    self.proto_oids[i] = u32::MAX;
+                }
+            }
+            self.epoch = epoch;
         }
+        let pos = if self.shapes[0] == shape {
+            0
+        } else if self.shapes[1] == shape {
+            1
+        } else if self.shapes[2] == shape {
+            2
+        } else {
+            3
+        };
+        for i in (1..=pos).rev() {
+            self.shapes[i] = self.shapes[i - 1];
+            self.offs[i] = self.offs[i - 1];
+            self.proto_oids[i] = self.proto_oids[i - 1];
+        }
+        self.shapes[0] = shape;
+        self.offs[0] = off;
+        self.proto_oids[0] = proto_oid;
     }
 }
 

@@ -1442,9 +1442,12 @@ impl Vm {
     /// - Short hot non-loop helpers (`<= 40` ops): `512` (`1024` if deferred), keeping short-burst
     ///   library getters/setters (e.g. `R5_jose` < 250 calls) in ~5us native Tier-1 Baseline while
     ///   promoting hot benchmarks (`06_shapes`, `13_string`, `14_tree`, `15_sort`, `02_fib`) cleanly.
-    /// - Medium non-loop library functions (`41..=96` ops): `2048`.
-    /// - Large functions (`> 96` ops): proportional `(ops * 40).max(4096)` budget so 10–40ms
-    ///   Cranelift compiles never fire mid-burst on `R1..R6`, promoting only in sustained workloads.
+    /// - Typed TS (`type_hints.is_some()`): `24` (instant Tier-2 promotion).
+    /// - Small pure helpers (`<= 28` ops, no ICs/upvalues) & small loops (`<= 40` ops): `128..256`.
+    /// - General library helpers (`<= 40` ops): `2048`; medium (`41..=96` ops): `6144` (loop `1024`).
+    /// - Large functions (`> 96` ops): `(ops * 64).clamp(12288, 49152)` so burst workloads
+    ///   (`R1..R6`) pay minimal Cranelift compile tax while running in 4-way-PIC Tier-1 Baseline,
+    ///   and sustained workloads (`L3..L5`) promote hot functions cleanly to Tier-2 Cranelift.
     #[inline]
     pub(crate) fn compute_initial_tier_counter(ch: &kodra_bytecode::Chunk, profile: u8) -> i32 {
         if ch.type_hints.is_some() {
@@ -1462,21 +1465,21 @@ impl Vm {
             if ops <= 96 {
                 return 1024;
             }
-            return ops.saturating_mul(40).max(4096);
+            return ops.saturating_mul(64).clamp(12288, 49152);
         }
         if ops <= 40 {
             if profile == JIT_PROF_HOT_HELPER {
-                if ops <= 24 && ch.prop_ics.is_empty() && ch.upvalues.is_empty() {
+                if ops <= 28 && ch.prop_ics.is_empty() && ch.upvalues.is_empty() {
                     return 128;
                 }
-                return 512;
+                return 2048;
             }
-            return 1024;
-        }
-        if ops <= 96 {
             return 2048;
         }
-        ops.saturating_mul(40).max(4096)
+        if ops <= 96 {
+            return 6144;
+        }
+        ops.saturating_mul(64).clamp(12288, 49152)
     }
 
     /// Attach extracted TypeScript type hints to be applied on the next `eval_with_source` call.
@@ -15858,16 +15861,17 @@ mod vm_core_tests {
         // Short loops & short helpers
         assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(20, false), JIT_PROF_COMPUTE_LOOP), 256);
         assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(20, false), JIT_PROF_HOT_HELPER), 128);
-        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(32, false), JIT_PROF_HOT_HELPER), 512);
-        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(40, false), JIT_PROF_DEFERRED_HELPER_32), 1024);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(32, false), JIT_PROF_HOT_HELPER), 2048);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(40, false), JIT_PROF_DEFERRED_HELPER_32), 2048);
 
-        // Medium chunks: 1024 with loop, 2048 without loop
+        // Medium chunks: 1024 with loop, 6144 without loop
         assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(64, false), JIT_PROF_COMPUTE_LOOP), 1024);
-        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(64, false), JIT_PROF_DEFERRED_HELPER_16), 2048);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(64, false), JIT_PROF_DEFERRED_HELPER_16), 6144);
 
-        // Large branchy library chunks (> 96 ops): proportional cost-benefit budget (>= 4096)
-        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(100, false), JIT_PROF_DEFERRED_HELPER_32), 4096);
-        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(250, false), JIT_PROF_COMPUTE_LOOP), 10000);
+        // Large branchy library chunks (> 96 ops): sustained-load budget clamped to [12288, 49152]
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(100, false), JIT_PROF_DEFERRED_HELPER_32), 12288);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(250, false), JIT_PROF_COMPUTE_LOOP), 16000);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(900, false), JIT_PROF_COMPUTE_LOOP), 49152);
 
         // Verify profile_hot_chunks accurately uses per-chunk initial counters without under/over-counting
         let mut vm = Vm::new();

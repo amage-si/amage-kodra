@@ -1862,10 +1862,16 @@ impl<'a> Emitter<'a> {
                 self.prop_ics.push(cell);
 
                 let try1 = self.a.create_label();
+                let try2 = self.a.create_label();
+                let try3 = self.a.create_label();
                 let ov_hit = self.a.create_label();
-                let proto_hit0 = self.a.create_label();
-                let proto_hit1 = self.a.create_label();
-                let load_proto = self.a.create_label();
+                let proto_hits = [
+                    self.a.create_label(),
+                    self.a.create_label(),
+                    self.a.create_label(),
+                    self.a.create_label(),
+                ];
+                let check_proto_epoch = self.a.create_label();
                 let proto_ov = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -1886,44 +1892,40 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0); // obj.shape
                 self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
 
-                // Way 0
-                self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
-                self.a.jcc(Cc::Ne, try1);
-                self.a.mov_rm32(Reg::Rcx, Reg::R8, 4); // off0
-                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
-                self.a.jcc(Cc::S, ov_hit);
-                self.a.test32_ri(Reg::Rcx, 0x4000_0000);
-                self.a.jcc(Cc::Ne, proto_hit0);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
-                self.a.jmp(done);
+                // 4-way MRU PIC (single 56B cache line: shapes[0..4], offs[0..4], proto_oids[0..4], epoch)
+                let next_lbls = [try1, try2, try3, slow];
+                for w in 0..4 {
+                    if w == 1 {
+                        self.a.bind_label(try1);
+                    } else if w == 2 {
+                        self.a.bind_label(try2);
+                    } else if w == 3 {
+                        self.a.bind_label(try3);
+                    }
+                    self.a.cmp_rm32(Reg::R9, Reg::R8, (w * 4) as i32);
+                    self.a.jcc(Cc::Ne, next_lbls[w]);
+                    self.a.mov_rm32(Reg::Rcx, Reg::R8, (16 + w * 4) as i32);
+                    self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                    self.a.jcc(Cc::S, ov_hit);
+                    self.a.test32_ri(Reg::Rcx, 0x4000_0000);
+                    self.a.jcc(Cc::Ne, proto_hits[w]);
+                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
+                    self.a.jmp(done);
+                }
 
-                self.a.bind_label(proto_hit0);
-                self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.cmp_rm64(Reg::Rax, Reg::R8, 24);
+                for (w, &plbl) in proto_hits.iter().enumerate() {
+                    self.a.bind_label(plbl);
+                    self.a.mov_rm32(Reg::Rax, Reg::R8, (32 + w * 4) as i32); // proto_oids[w]
+                    if w != 3 {
+                        self.a.jmp(check_proto_epoch);
+                    }
+                }
+
+                // Shared prototype epoch check + slot load (`RAX` = proto_oid, `ECX` = 0x4000_0000 | slot)
+                self.a.bind_label(check_proto_epoch);
+                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                self.a.cmp_rm64(Reg::R9, Reg::R8, 48); // cell.epoch
                 self.a.jcc(Cc::Ne, slow);
-                self.a.mov_rm32(Reg::Rax, Reg::R8, 8); // proto_oid0
-                self.a.jmp(load_proto);
-
-                // Way 1
-                self.a.bind_label(try1);
-                self.a.cmp_rm32(Reg::R9, Reg::R8, 12);
-                self.a.jcc(Cc::Ne, slow);
-                self.a.mov_rm32(Reg::Rcx, Reg::R8, 16); // off1
-                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
-                self.a.jcc(Cc::S, ov_hit);
-                self.a.test32_ri(Reg::Rcx, 0x4000_0000);
-                self.a.jcc(Cc::Ne, proto_hit1);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
-                self.a.jmp(done);
-
-                self.a.bind_label(proto_hit1);
-                self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.cmp_rm64(Reg::Rax, Reg::R8, 32);
-                self.a.jcc(Cc::Ne, slow);
-                self.a.mov_rm32(Reg::Rax, Reg::R8, 20); // proto_oid1
-
-                // Shared prototype slot load (`RAX` = proto_oid, `ECX` = 0x4000_0000 | slot)
-                self.a.bind_label(load_proto);
                 self.a.shl_ri(Reg::Rax, 6);
                 self.a.add_rr(Reg::Rax, Reg::R12); // proto_addr
                 self.a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);

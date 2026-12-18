@@ -17631,6 +17631,38 @@ impl JitBackend for LazyCraneliftJit {
     }
 
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        // Small tight compute loops that already qualify for an unboxed Tier-2 kernel
+        // (`PureI32`, `SpecLoop`, `TaI32`) skip Tier-1 Baseline so their first compiled call
+        // executes directly at full unboxed speed instead of running an entire loop pass in Tier-1.
+        if let Some(chunk) = vm.program.chunks.get(chunk_idx) {
+            if chunk.code.len() <= 80 && jittable_reason(vm, chunk).is_ok() {
+                let has_backedge = chunk.code.iter().enumerate().any(|(pc, ins)| match ins.op {
+                    Op::Jump
+                    | Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish => (ins.get_u32() as usize) <= pc,
+                    Op::LtJumpFalse
+                    | Op::LteJumpFalse
+                    | Op::GtJumpFalse
+                    | Op::GteJumpFalse
+                    | Op::StrictEqJumpFalse
+                    | Op::StrictNeqJumpFalse => (ins.b as usize) <= pc,
+                    _ => false,
+                });
+                if has_backedge {
+                    let self_global = detect_self_global(vm, chunk, chunk_idx);
+                    let bitwise_only_regs = compute_bitwise_only_regs(chunk);
+                    if analyze_pure_i32(chunk, self_global).is_some()
+                        || analyze_spec_loop_kernel(vm, chunk, chunk_idx).is_some()
+                        || typed_array::analyze_ta_i32_kernel(vm, chunk, &bitwise_only_regs)
+                            .is_some()
+                    {
+                        return JitCompileOutcome::Ineligible("prefer_tier2_kernel");
+                    }
+                }
+            }
+        }
         self.baseline.compile_chunk(vm, chunk_idx)
     }
 
@@ -17742,7 +17774,6 @@ impl CraneliftJit {
                 ins.op,
                 Op::IterInit
                     | Op::IterNext
-                    | Op::ConcatStr
                     | Op::CreateClass
                     | Op::DefineMethod
                     | Op::ForInKeys
@@ -17822,21 +17853,23 @@ impl CraneliftJit {
                 let prop_ics = intrinsics::synthesize_cold_prop_ics(vm, chunk);
                 !intrinsics::scan_chained_replace_all3(vm, chunk, &prop_ics, &leaders).is_empty()
             };
+        let has_concat = chunk.code.iter().any(|ins| ins.op == Op::ConcatStr);
+        let heavy_for_opt = has_heavy_runtime_ops || (has_concat && chunk.code.len() > 28);
         let use_opt = force_opt
             || has_ts_hints
             || has_chained_replace
             || (has_backedge
                 && chunk.code.len() <= 64
                 && call_count <= 2
-                && !has_heavy_runtime_ops)
+                && !heavy_for_opt)
             || (!has_backedge
                 && chunk.code.len() <= 28
                 && call_count <= 2
-                && !has_heavy_runtime_ops)
+                && !heavy_for_opt)
             || (chunk.prop_ics.is_empty()
                 && chunk.code.len() <= 64
                 && call_count <= 2
-                && !has_heavy_runtime_ops)
+                && !heavy_for_opt)
             || ((has_ta_or_dv_global || has_fast_collection_ic)
                 && (has_backedge || chunk.code.len() <= 48)
                 && chunk.code.len() <= 256);
@@ -17847,7 +17880,7 @@ impl CraneliftJit {
         } else if chunk.code.len() > 128 {
             true
         } else {
-            has_heavy_runtime_ops || has_calls
+            heavy_for_opt || has_calls
         };
         (use_opt, use_single_pass)
     }
