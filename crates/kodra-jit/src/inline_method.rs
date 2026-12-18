@@ -18,20 +18,23 @@ use kodra_vm::value::CANONICAL_NAN;
 use kodra_vm::{
     ObjKind, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
     FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT,
-    TAG_OBJ, TAG_PRIM, TAG_STR,
+    TAG_OBJ, TAG_PRIM, TAG_STR, TAG_SYM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const MAX_INLINE_DEPTH: usize = 2;
+pub const MAX_BOXED_INLINE_DEPTH: usize = 3;
 const MAX_INLINE_CODE_LEN: usize = 48;
 const MAX_INLINE_REGS: u16 = 16;
 
 pub const MAX_BOXED_INLINE_OPS: usize = 48;
-pub const MAX_BOXED_INLINE_COMBINED_OPS: usize = 72;
+pub const MAX_BOXED_INLINE_DEPTH2_OPS: usize = 36;
+pub const MAX_BOXED_INLINE_COMBINED_OPS: usize = 112;
 const MAX_BOXED_INLINE_REGS: usize = 24;
 const BOXED_VM_CLOSURE_HEADERS_PTR_OFFSET: i32 =
     std::mem::offset_of!(Vm, closure_headers_ptr) as i32;
 const BOXED_VM_REGS_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, regs_ptr) as i32;
+const BOXED_VM_TYPEOF_STR_BITS_OFFSET: i32 = std::mem::offset_of!(Vm, typeof_str_bits) as i32;
 const BOXED_SET_PROP_FORBIDDEN_FLAGS: u8 =
     FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS | FLAG_HAS_OWN_META;
 
@@ -1976,10 +1979,11 @@ fn detect_ret_literal(vm: &Vm, chunk: &kodra_bytecode::Chunk) -> Option<(Vec<Ato
 }
 
 /// Analyzes whether `callee_chunk_idx` can be inlined into a boxed Cranelift function
-/// (up to 48 ops per function, up to 2-level nesting with combined budget <= 72 ops).
+/// (up to 48 ops per function, up to 3-level nesting with combined budget <= 112 ops).
 ///
-/// Supports `Math.*`, `if`/`else`, `GetProp`, `SetProp`, `NewObjectLiteral`, `GetUpvalue`,
-/// `GetGlobal`, and 2-level nested calls guided by BOTH `PropIc` and `vm.call_feedback`.
+/// Supports `Math.*`, `typeof`, `if`/`else`, `GetProp` (including negative `state == 5`/`kind == 2`),
+/// `SetProp`, `NewObjectLiteral`, `GetUpvalue`, `GetGlobal`, and 3-level nested calls guided by
+/// BOTH `PropIc` and `vm.call_feedback`.
 pub fn analyze_boxed_inline_plan(
     vm: &Vm,
     callee_chunk_idx: usize,
@@ -1990,12 +1994,17 @@ pub fn analyze_boxed_inline_plan(
     active_chunks: &[usize],
     used_ops: usize,
 ) -> Option<BoxedInlinePlan> {
-    if depth >= MAX_INLINE_DEPTH || active_chunks.contains(&callee_chunk_idx) {
+    if depth >= MAX_BOXED_INLINE_DEPTH || active_chunks.contains(&callee_chunk_idx) {
         return None;
     }
     let chunk = vm.program.chunks.get(callee_chunk_idx)?;
+    let max_ops_here = if depth >= 2 {
+        MAX_BOXED_INLINE_DEPTH2_OPS
+    } else {
+        MAX_BOXED_INLINE_OPS
+    };
     if chunk.code.is_empty()
-        || chunk.code.len() > MAX_BOXED_INLINE_OPS
+        || chunk.code.len() > max_ops_here
         || used_ops + chunk.code.len() > MAX_BOXED_INLINE_COMBINED_OPS
         || (chunk.max_regs as usize) > MAX_BOXED_INLINE_REGS
         || chunk.is_async
@@ -2256,6 +2265,7 @@ pub fn analyze_boxed_inline_plan(
             | Op::AddIntImm
             | Op::Neg
             | Op::Not
+            | Op::Typeof
             | Op::StrictEq
             | Op::StrictNeq
             | Op::Lt
@@ -2367,8 +2377,11 @@ pub fn analyze_boxed_inline_plan(
                     }
                 }
                 if !handled {
-                    // Try `vm.call_feedback` (`state in 1..=2`) for non-fused `CallThis` inside callee!
+                    // Try `vm.call_feedback` (`state in 1..=2`, or mono at depth >= 1) for non-fused `CallThis` inside callee!
                     let fb = fb_by_pc.get(&pc)?;
+                    if depth >= 1 && fb.len > 1 {
+                        return None;
+                    }
                     let n = (fb.len as usize).min(2);
                     let mut targets = Vec::with_capacity(n);
                     for e in &fb.entries[..n] {
@@ -2415,14 +2428,16 @@ pub fn analyze_boxed_inline_plan(
             Op::Call => {
                 let sub_argc = ins.flags as usize;
                 let mut cand_chunks: Vec<usize> = Vec::new();
-                // 1. Prefer `vm.call_feedback` (`state in 1..=2`)
+                // 1. Prefer `vm.call_feedback` (`state in 1..=2`, or mono at depth >= 1)
                 if let Some(fb) = fb_by_pc.get(&pc) {
-                    let n = (fb.len as usize).min(2);
-                    for e in &fb.entries[..n] {
-                        if e.callee_chunk != u32::MAX {
-                            let c = e.callee_chunk as usize;
-                            if !cand_chunks.contains(&c) {
-                                cand_chunks.push(c);
+                    if depth == 0 || fb.len == 1 {
+                        let n = (fb.len as usize).min(2);
+                        for e in &fb.entries[..n] {
+                            if e.callee_chunk != u32::MAX {
+                                let c = e.callee_chunk as usize;
+                                if !cand_chunks.contains(&c) {
+                                    cand_chunks.push(c);
+                                }
                             }
                         }
                     }
@@ -2533,6 +2548,7 @@ pub struct BoxedInlineEmitCtx<'a> {
     pub f_lte: FuncRef,
     pub f_strict_eq: FuncRef,
     pub f_is_truthy: FuncRef,
+    pub f_js_typeof: FuncRef,
     pub f_get_global: FuncRef,
     pub f_get_prop: FuncRef,
     pub f_set_prop: FuncRef,
@@ -2889,11 +2905,11 @@ pub fn emit_boxed_inline_plan(
                         objs_ptr,
                         miss_blk,
                     );
-                    if ic.state == 3
+                    if matches!(ic.state, 3 | 5)
                         || (ic.state == 4
                             && ic.entries[..(ic.pic_len as usize).min(ic.entries.len())]
                                 .iter()
-                                .any(|e| e.kind == 3))
+                                .any(|e| e.kind == 2 || e.kind == 3))
                     {
                         let cur_ep = b.ins().load(types::I64, mem_trusted, vm_ptr, 56);
                         let exp_ep = b.ins().iconst(types::I64, ctx.expected_proto_epoch as i64);
@@ -3300,6 +3316,100 @@ pub fn emit_boxed_inline_plan(
 
                 b.switch_to_block(done);
                 let res = b.block_params(done)[0];
+                b.def_var(vars[ins.dst as usize], res);
+            }
+            Op::Typeof => {
+                let v = b.use_var(vars[ins.a as usize]);
+                let load_idx_blk = b.create_block();
+                b.append_block_param(load_idx_blk, ptr_ty);
+                let done_t = b.create_block();
+                b.append_block_param(done_t, types::I64);
+
+                let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+                let is_num = b.ins().icmp(IntCC::UnsignedLessThan, v, prim_c);
+                let idx_num = b.ins().iconst(ptr_ty, 3);
+                let chk_tag = b.create_block();
+                b.ins()
+                    .brif(is_num, load_idx_blk, &[idx_num.into()], chk_tag, &[]);
+
+                b.switch_to_block(chk_tag);
+                let hi = b.ins().ushr_imm_u(v, 48);
+                let is_obj = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_OBJ >> 48) as i64);
+                let obj_blk = b.create_block();
+                let chk_str = b.create_block();
+                b.ins().brif(is_obj, obj_blk, &[], chk_str, &[]);
+
+                b.switch_to_block(obj_blk);
+                let objs_ptr = b.use_var(ctx.objs_ptr_var);
+                let oid32 = b.ins().ireduce(types::I32, v);
+                let oid = b.ins().uextend(ptr_ty, oid32);
+                let off = b.ins().ishl_imm_u(oid, 6);
+                let addr = b.ins().iadd(objs_ptr, off);
+                let kind = b.ins().uload8(types::I32, mem_trusted, addr, 4);
+                let is_proxy = b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, kind, ObjKind::Proxy as i64);
+                let proxy_blk = b.create_block();
+                b.set_cold_block(proxy_blk);
+                let obj_non_proxy = b.create_block();
+                b.ins().brif(is_proxy, proxy_blk, &[], obj_non_proxy, &[]);
+
+                b.switch_to_block(obj_non_proxy);
+                let k_sub = b.ins().iadd_imm_s(kind, -(ObjKind::Closure as i64));
+                let is_fn = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, k_sub, 2);
+                let idx_fn = b.ins().iconst(ptr_ty, 7);
+                let idx_obj = b.ins().iconst(ptr_ty, 1);
+                let oidx = b.ins().select(is_fn, idx_fn, idx_obj);
+                b.ins().jump(load_idx_blk, &[oidx.into()]);
+
+                b.switch_to_block(proxy_blk);
+                let pcall = b.ins().call(ctx.f_js_typeof, &[vm_ptr, v]);
+                let pres = b.inst_results(pcall)[0];
+                b.ins().jump(done_t, &[pres.into()]);
+
+                b.switch_to_block(chk_str);
+                let is_str = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_STR >> 48) as i64);
+                let idx_str = b.ins().iconst(ptr_ty, 4);
+                let chk_prim = b.create_block();
+                b.ins()
+                    .brif(is_str, load_idx_blk, &[idx_str.into()], chk_prim, &[]);
+
+                b.switch_to_block(chk_prim);
+                let is_prim = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_PRIM >> 48) as i64);
+                let prim_blk = b.create_block();
+                let other_blk = b.create_block();
+                b.set_cold_block(other_blk);
+                b.ins().brif(is_prim, prim_blk, &[], other_blk, &[]);
+
+                b.switch_to_block(prim_blk);
+                let lo = b.ins().ireduce(types::I32, v);
+                let is_null = b.ins().icmp_imm_s(IntCC::Equal, lo, 1);
+                let lo_m2 = b.ins().iadd_imm_s(lo, -2);
+                let is_bool = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, lo_m2, 1);
+                let idx_undef = b.ins().iconst(ptr_ty, 0);
+                let idx_null = b.ins().iconst(ptr_ty, 1);
+                let idx_bool = b.ins().iconst(ptr_ty, 2);
+                let p0 = b.ins().select(is_null, idx_null, idx_undef);
+                let pidx = b.ins().select(is_bool, idx_bool, p0);
+                b.ins().jump(load_idx_blk, &[pidx.into()]);
+
+                b.switch_to_block(other_blk);
+                let is_sym = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_SYM >> 48) as i64);
+                let idx_sym = b.ins().iconst(ptr_ty, 5);
+                let idx_bi = b.ins().iconst(ptr_ty, 6);
+                let o_idx = b.ins().select(is_sym, idx_sym, idx_bi);
+                b.ins().jump(load_idx_blk, &[o_idx.into()]);
+
+                b.switch_to_block(load_idx_blk);
+                let tidx = b.block_params(load_idx_blk)[0];
+                let toff = b.ins().ishl_imm_u(tidx, 3);
+                let tbase = b.ins().iadd_imm_s(vm_ptr, BOXED_VM_TYPEOF_STR_BITS_OFFSET as i64);
+                let taddr = b.ins().iadd(tbase, toff);
+                let tbits = b.ins().load(types::I64, mem_trusted, taddr, 0);
+                b.ins().jump(done_t, &[tbits.into()]);
+
+                b.switch_to_block(done_t);
+                let res = b.block_params(done_t)[0];
                 b.def_var(vars[ins.dst as usize], res);
             }
             Op::Neg => {

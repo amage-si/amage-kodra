@@ -49,8 +49,25 @@ pub enum KnownBuiltin {
     StrReplaceAll,
     ArrJoin,
     ArrPush,
+    ArrPop,
     ArrIsArray,
     RegExpTest,
+    RegExpExec,
+    ObjectKeys,
+    ReflectOwnKeys,
+}
+
+impl KnownBuiltin {
+    /// Returns `true` iff this builtin's fast C-ABI helper can allocate in `vm.heap.objects`
+    /// (potentially moving `vm.objects_ptr` / `vm.array_headers_ptr`), requiring
+    /// `on_vm_mutating_call` and exclusion from `non_mutating_calls`.
+    #[inline]
+    pub const fn allocates_objects(self) -> bool {
+        matches!(
+            self,
+            Self::RegExpExec | Self::ObjectKeys | Self::ReflectOwnKeys
+        )
+    }
 }
 
 /// Compile-time resolved target for a `Call` or `CallThis` site, guarded at runtime by
@@ -85,7 +102,8 @@ pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
         | KnownBuiltin::WeakMapHas => argc == 1,
         KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => argc == 2,
         KnownBuiltin::ArrJoin => argc == 0 || argc == 1,
-        KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest => argc == 1,
+        KnownBuiltin::ArrPop => argc == 0,
+        KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest | KnownBuiltin::RegExpExec => argc == 1,
         _ => false,
     }
 }
@@ -94,13 +112,13 @@ pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
 pub fn is_string_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
     match kb {
         KnownBuiltin::StrTrim | KnownBuiltin::StrToLower => argc == 0,
-        KnownBuiltin::StrStartsWith | KnownBuiltin::StrEndsWith | KnownBuiltin::StrIndexOf => {
-            argc == 1
-        }
+        KnownBuiltin::StrEndsWith => argc == 1,
+        KnownBuiltin::StrStartsWith | KnownBuiltin::StrIndexOf => argc == 1 || argc == 2,
         KnownBuiltin::StrCharCodeAt | KnownBuiltin::StrCodePointAt | KnownBuiltin::StrCharAt => {
             argc == 0 || argc == 1
         }
-        KnownBuiltin::StrSlice | KnownBuiltin::StrSubstring => argc == 1 || argc == 2,
+        KnownBuiltin::StrSlice => argc <= 2,
+        KnownBuiltin::StrSubstring => argc == 1 || argc == 2,
         KnownBuiltin::StrReplaceAll => argc == 2,
         _ => false,
     }
@@ -181,7 +199,11 @@ pub fn resolve_fused_math_own_builtin(
         if pic::instr_writes_reg(prev) == Some(recv_reg) {
             if prev.op == Op::GetGlobal {
                 let a = Atom(prev.get_u32());
-                if a == atoms::MATH || a == atoms::ARRAY {
+                if a == atoms::MATH
+                    || a == atoms::ARRAY
+                    || a == atoms::OBJECT
+                    || a == atoms::REFLECT
+                {
                     global_atom = Some(a);
                 }
             }
@@ -192,8 +214,16 @@ pub fn resolve_fused_math_own_builtin(
     let recv_val = vm.get_global(g_atom)?;
     let recv_oid = recv_val.as_obj_id()?;
     let recv_obj = vm.heap.objects.get(recv_oid as usize)?;
-    if g_atom == atoms::MATH {
-        if recv_obj.kind != ObjKind::Plain {
+    if g_atom == atoms::MATH || g_atom == atoms::REFLECT {
+        if recv_obj.kind != ObjKind::Plain
+            || vm.heap.shapes.get(recv_obj.shape).has_own_accessor
+        {
+            return None;
+        }
+    } else if g_atom == atoms::OBJECT {
+        if recv_obj.kind != ObjKind::NativeFn
+            || vm.heap.shapes.get(recv_obj.shape).has_own_accessor
+        {
             return None;
         }
     } else if recv_obj.kind != ObjKind::NativeFn || !vm.heap.is_proto(recv_oid) {
@@ -207,8 +237,12 @@ pub fn resolve_fused_math_own_builtin(
     let kb = classify_builtin(vm, fn_val)?;
     let arity_ok = if g_atom == atoms::MATH {
         is_math_builtin_arity_ok(kb, argc)
-    } else {
+    } else if g_atom == atoms::ARRAY {
         kb == KnownBuiltin::ArrIsArray && argc == 1
+    } else if g_atom == atoms::OBJECT {
+        kb == KnownBuiltin::ObjectKeys && argc == 1
+    } else {
+        kb == KnownBuiltin::ReflectOwnKeys && argc == 1
     };
     if !arity_ok {
         return None;
@@ -234,11 +268,41 @@ pub fn classify_builtin(vm: &Vm, fn_val: Value) -> Option<KnownBuiltin> {
         if fn_oid == vm.orig_regexp_test_oid {
             return Some(KnownBuiltin::RegExpTest);
         }
+        if fn_oid == vm.orig_regexp_exec_oid {
+            return Some(KnownBuiltin::RegExpExec);
+        }
         if fn_oid == vm.orig_array_push_oid {
             return Some(KnownBuiltin::ArrPush);
         }
+        if fn_oid == vm.orig_array_pop_oid {
+            return Some(KnownBuiltin::ArrPop);
+        }
         if fn_oid == vm.orig_array_is_array_oid {
             return Some(KnownBuiltin::ArrIsArray);
+        }
+        if fn_oid == vm.orig_object_keys_oid {
+            return Some(KnownBuiltin::ObjectKeys);
+        }
+        if fn_oid == vm.orig_reflect_own_keys_oid {
+            return Some(KnownBuiltin::ReflectOwnKeys);
+        }
+        if fn_oid == vm.orig_str_slice_oid {
+            return Some(KnownBuiltin::StrSlice);
+        }
+        if fn_oid == vm.orig_str_char_code_at_oid {
+            return Some(KnownBuiltin::StrCharCodeAt);
+        }
+        if fn_oid == vm.orig_str_index_of_oid {
+            return Some(KnownBuiltin::StrIndexOf);
+        }
+        if fn_oid == vm.orig_str_starts_with_oid {
+            return Some(KnownBuiltin::StrStartsWith);
+        }
+        if fn_oid == vm.orig_map_get_oid {
+            return Some(KnownBuiltin::MapGet);
+        }
+        if fn_oid == vm.orig_set_has_oid {
+            return Some(KnownBuiltin::SetHas);
         }
     }
     let native = vm.heap.native_fns.get(obj.extra as usize)?;
@@ -419,7 +483,11 @@ fn resolve_getprop_callee_at_pc(
                 if pic::instr_writes_reg(prev) == Some(recv_reg) {
                     if prev.op == Op::GetGlobal {
                         let atom = Atom(prev.get_u32());
-                        if atom == atoms::MATH || atom == atoms::ARRAY {
+                        if atom == atoms::MATH
+                            || atom == atoms::ARRAY
+                            || atom == atoms::OBJECT
+                            || atom == atoms::REFLECT
+                        {
                             let gv = vm.get_global(atom)?;
                             let oid = gv.as_obj_id()?;
                             let val = vm.heap.get_own_prop(oid, ic.atom)?;
@@ -432,11 +500,30 @@ fn resolve_getprop_callee_at_pc(
             if ic.atom == atoms::PUSH && vm.orig_array_push_oid != u32::MAX {
                 return Some((Value::from_obj_id(vm.orig_array_push_oid), None));
             }
+            if ic.atom == atoms::POP && vm.orig_array_pop_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_array_pop_oid), None));
+            }
             if ic.atom == atoms::TEST && vm.orig_regexp_test_oid != u32::MAX {
                 return Some((Value::from_obj_id(vm.orig_regexp_test_oid), None));
             }
+            if ic.atom == atoms::EXEC && vm.orig_regexp_exec_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_regexp_exec_oid), None));
+            }
             if ic.atom == atoms::IS_ARRAY && vm.orig_array_is_array_oid != u32::MAX {
                 return Some((Value::from_obj_id(vm.orig_array_is_array_oid), None));
+            }
+            if ic.atom == atoms::KEYS && vm.orig_object_keys_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_object_keys_oid), None));
+            }
+            if vm.interner.resolve(ic.atom) == "ownKeys" && vm.orig_reflect_own_keys_oid != u32::MAX
+            {
+                return Some((Value::from_obj_id(vm.orig_reflect_own_keys_oid), None));
+            }
+            if ic.atom == atoms::GET && vm.orig_map_get_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_map_get_oid), None));
+            }
+            if ic.atom == atoms::HAS && vm.orig_set_has_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_set_has_oid), None));
             }
             if let Some((fn_val, _)) = resolve_string_proto_builtin_fn(vm, ic.atom) {
                 return Some((fn_val, None));
@@ -520,8 +607,13 @@ pub fn scan_callee_guarded_calls(
                 | KnownBuiltin::WeakMapHas => is_call_this && argc == 1,
                 KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => is_call_this && argc == 2,
                 KnownBuiltin::ArrJoin => is_call_this && (argc == 0 || argc == 1),
-                KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest => is_call_this && argc == 1,
-                KnownBuiltin::ArrIsArray => argc == 1,
+                KnownBuiltin::ArrPop => is_call_this && argc == 0,
+                KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest | KnownBuiltin::RegExpExec => {
+                    is_call_this && argc == 1
+                }
+                KnownBuiltin::ArrIsArray
+                | KnownBuiltin::ObjectKeys
+                | KnownBuiltin::ReflectOwnKeys => argc == 1,
                 KnownBuiltin::StrTrim
                 | KnownBuiltin::StrToLower
                 | KnownBuiltin::StrStartsWith
