@@ -944,7 +944,7 @@ pub struct PromiseData {
 
 #[derive(Debug, Clone)]
 pub enum IterKind {
-    Array(u32),
+    Array { aid: u32, oid: u32 },
     String(u32),
     Map(u32),
     Set(u32),
@@ -955,6 +955,16 @@ pub enum IterKind {
 pub struct IterData {
     pub kind: IterKind,
     pub index: usize,
+}
+
+/// Active pending abrupt completion (`throw` or generator `.return()`) saved while executing a `finally` block.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingFinally {
+    pub frame_depth: usize,
+    pub finally_pc: u16,
+    pub end_pc: u16,
+    pub err: Option<Value>,
+    pub ret: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -981,8 +991,7 @@ pub struct GeneratorData {
     pub yield_star_next: Option<Value>,
     pub yield_star_async: bool,
     pub yield_star_sync_wrap: bool,
-    pub pending_finally_err: Option<Value>,
-    pub pending_finally_ret: Option<Value>,
+    pub pending_finally_stack: Vec<PendingFinally>,
     pub is_async: bool,
     pub state: GeneratorState,
     /// `true` iff no handlers, upvalues, args_obj, saved_args, yield*, or pending finally state exist.
@@ -1012,8 +1021,7 @@ impl GeneratorData {
             yield_star_next: None,
             yield_star_async: false,
             yield_star_sync_wrap: false,
-            pending_finally_err: None,
-            pending_finally_ret: None,
+            pending_finally_stack: Vec::new(),
             is_async: false,
             state: GeneratorState::Completed,
             is_simple: false,
@@ -1034,8 +1042,7 @@ impl GeneratorData {
         self.yield_star_next = None;
         self.yield_star_async = false;
         self.yield_star_sync_wrap = false;
-        self.pending_finally_err = None;
-        self.pending_finally_ret = None;
+        self.pending_finally_stack.clear();
         self.state = GeneratorState::Completed;
         self.is_simple = false;
     }
@@ -1243,6 +1250,8 @@ pub struct Heap {
     /// Cached `ShapeId` for RegExp match result arrays (`[index, input, groups]` on `array_proto`).
     pub regexp_match_shape: ShapeId,
     pub errors: Vec<ErrorData>,
+    /// Cached lazy `.stack` / `Error.prepareStackTrace` results keyed by `ErrorData` index (`eid`).
+    pub prepared_error_stacks: FxHashMap<u32, Value>,
     pub promises: Vec<PromiseData>,
     pub iters: Vec<IterData>,
     pub generators: Vec<GeneratorData>,
@@ -1328,6 +1337,7 @@ pub struct Heap {
     pub eval_error_root_shape: ShapeId,
     pub promise_root_shape: ShapeId,
     pub iterator_root_shape: ShapeId,
+    pub arr_iter_root_shape: ShapeId,
     pub generator_root_shape: ShapeId,
     pub generator_fn_root_shape: ShapeId,
     pub async_generator_root_shape: ShapeId,
@@ -1407,11 +1417,11 @@ pub struct Heap {
     /// Avoids scanning `marked_strings` during GC when no slices exist.
     pub(crate) has_str_slices: bool,
     /// Shape-indexed cache of enumerable own string key `str_id`s for fast `Object.keys` on clean
-    /// plain objects (cleared unconditionally in `gc.rs` `collect_garbage()` so no stale `str_id` survives GC).
+    /// plain objects (preserved across GC by marking cached `str_id`s; evicted above 4096 entries or OOM pressure).
     pub shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
     /// Shape-indexed cache of `(Vec<Atom>, Vec<u32>)` own property keys for clean `ObjKind::Plain`
     /// objects (`Reflect.ownKeys`, `own_property_keys_ordered`, `Object.values`/`entries`, `for..in`).
-    /// Cleared unconditionally in `gc.rs` `collect_garbage()` and capped at 4096 entries.
+    /// Preserved across GC by marking cached `str_id`s; evicted above 4096 entries or OOM pressure.
     pub shape_own_keys_cache: FxHashMap<ShapeId, (Vec<Atom>, Vec<u32>)>,
     /// Permanently GC-rooted single-byte ASCII string IDs (`0..128`) for O(1) zero-alloc `str[i]`/`charAt`.
     pub ascii_char_sids: [u32; 128],
@@ -1454,6 +1464,7 @@ impl Heap {
             regexp_compiled: Vec::new(),
             regexp_match_shape: 0,
             errors: Vec::new(),
+            prepared_error_stacks: FxHashMap::default(),
             promises: Vec::new(),
             iters: Vec::new(),
             generators: Vec::new(),
@@ -1531,6 +1542,7 @@ impl Heap {
             eval_error_root_shape: 0,
             promise_root_shape: 0,
             iterator_root_shape: 0,
+            arr_iter_root_shape: 0,
             generator_root_shape: 0,
             generator_fn_root_shape: 0,
             async_generator_root_shape: 0,
@@ -3093,11 +3105,36 @@ impl Heap {
     }
 
     pub fn sync_all_array_headers(&mut self) {
-        for (i, arr) in self.arrays.iter_mut().enumerate() {
-            self.array_headers[i] = ArrayHeader {
+        self.array_headers.clear();
+        self.array_headers.reserve(self.arrays.len());
+        for arr in &mut self.arrays {
+            self.array_headers.push(ArrayHeader {
                 ptr: arr.as_mut_ptr(),
                 len: arr.len(),
-            };
+            });
+        }
+    }
+
+    pub fn sync_all_overflow_headers(&mut self) {
+        self.overflow_headers.clear();
+        self.overflow_headers.reserve(self.overflow_slots.len());
+        for ov in &mut self.overflow_slots {
+            self.overflow_headers.push(ArrayHeader {
+                ptr: ov.as_mut_ptr(),
+                len: ov.len(),
+            });
+        }
+    }
+
+    pub fn sync_all_closure_headers(&mut self) {
+        self.closure_headers.clear();
+        self.closure_headers.reserve(self.closures.len());
+        for cl in &self.closures {
+            self.closure_headers.push(ClosureHeader {
+                chunk_idx: cl.chunk_idx,
+                uv_len: cl.upvalues.len() as u32,
+                uv_ptr: cl.upvalues.as_ptr(),
+            });
         }
     }
 
@@ -3368,6 +3405,7 @@ impl Heap {
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(std::mem::size_of::<IterData>());
         }
+        let is_arr_iter = matches!(kind, IterKind::Array { .. });
         let data = IterData { kind, index: 0 };
         let iid = if let Some(id) = self.free_iters.pop() {
             self.iters[id as usize] = data;
@@ -3377,7 +3415,9 @@ impl Heap {
             self.iters.push(data);
             id
         };
-        let shape = if self.iterator_proto != INVALID_OBJ && self.iterator_root_shape != 0 {
+        let shape = if is_arr_iter && self.arr_iter_root_shape != 0 {
+            self.arr_iter_root_shape
+        } else if self.iterator_proto != INVALID_OBJ && self.iterator_root_shape != 0 {
             self.iterator_root_shape
         } else {
             self.plain_root_shape
@@ -3674,6 +3714,9 @@ impl Heap {
         };
         let eid = if let Some(id) = self.free_errors.pop() {
             self.errors[id as usize] = data;
+            if !self.prepared_error_stacks.is_empty() {
+                self.prepared_error_stacks.remove(&id);
+            }
             id
         } else {
             let id = self.errors.len() as u32;

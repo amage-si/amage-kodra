@@ -431,6 +431,9 @@ fn alloc_error_typed(vm: &mut Vm, name: &str, msg: Option<String>) -> u32 {
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
+        if !vm.heap.prepared_error_stacks.is_empty() {
+            vm.heap.prepared_error_stacks.remove(&id);
+        }
         id
     } else {
         let id = vm.heap.errors.len() as u32;
@@ -520,6 +523,9 @@ pub(crate) fn box_primitive_obj(vm: &mut Vm, v: Value) -> Result<Value, Value> {
 }
 
 fn box_primitive_obj_with_proto(vm: &mut Vm, v: Value, proto: u32) -> Value {
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     set_boxed_primitive(vm, oid, v);
@@ -571,7 +577,7 @@ fn find_accessor_chain(vm: &Vm, oid: u32, atom: Atom) -> Option<crate::heap::Acc
     if vm.heap.accessors.is_empty() {
         return None;
     }
-    let check_all = vm.heap.accessors.len() > vm.heap.accessors_tracked_len;
+    let check_all = vm.heap.accessors.len() != vm.heap.accessors_tracked_len;
     if !check_all && (vm.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) == 0 {
         return None;
     }
@@ -1547,7 +1553,8 @@ pub fn install_builtins(vm: &mut Vm) {
         vm.set_global(k, Value::from_obj_id(p));
         p
     };
-    let _arr_iter_proto = make_sub_iter_proto(vm, "Array Iterator", "\x01arr_iter_proto");
+    let arr_iter_proto = make_sub_iter_proto(vm, "Array Iterator", "\x01arr_iter_proto");
+    vm.heap.arr_iter_root_shape = vm.heap.shapes.root_for_proto(arr_iter_proto);
     let _map_iter_proto = make_sub_iter_proto(vm, "Map Iterator", "\x01map_iter_proto");
     let _set_iter_proto = make_sub_iter_proto(vm, "Set Iterator", "\x01set_iter_proto");
     let _str_iter_proto = make_sub_iter_proto(vm, "String Iterator", "\x01str_iter_proto");
@@ -2072,11 +2079,16 @@ pub fn install_builtins(vm: &mut Vm) {
     def_accessor(vm, err_proto, "stack", Some(error_stack_getter), Some(error_stack_setter));
 
     let error_ctor_obj = alloc_builtin_fn(vm, atoms::ERROR, 1, error_ctor);
+    vm.error_ctor_oid = error_ctor_obj;
     vm.heap.set_own_prop(error_ctor_obj, atoms::PROTOTYPE, Value::from_obj_id(err_proto));
     set_prop_attrs(vm, error_ctor_obj, atoms::PROTOTYPE, false, false, false);
     vm.heap.set_own_prop(err_proto, atoms::CONSTRUCTOR, Value::from_obj_id(error_ctor_obj));
     set_prop_attrs(vm, err_proto, atoms::CONSTRUCTOR, true, false, true);
     def_fn_named_len(vm, error_ctor_obj, "isError", 1, error_is_error);
+    def_fn_named_len(vm, error_ctor_obj, "captureStackTrace", 2, error_capture_stack_trace);
+    let a_stack_trace_limit = vm.interner.intern("stackTraceLimit");
+    vm.heap.set_own_prop(error_ctor_obj, a_stack_trace_limit, Value::from_int(10));
+    set_prop_attrs(vm, error_ctor_obj, a_stack_trace_limit, true, true, true);
     vm.set_global(atoms::ERROR, Value::from_obj_id(error_ctor_obj));
     vm.heap.set_own_prop(global_obj, atoms::ERROR, Value::from_obj_id(error_ctor_obj));
     set_prop_attrs(vm, global_obj, atoms::ERROR, true, false, true);
@@ -2392,6 +2404,9 @@ fn alloc_builtin_iterator(
     snapshot_elems: Option<Vec<Value>>,
 ) -> Value {
     let proto = get_sub_iter_proto(vm, proto_key);
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = if let Some(mut elems) = snapshot_elems {
         let hdr = crate::heap::ArrayHeader {
@@ -2565,12 +2580,40 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
         let kind = vm.heap.iters[iter_id].kind.clone();
         let idx = vm.heap.iters[iter_id].index;
         let (val, done) = match kind {
-            IterKind::Array(aid) => {
-                let arr = &vm.heap.arrays[aid as usize];
-                if idx < arr.len() {
-                    let v = arr[idx];
+            IterKind::Array { aid, oid } => {
+                let dense_len = vm.heap.arrays[aid as usize].len();
+                if idx < dense_len {
+                    let v = vm.heap.arrays[aid as usize][idx];
                     vm.heap.iters[iter_id].index = idx + 1;
-                    (v, false)
+                    if v != Value::EMPTY {
+                        (v, false)
+                    } else if oid != INVALID_OBJ {
+                        let k = if idx <= i32::MAX as usize {
+                            Value::from_int(idx as i32)
+                        } else {
+                            Value::from_f64(idx as f64)
+                        };
+                        (vm.get_elem(Value::from_obj_id(oid), k)?, false)
+                    } else {
+                        (Value::UNDEFINED, false)
+                    }
+                } else if !vm.heap.array_sparse_lengths.is_empty() {
+                    if let Some(&(sparse_len, sparse_oid)) = vm.heap.array_sparse_lengths.get(&aid)
+                    {
+                        if idx < sparse_len as usize {
+                            vm.heap.iters[iter_id].index = idx + 1;
+                            let target_oid = if oid != INVALID_OBJ { oid } else { sparse_oid };
+                            let k = if idx <= i32::MAX as usize {
+                                Value::from_int(idx as i32)
+                            } else {
+                                Value::from_f64(idx as f64)
+                            };
+                            let elem = vm.get_elem(Value::from_obj_id(target_oid), k)?;
+                            return Ok(make_iter_result(vm, elem, false));
+                        }
+                    }
+                    vm.heap.iters[iter_id].kind = IterKind::Empty;
+                    (Value::UNDEFINED, true)
                 } else {
                     vm.heap.iters[iter_id].kind = IterKind::Empty;
                     (Value::UNDEFINED, true)
@@ -3442,7 +3485,7 @@ fn object_from_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Valu
 
 /// Collect all own property keys of `oid` in ECMA-262 §10.1.11.1 `OrdinaryOwnPropertyKeys` order:
 /// ascending canonical array indices, then other string keys, then (if requested) symbol keys.
-fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: bool) -> Vec<Atom> {
+pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: bool) -> Vec<Atom> {
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::Plain
         && (obj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
@@ -3559,7 +3602,7 @@ fn record_key_order_for_accessor(vm: &mut Vm, oid: u32, atom: Atom) {
 }
 
 /// Returns `true` iff `atom` currently exists as an own property of `oid` AND is enumerable.
-fn is_own_prop_present_and_enumerable(vm: &Vm, oid: u32, atom: Atom) -> bool {
+pub(crate) fn is_own_prop_present_and_enumerable(vm: &Vm, oid: u32, atom: Atom) -> bool {
     let obj = vm.heap.objects[oid as usize];
     let mut exists = vm.heap.get_own_prop(oid, atom).is_some()
         || vm.heap.accessors.contains_key(&(oid, atom));
@@ -3626,6 +3669,9 @@ fn object_create(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             "Object prototype may only be an Object or null",
         ));
     };
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let obj = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     let obj_val = Value::from_obj_id(obj);
@@ -18828,6 +18874,9 @@ fn alloc_aggregate_error_with_vec(vm: &mut Vm, errors: Vec<Value>, msg: Option<S
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
+        if !vm.heap.prepared_error_stacks.is_empty() {
+            vm.heap.prepared_error_stacks.remove(&id);
+        }
         id
     } else {
         let id = vm.heap.errors.len() as u32;
@@ -19940,6 +19989,324 @@ fn error_is_error(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::from_bool(ok))
 }
 
+fn callsite_read_slot(vm: &mut Vm, this: Value, key: &str) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "CallSite method called on incompatible receiver",
+        ));
+    };
+    let atom = vm.interner.intern(key);
+    Ok(vm.heap.get_own_prop(oid, atom).unwrap_or(Value::NULL))
+}
+
+fn callsite_read_flag(vm: &mut Vm, this: Value, bit: i32) -> Result<Value, Value> {
+    let v = callsite_read_slot(vm, this, "\x01cs_flags")?;
+    let flags = v.as_int().unwrap_or(0);
+    Ok(Value::from_bool((flags & bit) != 0))
+}
+
+fn callsite_get_type_name(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_type")
+}
+fn callsite_get_function_name(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_fn")
+}
+fn callsite_get_method_name(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_method")
+}
+fn callsite_get_file_name(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_file")
+}
+fn callsite_get_line_number(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_line")
+}
+fn callsite_get_column_number(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_col")
+}
+fn callsite_get_eval_origin(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_slot(vm, this, "\x01cs_eval_origin")
+}
+fn callsite_is_toplevel(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 0)
+}
+fn callsite_is_eval(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 1)
+}
+fn callsite_is_native(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 2)
+}
+fn callsite_is_constructor(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 3)
+}
+fn callsite_is_async(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 4)
+}
+fn callsite_is_promise_all(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    callsite_read_flag(vm, this, 1 << 5)
+}
+fn callsite_get_promise_index(_vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::NULL)
+}
+fn callsite_get_undefined(_vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::UNDEFINED)
+}
+fn callsite_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let fn_v = callsite_read_slot(vm, this, "\x01cs_fn")?;
+    let file_v = callsite_read_slot(vm, this, "\x01cs_file")?;
+    let line_v = callsite_read_slot(vm, this, "\x01cs_line")?;
+    let col_v = callsite_read_slot(vm, this, "\x01cs_col")?;
+    let flags = callsite_read_slot(vm, this, "\x01cs_flags")?.as_int().unwrap_or(0);
+    let is_native = (flags & (1 << 2)) != 0;
+    let is_ctor = (flags & (1 << 3)) != 0;
+    let is_async = (flags & (1 << 4)) != 0;
+    let fn_name = fn_v.as_str_id().map(|s| vm.heap.str_ref(s).to_owned());
+    let file_name = file_v.as_str_id().map(|s| vm.heap.str_ref(s).to_owned());
+    let line = line_v.as_int();
+    let col = col_v.as_int();
+
+    let mut out = String::new();
+    if is_async {
+        out.push_str("async ");
+    }
+    if is_ctor {
+        out.push_str("new ");
+    }
+    if is_native {
+        if let Some(f) = fn_name {
+            out.push_str(&f);
+            out.push_str(" (native)");
+        } else {
+            out.push_str("native");
+        }
+        return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+    }
+    let loc = match (file_name, line, col) {
+        (Some(f), Some(l), Some(c)) => format!("{f}:{l}:{c}"),
+        (Some(f), Some(l), None) => format!("{f}:{l}"),
+        (Some(f), None, _) => f,
+        _ => "<anonymous>".to_owned(),
+    };
+    if let Some(f) = fn_name {
+        out.push_str(&f);
+        out.push_str(" (");
+        out.push_str(&loc);
+        out.push(')');
+    } else {
+        out.push_str(&loc);
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn ensure_callsite_proto(vm: &mut Vm) -> u32 {
+    if vm.callsite_proto != INVALID_OBJ {
+        return vm.callsite_proto;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.heap.mark_as_proto(proto);
+    def_fn_named_len(vm, proto, "getTypeName", 0, callsite_get_type_name);
+    def_fn_named_len(vm, proto, "getFunctionName", 0, callsite_get_function_name);
+    def_fn_named_len(vm, proto, "getMethodName", 0, callsite_get_method_name);
+    def_fn_named_len(vm, proto, "getFileName", 0, callsite_get_file_name);
+    def_fn_named_len(vm, proto, "getScriptNameOrSourceURL", 0, callsite_get_file_name);
+    def_fn_named_len(vm, proto, "getLineNumber", 0, callsite_get_line_number);
+    def_fn_named_len(vm, proto, "getColumnNumber", 0, callsite_get_column_number);
+    def_fn_named_len(vm, proto, "getEvalOrigin", 0, callsite_get_eval_origin);
+    def_fn_named_len(vm, proto, "isToplevel", 0, callsite_is_toplevel);
+    def_fn_named_len(vm, proto, "isEval", 0, callsite_is_eval);
+    def_fn_named_len(vm, proto, "isNative", 0, callsite_is_native);
+    def_fn_named_len(vm, proto, "isConstructor", 0, callsite_is_constructor);
+    def_fn_named_len(vm, proto, "isAsync", 0, callsite_is_async);
+    def_fn_named_len(vm, proto, "isPromiseAll", 0, callsite_is_promise_all);
+    def_fn_named_len(vm, proto, "getPromiseIndex", 0, callsite_get_promise_index);
+    def_fn_named_len(vm, proto, "getThis", 0, callsite_get_undefined);
+    def_fn_named_len(vm, proto, "getFunction", 0, callsite_get_undefined);
+    def_fn_len(vm, proto, atoms::TO_STRING, 0, callsite_to_string);
+    vm.callsite_proto = proto;
+    proto
+}
+
+fn build_call_sites_array(vm: &mut Vm, raw_frames: &[crate::heap::RawStackFrame]) -> Value {
+    let proto = ensure_callsite_proto(vm);
+    let resolved = vm.resolve_raw_frames(raw_frames);
+    let keys = [
+        vm.interner.intern("\x01cs_type"),
+        vm.interner.intern("\x01cs_fn"),
+        vm.interner.intern("\x01cs_method"),
+        vm.interner.intern("\x01cs_file"),
+        vm.interner.intern("\x01cs_line"),
+        vm.interner.intern("\x01cs_col"),
+        vm.interner.intern("\x01cs_eval_origin"),
+        vm.interner.intern("\x01cs_flags"),
+    ];
+    let cs_shape = vm.heap.shapes.shape_for_keys(proto, &keys);
+    let mut elems = Vec::with_capacity(resolved.len());
+    for (rf, frame) in raw_frames.iter().zip(resolved.iter()) {
+        let is_native = frame.tier == kodra_diag::FrameTier::Native;
+        let is_ctor = frame.is_constructor;
+        let is_async = frame.is_async;
+        let (is_eval, is_method) = if is_native {
+            (false, false)
+        } else if let Some(ch) = vm.program.chunks.get(rf.chunk_idx as usize) {
+            let ev = ch.source_id.is_valid()
+                && vm
+                    .sources
+                    .get(ch.source_id)
+                    .is_some_and(|s| s.kind == kodra_diag::SourceKind::Eval);
+            (ev, ch.is_method)
+        } else {
+            (false, false)
+        };
+        let fn_name_clean = if frame.function_name.is_empty()
+            || frame.function_name == "<anonymous>"
+            || frame.is_module
+        {
+            None
+        } else {
+            Some(frame.function_name.as_str())
+        };
+        let (type_val, fn_val, method_val) = if let Some(fn_s) = fn_name_clean {
+            let fn_v = Value::from_str_id(vm.heap.alloc_str(fn_s));
+            if is_method {
+                (Value::NULL, fn_v, fn_v)
+            } else {
+                (Value::NULL, fn_v, Value::NULL)
+            }
+        } else {
+            (Value::NULL, Value::NULL, Value::NULL)
+        };
+        let file_val = match &frame.file {
+            Some(f) => Value::from_str_id(vm.heap.alloc_str(f)),
+            None => Value::NULL,
+        };
+        let line_val = match frame.line {
+            Some(l) => Value::from_int(l as i32),
+            None => Value::NULL,
+        };
+        let col_val = match frame.col {
+            Some(c) => Value::from_int(c as i32),
+            None => Value::NULL,
+        };
+        let is_toplevel = !is_native && !is_ctor && !is_method;
+        let flags: i32 = (is_toplevel as i32)
+            | ((is_eval as i32) << 1)
+            | ((is_native as i32) << 2)
+            | ((is_ctor as i32) << 3)
+            | ((is_async as i32) << 4);
+        let slots = [
+            type_val,
+            fn_val,
+            method_val,
+            file_val,
+            line_val,
+            col_val,
+            Value::NULL,
+            Value::from_int(flags),
+        ];
+        let cs_oid = vm.heap.alloc_literal_obj(cs_shape, &slots);
+        elems.push(Value::from_obj_id(cs_oid));
+    }
+    Value::from_obj_id(vm.heap.alloc_array(elems))
+}
+
+fn read_error_stack_trace_limit(vm: &mut Vm) -> Result<usize, Value> {
+    let ec = vm.error_ctor_oid;
+    if ec == INVALID_OBJ {
+        return Ok(10);
+    }
+    let a_limit = vm.interner.intern("stackTraceLimit");
+    let lim_val = get_prop_atom_checked(vm, ec, a_limit)?;
+    if let Some(i) = lim_val.as_int() {
+        Ok(if i <= 0 { 0 } else { i as usize })
+    } else if let Some(f) = lim_val.as_f64() {
+        if f.is_nan() || f <= 0.0 {
+            Ok(0)
+        } else if f.is_infinite() {
+            Ok(usize::MAX)
+        } else {
+            Ok((f.trunc() as u64).min(usize::MAX as u64) as usize)
+        }
+    } else {
+        // V8: non-numeric `Error.stackTraceLimit` produces 0 frames.
+        Ok(0)
+    }
+}
+
+fn eval_error_stack(vm: &mut Vm, error_val: Value, err_data_oid: u32) -> Result<Value, Value> {
+    let eid_u32 = vm.heap.objects[err_data_oid as usize].extra;
+    let eid = eid_u32 as usize;
+    if let Some(&cached) = vm.heap.prepared_error_stacks.get(&eid_u32) {
+        return Ok(cached);
+    }
+
+    // Check V8 `Error.prepareStackTrace` hook (guarded against re-entrancy).
+    let ec = vm.error_ctor_oid;
+    if ec != INVALID_OBJ && !vm.in_prepare_stack_trace {
+        let a_prep = vm.interner.intern("prepareStackTrace");
+        let has_prep = vm.heap.get_prop_chain(ec, a_prep).is_some()
+            || vm.find_accessor(ec, a_prep).is_some();
+        if has_prep {
+            let prep_fn = get_prop_atom_checked(vm, ec, a_prep)?;
+            if is_callable(vm, prep_fn) {
+                let limit = read_error_stack_trace_limit(vm)?;
+                let frames_slice: Vec<crate::heap::RawStackFrame> = {
+                    let ed = &vm.heap.errors[eid];
+                    let n = ed.frames.len().min(limit);
+                    ed.frames[..n].to_vec()
+                };
+                let call_sites = build_call_sites_array(vm, &frames_slice);
+                let root_mark = vm.temp_roots.len();
+                vm.temp_roots.push(error_val);
+                vm.temp_roots.push(prep_fn);
+                vm.temp_roots.push(call_sites);
+                vm.in_prepare_stack_trace = true;
+                let res = vm.call_value(prep_fn, Value::from_obj_id(ec), &[error_val, call_sites]);
+                vm.in_prepare_stack_trace = false;
+                vm.temp_roots.truncate(root_mark);
+                let prepared = res?;
+                vm.heap.prepared_error_stacks.insert(eid_u32, prepared);
+                return Ok(prepared);
+            }
+        }
+    }
+
+    let limit = if vm.in_prepare_stack_trace {
+        usize::MAX
+    } else {
+        read_error_stack_trace_limit(vm)?
+    };
+    let (mut name, mut message, frames, truncated, omitted) = {
+        let ed = &vm.heap.errors[eid];
+        let n = ed.frames.len().min(limit);
+        (
+            ed.name.to_string(),
+            ed.message.to_string(),
+            ed.frames[..n].to_vec(),
+            ed.frames_truncated,
+            ed.omitted_frames,
+        )
+    };
+    if let Some(target_oid) = error_val.as_obj_id() {
+        if let Some((nv, _, _)) = vm.heap.get_prop_chain(target_oid, atoms::NAME) {
+            if !nv.is_undefined() {
+                name = vm.val_to_rust_string(nv);
+            }
+        }
+        if let Some((mv, _, _)) = vm.heap.get_prop_chain(target_oid, atoms::MESSAGE) {
+            if !mv.is_undefined() {
+                message = vm.val_to_rust_string(mv);
+            }
+        }
+    }
+    let stack = vm.format_v8_stack(&name, &message, &frames, truncated, omitted);
+    let val = Value::from_str_id(vm.heap.alloc_string(stack));
+    if !vm.in_prepare_stack_trace {
+        vm.heap.prepared_error_stacks.insert(eid_u32, val);
+    }
+    Ok(val)
+}
+
 fn error_stack_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(
@@ -19952,18 +20319,137 @@ fn error_stack_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value
     if obj.kind != ObjKind::Error {
         return Ok(Value::UNDEFINED);
     }
-    let (name, message, frames, truncated, omitted) = {
-        let ed = &vm.heap.errors[obj.extra as usize];
-        (
-            ed.name.clone(),
-            ed.message.clone(),
-            ed.frames.clone(),
-            ed.frames_truncated,
-            ed.omitted_frames,
-        )
+    eval_error_stack(vm, this, oid)
+}
+
+fn captured_stack_getter(vm: &mut Vm, this_holder: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(holder_oid) = this_holder.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
     };
-    let stack = vm.format_v8_stack(&name, &message, &frames, truncated, omitted);
-    Ok(Value::from_str_id(vm.heap.alloc_string(stack)))
+    if vm.heap.objects[holder_oid as usize].kind != ObjKind::Error {
+        return Ok(Value::UNDEFINED);
+    }
+    let target = args.first().copied().unwrap_or(this_holder);
+    eval_error_stack(vm, target, holder_oid)
+}
+
+fn captured_stack_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let a_stack = vm.interner.intern("stack");
+    let flags = vm.heap.objects[oid as usize].flags;
+    if (flags & FLAG_FROZEN) != 0 {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot assign to read only property 'stack'",
+        ));
+    }
+    if vm.heap.remove_accessor(oid, a_stack).is_some() {
+        vm.heap.maybe_clear_obj_accessor(oid);
+    }
+    vm.heap.set_own_prop(oid, a_stack, val);
+    set_prop_attrs(vm, oid, a_stack, true, false, true);
+    vm.note_proto_mutation(oid);
+    Ok(Value::UNDEFINED)
+}
+
+fn error_capture_stack_trace(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(target_oid) = target.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Error.captureStackTrace called on non-object",
+        ));
+    };
+    let ctor_opt = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let skip_oid = ctor_opt
+        .as_obj_id()
+        .filter(|&oid| is_callable(vm, Value::from_obj_id(oid)));
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack_skipping(skip_oid);
+
+    let obj = vm.heap.objects[target_oid as usize];
+    if obj.kind == ObjKind::Error {
+        let eid_u32 = obj.extra;
+        let eid = eid_u32 as usize;
+        let ed = &mut vm.heap.errors[eid];
+        ed.frames = frames;
+        ed.frames_truncated = frames_truncated;
+        ed.omitted_frames = omitted_frames;
+        vm.heap.prepared_error_stacks.remove(&eid_u32);
+        let a_stack = vm.interner.intern("stack");
+        if vm.heap.get_own_prop(target_oid, a_stack).is_some()
+            || vm.heap.accessors.contains_key(&(target_oid, a_stack))
+        {
+            if !matches!(get_prop_attrs(vm, target_oid, a_stack), Some((_, _, false))) {
+                if vm.heap.remove_accessor(target_oid, a_stack).is_some() {
+                    vm.heap.maybe_clear_obj_accessor(target_oid);
+                }
+                let _ = vm.heap.delete_own_prop(target_oid, a_stack);
+                vm.note_proto_mutation(target_oid);
+            }
+        }
+        return Ok(Value::UNDEFINED);
+    }
+
+    let a_stack = vm.interner.intern("stack");
+    let has_own = vm.heap.get_own_prop(target_oid, a_stack).is_some()
+        || vm.heap.accessors.contains_key(&(target_oid, a_stack));
+    if has_own {
+        if (obj.flags & (FLAG_SEALED | FLAG_FROZEN)) != 0
+            || matches!(get_prop_attrs(vm, target_oid, a_stack), Some((_, _, false)))
+        {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "Cannot redefine property: stack",
+            ));
+        }
+        let _ = vm.heap.delete_own_prop(target_oid, a_stack);
+    } else if (obj.flags & (FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN)) != 0 {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot define property stack, object is not extensible",
+        ));
+    }
+
+    let data = ErrorData {
+        name: "Error".into(),
+        message: "".into(),
+        frames,
+        frames_truncated,
+        omitted_frames,
+        code: None,
+        hint: None,
+        suggestion_replacement: None,
+        explicit_span: None,
+    };
+    let holder_oid = vm.heap.alloc_error_with_data(data, false);
+    let a_get = vm.interner.intern("get stack");
+    let a_set = vm.interner.intern("set stack");
+    let getter = make_bound_native(
+        vm,
+        a_get,
+        captured_stack_getter,
+        Value::from_obj_id(holder_oid),
+        &[target],
+    );
+    let setter_oid = alloc_builtin_fn(vm, a_set, 1, captured_stack_setter);
+    vm.heap.insert_accessor(
+        target_oid,
+        a_stack,
+        crate::heap::Accessor {
+            getter: Some(getter),
+            setter: Some(Value::from_obj_id(setter_oid)),
+        },
+    );
+    set_prop_attrs(vm, target_oid, a_stack, false, false, true);
+    vm.note_proto_mutation(target_oid);
+    Ok(Value::UNDEFINED)
 }
 
 fn error_stack_setter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -21207,7 +21693,12 @@ fn build_regexp_match_array_ascii_in_cache(
                 unsafe { *elems_ptr = Value::from_str_id(0) };
             } else if m0_len == 1 {
                 let b = unsafe { *src_bytes.get_unchecked(m.start) };
-                unsafe { *elems_ptr = Value::from_str_id(ascii_sids[b as usize]) };
+                if b < 128 {
+                    unsafe { *elems_ptr = Value::from_str_id(ascii_sids[b as usize]) };
+                } else {
+                    unsafe { *slots_ptr = u16::MAX };
+                    miss_mask |= 1;
+                }
             } else if m0_len <= 32 {
                 let sb = unsafe { src_bytes.get_unchecked(m.start..m.end) };
                 let (slot, tag) = fast_short_str_slot_tag(sb);
@@ -21243,7 +21734,14 @@ fn build_regexp_match_array_ascii_in_cache(
                         unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(0) };
                     } else if slen == 1 {
                         let b = unsafe { *src_bytes.get_unchecked(cs) };
-                        unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(ascii_sids[b as usize]) };
+                        if b < 128 {
+                            unsafe {
+                                *elems_ptr.add(1 + i) = Value::from_str_id(ascii_sids[b as usize])
+                            };
+                        } else {
+                            unsafe { *slots_ptr.add(1 + i) = u16::MAX };
+                            miss_mask |= 1u32 << (1 + i);
+                        }
                     } else if slen == input_len {
                         unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(input_sid) };
                     } else if slen <= 32 {
@@ -21296,7 +21794,14 @@ fn build_regexp_match_array_ascii_in_cache(
                         unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(0) };
                     } else if slen == 1 {
                         let b = unsafe { *src_bytes.get_unchecked(cs) };
-                        unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(ascii_sids[b as usize]) };
+                        if b < 128 {
+                            unsafe {
+                                *elems_ptr.add(1 + i) = Value::from_str_id(ascii_sids[b as usize])
+                            };
+                        } else {
+                            unsafe { *slots_ptr.add(1 + i) = u16::MAX };
+                            miss_mask |= 1u32 << (1 + i);
+                        }
                     } else if slen == input_len {
                         unsafe { *elems_ptr.add(1 + i) = Value::from_str_id(input_sid) };
                     } else if slen <= 32 {
@@ -23644,6 +24149,9 @@ fn fr_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
         ));
     }
     let proto = proto_from_new_target(vm, vm.heap.finalization_registry_proto)?;
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     let idx = vm.heap.finalization_registries.len();
@@ -23746,6 +24254,9 @@ pub(crate) fn create_suppressed_error(vm: &mut Vm, error: Value, suppressed: Val
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
+        if !vm.heap.prepared_error_stacks.is_empty() {
+            vm.heap.prepared_error_stacks.remove(&id);
+        }
         id
     } else {
         let id = vm.heap.errors.len() as u32;
@@ -23778,6 +24289,9 @@ fn suppressed_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Va
         Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
         _ => None,
     };
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
     let data = ErrorData {
@@ -23793,6 +24307,9 @@ fn suppressed_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Va
     };
     let eid = if let Some(id) = vm.heap.free_errors.pop() {
         vm.heap.errors[id as usize] = data;
+        if !vm.heap.prepared_error_stacks.is_empty() {
+            vm.heap.prepared_error_stacks.remove(&id);
+        }
         id
     } else {
         let id = vm.heap.errors.len() as u32;
@@ -23834,6 +24351,9 @@ fn ds_idx_from_this(vm: &mut Vm, this: Value, expect_async: bool) -> Result<usiz
 }
 
 fn alloc_disposable_stack_obj(vm: &mut Vm, is_async: bool, proto: u32, entries: Vec<crate::heap::DisposableEntry>) -> Value {
+    if proto != INVALID_OBJ {
+        vm.heap.mark_as_proto(proto);
+    }
     let shape = vm.heap.shapes.root_for_proto(proto);
     let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
     let idx = vm.heap.disposable_stacks.len();

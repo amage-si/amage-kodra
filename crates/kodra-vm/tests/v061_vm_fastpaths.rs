@@ -458,11 +458,11 @@ fn v061_object_keys_shape_cache_parity_ordering_meta_and_gc() {
         "plain shapes must populate shape_keys_cache"
     );
 
-    // Force GC -> shape_keys_cache MUST be cleared (zero stale str_id risk!)
+    // Force GC -> shape_keys_cache is preserved hot across GC (cached str_ids are marked in Phase 1!)
     let _ = vm.collect_garbage();
     assert!(
-        vm.heap.shape_keys_cache.is_empty(),
-        "GC must clear shape_keys_cache"
+        !vm.heap.shape_keys_cache.is_empty(),
+        "GC must preserve shape_keys_cache when under 4096-entry cap"
     );
 
     // Subsequent Object.keys after GC + string churn must still return exact keys!

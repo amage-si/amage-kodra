@@ -64,7 +64,7 @@ const KIND_READABLE_ASYNC_ITER: i32 = 17;
 // ============================================================================
 
 /// Per-VM state for Fetch / Streams / Abort APIs (populated lazily to keep cold startup ~2 ms).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct WebStreamsState {
     // Public shared-contract prototype OIDs (0 = not yet lazily initialized)
     pub abort_controller_proto: u32,
@@ -123,10 +123,12 @@ pub struct WebStreamsState {
     readable_async_iters: Vec<ReadableAsyncIterData>,
 }
 
+#[derive(Clone)]
 struct AbortListener {
     callback: Value,
 }
 
+#[derive(Clone)]
 struct AbortSignalData {
     self_oid: u32,
     aborted: bool,
@@ -166,6 +168,7 @@ enum BodyStorage {
     Stream(Value),
 }
 
+#[derive(Clone)]
 struct RequestData {
     url: String,
     method: String,
@@ -173,6 +176,7 @@ struct RequestData {
     body_used: bool,
 }
 
+#[derive(Clone)]
 struct ResponseData {
     status: u16,
     status_text: String,
@@ -190,6 +194,7 @@ enum ReadableState {
     Errored(Value),
 }
 
+#[derive(Clone)]
 struct ReadableStreamData {
     state: ReadableState,
     queue: VecDeque<(Value, f64)>,
@@ -219,6 +224,7 @@ enum WritableState {
     Errored(Value),
 }
 
+#[derive(Clone)]
 struct WritableStreamData {
     state: WritableState,
     high_water_mark: f64,
@@ -235,6 +241,7 @@ struct WritableStreamData {
     controller_oid: u32,
 }
 
+#[derive(Clone)]
 struct TransformStateData {
     transformer_obj: Value,
     transform_fn: Option<Value>,
@@ -245,6 +252,7 @@ struct TransformStateData {
     terminated: bool,
 }
 
+#[derive(Clone)]
 struct TeeStateData {
     reader_val: Value,
     branch1_id: usize,
@@ -259,6 +267,7 @@ struct TeeStateData {
     settled_cancel: bool,
 }
 
+#[derive(Clone)]
 struct PipeStateData {
     reader_val: Value,
     writer_val: Value,
@@ -280,6 +289,7 @@ enum DrainFormat {
     Fetch,
 }
 
+#[derive(Clone)]
 struct DrainBytesState {
     reader_val: Value,
     chunks: Vec<u8>,
@@ -296,12 +306,14 @@ enum HeadersIterKind {
     Values,
 }
 
+#[derive(Clone)]
 struct HeadersIterData {
     items: Vec<(String, String)>,
     index: usize,
     kind: HeadersIterKind,
 }
 
+#[derive(Clone)]
 struct ReadableAsyncIterData {
     reader_val: Value,
     prevent_cancel: bool,
@@ -514,14 +526,14 @@ fn install_lazy_ctor(
 ) -> u32 {
     let atom = vm.interner.intern(name);
     let oid = alloc_builtin_fn(vm, atom, arity, ctor);
-    vm.heap.accessors.insert(
-        (oid, atoms::PROTOTYPE),
+    vm.heap.insert_accessor(
+        oid,
+        atoms::PROTOTYPE,
         Accessor {
             getter: Some(Value::from_obj_id(lazy_getter)),
             setter: None,
         },
     );
-    vm.heap.mark_obj_accessor(oid);
     set_prop_attrs(vm, oid, atoms::PROTOTYPE, false, false, false);
     let val = Value::from_obj_id(oid);
     vm.set_global(atom, val);
@@ -603,8 +615,9 @@ fn finalize_lazy_proto(vm: &mut Vm, ctor_oid: u32, proto_oid: u32, tag_name: &st
     vm.heap.set_own_prop(proto_oid, k_tag, tag_val);
     set_prop_attrs(vm, proto_oid, k_tag, false, false, true);
 
-    vm.heap.accessors.remove(&(ctor_oid, atoms::PROTOTYPE));
-    vm.heap.maybe_clear_obj_accessor(ctor_oid);
+    if vm.heap.remove_accessor(ctor_oid, atoms::PROTOTYPE).is_some() {
+        vm.heap.maybe_clear_obj_accessor(ctor_oid);
+    }
     vm.heap
         .set_own_prop(ctor_oid, atoms::PROTOTYPE, Value::from_obj_id(proto_oid));
     set_prop_attrs(vm, ctor_oid, atoms::PROTOTYPE, false, false, false);
