@@ -964,7 +964,7 @@ impl Vm {
             async_dummy_prom_oid: INVALID_OBJ,
             ascii_char_sids_ptr: std::ptr::null(),
             ascii_char_sids_buf: Box::new([0u32; 128]),
-            missing_stub_enabled: false,
+            missing_stub_enabled: true,
             array_iter_clean_epoch: 0,
             orig_iter_next: None,
             arr_iter_proto: INVALID_OBJ,
@@ -1934,6 +1934,19 @@ impl Vm {
                     self.jit_cmp2_entries[chunk_idx] = cmp2;
                 }
                 Some(func)
+            }
+            JitCompileOutcome::Ineligible("defer_tier2") => {
+                // Stage 1 -> Stage 2 re-arming: keep short bursts in supercharged Tier-1 Baseline,
+                // then promote truly steady-state orchestrators to full Tier-2 Opt on the 2nd trigger.
+                const DEFER_REARM_TICKS: i32 = 16_384;
+                if chunk_idx < self.jit_tier_counters.len() {
+                    self.jit_tier_counters[chunk_idx] = DEFER_REARM_TICKS;
+                }
+                if chunk_idx < self.jit_tier_counter_inits.len() {
+                    self.jit_tier_counter_inits[chunk_idx] =
+                        self.jit_tier_counter_inits[chunk_idx].saturating_add(DEFER_REARM_TICKS);
+                }
+                self.jit_entries.get(chunk_idx).copied().flatten()
             }
             JitCompileOutcome::Ineligible(_) | JitCompileOutcome::Failed(_) => {
                 // Keep running the Tier-1 baseline function without repeatedly attempting promotion.

@@ -175,8 +175,8 @@ fn v07_negative_lookup_ic_and_prop_stub_missing_invalidation() {
     // Direct test of `proto_chain_is_clean_missing` + `record_prop_stub_missing`
     let mut vm2 = Vm::new();
     assert!(
-        !vm2.missing_stub_enabled,
-        "Wave 1 must default missing_stub_enabled = false for Baseline/Tier-2 safety"
+        vm2.missing_stub_enabled,
+        "v0.7 Wave 2 enables missing_stub_enabled by default now that Baseline and Tier-2 handle PROP_STUB_MISSING"
     );
     vm2.eval(
         r#"
