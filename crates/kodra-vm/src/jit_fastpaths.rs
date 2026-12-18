@@ -1764,3 +1764,94 @@ pub extern "C" fn jit_arr_filter_map_reduce_fast(
         acc_bits
     }
 }
+
+// ============================================================================
+// Fast C-ABI `RegExp.prototype.test(str)`
+// ============================================================================
+
+thread_local! {
+    /// Cached validity for clean `RegExp.prototype` (`exec`, `test`, `lastIndex` unmodified),
+    /// keyed by `(vm_addr, proto_epoch, regexp_proto)` — invalidated automatically on any proto write.
+    static REGEXP_FAST_PROTO_CACHE: std::cell::Cell<(usize, u64, u32, bool)> =
+        const { std::cell::Cell::new((0, u64::MAX, crate::shape::INVALID_OBJ, false)) };
+}
+
+#[inline(always)]
+fn is_clean_regexp_proto(vm: &Vm) -> bool {
+    let vm_addr = vm as *const Vm as usize;
+    let epoch = vm.proto_epoch;
+    let rproto = vm.heap.regexp_proto;
+    let cached = REGEXP_FAST_PROTO_CACHE.with(|c| c.get());
+    if cached.0 == vm_addr && cached.1 == epoch && cached.2 == rproto {
+        return cached.3;
+    }
+    is_clean_regexp_proto_cold(vm, vm_addr, epoch, rproto)
+}
+
+#[cold]
+#[inline(never)]
+fn is_clean_regexp_proto_cold(vm: &Vm, vm_addr: usize, epoch: u64, rproto: u32) -> bool {
+    let ok = rproto != crate::shape::INVALID_OBJ
+        && vm.heap.is_proto(rproto)
+        && vm.orig_regexp_exec_val != Value::EMPTY
+        && vm.orig_regexp_test_val != Value::EMPTY
+        && !vm.heap.accessors.contains_key(&(rproto, kodra_ast::atoms::EXEC))
+        && !vm.heap.accessors.contains_key(&(rproto, kodra_ast::atoms::TEST))
+        && vm.heap.get_own_prop(rproto, kodra_ast::atoms::EXEC) == Some(vm.orig_regexp_exec_val)
+        && vm.heap.get_own_prop(rproto, kodra_ast::atoms::TEST) == Some(vm.orig_regexp_test_val)
+        && vm.heap
+            .accessors
+            .get(&(rproto, kodra_ast::atoms::LAST_INDEX))
+            .is_some_and(|acc| {
+                acc.getter == Some(vm.orig_regexp_li_getter)
+                    && acc.setter == Some(vm.orig_regexp_li_setter)
+            });
+    REGEXP_FAST_PROTO_CACHE.with(|c| c.set((vm_addr, epoch, rproto, ok)));
+    ok
+}
+
+/// Fast C-ABI `RegExp.prototype.test(str)` for clean ASCII/UTF-8 built-in `RegExp` objects.
+///
+/// Returns `Value::TRUE.bits()`, `Value::FALSE.bits()`, or `Value::EMPTY.bits()` on any
+/// slow-path condition (non-RegExp receiver, non-string input, custom own properties/frozen
+/// `lastIndex`, modified `RegExp.prototype.{exec,test,lastIndex}`, or invalid regex) so the
+/// JIT caller falls back to full ECMA-262 dispatch with 100% parity.
+pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64) -> u64 {
+    let (Some(re_oid), Some(str_sid)) = (
+        Value::from_bits(re_bits).as_obj_id(),
+        Value::from_bits(str_bits).as_str_id(),
+    ) else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(re_oid as usize) };
+    if obj.kind != ObjKind::RegExp
+        || obj.shape != vm_ref.heap.regexp_root_shape
+        || (obj.flags & (crate::heap::FLAG_HAS_OWN_META | crate::heap::FLAG_FROZEN)) != 0
+    {
+        return Value::EMPTY.bits();
+    }
+    if !is_clean_regexp_proto(vm_ref) {
+        return Value::EMPTY.bits();
+    }
+    let ex = obj.extra as usize;
+    let res = {
+        let r = unsafe { vm_ref.heap.regexps.get_unchecked(ex) };
+        let s = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_str();
+        let stored_li = r.last_index;
+        crate::regexp::CompiledRegex::with_compiled(&r.pattern, &r.flags, |c| {
+            let update_li = c.flags.global || c.flags.sticky;
+            let li = if update_li { stored_li } else { 0 };
+            let matched = c.test_str(s, li, c.flags.sticky);
+            (update_li, matched)
+        })
+    };
+    let Ok((update_li, matched)) = res else {
+        return Value::EMPTY.bits();
+    };
+    if update_li {
+        unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index =
+            matched.map_or(0, |(_, end_u16)| end_u16);
+    }
+    Value::from_bool(matched.is_some()).bits()
+}

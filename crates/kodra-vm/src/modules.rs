@@ -845,17 +845,18 @@ pub fn check_module_graph(
             &info.import_names,
             &mut vm.interner,
         );
-        kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
-            let thrown = vm.alloc_rich_error(
-                "SyntaxError",
-                e.message,
-                Some(e.code),
-                e.hint,
-                None,
-                Some(SourceSpan::new(pm.source_id, e.span)),
-            );
-            vm.runtime_error_from_thrown(thrown, Phase::Compile)
-        })?;
+        kodra_bytecode::compile_with_hints(&lowered, &mut vm.interner, pm.type_hints.as_ref())
+            .map_err(|e| {
+                let thrown = vm.alloc_rich_error(
+                    "SyntaxError",
+                    e.message,
+                    Some(e.code),
+                    e.hint,
+                    None,
+                    Some(SourceSpan::new(pm.source_id, e.span)),
+                );
+                vm.runtime_error_from_thrown(thrown, Phase::Compile)
+            })?;
     }
     // Roll back link state so `check_module_graph` has no side effects on cached module evaluation
     for id in &checked_ids {
@@ -900,7 +901,12 @@ pub fn compile_module_for_disasm(
                 &info.import_names,
                 &mut vm.interner,
             );
-            let mut compiled = kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
+            let mut compiled = kodra_bytecode::compile_with_hints(
+                &lowered,
+                &mut vm.interner,
+                pm.type_hints.as_ref(),
+            )
+            .map_err(|e| {
                 let thrown = vm.alloc_rich_error(
                     "SyntaxError",
                     e.message,
@@ -914,9 +920,11 @@ pub fn compile_module_for_disasm(
             compiled.set_source_id(pm.source_id);
             if let Some(c0) = compiled.chunks.get_mut(0) {
                 c0.kind = ChunkKind::ModuleFactory;
+                c0.type_hints = None;
             }
             if let Some(c1) = compiled.chunks.get_mut(1) {
                 c1.kind = ChunkKind::ModuleFactory;
+                c1.type_hints = None;
             }
             entry_prog = Some(compiled);
         }
@@ -996,6 +1004,7 @@ struct ParsedModule {
     id: String,
     source_id: SourceId,
     program: Program,
+    type_hints: Option<kodra_bytecode::ProgramTypeHints>,
     deps: Vec<String>,
     dep_map: FxHashMap<String, String>,
 }
@@ -1179,6 +1188,7 @@ fn load_graph_dfs(
         id: mod_id.to_owned(),
         source_id,
         program,
+        type_hints: loaded.type_hints,
         deps,
         dep_map,
     });
@@ -1819,7 +1829,12 @@ fn instantiate_module(
         &info.import_names,
         &mut vm.interner,
     );
-    let mut compiled = kodra_bytecode::compile(&lowered, &mut vm.interner).map_err(|e| {
+    let mut compiled = kodra_bytecode::compile_with_hints(
+        &lowered,
+        &mut vm.interner,
+        pm.type_hints.as_ref(),
+    )
+    .map_err(|e| {
         vm.alloc_rich_error(
             "SyntaxError",
             e.message,
@@ -1832,9 +1847,11 @@ fn instantiate_module(
     compiled.set_source_id(pm.source_id);
     if let Some(c0) = compiled.chunks.get_mut(0) {
         c0.kind = ChunkKind::ModuleFactory;
+        c0.type_hints = None;
     }
     if let Some(c1) = compiled.chunks.get_mut(1) {
         c1.kind = ChunkKind::ModuleFactory;
+        c1.type_hints = None;
     }
 
     // Prevent `vm.run_program` from draining queued user microtasks mid-instantiation!
@@ -1884,6 +1901,7 @@ fn instantiate_module(
                 .chunk_idx as usize;
             if let Some(ch) = vm.program.chunks.get_mut(bc_idx) {
                 ch.kind = ChunkKind::ModuleBody;
+                ch.type_hints = None;
             }
         }
         vm.module_state.env_roots.push(thunk_oid);

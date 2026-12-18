@@ -487,6 +487,15 @@ pub struct Vm {
     pub call_feedback: Vec<Vec<kodra_bytecode::CallSiteFeedback>>,
     /// Optional TypeScript type hints attached before the next `eval_with_source` call.
     pub pending_type_hints: Option<kodra_bytecode::ProgramTypeHints>,
+    /// Initial per-chunk Tier-1 promotion countdown assigned when Baseline compiled the chunk
+    /// (`0` if the chunk has not been compiled to Tier-1 Baseline).
+    pub(crate) jit_tier_counter_inits: Vec<i32>,
+    /// Original clean `RegExp.prototype.{exec,test,lastIndex}` values captured at VM init
+    /// so `jit_regexp_test_fast` can validate intact built-in `RegExp.prototype` in O(1).
+    pub(crate) orig_regexp_exec_val: Value,
+    pub(crate) orig_regexp_test_val: Value,
+    pub(crate) orig_regexp_li_getter: Value,
+    pub(crate) orig_regexp_li_setter: Value,
 }
 
 /// Snapshot entry for `kodra profile` hotspot reporting.
@@ -800,9 +809,23 @@ impl Vm {
             jit_tier_counters_ptr: std::ptr::null_mut(),
             call_feedback: Vec::new(),
             pending_type_hints: None,
+            jit_tier_counter_inits: Vec::new(),
+            orig_regexp_exec_val: Value::EMPTY,
+            orig_regexp_test_val: Value::EMPTY,
+            orig_regexp_li_getter: Value::EMPTY,
+            orig_regexp_li_setter: Value::EMPTY,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         builtins::install_builtins(&mut vm);
+        if vm.heap.regexp_proto != INVALID_OBJ {
+            let rp = vm.heap.regexp_proto;
+            vm.orig_regexp_exec_val = vm.heap.get_own_prop(rp, atoms::EXEC).unwrap_or(Value::EMPTY);
+            vm.orig_regexp_test_val = vm.heap.get_own_prop(rp, atoms::TEST).unwrap_or(Value::EMPTY);
+            if let Some(acc) = vm.heap.accessors.get(&(rp, atoms::LAST_INDEX)) {
+                vm.orig_regexp_li_getter = acc.getter.unwrap_or(Value::EMPTY);
+                vm.orig_regexp_li_setter = acc.setter.unwrap_or(Value::EMPTY);
+            }
+        }
         if vm.heap.array_proto != INVALID_OBJ {
             let push_atom = vm.interner.intern("push");
             if let Some(oid) = vm
@@ -1410,6 +1433,52 @@ impl Vm {
         f
     }
 
+    /// Compute the per-chunk Tier-1 -> Tier-2 promotion countdown from chunk size, profile, and TS hints.
+    ///
+    /// Balances warmup promotion of genuinely hot kernels/callbacks against Cranelift compile cost
+    /// (which scales ~O(ops)):
+    /// - TypeScript-hinted chunks: `24` (promotes rapidly during warmup for guarded unboxed Tier-2).
+    /// - Short loops (`<= 40` ops): `256`; medium compute loops (`41..=96` ops): `1024`.
+    /// - Short hot non-loop helpers (`<= 40` ops): `512` (`1024` if deferred), keeping short-burst
+    ///   library getters/setters (e.g. `R5_jose` < 250 calls) in ~5us native Tier-1 Baseline while
+    ///   promoting hot benchmarks (`06_shapes`, `13_string`, `14_tree`, `15_sort`, `02_fib`) cleanly.
+    /// - Medium non-loop library functions (`41..=96` ops): `2048`.
+    /// - Large functions (`> 96` ops): proportional `(ops * 40).max(4096)` budget so 10–40ms
+    ///   Cranelift compiles never fire mid-burst on `R1..R6`, promoting only in sustained workloads.
+    #[inline]
+    pub(crate) fn compute_initial_tier_counter(ch: &kodra_bytecode::Chunk, profile: u8) -> i32 {
+        if ch.type_hints.is_some() {
+            return 24;
+        }
+        let ops = ch.code.len() as i32;
+        let has_loop = matches!(
+            profile,
+            JIT_PROF_IMMEDIATE_LOOP | JIT_PROF_COMPUTE_LOOP | JIT_PROF_DEFERRED_LOOP
+        );
+        if has_loop {
+            if ops <= 40 {
+                return 256;
+            }
+            if ops <= 96 {
+                return 1024;
+            }
+            return ops.saturating_mul(40).max(4096);
+        }
+        if ops <= 40 {
+            if profile == JIT_PROF_HOT_HELPER {
+                if ops <= 24 && ch.prop_ics.is_empty() && ch.upvalues.is_empty() {
+                    return 128;
+                }
+                return 512;
+            }
+            return 1024;
+        }
+        if ops <= 96 {
+            return 2048;
+        }
+        ops.saturating_mul(40).max(4096)
+    }
+
     /// Attach extracted TypeScript type hints to be applied on the next `eval_with_source` call.
     pub fn set_pending_type_hints(&mut self, hints: Option<kodra_bytecode::ProgramTypeHints>) {
         self.pending_type_hints = hints.filter(|h| !h.is_empty());
@@ -1424,10 +1493,21 @@ impl Vm {
             .enumerate()
             .filter_map(|(idx, ch)| {
                 let tier = self.jit_tiers.get(idx).copied().unwrap_or(JIT_TIER_NONE);
-                let init = JIT_TIER_COUNTER_INIT;
-                let rem = self.jit_tier_counters.get(idx).copied().unwrap_or(init);
-                let tier1_ticks = if rem < init {
-                    init.saturating_sub(rem) as u32
+                let stored_init = self.jit_tier_counter_inits.get(idx).copied().unwrap_or(0);
+                let rem = self.jit_tier_counters.get(idx).copied();
+                let tier1_ticks = if stored_init > 0 {
+                    match rem {
+                        Some(r) if r < stored_init => stored_init.saturating_sub(r) as u32,
+                        Some(r) if r > stored_init => stored_init as u32,
+                        _ => 0,
+                    }
+                } else if tier == JIT_TIER_BASELINE {
+                    match rem {
+                        Some(r) if r < JIT_TIER_COUNTER_INIT => {
+                            JIT_TIER_COUNTER_INIT.saturating_sub(r) as u32
+                        }
+                        _ => 0,
+                    }
                 } else {
                     0
                 };
@@ -2212,6 +2292,7 @@ impl Vm {
 
     /// Parse, compile, and execute a named script (supporting original `.ts` source & optional `OffsetMap`).
     pub fn eval_with_source(&mut self, src: EvalSource<'_>) -> Result<Value, RuntimeError> {
+        let pending_hints = self.pending_type_hints.take();
         let orig_str = src.original.unwrap_or(src.executable);
         let source_id = self.sources.register(
             src.filename.to_owned(),
@@ -2263,7 +2344,11 @@ impl Vm {
                 });
             }
         };
-        let mut compiled = match kodra_bytecode::compile(&ast, &mut self.interner) {
+        let mut compiled = match kodra_bytecode::compile_with_hints(
+            &ast,
+            &mut self.interner,
+            pending_hints.as_ref(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 let primary = if e.span.is_valid() {
@@ -2329,6 +2414,7 @@ impl Vm {
         self.mul_mod_fuse.resize(new_len, None);
         self.jit_tiers.resize(new_len, JIT_TIER_NONE);
         self.jit_tier_counters.resize(new_len, JIT_TIER_COUNTER_INIT);
+        self.jit_tier_counter_inits.resize(new_len, 0);
         if self.jit_entry_flags.len() < new_len {
             self.jit_entry_flags.reserve(new_len - self.jit_entry_flags.len());
             for i in self.jit_entry_flags.len()..new_len {
@@ -5356,10 +5442,22 @@ impl Vm {
                     ch.hot_count = ch.hot_count.saturating_add(1);
                     ch.hot_count
                 };
+                let has_baseline = self.jit.as_ref().is_some_and(|b| b.supports_baseline());
+                let prof = self.chunk_jit_profile(chunk_idx);
                 let effective_threshold = if self.jit_threshold == 0 {
                     0
+                } else if has_baseline {
+                    match prof {
+                        JIT_PROF_IMMEDIATE_LOOP => 1,
+                        JIT_PROF_COMPUTE_LOOP | JIT_PROF_HOT_HELPER => self.jit_threshold.min(4),
+                        JIT_PROF_DEFERRED_LOOP => self.jit_threshold.max(8),
+                        JIT_PROF_DEFERRED_HELPER_8
+                        | JIT_PROF_DEFERRED_HELPER_16
+                        | JIT_PROF_DEFERRED_HELPER_32 => self.jit_threshold.max(4).min(8),
+                        _ => self.jit_threshold.min(4),
+                    }
                 } else {
-                    match self.chunk_jit_profile(chunk_idx) {
+                    match prof {
                         JIT_PROF_IMMEDIATE_LOOP => 1,
                         JIT_PROF_COMPUTE_LOOP | JIT_PROF_HOT_HELPER => self.jit_threshold,
                         JIT_PROF_DEFERRED_LOOP | JIT_PROF_DEFERRED_HELPER_8 => {
@@ -5440,6 +5538,16 @@ impl Vm {
                 if chunk_idx < self.jit_entry_flags.len() {
                     if tier == JitTier::Baseline {
                         self.jit_entry_flags[chunk_idx] |= JIT_ENTRY_FLAG_IS_BASELINE;
+                        let prof = self.chunk_jit_profile(chunk_idx);
+                        let init_counter =
+                            Self::compute_initial_tier_counter(&self.program.chunks[chunk_idx], prof);
+                        if chunk_idx < self.jit_tier_counters.len() {
+                            self.jit_tier_counters[chunk_idx] = init_counter;
+                        }
+                        if chunk_idx >= self.jit_tier_counter_inits.len() {
+                            self.jit_tier_counter_inits.resize(self.program.chunks.len(), 0);
+                        }
+                        self.jit_tier_counter_inits[chunk_idx] = init_counter;
                     } else {
                         self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
                     }
@@ -15595,5 +15703,290 @@ mod vm_core_tests {
             assert!(FN1_CALLS.load(Ordering::Relaxed) >= 3);
             assert!(CMP2_CALLS.load(Ordering::Relaxed) >= 3);
         }
+    }
+
+    #[test]
+    fn type_hints_wiring_script_and_es_module() {
+        use kodra_bytecode::{ChunkTypeHints, ProgramTypeHints, TsTypeHint};
+
+        // 1. Script eval_with_source consumes pending_type_hints and stamps matching chunks
+        let src = concat!(
+            "function sum2(a, b) { return a + b; }\n",
+            "const sq = (n) => n * n;\n",
+            "sum2(3, 4) + sq(5);\n",
+        );
+        let sum_off = src.find("function sum2").unwrap() as u32;
+        let sq_off = src.find("(n) =>").unwrap() as u32;
+        let mut hints = ProgramTypeHints {
+            functions: vec![
+                (
+                    sum_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number, TsTypeHint::Number],
+                        return_type: TsTypeHint::Number,
+                        this_fields: Vec::new(),
+                    },
+                ),
+                (
+                    sq_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Int32],
+                        return_type: TsTypeHint::Int32,
+                        this_fields: Vec::new(),
+                    },
+                ),
+            ],
+        };
+        hints.functions.sort_by_key(|&(o, _)| o);
+
+        let mut vm = Vm::new();
+        vm.set_pending_type_hints(Some(hints.clone()));
+        let res = vm.eval_with_source(EvalSource::js("typed.ts", src)).unwrap();
+        assert_eq!(res.as_int(), Some(32));
+        assert!(vm.pending_type_hints.is_none(), "pending_type_hints must be consumed");
+
+        let sum_ch = vm
+            .program
+            .chunks
+            .iter()
+            .find(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == "sum2"))
+            .expect("sum2 chunk");
+        assert_eq!(
+            sum_ch.type_hints.as_deref().map(|h| h.return_type),
+            Some(TsTypeHint::Number)
+        );
+        let sq_ch = vm
+            .program
+            .chunks
+            .iter()
+            .find(|c| c.is_arrow && c.span.start == sq_off)
+            .expect("sq arrow chunk");
+        assert_eq!(
+            sq_ch.type_hints.as_deref().map(|h| h.return_type),
+            Some(TsTypeHint::Int32)
+        );
+
+        // Parse error must still consume pending_type_hints so they never leak to next eval
+        vm.set_pending_type_hints(Some(hints));
+        assert!(vm.eval_with_source(EvalSource::js("bad.ts", "function (")).is_err());
+        assert!(vm.pending_type_hints.is_none());
+
+        // 2. ES module eval_module_loaded threads LoadedModule::type_hints into module chunks
+        let mod_src = concat!(
+            "export function mul(a, b) { return a * b; }\n",
+            "export const dbl = (x) => x * 2;\n",
+            "export const out = mul(6, 7) + dbl(5);\n",
+        );
+        let mul_off = mod_src.find("function mul").unwrap() as u32;
+        let dbl_off = mod_src.find("(x) =>").unwrap() as u32;
+        let mut mod_hints = ProgramTypeHints {
+            functions: vec![
+                (
+                    mul_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number, TsTypeHint::Number],
+                        return_type: TsTypeHint::Number,
+                        this_fields: Vec::new(),
+                    },
+                ),
+                (
+                    dbl_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number],
+                        return_type: TsTypeHint::Number,
+                        this_fields: Vec::new(),
+                    },
+                ),
+            ],
+        };
+        mod_hints.functions.sort_by_key(|&(o, _)| o);
+
+        let mut mod_vm = Vm::new();
+        let loaded = crate::modules::LoadedModule::js(mod_src.to_owned()).with_type_hints(mod_hints);
+        let ns_oid = crate::modules::eval_module_loaded(&mut mod_vm, "math.mts", loaded).unwrap();
+        let out_atom = mod_vm.interner.intern("out");
+        let out_val = crate::modules::module_ns_get(&mut mod_vm, ns_oid, out_atom).unwrap();
+        assert_eq!(out_val.as_int(), Some(52));
+
+        let mul_ch = mod_vm
+            .program
+            .chunks
+            .iter()
+            .find(|c| c.name.is_some_and(|a| mod_vm.interner.resolve(a) == "mul"))
+            .expect("mul module chunk");
+        assert!(mul_ch.type_hints.is_some(), "ES module function should receive type_hints");
+
+        let dbl_ch = mod_vm
+            .program
+            .chunks
+            .iter()
+            .find(|c| c.is_arrow && c.span.start == dbl_off)
+            .expect("dbl module arrow chunk");
+        assert!(dbl_ch.type_hints.is_some(), "ES module arrow should receive type_hints");
+
+        assert!(
+            mod_vm
+                .program
+                .chunks
+                .iter()
+                .filter(|c| matches!(c.kind, ChunkKind::ModuleFactory | ChunkKind::ModuleBody))
+                .all(|c| c.type_hints.is_none()),
+            "synthetic module factory/body chunks must never receive user type hints"
+        );
+    }
+
+    #[test]
+    fn smart_tier_counter_and_profile_hot_chunks_accounting() {
+        use kodra_bytecode::{Chunk, ChunkTypeHints, TsTypeHint};
+
+        let make_chunk = |ops: usize, with_hints: bool| -> Chunk {
+            let mut ch = Chunk::new(None);
+            ch.code.resize(ops, Instr::new(Op::LoadUndefined, 0, 0, 0));
+            if with_hints {
+                ch.type_hints = Some(Box::new(ChunkTypeHints {
+                    param_types: vec![TsTypeHint::Number],
+                    return_type: TsTypeHint::Number,
+                    this_fields: Vec::new(),
+                }));
+            }
+            ch
+        };
+
+        // TS-hinted chunks promote rapidly during warmup (24)
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(140, true), JIT_PROF_DEFERRED_HELPER_32), 24);
+
+        // Short loops & short helpers
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(20, false), JIT_PROF_COMPUTE_LOOP), 256);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(20, false), JIT_PROF_HOT_HELPER), 128);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(32, false), JIT_PROF_HOT_HELPER), 512);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(40, false), JIT_PROF_DEFERRED_HELPER_32), 1024);
+
+        // Medium chunks: 1024 with loop, 2048 without loop
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(64, false), JIT_PROF_COMPUTE_LOOP), 1024);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(64, false), JIT_PROF_DEFERRED_HELPER_16), 2048);
+
+        // Large branchy library chunks (> 96 ops): proportional cost-benefit budget (>= 4096)
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(100, false), JIT_PROF_DEFERRED_HELPER_32), 4096);
+        assert_eq!(Vm::compute_initial_tier_counter(&make_chunk(250, false), JIT_PROF_COMPUTE_LOOP), 10000);
+
+        // Verify profile_hot_chunks accurately uses per-chunk initial counters without under/over-counting
+        let mut vm = Vm::new();
+        vm.eval("function tiny(x){return x+1;} function big(x){return x+2;} function cold(x){return x;}").unwrap();
+        let find_idx = |name: &str| {
+            vm.program
+                .chunks
+                .iter()
+                .position(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == name))
+                .unwrap()
+        };
+        let i_tiny = find_idx("tiny");
+        let i_big = find_idx("big");
+        let i_cold = find_idx("cold");
+
+        // `tiny`: promoted after exhausting 24 Tier-1 ticks (rem set to i32::MAX / 2)
+        vm.program.chunks[i_tiny].hot_count = 2;
+        vm.jit_tiers[i_tiny] = JIT_TIER_OPT;
+        vm.jit_tier_counter_inits[i_tiny] = 24;
+        vm.jit_tier_counters[i_tiny] = i32::MAX / 2;
+
+        // `big`: running in Tier-1 Baseline with init=2048, 300 ticks elapsed (rem=1748)
+        vm.program.chunks[i_big].hot_count = 4;
+        vm.jit_tiers[i_big] = JIT_TIER_BASELINE;
+        vm.jit_tier_counter_inits[i_big] = 2048;
+        vm.jit_tier_counters[i_big] = 1748;
+
+        // `cold`: interpreter-only (3 calls), never compiled to Baseline
+        vm.program.chunks[i_cold].hot_count = 3;
+        vm.jit_tiers[i_cold] = JIT_TIER_NONE;
+        vm.jit_tier_counter_inits[i_cold] = 0;
+
+        let prof = vm.profile_hot_chunks(10);
+        let get_hot = |idx: usize| prof.iter().find(|e| e.chunk_idx == idx).unwrap().hot_count;
+        assert_eq!(get_hot(i_big), 304, "4 interp + 300 baseline ticks = 304");
+        assert_eq!(get_hot(i_tiny), 26, "2 interp + 24 baseline ticks before promotion = 26");
+        assert_eq!(get_hot(i_cold), 3, "interpreter-only chunk must not be inflated");
+    }
+
+    #[test]
+    fn jit_regexp_test_fast_parity_and_fallbacks() {
+        let mut vm = Vm::new();
+        let re_simple = vm.eval("/hello\\s+world/i").unwrap();
+        let re_global = vm.eval("/ab/g").unwrap();
+        let re_sticky = vm.eval("/\\d+/y").unwrap();
+        let re_utf8 = vm.eval("/caf[eé]/u").unwrap();
+        let re_frozen = vm.eval("const r = /a/g; Object.freeze(r); r").unwrap();
+        let re_custom = vm.eval("const r2 = /a/; r2.exec = () => null; r2").unwrap();
+
+        let s_match = Value::from_str_id(vm.heap.alloc_str("Say HELLO   world!"));
+        let s_miss = Value::from_str_id(vm.heap.alloc_str("goodbye"));
+        let s_ab = Value::from_str_id(vm.heap.alloc_str("ab_ab"));
+        let s_num = Value::from_str_id(vm.heap.alloc_str("123x456"));
+        let s_utf8 = Value::from_str_id(vm.heap.alloc_str("un café"));
+
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_simple.bits(), s_match.bits()),
+            Value::TRUE.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_simple.bits(), s_miss.bits()),
+            Value::FALSE.bits()
+        );
+
+        // Global lastIndex advances and resets to 0 on miss
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_global.bits(), s_ab.bits()),
+            Value::TRUE.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_global.bits(), s_ab.bits()),
+            Value::TRUE.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_global.bits(), s_ab.bits()),
+            Value::FALSE.bits()
+        );
+        let g_oid = re_global.as_obj_id().unwrap();
+        assert_eq!(vm.heap.regexps[vm.heap.objects[g_oid as usize].extra as usize].last_index, 0);
+
+        // Sticky regex
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_sticky.bits(), s_num.bits()),
+            Value::TRUE.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_sticky.bits(), s_num.bits()),
+            Value::FALSE.bits()
+        );
+
+        // UTF-8 string support
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_utf8.bits(), s_utf8.bits()),
+            Value::TRUE.bits()
+        );
+
+        // Slow-path fallbacks return Value::EMPTY.bits()
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, Value::from_int(1).bits(), s_match.bits()),
+            Value::EMPTY.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_simple.bits(), Value::from_int(1).bits()),
+            Value::EMPTY.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_frozen.bits(), s_match.bits()),
+            Value::EMPTY.bits()
+        );
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_custom.bits(), s_match.bits()),
+            Value::EMPTY.bits()
+        );
+
+        // Prototype mutation invalidates the fast path immediately
+        vm.eval("RegExp.prototype.exec = () => null;").unwrap();
+        assert_eq!(
+            crate::jit_fastpaths::jit_regexp_test_fast(&mut vm, re_simple.bits(), s_match.bits()),
+            Value::EMPTY.bits()
+        );
     }
 }

@@ -365,6 +365,14 @@ struct ClassPrivTable {
 }
 
 pub fn compile(program: &Program, interner: &mut Interner) -> Result<CompiledProgram, CompileError> {
+    compile_with_hints(program, interner, None)
+}
+
+pub fn compile_with_hints(
+    program: &Program,
+    interner: &mut Interner,
+    hints: Option<&ProgramTypeHints>,
+) -> Result<CompiledProgram, CompileError> {
     let mut main_fc = FnCompiler::new(None, true);
     main_fc.chunk.is_strict = program.is_strict;
     let mut compiler = Compiler {
@@ -372,6 +380,7 @@ pub fn compile(program: &Program, interner: &mut Interner) -> Result<CompiledPro
         stack: vec![main_fc],
         interner,
         class_priv_stack: Vec::new(),
+        type_hints: hints.filter(|h| !h.is_empty()),
     };
     compiler.compile_script(&program.body)?;
     let main_fn = compiler.stack.pop().unwrap();
@@ -394,6 +403,7 @@ struct Compiler<'a> {
     stack: Vec<FnCompiler>,
     interner: &'a mut Interner,
     class_priv_stack: Vec<ClassPrivTable>,
+    type_hints: Option<&'a ProgramTypeHints>,
 }
 
 impl<'a> Compiler<'a> {
@@ -1380,7 +1390,7 @@ impl<'a> Compiler<'a> {
             self.cur_mut().emit(Instr::new(Op::ReturnUndefined, 0, 0, 0));
         }
 
-        let finished = self.stack.pop().unwrap();
+        let mut finished = self.stack.pop().unwrap();
         if finished.prop_ic_overflow {
             return Err(CompileError::new(
                 "Function exceeded 65,535 property inline caches",
@@ -1388,6 +1398,13 @@ impl<'a> Compiler<'a> {
             )
             .with_code(codes::E5002_BYTECODE_LIMIT)
             .with_hint("Split this function into smaller helper functions."));
+        }
+        if let Some(hints) = self.type_hints {
+            if finished.chunk.span.is_valid() {
+                if let Some(h) = hints.find_at_offset(finished.chunk.span.start) {
+                    finished.chunk.type_hints = Some(Box::new(h.clone()));
+                }
+            }
         }
         self.chunks[chunk_idx as usize] = finished.chunk;
         Ok(chunk_idx)
@@ -6203,5 +6220,122 @@ fn stmt_declares_var_or_fn(s: &Stmt, target: Atom) -> bool {
                 || finally.as_deref().is_some_and(|f| stmts_declare_var_or_fn(f, target))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_with_hints_attaches_to_function_method_ctor_and_arrow() {
+        let src = concat!(
+            "function add(a, b) { return a + b; }\n",
+            "function untyped(x) { return x; }\n",
+            "class Box {\n",
+            "  constructor(v) { this.v = v; }\n",
+            "  scale(k) { return this.v * k; }\n",
+            "}\n",
+            "const inc = (n) => n + 1;\n",
+        );
+        let add_off = src.find("function add").unwrap() as u32;
+        let ctor_off = src.find("constructor(v)").unwrap() as u32;
+        let scale_off = src.find("scale(k)").unwrap() as u32;
+        let arrow_off = src.find("(n) =>").unwrap() as u32;
+
+        let mut interner = Interner::new();
+        let ast = kodra_parser::parse(src, &mut interner).unwrap();
+
+        let plain = compile(&ast, &mut interner).unwrap();
+        assert!(
+            plain.chunks.iter().all(|c| c.type_hints.is_none()),
+            "compile() without hints must leave all Chunk::type_hints as None"
+        );
+
+        let v_atom = interner.intern("v");
+        let mut hints = ProgramTypeHints {
+            functions: vec![
+                (
+                    add_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number, TsTypeHint::Number],
+                        return_type: TsTypeHint::Number,
+                        this_fields: Vec::new(),
+                    },
+                ),
+                (
+                    ctor_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number],
+                        return_type: TsTypeHint::Unknown,
+                        this_fields: vec![TsFieldHint {
+                            name: v_atom,
+                            ty: TsTypeHint::Number,
+                        }],
+                    },
+                ),
+                (
+                    scale_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Number],
+                        return_type: TsTypeHint::Number,
+                        this_fields: vec![TsFieldHint {
+                            name: v_atom,
+                            ty: TsTypeHint::Number,
+                        }],
+                    },
+                ),
+                (
+                    arrow_off,
+                    ChunkTypeHints {
+                        param_types: vec![TsTypeHint::Int32],
+                        return_type: TsTypeHint::Int32,
+                        this_fields: Vec::new(),
+                    },
+                ),
+            ],
+        };
+        hints.functions.sort_by_key(|&(o, _)| o);
+
+        let compiled = compile_with_hints(&ast, &mut interner, Some(&hints)).unwrap();
+        assert!(compiled.chunks[0].type_hints.is_none());
+
+        let find_chunk = |name: &str| {
+            compiled
+                .chunks
+                .iter()
+                .find(|c| c.name.is_some_and(|a| interner.resolve(a) == name))
+                .unwrap_or_else(|| panic!("missing chunk '{name}'"))
+        };
+
+        let add_ch = find_chunk("add");
+        assert_eq!(add_ch.span.start, add_off);
+        let add_h = add_ch.type_hints.as_deref().expect("add should have type_hints");
+        assert_eq!(add_h.param_types, vec![TsTypeHint::Number, TsTypeHint::Number]);
+        assert_eq!(add_h.return_type, TsTypeHint::Number);
+
+        let untyped_ch = find_chunk("untyped");
+        assert!(untyped_ch.type_hints.is_none(), "untyped function must stay None");
+
+        let ctor_ch = find_chunk("Box");
+        assert_eq!(ctor_ch.span.start, ctor_off);
+        let ctor_h = ctor_ch.type_hints.as_deref().expect("constructor should have type_hints");
+        assert_eq!(ctor_h.param_types, vec![TsTypeHint::Number]);
+        assert_eq!(ctor_h.this_fields.len(), 1);
+
+        let scale_ch = find_chunk("scale");
+        assert_eq!(scale_ch.span.start, scale_off);
+        let scale_h = scale_ch.type_hints.as_deref().expect("method should have type_hints");
+        assert_eq!(scale_h.return_type, TsTypeHint::Number);
+
+        let arrow_ch = compiled
+            .chunks
+            .iter()
+            .find(|c| c.is_arrow)
+            .expect("missing arrow chunk");
+        assert_eq!(arrow_ch.span.start, arrow_off);
+        let arrow_h = arrow_ch.type_hints.as_deref().expect("arrow should have type_hints");
+        assert_eq!(arrow_h.param_types, vec![TsTypeHint::Int32]);
+        assert_eq!(arrow_h.return_type, TsTypeHint::Int32);
     }
 }
