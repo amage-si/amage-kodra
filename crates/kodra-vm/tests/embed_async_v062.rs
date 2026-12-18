@@ -188,3 +188,49 @@ fn suspended_async_unhandled_rejection_and_module_namespace_and_proto_epoch() {
     vm.eval("Object.prototype.__dirty = 1;").unwrap();
     assert_ne!(vm.proto_epoch(), epoch_before);
 }
+
+#[test]
+fn suspended_for_await_of_custom_async_iterator_like_convex_query_collect() {
+    let mut vm = setup_host_vm();
+    let res_val = vm
+        .eval(
+            r#"
+            const stream = {
+                i: 0,
+                [Symbol.asyncIterator]() { return this; },
+                async next() {
+                    const idx = this.i++;
+                    const raw = await __hostAsync("row:" + idx);
+                    if (raw === "DONE") return { value: undefined, done: true };
+                    return { value: raw, done: false };
+                },
+                return() {
+                    return Promise.resolve({ value: undefined, done: true });
+                }
+            };
+            async function collect() {
+                const out = [];
+                for await (const item of stream) {
+                    out.push(item);
+                }
+                return out.join(",");
+            }
+            collect();
+            "#,
+        )
+        .expect("eval should succeed");
+    let main_oid = res_val.as_obj_id().unwrap();
+    vm.push_host_root(res_val);
+
+    for (expected_key, reply) in [("row:0", "A"), ("row:1", "B"), ("row:2", "C"), ("row:3", "DONE")] {
+        let (k, p) = vm.host_data_mut::<MockHost>().unwrap().pending.pop_front().unwrap();
+        assert_eq!(k, expected_key);
+        let v = vm.alloc_string_val(reply);
+        vm.settle_promise_obj(p, PromiseState::Fulfilled, v);
+        vm.drain_microtasks();
+    }
+
+    let (state, out) = vm.promise_state(main_oid).unwrap();
+    assert_eq!(state, PromiseState::Fulfilled);
+    assert_eq!(vm.val_to_rust_string(out), "A,B,C");
+}

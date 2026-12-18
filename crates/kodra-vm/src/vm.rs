@@ -314,6 +314,16 @@ enum AwaitStep {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum AsyncIterRes {
+    Done,
+    Value(Value),
+    SuspendValue(u32),
+}
+
+const ASYNC_SUSPEND_AWAIT: u16 = u16::MAX;
+const ASYNC_SUSPEND_ITER_CLOSE: u16 = u16::MAX - 1;
+
+#[derive(Debug, Clone, Copy)]
 enum GenResume {
     Next(Value),
     Return(Value),
@@ -8259,13 +8269,78 @@ impl Vm {
                         }
                     }
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
-                    let (val, done) = if ins.flags != 0 {
-                        try_or_throw!(self.async_iter_next(iter_val))
+                    if ins.flags != 0 {
+                        let can_suspend = !self.fail_on_pending_await
+                            && self.program.chunks[chunk_idx].is_async
+                            && !self.program.chunks[chunk_idx].is_generator
+                            && self.with_stack.is_empty();
+                        if can_suspend {
+                            let next_fn =
+                                try_or_throw!(self.get_prop_atom_val(iter_val, atoms::NEXT));
+                            let raw_res = try_or_throw!(self.call_value(next_fn, iter_val, &[]));
+                            match try_or_throw!(self.resolve_awaitable_for_async(raw_res)) {
+                                AwaitStep::Ready(res_obj) => {
+                                    match try_or_throw!(self.unpack_async_iter_result(res_obj)) {
+                                        AsyncIterRes::Done => {
+                                            self.regs[base + ins.dst as usize] = Value::UNDEFINED;
+                                            self.regs[base + ins.b as usize] = Value::TRUE;
+                                        }
+                                        AsyncIterRes::Value(v) => {
+                                            self.regs[base + ins.dst as usize] = v;
+                                            self.regs[base + ins.b as usize] = Value::FALSE;
+                                        }
+                                        AsyncIterRes::SuspendValue(v_prom_oid) => {
+                                            self.regs[base + ins.b as usize] = Value::FALSE;
+                                            let g_oid = self.suspend_async_frame(
+                                                gen_oid,
+                                                closure_obj,
+                                                chunk_idx,
+                                                base,
+                                                frame_regs,
+                                                this_val,
+                                                args,
+                                                pc,
+                                                ins.dst,
+                                                cached_arguments,
+                                                ASYNC_SUSPEND_AWAIT,
+                                            );
+                                            return Ok(ExecOutcome::SuspendedAwait {
+                                                gen_oid: g_oid,
+                                                awaited_oid: v_prom_oid,
+                                            });
+                                        }
+                                    }
+                                }
+                                AwaitStep::Suspend(res_prom_oid) => {
+                                    let g_oid = self.suspend_async_frame(
+                                        gen_oid,
+                                        closure_obj,
+                                        chunk_idx,
+                                        base,
+                                        frame_regs,
+                                        this_val,
+                                        args,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                        ins.b,
+                                    );
+                                    return Ok(ExecOutcome::SuspendedAwait {
+                                        gen_oid: g_oid,
+                                        awaited_oid: res_prom_oid,
+                                    });
+                                }
+                            }
+                        } else {
+                            let (val, done) = try_or_throw!(self.async_iter_next(iter_val));
+                            self.regs[base + ins.dst as usize] = val;
+                            self.regs[base + ins.b as usize] = Value::from_bool(done);
+                        }
                     } else {
-                        try_or_throw!(self.iter_next(iter_val))
-                    };
-                    self.regs[base + ins.dst as usize] = val;
-                    self.regs[base + ins.b as usize] = Value::from_bool(done);
+                        let (val, done) = try_or_throw!(self.iter_next(iter_val));
+                        self.regs[base + ins.dst as usize] = val;
+                        self.regs[base + ins.b as usize] = Value::from_bool(done);
+                    }
                 }
                 Op::IterClose => {
                     let iter_val = self.regs[base + ins.a as usize];
@@ -8276,7 +8351,36 @@ impl Vm {
                         let is_abrupt = (ins.flags & 1) != 0;
                         let is_async = (ins.flags & 2) != 0;
                         if is_async {
-                            try_or_throw!(self.async_iterator_close(iter_val, is_abrupt));
+                            let can_suspend = !is_abrupt
+                                && !self.fail_on_pending_await
+                                && self.program.chunks[chunk_idx].is_async
+                                && !self.program.chunks[chunk_idx].is_generator
+                                && self.with_stack.is_empty();
+                            if can_suspend {
+                                if let Some(close_prom_oid) =
+                                    try_or_throw!(self.async_iterator_close_suspendable(iter_val))
+                                {
+                                    let g_oid = self.suspend_async_frame(
+                                        gen_oid,
+                                        closure_obj,
+                                        chunk_idx,
+                                        base,
+                                        frame_regs,
+                                        this_val,
+                                        args,
+                                        pc,
+                                        0,
+                                        cached_arguments,
+                                        ASYNC_SUSPEND_ITER_CLOSE,
+                                    );
+                                    return Ok(ExecOutcome::SuspendedAwait {
+                                        gen_oid: g_oid,
+                                        awaited_oid: close_prom_oid,
+                                    });
+                                }
+                            } else {
+                                try_or_throw!(self.async_iterator_close(iter_val, is_abrupt));
+                            }
                         } else {
                             try_or_throw!(self.iterator_close(iter_val, is_abrupt));
                         }
@@ -10060,6 +10164,7 @@ impl Vm {
             is_simple,
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
+            async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
         };
         Ok(self.heap.alloc_generator(gen_proto, gen_data))
     }
@@ -10128,6 +10233,7 @@ impl Vm {
         g.yield_star_sync_wrap = yield_star_sync_wrap;
         g.pending_finally_err = p_err;
         g.pending_finally_ret = p_ret;
+        g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
         g.state = GeneratorState::SuspendedYield;
         g.is_simple = !g.is_async
             && g.saved_handlers.is_empty()
@@ -12341,9 +12447,12 @@ impl Vm {
             yield_star_sync_wrap,
             gen_p_err,
             gen_p_ret,
+            async_iter_done_reg,
         ) = {
             let g = &mut self.heap.generators[gid];
             g.state = GeneratorState::Executing;
+            let done_reg = g.async_iter_done_reg;
+            g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
             (
                 g.closure_obj,
                 g.chunk_idx as usize,
@@ -12361,6 +12470,7 @@ impl Vm {
                 g.yield_star_sync_wrap,
                 g.pending_finally_err.take(),
                 g.pending_finally_ret.take(),
+                done_reg,
             )
         };
 
@@ -12506,7 +12616,58 @@ impl Vm {
             }
             match resume {
                 GenResume::Next(v) => {
-                    self.regs[base + yield_dst as usize] = v;
+                    if async_iter_done_reg == ASYNC_SUSPEND_ITER_CLOSE {
+                        // Async `IterClose` resolved; check object requirement per ECMA-262 if non-abrupt
+                        if !v.is_obj() {
+                            let err = self.throw_type_error("Iterator result is not an object");
+                            if let Some(next_pc) = self.unwind_local(err) {
+                                start_pc = next_pc;
+                            } else {
+                                early_outcome = Some(Err(err));
+                            }
+                        }
+                    } else if async_iter_done_reg != ASYNC_SUSPEND_AWAIT {
+                        // Async `IterNext` resolved with `{ value, done }`
+                        match self.unpack_async_iter_result(v) {
+                            Ok(AsyncIterRes::Done) => {
+                                self.regs[base + yield_dst as usize] = Value::UNDEFINED;
+                                self.regs[base + async_iter_done_reg as usize] = Value::TRUE;
+                            }
+                            Ok(AsyncIterRes::Value(item_val)) => {
+                                self.regs[base + yield_dst as usize] = item_val;
+                                self.regs[base + async_iter_done_reg as usize] = Value::FALSE;
+                            }
+                            Ok(AsyncIterRes::SuspendValue(v_prom_oid)) => {
+                                self.regs[base + async_iter_done_reg as usize] = Value::FALSE;
+                                self.save_generator_suspension(
+                                    gen_oid,
+                                    base,
+                                    frame_regs,
+                                    start_pc,
+                                    yield_dst,
+                                    args_obj,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                );
+                                early_outcome = Some(Ok(ExecOutcome::SuspendedAwait {
+                                    gen_oid,
+                                    awaited_oid: v_prom_oid,
+                                }));
+                            }
+                            Err(err_val) => {
+                                self.pending_finally_err = None;
+                                if let Some(next_pc) = self.unwind_local(err_val) {
+                                    start_pc = next_pc;
+                                } else {
+                                    early_outcome = Some(Err(err_val));
+                                }
+                            }
+                        }
+                    } else {
+                        self.regs[base + yield_dst as usize] = v;
+                    }
                 }
                 GenResume::Throw(err_val) => {
                     self.pending_finally_err = None;
@@ -13907,9 +14068,105 @@ impl Vm {
             is_simple: false,
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
+            async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
         };
         let proto = self.heap.async_generator_proto;
         self.heap.alloc_generator(proto, gen_data)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn suspend_async_frame(
+        &mut self,
+        existing_gen_oid: Option<u32>,
+        closure_obj: u32,
+        chunk_idx: usize,
+        base: usize,
+        frame_regs: usize,
+        this_val: Value,
+        args: &[Value],
+        next_pc: usize,
+        yield_dst: u16,
+        cached_arguments: Option<u32>,
+        async_iter_done_reg: u16,
+    ) -> u32 {
+        let g_oid = if let Some(existing) = existing_gen_oid {
+            self.save_generator_suspension(
+                existing,
+                base,
+                frame_regs,
+                next_pc,
+                yield_dst,
+                cached_arguments,
+                None,
+                None,
+                false,
+                false,
+            );
+            existing
+        } else {
+            self.create_async_suspension_gen(
+                closure_obj,
+                chunk_idx,
+                base,
+                frame_regs,
+                this_val,
+                args,
+                next_pc,
+                yield_dst,
+                cached_arguments,
+            )
+        };
+        let gid = self.heap.objects[g_oid as usize].extra as usize;
+        self.heap.generators[gid].async_iter_done_reg = async_iter_done_reg;
+        g_oid
+    }
+
+    fn unpack_async_iter_result(&mut self, res: Value) -> Result<AsyncIterRes, Value> {
+        if !res.is_obj() {
+            return Err(self.throw_type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots.len();
+        self.temp_roots.push(res);
+        let done_res = self.get_prop_atom_val(res, atoms::DONE);
+        let done_val = match done_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.temp_roots.truncate(root_mark);
+                return Err(e);
+            }
+        };
+        if self.is_truthy(done_val) {
+            self.temp_roots.truncate(root_mark);
+            return Ok(AsyncIterRes::Done);
+        }
+        let val_res = self.get_prop_atom_val(res, atoms::VALUE);
+        self.temp_roots.truncate(root_mark);
+        let raw_val = val_res?;
+        match self.resolve_awaitable_for_async(raw_val)? {
+            AwaitStep::Ready(v) => Ok(AsyncIterRes::Value(v)),
+            AwaitStep::Suspend(prom_oid) => Ok(AsyncIterRes::SuspendValue(prom_oid)),
+        }
+    }
+
+    fn async_iterator_close_suspendable(&mut self, iter_val: Value) -> Result<Option<u32>, Value> {
+        if !iter_val.is_obj() {
+            return Ok(None);
+        }
+        let ret_atom = self.interner.intern("return");
+        let Some(ret_fn) = self.get_method_val(iter_val, ret_atom)? else {
+            return Ok(None);
+        };
+        let raw_res = self.call_value(ret_fn, iter_val, &[])?;
+        match self.resolve_awaitable_for_async(raw_res)? {
+            AwaitStep::Ready(res) => {
+                if !res.is_obj() {
+                    return Err(self.throw_type_error("Iterator result is not an object"));
+                }
+                Ok(None)
+            }
+            AwaitStep::Suspend(prom_oid) => Ok(Some(prom_oid)),
+        }
     }
 
     fn finish_suspended_async(&mut self, gen_oid: u32, awaited_oid: u32) -> Value {

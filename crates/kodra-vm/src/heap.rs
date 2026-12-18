@@ -930,6 +930,9 @@ pub struct GeneratorData {
     /// Cached shape & `proto_epoch` verifying unmodified `%GeneratorPrototype%.next` in 3 compares.
     pub cached_clean_shape: ShapeId,
     pub cached_clean_epoch: u64,
+    /// When an `async function` suspends inside `for await` (`Op::IterNext` / `Op::IterClose`),
+    /// holds the `done` register index (`0xFFFF` = plain `Op::Await`, `0xFFFE` = `Op::IterClose` discard).
+    pub async_iter_done_reg: u16,
 }
 
 impl GeneratorData {
@@ -956,6 +959,7 @@ impl GeneratorData {
             is_simple: false,
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
+            async_iter_done_reg: u16::MAX,
         }
     }
 
@@ -963,6 +967,7 @@ impl GeneratorData {
         self.saved_regs.clear();
         self.saved_handlers.clear();
         self.saved_upvalues.clear();
+        self.async_iter_done_reg = u16::MAX;
         self.args_obj = None;
         self.saved_args.clear();
         self.yield_star_iter = None;
