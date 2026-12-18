@@ -12,6 +12,7 @@
 //! 4. Pure `.js`/`.mjs` files return `LoadedModule::js` directly (ZERO TS cost, ZERO copy!).
 
 use crate::diag_bridge::ts_offset_map;
+use crate::ts_hints::convert_ts_type_table_without_interner;
 use kodra_ast::Span;
 use kodra_diag::codes;
 use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
@@ -135,11 +136,13 @@ pub fn build_loaded_module(
             },
         ) {
             Ok(out) => {
-                if let Some(map) = ts_offset_map(&out.offset_segments) {
-                    Ok(LoadedModule::lowered(raw, out.code, map))
+                let hints = convert_ts_type_table_without_interner(&out.type_table, &out.code);
+                let loaded = if let Some(map) = ts_offset_map(&out.offset_segments) {
+                    LoadedModule::lowered(raw, out.code, map)
                 } else {
-                    Ok(LoadedModule::erased(raw, out.code))
-                }
+                    LoadedModule::erased(raw, out.code)
+                };
+                Ok(loaded.with_type_hints(hints))
             }
             Err(e) => Err(ModuleLoadError::typescript(
                 e.message,

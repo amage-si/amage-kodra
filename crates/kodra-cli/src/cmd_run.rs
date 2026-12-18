@@ -12,6 +12,7 @@ use crate::diag_bridge::{
     ts_offset_map,
 };
 use crate::loader::{build_loaded_module, is_module_path, source_looks_like_esm, CliModuleLoader};
+use crate::ts_hints::convert_ts_type_table_with_code;
 use kodra_ast::Interner;
 use kodra_diag::codes;
 use kodra_diag::json::{
@@ -81,7 +82,7 @@ fn apply_sandbox_cli_opts(vm: &mut Vm, opts: &SandboxCliOpts, json_mode: bool) {
     vm.configure_sandbox(cfg);
 }
 
-fn exit_code_for_runtime_error(err: &kodra_vm::RuntimeError) -> i32 {
+pub(crate) fn exit_code_for_runtime_error(err: &kodra_vm::RuntimeError) -> i32 {
     match err.termination {
         Some(TerminationReason::Timeout { .. }) => EXIT_TIMEOUT,
         _ => EXIT_CODE_ERROR,
@@ -129,14 +130,22 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, Some(&opts.file), opts.force_ts);
 
-    let (exec_src, offset_map, transformed) = if is_ts {
+    let (exec_src, offset_map, type_hints, transformed) = if is_ts {
         match strip_typescript_with_options(
             &raw_src,
             &StripOptions {
                 filename: Some(opts.file.clone()),
             },
         ) {
-            Ok(out) => (out.code, ts_offset_map(&out.offset_segments), true),
+            Ok(out) => {
+                let hints = convert_ts_type_table_with_code(
+                    &out.type_table,
+                    &out.code,
+                    Some(&mut vm.interner),
+                );
+                let hints = if hints.is_empty() { None } else { Some(hints) };
+                (out.code, ts_offset_map(&out.offset_segments), hints, true)
+            }
             Err(e) => {
                 let kind = source_kind_for_path(&opts.file, true, opts.force_module);
                 let sid = vm.sources.register(&opts.file, &raw_src, kind, None);
@@ -156,7 +165,7 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
             }
         }
     } else {
-        (raw_src.clone(), None, false)
+        (raw_src.clone(), None, None, false)
     };
 
     let is_mod = opts.force_module
@@ -167,7 +176,7 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
         let canonical = fs::canonicalize(&opts.file)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| opts.file.clone());
-        let loaded = if transformed {
+        let mut loaded = if transformed {
             match offset_map {
                 Some(map) => LoadedModule::lowered(raw_src, exec_src, map),
                 None => LoadedModule::erased(raw_src, exec_src),
@@ -175,6 +184,9 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
         } else {
             LoadedModule::js(raw_src)
         };
+        if let Some(hints) = type_hints {
+            loaded = loaded.with_type_hints(hints);
+        }
         kodra_vm::modules::eval_module_loaded(&mut vm, &canonical, loaded)
             .map(kodra_vm::Value::from_obj_id)
     } else {
@@ -184,6 +196,9 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
         } else {
             None
         };
+        if let Some(hints) = type_hints {
+            vm.set_pending_type_hints(Some(hints));
+        }
         vm.eval_with_source(EvalSource {
             filename: &opts.file,
             executable: &exec_src,
@@ -278,7 +293,7 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
     }
 }
 
-fn unhandled_rejected_promise_diag(vm: &Vm, val: kodra_vm::Value) -> Option<Diagnostic> {
+pub(crate) fn unhandled_rejected_promise_diag(vm: &Vm, val: kodra_vm::Value) -> Option<Diagnostic> {
     let oid = val.as_obj_id()?;
     let obj = vm.heap.objects.get(oid as usize)?;
     if obj.kind != kodra_vm::heap::ObjKind::Promise {
@@ -341,14 +356,22 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, opts.stdin_filename.as_deref(), is_ts);
 
-    let (exec_src, offset_map, transformed) = if is_ts {
+    let (exec_src, offset_map, type_hints, transformed) = if is_ts {
         match strip_typescript_with_options(
             &raw_src,
             &StripOptions {
                 filename: opts.stdin_filename.clone(),
             },
         ) {
-            Ok(out) => (out.code, ts_offset_map(&out.offset_segments), true),
+            Ok(out) => {
+                let hints = convert_ts_type_table_with_code(
+                    &out.type_table,
+                    &out.code,
+                    Some(&mut vm.interner),
+                );
+                let hints = if hints.is_empty() { None } else { Some(hints) };
+                (out.code, ts_offset_map(&out.offset_segments), hints, true)
+            }
             Err(e) => {
                 let kind = source_kind_for_path(&virtual_name, true, opts.force_module);
                 let sid = vm.sources.register(&virtual_name, &raw_src, kind, None);
@@ -368,7 +391,7 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
             }
         }
     } else {
-        (raw_src.clone(), None, false)
+        (raw_src.clone(), None, None, false)
     };
 
     let is_mod = opts.force_module
@@ -381,7 +404,7 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
             .stdin_filename
             .clone()
             .unwrap_or_else(|| cwd.join("<eval>.mjs").to_string_lossy().into_owned());
-        let loaded = if transformed {
+        let mut loaded = if transformed {
             match offset_map {
                 Some(map) => LoadedModule::lowered(raw_src, exec_src, map),
                 None => LoadedModule::erased(raw_src, exec_src),
@@ -389,6 +412,9 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
         } else {
             LoadedModule::js(raw_src)
         };
+        if let Some(hints) = type_hints {
+            loaded = loaded.with_type_hints(hints);
+        }
         kodra_vm::modules::eval_module_loaded(&mut vm, &id, loaded)
             .map(kodra_vm::Value::from_obj_id)
     } else {
@@ -398,6 +424,9 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
         } else {
             None
         };
+        if let Some(hints) = type_hints {
+            vm.set_pending_type_hints(Some(hints));
+        }
         vm.eval_with_source(EvalSource {
             filename: &virtual_name,
             executable: &exec_src,
