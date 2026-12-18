@@ -1255,46 +1255,49 @@ impl SimdLiteral {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "sse2")]
+    #[inline]
     unsafe fn find_pair_sse2(&self, haystack: &[u8]) -> Option<usize> {
         use std::arch::x86_64::*;
         let n = self.bytes.len();
         let hlen = haystack.len();
         let max_start = hlen - n;
         let ptr = haystack.as_ptr();
-        let v1 = _mm_set1_epi8(self.rare1 as i8);
-        let v2 = _mm_set1_epi8(self.rare2 as i8);
         let o1 = self.rare1_idx;
         let o2 = self.rare2_idx;
-        let mut pos = 0usize;
-        while pos + 16 <= max_start + 1 {
-            let c1 = unsafe { _mm_loadu_si128(ptr.add(pos + o1) as *const __m128i) };
-            let c2 = unsafe { _mm_loadu_si128(ptr.add(pos + o2) as *const __m128i) };
-            let eq = _mm_and_si128(_mm_cmpeq_epi8(c1, v1), _mm_cmpeq_epi8(c2, v2));
-            let mut mask = _mm_movemask_epi8(eq) as u32;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                let cand = pos + bit;
-                if n == 2 || self.matches_at(haystack, cand) {
-                    return Some(cand);
+        // SAFETY: SSE2 is guaranteed on every x86_64 CPU, and `find_first` ensures `hlen >= n + 15`.
+        unsafe {
+            let v1 = _mm_set1_epi8(self.rare1 as i8);
+            let v2 = _mm_set1_epi8(self.rare2 as i8);
+            let mut pos = 0usize;
+            while pos + 16 <= max_start + 1 {
+                let c1 = _mm_loadu_si128(ptr.add(pos + o1) as *const __m128i);
+                let c2 = _mm_loadu_si128(ptr.add(pos + o2) as *const __m128i);
+                let eq = _mm_and_si128(_mm_cmpeq_epi8(c1, v1), _mm_cmpeq_epi8(c2, v2));
+                let mut mask = _mm_movemask_epi8(eq) as u32;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    let cand = pos + bit;
+                    if n == 2 || self.matches_at(haystack, cand) {
+                        return Some(cand);
+                    }
+                    mask &= mask - 1;
                 }
-                mask &= mask - 1;
+                pos += 16;
             }
-            pos += 16;
-        }
-        if pos <= max_start {
-            let start = max_start + 1 - 16;
-            let c1 = unsafe { _mm_loadu_si128(ptr.add(start + o1) as *const __m128i) };
-            let c2 = unsafe { _mm_loadu_si128(ptr.add(start + o2) as *const __m128i) };
-            let eq = _mm_and_si128(_mm_cmpeq_epi8(c1, v1), _mm_cmpeq_epi8(c2, v2));
-            let mut mask = (_mm_movemask_epi8(eq) as u32) & (!0u32 << (pos - start));
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                let cand = start + bit;
-                if n == 2 || self.matches_at(haystack, cand) {
-                    return Some(cand);
+            if pos <= max_start {
+                let start = max_start + 1 - 16;
+                let c1 = _mm_loadu_si128(ptr.add(start + o1) as *const __m128i);
+                let c2 = _mm_loadu_si128(ptr.add(start + o2) as *const __m128i);
+                let eq = _mm_and_si128(_mm_cmpeq_epi8(c1, v1), _mm_cmpeq_epi8(c2, v2));
+                let mut mask = (_mm_movemask_epi8(eq) as u32) & (!0u32 << (pos - start));
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    let cand = start + bit;
+                    if n == 2 || self.matches_at(haystack, cand) {
+                        return Some(cand);
+                    }
+                    mask &= mask - 1;
                 }
-                mask &= mask - 1;
             }
         }
         None
@@ -5601,6 +5604,18 @@ impl ReSharpInner {
             };
         }
         let can_emit = self.can_emit_exec_captures();
+        if !can_emit {
+            let rem_total = bytes.len() - start_pos;
+            // For short capture-bearing deterministic inputs (e.g. `/\[prio:(\d+)\]/` on short
+            // strings) or hot-matching Mode-C regexes (e.g. `marked`'s `inline.text`), RE# would
+            // always fall back to `regexp.rs` anyway — avoid paying for a redundant SIMD prefilter
+            // pass before falling back!
+            if (!self.use_mode_c_on_exec && rem_total < 512)
+                || (self.mode_c_match_streak.get() >= 8 && rem_total < 4096)
+            {
+                return ReSharpExecOutcome::Fallback;
+            }
+        }
         let check_req = can_emit || self.use_mode_c_on_exec || !self.prefilter.anchored_start;
         let Some(first_cand) =
             self.prefilter
