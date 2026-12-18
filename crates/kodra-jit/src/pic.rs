@@ -406,8 +406,59 @@ pub fn resolve_ic_proto_methods_any(
     }
 }
 
-/// Validates that all prototype entries in `ic` (for non-call `GetProp`) have `FLAG_IS_PROTO`
-/// on their chain and no accessors. Returns `Some(uses_proto_guard)` if `ic` can be lowered inline.
+/// Verifies at compile time that instances of `shape_id` cleanly lack `atom` along their entire
+/// prototype chain (no own property, no own accessor, no prototype property or accessor, no Proxy/
+/// ModuleNamespace/TypedArray prototype, and every prototype carries `FLAG_IS_PROTO`).
+/// Excludes virtual properties (`length`, `name`, `size`, `lastIndex`), private fields, and
+/// ASCII-digit keys (array indices).
+pub fn is_shape_clean_missing(vm: &Vm, shape_id: u32, atom: Atom) -> bool {
+    if matches!(
+        atom,
+        kodra_ast::atoms::LENGTH
+            | kodra_ast::atoms::NAME
+            | kodra_ast::atoms::SIZE
+            | kodra_ast::atoms::LAST_INDEX
+    ) {
+        return false;
+    }
+    let resolved = vm.interner.resolve(atom);
+    if resolved.starts_with("__kodra_priv_")
+        || resolved.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let sh = vm.heap.shapes.get(shape_id);
+    if sh.has_own_accessor || sh.lookup(atom).is_some() {
+        return false;
+    }
+    let mut cur = sh.proto;
+    let mut depth = 0usize;
+    while cur != u32::MAX && depth < 64 {
+        let co = vm.heap.objects[cur as usize];
+        if !vm.heap.is_proto(cur)
+            || matches!(
+                co.kind,
+                ObjKind::Proxy | ObjKind::ModuleNamespace | ObjKind::TypedArray
+            )
+        {
+            return false;
+        }
+        if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(cur, atom)) {
+            return false;
+        }
+        let cur_sh = vm.heap.shapes.get(co.shape);
+        if cur_sh.lookup(atom).is_some() {
+            return false;
+        }
+        cur = cur_sh.proto;
+        depth += 1;
+    }
+    cur == u32::MAX
+}
+
+/// Validates that all prototype / negative entries in `ic` (for non-call `GetProp`) have
+/// `FLAG_IS_PROTO` on their chain and no accessors. Returns `Some(uses_proto_guard)` if `ic`
+/// can be lowered inline.
 pub fn validate_get_prop_ic_for_inline(vm: &Vm, ic: PropIc) -> Option<bool> {
     match ic.state {
         1 => {
@@ -419,6 +470,12 @@ pub fn validate_get_prop_ic_for_inline(vm: &Vm, ic: PropIc) -> Option<bool> {
         3 => {
             let (proto_obj, slot, _) = resolve_proto_prop_for_shape(vm, ic.shape_id, ic.atom)?;
             if proto_obj != ic.proto_obj || slot != ic.slot {
+                return None;
+            }
+            Some(true)
+        }
+        5 => {
+            if !is_shape_clean_missing(vm, ic.shape_id, ic.atom) {
                 return None;
             }
             Some(true)
@@ -436,6 +493,12 @@ pub fn validate_get_prop_ic_for_inline(vm: &Vm, ic: PropIc) -> Option<bool> {
                         if has_accessor_on_shape_chain(vm, e.shape_id, ic.atom) {
                             return None;
                         }
+                    }
+                    2 => {
+                        if !is_shape_clean_missing(vm, e.shape_id, ic.atom) {
+                            return None;
+                        }
+                        uses_proto = true;
                     }
                     3 => {
                         let (proto_obj, slot, _) =
@@ -994,14 +1057,40 @@ pub fn emit_load_ic_given_obj(
             let proto_addr = b.ins().iadd(objs_ptr, proto_off);
             emit_load_slot(b, ptr_ty, mem_trusted, proto_addr, ov_hdrs_ptr, ic.slot, fail_blk)
         }
+        5 => {
+            if !skip_shape_guard {
+                let ok_s = b.ins().icmp_imm_s(IntCC::Equal, obj_shape, ic.shape_id as i64);
+                let hit = b.create_block();
+                b.ins().brif(ok_s, hit, &[], fail_blk, &[]);
+                b.switch_to_block(hit);
+            }
+            b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64)
+        }
         4 => {
             let n = ic.pic_len as usize;
             let entries = &ic.entries[..n];
+            let all_missing = entries.iter().all(|e| e.kind == 2);
             let all_own = entries.iter().all(|e| e.kind == 1);
             let all_inline = entries.iter().all(|e| (e.slot as usize) < INLINE_SLOTS);
             let all_overflow = entries.iter().all(|e| (e.slot as usize) >= INLINE_SLOTS);
 
-            if all_own && all_inline {
+            if all_missing {
+                if !skip_shape_guard {
+                    let mut any = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, obj_shape, entries[0].shape_id as i64);
+                    for e in &entries[1..] {
+                        let m = b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, obj_shape, e.shape_id as i64);
+                        any = b.ins().bor(any, m);
+                    }
+                    let hit = b.create_block();
+                    b.ins().brif(any, hit, &[], fail_blk, &[]);
+                    b.switch_to_block(hit);
+                }
+                b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64)
+            } else if all_own && all_inline {
                 let same_slot = entries.iter().all(|e| e.slot == entries[0].slot);
                 if same_slot {
                     if !skip_shape_guard {
@@ -1120,21 +1209,25 @@ pub fn emit_load_ic_given_obj(
                     b.ins().brif(m, hit, &[], next, &[]);
 
                     b.switch_to_block(hit);
-                    let target_addr = if e.kind == 1 {
-                        obj_addr
+                    let v = if e.kind == 2 {
+                        b.ins().iconst(types::I64, Value::UNDEFINED.bits() as i64)
                     } else {
-                        let proto_off = b.ins().iconst(ptr_ty, (e.proto_obj as i64) << 6);
-                        b.ins().iadd(objs_ptr, proto_off)
+                        let target_addr = if e.kind == 1 {
+                            obj_addr
+                        } else {
+                            let proto_off = b.ins().iconst(ptr_ty, (e.proto_obj as i64) << 6);
+                            b.ins().iadd(objs_ptr, proto_off)
+                        };
+                        emit_load_slot(
+                            b,
+                            ptr_ty,
+                            mem_trusted,
+                            target_addr,
+                            ov_hdrs_ptr,
+                            e.slot,
+                            fail_blk,
+                        )
                     };
-                    let v = emit_load_slot(
-                        b,
-                        ptr_ty,
-                        mem_trusted,
-                        target_addr,
-                        ov_hdrs_ptr,
-                        e.slot,
-                        fail_blk,
-                    );
                     b.ins().jump(done, &[v.into()]);
 
                     if !is_last {
