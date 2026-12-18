@@ -602,3 +602,630 @@ fn baseline_shape_transition_updates_slot_len_for_gc() {
         vm.heap.total_gc_runs
     );
 }
+
+#[test]
+fn get_prop_own_meta_unblocked_set_prop_safe_and_accessors() {
+    let (out, compiled) = eval_baseline(
+        r#"
+        "use strict";
+        function readZod(o) { return o._zod; }
+        function readX(o) { return o.x; }
+        function readLazy(o) { return o.lazy; }
+        function tryWriteNonWritable(o) {
+            try { o._zod = 999; return "wrote"; }
+            catch (e) { return e instanceof TypeError ? "typerr" : "other"; }
+        }
+        function testMeta() {
+            const objs = [];
+            for (let i = 0; i < 6; i++) {
+                const o = { a: i };
+                Object.defineProperty(o, "_zod", {
+                    value: 40 + i,
+                    enumerable: false,
+                    writable: false,
+                    configurable: true,
+                });
+                objs.push(o);
+            }
+            let sum = 0;
+            for (let r = 0; r < 20; r++) {
+                for (let i = 0; i < objs.length; i++) sum += readZod(objs[i]);
+            }
+            const writeRes = tryWriteNonWritable(objs[0]);
+            const stillVal = objs[0]._zod;
+
+            // Sloppy write to non-writable property must silently not mutate!
+            const sloppyWrite = new Function("o", "o._zod = 12345; return o._zod;");
+            const afterSloppy = sloppyWrite(objs[1]);
+
+            // Hot-cached own property converted into a getter MUST invoke the getter!
+            const target = { x: 10 };
+            let beforeGetter = 0;
+            for (let i = 0; i < 10; i++) beforeGetter += readX(target);
+            let getterCalls = 0;
+            Object.defineProperty(target, "x", {
+                get() { getterCalls++; return 700 + getterCalls; },
+                configurable: true,
+            });
+            const g1 = readX(target);
+            const g2 = readX(target);
+
+            // Lazy getter overwritten by a data property (Zod-style pattern)
+            let lazyHits = 0;
+            const lazyObj = { tag: 1 };
+            Object.defineProperty(lazyObj, "lazy", {
+                get() {
+                    lazyHits++;
+                    Object.defineProperty(this, "lazy", {
+                        value: 888,
+                        enumerable: false,
+                        writable: false,
+                        configurable: false,
+                    });
+                    return 888;
+                },
+                configurable: true,
+            });
+            let lazySum = 0;
+            for (let i = 0; i < 10; i++) lazySum += readLazy(lazyObj);
+
+            // Non-Plain receivers (Array, Function, Map, Set, RegExp) + special length/name/size
+            const arr = [10, 20, 30];
+            Object.defineProperty(arr, "meta", { value: 5, enumerable: false });
+            function namedFn(a, b) { return a + b; }
+            namedFn.extra = 7;
+            const mp = new Map([["k", 1], ["k2", 2]]);
+            const st = new Set([1, 2, 3]);
+            const u8 = new Uint8Array(4);
+            function readSpecials(a, f, m, s, t) {
+                return a.length + a.meta + f.length + f.name.length + f.extra + m.size + s.size + t.length;
+            }
+            const sp1 = readSpecials(arr, namedFn, mp, st, u8);
+            arr.push(40);
+            mp.set("k3", 3);
+            const sp2 = readSpecials(arr, namedFn, mp, st, u8);
+
+            return [
+                sum, writeRes, stillVal, afterSloppy,
+                beforeGetter, g1, g2, getterCalls,
+                lazyHits, lazySum, sp1, sp2
+            ].join("|");
+        }
+        testMeta();
+    "#,
+    );
+    assert!(compiled >= 4);
+    assert_eq!(
+        out,
+        "5100|typerr|40|41|100|701|702|2|1|8880|33|35"
+    );
+}
+
+#[test]
+fn megamorphic_get_prop_stub_cache_own_proto_overflow_and_invalidation() {
+    let (mut vm, bc, _) = make_baseline_vm();
+    vm.eval(
+        r#"
+        class ProtoBase {
+            m0() { return 1; }
+            m1() { return 2; }
+            m2() { return 3; }
+            m3() { return 4; }
+            m4() { return 5; }
+            m5() { return 6; }
+            m6() { return 7; }
+            m7() { return 8; } // overflow slot on prototype!
+        }
+        function readVal(o) { return o.val; }
+        function readOv(o) { return o.p7; }
+        function callProtoOv(o) { return o.m7(); }
+
+        // 10 distinct shapes (> 4-way PIC!) to force global PropStubCache hits
+        const shapes = [
+            { val: 1 },
+            { a: 0, val: 2 },
+            { b: 0, val: 3 },
+            { c: 0, val: 4 },
+            { d: 0, val: 5 },
+            { e: 0, val: 6 },
+            { f: 0, val: 7 },
+            { g: 0, val: 8 },
+            { h: 0, val: 9 },
+            { i: 0, val: 10 },
+        ];
+        // 8 distinct overflow shapes (> 6 inline slots)
+        const ovShapes = [];
+        for (let k = 0; k < 8; k++) {
+            const o = {};
+            o["u" + k] = k;
+            o.p1 = 1; o.p2 = 2; o.p3 = 3; o.p4 = 4; o.p5 = 5; o.p6 = 6;
+            o.p7 = 100 + k;
+            ovShapes.push(o);
+        }
+        // 8 distinct prototype-inheriting shapes
+        const protoShapes = [];
+        for (let k = 0; k < 8; k++) {
+            const o = new ProtoBase();
+            o["tag" + k] = k;
+            protoShapes.push(o);
+        }
+
+        function runMega() {
+            let s1 = 0, s2 = 0, s3 = 0;
+            for (let r = 0; r < 6; r++) {
+                for (let k = 0; k < shapes.length; k++) s1 += readVal(shapes[k]);
+                for (let k = 0; k < ovShapes.length; k++) s2 += readOv(ovShapes[k]);
+                for (let k = 0; k < protoShapes.length; k++) s3 += callProtoOv(protoShapes[k]);
+            }
+            return s1 + "|" + s2 + "|" + s3;
+        }
+        globalThis.__before = runMega();
+        // Mutate prototype overflow method — prop_stub_epoch must invalidate PropStubCache!
+        ProtoBase.prototype.m7 = function() { return 50; };
+        globalThis.__afterMut = runMega();
+    "#,
+    )
+    .unwrap();
+    // Force GC (clears prop_stub_cache completely) and re-run to confirm clean re-fill
+    vm.collect_garbage();
+    let res = vm
+        .eval(r#"__before + "||" + __afterMut + "||" + runMega()"#)
+        .unwrap();
+    assert!(bc.load(Ordering::Relaxed) >= 4);
+    assert_eq!(vm.jit_depth, 0);
+    assert_eq!(
+        vm.val_to_rust_string(res),
+        "330|4968|384||330|4968|2400||330|4968|2400"
+    );
+}
+
+#[test]
+fn inline_typeof_all_js_types_and_proxies() {
+    let (out, compiled) = eval_baseline(
+        r#"
+        function typeOfVal(v) { return typeof v; }
+        function testTypeof() {
+            const bound = (function(x) { return x; }).bind(null);
+            const objProxy = new Proxy({}, {});
+            const fnProxy = new Proxy(function() {}, {});
+            const nestedFnProxy = new Proxy(fnProxy, {});
+            class MyCls {}
+            const vals = [
+                undefined,
+                null,
+                false,
+                true,
+                0,
+                -42,
+                3.14,
+                NaN,
+                Infinity,
+                -0,
+                "",
+                "hello",
+                "x".repeat(40),
+                Symbol("s"),
+                0n,
+                99999999999999999999n,
+                {},
+                [],
+                new Map(),
+                new Set(),
+                /abc/,
+                new Date(),
+                new Uint8Array(2),
+                function() {},
+                Math.abs,
+                bound,
+                MyCls,
+                objProxy,
+                fnProxy,
+                nestedFnProxy,
+            ];
+            return vals.map(v => typeOfVal(v)).join(",");
+        }
+        testTypeof();
+        testTypeof();
+    "#,
+    );
+    assert!(compiled >= 2);
+    assert_eq!(
+        out,
+        [
+            "undefined", "object", "boolean", "boolean",
+            "number", "number", "number", "number", "number", "number",
+            "string", "string", "string",
+            "symbol", "bigint", "bigint",
+            "object", "object", "object", "object", "object", "object", "object",
+            "function", "function", "function", "function",
+            "object", "function", "function",
+        ]
+        .join(",")
+    );
+}
+
+#[test]
+fn inline_get_length_arrays_sparse_and_ascii_utf16_strings() {
+    let (out, compiled) = eval_baseline(
+        r#"
+        function lenOf(x) { return x.length; }
+        function testLengths() {
+            const emptyArr = [];
+            const denseArr = [1, 2, 3, 4];
+            const emptyStr = "";
+            const shortAscii = "hello";
+            const len23Ascii = "abcdefghijklmnopqrstuvw";
+            const len24Ascii = "2026-01-15T10:30:00.000Z";
+            // 24 UTF-8 bytes ending in ASCII 'a' (11 * 2B 'é' + 2B 'aa' = 24B, 13 UTF-16 code units!)
+            const len24NonAscii = "éééééééééééaa";
+            const emoji = "😀";
+            const cjk = "日本語テスト";
+            const heapAscii = "a".repeat(64);
+            const heapNonAscii = "é".repeat(40);
+            const heapEmoji = "😀".repeat(30);
+
+            // Warm heapAscii twice so 1st call populates ascii_flag=1 and 2nd hits inline fast path!
+            const h1 = lenOf(heapAscii);
+            const h2 = lenOf(heapAscii);
+
+            // Stress Vec<JsStr> reallocation via + and template literals followed immediately by .length
+            let dynSum = 0;
+            for (let i = 0; i < 4000; i++) {
+                const s1 = "pfx_" + i;
+                const s2 = `tpl_${i}_${s1}`;
+                dynSum += lenOf(s1) + lenOf(s2);
+            }
+
+            // Before sparse arrays exist (vm.has_sparse_arrays == 0)
+            const beforeSparse = [
+                lenOf(emptyArr),
+                lenOf(denseArr),
+                lenOf(emptyStr),
+                lenOf(shortAscii),
+                lenOf(len23Ascii),
+                lenOf(len24Ascii),
+                lenOf(len24NonAscii),
+                lenOf(emoji),
+                lenOf(cjk),
+                h1,
+                h2,
+                lenOf(heapNonAscii),
+                lenOf(heapEmoji),
+            ].join(",");
+
+            // Create sparse arrays (empty dense + non-empty dense!) -> flips vm.has_sparse_arrays = 1
+            const spEmpty = [];
+            spEmpty[5000000] = 1;
+            const spMixed = [1, 2];
+            spMixed[5000000] = 3;
+            const afterSparse = [
+                lenOf(spEmpty),
+                lenOf(spMixed),
+                lenOf(emptyArr),
+                lenOf(denseArr),
+                lenOf(new Uint8Array(9)),
+                lenOf({ length: 77 }),
+            ].join(",");
+
+            return beforeSparse + "|" + afterSparse + "|" + (dynSum > 0);
+        }
+        testLengths();
+    "#,
+    );
+    assert!(compiled >= 2);
+    assert_eq!(
+        out,
+        "0,4,0,5,23,24,13,2,6,64,64,40,60|5000001,5000001,0,4,9,77|true"
+    );
+}
+
+#[test]
+fn safe_sloppy_call_new_function_hot_loop() {
+    let (mut vm, bc, _) = make_baseline_vm();
+    let res = vm
+        .eval(
+            r#"
+            const validator = new Function("x", "return x.a + 1;");
+            function runHot(fn) {
+                const obj = { a: 41 };
+                let total = 0;
+                for (let i = 0; i < 500; i++) {
+                    total += fn(obj);
+                }
+                return total;
+            }
+            // Warm validator first so it's JIT-compiled, then call via hot loop
+            validator({ a: 1 });
+            runHot(validator);
+        "#,
+        )
+        .unwrap();
+    assert_eq!(res.as_int(), Some(500 * 42));
+    assert_eq!(vm.jit_depth, 0);
+    assert!(bc.load(Ordering::Relaxed) >= 2);
+    assert!(
+        vm.jit_entry_flags
+            .iter()
+            .any(|&f| (f & kodra_vm::JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) != 0),
+        "expected new Function chunk to carry JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL"
+    );
+}
+
+#[test]
+fn inline_instanceof_ic_primitives_shapes_custom_proto_mut_and_gc() {
+    let (mut vm, bc, _) = make_baseline_vm();
+    vm.eval(
+        r#"
+        class Base {}
+        class Sub extends Base {}
+        class Other {}
+        class Even {
+            static [Symbol.hasInstance](x) {
+                return typeof x === "number" && x % 2 === 0;
+            }
+        }
+        function isBase(v) { return v instanceof Base; }
+        function isEven(v) { return v instanceof Even; }
+        function isDynamic(v, C) { return v instanceof C; }
+
+        const b = new Base();
+        const s = new Sub();
+        const o = new Other();
+
+        // Warm IC + test primitives, matching/non-matching/subclass shapes
+        const prims = [null, undefined, 42, "hi", true, 1n, Symbol()].every(p => !isBase(p));
+        let hits = 0;
+        for (let i = 0; i < 10; i++) {
+            if (isBase(b)) hits++;
+            if (isBase(s)) hits++;
+            if (!isBase(o)) hits++;
+            if (!isBase(123)) hits++;
+        }
+
+        // Custom [Symbol.hasInstance]
+        const customOk = isEven(4) && !isEven(3) && isEven(100);
+
+        // Proxy LHS must invoke getPrototypeOf trap!
+        let trapCalls = 0;
+        const pLhs = new Proxy({}, {
+            getPrototypeOf() { trapCalls++; return Base.prototype; }
+        });
+        const proxyOk = isBase(pLhs) && trapCalls === 1;
+
+        // Mutating writable function constructor `.prototype` must invalidate InstanceofIcCell!
+        function MutCtor() {}
+        function isMut(v) { return v instanceof MutCtor; }
+        const mc = new MutCtor();
+        const beforeMut = isMut(mc) && isMut(mc);
+        MutCtor.prototype = {};
+        const afterMut = isMut(mc);
+
+        // Non-callable RHS throws TypeError
+        let badRhsErr = false;
+        try { isDynamic(b, 123); } catch (e) { badRhsErr = e instanceof TypeError; }
+
+        globalThis.__ioRes = [prims, hits, customOk, proxyOk, beforeMut, afterMut, badRhsErr].join("|");
+        globalThis.__b = b;
+        globalThis.__isBase = isBase;
+    "#,
+    )
+    .unwrap();
+    vm.collect_garbage();
+    let res = vm
+        .eval(r#"__ioRes + "|" + __isBase(__b) + "|" + __isBase({})"#)
+        .unwrap();
+    assert!(bc.load(Ordering::Relaxed) >= 3);
+    assert_eq!(vm.jit_depth, 0);
+    assert_eq!(
+        vm.val_to_rust_string(res),
+        "true|40|true|true|true|false|true|true|false"
+    );
+}
+
+#[test]
+fn inline_construct_ic_slab_alloc_return_rules_derived_new_target_and_gc() {
+    let (mut vm, bc, _) = make_baseline_vm();
+    vm.eval(
+        r#"
+        class Point {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+            sum() { return this.x + this.y; }
+        }
+        function RetPrim(a) {
+            this.a = a;
+            return 123;
+        }
+        function RetObj(a) {
+            this.a = a;
+            return { overridden: a * 10 };
+        }
+        function ThrowCtor(x) {
+            if (x < 0) throw new Error("bad:" + x);
+            this.x = x;
+        }
+        class BaseD {
+            constructor(v) { this.v = v; }
+        }
+        class DerivedD extends BaseD {
+            constructor(v) { super(v + 1); this.d = v * 2; }
+        }
+        function WithNewTarget(x) {
+            // Invoke fast-path Point inside a new.target-observing ctor to verify SAVE_NT_OFF!
+            const p = new Point(x, 1);
+            this.ntOk = (new.target === WithNewTarget);
+            this.pSum = p.sum();
+        }
+
+        function makeManyPoints(n) {
+            let acc = 0;
+            const kept = [];
+            for (let i = 0; i < n; i++) {
+                const p = new Point(i, i + 1);
+                acc += p.sum();
+                if (i < 5 || i === n - 1) kept.push(p);
+            }
+            return { acc, kept };
+        }
+
+        // Cross > 256 slab refills (320 > 256) so both inline bump-alloc & cold slab refill run!
+        const res = makeManyPoints(320);
+        const expectedAcc = (320 * 319) + 320; // sum_{i=0..319} (2i + 1) = 320^2 = 102400
+
+        // Return primitive vs return object
+        let primOk = true, objOk = true;
+        for (let i = 0; i < 6; i++) {
+            const rp = new RetPrim(i);
+            if (!(rp instanceof RetPrim) || rp.a !== i) primOk = false;
+            const ro = new RetObj(i);
+            if ((ro instanceof RetObj) || ro.overridden !== i * 10) objOk = false;
+        }
+
+        // Constructor throwing must restore jit_depth & current_new_target cleanly
+        let caughtMsg = "";
+        for (let i = 0; i < 4; i++) new ThrowCtor(i);
+        try { new ThrowCtor(-7); } catch (e) { caughtMsg = e.message; }
+
+        // Derived class & new.target preservation
+        const dd = new DerivedD(10);
+        const derivedOk = (dd instanceof DerivedD) && (dd instanceof BaseD) && dd.v === 11 && dd.d === 20;
+        let ntOk = true;
+        for (let i = 0; i < 6; i++) {
+            const w = new WithNewTarget(i);
+            if (!w.ntOk || w.pSum !== i + 1) ntOk = false;
+        }
+
+        // Mutating writable function constructor `.prototype` invalidates ConstructIcCell
+        function MutPoint(x, y) { this.x = x; this.y = y; }
+        function makeOne() { return new MutPoint(3, 4); }
+        const pBefore = makeOne();
+        const pBefore2 = makeOne();
+        MutPoint.prototype = { tag: "v2" };
+        const pAfter = makeOne();
+        const protoMutOk = (pBefore.tag === undefined) && (pBefore2.tag === undefined)
+            && (pAfter.tag === "v2") && (pAfter.x === 3) && (pAfter.y === 4);
+
+        globalThis.__cRes = [
+            res.acc === expectedAcc,
+            res.kept[0].x === 0 && res.kept[5].y === 320,
+            primOk, objOk, caughtMsg, derivedOk, ntOk, protoMutOk
+        ].join("|");
+        globalThis.__keptPts = res.kept;
+    "#,
+    )
+    .unwrap();
+    vm.collect_garbage();
+    vm.collect_garbage();
+    let res = vm
+        .eval(r#"__cRes + "|" + (__keptPts[5].x === 319 && __keptPts[5].y === 320)"#)
+        .unwrap();
+    assert!(bc.load(Ordering::Relaxed) >= 5);
+    assert_eq!(vm.jit_depth, 0);
+    assert_eq!(
+        vm.val_to_rust_string(res),
+        "true|true|true|true|bad:-7|true|true|true|true"
+    );
+}
+
+#[test]
+fn direct_native_push_is_array_regexp_test_spread_and_call_feedback() {
+    let (mut vm, bc, _) = make_baseline_vm();
+    let res = vm
+        .eval(
+            r#"
+            "use strict";
+            function testNativeBuiltins() {
+                // 1. Direct Array.prototype.push (1-arg fast path + array-like & frozen fallback)
+                const a = [];
+                let lastLen = 0;
+                for (let i = 0; i < 100; i++) lastLen = a.push(i);
+                const arrayLike = { length: 1, 0: "x", push: Array.prototype.push };
+                const alLen = arrayLike.push("y");
+                const frozen = Object.freeze([1]);
+                let frozenErr = false;
+                try { frozen.push(2); } catch (e) { frozenErr = e instanceof TypeError; }
+
+                // 2. Direct Array.isArray (CallThis + detached Call + Proxy + revoked Proxy!)
+                const isArr = Array.isArray;
+                const pArr = new Proxy([1, 2], {});
+                const rev = Proxy.revocable([], {});
+                rev.revoke();
+                let revErr = false;
+                try { isArr(rev.proxy); } catch (e) { revErr = e instanceof TypeError; }
+                const iaOk = Array.isArray(a) && !Array.isArray({}) && !Array.isArray(42)
+                    && isArr(a) && isArr(pArr) && !isArr("hi") && revErr;
+
+                // 3. Direct RegExp.prototype.test (plain, global lastIndex, non-string fallback)
+                const re = /^[a-z]+\d+$/;
+                let reHits = 0;
+                for (let i = 0; i < 20; i++) {
+                    if (re.test("item" + i)) reHits++;
+                    if (re.test("BAD")) reHits += 1000;
+                }
+                const gre = /a/g;
+                const gSeq = [gre.test("aba"), gre.lastIndex, gre.test("aba"), gre.lastIndex, gre.test("aba"), gre.lastIndex].join(",");
+                const nonStrTest = /\d+/.test(12345);
+
+                // 4. NewArray & ObjectSpread fast paths
+                const na = [10, 20, 30];
+                const sp = { ...{ a: 1, b: 2 }, ...null, ...undefined, ...{ b: 9, c: 3 } };
+
+                return [
+                    lastLen, a[99], alLen, arrayLike[1], frozenErr,
+                    iaOk, reHits, gSeq, nonStrTest,
+                    na.length, sp.a + sp.b + sp.c
+                ].join("|");
+            }
+
+            // 5. Direct JIT->JIT CallSiteFeedback sampling (both caller & callee pre-compiled!)
+            function leaf(v) { return v * 3; }
+            class Holder {
+                constructor(k) { this.k = k; }
+                mul(v) { return this.k * v; }
+            }
+            // Compile callees first so caller's very first invocation goes straight JIT->JIT!
+            leaf(1);
+            const h = new Holder(5);
+            h.mul(2);
+            function hotCaller(obj) {
+                let s = 0;
+                for (let i = 0; i < 20; i++) {
+                    s += leaf(i) + obj.mul(i);
+                }
+                return s;
+            }
+            const callSum = hotCaller(h);
+            testNativeBuiltins() + "|" + callSum;
+        "#,
+        )
+        .unwrap();
+    assert!(bc.load(Ordering::Relaxed) >= 4);
+    assert_eq!(vm.jit_depth, 0);
+    assert_eq!(
+        vm.val_to_rust_string(res),
+        "100|99|2|y|true|true|20|true,1,true,3,false,0|true|3|13|1520"
+    );
+    // Verify hotCaller populated CallSiteFeedback via direct JIT->JIT sampling (capped at 4 samples/site!)
+    let hot_caller_idx = vm
+        .program
+        .chunks
+        .iter()
+        .position(|c| c.name.map(|a| vm.interner.resolve(a)) == Some("hotCaller"))
+        .expect("hotCaller chunk must exist");
+    let fb = vm
+        .call_feedback
+        .get(hot_caller_idx)
+        .expect("hotCaller must have recorded CallSiteFeedback");
+    assert!(
+        fb.len() >= 2,
+        "expected CallSiteFeedback for both direct Call (`leaf`) and CallThis (`obj.mul`), got {:?}",
+        fb
+    );
+    assert!(
+        fb.iter().all(|s| s.total_hits == 4),
+        "expected each hot direct call site to sample exactly 4 times, got {:?}",
+        fb
+    );
+}

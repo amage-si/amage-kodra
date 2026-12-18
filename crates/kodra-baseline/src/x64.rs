@@ -439,6 +439,14 @@ impl Assembler {
         self.emit_modrm_mem(dst.code(), base, disp);
     }
 
+    /// `lea dst, [base + index * scale + disp]` (64-bit).
+    #[inline(always)]
+    pub fn lea_sib(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8, disp: i32) {
+        self.emit_rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x8D);
+        self.emit_modrm_sib(dst.code(), base, index, scale, disp);
+    }
+
     /// `lea dst, [rip + label]` (position-independent runtime code address of `lbl`).
     #[inline(always)]
     pub fn lea_rip_label(&mut self, dst: Reg, lbl: Label) {
@@ -602,6 +610,11 @@ impl Assembler {
     }
 
     #[inline(always)]
+    pub fn xor32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 6, dst, imm);
+    }
+
+    #[inline(always)]
     pub fn cmp32_ri(&mut self, a: Reg, imm: i32) {
         self.alu_ri(false, 7, a, imm);
     }
@@ -621,6 +634,15 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xAF);
         self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `imul dst32, src32, imm32` (zero-extends result to 64-bit).
+    #[inline(always)]
+    pub fn imul32_rri(&mut self, dst: Reg, src: Reg, imm: u32) {
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x69);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+        self.emit_u32(imm);
     }
 
     /// `neg dst32` (sets OF if `dst32 == i32::MIN`).
@@ -676,6 +698,24 @@ impl Assembler {
         self.emit_rex_opt(false, false, false, base.hi());
         self.emit_u8(0x80);
         self.emit_modrm_mem(7, base, disp);
+        self.emit_u8(imm);
+    }
+
+    /// `add byte ptr [base + disp], imm8`.
+    #[inline(always)]
+    pub fn add_m8_i(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.emit_rex_opt(false, false, false, base.hi());
+        self.emit_u8(0x80);
+        self.emit_modrm_mem(0, base, disp);
+        self.emit_u8(imm);
+    }
+
+    /// `test byte ptr [base + disp], imm8`.
+    #[inline(always)]
+    pub fn test_m8_i(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.emit_rex_opt(false, false, false, base.hi());
+        self.emit_u8(0xF6);
+        self.emit_modrm_mem(0, base, disp);
         self.emit_u8(imm);
     }
 
@@ -870,5 +910,44 @@ mod tests {
         let mut a = Assembler::with_capacity(64);
         a.mov_mr16(Reg::R8, 6, Reg::R9);
         assert_eq!(a.finish().unwrap(), vec![0x66, 0x45, 0x89, 0x48, 0x06]);
+
+        // lea rdx, [rdx + rdx*2] => 48 8D 14 52
+        let mut a = Assembler::with_capacity(64);
+        a.lea_sib(Reg::Rdx, Reg::Rdx, Reg::Rdx, 2, 0);
+        assert_eq!(a.finish().unwrap(), vec![0x48, 0x8D, 0x14, 0x52]);
+
+        // imul eax, r9d, 0x9E3779B9 => 41 69 C1 B9 79 37 9E
+        let mut a = Assembler::with_capacity(64);
+        a.imul32_rri(Reg::Rax, Reg::R9, 0x9E37_79B9);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x41, 0x69, 0xC1, 0xB9, 0x79, 0x37, 0x9E]
+        );
+
+        // xor eax, 5 => 83 F0 05; xor eax, 0x1234 => 81 F0 34 12 00 00
+        let mut a = Assembler::with_capacity(64);
+        a.xor32_ri(Reg::Rax, 5);
+        a.xor32_ri(Reg::Rax, 0x1234);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x83, 0xF0, 0x05, 0x81, 0xF0, 0x34, 0x12, 0x00, 0x00]
+        );
+
+        // add byte ptr [rax], 1 => 80 00 01; test byte ptr [rdx + 5], 0x40 => F6 42 05 40
+        let mut a = Assembler::with_capacity(64);
+        a.add_m8_i(Reg::Rax, 0, 1);
+        a.test_m8_i(Reg::Rdx, 5, 0x40);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x80, 0x00, 0x01, 0xF6, 0x42, 0x05, 0x40]
+        );
+
+        // movzx ecx, byte ptr [r12 + rcx*1 + 4] => 41 0F B6 4C 0C 04
+        let mut a = Assembler::with_capacity(64);
+        a.movzx_rm8_sib(Reg::Rcx, Reg::R12, Reg::Rcx, 1, 4);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x41, 0x0F, 0xB6, 0x4C, 0x0C, 0x04]
+        );
     }
 }
