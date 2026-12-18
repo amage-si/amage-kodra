@@ -2,7 +2,7 @@ pub mod compiler;
 pub mod disasm;
 pub mod op;
 
-pub use compiler::{compile, CompileError};
+pub use compiler::{compile, compile_with_hints, CompileError};
 pub use disasm::{disassemble_program, disassemble_program_with_sources};
 pub use op::*;
 
