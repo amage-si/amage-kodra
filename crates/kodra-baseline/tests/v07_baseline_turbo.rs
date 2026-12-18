@@ -940,3 +940,499 @@ fn try_finally_loop_with_gc_safepoint_preserves_pending_err() {
     assert!(compiled.load(Ordering::Relaxed) >= 1);
     assert_eq!(vm.val_to_rust_string(val), "must-survive|4950");
 }
+
+#[test]
+fn hardening_c1_try_finally_nested_break_and_exception_preservation() {
+    // Part A: Bytecode + Baseline parity cases (must match 100% between interpreter and Baseline!)
+    let parity_src = r#"
+        // 1. Inner `for..break` / `for..continue` inside `finally` must NOT wipe outer throw/return
+        function innerBreakPreservesThrow(log) {
+            try {
+                throw "boom";
+            } finally {
+                for (let i = 0; i < 4; i++) {
+                    if (i === 1) continue;
+                    if (i === 2) break;
+                    log.push("i" + i);
+                }
+            }
+        }
+        function innerBreakPreservesReturn(log) {
+            try {
+                return 42;
+            } finally {
+                for (let i = 0; i < 3; i++) {
+                    if (i === 1) break;
+                    log.push("r" + i);
+                }
+            }
+        }
+        // 2. Inner `try { throw 1; } catch {}` inside `finally` must preserve outer `return 42`
+        function innerThrowCatchPreservesReturn() {
+            try {
+                return 42;
+            } finally {
+                try {
+                    throw 1;
+                } catch (e) {}
+            }
+        }
+        // 3. Normal-entry inner `finally` inside throwing outer `finally` preserves outer throw
+        function normalInnerFinallyPreservesThrow(log) {
+            try {
+                throw "OUTER";
+            } finally {
+                try {
+                    log.push("inTry");
+                } finally {
+                    log.push("inFin");
+                }
+            }
+        }
+        // 4. Labeled `break outer` exiting `finally` cleanly discards outer throw
+        function labeledBreakOutOfFinally(log) {
+            outer: for (let i = 0; i < 3; i++) {
+                try {
+                    throw "discarded";
+                } finally {
+                    log.push("fin" + i);
+                    break outer;
+                }
+            }
+            return "escaped";
+        }
+        function runParity() {
+            const out = [];
+
+            const l1 = [];
+            try { innerBreakPreservesThrow(l1); } catch (e) { l1.push("e:" + e); }
+            out.push(l1.join(","));
+
+            const l2 = [];
+            const r2 = innerBreakPreservesReturn(l2);
+            out.push(r2 + ":" + l2.join(","));
+
+            out.push(String(innerThrowCatchPreservesReturn()));
+
+            const l4 = [];
+            try { normalInnerFinallyPreservesThrow(l4); } catch (e) { l4.push("e:" + e); }
+            out.push(l4.join(","));
+
+            const l5 = [];
+            const r5 = labeledBreakOutOfFinally(l5);
+            out.push(r5 + ":" + l5.join(","));
+
+            return out.join("|");
+        }
+        runParity();
+    "#;
+
+    let mut interp_vm = Vm::new();
+    let interp_val = interp_vm.eval(parity_src).unwrap();
+    let interp_out = interp_vm.val_to_rust_string(interp_val);
+
+    let (base_out, compiled, _vm) = eval_v07(parity_src, true);
+    assert!(compiled >= 5, "all parity try/finally helpers should compile in Baseline, got {compiled}");
+    let expected_parity = [
+        "i0,e:boom",
+        "42:r0",
+        "42",
+        "inTry,inFin,e:OUTER",
+        "escaped:fin0",
+    ]
+    .join("|");
+    assert_eq!(interp_out, expected_parity, "interpreter failed C1 parity cases");
+    assert_eq!(base_out, expected_parity, "Baseline JIT failed C1 parity cases");
+
+    // Part B: Baseline per-frame pending-finally stack cases (nested finally inside throwing finally)
+    let (stack_out, compiled_stack, _vm2) = eval_v07(
+        r#"
+        // Inner `try { break; } finally {}` inside `for` inside outer `finally` preserves outer throw
+        function innerTryBreakInLoopInsideFinally(log) {
+            try {
+                throw "OUTER_LOOP";
+            } finally {
+                for (let i = 0; i < 3; i++) {
+                    try {
+                        if (i === 1) break;
+                    } finally {
+                        log.push("lf" + i);
+                    }
+                }
+            }
+        }
+        // Nested `try { throw "INNER"; } finally {}` inside `catch` inside outer `finally`
+        function nestedFinallyPreservesOuterThrow(log) {
+            try {
+                throw "OUTER";
+            } finally {
+                try {
+                    try {
+                        throw "INNER";
+                    } finally {
+                        log.push("innerFin");
+                    }
+                } catch (e) {
+                    log.push("caught:" + e);
+                }
+                log.push("outerFin");
+            }
+        }
+        // `throw "FIN_BOOM"` INSIDE inner `finally` caught by inner `catch` must NOT leak
+        // `finally_sp` or overwrite outer `"OUTER"`!
+        function throwInInnerFinallyPreservesOuterThrow(log) {
+            try {
+                throw "OUTER2";
+            } finally {
+                try {
+                    try {
+                        throw "INNER2";
+                    } finally {
+                        log.push("innerFin2");
+                        throw "FIN_BOOM";
+                    }
+                } catch (e) {
+                    log.push("caught:" + e);
+                }
+                log.push("outerFin2");
+            }
+        }
+        // Throw inside inner `finally` inside `try/catch/finally` must discard `"INNER"` on `catch`!
+        function throwInInnerFinallyCaughtByTryCatchFinally(log) {
+            try {
+                try {
+                    throw "INNER";
+                } finally {
+                    throw "FIN_BOOM";
+                }
+            } catch (e) {
+                log.push("c:" + e);
+            } finally {
+                log.push("outerFin");
+            }
+        }
+        // 3-level nested finally with `return` inside inner `try` inside mid `finally`
+        function threeLevelReturnFromMidFinally(log) {
+            try {
+                try {
+                    throw "MID";
+                } finally {
+                    try {
+                        return 77;
+                    } finally {
+                        log.push("inner");
+                    }
+                }
+            } finally {
+                log.push("outer");
+            }
+        }
+        // Normal-entry inner `finally` followed by trailing code in throwing outer `finally`!
+        function normalInnerFinallyWithTrailingCodePreservesOuterThrow(log) {
+            try {
+                throw "OUTER_TRAIL";
+            } finally {
+                try {
+                    log.push("t1");
+                } finally {
+                    log.push("f1");
+                }
+                log.push("afterInner");
+            }
+        }
+        // Labeled `break mid` exiting ONLY inner `finally` preserves outer `finally` throw!
+        function breakInnerFinallyPreservesOuterThrow(log) {
+            try {
+                throw "OUTER3";
+            } finally {
+                mid: for (let i = 0; i < 2; i++) {
+                    try {
+                        throw "INNER3";
+                    } finally {
+                        log.push("breakMid");
+                        break mid;
+                    }
+                }
+                log.push("afterMid");
+            }
+        }
+        // Repeat in a loop to verify `finally_sp` returns to 0 and never leaks across iterations!
+        function loopNoFinallySpLeak() {
+            let count = 0;
+            for (let i = 0; i < 40; i++) {
+                try {
+                    try {
+                        throw i;
+                    } finally {
+                        if (i % 2 === 0) throw "even";
+                    }
+                } catch (e) {
+                    count++;
+                }
+            }
+            return count;
+        }
+        function runStack() {
+            const r = [];
+
+            const l0 = [];
+            try { innerTryBreakInLoopInsideFinally(l0); } catch (e) { l0.push("e:" + e); }
+            r.push(l0.join(","));
+
+            const l1 = [];
+            try { nestedFinallyPreservesOuterThrow(l1); } catch (e) { l1.push("e:" + e); }
+            r.push(l1.join(","));
+
+            const l2 = [];
+            try { throwInInnerFinallyPreservesOuterThrow(l2); } catch (e) { l2.push("e:" + e); }
+            r.push(l2.join(","));
+
+            const l3 = [];
+            throwInInnerFinallyCaughtByTryCatchFinally(l3);
+            r.push(l3.join(","));
+
+            const l3b = [];
+            const r3b = threeLevelReturnFromMidFinally(l3b);
+            r.push(r3b + ":" + l3b.join(","));
+
+            const l3c = [];
+            try { normalInnerFinallyWithTrailingCodePreservesOuterThrow(l3c); } catch (e) { l3c.push("e:" + e); }
+            r.push(l3c.join(","));
+
+            const l4 = [];
+            try { breakInnerFinallyPreservesOuterThrow(l4); } catch (e) { l4.push("e:" + e); }
+            r.push(l4.join(","));
+
+            r.push(String(loopNoFinallySpLeak()));
+            return r.join("|");
+        }
+        runStack();
+    "#,
+        true,
+    );
+    assert!(compiled_stack >= 8, "expected all nested finally helpers to compile, got {compiled_stack}");
+    assert_eq!(
+        stack_out,
+        [
+            "lf0,lf1,e:OUTER_LOOP",
+            "innerFin,caught:INNER,outerFin,e:OUTER",
+            "innerFin2,caught:FIN_BOOM,outerFin2,e:OUTER2",
+            "c:FIN_BOOM,outerFin",
+            "77:inner,outer",
+            "t1,f1,afterInner,e:OUTER_TRAIL",
+            "breakMid,afterMid,e:OUTER3",
+            "40",
+        ]
+        .join("|")
+    );
+}
+
+#[test]
+fn hardening_c2_proxy_and_typedarray_in_proto_chain_set_prop_and_set_elem() {
+    // End-to-end TypedArray & Proxy prototype chain `SetProp` / `SetElem` parity:
+    // `proto_chain_clean_for_transition` must never cache inline transitions past exotic protos!
+    let src = r#"
+        function setDotNaN(o, v) { o.NaN = v; }
+        function setDotInf(o, v) { o.Infinity = v; }
+        function setDotX(o, v) { o.x = v; }
+        function setKey(o, k, v) { o[k] = v; }
+        function runExoticProto() {
+            const ta = new Uint8Array(4);
+            ta[0] = 7;
+            let ownCreated = 0;
+            for (let i = 0; i < 6; i++) {
+                const c = Object.setPrototypeOf({}, ta);
+                setDotX(c, i);
+                setDotNaN(c, i);
+                setDotInf(c, i);
+                setKey(c, "nonNum", i);
+                if (Object.prototype.hasOwnProperty.call(c, "NaN")
+                    || Object.prototype.hasOwnProperty.call(c, "Infinity")) {
+                    ownCreated++;
+                }
+            }
+            const log = [];
+            const px = new Proxy({}, {
+                set(t, k, v) { log.push(String(k) + "=" + v); t[k] = v; return true; }
+            });
+            for (let i = 0; i < 6; i++) {
+                const c = Object.setPrototypeOf({}, px);
+                setDotX(c, i);
+                setKey(c, "y", i);
+            }
+            return ownCreated + "|" + ta[0] + "|" + log.length;
+        }
+        runExoticProto();
+    "#;
+
+    let mut interp_vm = Vm::new();
+    let iv = interp_vm.eval(src).unwrap();
+    let interp_out = interp_vm.val_to_rust_string(iv);
+    let (base_out, compiled, _vm) = eval_v07(src, true);
+    assert!(compiled >= 4);
+    assert_eq!(base_out, interp_out, "Baseline must match interpreter on exotic proto SetProp/SetElem");
+    assert!(base_out.starts_with("0|7|"), "TypedArray proto must block canonical numeric own creation: {base_out}");
+}
+
+#[test]
+fn hardening_c4_define_prop_clears_accessor_tracking() {
+    let (out, compiled, vm) = eval_v07(
+        r#"
+        function readVal(o) {
+            return o.v;
+        }
+        // Object literal with getter followed by data property of same name executes
+        // `Op::DefineProp` -> `baseline_define_prop` directly inside a Baseline-compiled function!
+        function makeOverwritten() {
+            return {
+                get v() { return "getter"; },
+                v: 123,
+            };
+        }
+        function run() {
+            const items = [];
+            for (let i = 0; i < 6; i++) {
+                items.push(makeOverwritten());
+            }
+            globalThis.__c4_sample = items[0];
+            let sum = 0;
+            for (let i = 0; i < items.length; i++) {
+                sum += readVal(items[i]);
+            }
+            return sum;
+        }
+        run();
+    "#,
+        true,
+    );
+    assert!(compiled >= 3, "makeOverwritten, readVal, and run must all compile in Baseline");
+    assert_eq!(out, "738");
+    // Verify `baseline_define_prop` cleared `has_own_accessor` on the object's shape
+    // AND removed `(oid, v)` from `vm.heap.accessors`!
+    let sample_atom = vm.interner.lookup("__c4_sample").expect("__c4_sample");
+    let sample_val = vm
+        .heap
+        .get_own_prop(vm.global_obj, sample_atom)
+        .expect("sample obj");
+    let oid = sample_val.as_obj_id().expect("obj id");
+    let shape_id = vm.heap.objects[oid as usize].shape;
+    assert!(
+        !vm.heap.shapes.get(shape_id).has_own_accessor,
+        "baseline_define_prop overwriting the sole own accessor must clear Shape::has_own_accessor"
+    );
+    assert!(
+        !vm.heap.accessors.keys().any(|&(o, _)| o == oid),
+        "baseline_define_prop must remove the overwritten accessor from heap.accessors"
+    );
+}
+
+#[test]
+fn hardening_m1_deep_try_with_early_returns_rejected_safely() {
+    // 28 nested try/catch blocks, each with an early `if (stopAt === k) return k;` that emits
+    // a `PopHandler` BEFORE the next nested `try` — previously fooled linear `depth.saturating_sub(1)`
+    // into reporting `max_depth == 1 <= 24`, silently dropping handlers 25..28 at runtime!
+    let mut js = String::from("function deepTry(stopAt) {\n");
+    for k in 0..28 {
+        js.push_str(&format!("  try {{\n    if (stopAt === {k}) return {k};\n"));
+    }
+    js.push_str("    throw \"INNERMOST\";\n");
+    for k in (0..28).rev() {
+        js.push_str(&format!("  }} catch (e{k}) {{\n    if (stopAt === -1 && {k} === 27) return \"caught27:\" + e{k};\n    throw e{k};\n  }}\n"));
+    }
+    js.push_str("}\n[deepTry(0), deepTry(15), deepTry(27), deepTry(-1)].join(\"|\");\n");
+
+    let (mut vm, compiled) = make_vm(true);
+    let val = vm.eval(&js).expect("deepTry must succeed via interpreter fallback");
+    assert_eq!(vm.val_to_rust_string(val), "0|15|27|caught27:INNERMOST");
+    // Script chunk has 0 handlers (may compile), `deepTry` has 28 `PushHandler` ops -> MUST be rejected!
+    // Verify specifically by compiling `deepTry`'s chunk directly with `BaselineJit`:
+    let mut bj = BaselineJit::new();
+    let deep_idx = vm
+        .program
+        .chunks
+        .iter()
+        .position(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == "deepTry"))
+        .expect("deepTry chunk not found");
+    assert!(
+        matches!(
+            bj.compile_chunk(&vm, deep_idx),
+            JitCompileOutcome::Ineligible("deep_try_catch")
+        ),
+        "deepTry with 28 PushHandler ops must be rejected with deep_try_catch"
+    );
+    let _ = compiled;
+}
+
+#[test]
+fn bonus_str_elem_ic_overflow_slots_and_gc_soundness() {
+    let (mut vm, compiled) = make_vm(true);
+    vm.gc_threshold = 64; // force GC sweeps mid-loop to verify GC-gen invalidation on overflow IC!
+    let val = vm
+        .eval(
+            r#"
+            function getDyn(o, k) {
+                return o[k];
+            }
+            function makeAst1(i) {
+                return {
+                    type: "Identifier",
+                    start: i,
+                    end: i + 1,
+                    loc: null,
+                    range: null,
+                    raw: "x",
+                    // Overflow slots (>= 6):
+                    name: "id_" + i,
+                    computed: i % 2 === 0,
+                    optional: false,
+                    extraA: i * 10,
+                    extraB: i * 100,
+                    extraC: i + 7,
+                };
+            }
+            function makeAst2(i) {
+                return {
+                    kind: "Literal",
+                    p1: 1, p2: 2, p3: 3, p4: 4, p5: 5,
+                    // Overflow slots (>= 6) on a 2nd shape:
+                    extraA: i * 20,
+                    extraB: i * 200,
+                    extraC: i + 11,
+                };
+            }
+            function runWalk() {
+                const kA = "extraA";
+                const kB = "extraB";
+                const kC = "extraC";
+                const kStart = "start";
+                let sum = 0;
+                for (let i = 0; i < 60; i++) {
+                    const n1 = makeAst1(i);
+                    const n2 = makeAst2(i);
+                    // Read inline & overflow slots via dynamic string keys (hits 3-way StrElemIcCell!)
+                    sum += getDyn(n1, kStart) + getDyn(n1, kA) + getDyn(n1, kB) + getDyn(n1, kC);
+                    sum += getDyn(n2, kA) + getDyn(n2, kB) + getDyn(n2, kC);
+                    // Mutate overflow slot and re-read to verify live read (not stale value!)
+                    n1.extraC = i + 1000;
+                    sum += getDyn(n1, kC);
+                }
+                // Missing & getter keys must still bail to slow path accurately
+                const n = makeAst1(1);
+                Object.defineProperty(n, "extraA", { get() { return 9999; } });
+                const g = getDyn(n, kA);
+                const m = String(getDyn(n, "doesNotExist"));
+                return sum + "|" + g + "|" + m;
+            }
+            runWalk();
+        "#,
+        )
+        .unwrap();
+    assert!(compiled.load(Ordering::Relaxed) >= 3);
+    // Expected sum:
+    // For i in 0..60 (sum i = 1770):
+    // n1: i + 10i + 100i + (i+7) = 112i + 7
+    // n2: 20i + 200i + (i+11) = 221i + 11
+    // mutated n1.extraC: i + 1000
+    // total per i = 334i + 1018 -> 334*1770 + 60*1018 = 591180 + 61080 = 652260
+    assert_eq!(vm.val_to_rust_string(val), "652260|9999|undefined");
+}

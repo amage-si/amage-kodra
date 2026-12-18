@@ -6705,6 +6705,7 @@ struct AsciiCompiler {
     swar_blocks: Vec<SwarBlock>,
     literal_alts: Vec<LiteralAltData>,
     num_loops: usize,
+    loop0_simple_unbounded: bool,
     has_backtracking: bool,
     has_backrefs: bool,
     has_lookbehind: bool,
@@ -6724,6 +6725,7 @@ impl AsciiCompiler {
             swar_blocks: Vec::new(),
             literal_alts: Vec::new(),
             num_loops: 0,
+            loop0_simple_unbounded: false,
             has_backtracking: false,
             has_backrefs: false,
             has_lookbehind: false,
@@ -7312,6 +7314,12 @@ impl AsciiCompiler {
                 // General loop (handles arbitrary body, captures reset, zero-width exit check)
                 self.has_backtracking = true;
                 let slot = self.num_loops as u16;
+                if slot == 0 && min_u32 <= 1 && max_u32 == u32::MAX {
+                    let body_sum = summarize_node(body, flags, self.unicode, self.v_mode);
+                    if !body_sum.can_match_empty {
+                        self.loop0_simple_unbounded = true;
+                    }
+                }
                 self.num_loops += 1;
                 self.code.push(AsciiInst::LoopInit(slot));
                 let head_pc = self.code.len() as u32;
@@ -9172,8 +9180,10 @@ impl CompiledRegex {
         let start_guard_first = start_guard.first_bytes;
         let start_guard_allow_eof = start_guard.can_empty_at_eof;
         let ascii_deterministic = !ascii_comp.has_backtracking;
-        let ascii_can_memo =
-            ascii_comp.num_loops == 0 && !ascii_comp.has_backrefs && !ascii_comp.has_lookbehind;
+        let ascii_can_memo = !ascii_comp.has_backrefs
+            && !ascii_comp.has_lookbehind
+            && (ascii_comp.num_loops == 0
+                || (ascii_comp.num_loops == 1 && ascii_comp.loop0_simple_unbounded));
         let force_unicode_engine = ascii_comp.force_unicode_engine;
 
         // 2. Compile full Unicode bytecode (for non-ASCII input strings & lookbehind/v-strings)
@@ -12492,10 +12502,55 @@ impl CompiledRegexInner {
         sticky: bool,
         out: &mut AsciiMatch,
     ) -> bool {
+        EXEC_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                let res = self.find_ascii_nfa_with_scratch(
+                    bytes,
+                    start_pos,
+                    sticky,
+                    out,
+                    &mut scratch,
+                );
+                scratch.shrink_if_oversized();
+                res
+            } else {
+                let mut local = ExecScratch::new();
+                self.find_ascii_nfa_with_scratch(bytes, start_pos, sticky, out, &mut local)
+            }
+        })
+    }
+
+    fn find_ascii_nfa_with_scratch(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+        scratch: &mut ExecScratch,
+    ) -> bool {
         let len = bytes.len();
         let (step_limit, bt_limit, enforced_limit) = effective_regexp_limits();
         let mut steps = 0usize;
         let mut backtracks = 0usize;
+        // Hoist `memo_active` across the whole search so `scratch.failed_memo` is allocated and
+        // zeroed at most ONCE per search and proven-failed `(pc, pos)` states are reused across
+        // consecutive `match_start` positions (all calls here share `bytes` and `required_end=None`).
+        let mut memo_active = false;
+        let num_caps = self.num_captures;
+        let mut caps_inline = [u32::MAX; INLINE_CAPS_MAX * 2];
+        let mut caps_extra = if num_caps > INLINE_CAPS_MAX {
+            vec![u32::MAX; num_caps * 2]
+        } else {
+            Vec::new()
+        };
+        let caps_slice: &mut [u32] = if num_caps == 0 {
+            &mut []
+        } else if num_caps > INLINE_CAPS_MAX {
+            &mut caps_extra
+        } else {
+            &mut caps_inline[..num_caps * 2]
+        };
+
         if sticky {
             if self.start_guard_rejects(bytes, start_pos) {
                 return false;
@@ -12506,6 +12561,9 @@ impl CompiledRegexInner {
                 start_pos,
                 start_pos,
                 out,
+                caps_slice,
+                scratch,
+                &mut memo_active,
                 &mut steps,
                 &mut backtracks,
                 step_limit,
@@ -12524,6 +12582,9 @@ impl CompiledRegexInner {
                     0,
                     0,
                     out,
+                    caps_slice,
+                    scratch,
+                    &mut memo_active,
                     &mut steps,
                     &mut backtracks,
                     step_limit,
@@ -12570,6 +12631,9 @@ impl CompiledRegexInner {
                         hit + skip_bytes as usize,
                         hit,
                         out,
+                        caps_slice,
+                        scratch,
+                        &mut memo_active,
                         &mut steps,
                         &mut backtracks,
                         step_limit,
@@ -12599,6 +12663,9 @@ impl CompiledRegexInner {
                         hit,
                         hit,
                         out,
+                        caps_slice,
+                        scratch,
+                        &mut memo_active,
                         &mut steps,
                         &mut backtracks,
                         step_limit,
@@ -12625,6 +12692,9 @@ impl CompiledRegexInner {
                             pos,
                             pos,
                             out,
+                            caps_slice,
+                            scratch,
+                            &mut memo_active,
                             &mut steps,
                             &mut backtracks,
                             step_limit,
@@ -12650,6 +12720,9 @@ impl CompiledRegexInner {
                         pos,
                         pos,
                         out,
+                        caps_slice,
+                        scratch,
+                        &mut memo_active,
                         &mut steps,
                         &mut backtracks,
                         step_limit,
@@ -12672,6 +12745,9 @@ impl CompiledRegexInner {
         start_pos: usize,
         match_start: usize,
         out: &mut AsciiMatch,
+        caps_slice: &mut [u32],
+        scratch: &mut ExecScratch,
+        memo_active: &mut bool,
         steps: &mut usize,
         backtracks: &mut usize,
         step_limit: usize,
@@ -12679,54 +12755,24 @@ impl CompiledRegexInner {
         enforced_limit: u64,
     ) -> bool {
         let num_caps = self.num_captures;
-        let mut caps_inline = [u32::MAX; INLINE_CAPS_MAX * 2];
-        let mut caps_extra = if num_caps > INLINE_CAPS_MAX {
-            vec![u32::MAX; num_caps * 2]
-        } else {
-            Vec::new()
-        };
-        let caps_slice: &mut [u32] = if num_caps == 0 {
-            &mut []
-        } else if num_caps > INLINE_CAPS_MAX {
-            &mut caps_extra
-        } else {
-            &mut caps_inline[..num_caps * 2]
-        };
+        if num_caps > 0 {
+            caps_slice.fill(u32::MAX);
+        }
 
-        let end_opt = EXEC_SCRATCH.with(|cell| {
-            if let Ok(mut scratch) = cell.try_borrow_mut() {
-                let res = self.run_ascii_nfa(
-                    bytes,
-                    start_pc,
-                    start_pos,
-                    None,
-                    caps_slice,
-                    &mut scratch,
-                    steps,
-                    backtracks,
-                    step_limit,
-                    bt_limit,
-                    enforced_limit,
-                );
-                scratch.shrink_if_oversized();
-                res
-            } else {
-                let mut local = ExecScratch::new();
-                self.run_ascii_nfa(
-                    bytes,
-                    start_pc,
-                    start_pos,
-                    None,
-                    caps_slice,
-                    &mut local,
-                    steps,
-                    backtracks,
-                    step_limit,
-                    bt_limit,
-                    enforced_limit,
-                )
-            }
-        });
+        let end_opt = self.run_ascii_nfa(
+            bytes,
+            start_pc,
+            start_pos,
+            None,
+            caps_slice,
+            scratch,
+            memo_active,
+            steps,
+            backtracks,
+            step_limit,
+            bt_limit,
+            enforced_limit,
+        );
 
         let Some(end) = end_opt else {
             return false;
@@ -12765,6 +12811,7 @@ impl CompiledRegexInner {
         required_end: Option<usize>,
         caps: &mut [u32],
         scratch: &mut ExecScratch,
+        memo_active: &mut bool,
         steps: &mut usize,
         backtracks: &mut usize,
         step_limit: usize,
@@ -12801,10 +12848,26 @@ impl CompiledRegexInner {
         }
 
         // Lazy failed-state memoization against catastrophic backtracking (ReDoS).
+        // `memo_active` is hoisted into `find_ascii_nfa_with_scratch` so `failed_memo`
+        // is allocated & zeroed ONCE per search and shared across `match_start` positions.
         let can_memo = self.ascii_can_memo && required_end.is_none();
+        debug_assert!(!*memo_active || can_memo);
         let stride = len + 1;
-        let memo_bits = code.len().saturating_mul(stride);
-        let mut memo_active = false;
+        let mult = if n_loops == 1 { 2usize } else { 1usize };
+        let memo_bits = code.len().saturating_mul(mult).saturating_mul(stride);
+        let memo_thresh = if enforced_limit != 0 {
+            256usize
+                .max(len.saturating_mul(2).min(4096))
+                .min((bt_limit / 4).max(16))
+        } else {
+            256usize.max(len.saturating_mul(2).min(4096))
+        };
+        if *memo_active {
+            let bit = (start_pc * mult) * stride + start_pos;
+            if (scratch.failed_memo[bit >> 6] & (1u64 << (bit & 63))) != 0 {
+                return None;
+            }
+        }
 
         let mut pc = start_pc;
         let mut pos = start_pos;
@@ -13731,6 +13794,7 @@ impl CompiledRegexInner {
                         }
                     } else if !sub_has_caps {
                         let mut sub_scratch = take_nested_exec_scratch();
+                        let mut sub_memo_active = false;
                         let sub = self.run_ascii_nfa(
                             bytes,
                             sub_pc as usize,
@@ -13738,6 +13802,7 @@ impl CompiledRegexInner {
                             None,
                             &mut [],
                             &mut sub_scratch,
+                            &mut sub_memo_active,
                             steps,
                             backtracks,
                             step_limit,
@@ -13766,6 +13831,7 @@ impl CompiledRegexInner {
                             &mut sub_caps_heap
                         };
                         let mut sub_scratch = take_nested_exec_scratch();
+                        let mut sub_memo_active = false;
                         let sub = self.run_ascii_nfa(
                             bytes,
                             sub_pc as usize,
@@ -13773,6 +13839,7 @@ impl CompiledRegexInner {
                             None,
                             sub_caps,
                             &mut sub_scratch,
+                            &mut sub_memo_active,
                             steps,
                             backtracks,
                             step_limit,
@@ -13821,6 +13888,7 @@ impl CompiledRegexInner {
                             return None;
                         }
                         let mut sub_caps = caps.to_vec();
+                        let mut sub_memo_active = false;
                         if self
                             .run_ascii_nfa(
                                 bytes,
@@ -13829,6 +13897,7 @@ impl CompiledRegexInner {
                                 Some(pos),
                                 &mut sub_caps,
                                 &mut sub_scratch,
+                                &mut sub_memo_active,
                                 steps,
                                 backtracks,
                                 step_limit,
@@ -13878,17 +13947,17 @@ impl CompiledRegexInner {
 
             if failed {
                 // Activate failed-state memoization lazily if heavy backtracking starts.
-                // Using `256.max(len * 2)` avoids allocating/zeroing tens of KB on linear
-                // lazy scans like `[\s\S]*?(A|B|C|D)` while still blocking exponential ReDoS!
-                if !memo_active
+                // Clamping `memo_thresh` avoids allocating on linear scans while guaranteeing
+                // activation well before `bt_limit` on large inputs with tight step limits!
+                if !*memo_active
                     && can_memo
-                    && *backtracks >= 256usize.max(len.saturating_mul(2))
-                    && memo_bits <= 1_000_000
+                    && *backtracks >= memo_thresh
+                    && memo_bits <= 4_000_000
                 {
                     let words = (memo_bits + 63) >> 6;
                     scratch.failed_memo.clear();
                     scratch.failed_memo.resize(words, 0);
-                    memo_active = true;
+                    *memo_active = true;
                 }
 
                 // Pop backtrack stack until we find a non-memoized state
@@ -13916,8 +13985,13 @@ impl CompiledRegexInner {
                                 let (slot, old) = scratch.loop_undo.pop().unwrap();
                                 scratch.loops[slot as usize] = old;
                             }
-                            if memo_active {
-                                let bit = bpc_u * stride + bpos_u;
+                            if *memo_active {
+                                let loop_bit = if n_loops == 1 && scratch.loops[0].count > 0 {
+                                    1usize
+                                } else {
+                                    0usize
+                                };
+                                let bit = (bpc_u * mult + loop_bit) * stride + bpos_u;
                                 let w = &mut scratch.failed_memo[bit >> 6];
                                 let m = 1u64 << (bit & 63);
                                 if (*w & m) != 0 {
@@ -13947,21 +14021,47 @@ impl CompiledRegexInner {
                             }
                             let mut try_pos = next_pos;
                             let next_pc_u = next_pc as usize;
-                            if memo_active {
+                            if *memo_active {
+                                let loop_bit = if n_loops == 1 && scratch.loops[0].count > 0 {
+                                    1usize
+                                } else {
+                                    0usize
+                                };
+                                let base = (next_pc_u * mult + loop_bit) * stride;
+                                let min_bit = base + min_pos as usize;
                                 let mut found_pos = None;
                                 loop {
-                                    let bit = next_pc_u * stride + try_pos as usize;
-                                    let w = &mut scratch.failed_memo[bit >> 6];
-                                    let m = 1u64 << (bit & 63);
+                                    let bit = base + try_pos as usize;
+                                    let wi = bit >> 6;
+                                    let bi = bit & 63;
+                                    let w = &mut scratch.failed_memo[wi];
+                                    let m = 1u64 << bi;
                                     if (*w & m) == 0 {
                                         *w |= m;
                                         found_pos = Some(try_pos);
                                         break;
                                     }
-                                    if try_pos <= min_pos {
+                                    let low_mask = if bi == 63 {
+                                        u64::MAX
+                                    } else {
+                                        (1u64 << (bi + 1)) - 1
+                                    };
+                                    let avail = (!*w) & low_mask;
+                                    if avail != 0 {
+                                        let highest_zero = 63 - avail.leading_zeros() as usize;
+                                        let cand = (wi << 6) + highest_zero;
+                                        if cand < min_bit {
+                                            break;
+                                        }
+                                        *w |= 1u64 << highest_zero;
+                                        found_pos = Some((cand - base) as u32);
                                         break;
                                     }
-                                    try_pos -= 1;
+                                    let word_start_bit = wi << 6;
+                                    if word_start_bit <= min_bit {
+                                        break;
+                                    }
+                                    try_pos = (word_start_bit - 1 - base) as u32;
                                 }
                                 let Some(fp) = found_pos else {
                                     continue;
@@ -14038,8 +14138,13 @@ impl CompiledRegexInner {
                                 });
                             }
                             let next_pc_u = next_pc as usize;
-                            if memo_active {
-                                let bit = next_pc_u * stride + new_pos;
+                            if *memo_active {
+                                let loop_bit = if n_loops == 1 && scratch.loops[0].count > 0 {
+                                    1usize
+                                } else {
+                                    0usize
+                                };
+                                let bit = (next_pc_u * mult + loop_bit) * stride + new_pos;
                                 let w = &mut scratch.failed_memo[bit >> 6];
                                 let m = 1u64 << (bit & 63);
                                 if (*w & m) != 0 {
@@ -14113,6 +14218,10 @@ impl CompiledRegexInner {
                     }
                 }
                 if !resumed {
+                    if *memo_active {
+                        let bit = (start_pc * mult) * stride + start_pos;
+                        scratch.failed_memo[bit >> 6] |= 1u64 << (bit & 63);
+                    }
                     return None;
                 }
             }

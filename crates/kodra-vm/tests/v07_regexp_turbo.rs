@@ -363,3 +363,76 @@ fn compute_heavy_literal_cap_digits_fast_path() {
     assert_eq!(take_regexp_step_limit_exceeded(), Some(2));
     set_active_regexp_step_limit(prev);
 }
+
+#[test]
+fn redos_failed_memo_hoisted_no_quadratic_memset_and_no_false_step_limit() {
+    use std::time::Instant;
+
+    // 1. `/(a+)+b/` on 20,000 'a's must return false quickly (< 50 ms, zero O(N^2) blowup)
+    let re_nested = CompiledRegex::compile(r"(a+)+b", "").unwrap();
+    let input_20k = "a".repeat(20_000);
+    let t0 = Instant::now();
+    assert_eq!(
+        re_nested.find_ascii_bounds(input_20k.as_bytes(), 0, false),
+        None
+    );
+    let dt_nested = t0.elapsed();
+    assert!(
+        dt_nested.as_millis() < 50,
+        "/(a+)+b/ on 20k 'a's took {dt_nested:?}, expected < 50ms"
+    );
+
+    // 2. NFA-only backtracking regexes (lookahead bypasses ReSharp!) on 20,000 'a's:
+    //    previously re-zeroed `failed_memo` on every `match_start` (`O(|code| * len^2)`).
+    let re_nfa_loop = CompiledRegex::compile(r"(a+)+(?=b)", "").unwrap();
+    let mut out = AsciiMatch::empty();
+    let t1 = Instant::now();
+    assert!(!re_nfa_loop.find_ascii_into(input_20k.as_bytes(), 0, false, &mut out));
+    let dt_nfa_loop = t1.elapsed();
+    assert!(
+        dt_nfa_loop.as_millis() < 50,
+        "/(a+)+(?=b)/ on 20k 'a's took {dt_nfa_loop:?}, expected < 50ms"
+    );
+
+    let re_nfa_seq = CompiledRegex::compile(r"a+a+(?=b)", "").unwrap();
+    let t2 = Instant::now();
+    assert!(!re_nfa_seq.find_ascii_into(input_20k.as_bytes(), 0, false, &mut out));
+    let dt_nfa_seq = t2.elapsed();
+    assert!(
+        dt_nfa_seq.as_millis() < 50,
+        "/a+a+(?=b)/ on 20k 'a's took {dt_nfa_seq:?}, expected < 50ms"
+    );
+
+    // 3. Soundness check: positive match AFTER heavy backtracking activates memoization!
+    let match_after_bt = format!("{}xaaab", "a".repeat(2_000));
+    assert!(re_nfa_loop.find_ascii_into(match_after_bt.as_bytes(), 0, false, &mut out));
+    assert_eq!((out.start, out.end), (2_001, 2_004));
+    assert_eq!(out.get_capture(0), Some((2_001, 2_004)));
+
+    assert!(re_nfa_seq.find_ascii_into(match_after_bt.as_bytes(), 0, false, &mut out));
+    assert_eq!((out.start, out.end), (2_001, 2_004));
+
+    // 4. Tight `max_regexp_steps = 100_000` on 60 KB ReDoS inputs:
+    //    previously `256.max(len * 2) = 120_000 > bt_limit (100_000)` prevented `failed_memo`
+    //    from ever activating, causing false `KODRA_E8005` (`RegExpStepLimit`)!
+    let input_60k_loop = format!("{}{}", "x".repeat(59_950), "a".repeat(30));
+    let prev = set_active_regexp_step_limit(100_000);
+    let _ = take_regexp_step_limit_exceeded();
+    assert!(!re_nested.find_ascii_into(input_60k_loop.as_bytes(), 0, false, &mut out));
+    assert_eq!(
+        take_regexp_step_limit_exceeded(),
+        None,
+        "/(a+)+b/ on 60 KB ReDoS input with max_regexp_steps=100_000 must memoize without KODRA_E8005"
+    );
+
+    // Also test loop-free exponential Cox pattern `a?^22 a+ b` on 60 KB input with tight limit!
+    let re_cox = CompiledRegex::compile(&format!("{}a+b", "a?".repeat(22)), "").unwrap();
+    let input_60k_cox = format!("{}{}", "x".repeat(59_960), "a".repeat(24));
+    assert!(!re_cox.find_ascii_into(input_60k_cox.as_bytes(), 0, false, &mut out));
+    assert_eq!(
+        take_regexp_step_limit_exceeded(),
+        None,
+        "Cox ReDoS regex on 60 KB input with max_regexp_steps=100_000 must memoize without KODRA_E8005"
+    );
+    set_active_regexp_step_limit(prev);
+}

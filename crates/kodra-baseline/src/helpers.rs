@@ -165,6 +165,10 @@ impl StrConstCell {
 }
 
 /// Entry in a 3-way GC-sound plain-object string-key `GetElem` inline cache.
+///
+/// Encoding of `byte_off`:
+/// - `bit 31 == 0`: inline own slot byte offset (`16..=56`).
+/// - `bit 31 == 1`: overflow own slot byte offset = `byte_off & 0x7FFF_FFFF`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StrElemIcEntry {
@@ -174,7 +178,8 @@ pub struct StrElemIcEntry {
     pub _pad: u32,
 }
 
-/// 3-way GC-sound runtime `(shape_id, str_id, gc_gen) -> inline_byte_off` IC cell for `GetElem`.
+/// 3-way GC-sound runtime `(shape_id, str_id, gc_gen) -> byte_off` IC cell for `GetElem`
+/// (supports both inline own slots `< INLINE_SLOTS` and overflow own slots `>= INLINE_SLOTS`).
 #[repr(C)]
 pub struct StrElemIcCell {
     pub gc_gen: u64,
@@ -330,6 +335,12 @@ fn proto_chain_clean_for_transition(vm_ref: &Vm, shape_id: u32, atom: Atom) -> b
         let Some(pobj) = vm_ref.heap.objects.get(cur as usize) else {
             return false;
         };
+        if matches!(
+            pobj.kind,
+            ObjKind::Proxy | ObjKind::ModuleNamespace | ObjKind::TypedArray
+        ) {
+            return false;
+        }
         if (pobj.flags & FLAG_IS_PROTO) == 0 {
             return false;
         }
@@ -506,7 +517,10 @@ pub extern "C" fn baseline_get_str_elem_fill_ic(
         return Value::EMPTY.bits();
     };
     let hdr = vm_ref.heap.objects[oid as usize];
-    if hdr.kind != ObjKind::Plain || (hdr.flags & FLAG_HAS_OWN_META) != 0 {
+    if hdr.kind != ObjKind::Plain
+        || (hdr.flags & FLAG_HAS_OWN_META) != 0
+        || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
+    {
         return Value::EMPTY.bits();
     }
     let s = vm_ref.heap.str_ref(sid);
@@ -540,6 +554,20 @@ pub extern "C" fn baseline_get_str_elem_fill_ic(
     if hdr.overflow != NO_OVERFLOW {
         if let Some(ov) = vm_ref.heap.overflow_slots.get(hdr.overflow as usize) {
             if let Some(&v) = ov.get(ov_idx) {
+                let cell = unsafe { &mut *cell_ptr };
+                let cur_gc = vm_ref.heap.total_gc_runs as u64;
+                if cell.gc_gen != cur_gc {
+                    cell.entries = [StrElemIcCell::EMPTY_ENTRY; 3];
+                    cell.gc_gen = cur_gc;
+                }
+                cell.entries[2] = cell.entries[1];
+                cell.entries[1] = cell.entries[0];
+                cell.entries[0] = StrElemIcEntry {
+                    shape_id: hdr.shape,
+                    str_id: sid,
+                    byte_off: 0x8000_0000 | ((ov_idx as u32) * 8),
+                    _pad: 0,
+                };
                 return v.bits();
             }
         }
@@ -705,8 +733,8 @@ pub extern "C" fn baseline_define_prop(
             vm.sync_jit_ptrs();
             return fail(vm, err);
         }
-        if !vm.heap.accessors.is_empty() {
-            vm.heap.accessors.remove(&(oid, atom));
+        if !vm.heap.accessors.is_empty() && vm.heap.remove_accessor(oid, atom).is_some() {
+            vm.heap.maybe_clear_obj_accessor(oid);
         }
         vm.heap.set_own_prop(oid, atom, Value::from_bits(val));
         vm.note_proto_mutation(oid);
@@ -1204,4 +1232,109 @@ pub extern "C" fn baseline_record_call_feedback(
         .map(|o| o.shape)
         .unwrap_or(u32::MAX);
     vm_ref.record_call_feedback(caller_chunk as usize, pc, callee_chunk, recv_shape);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c2_proto_chain_clean_for_transition_rejects_proxy_and_typed_array() {
+        let mut vm = Vm::new();
+        vm.eval(
+            r#"
+            function touchProp(o, v) { o.freshProp = v; }
+            globalThis.__px = new Proxy({}, { set(t, k, v) { t[k] = v; return true; } });
+            globalThis.__childPx = Object.setPrototypeOf({}, globalThis.__px);
+            globalThis.__deepMid = Object.setPrototypeOf({}, globalThis.__px);
+            globalThis.__childDeepPx = Object.setPrototypeOf({}, globalThis.__deepMid);
+            globalThis.__ta = new Uint8Array(4);
+            globalThis.__childTa = Object.setPrototypeOf({}, globalThis.__ta);
+            globalThis.__cleanProto = {};
+            globalThis.__cleanChild = Object.setPrototypeOf({}, globalThis.__cleanProto);
+            globalThis.__kElem = "freshElem";
+        "#,
+        )
+        .unwrap();
+
+        // Confirm `FLAG_IS_PROTO` is actually set on `__px`, `__ta`, `__deepMid`, and `__cleanProto`
+        // so this test proves rejection comes specifically from the `ObjKind` guard (Bug C2)!
+        for pname in ["__px", "__deepMid", "__ta", "__cleanProto"] {
+            let poid = vm
+                .heap
+                .get_own_prop(vm.global_obj, vm.interner.lookup(pname).unwrap())
+                .unwrap()
+                .as_obj_id()
+                .unwrap();
+            assert_ne!(
+                vm.heap.objects[poid as usize].flags & FLAG_IS_PROTO,
+                0,
+                "{pname} must carry FLAG_IS_PROTO"
+            );
+        }
+
+        let touch_chunk = vm
+            .program
+            .chunks
+            .iter()
+            .position(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == "touchProp"))
+            .expect("touchProp chunk");
+        let site = (touch_chunk as u64) << 32;
+        let fresh_key = vm
+            .heap
+            .get_own_prop(vm.global_obj, vm.interner.lookup("__kElem").unwrap())
+            .unwrap()
+            .bits();
+        let fresh_prop_atom = vm.program.chunks[touch_chunk].prop_ics[0].atom;
+
+        for (name, should_cache) in [
+            ("__childPx", false),
+            ("__childDeepPx", false),
+            ("__childTa", false),
+            ("__cleanChild", true),
+        ] {
+            let obj_val = vm
+                .heap
+                .get_own_prop(vm.global_obj, vm.interner.lookup(name).unwrap())
+                .unwrap();
+            let oid = obj_val.as_obj_id().unwrap();
+            let shape = vm.heap.objects[oid as usize].shape;
+            assert_eq!(
+                proto_chain_clean_for_transition(&vm, shape, fresh_prop_atom),
+                should_cache,
+                "proto_chain_clean_for_transition mismatch for {name}"
+            );
+
+            let mut set_prop_cell = SetPropIcCell::EMPTY;
+            let r1 = baseline_set_prop_fill_ic(
+                &mut vm as *mut Vm,
+                obj_val.bits(),
+                Value::from_int(7).bits(),
+                0,
+                site,
+                &mut set_prop_cell as *mut SetPropIcCell,
+            );
+            assert_eq!(r1, 0);
+            assert_eq!(
+                set_prop_cell.shape0 != u32::MAX,
+                should_cache,
+                "SetPropIcCell transition caching mismatch for {name}"
+            );
+
+            let mut set_elem_cell = SetStrElemIcCell::EMPTY;
+            let r2 = baseline_set_str_elem_fill_ic(
+                &mut vm as *mut Vm,
+                obj_val.bits(),
+                fresh_key,
+                Value::from_int(9).bits(),
+                &mut set_elem_cell as *mut SetStrElemIcCell,
+            );
+            assert_eq!(r2, 0);
+            assert_eq!(
+                set_elem_cell.entries[0].shape_id != u32::MAX,
+                should_cache,
+                "SetStrElemIcCell transition caching mismatch for {name}"
+            );
+        }
+    }
 }

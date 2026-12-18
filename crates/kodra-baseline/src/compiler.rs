@@ -175,8 +175,8 @@ const TMP_SLOT2_OFF: i32 = 32; // scratch u64 (recv / err_reg)
 const HANDLER_SP_OFF: i32 = 40; // handler stack depth (u64, used iff has_handlers)
 const SAVE_NT_OFF: i32 = 48; // saved prev vm.current_new_target (u64)
 const TMP_SLOT3_OFF: i32 = 56; // scratch u64 (inst_val in Construct / fn_ptr in Call feedback / finally_rip in exc)
-const PENDING_FINALLY_ERR_OFF: i32 = 64; // pending exception across `finally` (Value::EMPTY when none)
-const PENDING_FINALLY_RET_OFF: i32 = 72; // pending return value across `finally` (Value::EMPTY when none)
+const FINALLY_SP_OFF: i32 = 64; // per-frame pending-finally stack depth (u64, used iff has_finally)
+const TMP_SLOT4_OFF: i32 = 72; // scratch u64 (saved_fsp across jit_take_pending_exception in exc_lbl)
 const FIXED_SPILL_BYTES: usize = 80;
 
 const MAX_HANDLERS: usize = 24;
@@ -352,25 +352,10 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
     }
 
     if push_handler_count > MAX_HANDLERS {
-        // Conservative check: allow up to MAX_HANDLERS nested handlers; even sequential tries
-        // reuse slots, so only reject if static nesting could exceed MAX_HANDLERS.
-        let mut depth = 0usize;
-        let mut max_depth = 0usize;
-        for ins in &chunk.code {
-            match ins.op {
-                Op::PushHandler => {
-                    depth += 1;
-                    max_depth = max_depth.max(depth);
-                }
-                Op::PopHandler => {
-                    depth = depth.saturating_sub(1);
-                }
-                _ => {}
-            }
-        }
-        if max_depth > MAX_HANDLERS {
-            return Err("deep_try_catch");
-        }
+        // Sound upper bound: a single `try` can emit multiple `PopHandler`s (e.g. on early
+        // returns/breaks) and nested `finally`-inside-`finally` can stack `finally_sp` up to
+        // `push_handler_count`, so reject any chunk with > MAX_HANDLERS `PushHandler` ops.
+        return Err("deep_try_catch");
     }
 
     // Identify registers eligible for zero-alloc stack array iteration (`for (let x of arr)`):
@@ -623,6 +608,10 @@ pub fn compile_chunk(
     if plan.has_handlers {
         off += MAX_HANDLERS * 24;
     }
+    let finally_stack_off = align_up(off, 16);
+    if plan.has_finally {
+        off = finally_stack_off + MAX_HANDLERS * 16;
+    }
     let iters_off = align_up(off, 16);
     if !plan.fast_iter_regs.is_empty() {
         off = iters_off + plan.fast_iter_regs.len() * 16;
@@ -645,6 +634,7 @@ pub fn compile_chunk(
         chunk,
         plan,
         handlers_off: handlers_off as i32,
+        finally_stack_off: finally_stack_off as i32,
         iters_off: iters_off as i32,
         regs_off: regs_off as i32,
         args_off: args_off as i32,
@@ -709,6 +699,7 @@ struct Emitter<'a> {
     chunk: &'a Chunk,
     plan: ChunkPlan,
     handlers_off: i32,
+    finally_stack_off: i32,
     iters_off: i32,
     regs_off: i32,
     args_off: i32,
@@ -906,14 +897,12 @@ impl<'a> Emitter<'a> {
             self.a.jcc(Cc::Ne, cell_loop);
         }
 
-        // Initialize try/catch/finally handler stack & pending finally slots if needed
+        // Initialize try/catch/finally handler stack & per-frame pending-finally stack if needed
         if self.plan.has_handlers {
             self.a.mov_mi64_sext(Reg::Rsp, HANDLER_SP_OFF, 0);
         }
         if self.plan.has_finally {
-            self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
-            self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_ERR_OFF, Reg::Rax);
-            self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_RET_OFF, Reg::Rax);
+            self.a.mov_mi64_sext(Reg::Rsp, FINALLY_SP_OFF, 0);
         }
 
         // Zero all zero-alloc stack-iterator `fast_arr_bits` slots if present
@@ -981,10 +970,7 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, no_gc);
             }
             if self.plan.has_finally {
-                self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-                self.a.cmp_rm64(Reg::Rcx, Reg::Rsp, PENDING_FINALLY_ERR_OFF);
-                self.a.jcc(Cc::Ne, no_gc);
-                self.a.cmp_rm64(Reg::Rcx, Reg::Rsp, PENDING_FINALLY_RET_OFF);
+                self.a.cmp_m64_i(Reg::Rsp, FINALLY_SP_OFF, 0);
                 self.a.jcc(Cc::Ne, no_gc);
             }
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -3155,6 +3141,7 @@ impl<'a> Emitter<'a> {
                 let str_try1 = self.a.create_label();
                 let str_try2 = self.a.create_label();
                 let str_hit = self.a.create_label();
+                let str_ov_hit = self.a.create_label();
                 let str_miss = self.a.create_label();
                 let slow_reload = self.a.create_label();
                 let slow = self.a.create_label();
@@ -3306,7 +3293,27 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm32(Reg::Rax, Reg::R8, 48);
 
                 self.a.bind_label(str_hit);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::S, str_ov_hit); // bit 31 set => overflow own slot!
                 self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 1, 0);
+                self.a.jmp(done);
+
+                // Overflow own slot load (`RCX` = obj_addr, `EAX` = 0x8000_0000 | byte_off; RSI/RDX preserved!)
+                self.a.bind_label(str_ov_hit);
+                self.a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+                self.a.mov_rm32(Reg::R8, Reg::Rcx, 12); // obj.overflow
+                self.a.cmp32_ri(Reg::R8, -1); // NO_OVERFLOW guard
+                self.a.jcc(Cc::E, slow);
+                self.a.shl_ri(Reg::R8, 4);
+                self.a
+                    .mov_rm64(Reg::R9, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                self.a.add_rr(Reg::R8, Reg::R9); // &overflow_headers[obj.overflow]
+                self.a.mov_rm64(Reg::R9, Reg::R8, 8); // ov.len (elements)
+                self.a.shl_ri(Reg::R9, 3); // ov.len * 8 (bytes)
+                self.a.cmp_rr(Reg::Rax, Reg::R9); // byte_off < len_bytes?
+                self.a.jcc(Cc::Ae, slow);
+                self.a.mov_rm64(Reg::R8, Reg::R8, 0); // ov.ptr
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::Rax, 1, 0);
                 self.a.jmp(done);
 
                 self.a.bind_label(str_miss);
@@ -3821,7 +3828,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
                 self.a.cmp_ri(Reg::Rcx, MAX_HANDLERS as i32);
                 self.a.jcc(Cc::Ae, skip);
-                // 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg
+                // 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32), [+20]=saved_fsp(u32)
                 self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0); // idx * 3
                 self.a.shl_ri(Reg::Rcx, 3); // idx * 24
                 self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
@@ -3840,8 +3847,28 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.a.mov_mi64_sext(Reg::Rdx, 8, 0);
                 }
-                self.a.mov_r_imm32(Reg::Rax, err_reg);
-                self.a.mov_mr64(Reg::Rdx, 16, Reg::Rax);
+                self.a.mov_mi32(Reg::Rdx, 16, err_reg as i32);
+                if self.plan.has_finally {
+                    self.a.mov_rm64(Reg::R8, Reg::Rsp, FINALLY_SP_OFF);
+                    self.a.mov_mr32(Reg::Rdx, 20, Reg::R8);
+                    if ins.b != 0xFFFF {
+                        let skip_f = self.a.create_label();
+                        self.a.cmp_ri(Reg::R8, MAX_HANDLERS as i32);
+                        self.a.jcc(Cc::Ae, skip_f);
+                        self.a.mov_rr(Reg::R9, Reg::R8);
+                        self.a.shl_ri(Reg::R9, 4); // fsp * 16
+                        self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
+                        self.a.add_rr(Reg::R10, Reg::R9);
+                        self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
+                        self.a.mov_mr64(Reg::R10, 0, Reg::Rax);
+                        self.a.mov_mr64(Reg::R10, 8, Reg::Rax);
+                        self.a.add_ri(Reg::R8, 1);
+                        self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R8);
+                        self.a.bind_label(skip_f);
+                    }
+                } else {
+                    self.a.mov_mi32(Reg::Rdx, 20, 0);
+                }
                 self.a.add_m64_i(Reg::Rsp, HANDLER_SP_OFF, 1);
                 self.a.bind_label(skip);
             }
@@ -3861,27 +3888,37 @@ impl<'a> Emitter<'a> {
             }
             Op::EndFinally => {
                 if ins.flags != 0 {
-                    // Explicit clear on abrupt break/continue/return leaving a finally block
-                    self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
-                    self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_ERR_OFF, Reg::Rax);
-                    self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_RET_OFF, Reg::Rax);
+                    // Explicit pop on abrupt break/continue/return crossing out of a finally block
+                    // (preserves any enclosing outer finally slots below the top!).
+                    let skip = self.a.create_label();
+                    self.a.cmp_m64_i(Reg::Rsp, FINALLY_SP_OFF, 0);
+                    self.a.jcc(Cc::Be, skip);
+                    self.a.add_m64_i(Reg::Rsp, FINALLY_SP_OFF, -1);
+                    self.a.bind_label(skip);
                 } else {
                     let check_ret = self.a.create_label();
                     let done = self.a.create_label();
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, FINALLY_SP_OFF);
+                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                    self.a.jcc(Cc::E, done);
+                    self.a.sub_ri(Reg::Rdx, 1);
+                    self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::Rdx);
+                    self.a.shl_ri(Reg::Rdx, 4); // idx * 16
+                    self.a.lea(Reg::R8, Reg::Rsp, self.finally_stack_off);
+                    self.a.add_rr(Reg::R8, Reg::Rdx); // &finally_stack[idx]
+
                     self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-                    self.a.mov_rm64(Reg::Rax, Reg::Rsp, PENDING_FINALLY_ERR_OFF);
+                    self.a.mov_rm64(Reg::Rax, Reg::R8, 0); // pending_err
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::E, check_ret);
-                    // Re-throw pending_finally_err (store into vm.pending_exception_bits @ +16)
-                    self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_ERR_OFF, Reg::Rcx);
+                    // Re-throw pending_err (store into vm.pending_exception_bits @ +16)
                     self.a.mov_mr64(Reg::Rbx, 16, Reg::Rax);
                     self.a.jmp(self.exc_lbl);
 
                     self.a.bind_label(check_ret);
-                    self.a.mov_rm64(Reg::Rax, Reg::Rsp, PENDING_FINALLY_RET_OFF);
+                    self.a.mov_rm64(Reg::Rax, Reg::R8, 8); // pending_ret
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::E, done);
-                    self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_RET_OFF, Reg::Rcx);
                     self.a.jmp(self.return_unwind_lbl);
 
                     self.a.bind_label(done);
@@ -4218,13 +4255,9 @@ impl<'a> Emitter<'a> {
         self.reload_objs_ptr();
         self.a.jmp(self.exc_lbl);
 
-        // Exception landing pad (`vm.rs::unwind_local` parity)
+        // Exception landing pad (`vm.rs::unwind_local` parity + per-frame pending-finally stack)
         self.a.bind_label(self.exc_lbl);
         if self.plan.has_handlers {
-            if self.plan.has_finally {
-                self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
-                self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_RET_OFF, Reg::Rax);
-            }
             self.a.cmp_m64_i(Reg::Rsp, HANDLER_SP_OFF, 0);
             self.a.jcc(Cc::E, self.exc_ret_lbl);
 
@@ -4235,7 +4268,7 @@ impl<'a> Emitter<'a> {
             self.a.test32_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::Ne, self.exc_ret_lbl);
 
-            // Pop top 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg
+            // Pop top 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32), [+20]=saved_fsp(u32)
             self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
             self.a.sub_ri(Reg::Rcx, 1);
             self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
@@ -4247,8 +4280,12 @@ impl<'a> Emitter<'a> {
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
             self.a.mov_rm64(Reg::Rax, Reg::Rdx, 8); // finally_rip
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::Rax);
-            self.a.mov_rm64(Reg::Rax, Reg::Rdx, 16); // err_reg
+            self.a.mov_rm32(Reg::Rax, Reg::Rdx, 16); // err_reg
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rax);
+            if self.plan.has_finally {
+                self.a.mov_rm32(Reg::Rax, Reg::Rdx, 20); // saved_fsp
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT4_OFF, Reg::Rax);
+            }
 
             // Take pending exception value and clear VM exception slot
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -4282,12 +4319,28 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(no_cell);
             }
 
-            // If this handler ALSO has a finally clause, re-push a finally-only handler
-            // (matches `vm.rs::unwind_local` lines 10170-10179 so `catch` throws run `finally`!)
+            // Restore `finally_sp` to discard any inner finally slots unwound by this `catch`,
+            // while preserving ALL outer finally slots below `saved_fsp`!
             if self.plan.has_finally {
+                let catch_no_finally = self.a.create_label();
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp
                 self.a.mov_rm64(Reg::R8, Reg::Rsp, TMP_SLOT3_OFF); // finally_rip
                 self.a.test_rr(Reg::R8, Reg::R8);
-                self.a.jcc(Cc::E, jump_catch);
+                self.a.jcc(Cc::E, catch_no_finally);
+
+                // `try/catch/finally`: reset this handler's own slot at `saved_fsp` to (EMPTY, EMPTY),
+                // set `finally_sp = saved_fsp + 1`, and re-push a finally-only handler!
+                self.a.mov_rr(Reg::R9, Reg::R11);
+                self.a.shl_ri(Reg::R9, 4);
+                self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
+                self.a.add_rr(Reg::R10, Reg::R9);
+                self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
+                self.a.mov_mr64(Reg::R10, 0, Reg::Rax);
+                self.a.mov_mr64(Reg::R10, 8, Reg::Rax);
+                self.a.mov_rr(Reg::R9, Reg::R11);
+                self.a.add_ri(Reg::R9, 1);
+                self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R9);
+
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
                 self.a.lea_sib(Reg::R9, Reg::Rcx, Reg::Rcx, 2, 0);
                 self.a.shl_ri(Reg::R9, 3);
@@ -4295,17 +4348,33 @@ impl<'a> Emitter<'a> {
                 self.a.add_rr(Reg::R10, Reg::R9);
                 self.a.mov_mi64_sext(Reg::R10, 0, 0); // catch_rip = 0 (finally-only)
                 self.a.mov_mr64(Reg::R10, 8, Reg::R8); // finally_rip
+                self.a.mov_mi32(Reg::R10, 16, 0); // err_reg = 0
+                self.a.mov_mr32(Reg::R10, 20, Reg::R11); // saved_fsp
                 self.a.add_ri(Reg::Rcx, 1);
                 self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
+                self.a.jmp(jump_catch);
+
+                self.a.bind_label(catch_no_finally);
+                self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
             }
 
             self.a.bind_label(jump_catch);
             self.a.jmp_r(Reg::Rdx);
 
             if self.plan.has_finally {
-                // Finally-only handler: stash exc_val in PENDING_FINALLY_ERR_OFF and run finally!
+                // Finally-only handler: stash `(exc_val, EMPTY)` at `finally_stack[saved_fsp]`
+                // and set `finally_sp = saved_fsp + 1` (never clobbers outer finally slots `< saved_fsp`!)
                 self.a.bind_label(handle_finally_only);
-                self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_ERR_OFF, Reg::Rax);
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp
+                self.a.mov_rr(Reg::R9, Reg::R11);
+                self.a.shl_ri(Reg::R9, 4);
+                self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
+                self.a.add_rr(Reg::R10, Reg::R9);
+                self.a.mov_mr64(Reg::R10, 0, Reg::Rax); // pending_err = exc_val
+                self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                self.a.mov_mr64(Reg::R10, 8, Reg::Rcx); // pending_ret = EMPTY
+                self.a.add_ri(Reg::R11, 1);
+                self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
                 self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT3_OFF);
                 self.a.jmp_r(Reg::Rdx);
             }
@@ -4313,29 +4382,32 @@ impl<'a> Emitter<'a> {
 
         // Return unwind loop (`vm.rs::unwind_return` parity for `EndFinally`)
         self.a.bind_label(self.return_unwind_lbl);
-        if self.plan.has_finally {
+        if self.plan.has_finally && self.plan.has_handlers {
+            let ret_loop = self.a.create_label();
+            self.a.bind_label(ret_loop);
+            self.a.cmp_m64_i(Reg::Rsp, HANDLER_SP_OFF, 0);
+            self.a.jcc(Cc::E, self.epilogue_lbl);
+            self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
+            self.a.sub_ri(Reg::Rcx, 1);
+            self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
+            self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0);
+            self.a.shl_ri(Reg::Rcx, 3);
+            self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
+            self.a.add_rr(Reg::Rdx, Reg::Rcx);
+            self.a.mov_rm64(Reg::R8, Reg::Rdx, 8); // finally_rip
+            self.a.test_rr(Reg::R8, Reg::R8);
+            self.a.jcc(Cc::E, ret_loop);
+            self.a.mov_rm32(Reg::R11, Reg::Rdx, 20); // saved_fsp
+            self.a.mov_rr(Reg::R9, Reg::R11);
+            self.a.shl_ri(Reg::R9, 4);
+            self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
+            self.a.add_rr(Reg::R10, Reg::R9);
             self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-            self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_ERR_OFF, Reg::Rcx);
-            if self.plan.has_handlers {
-                let ret_loop = self.a.create_label();
-                self.a.bind_label(ret_loop);
-                self.a.cmp_m64_i(Reg::Rsp, HANDLER_SP_OFF, 0);
-                self.a.jcc(Cc::E, self.epilogue_lbl);
-                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
-                self.a.sub_ri(Reg::Rcx, 1);
-                self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
-                self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0);
-                self.a.shl_ri(Reg::Rcx, 3);
-                self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
-                self.a.add_rr(Reg::Rdx, Reg::Rcx);
-                self.a.mov_rm64(Reg::R8, Reg::Rdx, 8); // finally_rip
-                self.a.test_rr(Reg::R8, Reg::R8);
-                self.a.jcc(Cc::E, ret_loop);
-                self.a.mov_mr64(Reg::Rsp, PENDING_FINALLY_RET_OFF, Reg::Rax);
-                self.a.jmp_r(Reg::R8);
-            } else {
-                self.a.jmp(self.epilogue_lbl);
-            }
+            self.a.mov_mr64(Reg::R10, 0, Reg::Rcx); // pending_err = EMPTY
+            self.a.mov_mr64(Reg::R10, 8, Reg::Rax); // pending_ret = ret_val
+            self.a.add_ri(Reg::R11, 1);
+            self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
+            self.a.jmp_r(Reg::R8);
         } else {
             self.a.jmp(self.epilogue_lbl);
         }

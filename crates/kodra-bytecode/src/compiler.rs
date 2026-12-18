@@ -99,6 +99,12 @@ struct FinallyCtx {
 }
 
 #[derive(Clone, Copy)]
+struct ActiveFinallyBody {
+    loop_depth: usize,
+    finally_stack_len: usize,
+}
+
+#[derive(Clone, Copy)]
 struct ActiveIterCtx {
     iter_reg: u16,
     done_reg: u16,
@@ -124,7 +130,7 @@ struct FnCompiler {
     scope_depth: u32,
     with_depth: u32,
     enclosing_with: bool,
-    in_finally_depth: u32,
+    in_finally_bodies: Vec<ActiveFinallyBody>,
     next_reg: u16,
     temp_floor: u16,
     loops: Vec<LoopCtx>,
@@ -153,7 +159,7 @@ impl FnCompiler {
             scope_depth: 0,
             with_depth: 0,
             enclosing_with: false,
-            in_finally_depth: 0,
+            in_finally_bodies: Vec::new(),
             next_reg: 0,
             temp_floor: 0,
             loops: Vec::new(),
@@ -497,6 +503,34 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn emit_end_finally_for_finally_stack(&mut self, cur_fin_depth: usize) {
+        let count = self
+            .cur()
+            .in_finally_bodies
+            .iter()
+            .rev()
+            .take_while(|b| b.finally_stack_len >= cur_fin_depth)
+            .count();
+        for _ in 0..count {
+            self.cur_mut()
+                .emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+        }
+    }
+
+    fn emit_end_finally_for_loop_target(&mut self, target_idx: usize) {
+        let count = self
+            .cur()
+            .in_finally_bodies
+            .iter()
+            .rev()
+            .take_while(|b| b.loop_depth > target_idx)
+            .count();
+        for _ in 0..count {
+            self.cur_mut()
+                .emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+        }
+    }
+
     fn emit_break_or_continue(&mut self, target_idx: usize, is_break: bool) {
         // Check if an active `try { ... } finally { ... }` lies inside the target loop/switch/label!
         if let Some(fin_info) = self.cur().finally_stack.last().and_then(|f| {
@@ -538,7 +572,7 @@ impl<'a> Compiler<'a> {
                 p
             };
             self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, exit_kind_reg, (2 + slot) as i32));
-            self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+            self.emit_end_finally_for_finally_stack(cur_fin_depth);
             if has_handler {
                 self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
             }
@@ -546,11 +580,10 @@ impl<'a> Compiler<'a> {
             self.cur_mut().finally_stack.last_mut().unwrap().return_jumps.push(j);
             return;
         }
-        // Jumping directly to `target_idx`: clear any pending finally error/return, pop any
-        // `try/catch` (non-finally) handlers inside `target_idx`, pop `with`, close iters!
-        if self.cur().in_finally_depth > 0 {
-            self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
-        }
+        // Jumping directly to `target_idx`: clear pending state ONLY for `finally` bodies
+        // actually crossed by this jump (never for an outer `finally` enclosing `target_idx`!),
+        // pop any `try/catch` (non-finally) handlers inside `target_idx`, pop `with`, close iters!
+        self.emit_end_finally_for_loop_target(target_idx);
         let handlers_to_pop = self
             .cur()
             .handler_loop_depths
@@ -793,8 +826,10 @@ impl<'a> Compiler<'a> {
         let skip_ret = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, is_ret, 0));
         if let Some(outer) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.exit_kind_reg, f.has_active_handler)) {
             let (o_rv, o_ek, o_has_h) = outer;
+            let outer_fin_depth = self.cur().finally_stack.len();
             self.cur_mut().emit(Instr::new(Op::Move, o_rv, frame.ret_val_reg, 0));
             self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, o_ek, 1));
+            self.emit_end_finally_for_finally_stack(outer_fin_depth);
             if o_has_h {
                 self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
             }
@@ -1582,8 +1617,8 @@ impl<'a> Compiler<'a> {
                         self.cur_mut().emit(Instr::new(Op::WrapPromise, ret_val_reg, ret_val_reg, 0));
                     }
                     self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, exit_kind_reg, 1));
-                    // Clear any pending finally throw/return from an inner finally before jumping
-                    self.cur_mut().emit(Instr::with_flags(Op::EndFinally, 1, 0, 0, 0));
+                    // Clear pending state ONLY for inner `finally` bodies exited by this jump
+                    self.emit_end_finally_for_finally_stack(cur_fin_depth);
                     if has_handler {
                         self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
                     }
@@ -2481,7 +2516,12 @@ impl<'a> Compiler<'a> {
             for rj in fctx.return_jumps {
                 self.cur_mut().patch_jump(rj, finally_pc_usize);
             }
-            self.cur_mut().in_finally_depth += 1;
+            let fin_ld = self.cur().loops.len();
+            let fin_fsl = self.cur().finally_stack.len();
+            self.cur_mut().in_finally_bodies.push(ActiveFinallyBody {
+                loop_depth: fin_ld,
+                finally_stack_len: fin_fsl,
+            });
             self.cur_mut().begin_scope();
             let (f_u, f_au) = stmts_using_info(fin);
             let f_df = if f_u {
@@ -2498,7 +2538,7 @@ impl<'a> Compiler<'a> {
                 self.end_dispose_scope(f)?;
             }
             self.cur_mut().end_scope();
-            self.cur_mut().in_finally_depth -= 1;
+            self.cur_mut().in_finally_bodies.pop();
             self.cur_mut().emit(Instr::new(Op::EndFinally, 0, 0, 0));
 
             // If we entered finally via `return`, `break`, or `continue`, complete it now!
@@ -2511,8 +2551,10 @@ impl<'a> Compiler<'a> {
             let skip_ret = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, is_ret, 0));
             if let Some(outer) = self.cur().finally_stack.last().map(|f| (f.ret_val_reg, f.exit_kind_reg, f.has_active_handler)) {
                 let (o_rv, o_ek, o_has_h) = outer;
+                let outer_fin_depth = self.cur().finally_stack.len();
                 self.cur_mut().emit(Instr::new(Op::Move, o_rv, ret_val_reg, 0));
                 self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, o_ek, 1));
+                self.emit_end_finally_for_finally_stack(outer_fin_depth);
                 if o_has_h {
                     self.cur_mut().emit(Instr::new(Op::PopHandler, 0, 0, 0));
                 }
