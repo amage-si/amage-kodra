@@ -427,6 +427,10 @@ fn redos_fortress_classic_owasp_backref_lookaround_unicode_polynomial() {
             r#"/(?!(a+)+b)/.test("a".repeat(32) + "!")"#,
         ),
         (
+            "negative lookahead backreference ReDoS (?!(a+)+\\1b)",
+            r#"/(?!(a+)+\1b)/.test("a".repeat(32) + "!")"#,
+        ),
+        (
             "lookbehind ReDoS (?<=x(a+)+)b",
             r#"/(?<=x(a+)+)b/.test("a".repeat(28) + "b")"#,
         ),
@@ -454,17 +458,25 @@ fn redos_fortress_classic_owasp_backref_lookaround_unicode_polynomial() {
             "[{label}] ReDoS cutoff exceeded 50 ms budget: {elapsed:?}"
         );
 
-        // Must NEVER falsely match (critically checks negative lookahead timeout bug!).
-        if let Ok(val) = res {
-            assert_eq!(
-                val.as_bool(),
-                Some(false),
-                "[{label}] aborted ReDoS match must NEVER falsely return true!"
-            );
-        }
+        // Either linear-time failed-state memoization solved the pattern cleanly in < 50 ms
+        // (for non-backreference ASCII patterns) OR the step-limit latch terminated with E8005.
+        let must_hit_step_limit = label.contains("backreference")
+            || label.contains("lookbehind")
+            || label.contains("Unicode")
+            || label.contains("polynomial");
+        let is_aborted = vm.termination_reason().is_some()
+            || check_regexp_step_limit(&mut vm).is_err();
 
-        // Either post-merge VM already terminated with RegExpStepLimit, or TLS latch recorded it.
-        if let Some(reason) = vm.termination_reason() {
+        if is_aborted {
+            // An aborted ReDoS match (including negative lookahead!) must NEVER falsely return true!
+            if let Ok(val) = res {
+                assert_eq!(
+                    val.as_bool(),
+                    Some(false),
+                    "[{label}] aborted ReDoS match must NEVER falsely return true!"
+                );
+            }
+            let reason = vm.termination_reason().expect("termination reason set");
             assert_eq!(
                 reason,
                 &TerminationReason::RegExpStepLimit { limit: STEP_LIMIT },
@@ -472,17 +484,18 @@ fn redos_fortress_classic_owasp_backref_lookaround_unicode_polynomial() {
             );
             assert_eq!(reason.code(), codes::E8005_REGEXP_STEP_LIMIT);
         } else {
-            let err = check_regexp_step_limit(&mut vm);
             assert!(
-                err.is_err(),
+                !must_hit_step_limit,
                 "[{label}] expected RegExp step limit latch to fire"
             );
-            let reason = vm.termination_reason().expect("termination reason set");
+            // Non-aborted linear-memoized regex must return its exact JS truth value
+            // (`true` for negative lookahead `(?!(a+)+b)` on `"a...!"`, `false` for positive attacks).
+            let expected = label.starts_with("negative lookahead");
             assert_eq!(
-                reason,
-                &TerminationReason::RegExpStepLimit { limit: STEP_LIMIT }
+                res.ok().and_then(Value::as_bool),
+                Some(expected),
+                "[{label}] linear-memoized ReDoS pattern must return exact JS result"
             );
-            assert_eq!(reason.code(), codes::E8005_REGEXP_STEP_LIMIT);
         }
     }
 
@@ -1014,12 +1027,12 @@ fn cross_vm_isolation_50_runs_no_memory_or_state_leak() {
                     Some(TerminationReason::OutOfMemory { .. })
                 ));
             }
-            // Hostile ReDoS VM
+            // Hostile ReDoS VM (backreference cannot be memoized -> must hit step limit)
             2 => {
                 let mut cfg = SandboxConfig::unrestricted();
                 cfg.max_regexp_steps = Some(25_000);
                 let mut vm = sandbox_vm(cfg);
-                let _ = vm.eval(r#"globalThis.__leaked_secret = 'redos'; /^(a+)+$/.test("a".repeat(32) + "!");"#);
+                let _ = vm.eval(r#"globalThis.__leaked_secret = 'redos'; /(a+)(a+)\1b/.test("a".repeat(250) + "!");"#);
                 assert!(
                     vm.termination_reason().is_some()
                         || take_regexp_step_limit_exceeded().is_some()
