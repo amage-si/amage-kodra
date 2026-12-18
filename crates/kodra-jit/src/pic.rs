@@ -215,10 +215,14 @@ pub fn flush_deferred_bail(
 
 /// Checks whether any prototype along `shape_id`'s prototype chain has an accessor for `atom`.
 pub fn has_accessor_on_shape_chain(vm: &Vm, shape_id: u32, atom: Atom) -> bool {
+    let sh = vm.heap.shapes.get(shape_id);
+    if sh.has_own_accessor {
+        return true;
+    }
     if vm.heap.accessors.is_empty() {
         return false;
     }
-    let mut cur = vm.heap.shapes.get(shape_id).proto;
+    let mut cur = sh.proto;
     let mut depth = 0;
     while cur != u32::MAX && depth < 64 {
         if vm.heap.accessors.contains_key(&(cur, atom)) {
@@ -243,7 +247,7 @@ pub fn resolve_proto_prop_for_shape(
     atom: Atom,
 ) -> Option<(u32, u16, Value)> {
     let sh = vm.heap.shapes.get(shape_id);
-    if sh.lookup(atom).is_some() {
+    if sh.has_own_accessor || sh.lookup(atom).is_some() {
         return None;
     }
     let mut cur = sh.proto;
