@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.0-1F2937?style=flat-square" alt="v0.6.0" />
-  <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.48%C3%97%E2%80%931.65%C3%97%20(19%2F20)-FF2E4D?style=flat-square" alt="1.48x-1.65x vs Node 26 LTS" />
-  <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.12%C3%97%E2%80%931.19%C3%97%20(12%2F20)-FF7A18?style=flat-square" alt="1.12x-1.19x vs Bun 1.4.5" />
-  <img src="https://img.shields.io/badge/Test262-97.90%25%20(38%2C093%2F38%2C909)-2EA043?style=flat-square" alt="Test262 97.90%" />
+  <img src="https://img.shields.io/badge/version-v0.6.1-1F2937?style=flat-square" alt="v0.6.1" />
+  <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.46%C3%97%E2%80%931.63%C3%97%20(19%2F20)-FF2E4D?style=flat-square" alt="1.46x-1.63x vs Node 26 LTS" />
+  <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.14%C3%97%E2%80%931.17%C3%97%20(11%2F20)-FF7A18?style=flat-square" alt="1.14x-1.17x vs Bun 1.4.5" />
+  <img src="https://img.shields.io/badge/Test262-97.93%25%20(38%2C102%2F38%2C909)-2EA043?style=flat-square" alt="Test262 97.93%" />
   <img src="https://img.shields.io/badge/Real--World%20npm%20Libs-6%2F6%20Parity%20OK-0EA5E9?style=flat-square" alt="6/6 Real-World npm Libs Parity OK" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
@@ -32,7 +32,7 @@
 <br/>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="amage-kodra v0.6.0 benchmark snapshot vs Node 26 LTS and Bun 1.4.5" width="900" />
+  <img src="assets/benchmarks.svg" alt="amage-kodra v0.6.1 benchmark snapshot vs Node 26 LTS and Bun 1.4.5" width="900" />
 </p>
 
 ---
@@ -41,11 +41,11 @@
 
 Built by **AMAGE Systems Infrastructure (`amage-si`)** for multi-tenant serverless isolates, AI coding-agent workflows, and WebAssembly runtimes:
 
-- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. A 12-crate workspace (~216k LOC, 0 circular dependencies, 0 compiler warnings, **380/380 tests green**).
-- **2-Tier Native JIT: Deegen-style x86-64 Baseline + Cranelift Tier-2 Optimizer** — compiles cold JS/TS functions in **7–22 µs** with full opcode coverage (`try/catch`, `...rest`, spreads, classes) and a **cache-line-packed 4-way 56-byte `PropIcCell`**, then promotes hot paths to Cranelift Tier-2 with **2-level `CallSiteFeedback` cross-function inlining**, **Escape Analysis + Scalar Replacement (SROA)**, **GC-sound 3-way string-key `GetElem` ICs**, and **guarded unboxed TypeScript numeric kernels**.
-- **RE# Linear Symbolic-Derivative DFA + SIMD RegExp & Radix Sort** — `O(n)` derivative RegExp matching with lookaheads/ASCII lookbehinds + SSE2/AVX2 `pshufb` prefilters + heap-direct `CompiledRegex` cache, plus stable pure-comparator **LSD radix `Array.prototype.sort`** (**7.98× faster than Node 26 / 6.65× faster than Bun** on VPS).
-- **97.90% Official TC39 Test262 conformance** — **38,093 / 38,909** across 31 ES2025/2026 suites (**7 suites at 100.00%**, `RegExp` **99.26%**, **0 skipped, 0 timeouts, 0 panics, 0 crashes**), plus **860 / 1,033** on `intl402` with pure-Rust `Intl`, `FinalizationRegistry`, `using`/`await using`, and ES2026 Immutable `ArrayBuffer`.
-- **Fast from millisecond one & built-in profiler** — **~2.0 ms** cold startup (**15.9×** faster than Node 26 on TypeScript), **19/20 wins (`1.65×` geomean)** vs Node 26 LTS and **`1.12×–1.19×` geomean** vs Bun 1.4.5, plus **`kodra profile <file>`** for instant phase/tier/IC/GC diagnostics (human table + strict `--json`).
+- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. A 12-crate workspace (~222.5k LOC, 0 circular dependencies, 0 compiler warnings, **408/408 tests green**).
+- **2-Tier Native JIT: Deegen-style x86-64 Baseline + Cranelift Tier-2 Optimizer** — compiles cold JS/TS functions in **7–22 µs** with full opcode coverage (`try/catch`, `...rest`, spreads, classes), **4-way 56-byte `PropIcCell` + VM-wide 2,048-entry `PropStubCache`** (`Shape::has_own_accessor` unblocking non-enumerable `defineProperty` metadata), pure inline `typeof`/`.length`/`instanceof`/`new` ICs, zero-copy `0xFE` string slices, and Cranelift Tier-2 with **2-level `CallSiteFeedback` cross-function inlining**, **Escape Analysis + SROA**, and **guarded unboxed TypeScript numeric kernels**.
+- **RE# Linear Symbolic-Derivative DFA + SIMD RegExp & Radix Sort** — `O(n)` derivative RegExp matching with lookaheads/ASCII lookbehinds + SSE2/AVX2 `pshufb` prefilters + heap-direct `CompiledRegex` cache, plus stable pure-comparator **LSD radix `Array.prototype.sort`** (**7.47× faster than Node 26 / 6.51× faster than Bun** on VPS).
+- **97.93% Official TC39 Test262 conformance** — **38,102 / 38,909** across 31 ES2025/2026 suites (**7 suites at 100.00%**, `RegExp` **99.26%**, **0 skipped, 0 timeouts, 0 panics, 0 crashes**), plus **860 / 1,033** on `intl402` with pure-Rust `Intl`, `FinalizationRegistry`, `using`/`await using`, and ES2026 Immutable `ArrayBuffer`.
+- **Fast from millisecond one & built-in profiler** — **~2.1 ms** cold startup (**15.7×** faster than Node 26 on TypeScript), **19/20 wins (`1.63×` geomean, `14/14` Real-World)** vs Node 26 LTS and **`1.14×–1.17×` geomean** vs Bun 1.4.5, plus **`kodra profile <file>`** for instant phase/tier/IC/GC diagnostics (human table + strict `--json`).
 - **Hardened multi-tenant sandbox, audited Web Crypto & Wasm AOT** — uncatchable cross-thread CPU interrupts (`< 10 ms` even inside JIT loops), hard heap caps with rescue GC, audited constant-time RustCrypto `crypto.subtle` (**up to 7.44× faster than Node 26 OpenSSL**), and direct JS/TS-to-WebAssembly AOT (`103 B` standalone or `~3 µs/query` sandboxed Wasmtime 51 handlers).
 
 ---
@@ -93,76 +93,76 @@ Engineered to safely execute untrusted third-party JS/TS at server density (e.g.
 
 ## Benchmarks
 
-Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) comparing **Kodra JIT v0.6.0**, **Node.js `v26.15.0` Active LTS (V8 `14.6.202.34`)**, and **Bun `1.4.5` (JSC)**. Every run enforces **exact checksum parity (20/20 OK)**.
+Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) comparing **Kodra JIT v0.6.1**, **Node.js `v26.15.0` Active LTS (V8 `14.6.202.34`)**, and **Bun `1.4.5` (JSC)**. Every run enforces **exact checksum parity (20/20 OK)**.
 
 - **Full raw numbers** (including Kodra Interpreter & load averages): [`benchmarks/RESULTS_V06.md`](benchmarks/RESULTS_V06.md).
 
 ### Production VPS — AMD EPYC 32 vCPU (Ubuntu 24.04 Native)
 
-> **vs Node v26.15.0 LTS (V8 14.6):** **19 / 20 wins**, **`1.65×` overall geomean** (Core `6/6` at `1.63×` · Real-World `13/14` at **`1.66×`**)
-> **vs Bun 1.4.5 (JSC):** **11 / 20 wins**, **`1.12×` overall geomean** (Core `4/6` at `1.19×` · Real-World `7/14` at **`1.09×`**)
+> **vs Node v26.15.0 LTS (V8 14.6):** **19 / 20 wins**, **`1.63×` overall geomean** (Core `5/6` at `1.56×` · Real-World **`14/14`** at **`1.65×`**)
+> **vs Bun 1.4.5 (JSC):** **11 / 20 wins**, **`1.14×` overall geomean** (Core `4/6` at `1.21×` · Real-World `7/14` at **`1.12×`**)
 
 | Benchmark | Node v26.15.0 (V8) | Bun 1.4.5 (JSC) | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` — 50M i32 loop | 28.22 ms | 25.66 ms | **12.79 ms** | **2.21×** | **2.01×** |
-| `02_fib_recursive` — `fib(36)` | 212.06 ms | 142.80 ms | **127.73 ms** | **1.66×** | **1.12×** |
-| `03_sieve_primes` — sieve up to 200k | 12.97 ms | 8.24 ms | **12.11 ms** | **1.07×** | 0.68× |
-| `04_resumo_cobranca` — 20k × 25 billing | 9.48 ms | 2.44 ms | **3.65 ms** | **2.60×** | 0.67× |
-| `05_convex_json_pipeline` — JSON map/filter | 15.61 ms | 12.26 ms | **9.68 ms** | **1.61×** | **1.27×** |
-| `06_shapes_polymorphic` — polymorphic IC | 8.21 ms | 16.29 ms | **7.23 ms** | **1.14×** | **2.25×** |
-| `07_json_large_payload` — 1.4 MB JSON | 72.53 ms | 62.33 ms | **47.48 ms** | **1.53×** | **1.31×** |
-| `08_regexp_log_parser` — 18k log lines | 22.98 ms | 21.09 ms | 24.62 ms | 0.93× | 0.86× |
-| `09_typed_array_binary` — CRC32 + `Float64Array` | 6.59 ms | 6.84 ms | **6.23 ms** | **1.06×** | **1.10×** |
-| `10_async_promise_pipeline` — async/await | 7.79 ms | 2.51 ms | **3.65 ms** | **2.13×** | 0.69× |
-| `11_closures_higher_order` — closures & HOFs | 18.77 ms | 9.53 ms | **13.02 ms** | **1.44×** | 0.73× |
-| `12_map_set_index_join` — 50k × 10k join | 35.41 ms | 44.96 ms | **22.50 ms** | **1.57×** | **2.00×** |
-| `13_string_template_builder` — HTML templates | 120.92 ms | 112.73 ms | **109.28 ms** | **1.11×** | **1.03×** |
-| `14_tree_ast_eval` — AST eval + GC stress | 35.82 ms | 18.56 ms | **20.78 ms** | **1.72×** | 0.89× |
-| `15_array_sort_objects` — 30k × 4 object sort | 55.33 ms | 46.08 ms | **6.93 ms** | **7.98×** | **6.65×** |
-| `16_bigint_crypto_math` — 256-bit `BigInt` | 24.90 ms | 10.49 ms | **10.79 ms** | **2.31×** | 0.97× |
-| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 35.17 ms | 12.99 ms | **23.32 ms** | **1.51×** | 0.56× |
-| `18_date_billing_schedule` — `Date` + ISO-8601 | 36.40 ms | 15.15 ms | **13.99 ms** | **2.60×** | **1.08×** |
-| `19_generator_stream_etl` — 60k generator ETL | 19.21 ms | 13.68 ms | **17.35 ms** | **1.11×** | 0.79× |
-| `20_typescript_real_service.ts` — native TS | 12.46 ms | 11.98 ms | **11.94 ms** | **1.04×** | **1.00×** |
+| `01_sum_loop` — 50M i32 loop | 28.79 ms | 25.57 ms | **12.60 ms** | **2.28×** | **2.03×** |
+| `02_fib_recursive` — `fib(36)` | 213.91 ms | 145.59 ms | **133.43 ms** | **1.60×** | **1.09×** |
+| `03_sieve_primes` — sieve up to 200k | 12.26 ms | 8.73 ms | 12.94 ms | 0.95× | 0.67× |
+| `04_resumo_cobranca` — 20k × 25 billing | 8.67 ms | 2.47 ms | **3.34 ms** | **2.60×** | 0.74× |
+| `05_convex_json_pipeline` — JSON map/filter | 11.65 ms | 12.16 ms | **9.87 ms** | **1.18×** | **1.23×** |
+| `06_shapes_polymorphic` — polymorphic IC | 9.89 ms | 16.53 ms | **7.22 ms** | **1.37×** | **2.29×** |
+| `07_json_large_payload` — 1.4 MB JSON | 70.70 ms | 60.79 ms | **46.39 ms** | **1.52×** | **1.31×** |
+| `08_regexp_log_parser` — 18k log lines | 25.45 ms | 20.89 ms | **25.38 ms** | **1.00×** | 0.82× |
+| `09_typed_array_binary` — CRC32 + `Float64Array` | 7.30 ms | 6.98 ms | **6.24 ms** | **1.17×** | **1.12×** |
+| `10_async_promise_pipeline` — async/await | 7.77 ms | 2.84 ms | **3.95 ms** | **1.97×** | 0.72× |
+| `11_closures_higher_order` — closures & HOFs | 17.88 ms | 10.60 ms | **14.61 ms** | **1.22×** | 0.73× |
+| `12_map_set_index_join` — 50k × 10k join | 37.51 ms | 49.89 ms | **23.26 ms** | **1.61×** | **2.14×** |
+| `13_string_template_builder` — HTML templates | 130.29 ms | 125.11 ms | **113.73 ms** | **1.15×** | **1.10×** |
+| `14_tree_ast_eval` — AST eval + GC stress | 32.56 ms | 19.89 ms | **23.88 ms** | **1.36×** | 0.83× |
+| `15_array_sort_objects` — 30k × 4 object sort | 55.02 ms | 48.00 ms | **7.37 ms** | **7.47×** | **6.51×** |
+| `16_bigint_crypto_math` — 256-bit `BigInt` | 26.94 ms | 10.51 ms | **11.03 ms** | **2.44×** | 0.95× |
+| `17_proxy_reactive_state` — `Proxy` + `WeakMap` | 34.44 ms | 13.56 ms | **21.06 ms** | **1.64×** | 0.64× |
+| `18_date_billing_schedule` — `Date` + ISO-8601 | 37.85 ms | 15.87 ms | **12.94 ms** | **2.93×** | **1.23×** |
+| `19_generator_stream_etl` — 60k generator ETL | 18.74 ms | 13.21 ms | **18.45 ms** | **1.02×** | 0.72× |
+| `20_typescript_real_service.ts` — native TS | 13.69 ms | 12.81 ms | **11.61 ms** | **1.18×** | **1.10×** |
 
 ### Cold Process Startup (median of 15 runs)
 
 | Workload | VPS Node v26 | VPS Bun 1.4.5 | VPS Kodra | VPS Speedup | Desktop Kodra | Desktop Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 51.14 ms | 18.32 ms | **7.47 ms** | **6.85× V8 · 2.45× Bun** | **2.01 ms** | **8.32× V8 · 1.77× Bun** |
-| `run small.ts` (Native TS) | 98.98 ms | 19.92 ms | **8.33 ms** | **11.88× V8 · 2.39× Bun** | **2.13 ms** | **15.92× V8 · 6.11× Bun** |
+| `eval "1+1"` (JS) | 55.86 ms | 20.93 ms | **8.13 ms** | **6.87× V8 · 2.57× Bun** | **2.12 ms** | **8.30× V8 · 1.64× Bun** |
+| `run small.ts` (Native TS) | 103.56 ms | 20.15 ms | **8.36 ms** | **12.39× V8 · 2.41× Bun** | **2.24 ms** | **15.67× V8 · 6.05× Bun** |
 
 <details>
-<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 17/20 vs Node 26 LTS (1.48×), 12/20 vs Bun 1.4.5 (1.19×, Real-World 1.13×)</strong></summary>
+<summary><strong>View full Desktop results — Intel Core Ultra 9 290HX Plus · 17/20 vs Node 26 LTS (1.46×), 11/20 vs Bun 1.4.5 (1.17×)</strong></summary>
 
 <br/>
 
 Measured on Arch Linux (WSL2), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
-- **vs V8 (Node 26 LTS):** **17 / 20 wins**, **`1.48×` overall geomean** (Core `6/6` at `1.48×` · Real-World `11/14` at `1.48×`)
-- **vs Bun 1.4.5:** **12 / 20 wins**, **`1.19×` overall geomean** (Core `5/6` at `1.32×` · Real-World `7/14` at **`1.13×`**)
+- **vs V8 (Node 26 LTS):** **17 / 20 wins**, **`1.46×` overall geomean** (Core `6/6` at `1.48×` · Real-World `11/14` at `1.45×`)
+- **vs Bun 1.4.5:** **11 / 20 wins**, **`1.17×` overall geomean** (Core `5/6` at `1.32×` · Real-World `6/14` at `1.11×`)
 
 | Benchmark | Node v26.15.0 | Bun 1.4.5 | Kodra JIT | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `01_sum_loop` | 11.33 ms | 11.38 ms | **3.95 ms** | **2.87×** | **2.88×** |
-| `02_fib_recursive` | 72.70 ms | 45.50 ms | **38.63 ms** | **1.88×** | **1.18×** |
-| `03_sieve_primes` | 3.86 ms | 3.79 ms | **3.74 ms** | **1.03×** | **1.01×** |
-| `04_resumo_cobranca` | 2.03 ms | 0.83 ms | **1.30 ms** | **1.56×** | 0.64× |
-| `05_convex_json_pipeline` | 3.63 ms | 4.20 ms | **3.09 ms** | **1.17×** | **1.36×** |
-| `06_shapes_polymorphic` | 2.83 ms | 5.02 ms | **2.79 ms** | **1.01×** | **1.80×** |
-| `07_json_large_payload` | 19.02 ms | 18.23 ms | **13.44 ms** | **1.42×** | **1.36×** |
-| `08_regexp_log_parser` | 6.18 ms | 4.82 ms | 6.56 ms | 0.94× | 0.73× |
-| `09_typed_array_binary` | 2.93 ms | 3.27 ms | **2.89 ms** | **1.01×** | **1.13×** |
-| `10_async_promise_pipeline` | 1.57 ms | 0.97 ms | **0.97 ms** | **1.62×** | **1.00×** |
-| `11_closures_higher_order` | 5.47 ms | 3.72 ms | **4.96 ms** | **1.10×** | 0.75× |
-| `12_map_set_index_join` | 11.06 ms | 16.35 ms | **7.13 ms** | **1.55×** | **2.29×** |
-| `13_string_template_builder` | 34.57 ms | 32.03 ms | **27.27 ms** | **1.27×** | **1.17×** |
-| `14_tree_ast_eval` | 11.69 ms | 6.88 ms | **8.03 ms** | **1.46×** | 0.86× |
-| `15_array_sort_objects` | 20.99 ms | 18.67 ms | **3.64 ms** | **5.77×** | **5.13×** |
-| `16_bigint_crypto_math` | 8.04 ms | 3.34 ms | **3.67 ms** | **2.19×** | 0.91× |
-| `17_proxy_reactive_state` | 8.07 ms | 3.31 ms | **5.15 ms** | **1.57×** | 0.64× |
-| `18_date_billing_schedule` | 9.44 ms | 5.30 ms | **4.19 ms** | **2.25×** | **1.26×** |
-| `19_generator_stream_etl` | 5.18 ms | 4.73 ms | 5.89 ms | 0.88× | 0.80× |
-| `20_typescript_real_service.ts` | 3.21 ms | 3.50 ms | 3.65 ms | 0.88× | 0.96× |
+| `01_sum_loop` | 11.26 ms | 11.25 ms | **3.96 ms** | **2.84×** | **2.84×** |
+| `02_fib_recursive` | 74.79 ms | 46.14 ms | **39.81 ms** | **1.88×** | **1.16×** |
+| `03_sieve_primes` | 4.36 ms | 4.26 ms | **3.86 ms** | **1.13×** | **1.10×** |
+| `04_resumo_cobranca` | 2.05 ms | 0.82 ms | **1.32 ms** | **1.55×** | 0.62× |
+| `05_convex_json_pipeline` | 3.67 ms | 4.40 ms | **3.38 ms** | **1.09×** | **1.30×** |
+| `06_shapes_polymorphic` | 2.92 ms | 5.01 ms | **2.79 ms** | **1.05×** | **1.80×** |
+| `07_json_large_payload` | 19.73 ms | 18.40 ms | **15.01 ms** | **1.31×** | **1.23×** |
+| `08_regexp_log_parser` | 6.43 ms | 5.13 ms | 6.92 ms | 0.93× | 0.74× |
+| `09_typed_array_binary` | 3.04 ms | 3.25 ms | **2.83 ms** | **1.07×** | **1.15×** |
+| `10_async_promise_pipeline` | 1.58 ms | 1.05 ms | **1.20 ms** | **1.32×** | 0.88× |
+| `11_closures_higher_order` | 5.67 ms | 3.79 ms | **4.97 ms** | **1.14×** | 0.76× |
+| `12_map_set_index_join` | 11.83 ms | 16.58 ms | **7.63 ms** | **1.55×** | **2.17×** |
+| `13_string_template_builder` | 35.46 ms | 34.42 ms | **28.39 ms** | **1.25×** | **1.21×** |
+| `14_tree_ast_eval` | 13.50 ms | 7.62 ms | **8.10 ms** | **1.67×** | 0.94× |
+| `15_array_sort_objects` | 21.27 ms | 18.95 ms | **3.72 ms** | **5.72×** | **5.09×** |
+| `16_bigint_crypto_math` | 8.42 ms | 3.30 ms | **3.75 ms** | **2.25×** | 0.88× |
+| `17_proxy_reactive_state` | 7.92 ms | 3.36 ms | **5.23 ms** | **1.51×** | 0.64× |
+| `18_date_billing_schedule` | 9.76 ms | 5.32 ms | **4.18 ms** | **2.33×** | **1.27×** |
+| `19_generator_stream_etl` | 4.36 ms | 4.48 ms | 6.02 ms | 0.72× | 0.74× |
+| `20_typescript_real_service.ts` | 3.23 ms | 3.42 ms | 3.71 ms | 0.87× | 0.92× |
 
 </details>
 
@@ -173,8 +173,8 @@ Measured on Arch Linux (WSL2), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
 Beyond internal benchmarks, `amage-kodra` is tested against **6 unmodified upstream npm libraries** (`R1..R6`) and **6 sustained 1s–4s workloads** (`L1..L6`) where V8 TurboFan and JSC FTL reach full tier-up. Full honest report: [`benchmarks/RESULTS_REALWORLD.md`](benchmarks/RESULTS_REALWORLD.md).
 
 - **Parity (`./benchmarks/bench_realworld.sh --strict-parity`)**: **12 / 12 OK** (100% bit-for-bit checksum match with Node v26.15.0 & Bun 1.4.5 across `zod@4.6.7`, `marked@18.4.2`, `acorn@8.19.2`, `superjson@2.2.7`, `jose@6.3.1`, `yaml@2.9.1`, and `L1..L6`).
-- **v0.6.0 speedups over v0.5.0**: **`R5_jose` `-45.4%` VPS (`2.75×` V8 / `1.77×` Bun)**, **`R2_marked` `-44.1%` VPS (`-30.5%` PC)**, **`R3_acorn` `-40.5%` VPS (`-32.3%` PC)**, **`L4_markdown` `-35.5%`**, **`L3_compiler_ast` `-28.5%`**, **`R1_zod` `-19.2%` VPS**, **`R6_yaml` `-17.9%` VPS**, **`L5_zod` `-13.8%`**, **`L1_json` `-10.9%` (`0.99×` tie vs V8)**, **`L6_crypto` `7.44×` V8 / `7.14×` Bun**.
-- **Honest gap on large polymorphic OO bundles**: `zod`, `marked`, `acorn`, `superjson`, and `yaml` pass with 100% parity at `0.05×–0.22×` of V8/JSC — driven by megamorphic call graphs and generator-heavy parsers (`yaml` has 33 generator chunks), which remain the top optimization frontier for v0.7.
+- **v0.6.1 steady-state & Zod gains**: **3 / 6 steady-state workloads now beat V8 TurboFan** (**`L1_json` `1.12×` V8**, **`L2_join` `1.15×` V8 / `1.41×` Bun**, **`L6_crypto` `7.35×` V8 / `7.32×` Bun**), while **`L5_zod` dropped `-16.1%` raw (`-24%` normalized vs V8)**, **`R1_zod` dropped `-12.4%` on VPS**, and **`R5_jose` beats V8 (`2.26×`) and Bun (`1.66×`)**.
+- **Honest gap on large polymorphic OO bundles**: `zod`, `marked`, `acorn`, `superjson`, and `yaml` pass with 100% parity at `0.06×–0.22×` of V8/JSC — driven by heap-allocated `for..of` array iterators (`Op::IterInit`/`IterNext`), deep 5-level call chains staying in Tier-1 Baseline, and generator state machines (`yaml` has 33 generator chunks), which are the top optimization frontier for v0.7.
 
 ---
 
@@ -198,21 +198,21 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 
 | Test Set | Suites | Passed / Total | Pass Rate | Wall Time |
 |---|---:|---:|---:|---:|
-| Core ES2025/2026 Language & Built-ins | 18 | **33,592 / 34,362** | **97.76%** | 6.37 s |
-| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,501 / 4,547** | **98.99%** | 1.15 s |
-| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,093 / 38,909** | **97.90%** | **7.52 s** |
-| Pure-Rust ECMA-402 `intl402` (8 Suites) | 8 | **860 / 1,033** | **83.25%** (`89.4%` ex-Temporal) | 0.19 s |
+| Core ES2025/2026 Language & Built-ins | 18 | **33,601 / 34,362** | **97.79%** | 7.65 s |
+| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,501 / 4,547** | **98.99%** | 1.40 s |
+| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,102 / 38,909** | **97.93%** | **9.05 s** |
+| Pure-Rust ECMA-402 `intl402` (8 Suites) | 8 | **860 / 1,033** | **83.25%** (`89.4%` ex-Temporal) | 0.34 s |
 
 - Async (`$DONE`) conformance: **5,178 / 5,234 (`98.93%`)**.
 - **7 suites at `100.00%`**: `Boolean`, `Math`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `Uint8Array`, `Reflect`.
-- Workspace test suite (`cargo nextest run --release --workspace`): **380 / 380 PASS** in **0.58 s** (**0 compiler warnings**).
+- Workspace test suite (`cargo nextest run --release --workspace`): **408 / 408 PASS** in **1.23 s** (**0 compiler warnings**).
 
 <details>
 <summary><strong>View per-suite breakdown (all 39 TC39 Test262 suites)</strong></summary>
 
 <br/>
 
-#### 18 Core Suites (`33,592 / 34,362` = `97.76%`)
+#### 18 Core Suites (`33,601 / 34,362` = `97.79%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -222,7 +222,7 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 | `language/literals` | 536 | 535 | 1 | **99.81%** |
 | `built-ins/RegExp` | 1,883 | 1,869 | 14 | **99.26%** |
 | `built-ins/Set` | 383 | 380 | 3 | **99.22%** |
-| `built-ins/Object` | 3,411 | 3,383 | 28 | **99.18%** |
+| `built-ins/Object` | 3,411 | 3,384 | 27 | **99.21%** |
 | `built-ins/Number` | 340 | 337 | 3 | **99.12%** |
 | `built-ins/String` | 1,223 | 1,212 | 11 | **99.10%** |
 | `built-ins/Date` | 610 | 602 | 8 | **98.69%** |
@@ -232,7 +232,7 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 | `language/statements` | 9,452 | 9,185 | 267 | **97.18%** |
 | `built-ins/Error` | 93 | 89 | 4 | **95.70%** |
 | `language/types` | 113 | 108 | 5 | **95.58%** |
-| `built-ins/Array` | 3,089 | 2,947 | 142 | **95.40%** |
+| `built-ins/Array` | 3,089 | 2,955 | 134 | **95.66%** |
 | `built-ins/JSON` | 166 | 155 | 11 | **93.37%** |
 
 #### 13 ES2025/2026 Pillar Suites (`4,501 / 4,547` = `98.99%`)
