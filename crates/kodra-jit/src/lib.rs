@@ -12608,7 +12608,7 @@ fn compile_boxed_body(
                             };
                             b.ins().jump(done, &[val.into()]);
                             None
-                        } else {
+                        } else if ic.pic_len as usize >= kodra_bytecode::PIC_MAX {
                             let stub_probe = b.create_block();
                             b.set_cold_block(stub_probe);
                             let val = pic::emit_load_ic_given_obj(
@@ -12638,6 +12638,21 @@ fn compile_boxed_body(
                                 slow,
                                 done,
                             );
+                            None
+                        } else {
+                            let val = pic::emit_load_ic_given_obj(
+                                &mut b,
+                                ptr_ty,
+                                mem_trusted,
+                                obj_addr,
+                                obj_shape,
+                                objs_ptr,
+                                ov_hdrs_ptr,
+                                ic,
+                                false,
+                                slow,
+                            );
+                            b.ins().jump(done, &[val.into()]);
                             None
                         };
 
@@ -12727,8 +12742,6 @@ fn compile_boxed_body(
                                     &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
                                 )
                             };
-                        let stub_probe = b.create_block();
-                        b.set_cold_block(stub_probe);
                         emit_runtime_2way_ic_given_obj(
                             &mut b,
                             ptr_ty,
@@ -12737,20 +12750,6 @@ fn compile_boxed_body(
                             obj_addr,
                             obj_shape,
                             cell_ptr,
-                            stub_probe,
-                            done,
-                        );
-
-                        b.switch_to_block(stub_probe);
-                        emit_prop_stub_cache_probe(
-                            &mut b,
-                            ptr_ty,
-                            mem_trusted,
-                            vm_ptr,
-                            objs_ptr,
-                            obj_addr,
-                            obj_shape,
-                            ic.atom,
                             slow,
                             done,
                         );
