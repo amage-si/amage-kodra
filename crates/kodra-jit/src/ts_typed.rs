@@ -28,7 +28,7 @@ use kodra_ast::atoms;
 use kodra_bytecode::{Chunk, Constant, Op, TsTypeHint};
 use kodra_vm::heap::{Heap, NO_OVERFLOW};
 use kodra_vm::{
-    ObjKind, Value, Vm, FLAG_HAS_OWN_META, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
+    ObjKind, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -83,7 +83,7 @@ impl StrElemIcCell {
 
 /// Local `extern "C"` miss-fill helper for `StrElemIcCell`.
 ///
-/// Verifies `ObjKind::Plain && (flags & FLAG_HAS_OWN_META) == 0`, checks `accessors`,
+/// Verifies `ObjKind::Plain && !shape.has_own_accessor`, checks `accessors`,
 /// resolves own data slot, fills MRU way (wiping stale entries when `gc_gen` changes),
 /// and returns the property `Value::bits()`. Returns `Value::EMPTY.bits()` on prototype/
 /// missing/accessor/non-plain so caller falls back cleanly to `h.get_elem`.
@@ -102,7 +102,7 @@ pub extern "C" fn jit_get_str_elem_fill_ic(
         return Value::EMPTY.bits();
     };
     let obj = vm_ref.heap.objects[oid as usize];
-    if obj.kind != ObjKind::Plain || (obj.flags & FLAG_HAS_OWN_META) != 0 {
+    if obj.kind != ObjKind::Plain || vm_ref.heap.shapes.get(obj.shape).has_own_accessor {
         return Value::EMPTY.bits();
     }
     let s = vm_ref.heap.str_ref(sid);
@@ -165,11 +165,9 @@ pub fn emit_str_elem_ic_lookup(
     let obj_off = b.ins().ishl_imm_u(oid, 6);
     let obj_addr = b.ins().iadd(objs_ptr, obj_off);
 
-    // Check `obj.kind == Plain (0) && (obj.flags & FLAG_HAS_OWN_META) == 0` in 1 load!
-    let kind_flags = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
-    let mask = ((FLAG_HAS_OWN_META as i64) << 8) | 0xFF;
-    let masked = b.ins().band_imm_u(kind_flags, mask);
-    let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+    // Check `obj.kind == Plain (0)` (own accessors are excluded via Shape::has_own_accessor).
+    let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+    let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
     let chk_gc = b.create_block();
     b.ins().brif(plain_ok, chk_gc, &[], slow, &[]);
 

@@ -9,8 +9,7 @@ use kodra_bytecode::{Chunk, Op, PicEntry, PropIc, PIC_MAX};
 use kodra_vm::heap::UpvalueState;
 use kodra_vm::value::CANONICAL_NAN;
 use kodra_vm::{
-    ObjKind, TypedArrayKind, Value, Vm, FLAG_HAS_OWN_META, INLINE_SLOTS, JIT_EXCEPTION_BITS,
-    TAG_INT, TAG_PRIM,
+    ObjKind, TypedArrayKind, Value, Vm, INLINE_SLOTS, JIT_EXCEPTION_BITS, TAG_INT, TAG_PRIM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -49,6 +48,9 @@ pub enum KnownBuiltin {
     StrSubstring,
     StrReplaceAll,
     ArrJoin,
+    ArrPush,
+    ArrIsArray,
+    RegExpTest,
 }
 
 /// Compile-time resolved target for a `Call` or `CallThis` site, guarded at runtime by
@@ -83,6 +85,7 @@ pub fn is_proto_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
         | KnownBuiltin::WeakMapHas => argc == 1,
         KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => argc == 2,
         KnownBuiltin::ArrJoin => argc == 0 || argc == 1,
+        KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest => argc == 1,
         _ => false,
     }
 }
@@ -159,8 +162,8 @@ pub fn is_math_builtin_arity_ok(kb: KnownBuiltin, argc: usize) -> bool {
     }
 }
 
-/// Resolves a fused `GetGlobal 'Math'` + `GetProp` + `CallThis` site (even when `ic.state == 0`)
-/// to `(math_bits, math_oid, math_shape_id, slot, expected_fn_bits, KnownBuiltin)`.
+/// Resolves a fused `GetGlobal 'Math'|'Array'` + `GetProp` + `CallThis` site (even when `ic.state == 0`)
+/// to `(recv_bits, recv_oid, recv_shape_id, slot, expected_fn_bits, KnownBuiltin)`.
 pub fn resolve_fused_math_own_builtin(
     vm: &Vm,
     chunk: &Chunk,
@@ -171,37 +174,49 @@ pub fn resolve_fused_math_own_builtin(
 ) -> Option<(u64, u32, u32, u16, u64, KnownBuiltin)> {
     let recv_reg = chunk.code[get_pc].a;
     let mut k = get_pc;
-    let mut is_math_global = false;
+    let mut global_atom: Option<Atom> = None;
     while k > 0 && !leaders.contains(&k) {
         k -= 1;
         let prev = chunk.code[k];
         if pic::instr_writes_reg(prev) == Some(recv_reg) {
-            is_math_global = prev.op == Op::GetGlobal && Atom(prev.get_u32()) == atoms::MATH;
+            if prev.op == Op::GetGlobal {
+                let a = Atom(prev.get_u32());
+                if a == atoms::MATH || a == atoms::ARRAY {
+                    global_atom = Some(a);
+                }
+            }
             break;
         }
     }
-    if !is_math_global {
+    let g_atom = global_atom?;
+    let recv_val = vm.get_global(g_atom)?;
+    let recv_oid = recv_val.as_obj_id()?;
+    let recv_obj = vm.heap.objects.get(recv_oid as usize)?;
+    if g_atom == atoms::MATH {
+        if recv_obj.kind != ObjKind::Plain {
+            return None;
+        }
+    } else if recv_obj.kind != ObjKind::NativeFn || !vm.heap.is_proto(recv_oid) {
         return None;
     }
-    let math_val = vm.get_global(atoms::MATH)?;
-    let math_oid = math_val.as_obj_id()?;
-    let math_obj = vm.heap.objects.get(math_oid as usize)?;
-    if math_obj.kind != ObjKind::Plain {
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(recv_oid, atom)) {
         return None;
     }
-    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(math_oid, atom)) {
-        return None;
-    }
-    let slot = vm.heap.shapes.get(math_obj.shape).lookup(atom)?;
-    let fn_val = vm.heap.get_slot(math_oid, slot);
+    let slot = vm.heap.shapes.get(recv_obj.shape).lookup(atom)?;
+    let fn_val = vm.heap.get_slot(recv_oid, slot);
     let kb = classify_builtin(vm, fn_val)?;
-    if !is_math_builtin_arity_ok(kb, argc) {
+    let arity_ok = if g_atom == atoms::MATH {
+        is_math_builtin_arity_ok(kb, argc)
+    } else {
+        kb == KnownBuiltin::ArrIsArray && argc == 1
+    };
+    if !arity_ok {
         return None;
     }
     Some((
-        math_val.bits(),
-        math_oid,
-        math_obj.shape,
+        recv_val.bits(),
+        recv_oid,
+        recv_obj.shape,
         slot,
         fn_val.bits(),
         kb,
@@ -214,6 +229,17 @@ pub fn classify_builtin(vm: &Vm, fn_val: Value) -> Option<KnownBuiltin> {
     let obj = vm.heap.objects.get(fn_oid as usize)?;
     if obj.kind != ObjKind::NativeFn {
         return None;
+    }
+    if fn_oid != u32::MAX {
+        if fn_oid == vm.orig_regexp_test_oid {
+            return Some(KnownBuiltin::RegExpTest);
+        }
+        if fn_oid == vm.orig_array_push_oid {
+            return Some(KnownBuiltin::ArrPush);
+        }
+        if fn_oid == vm.orig_array_is_array_oid {
+            return Some(KnownBuiltin::ArrIsArray);
+        }
     }
     let native = vm.heap.native_fns.get(obj.extra as usize)?;
 
@@ -359,11 +385,33 @@ fn resolve_getprop_callee_at_pc(
             }
             None
         }
-        0 => {
-            // Even if `ic` is still cold (`state == 0`), if `recv_reg` came directly from
-            // `GetGlobal 'Math'`, resolve `Math.<prop>`. Otherwise, if `ic.atom` matches an
-            // unmodified `String.prototype.<method>`, resolve it too (still guarded by
-            // `callee == expected_bits` at runtime!).
+        4 => {
+            let n = (ic.pic_len as usize).min(ic.entries.len());
+            if n == 0 {
+                return None;
+            }
+            let mut common: Option<Value> = None;
+            for i in 0..n {
+                let e = ic.entries[i];
+                if e.kind != 3 {
+                    return None;
+                }
+                let (proto_obj, slot, val) =
+                    pic::resolve_proto_prop_for_shape(vm, e.shape_id, ic.atom)?;
+                if proto_obj != e.proto_obj || slot != e.slot {
+                    return None;
+                }
+                match common {
+                    None => common = Some(val),
+                    Some(prev) if prev == val => {}
+                    Some(_) => return None,
+                }
+            }
+            common.map(|v| (v, None))
+        }
+        0 | 255 => {
+            // Even if `ic` is cold (`state == 0`) or megamorphic (`state == 255`), resolve known
+            // built-in callees — EVERY returned target is guarded at runtime by `callee == expected_bits`!
             let mut k = get_pc;
             while k > 0 && !leaders.contains(&k) {
                 k -= 1;
@@ -371,7 +419,7 @@ fn resolve_getprop_callee_at_pc(
                 if pic::instr_writes_reg(prev) == Some(recv_reg) {
                     if prev.op == Op::GetGlobal {
                         let atom = Atom(prev.get_u32());
-                        if atom == atoms::MATH {
+                        if atom == atoms::MATH || atom == atoms::ARRAY {
                             let gv = vm.get_global(atom)?;
                             let oid = gv.as_obj_id()?;
                             let val = vm.heap.get_own_prop(oid, ic.atom)?;
@@ -380,6 +428,15 @@ fn resolve_getprop_callee_at_pc(
                     }
                     break;
                 }
+            }
+            if ic.atom == atoms::PUSH && vm.orig_array_push_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_array_push_oid), None));
+            }
+            if ic.atom == atoms::TEST && vm.orig_regexp_test_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_regexp_test_oid), None));
+            }
+            if ic.atom == atoms::IS_ARRAY && vm.orig_array_is_array_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_array_is_array_oid), None));
             }
             if let Some((fn_val, _)) = resolve_string_proto_builtin_fn(vm, ic.atom) {
                 return Some((fn_val, None));
@@ -463,6 +520,8 @@ pub fn scan_callee_guarded_calls(
                 | KnownBuiltin::WeakMapHas => is_call_this && argc == 1,
                 KnownBuiltin::MapSet | KnownBuiltin::WeakMapSet => is_call_this && argc == 2,
                 KnownBuiltin::ArrJoin => is_call_this && (argc == 0 || argc == 1),
+                KnownBuiltin::ArrPush | KnownBuiltin::RegExpTest => is_call_this && argc == 1,
+                KnownBuiltin::ArrIsArray => argc == 1,
                 KnownBuiltin::StrTrim
                 | KnownBuiltin::StrToLower
                 | KnownBuiltin::StrStartsWith
@@ -644,6 +703,15 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
                     last_getprop_atom[dst] = None;
                 }
             }
+            Op::NewArray => {
+                if dst < max_regs {
+                    ctor_root_shape[dst] =
+                        (vm.heap.array_proto != u32::MAX).then_some(vm.heap.array_root_shape);
+                    last_global[dst] = None;
+                    reg_alias[dst] = None;
+                    last_getprop_atom[dst] = None;
+                }
+            }
             Op::Construct => {
                 if dst < max_regs {
                     let root = last_global
@@ -658,6 +726,9 @@ pub fn synthesize_cold_prop_ics(vm: &Vm, chunk: &Chunk) -> Vec<PropIc> {
                             "Set" if vm.heap.set_proto != u32::MAX => Some(vm.heap.set_root_shape),
                             "WeakMap" if vm.heap.weak_map_proto != u32::MAX => {
                                 Some(vm.heap.weak_map_root_shape)
+                            }
+                            "RegExp" if vm.heap.regexp_proto != u32::MAX => {
+                                Some(vm.heap.regexp_root_shape)
                             }
                             _ => None,
                         });
@@ -1177,7 +1248,7 @@ pub extern "C" fn jit_get_own_str_prop_slot(
         return Value::EMPTY.bits();
     };
     let obj = vm.heap.objects[oid as usize];
-    if obj.kind != ObjKind::Plain || (obj.flags & FLAG_HAS_OWN_META) != 0 {
+    if obj.kind != ObjKind::Plain || vm.heap.shapes.get(obj.shape).has_own_accessor {
         return Value::EMPTY.bits();
     }
     let s = vm.heap.str_ref(sid);

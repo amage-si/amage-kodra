@@ -20,10 +20,11 @@ use kodra_bytecode::{Chunk, Op};
 use kodra_diag::JitTier;
 use kodra_vm::heap::{ClosureHeader, UpvalueState};
 use kodra_vm::{
-    jit_helpers, jit_v06_helpers, JitBackend, JitCompileOutcome, JitFn, Value, Vm, INLINE_SLOTS,
-    JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
-    JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, TAG_BIGINT, TAG_INT, TAG_OBJ, TAG_PRIM,
-    TAG_STR,
+    jit_helpers, jit_v06_helpers, ConstructIcCell, InstanceofIcCell, JitBackend,
+    JitCompileOutcome, JitFn, PropStubEntry, Value, Vm, INLINE_SLOTS, JIT_BAILOUT_BITS,
+    JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL,
+    JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT,
+    TAG_BIGINT, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, TAG_SYM,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -52,6 +53,8 @@ pub struct CraneliftJit {
     site_shape_cells: Vec<Box<u32>>,
     ic_cells: Vec<Box<[u32; 4]>>,
     str_elem_ic_cells: Vec<Box<ts_typed::StrElemIcCell>>,
+    instanceof_ic_cells: Vec<Box<InstanceofIcCell>>,
+    construct_ic_cells: Vec<Box<ConstructIcCell>>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +86,7 @@ struct HelperIds {
     new_object_literal: FuncId,
     new_array: FuncId,
     call: FuncId,
-    construct: FuncId,
+    construct_fill_ic: FuncId,
     concat_str: FuncId,
     js_typeof: FuncId,
     create_closure: FuncId,
@@ -130,6 +133,9 @@ struct HelperIds {
     str_replace_all_fast: FuncId,
     str_replace_all3_fast: FuncId,
     arr_join_fast: FuncId,
+    arr_push1_fast: FuncId,
+    arr_is_array_fast: FuncId,
+    regexp_test_fast: FuncId,
     arr_filter_map_reduce_fast: FuncId,
     gc_safepoint_prepare: FuncId,
     // v0.6 full-opcode & try/catch helpers
@@ -137,7 +143,7 @@ struct HelperIds {
     typeof_global: FuncId,
     pow: FuncId,
     op_in: FuncId,
-    instanceof: FuncId,
+    instanceof_fill_ic: FuncId,
     array_push: FuncId,
     array_spread: FuncId,
     object_spread: FuncId,
@@ -184,7 +190,7 @@ struct HelperRefs {
     new_object_literal: FuncRef,
     new_array: FuncRef,
     call: FuncRef,
-    construct: FuncRef,
+    construct_fill_ic: FuncRef,
     concat_str: FuncRef,
     js_typeof: FuncRef,
     create_closure: FuncRef,
@@ -232,6 +238,9 @@ struct HelperRefs {
     str_replace_all_fast: FuncRef,
     str_replace_all3_fast: FuncRef,
     arr_join_fast: FuncRef,
+    arr_push1_fast: FuncRef,
+    arr_is_array_fast: FuncRef,
+    regexp_test_fast: FuncRef,
     arr_filter_map_reduce_fast: FuncRef,
     gc_safepoint_prepare: FuncRef,
     // v0.6 full-opcode & try/catch helpers
@@ -239,7 +248,7 @@ struct HelperRefs {
     typeof_global: FuncRef,
     pow: FuncRef,
     op_in: FuncRef,
-    instanceof: FuncRef,
+    instanceof_fill_ic: FuncRef,
     array_push: FuncRef,
     array_spread: FuncRef,
     object_spread: FuncRef,
@@ -287,7 +296,7 @@ impl HelperIds {
             new_object_literal: module.declare_func_in_func(self.new_object_literal, func),
             new_array: module.declare_func_in_func(self.new_array, func),
             call: module.declare_func_in_func(self.call, func),
-            construct: module.declare_func_in_func(self.construct, func),
+            construct_fill_ic: module.declare_func_in_func(self.construct_fill_ic, func),
             concat_str: module.declare_func_in_func(self.concat_str, func),
             js_typeof: module.declare_func_in_func(self.js_typeof, func),
             create_closure: module.declare_func_in_func(self.create_closure, func),
@@ -337,6 +346,9 @@ impl HelperIds {
             str_replace_all_fast: module.declare_func_in_func(self.str_replace_all_fast, func),
             str_replace_all3_fast: module.declare_func_in_func(self.str_replace_all3_fast, func),
             arr_join_fast: module.declare_func_in_func(self.arr_join_fast, func),
+            arr_push1_fast: module.declare_func_in_func(self.arr_push1_fast, func),
+            arr_is_array_fast: module.declare_func_in_func(self.arr_is_array_fast, func),
+            regexp_test_fast: module.declare_func_in_func(self.regexp_test_fast, func),
             arr_filter_map_reduce_fast: module
                 .declare_func_in_func(self.arr_filter_map_reduce_fast, func),
             gc_safepoint_prepare: module.declare_func_in_func(self.gc_safepoint_prepare, func),
@@ -344,7 +356,7 @@ impl HelperIds {
             typeof_global: module.declare_func_in_func(self.typeof_global, func),
             pow: module.declare_func_in_func(self.pow, func),
             op_in: module.declare_func_in_func(self.op_in, func),
-            instanceof: module.declare_func_in_func(self.instanceof, func),
+            instanceof_fill_ic: module.declare_func_in_func(self.instanceof_fill_ic, func),
             array_push: module.declare_func_in_func(self.array_push, func),
             array_spread: module.declare_func_in_func(self.array_spread, func),
             object_spread: module.declare_func_in_func(self.object_spread, func),
@@ -388,6 +400,14 @@ const VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET: i32 =
 const VM_GC_REQUESTED_OFFSET: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
 const VM_JIT_ENTRY_FLAGS_PTR_OFFSET: i32 =
     std::mem::offset_of!(Vm, jit_entry_flags_ptr) as i32;
+const VM_TYPEOF_STR_BITS_OFFSET: i32 = std::mem::offset_of!(Vm, typeof_str_bits) as i32;
+const VM_HAS_SPARSE_ARRAYS_OFFSET: i32 = std::mem::offset_of!(Vm, has_sparse_arrays) as i32;
+const VM_IC_VALID_EPOCH_OFFSET: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
+const VM_PROP_STUB_CACHE_PTR_OFFSET: i32 = std::mem::offset_of!(Vm, prop_stub_cache_ptr) as i32;
+const VM_PROP_STUB_EPOCH_OFFSET: i32 = std::mem::offset_of!(Vm, prop_stub_epoch) as i32;
+const VM_CURRENT_NEW_TARGET_OFFSET: i32 = std::mem::offset_of!(Vm, current_new_target) as i32;
+/// Bit 6 of `JsObject.flags`: object is a JS Iterator (must match `kodra_vm::builtins::FLAG_IS_ITERATOR`).
+const FLAG_IS_ITERATOR: u8 = 1 << 6;
 
 /// Conservative depth limit for generic indirect JIT-to-JIT closure calls (falls back to `h.call`
 /// above this threshold so deep recursion still hits the exact `MAX_REENTRANT_JIT_DEPTH` check).
@@ -406,7 +426,28 @@ const _: () = assert!(std::mem::offset_of!(kodra_vm::heap::JsObject, extra) == 8
 const _: () = assert!(std::mem::offset_of!(kodra_vm::heap::JsObject, overflow) == 12);
 const _: () = assert!(std::mem::offset_of!(kodra_vm::heap::JsObject, inline_slots) == 16);
 const _: () = assert!(kodra_vm::ObjKind::Plain as u8 == 0);
+const _: () = assert!(kodra_vm::ObjKind::Closure as u8 == 2);
+const _: () = assert!(kodra_vm::ObjKind::NativeFn as u8 == 3);
+const _: () = assert!(kodra_vm::ObjKind::BoundFn as u8 == 4);
+const _: () = assert!(kodra_vm::ObjKind::Proxy as u8 == 16);
 const _: () = assert!(kodra_vm::FLAG_HAS_OWN_META == 0x80);
+const _: () = assert!(std::mem::size_of::<PropStubEntry>() == 16);
+const _: () = assert!(std::mem::offset_of!(PropStubEntry, shape_id) == 0);
+const _: () = assert!(std::mem::offset_of!(PropStubEntry, atom_id) == 4);
+const _: () = assert!(std::mem::offset_of!(PropStubEntry, enc) == 8);
+const _: () = assert!(std::mem::offset_of!(PropStubEntry, proto_oid) == 12);
+const _: () = assert!(std::mem::size_of::<InstanceofIcCell>() == 24);
+const _: () = assert!(std::mem::offset_of!(InstanceofIcCell, lhs_shape) == 0);
+const _: () = assert!(std::mem::offset_of!(InstanceofIcCell, rhs_oid) == 4);
+const _: () = assert!(std::mem::offset_of!(InstanceofIcCell, target_proto) == 8);
+const _: () = assert!(std::mem::offset_of!(InstanceofIcCell, result) == 12);
+const _: () = assert!(std::mem::offset_of!(InstanceofIcCell, epoch) == 16);
+const _: () = assert!(std::mem::size_of::<ConstructIcCell>() == 24);
+const _: () = assert!(std::mem::offset_of!(ConstructIcCell, ctor_oid) == 0);
+const _: () = assert!(std::mem::offset_of!(ConstructIcCell, instance_shape) == 4);
+const _: () = assert!(std::mem::offset_of!(ConstructIcCell, ctor_chunk_idx) == 8);
+const _: () = assert!(std::mem::offset_of!(ConstructIcCell, direct_ok) == 12);
+const _: () = assert!(std::mem::offset_of!(ConstructIcCell, epoch) == 16);
 
 fn max_jit_depth_for_frame(est_frame_bytes: usize) -> usize {
     (JIT_STACK_BUDGET_BYTES / est_frame_bytes.max(64)).clamp(128, MAX_JIT_CALL_DEPTH)
@@ -495,7 +536,7 @@ extern "C" fn jit_get_prop_fill_ic(
     if let Some(oid) = Value::from_bits(obj).as_obj_id() {
         let hdr = vm_ref.heap.objects[oid as usize];
         if hdr.kind == kodra_vm::ObjKind::Plain
-            && (hdr.flags & kodra_vm::FLAG_HAS_OWN_META) == 0
+            && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
         {
             let chunk_idx = (site >> 32) as usize;
             let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
@@ -819,9 +860,15 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         "kodra_jit_new_object_literal",
         jit_helpers::jit_new_object_literal as *const u8,
     );
-    jb.symbol("kodra_jit_new_array", jit_helpers::jit_new_array as *const u8);
+    jb.symbol(
+        "kodra_jit_new_array",
+        kodra_vm::jit_fastpaths::jit_new_array_fast as *const u8,
+    );
     jb.symbol("kodra_jit_call", jit_helpers::jit_call_at as *const u8);
-    jb.symbol("kodra_jit_construct", jit_helpers::jit_construct_at as *const u8);
+    jb.symbol(
+        "kodra_jit_construct_fill_ic",
+        kodra_vm::jit_fastpaths::jit_construct_fill_ic as *const u8,
+    );
     jb.symbol("kodra_jit_concat_str", jit_helpers::jit_concat_str as *const u8);
     jb.symbol("kodra_jit_typeof", jit_helpers::jit_typeof as *const u8);
     jb.symbol(
@@ -989,6 +1036,18 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         kodra_vm::jit_fastpaths::jit_arr_join_fast as *const u8,
     );
     jb.symbol(
+        "kodra_jit_arr_push1_fast",
+        kodra_vm::jit_fastpaths::jit_array_push1_fast as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_arr_is_array_fast",
+        kodra_vm::jit_fastpaths::jit_array_is_array_fast as *const u8,
+    );
+    jb.symbol(
+        "kodra_jit_regexp_test_fast",
+        kodra_vm::jit_fastpaths::jit_regexp_test_fast as *const u8,
+    );
+    jb.symbol(
         "kodra_jit_arr_filter_map_reduce_fast",
         kodra_vm::jit_fastpaths::jit_arr_filter_map_reduce_fast as *const u8,
     );
@@ -1004,8 +1063,8 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
     jb.symbol("kodra_jit_pow", jit_v06_helpers::jit_pow as *const u8);
     jb.symbol("kodra_jit_in", jit_v06_helpers::jit_in as *const u8);
     jb.symbol(
-        "kodra_jit_instanceof",
-        jit_v06_helpers::jit_instanceof as *const u8,
+        "kodra_jit_instanceof_fill_ic",
+        kodra_vm::jit_fastpaths::jit_instanceof_fill_ic as *const u8,
     );
     jb.symbol(
         "kodra_jit_array_push",
@@ -1017,7 +1076,7 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
     );
     jb.symbol(
         "kodra_jit_object_spread",
-        jit_v06_helpers::jit_object_spread as *const u8,
+        kodra_vm::jit_fastpaths::jit_object_spread_fast as *const u8,
     );
     jb.symbol(
         "kodra_jit_delete_prop",
@@ -1115,7 +1174,7 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         new_object_literal: decl(&mut module, "kodra_jit_new_object_literal", &[ptr_ty, types::I32, types::I32, ptr_ty, types::I32], Some(types::I64))?,
         new_array: decl(&mut module, "kodra_jit_new_array", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
         call: decl(&mut module, "kodra_jit_call", &[ptr_ty, types::I64, types::I64, ptr_ty, types::I32, types::I64], Some(types::I64))?,
-        construct: decl(&mut module, "kodra_jit_construct", &[ptr_ty, types::I64, ptr_ty, types::I32, types::I64], Some(types::I64))?,
+        construct_fill_ic: decl(&mut module, "kodra_jit_construct_fill_ic", &[ptr_ty, ptr_ty, types::I64, ptr_ty, types::I32, types::I64], Some(types::I64))?,
         concat_str: decl(&mut module, "kodra_jit_concat_str", &[ptr_ty, ptr_ty, types::I32], Some(types::I64))?,
         js_typeof: decl(&mut module, "kodra_jit_typeof", &[ptr_ty, types::I64], Some(types::I64))?,
         create_closure: decl(&mut module, "kodra_jit_create_closure", &[ptr_ty, types::I32], Some(types::I64))?,
@@ -1393,6 +1452,24 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
             &[ptr_ty, types::I64, types::I64],
             Some(types::I64),
         )?,
+        arr_push1_fast: decl(
+            &mut module,
+            "kodra_jit_arr_push1_fast",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
+        arr_is_array_fast: decl(
+            &mut module,
+            "kodra_jit_arr_is_array_fast",
+            &[ptr_ty, types::I64],
+            Some(types::I64),
+        )?,
+        regexp_test_fast: decl(
+            &mut module,
+            "kodra_jit_regexp_test_fast",
+            &[ptr_ty, types::I64, types::I64],
+            Some(types::I64),
+        )?,
         arr_filter_map_reduce_fast: decl(
             &mut module,
             "kodra_jit_arr_filter_map_reduce_fast",
@@ -1436,10 +1513,10 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
             &[ptr_ty, types::I64, types::I64],
             Some(types::I64),
         )?,
-        instanceof: decl(
+        instanceof_fill_ic: decl(
             &mut module,
-            "kodra_jit_instanceof",
-            &[ptr_ty, types::I64, types::I64],
+            "kodra_jit_instanceof_fill_ic",
+            &[ptr_ty, ptr_ty, types::I64, types::I64],
             Some(types::I64),
         )?,
         array_push: decl(
@@ -1551,6 +1628,8 @@ impl CraneliftJit {
             site_shape_cells: Vec::new(),
             ic_cells: Vec::new(),
             str_elem_ic_cells: Vec::new(),
+            instanceof_ic_cells: Vec::new(),
+            construct_ic_cells: Vec::new(),
         })
     }
 }
@@ -4369,8 +4448,20 @@ fn emit_spec_range(
                 let is_arr =
                     b.ins()
                         .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
+                let flags = b.ins().load(types::I8, ec.mem_trusted, obj_addr, 5);
+                let iter_bit = b.ins().band_imm_u(flags, FLAG_IS_ITERATOR as i64);
+                let not_iter = b.ins().icmp_imm_s(IntCC::Equal, iter_bit, 0);
+                let has_sparse = b.ins().load(
+                    types::I8,
+                    ec.mem_trusted,
+                    ec.vm_ptr,
+                    VM_HAS_SPARSE_ARRAYS_OFFSET,
+                );
+                let no_sparse = b.ins().icmp_imm_s(IntCC::Equal, has_sparse, 0);
+                let arr_ok1 = b.ins().band(is_arr, not_iter);
+                let arr_ok = b.ins().band(arr_ok1, no_sparse);
                 let load_hdr = b.create_block();
-                b.ins().brif(is_arr, load_hdr, &[], ec.bail_block, &[]);
+                b.ins().brif(arr_ok, load_hdr, &[], ec.bail_block, &[]);
 
                 b.switch_to_block(load_hdr);
                 let extra32 = b.ins().load(types::I32, ec.mem_trusted, obj_addr, 8);
@@ -6501,7 +6592,7 @@ fn emit_inline_alloc_plain_obj(
 /// `(obj_addr, shape)` backed by pinned `[shape0, enc0, shape1, enc1]` at `cell_ptr`.
 /// Supports BOTH inline slots (`enc >= 0`, direct byte offset) and overflow slots
 /// (`enc < 0`, `ov_idx = enc & 0x7FFF_FFFF` via `vm.overflow_headers_ptr` at `[vm_ptr + 48]`).
-/// Guards `kind == Plain && (flags & FLAG_HAS_OWN_META) == 0` in 1 instruction on little-endian;
+/// Guards `kind == Plain` (own accessors are excluded via `Shape::has_own_accessor`);
 /// jumps to `done` with the loaded `Value` on hit, or `slow_call` on miss.
 #[allow(clippy::too_many_arguments)]
 fn emit_runtime_2way_ic_given_obj(
@@ -6516,26 +6607,9 @@ fn emit_runtime_2way_ic_given_obj(
     done: Block,
 ) {
     let chk_s0 = b.create_block();
-    #[cfg(target_endian = "little")]
-    {
-        let mask16 = (((kodra_vm::FLAG_HAS_OWN_META as u16) << 8) | 0x00FFu16) as i64;
-        let kf16 = b.ins().uload16(types::I32, mem_trusted, obj_addr, 4);
-        let masked = b.ins().band_imm_u(kf16, mask16);
-        let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, masked, 0);
-        b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
-    }
-    #[cfg(target_endian = "big")]
-    {
-        let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
-        let flags = b.ins().uload8(types::I32, mem_trusted, obj_addr, 5);
-        let is_plain = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
-        let meta = b
-            .ins()
-            .band_imm_u(flags, kodra_vm::FLAG_HAS_OWN_META as i64);
-        let no_meta = b.ins().icmp_imm_s(IntCC::Equal, meta, 0);
-        let plain_ok = b.ins().band(is_plain, no_meta);
-        b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
-    }
+    let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+    let plain_ok = b.ins().icmp_imm_s(IntCC::Equal, kind, 0);
+    b.ins().brif(plain_ok, chk_s0, &[], slow_call, &[]);
 
     b.switch_to_block(chk_s0);
     let cptr = b.ins().iconst(ptr_ty, cell_ptr as i64);
@@ -6589,6 +6663,143 @@ fn emit_runtime_2way_ic_given_obj(
     let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
     let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
     let ov_idx32 = b.ins().band_imm_u(enc, 0x7FFF_FFFF);
+    let ov_idx = b.ins().uextend(ptr_ty, ov_idx32);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+    let do_ov_load = b.create_block();
+    b.ins().brif(in_bounds, do_ov_load, &[], slow_call, &[]);
+
+    b.switch_to_block(do_ov_load);
+    let ov_ptr = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 0);
+    let ov_off = b.ins().ishl_imm_u(ov_idx, 3);
+    let ov_elem_addr = b.ins().iadd(ov_ptr, ov_off);
+    let val_ov = b.ins().load(types::I64, mem_trusted, ov_elem_addr, 0);
+    b.ins().jump(done, &[val_ov.into()]);
+}
+
+/// Emits an inline VM-wide `PropStubCache` (2048 × 16B direct-mapped) probe given already-unboxed
+/// `(obj_addr, shape)` for megamorphic or cold `Op::GetProp` sites (own inline, own overflow, and
+/// epoch-guarded prototype properties!). Never checks `FLAG_HAS_OWN_META`; own accessors are
+/// excluded by `Shape::has_own_accessor` inside `Vm::record_prop_stub`.
+/// Jumps to `done(val)` on cache hit, or `slow_call` on miss.
+#[allow(clippy::too_many_arguments)]
+fn emit_prop_stub_cache_probe(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
+    objs_ptr: ClVal,
+    obj_addr: ClVal,
+    shape: ClVal,
+    atom: kodra_ast::Atom,
+    slow_call: Block,
+    done: Block,
+) {
+    // Guard `obj.kind < Proxy (16)` (and `obj.kind == Plain` for virtual `length`/`name`/`size`).
+    let kind = b.ins().uload8(types::I32, mem_trusted, obj_addr, 4);
+    let kind_ok = if matches!(
+        atom,
+        kodra_ast::atoms::LENGTH | kodra_ast::atoms::NAME | kodra_ast::atoms::SIZE
+    ) {
+        b.ins()
+            .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Plain as i64)
+    } else {
+        b.ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, kind, kodra_vm::ObjKind::Proxy as i64)
+    };
+    let probe_blk = b.create_block();
+    b.ins().brif(kind_ok, probe_blk, &[], slow_call, &[]);
+
+    b.switch_to_block(probe_blk);
+    let mult_c = b
+        .ins()
+        .iconst(types::I32, (PROP_STUB_HASH_MULT as i32) as i64);
+    let prod = b.ins().imul(shape, mult_c);
+    let atom_c = b.ins().iconst(types::I32, (atom.0 as i32) as i64);
+    let xored = b.ins().bxor(prod, atom_c);
+    let idx32 = b.ins().band_imm_u(xored, PROP_STUB_CACHE_MASK as i64);
+    let idx_p = b.ins().uextend(ptr_ty, idx32);
+    let entry_off = b.ins().ishl_imm_u(idx_p, 4);
+    let cache_ptr = b
+        .ins()
+        .load(ptr_ty, mem_trusted, vm_ptr, VM_PROP_STUB_CACHE_PTR_OFFSET);
+    let entry_ptr = b.ins().iadd(cache_ptr, entry_off);
+
+    let pair_ok = {
+        #[cfg(target_endian = "little")]
+        {
+            let shape64 = b.ins().uextend(types::I64, shape);
+            let atom_hi = b.ins().iconst(types::I64, ((atom.0 as u64) << 32) as i64);
+            let exp_pair = b.ins().bor(shape64, atom_hi);
+            let act_pair = b.ins().load(types::I64, mem_trusted, entry_ptr, 0);
+            b.ins().icmp(IntCC::Equal, act_pair, exp_pair)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let es = b.ins().load(types::I32, mem_trusted, entry_ptr, 0);
+            let ea = b.ins().load(types::I32, mem_trusted, entry_ptr, 4);
+            let ms = b.ins().icmp(IntCC::Equal, es, shape);
+            let ma = b.ins().icmp(IntCC::Equal, ea, atom_c);
+            b.ins().band(ms, ma)
+        }
+    };
+    let hit_entry = b.create_block();
+    b.ins().brif(pair_ok, hit_entry, &[], slow_call, &[]);
+
+    b.switch_to_block(hit_entry);
+    let enc32 = b.ins().load(types::I32, mem_trusted, entry_ptr, 8);
+    let proto_oid32 = b.ins().load(types::I32, mem_trusted, entry_ptr, 12);
+    let is_own = b.ins().icmp_imm_s(IntCC::Equal, proto_oid32, -1i64);
+    let proto_blk = b.create_block();
+    let read_slot_blk = b.create_block();
+    b.append_block_param(read_slot_blk, ptr_ty);
+    b.ins()
+        .brif(is_own, read_slot_blk, &[obj_addr.into()], proto_blk, &[]);
+
+    b.switch_to_block(proto_blk);
+    let stub_ep = b
+        .ins()
+        .load(types::I64, mem_trusted, vm_ptr, VM_PROP_STUB_EPOCH_OFFSET);
+    let cur_ep = b.ins().load(types::I64, mem_trusted, vm_ptr, 56);
+    let ep_ok = b.ins().icmp(IntCC::Equal, stub_ep, cur_ep);
+    let proto_ok_blk = b.create_block();
+    b.ins().brif(ep_ok, proto_ok_blk, &[], slow_call, &[]);
+
+    b.switch_to_block(proto_ok_blk);
+    let poid_p = b.ins().uextend(ptr_ty, proto_oid32);
+    let p_off = b.ins().ishl_imm_u(poid_p, 6);
+    let proto_addr = b.ins().iadd(objs_ptr, p_off);
+    b.ins().jump(read_slot_blk, &[proto_addr.into()]);
+
+    b.switch_to_block(read_slot_blk);
+    let target_addr = b.block_params(read_slot_blk)[0];
+    let is_inline = b
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThan, enc32, INLINE_SLOTS as i64);
+    let inline_blk = b.create_block();
+    let ov_blk = b.create_block();
+    b.ins().brif(is_inline, inline_blk, &[], ov_blk, &[]);
+
+    b.switch_to_block(inline_blk);
+    let enc_p = b.ins().uextend(ptr_ty, enc32);
+    let byte_off = b.ins().ishl_imm_u(enc_p, 3);
+    let slot_base = b.ins().iadd(target_addr, byte_off);
+    let val_in = b.ins().load(types::I64, mem_trusted, slot_base, 16);
+    b.ins().jump(done, &[val_in.into()]);
+
+    b.switch_to_block(ov_blk);
+    let ov_id32 = b.ins().load(types::I32, mem_trusted, target_addr, 12);
+    let no_ov_c = b.ins().iconst(types::I32, -1);
+    let is_no_ov = b.ins().icmp(IntCC::Equal, ov_id32, no_ov_c);
+    let chk_len = b.create_block();
+    b.ins().brif(is_no_ov, slow_call, &[], chk_len, &[]);
+
+    b.switch_to_block(chk_len);
+    let ov_hdrs_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 48);
+    let ov_id = b.ins().uextend(ptr_ty, ov_id32);
+    let hdr_off = b.ins().ishl_imm_u(ov_id, 4);
+    let hdr_addr = b.ins().iadd(ov_hdrs_ptr, hdr_off);
+    let ov_len = b.ins().load(ptr_ty, mem_trusted, hdr_addr, 8);
+    let ov_idx32 = b.ins().iadd_imm_s(enc32, -(INLINE_SLOTS as i64));
     let ov_idx = b.ins().uextend(ptr_ty, ov_idx32);
     let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
     let do_ov_load = b.create_block();
@@ -6842,7 +7053,7 @@ fn compute_verified_prop_info(
             }
             Op::GetProp => {
                 let ic = prop_ics[ins.b as usize];
-                if ic.state == 1 {
+                if ic.state == 1 && !pic::has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom) {
                     let mut in_hot_shape = false;
                     for (idx, &((r, sid), _)) in hot_shapes.iter().enumerate() {
                         if r == ins.a && sid == ic.shape_id {
@@ -6862,7 +7073,10 @@ fn compute_verified_prop_info(
                             st.2 |= 1u8 << ridx;
                         }
                     }
-                } else if ic.state == 0 || pic::validate_get_prop_ic_for_inline(vm, ic).is_some() {
+                } else if ic.state == 0
+                    || ic.state == 255
+                    || pic::validate_get_prop_ic_for_inline(vm, ic).is_some()
+                {
                     for (ridx, &(r, _)) in hot_reg_objs.iter().enumerate() {
                         if r == ins.a {
                             st.2 |= 1u8 << ridx;
@@ -6944,11 +7158,9 @@ fn compute_verified_prop_info(
             | Op::DefineComputedProp
             | Op::CloseUpvalues
             | Op::ConcatStr
-            | Op::Typeof
             | Op::TypeofGlobal
             | Op::Pow
             | Op::In
-            | Op::Instanceof
             | Op::ForInKeys
             | Op::IterInit
             | Op::IterNext
@@ -7059,6 +7271,7 @@ fn compute_verified_prop_info(
 /// its parameter shapes ONCE at function entry (bailing to `jit_deopt_interp` before any side
 /// effect), turning every `GetProp` on guarded parameters into a single unchecked `mov`!
 fn analyze_pure_entry_guard(
+    vm: &Vm,
     chunk: &Chunk,
     prop_ics: &[kodra_bytecode::PropIc],
     param_count: usize,
@@ -7090,7 +7303,11 @@ fn analyze_pure_entry_guard(
             Op::GetProp => {
                 let r = ins.a as usize;
                 let ic = prop_ics[ins.b as usize];
-                if r >= param_count || ic.state != 1 || (ic.slot as usize) >= INLINE_SLOTS {
+                if r >= param_count
+                    || ic.state != 1
+                    || (ic.slot as usize) >= INLINE_SLOTS
+                    || pic::has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom)
+                {
                     return None;
                 }
                 match param_shapes[r] {
@@ -7262,6 +7479,8 @@ fn compile_boxed_body(
     site_shape_cells: &mut Vec<Box<u32>>,
     ic_cells: &mut Vec<Box<[u32; 4]>>,
     str_elem_ic_cells: &mut Vec<Box<ts_typed::StrElemIcCell>>,
+    instanceof_ic_cells: &mut Vec<Box<InstanceofIcCell>>,
+    construct_ic_cells: &mut Vec<Box<ConstructIcCell>>,
 ) -> Option<()> {
     let target_config = module.target_config();
     let ptr_ty = target_config.pointer_type();
@@ -7605,7 +7824,7 @@ fn compile_boxed_body(
     };
     let pure_entry_guard = match entry_mode {
         BoxedEntryMode::DirectReg1 { .. } | BoxedEntryMode::DirectReg2 { .. } => {
-            analyze_pure_entry_guard(chunk, &prop_ics, param_count)
+            analyze_pure_entry_guard(vm, chunk, &prop_ics, param_count)
         }
         _ => None,
     };
@@ -7928,7 +8147,7 @@ fn compile_boxed_body(
     if chunk
         .code
         .iter()
-        .any(|ins| matches!(ins.op, Op::Call | Op::CallThis))
+        .any(|ins| matches!(ins.op, Op::Call | Op::CallThis | Op::Construct))
     {
         needs_indirect_jit_sig = true;
     }
@@ -8168,7 +8387,7 @@ fn compile_boxed_body(
                     && !sroa_plan.get_prop_at.contains_key(&pc) =>
             {
                 let ic = prop_ics[ins.b as usize];
-                if ic.state == 1 {
+                if ic.state == 1 && !pic::has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom) {
                     *shape_counts.entry((ins.a, ic.shape_id)).or_insert(0) += 1;
                     if (ic.slot as usize) < INLINE_SLOTS {
                         *prop_val_counts
@@ -8176,7 +8395,7 @@ fn compile_boxed_body(
                             .or_insert(0) += 1;
                     }
                     *reg_obj_counts.entry(ins.a).or_insert(0) += 1;
-                } else if matches!(ic.state, 0 | 3 | 4) {
+                } else if matches!(ic.state, 0 | 3 | 4 | 255) {
                     *reg_obj_counts.entry(ins.a).or_insert(0) += if ic.state == 0 { 1 } else { 2 };
                     reg_obj_has_poly.insert(ins.a);
                 }
@@ -9635,27 +9854,19 @@ fn compile_boxed_body(
             );
             let fl_addr = b.ins().iadd(flags_ptr, c_chunk);
             let c_flags = b.ins().load(types::I8, mem_trusted, fl_addr, 0);
+            let bad_mask = (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i64;
+            let bad_bits = b.ins().band_imm_u(c_flags, bad_mask);
+            let not_bad = b.ins().icmp_imm_s(IntCC::Equal, bad_bits, 0);
+            let safe_mask =
+                (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i64;
+            let safe_bits = b.ins().band_imm_u(c_flags, safe_mask);
+            let is_safe = b.ins().icmp_imm_s(IntCC::NotEqual, safe_bits, 0);
             let flags_ok = if is_call_this {
-                let bad_mask = (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i64;
-                let bad_bits = b.ins().band_imm_u(c_flags, bad_mask);
-                let not_bad = b.ins().icmp_imm_s(IntCC::Equal, bad_bits, 0);
-                let strict_bit =
-                    b.ins()
-                        .band_imm_u(c_flags, JIT_ENTRY_FLAG_STRICT_OR_ARROW as i64);
-                let is_strict = b.ins().icmp_imm_s(IntCC::NotEqual, strict_bit, 0);
                 let recv_is_obj = emit_is_tag(b, recv, TAG_OBJ);
-                let this_ok = b.ins().bor(is_strict, recv_is_obj);
+                let this_ok = b.ins().bor(is_safe, recv_is_obj);
                 b.ins().band(not_bad, this_ok)
             } else {
-                let req_mask = (JIT_ENTRY_FLAG_CLASS_CTOR
-                    | JIT_ENTRY_FLAG_ASYNC_OR_GEN
-                    | JIT_ENTRY_FLAG_STRICT_OR_ARROW) as i64;
-                let masked_fl = b.ins().band_imm_u(c_flags, req_mask);
-                b.ins().icmp_imm_s(
-                    IntCC::Equal,
-                    masked_fl,
-                    JIT_ENTRY_FLAG_STRICT_OR_ARROW as i64,
-                )
+                b.ins().band(not_bad, is_safe)
             };
             let jit_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
             let fn_off = b.ins().ishl_imm_u(c_chunk, 3);
@@ -10166,6 +10377,41 @@ fn compile_boxed_body(
                     let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
                     let ok = b.ins().icmp(IntCC::NotEqual, r, empty_c);
                     b.ins().brif(ok, done_blk, &[r.into()], slow_call, &[]);
+                }
+                intrinsics::KnownBuiltin::RegExpTest => {
+                    let call = b
+                        .ins()
+                        .call(h.regexp_test_fast, &[vm_ptr, recv, arg_vals[0]]);
+                    let r = b.inst_results(call)[0];
+                    let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                    let ok = b.ins().icmp(IntCC::NotEqual, r, empty_c);
+                    b.ins().brif(ok, done_blk, &[r.into()], slow_call, &[]);
+                }
+                intrinsics::KnownBuiltin::ArrPush => {
+                    let call = b
+                        .ins()
+                        .call(h.arr_push1_fast, &[vm_ptr, recv, arg_vals[0]]);
+                    let r = b.inst_results(call)[0];
+                    let empty_c = b.ins().iconst(types::I64, Value::EMPTY.bits() as i64);
+                    let ok = b.ins().icmp(IntCC::NotEqual, r, empty_c);
+                    let ok_blk = b.create_block();
+                    b.ins().brif(ok, ok_blk, &[], slow_call, &[]);
+                    b.switch_to_block(ok_blk);
+                    if !arr_cache.is_empty() {
+                        let z = b.ins().iconst(ptr_ty, 0);
+                        for ac in &arr_cache {
+                            b.def_var(ac.data_var, z);
+                        }
+                    }
+                    b.ins().jump(done_blk, &[r.into()]);
+                }
+                intrinsics::KnownBuiltin::ArrIsArray => {
+                    let call = b
+                        .ins()
+                        .call(h.arr_is_array_fast, &[vm_ptr, arg_vals[0]]);
+                    let r = b.inst_results(call)[0];
+                    emit_check_exc(b, r);
+                    b.ins().jump(done_blk, &[r.into()]);
                 }
                 _ => {
                     let res = intrinsics::emit_math_intrinsic_boxed(
@@ -11360,10 +11606,113 @@ fn compile_boxed_body(
                     invalidate_reg(&mut b, ins.dst);
                 }
                 Op::Typeof => {
+                    // Pure inline `typeof` reading GC-rooted `vm.typeof_str_bits[0..8]` —
+                    // ZERO `on_vm_mutating_call()` (keeps all loop-invariant SSA caches live!),
+                    // calling `h.js_typeof` ONLY for `ObjKind::Proxy` (still non-mutating!).
                     let v = b.use_var(reg_vars[ins.a as usize]);
-                    let call = b.ins().call(h.js_typeof, &[vm_ptr, v]);
-                    let res = b.inst_results(call)[0];
-                    on_vm_mutating_call(&mut b);
+                    let load_idx_blk = b.create_block();
+                    b.append_block_param(load_idx_blk, ptr_ty);
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+
+                    let prim_c = b.ins().iconst(types::I64, TAG_PRIM as i64);
+                    let is_num = b.ins().icmp(IntCC::UnsignedLessThan, v, prim_c);
+                    let idx_num = b.ins().iconst(ptr_ty, 3);
+                    let chk_tag = b.create_block();
+                    b.ins()
+                        .brif(is_num, load_idx_blk, &[idx_num.into()], chk_tag, &[]);
+
+                    b.switch_to_block(chk_tag);
+                    let hi = b.ins().ushr_imm_u(v, 48);
+                    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_OBJ >> 48) as i64);
+                    let obj_blk = b.create_block();
+                    let chk_str = b.create_block();
+                    b.ins().brif(is_obj, obj_blk, &[], chk_str, &[]);
+
+                    b.switch_to_block(obj_blk);
+                    let objs_ptr = b.use_var(objs_ptr_var);
+                    let oid32 = b.ins().ireduce(types::I32, v);
+                    let oid = b.ins().uextend(ptr_ty, oid32);
+                    let off = b.ins().ishl_imm_u(oid, 6);
+                    let addr = b.ins().iadd(objs_ptr, off);
+                    let kind = b.ins().uload8(types::I32, mem_trusted, addr, 4);
+                    let is_proxy = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Proxy as i64);
+                    let proxy_blk = b.create_block();
+                    b.set_cold_block(proxy_blk);
+                    let obj_non_proxy = b.create_block();
+                    b.ins().brif(is_proxy, proxy_blk, &[], obj_non_proxy, &[]);
+
+                    b.switch_to_block(obj_non_proxy);
+                    let k_sub = b
+                        .ins()
+                        .iadd_imm_s(kind, -(kodra_vm::ObjKind::Closure as i64));
+                    let is_fn = b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, k_sub, 2);
+                    let idx_fn = b.ins().iconst(ptr_ty, 7);
+                    let idx_obj = b.ins().iconst(ptr_ty, 1);
+                    let oidx = b.ins().select(is_fn, idx_fn, idx_obj);
+                    b.ins().jump(load_idx_blk, &[oidx.into()]);
+
+                    b.switch_to_block(proxy_blk);
+                    let pcall = b.ins().call(h.js_typeof, &[vm_ptr, v]);
+                    let pres = b.inst_results(pcall)[0];
+                    b.ins().jump(done, &[pres.into()]);
+
+                    b.switch_to_block(chk_str);
+                    let is_str = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_STR >> 48) as i64);
+                    let idx_str = b.ins().iconst(ptr_ty, 4);
+                    let chk_prim = b.create_block();
+                    b.ins()
+                        .brif(is_str, load_idx_blk, &[idx_str.into()], chk_prim, &[]);
+
+                    b.switch_to_block(chk_prim);
+                    let is_prim = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, hi, (TAG_PRIM >> 48) as i64);
+                    let prim_blk = b.create_block();
+                    let other_blk = b.create_block();
+                    b.set_cold_block(other_blk);
+                    b.ins().brif(is_prim, prim_blk, &[], other_blk, &[]);
+
+                    b.switch_to_block(prim_blk);
+                    let lo = b.ins().ireduce(types::I32, v);
+                    let is_null = b.ins().icmp_imm_s(IntCC::Equal, lo, 1);
+                    let lo_m2 = b.ins().iadd_imm_s(lo, -2);
+                    let is_bool = b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, lo_m2, 1);
+                    let idx_undef = b.ins().iconst(ptr_ty, 0);
+                    let idx_null = b.ins().iconst(ptr_ty, 1);
+                    let idx_bool = b.ins().iconst(ptr_ty, 2);
+                    let p0 = b.ins().select(is_null, idx_null, idx_undef);
+                    let pidx = b.ins().select(is_bool, idx_bool, p0);
+                    b.ins().jump(load_idx_blk, &[pidx.into()]);
+
+                    b.switch_to_block(other_blk);
+                    let is_sym = b.ins().icmp_imm_s(IntCC::Equal, hi, (TAG_SYM >> 48) as i64);
+                    let is_bi = b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, hi, (TAG_BIGINT >> 48) as i64);
+                    let idx_sym = b.ins().iconst(ptr_ty, 5);
+                    let idx_bi = b.ins().iconst(ptr_ty, 6);
+                    let idx_u2 = b.ins().iconst(ptr_ty, 0);
+                    let o0 = b.ins().select(is_bi, idx_bi, idx_u2);
+                    let o1 = b.ins().select(is_sym, idx_sym, o0);
+                    b.ins().jump(load_idx_blk, &[o1.into()]);
+
+                    b.switch_to_block(load_idx_blk);
+                    let tidx = b.block_params(load_idx_blk)[0];
+                    let tbl_base = b.ins().iadd_imm_s(vm_ptr, VM_TYPEOF_STR_BITS_OFFSET as i64);
+                    let toff = b.ins().ishl_imm_u(tidx, 3);
+                    let taddr = b.ins().iadd(tbl_base, toff);
+                    let tres = b.ins().load(types::I64, mem_trusted, taddr, 0);
+                    b.ins().jump(done, &[tres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
                     b.def_var(reg_vars[ins.dst as usize], res);
                     invalidate_reg(&mut b, ins.dst);
                 }
@@ -11894,15 +12243,17 @@ fn compile_boxed_body(
                         }
                     }
                     let obj = b.use_var(reg_vars[ins.a as usize]);
-                    let cached_shape_entry = if ic.state == 1 {
-                        shape_cache
-                            .iter()
-                            .enumerate()
-                            .find(|(_, sc)| sc.reg == ins.a && sc.shape_id == ic.shape_id)
-                            .map(|(idx, sc)| (idx, sc.var))
-                    } else {
-                        None
-                    };
+                    let cached_shape_entry =
+                        if ic.state == 1 && !pic::has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom)
+                        {
+                            shape_cache
+                                .iter()
+                                .enumerate()
+                                .find(|(_, sc)| sc.reg == ins.a && sc.shape_id == ic.shape_id)
+                                .map(|(idx, sc)| (idx, sc.var))
+                        } else {
+                            None
+                        };
 
                     if let Some((idx, v)) = cached_shape_entry {
                         let objs_ptr = b.use_var(objs_ptr_var);
@@ -12258,6 +12609,8 @@ fn compile_boxed_body(
                             b.ins().jump(done, &[val.into()]);
                             None
                         } else {
+                            let stub_probe = b.create_block();
+                            b.set_cold_block(stub_probe);
                             let val = pic::emit_load_ic_given_obj(
                                 &mut b,
                                 ptr_ty,
@@ -12268,9 +12621,23 @@ fn compile_boxed_body(
                                 ov_hdrs_ptr,
                                 ic,
                                 false,
-                                slow,
+                                stub_probe,
                             );
                             b.ins().jump(done, &[val.into()]);
+
+                            b.switch_to_block(stub_probe);
+                            emit_prop_stub_cache_probe(
+                                &mut b,
+                                ptr_ty,
+                                mem_trusted,
+                                vm_ptr,
+                                objs_ptr,
+                                obj_addr,
+                                obj_shape,
+                                ic.atom,
+                                slow,
+                                done,
+                            );
                             None
                         };
 
@@ -12360,6 +12727,8 @@ fn compile_boxed_body(
                                     &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
                                 )
                             };
+                        let stub_probe = b.create_block();
+                        b.set_cold_block(stub_probe);
                         emit_runtime_2way_ic_given_obj(
                             &mut b,
                             ptr_ty,
@@ -12368,6 +12737,20 @@ fn compile_boxed_body(
                             obj_addr,
                             obj_shape,
                             cell_ptr,
+                            stub_probe,
+                            done,
+                        );
+
+                        b.switch_to_block(stub_probe);
+                        emit_prop_stub_cache_probe(
+                            &mut b,
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            objs_ptr,
+                            obj_addr,
+                            obj_shape,
+                            ic.atom,
                             slow,
                             done,
                         );
@@ -12390,12 +12773,82 @@ fn compile_boxed_body(
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     } else {
+                        // Megamorphic (`ic.state == 255`) or unspecialized `GetProp`:
+                        // probe the VM-wide 2048-entry `PropStubCache` inline (own inline, own
+                        // overflow, and epoch-guarded prototype properties) before falling back
+                        // to cold `h.get_prop` + `on_vm_mutating_call()`!
+                        let objs_ptr = b.use_var(objs_ptr_var);
+                        let slow = b.create_block();
+                        b.set_cold_block(slow);
+                        let done = b.create_block();
+                        b.append_block_param(done, types::I64);
+
+                        let (obj_addr, obj_shape) =
+                            if let Some((ridx, rc)) = reg_obj_cache
+                                .iter()
+                                .enumerate()
+                                .find(|(_, rc)| rc.reg == ins.a)
+                            {
+                                let ca = b.use_var(rc.addr_var);
+                                let cs = b.use_var(rc.shape_var);
+                                let has_c = b.ins().icmp_imm_s(IntCC::NotEqual, ca, 0);
+                                if (verified_reg_objs_at_pc[pc] & (1u8 << ridx)) != 0 {
+                                    let got = b.create_block();
+                                    b.ins().brif(has_c, got, &[], slow, &[]);
+                                    b.switch_to_block(got);
+                                    (ca, cs)
+                                } else {
+                                    let cold = b.create_block();
+                                    let got = b.create_block();
+                                    b.append_block_param(got, ptr_ty);
+                                    b.append_block_param(got, types::I32);
+                                    b.ins()
+                                        .brif(has_c, got, &[ca.into(), cs.into()], cold, &[]);
+
+                                    b.switch_to_block(cold);
+                                    let (a, s) = pic::emit_unbox_obj_addr_and_shape(
+                                        &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
+                                    );
+                                    b.def_var(rc.addr_var, a);
+                                    b.def_var(rc.shape_var, s);
+                                    b.ins().jump(got, &[a.into(), s.into()]);
+
+                                    b.switch_to_block(got);
+                                    (b.block_params(got)[0], b.block_params(got)[1])
+                                }
+                            } else {
+                                pic::emit_unbox_obj_addr_and_shape(
+                                    &mut b, ptr_ty, mem_trusted, obj, objs_ptr, slow,
+                                )
+                            };
+
+                        emit_prop_stub_cache_probe(
+                            &mut b,
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            objs_ptr,
+                            obj_addr,
+                            obj_shape,
+                            ic.atom,
+                            slow,
+                            done,
+                        );
+
+                        b.switch_to_block(slow);
                         let ic_c = b.ins().iconst(types::I32, ic_idx as i64);
-                        let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
+                        let site_c = b.ins().iconst(
+                            types::I64,
+                            (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                        );
                         let call = b.ins().call(h.get_prop, &[vm_ptr, obj, ic_c, site_c]);
-                        let res = b.inst_results(call)[0];
-                        emit_check_exc(&mut b, res);
+                        let sres = b.inst_results(call)[0];
+                        emit_check_exc(&mut b, sres);
                         on_vm_mutating_call(&mut b);
+                        b.ins().jump(done, &[sres.into()]);
+
+                        b.switch_to_block(done);
+                        let res = b.block_params(done)[0];
                         b.def_var(reg_vars[ins.dst as usize], res);
                         invalidate_reg(&mut b, ins.dst);
                     }
@@ -13945,7 +14398,22 @@ fn compile_boxed_body(
                     let is_arr =
                         b.ins()
                             .icmp_imm_s(IntCC::Equal, kind, kodra_vm::ObjKind::Array as i64);
-                    b.ins().brif(is_arr, fast_len, &[], chk_ta, &[]);
+                    let chk_arr_dense = b.create_block();
+                    b.ins().brif(is_arr, chk_arr_dense, &[], chk_ta, &[]);
+
+                    b.switch_to_block(chk_arr_dense);
+                    let flags = b.ins().load(types::I8, mem_trusted, obj_addr, 5);
+                    let iter_bit = b.ins().band_imm_u(flags, FLAG_IS_ITERATOR as i64);
+                    let not_iter = b.ins().icmp_imm_s(IntCC::Equal, iter_bit, 0);
+                    let has_sparse = b.ins().load(
+                        types::I8,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_HAS_SPARSE_ARRAYS_OFFSET,
+                    );
+                    let no_sparse = b.ins().icmp_imm_s(IntCC::Equal, has_sparse, 0);
+                    let arr_dense_ok = b.ins().band(not_iter, no_sparse);
+                    b.ins().brif(arr_dense_ok, fast_len, &[], slow, &[]);
 
                     b.switch_to_block(fast_len);
                     let extra32 = b.ins().load(types::I32, mem_trusted, obj_addr, 8);
@@ -14528,10 +14996,19 @@ fn compile_boxed_body(
                                 let fast_blk = b.create_block();
                                 b.ins().brif(matched, fast_blk, &[], slow_call, &[]);
                                 b.switch_to_block(fast_blk);
-                                let res = intrinsics::emit_math_intrinsic_boxed(
-                                    &mut b, mem_plain, *builtin, &arg_vals, slow_call,
-                                );
-                                b.ins().jump(done_blk, &[res.into()]);
+                                if *builtin == intrinsics::KnownBuiltin::ArrIsArray {
+                                    let call = b
+                                        .ins()
+                                        .call(h.arr_is_array_fast, &[vm_ptr, arg_vals[0]]);
+                                    let r = b.inst_results(call)[0];
+                                    emit_check_exc(&mut b, r);
+                                    b.ins().jump(done_blk, &[r.into()]);
+                                } else {
+                                    let res = intrinsics::emit_math_intrinsic_boxed(
+                                        &mut b, mem_plain, *builtin, &arg_vals, slow_call,
+                                    );
+                                    b.ins().jump(done_blk, &[res.into()]);
+                                }
                             }
                             intrinsics::CalleeGuardedTarget::DirectJitClosure {
                                 expected_bits,
@@ -14726,46 +15203,71 @@ fn compile_boxed_body(
                                 expected_fn_bits,
                                 builtin,
                             } => {
-                                let exp_recv =
-                                    b.ins().iconst(types::I64, *expected_recv_bits as i64);
-                                let recv_ok = b.ins().icmp(IntCC::Equal, recv, exp_recv);
-                                let chk_shape = b.create_block();
-                                b.ins().brif(recv_ok, chk_shape, &[], slow_call, &[]);
+                                if *builtin == intrinsics::KnownBuiltin::ArrIsArray {
+                                    // `Array` carries `FLAG_IS_PROTO`, so any mutation to
+                                    // `Array.isArray` (including replacing with a getter) bumps `proto_epoch`.
+                                    let exp_recv =
+                                        b.ins().iconst(types::I64, *expected_recv_bits as i64);
+                                    let recv_ok = b.ins().icmp(IntCC::Equal, recv, exp_recv);
+                                    let cur_ep = b.ins().load(types::I64, mem_trusted, vm_ptr, 56);
+                                    let exp_ep = b
+                                        .ins()
+                                        .iconst(types::I64, expected_proto_epoch as i64);
+                                    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, exp_ep);
+                                    let fast_ok = b.ins().band(recv_ok, ep_ok);
+                                    let run_blk = b.create_block();
+                                    b.ins().brif(fast_ok, run_blk, &[], slow_call, &[]);
 
-                                b.switch_to_block(chk_shape);
-                                let math_off =
-                                    b.ins().iconst(ptr_ty, ((*recv_oid as usize) * 64) as i64);
-                                let math_addr = b.ins().iadd(objs_ptr, math_off);
-                                let shape = b.ins().load(types::I32, mem_trusted, math_addr, 0);
-                                let shape_ok = b.ins().icmp_imm_s(
-                                    IntCC::Equal,
-                                    shape,
-                                    *expected_shape_id as i64,
-                                );
-                                let chk_fn = b.create_block();
-                                b.ins().brif(shape_ok, chk_fn, &[], slow_call, &[]);
+                                    b.switch_to_block(run_blk);
+                                    let call = b
+                                        .ins()
+                                        .call(h.arr_is_array_fast, &[vm_ptr, arg_vals[0]]);
+                                    let r = b.inst_results(call)[0];
+                                    emit_check_exc(&mut b, r);
+                                    b.ins().jump(done_blk, &[r.into()]);
+                                } else {
+                                    let exp_recv =
+                                        b.ins().iconst(types::I64, *expected_recv_bits as i64);
+                                    let recv_ok = b.ins().icmp(IntCC::Equal, recv, exp_recv);
+                                    let chk_shape = b.create_block();
+                                    b.ins().brif(recv_ok, chk_shape, &[], slow_call, &[]);
 
-                                b.switch_to_block(chk_fn);
-                                let cur_fn = pic::emit_load_slot(
-                                    &mut b,
-                                    ptr_ty,
-                                    mem_trusted,
-                                    math_addr,
-                                    ov_hdrs_ptr,
-                                    *slot,
-                                    slow_call,
-                                );
-                                let exp_fn =
-                                    b.ins().iconst(types::I64, *expected_fn_bits as i64);
-                                let fn_ok = b.ins().icmp(IntCC::Equal, cur_fn, exp_fn);
-                                let run_blk = b.create_block();
-                                b.ins().brif(fn_ok, run_blk, &[], slow_call, &[]);
+                                    b.switch_to_block(chk_shape);
+                                    let math_off = b
+                                        .ins()
+                                        .iconst(ptr_ty, ((*recv_oid as usize) * 64) as i64);
+                                    let math_addr = b.ins().iadd(objs_ptr, math_off);
+                                    let shape = b.ins().load(types::I32, mem_trusted, math_addr, 0);
+                                    let shape_ok = b.ins().icmp_imm_s(
+                                        IntCC::Equal,
+                                        shape,
+                                        *expected_shape_id as i64,
+                                    );
+                                    let chk_fn = b.create_block();
+                                    b.ins().brif(shape_ok, chk_fn, &[], slow_call, &[]);
 
-                                b.switch_to_block(run_blk);
-                                let res = intrinsics::emit_math_intrinsic_boxed(
-                                    &mut b, mem_plain, *builtin, &arg_vals, slow_call,
-                                );
-                                b.ins().jump(done_blk, &[res.into()]);
+                                    b.switch_to_block(chk_fn);
+                                    let cur_fn = pic::emit_load_slot(
+                                        &mut b,
+                                        ptr_ty,
+                                        mem_trusted,
+                                        math_addr,
+                                        ov_hdrs_ptr,
+                                        *slot,
+                                        slow_call,
+                                    );
+                                    let exp_fn =
+                                        b.ins().iconst(types::I64, *expected_fn_bits as i64);
+                                    let fn_ok = b.ins().icmp(IntCC::Equal, cur_fn, exp_fn);
+                                    let run_blk = b.create_block();
+                                    b.ins().brif(fn_ok, run_blk, &[], slow_call, &[]);
+
+                                    b.switch_to_block(run_blk);
+                                    let res = intrinsics::emit_math_intrinsic_boxed(
+                                        &mut b, mem_plain, *builtin, &arg_vals, slow_call,
+                                    );
+                                    b.ins().jump(done_blk, &[res.into()]);
+                                }
                             }
                             BoxedFusedCallKind::Proto { targets } => {
                                 // Guard: prototype epoch unchanged since compile time!
@@ -15865,13 +16367,251 @@ fn compile_boxed_body(
                         b.ins().store(mem_trusted, av, buf_ptr, (i * 8) as i32);
                     }
                     let argc_c = b.ins().iconst(types::I32, argc as i64);
-                    let site_c = b.ins().iconst(types::I64, (((chunk_idx as u64) << 32) | (pc as u64)) as i64);
-                    let call = b
+                    let site_c = b.ins().iconst(
+                        types::I64,
+                        (((chunk_idx as u64) << 32) | (pc as u64)) as i64,
+                    );
+                    let mut cell = Box::new(ConstructIcCell::EMPTY);
+                    let cell_ptr_u = (&mut *cell as *mut ConstructIcCell) as usize;
+                    construct_ic_cells.push(cell);
+                    let cptr = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
+
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+
+                    // Guard 1: `callee == TAG_OBJ | cell.ctor_oid && vm.ic_valid_epoch == cell.epoch && cell.direct_ok != 0`
+                    let cached_coid = b.ins().load(types::I32, mem_trusted, cptr, 0);
+                    let cached_coid64 = b.ins().uextend(types::I64, cached_coid);
+                    let tag_obj_c = b.ins().iconst(types::I64, TAG_OBJ as i64);
+                    let exp_callee = b.ins().bor(cached_coid64, tag_obj_c);
+                    let callee_ok = b.ins().icmp(IntCC::Equal, callee, exp_callee);
+
+                    let cur_ep = b
                         .ins()
-                        .call(h.construct, &[vm_ptr, callee, buf_ptr, argc_c, site_c]);
-                    let res = b.inst_results(call)[0];
-                    emit_check_exc(&mut b, res);
+                        .load(types::I64, mem_trusted, vm_ptr, VM_IC_VALID_EPOCH_OFFSET);
+                    let cell_ep = b.ins().load(types::I64, mem_trusted, cptr, 16);
+                    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, cell_ep);
+
+                    let direct_ok32 = b.ins().load(types::I32, mem_trusted, cptr, 12);
+                    let direct_ok = b.ins().icmp_imm_s(IntCC::NotEqual, direct_ok32, 0);
+
+                    let g1 = b.ins().band(callee_ok, ep_ok);
+                    let g12 = b.ins().band(g1, direct_ok);
+                    let chk_jit = b.create_block();
+                    b.ins().brif(g12, chk_jit, &[], slow, &[]);
+
+                    // Guard 2: `ctor_chunk_idx < jit_entries_len && jit_entries[ctor_chunk_idx] != 0 && eff_depth < max_d`
+                    b.switch_to_block(chk_jit);
+                    let c_chunk32 = b.ins().load(types::I32, mem_trusted, cptr, 8);
+                    let c_chunk = b.ins().uextend(ptr_ty, c_chunk32);
+                    let jit_len = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 72);
+                    let in_b = b.ins().icmp(IntCC::UnsignedLessThan, c_chunk, jit_len);
+                    let chk_fn = b.create_block();
+                    b.ins().brif(in_b, chk_fn, &[], slow, &[]);
+
+                    b.switch_to_block(chk_fn);
+                    let jit_ptr = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 64);
+                    let fn_off = b.ins().ishl_imm_u(c_chunk, 3);
+                    let fn_slot = b.ins().iadd(jit_ptr, fn_off);
+                    let fn_ptr = b.ins().load(ptr_ty, mem_trusted, fn_slot, 0);
+                    let has_fn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+
+                    let cur_depth = b
+                        .ins()
+                        .load(ptr_ty, mem_trusted, vm_ptr, VM_JIT_DEPTH_OFFSET);
+                    let eff_depth = if let Some(rem_d) = fast_self_rem_depth {
+                        let rem_p = b.ins().uextend(ptr_ty, rem_d);
+                        let max_p = b.ins().iconst(ptr_ty, self_max_depth as i64);
+                        let d = b.ins().isub(max_p, rem_p);
+                        b.ins().umax(cur_depth, d)
+                    } else {
+                        cur_depth
+                    };
+                    let max_d_const = b
+                        .ins()
+                        .iconst(ptr_ty, MAX_GENERIC_JIT_CALL_DEPTH as i64);
+                    let vm_max_d = b.ins().load(
+                        ptr_ty,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_EFFECTIVE_MAX_CALL_DEPTH_OFFSET,
+                    );
+                    let max_d = b.ins().umin(max_d_const, vm_max_d);
+                    let depth_ok = b.ins().icmp(IntCC::UnsignedLessThan, eff_depth, max_d);
+                    let can_direct = b.ins().band(has_fn, depth_ok);
+                    let poll_blk = b.create_block();
+                    b.ins().brif(can_direct, poll_blk, &[], slow, &[]);
+
+                    b.switch_to_block(poll_blk);
+                    let chk_slab = b.create_block();
+                    let iwp = load_int_word_ptr(&mut b);
+                    pic::emit_interrupt_poll_to_block(
+                        &mut b,
+                        vm_ptr,
+                        iwp,
+                        h.check_interrupt,
+                        1,
+                        exc_block,
+                        chk_slab,
+                    );
+
+                    // Guard 3: inline bump-alloc from `vm.jit_free_buf` (cold refill if empty)
+                    b.switch_to_block(chk_slab);
+                    let f_len32 = b.ins().load(
+                        types::I32,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_JIT_FREE_BUF_LEN_OFFSET,
+                    );
+                    let has_free = b.ins().icmp_imm_s(IntCC::NotEqual, f_len32, 0);
+                    let refill_blk = b.create_block();
+                    b.set_cold_block(refill_blk);
+                    let pop_blk = b.create_block();
+                    b.append_block_param(pop_blk, types::I32);
+                    b.append_block_param(pop_blk, ptr_ty);
+                    let cur_objs = b.use_var(objs_ptr_var);
+                    b.ins().brif(
+                        has_free,
+                        pop_blk,
+                        &[f_len32.into(), cur_objs.into()],
+                        refill_blk,
+                        &[],
+                    );
+
+                    b.switch_to_block(refill_blk);
+                    let rcall = b.ins().call(h.refill_obj_slab, &[vm_ptr]);
+                    let new_flen = b.inst_results(rcall)[0];
+                    let fresh_objs = b.ins().load(ptr_ty, mem_trusted, vm_ptr, 0);
+                    b.ins().jump(pop_blk, &[new_flen.into(), fresh_objs.into()]);
+
+                    b.switch_to_block(pop_blk);
+                    let flen = b.block_params(pop_blk)[0];
+                    let objs_p = b.block_params(pop_blk)[1];
+                    let next_flen = b.ins().iadd_imm_s(flen, -1);
+                    b.ins().store(
+                        mem_trusted,
+                        next_flen,
+                        vm_ptr,
+                        VM_JIT_FREE_BUF_LEN_OFFSET,
+                    );
+                    let free_buf_ptr = b.ins().load(
+                        ptr_ty,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_JIT_FREE_BUF_PTR_OFFSET,
+                    );
+                    let fidx_p = b.ins().uextend(ptr_ty, next_flen);
+                    let foff = b.ins().ishl_imm_u(fidx_p, 2);
+                    let fid_ptr = b.ins().iadd(free_buf_ptr, foff);
+                    let inst_oid32 = b.ins().load(types::I32, mem_trusted, fid_ptr, 0);
+                    let inst_oid_p = b.ins().uextend(ptr_ty, inst_oid32);
+                    let inst_off = b.ins().ishl_imm_u(inst_oid_p, 6);
+                    let inst_addr = b.ins().iadd(objs_p, inst_off);
+
+                    let inst_shape32 = b.ins().load(types::I32, mem_trusted, cptr, 4);
+                    #[cfg(target_endian = "little")]
+                    {
+                        let hdr0 = b.ins().uextend(types::I64, inst_shape32);
+                        let hdr1 = b.ins().iconst(types::I64, -1i64);
+                        b.ins().store(mem_trusted, hdr0, inst_addr, 0);
+                        b.ins().store(mem_trusted, hdr1, inst_addr, 8);
+                    }
+                    #[cfg(target_endian = "big")]
+                    {
+                        let z8 = b.ins().iconst(types::I8, 0);
+                        let z16 = b.ins().iconst(types::I16, 0);
+                        let neg1 = b.ins().iconst(types::I32, -1i64);
+                        b.ins().store(mem_trusted, inst_shape32, inst_addr, 0);
+                        b.ins().store(mem_trusted, z8, inst_addr, 4);
+                        b.ins().store(mem_trusted, z8, inst_addr, 5);
+                        b.ins().store(mem_trusted, z16, inst_addr, 6);
+                        b.ins().store(mem_trusted, neg1, inst_addr, 8);
+                        b.ins().store(mem_trusted, neg1, inst_addr, 12);
+                    }
+                    for i in 0..INLINE_SLOTS {
+                        b.ins()
+                            .store(mem_trusted, undef_c, inst_addr, (16 + i * 8) as i32);
+                    }
+
+                    let inst_oid64 = b.ins().uextend(types::I64, inst_oid32);
+                    let inst_val = b.ins().bor(inst_oid64, tag_obj_c);
+
+                    let prev_cobj = b.ins().load(
+                        types::I32,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_JIT_CLOSURE_OBJ_OFFSET,
+                    );
+                    let prev_nt = b.ins().load(
+                        types::I64,
+                        mem_trusted,
+                        vm_ptr,
+                        VM_CURRENT_NEW_TARGET_OFFSET,
+                    );
+                    b.ins().store(
+                        mem_trusted,
+                        cached_coid,
+                        vm_ptr,
+                        VM_JIT_CLOSURE_OBJ_OFFSET,
+                    );
+                    b.ins().store(
+                        mem_trusted,
+                        undef_c,
+                        vm_ptr,
+                        VM_CURRENT_NEW_TARGET_OFFSET,
+                    );
+                    let next_depth = b.ins().iadd_imm_s(eff_depth, 1);
+                    b.ins().store(
+                        mem_trusted,
+                        next_depth,
+                        vm_ptr,
+                        VM_JIT_DEPTH_OFFSET,
+                    );
+                    let sig_ref = jit_fn_sig_ref.unwrap();
+                    let dcall = b.ins().call_indirect(
+                        sig_ref,
+                        fn_ptr,
+                        &[vm_ptr, inst_val, buf_ptr, argc_c],
+                    );
+                    let dres = b.inst_results(dcall)[0];
+                    b.ins().store(
+                        mem_trusted,
+                        cur_depth,
+                        vm_ptr,
+                        VM_JIT_DEPTH_OFFSET,
+                    );
+                    b.ins().store(
+                        mem_trusted,
+                        prev_nt,
+                        vm_ptr,
+                        VM_CURRENT_NEW_TARGET_OFFSET,
+                    );
+                    b.ins().store(
+                        mem_trusted,
+                        prev_cobj,
+                        vm_ptr,
+                        VM_JIT_CLOSURE_OBJ_OFFSET,
+                    );
+                    emit_check_exc(&mut b, dres);
                     on_vm_mutating_call(&mut b);
+                    let ret_is_obj = emit_is_tag(&mut b, dres, TAG_OBJ);
+                    let final_res = b.ins().select(ret_is_obj, dres, inst_val);
+                    b.ins().jump(done, &[final_res.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b.ins().call(
+                        h.construct_fill_ic,
+                        &[vm_ptr, cptr, callee, buf_ptr, argc_c, site_c],
+                    );
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
+                    on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
                     b.def_var(reg_vars[ins.dst as usize], res);
                     invalidate_reg(&mut b, ins.dst);
                 }
@@ -16006,10 +16746,78 @@ fn compile_boxed_body(
                 Op::Instanceof => {
                     let lv = b.use_var(reg_vars[ins.a as usize]);
                     let rv = b.use_var(reg_vars[ins.b as usize]);
-                    let call = b.ins().call(h.instanceof, &[vm_ptr, lv, rv]);
-                    let res = b.inst_results(call)[0];
-                    emit_check_exc(&mut b, res);
+                    let mut cell = Box::new(InstanceofIcCell::EMPTY);
+                    let cell_ptr_u = (&mut *cell as *mut InstanceofIcCell) as usize;
+                    instanceof_ic_cells.push(cell);
+                    let cptr = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
+
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let done = b.create_block();
+                    b.append_block_param(done, types::I64);
+
+                    // Guard 1: `rhs == TAG_OBJ | cell.rhs_oid && vm.ic_valid_epoch == cell.epoch`
+                    let cached_roid = b.ins().load(types::I32, mem_trusted, cptr, 4);
+                    let cached_roid64 = b.ins().uextend(types::I64, cached_roid);
+                    let tag_obj_c = b.ins().iconst(types::I64, TAG_OBJ as i64);
+                    let exp_rhs = b.ins().bor(cached_roid64, tag_obj_c);
+                    let rhs_ok = b.ins().icmp(IntCC::Equal, rv, exp_rhs);
+
+                    let cur_ep = b
+                        .ins()
+                        .load(types::I64, mem_trusted, vm_ptr, VM_IC_VALID_EPOCH_OFFSET);
+                    let cell_ep = b.ins().load(types::I64, mem_trusted, cptr, 16);
+                    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, cell_ep);
+                    let rhs_ep_ok = b.ins().band(rhs_ok, ep_ok);
+                    let chk_lhs = b.create_block();
+                    b.ins().brif(rhs_ep_ok, chk_lhs, &[], slow, &[]);
+
+                    // Guard 2: if `lhs` is not `TAG_OBJ` -> `FALSE` (default `OrdinaryHasInstance`)
+                    b.switch_to_block(chk_lhs);
+                    let lhs_is_obj = emit_is_tag(&mut b, lv, TAG_OBJ);
+                    let false_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+                    let chk_lobj = b.create_block();
+                    b.ins()
+                        .brif(lhs_is_obj, chk_lobj, &[], done, &[false_c.into()]);
+
+                    // Guard 3: `lhs_obj.kind != Proxy (16) && lhs_obj.shape == cell.lhs_shape`
+                    b.switch_to_block(chk_lobj);
+                    let objs_ptr = b.use_var(objs_ptr_var);
+                    let loid32 = b.ins().ireduce(types::I32, lv);
+                    let loid = b.ins().uextend(ptr_ty, loid32);
+                    let loff = b.ins().ishl_imm_u(loid, 6);
+                    let laddr = b.ins().iadd(objs_ptr, loff);
+                    let lkind = b.ins().uload8(types::I32, mem_trusted, laddr, 4);
+                    let not_proxy = b.ins().icmp_imm_s(
+                        IntCC::NotEqual,
+                        lkind,
+                        kodra_vm::ObjKind::Proxy as i64,
+                    );
+                    let lshape = b.ins().load(types::I32, mem_trusted, laddr, 0);
+                    let cshape = b.ins().load(types::I32, mem_trusted, cptr, 0);
+                    let shape_ok = b.ins().icmp(IntCC::Equal, lshape, cshape);
+                    let hit = b.ins().band(not_proxy, shape_ok);
+                    let ret_hit = b.create_block();
+                    b.ins().brif(hit, ret_hit, &[], slow, &[]);
+
+                    b.switch_to_block(ret_hit);
+                    let res32 = b.ins().load(types::I32, mem_trusted, cptr, 12);
+                    let is_true = b.ins().icmp_imm_s(IntCC::NotEqual, res32, 0);
+                    let true_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+                    let bool_val = b.ins().select(is_true, true_c, false_c);
+                    b.ins().jump(done, &[bool_val.into()]);
+
+                    b.switch_to_block(slow);
+                    let call = b
+                        .ins()
+                        .call(h.instanceof_fill_ic, &[vm_ptr, cptr, lv, rv]);
+                    let sres = b.inst_results(call)[0];
+                    emit_check_exc(&mut b, sres);
                     on_vm_mutating_call(&mut b);
+                    b.ins().jump(done, &[sres.into()]);
+
+                    b.switch_to_block(done);
+                    let res = b.block_params(done)[0];
                     b.def_var(reg_vars[ins.dst as usize], res);
                     invalidate_reg(&mut b, ins.dst);
                 }
@@ -17106,7 +17914,10 @@ fn analyze_pure_obj_cmp2(vm: &Vm, chunk: &Chunk) -> Option<PureObjCmp2Plan> {
             return None;
         }
         let ic = prop_ics.get(ins.b as usize)?;
-        if ic.state != 1 || (ic.slot as usize) >= INLINE_SLOTS {
+        if ic.state != 1
+            || (ic.slot as usize) >= INLINE_SLOTS
+            || pic::has_accessor_on_shape_chain(vm, ic.shape_id, ic.atom)
+        {
             return None;
         }
         Some((ins.a, ic.shape_id, ic.slot, ic.atom))
@@ -17974,6 +18785,8 @@ impl CraneliftJit {
             &mut self.site_shape_cells,
             &mut self.ic_cells,
             &mut self.str_elem_ic_cells,
+            &mut self.instanceof_ic_cells,
+            &mut self.construct_ic_cells,
         )?;
         module.finalize_definitions().ok()?;
         let ptr = module.get_finalized_function(osr_id);
@@ -18251,6 +19064,8 @@ impl CraneliftJit {
                 &mut self.site_shape_cells,
                 &mut self.ic_cells,
                 &mut self.str_elem_ic_cells,
+                &mut self.instanceof_ic_cells,
+                &mut self.construct_ic_cells,
             )?;
             compile_fast_self_wrapper(
                 module,
@@ -18353,6 +19168,8 @@ impl CraneliftJit {
                         &mut self.site_shape_cells,
                         &mut self.ic_cells,
                         &mut self.str_elem_ic_cells,
+                        &mut self.instanceof_ic_cells,
+                        &mut self.construct_ic_cells,
                     )?;
                 }
             } else {
@@ -18370,6 +19187,8 @@ impl CraneliftJit {
                     &mut self.site_shape_cells,
                     &mut self.ic_cells,
                     &mut self.str_elem_ic_cells,
+                    &mut self.instanceof_ic_cells,
+                    &mut self.construct_ic_cells,
                 )?;
             }
             compile_direct_reg_wrapper(
@@ -18406,6 +19225,8 @@ impl CraneliftJit {
                 &mut self.site_shape_cells,
                 &mut self.ic_cells,
                 &mut self.str_elem_ic_cells,
+                &mut self.instanceof_ic_cells,
+                &mut self.construct_ic_cells,
             )?;
         }
 
