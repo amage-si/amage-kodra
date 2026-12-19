@@ -66,7 +66,9 @@ const MAX_AST_NODES_FOR_DFA: usize = 4096;
 const MAX_FINITE_REPEAT_FOR_DFA: usize = 32;
 const MAX_DFA_STATES: usize = 2048;
 const MAX_FROZEN_STATES: usize = 160;
-const MAX_FROZEN_TRANS: usize = 4096;
+const MAX_FROZEN_TRANS: usize = 8192;
+const MAX_FROZEN_NOMATCH_STATES: usize = 64;
+const MAX_FROZEN_NOMATCH_TRANS: usize = 4096;
 const MAX_TERMS: usize = 16_384;
 const STATE_DEAD: u16 = 0;
 const STATE_MATCH_TOP: u16 = 1;
@@ -2020,6 +2022,21 @@ enum RequiredFactor {
         min_off: usize,
         second_set: SimdAsciiSet,
     },
+    /// Required adjacent line-prefix sequence on the main spine:
+    /// `anchor_byte` (`\n`), followed by `0..=max_opt` occurrences of `opt_byte` (`' '`),
+    /// followed immediately by a byte in `next_set` (and when `run_to_eol` is true, that byte
+    /// repeated `1+` times + `[ \t]*` + `(\n|$)` — e.g. setext heading underlines / table headers!).
+    /// When `first_only` is true (anchored start & prefix never consumes `anchor_byte`), ONLY the
+    /// very first `anchor_byte` from `start_pos` can match!
+    LinePrefix {
+        anchor_byte: u8,
+        min_off: usize,
+        first_only: bool,
+        opt_byte: u8,
+        max_opt: u8,
+        next_set: AsciiSet,
+        run_to_eol: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2221,6 +2238,224 @@ fn collect_required_items(
     }
 }
 
+fn node_never_matches_byte(
+    node: &Node,
+    byte: u8,
+    flags: Flags3,
+    uni: bool,
+    v_mode: bool,
+) -> bool {
+    let (ic, ml, dot_all) = flags;
+    match node {
+        Node::Empty | Node::AnchorStart | Node::AnchorEnd | Node::WordBoundary(_) => true,
+        Node::Lookaround { .. } => true, // zero-width, consumes 0 bytes
+        Node::Char(c) => !AsciiSet::from_char(*c, ic, uni).contains(byte),
+        Node::Dot => !AsciiSet::from_dot(dot_all).contains(byte),
+        Node::CharClass(cc) => !AsciiSet::from_char_class(cc, ic, uni, v_mode).contains(byte),
+        Node::BuiltinClass(it) => !AsciiSet::from_class_item(*it, ic, uni, v_mode).contains(byte),
+        Node::VClass(expr) => eval_vclass_ascii(expr, ic).is_some_and(|s| !s.contains(byte)),
+        Node::Group { body, .. } => node_never_matches_byte(body, byte, flags, uni, v_mode),
+        Node::ModifierGroup {
+            set_ic,
+            set_ml,
+            set_dot_all,
+            body,
+        } => node_never_matches_byte(
+            body,
+            byte,
+            (
+                set_ic.unwrap_or(ic),
+                set_ml.unwrap_or(ml),
+                set_dot_all.unwrap_or(dot_all),
+            ),
+            uni,
+            v_mode,
+        ),
+        Node::Seq(xs) | Node::Alt(xs) => xs
+            .iter()
+            .all(|x| node_never_matches_byte(x, byte, flags, uni, v_mode)),
+        Node::Repeat { body, .. } => node_never_matches_byte(body, byte, flags, uni, v_mode),
+        _ => false,
+    }
+}
+
+/// Checks if `node` is strictly `(b1+ | b2+)` (or single `b1+`) matching 1+ repetitions of a
+/// single ASCII byte (e.g. `(=+|-+)` in Markdown setext headings).
+fn is_homogenous_byte_run_alt(node: &Node, flags: Flags3, uni: bool) -> Option<AsciiSet> {
+    let (ic, ml, dot_all) = flags;
+    match node {
+        Node::Group { body, .. } => is_homogenous_byte_run_alt(body, flags, uni),
+        Node::ModifierGroup {
+            set_ic,
+            set_ml,
+            set_dot_all,
+            body,
+        } => is_homogenous_byte_run_alt(
+            body,
+            (
+                set_ic.unwrap_or(ic),
+                set_ml.unwrap_or(ml),
+                set_dot_all.unwrap_or(dot_all),
+            ),
+            uni,
+        ),
+        Node::Repeat { body, min, .. } if *min >= 1 => {
+            if let Node::Char(c) = **body {
+                let s = AsciiSet::from_char(c, ic, uni);
+                if s.singleton().is_some() {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        Node::Alt(xs) if !xs.is_empty() && xs.len() <= 4 => {
+            let mut acc = AsciiSet::EMPTY;
+            for x in xs {
+                acc = acc.union(is_homogenous_byte_run_alt(x, flags, uni)?);
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+/// Checks if `tail` is strictly `[ \t]*` (optional) followed by `(?:\n+|$)` or `(?:\n|$)` (`!ml`).
+fn is_hws_then_nl_or_eof(tail: &[Node], flags: Flags3, uni: bool, v_mode: bool) -> bool {
+    let (_ic, ml, _dot_all) = flags;
+    if ml || tail.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    if idx + 1 < tail.len() {
+        if let Node::Repeat { body, min: 0, .. } = &tail[idx] {
+            if let Some(s) = single_byte_set(body, flags, uni, v_mode) {
+                let hws = AsciiSet([(1u64 << b' ') | (1u64 << b'\t'), 0]);
+                if ascii_set_diff(s, hws).is_empty() {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    if idx + 1 != tail.len() {
+        return false;
+    }
+    let last = match &tail[idx] {
+        Node::Group { body, .. } => body.as_ref(),
+        other => other,
+    };
+    if let Node::Alt(xs) = last {
+        if xs.len() == 2 {
+            let other = if matches!(xs[1], Node::AnchorEnd) {
+                &xs[0]
+            } else if matches!(xs[0], Node::AnchorEnd) {
+                &xs[1]
+            } else {
+                return false;
+            };
+            if matches!(other, Node::Char(10)) {
+                return true;
+            }
+            if let Node::Repeat { body, min, .. } = other {
+                if *min >= 1 && matches!(**body, Node::Char(10)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extract a sound `RequiredFactor::LinePrefix` from a top-level `Seq` on the main spine.
+fn try_extract_line_prefix(
+    ast: &Node,
+    flags: Flags3,
+    uni: bool,
+    v_mode: bool,
+    anchored_start: bool,
+) -> Option<RequiredFactor> {
+    let mut cur = ast;
+    let mut eff_flags = flags;
+    loop {
+        match cur {
+            Node::Group { body, .. } => cur = body,
+            Node::ModifierGroup {
+                set_ic,
+                set_ml,
+                set_dot_all,
+                body,
+            } => {
+                eff_flags = (
+                    set_ic.unwrap_or(eff_flags.0),
+                    set_ml.unwrap_or(eff_flags.1),
+                    set_dot_all.unwrap_or(eff_flags.2),
+                );
+                cur = body;
+            }
+            _ => break,
+        }
+    }
+    let Node::Seq(xs) = cur else {
+        return None;
+    };
+    let mut min_off = 0usize;
+    let mut before_no_nl = anchored_start;
+    for i in 0..xs.len() {
+        if matches!(xs[i], Node::Char(10)) && i + 1 < xs.len() {
+            let mut j = i + 1;
+            let mut opt_byte = b' ';
+            let mut max_opt = 0u8;
+            if let Node::Repeat {
+                body,
+                min: 0,
+                max: Some(mx),
+                ..
+            } = &xs[j]
+            {
+                if *mx <= 16 {
+                    if let Some(s) = single_byte_set(body, eff_flags, uni, v_mode) {
+                        if let Some(b) = s.singleton() {
+                            if b != b'\n' {
+                                opt_byte = b;
+                                max_opt = *mx as u8;
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if j < xs.len() {
+                let s = summarize_ast(&xs[j], eff_flags, uni, v_mode);
+                let cnt = ascii_set_count(s.first_bytes);
+                if !s.unsat
+                    && !s.can_match_empty
+                    && cnt >= 1
+                    && cnt <= 4
+                    && !s.first_bytes.contains(b'\n')
+                {
+                    let run_to_eol = is_homogenous_byte_run_alt(&xs[j], eff_flags, uni)
+                        .is_some_and(|hs| hs == s.first_bytes)
+                        && is_hws_then_nl_or_eof(&xs[j + 1..], eff_flags, uni, v_mode);
+                    return Some(RequiredFactor::LinePrefix {
+                        anchor_byte: b'\n',
+                        min_off,
+                        first_only: before_no_nl,
+                        opt_byte,
+                        max_opt,
+                        next_set: s.first_bytes,
+                        run_to_eol,
+                    });
+                }
+            }
+        }
+        let s = summarize_ast(&xs[i], eff_flags, uni, v_mode);
+        min_off = min_off.saturating_add(s.min_len);
+        if before_no_nl {
+            before_no_nl = node_never_matches_byte(&xs[i], b'\n', eff_flags, uni, v_mode);
+        }
+    }
+    None
+}
+
 fn build_required_factor(
     ast: &Node,
     flags: Flags3,
@@ -2229,6 +2464,9 @@ fn build_required_factor(
     anchored_start: bool,
     first_set_present: bool,
 ) -> RequiredFactor {
+    if let Some(lp) = try_extract_line_prefix(ast, flags, uni, v_mode, anchored_start) {
+        return lp;
+    }
     let mut items = Vec::new();
     collect_required_items(ast, flags, uni, v_mode, 0, true, &mut items);
     if items.is_empty() {
@@ -4494,6 +4732,73 @@ impl Prefilter {
                 let after = off + rel + 1;
                 after < bytes.len() && second_set.find_first(&bytes[after..], cpu).is_some()
             }
+            RequiredFactor::LinePrefix {
+                anchor_byte,
+                min_off,
+                first_only,
+                opt_byte,
+                max_opt,
+                next_set,
+                run_to_eol,
+            } => {
+                let len = bytes.len();
+                if *first_only {
+                    let Some(rel) = simd_memchr(&bytes[start_pos..], *anchor_byte, cpu) else {
+                        return false;
+                    };
+                    if rel < *min_off {
+                        return false;
+                    }
+                    let mut q = start_pos + rel + 1;
+                    let max_q = len.min(q + (*max_opt as usize));
+                    while q < max_q && bytes[q] == *opt_byte {
+                        q += 1;
+                    }
+                    if q >= len || !next_set.contains(bytes[q]) {
+                        return false;
+                    }
+                    if *run_to_eol {
+                        let ch = bytes[q];
+                        while q < len && bytes[q] == ch {
+                            q += 1;
+                        }
+                        while q < len && (bytes[q] == b' ' || bytes[q] == b'\t') {
+                            q += 1;
+                        }
+                        return q == len || bytes[q] == b'\n';
+                    }
+                    return true;
+                }
+                let mut search = start_pos.saturating_add(*min_off);
+                while search < len {
+                    let Some(rel) = simd_memchr(&bytes[search..], *anchor_byte, cpu) else {
+                        return false;
+                    };
+                    let hit = search + rel;
+                    let mut q = hit + 1;
+                    let max_q = len.min(q + (*max_opt as usize));
+                    while q < max_q && bytes[q] == *opt_byte {
+                        q += 1;
+                    }
+                    if q < len && next_set.contains(bytes[q]) {
+                        if !*run_to_eol {
+                            return true;
+                        }
+                        let ch = bytes[q];
+                        while q < len && bytes[q] == ch {
+                            q += 1;
+                        }
+                        while q < len && (bytes[q] == b' ' || bytes[q] == b'\t') {
+                            q += 1;
+                        }
+                        if q == len || bytes[q] == b'\n' {
+                            return true;
+                        }
+                    }
+                    search = hit + 1;
+                }
+                false
+            }
         }
     }
 
@@ -4529,43 +4834,73 @@ impl Prefilter {
     }
 }
 
-/// Pre-compiled, immutable flat DFA with ZERO `RefCell`, ZERO `STATE_UNKNOWN`, and ZERO
-/// `STATE_OVERFLOW` checks in the hot byte loop.
+/// Pre-compiled, immutable flat DFA with ZERO `RefCell`, ZERO `STATE_UNKNOWN`, ZERO
+/// `STATE_OVERFLOW`, and power-of-2 pre-multiplied state offsets (ZERO multiplies in the hot loop!).
 struct FrozenDfa {
     mode: DfaMode,
+    /// Transition table indexed by `st_off | cls`, storing pre-shifted `next_state_id << shift`.
+    /// State 0 (`0`) = `STATE_DEAD` (self-loops to `0`); State 1 (`1 << shift`) = `STATE_MATCH_TOP`.
     trans: Box<[u16]>,
     accept_eof: Box<[bool]>,
     accept_non_eof: Box<[bool]>,
+    /// Pre-shifted initial state offset (`state_id << shift`) at `start == 0`.
     init_at_0: u16,
+    /// Pre-shifted initial state offset (`state_id << shift`) at `start > 0`.
     init_after_0: u16,
-    stride: usize,
+    shift: u8,
 }
 
 impl FrozenDfa {
     /// Attempt to eagerly materialize all reachable anchored states into an immutable `FrozenDfa`.
     /// Only applies when `ctx_mask <= CTX_AT_START` (no multiline `^`/`$` and no `\b`/`\B`) and
     /// state/transition counts fit within compact L1-friendly bounds.
-    fn try_freeze(lazy: &mut LazyDfa, minterms: &MintermTable) -> Option<Self> {
-        if lazy.overflowed
-            || lazy.mode == DfaMode::NoMatchOnly
-            || minterms.ctx_mask > CTX_AT_START
-        {
+    fn try_freeze(
+        lazy: &mut LazyDfa,
+        minterms: &MintermTable,
+        anchored_start: bool,
+    ) -> Option<Self> {
+        if lazy.overflowed || minterms.ctx_mask > CTX_AT_START {
             return None;
         }
-        let init_at_0 = lazy.get_init_anchored(PrevCtx(minterms.ctx_mask & CTX_AT_START));
-        let init_after_0 = lazy.get_init_anchored(PrevCtx(0));
-        if init_at_0 == STATE_OVERFLOW || init_after_0 == STATE_OVERFLOW {
+        let is_no_match_only = lazy.mode == DfaMode::NoMatchOnly;
+        if is_no_match_only && !anchored_start {
+            return None;
+        }
+        let stride = lazy.stride;
+        let stride_pow2 = stride.next_power_of_two();
+        let shift = stride_pow2.trailing_zeros() as u8;
+        let max_states = if is_no_match_only {
+            MAX_FROZEN_NOMATCH_STATES
+        } else {
+            MAX_FROZEN_STATES
+        };
+        let max_trans = if is_no_match_only {
+            MAX_FROZEN_NOMATCH_TRANS
+        } else {
+            MAX_FROZEN_TRANS
+        };
+        let init_at_0_raw = lazy.get_init_anchored(PrevCtx(minterms.ctx_mask & CTX_AT_START));
+        let init_after_0_raw = if anchored_start {
+            STATE_DEAD
+        } else {
+            lazy.get_init_anchored(PrevCtx(0))
+        };
+        if init_at_0_raw == STATE_OVERFLOW || init_after_0_raw == STATE_OVERFLOW {
             return None;
         }
         let mut queue: Vec<u16> = Vec::with_capacity(32);
-        let mut queued = vec![false; MAX_FROZEN_STATES + 1];
-        for s in [init_at_0, init_after_0] {
-            if s >= 2 && (s as usize) <= MAX_FROZEN_STATES && !queued[s as usize] {
-                queued[s as usize] = true;
-                queue.push(s);
+        let mut queued = vec![false; max_states + 1];
+        for s in [init_at_0_raw, init_after_0_raw] {
+            if s >= 2 {
+                if (s as usize) > max_states {
+                    return None;
+                }
+                if !queued[s as usize] {
+                    queued[s as usize] = true;
+                    queue.push(s);
+                }
             }
         }
-        let stride = lazy.stride;
         let mut qi = 0usize;
         while qi < queue.len() {
             let st = queue[qi];
@@ -4573,8 +4908,8 @@ impl FrozenDfa {
             for cls in 0..stride {
                 let next = lazy.step(st, cls, minterms);
                 if next == STATE_OVERFLOW
-                    || lazy.state_keys.len() > MAX_FROZEN_STATES
-                    || lazy.state_keys.len() * stride > MAX_FROZEN_TRANS
+                    || lazy.state_keys.len() > max_states
+                    || lazy.state_keys.len() * stride_pow2 > max_trans
                 {
                     return None;
                 }
@@ -4584,6 +4919,24 @@ impl FrozenDfa {
                 }
             }
         }
+        let num_states = lazy.state_keys.len();
+        if num_states * stride_pow2 > max_trans || num_states * stride_pow2 > u16::MAX as usize {
+            return None;
+        }
+        let mut trans = vec![0u16; num_states * stride_pow2];
+        for s in 0..num_states {
+            let dst_base = s << shift;
+            let src_base = s * stride;
+            for cls in 0..stride {
+                let next = lazy.trans[src_base + cls];
+                let shifted = if next == STATE_UNKNOWN || next == STATE_OVERFLOW {
+                    0u16
+                } else {
+                    next << shift
+                };
+                trans[dst_base | cls] = shifted;
+            }
+        }
         let accept_non_eof: Vec<bool> = lazy
             .accept_non_eof_mask
             .iter()
@@ -4591,12 +4944,12 @@ impl FrozenDfa {
             .collect();
         Some(Self {
             mode: lazy.mode,
-            trans: lazy.trans.clone().into_boxed_slice(),
+            trans: trans.into_boxed_slice(),
             accept_eof: lazy.accept_eof.clone().into_boxed_slice(),
             accept_non_eof: accept_non_eof.into_boxed_slice(),
-            init_at_0,
-            init_after_0,
-            stride,
+            init_at_0: init_at_0_raw << shift,
+            init_after_0: init_after_0_raw << shift,
+            shift,
         })
     }
 
@@ -4608,20 +4961,43 @@ impl FrozenDfa {
             self.init_after_0
         } as usize;
         let len = bytes.len();
-        let stride = self.stride;
+        let ptr = bytes.as_ptr();
+        let trans = self.trans.as_ptr();
         let mut p = start;
+        // 4x unrolled zero-multiply loop: `st == 0` (STATE_DEAD) is self-looping so checking once
+        // every 4 bytes is 100% exact!
+        while p + 4 <= len {
+            // SAFETY: `p + 4 <= len`, `bytes[k] < 256`, `btc[b] < stride <= stride_pow2`, and every
+            // reachable pre-shifted state in `trans` satisfies `(st | cls) < self.trans.len()`.
+            unsafe {
+                let c0 = *btc.get_unchecked(*ptr.add(p) as usize) as usize;
+                st = *trans.add(st | c0) as usize;
+                let c1 = *btc.get_unchecked(*ptr.add(p + 1) as usize) as usize;
+                st = *trans.add(st | c1) as usize;
+                let c2 = *btc.get_unchecked(*ptr.add(p + 2) as usize) as usize;
+                st = *trans.add(st | c2) as usize;
+                let c3 = *btc.get_unchecked(*ptr.add(p + 3) as usize) as usize;
+                st = *trans.add(st | c3) as usize;
+            }
+            if st == 0 {
+                *steps_out += p + 4 - start;
+                return false;
+            }
+            p += 4;
+        }
         while p < len {
-            let cls = btc[bytes[p] as usize] as usize;
-            // SAFETY: all reachable states & transitions are eagerly materialized within `trans`.
-            st = unsafe { *self.trans.get_unchecked(st * stride + cls) } as usize;
-            if st == STATE_DEAD as usize {
+            unsafe {
+                let cls = *btc.get_unchecked(*ptr.add(p) as usize) as usize;
+                st = *trans.add(st | cls) as usize;
+            }
+            if st == 0 {
                 *steps_out += p - start + 1;
                 return false;
             }
             p += 1;
         }
         *steps_out += len - start;
-        unsafe { *self.accept_eof.get_unchecked(st) }
+        unsafe { *self.accept_eof.get_unchecked(st >> self.shift) }
     }
 
     #[inline(always)]
@@ -4637,31 +5013,46 @@ impl FrozenDfa {
         } else {
             self.init_after_0
         } as usize;
-        if st == STATE_MATCH_TOP as usize {
-            return true;
-        }
-        if st == STATE_DEAD as usize {
-            return false;
+        let match_top = 1usize << self.shift;
+        if st <= match_top {
+            return st != 0;
         }
         let len = bytes.len();
-        let stride = self.stride;
+        let ptr = bytes.as_ptr();
+        let trans = self.trans.as_ptr();
         let mut p = start;
-        while p < len {
-            let cls = btc[bytes[p] as usize] as usize;
-            // SAFETY: all reachable states & transitions are eagerly materialized within `trans`.
-            st = unsafe { *self.trans.get_unchecked(st * stride + cls) } as usize;
-            if st == STATE_MATCH_TOP as usize {
-                *steps_out += p - start + 1;
-                return true;
+        // 4x unrolled zero-multiply loop: BOTH `0` (STATE_DEAD) and `match_top` (STATE_MATCH_TOP)
+        // are absorbing self-loop states, so `st <= match_top` handles both in 1 branch!
+        while p + 4 <= len {
+            unsafe {
+                let c0 = *btc.get_unchecked(*ptr.add(p) as usize) as usize;
+                st = *trans.add(st | c0) as usize;
+                let c1 = *btc.get_unchecked(*ptr.add(p + 1) as usize) as usize;
+                st = *trans.add(st | c1) as usize;
+                let c2 = *btc.get_unchecked(*ptr.add(p + 2) as usize) as usize;
+                st = *trans.add(st | c2) as usize;
+                let c3 = *btc.get_unchecked(*ptr.add(p + 3) as usize) as usize;
+                st = *trans.add(st | c3) as usize;
             }
-            if st == STATE_DEAD as usize {
+            if st <= match_top {
+                *steps_out += p + 4 - start;
+                return st != 0;
+            }
+            p += 4;
+        }
+        while p < len {
+            unsafe {
+                let cls = *btc.get_unchecked(*ptr.add(p) as usize) as usize;
+                st = *trans.add(st | cls) as usize;
+            }
+            if st <= match_top {
                 *steps_out += p - start + 1;
-                return false;
+                return st != 0;
             }
             p += 1;
         }
         *steps_out += len - start;
-        unsafe { *self.accept_eof.get_unchecked(st) }
+        unsafe { *self.accept_eof.get_unchecked(st >> self.shift) }
     }
 
     #[inline(always)]
@@ -4678,23 +5069,27 @@ impl FrozenDfa {
             self.init_after_0
         } as usize;
         let len = bytes.len();
-        let stride = self.stride;
+        let shift = self.shift;
+        let ptr = bytes.as_ptr();
+        let trans = self.trans.as_ptr();
         let mut last_end = None;
         let mut p = start;
         while p < len {
-            if unsafe { *self.accept_non_eof.get_unchecked(st) } {
+            if unsafe { *self.accept_non_eof.get_unchecked(st >> shift) } {
                 last_end = Some(p);
             }
-            let cls = btc[bytes[p] as usize] as usize;
-            st = unsafe { *self.trans.get_unchecked(st * stride + cls) } as usize;
-            if st == STATE_DEAD as usize {
+            unsafe {
+                let cls = *btc.get_unchecked(*ptr.add(p) as usize) as usize;
+                st = *trans.add(st | cls) as usize;
+            }
+            if st == 0 {
                 *steps_out += p - start + 1;
                 return last_end;
             }
             p += 1;
         }
         *steps_out += len - start;
-        if unsafe { *self.accept_eof.get_unchecked(st) } {
+        if unsafe { *self.accept_eof.get_unchecked(st >> shift) } {
             last_end = Some(len);
         }
         last_end
@@ -4717,10 +5112,14 @@ struct ReSharpInner {
     caps_always_none: bool,
     cap0_whole_match: bool,
     use_mode_c_on_exec: bool,
-    /// Consecutive Mode-C `Matched` outcomes on `!can_emit` exec calls (saturates at 8);
-    /// skips redundant DFA double-scans on high-hit capture patterns like `marked` `inline.text`,
+    is_frozen_full_anchored: bool,
+    dfa_is_no_match_only: bool,
+    /// Consecutive Mode-C `Matched` outcomes on `!can_emit` / `NoMatchOnly` calls (saturates at 8);
+    /// skips redundant DFA double-scans on high-hit patterns like `marked` `inline.text` & `_backpedal`,
     /// resetting immediately on any non-match (preserving 100% anti-ReDoS protection).
     mode_c_match_streak: std::cell::Cell<u8>,
+    mode_c_hits: std::cell::Cell<u32>,
+    mode_c_misses: std::cell::Cell<u32>,
     kernel: FastKernel,
     prefilter: Prefilter,
     dfa: Option<CompiledDfa>,
@@ -4879,8 +5278,12 @@ impl ReSharpEngine {
                         DfaMode::NoMatchOnly
                     };
                     let mut lazy = LazyDfa::new(mode, arena, root, minterms.num_classes);
-                    let backend = if can_emit_caps {
-                        if let Some(frozen) = FrozenDfa::try_freeze(&mut lazy, &minterms) {
+                    let try_freeze_allowed = can_emit_caps
+                        || (summary.anchored_start && mode == DfaMode::NoMatchOnly);
+                    let backend = if try_freeze_allowed {
+                        if let Some(frozen) =
+                            FrozenDfa::try_freeze(&mut lazy, &minterms, summary.anchored_start)
+                        {
                             DfaBackend::Frozen(frozen)
                         } else {
                             DfaBackend::Lazy(RefCell::new(lazy))
@@ -4899,6 +5302,25 @@ impl ReSharpEngine {
             None
         };
 
+        let is_frozen_full_anchored = matches!(
+            dfa,
+            Some(CompiledDfa {
+                backend: DfaBackend::Frozen(ref f),
+                ..
+            }) if f.mode == DfaMode::FullAnchored
+        );
+        let dfa_is_no_match_only = match dfa {
+            Some(CompiledDfa {
+                backend: DfaBackend::Frozen(ref f),
+                ..
+            }) => f.mode == DfaMode::NoMatchOnly,
+            Some(CompiledDfa {
+                backend: DfaBackend::Lazy(ref c),
+                ..
+            }) => c.borrow().mode == DfaMode::NoMatchOnly,
+            None => false,
+        };
+
         let has_useful_prefilter = prefilter.anchored_start
             || prefilter.min_len > 0
             || prefilter.first_set.is_some()
@@ -4915,7 +5337,11 @@ impl ReSharpEngine {
             caps_always_none,
             cap0_whole_match,
             use_mode_c_on_exec,
+            is_frozen_full_anchored,
+            dfa_is_no_match_only,
             mode_c_match_streak: std::cell::Cell::new(0),
+            mode_c_hits: std::cell::Cell::new(0),
+            mode_c_misses: std::cell::Cell::new(0),
             kernel,
             prefilter,
             dfa,
@@ -4923,9 +5349,43 @@ impl ReSharpEngine {
     }
 
     #[inline(always)]
+    pub(crate) fn can_emit_exec_captures(&self) -> bool {
+        self.0.can_emit_exec_captures()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_fast_kernel(&self) -> bool {
+        !matches!(self.0.kernel, FastKernel::None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_frozen_dfa(&self) -> bool {
+        matches!(
+            self.0.dfa,
+            Some(CompiledDfa {
+                backend: DfaBackend::Frozen(_),
+                ..
+            })
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_no_match_only_dfa(&self) -> bool {
+        self.0.dfa_is_no_match_only
+    }
+
+    #[inline(always)]
     pub(crate) fn notify_exec_no_match(&self) {
         if self.0.mode_c_match_streak.get() != 0 {
             self.0.mode_c_match_streak.set(0);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn notify_exec_match(&self) {
+        let s = self.0.mode_c_match_streak.get();
+        if s < 8 {
+            self.0.mode_c_match_streak.set(s + 1);
         }
     }
 
@@ -5249,6 +5709,53 @@ impl ReSharpInner {
 
         if let DfaBackend::Frozen(ref frozen) = compiled.backend {
             let btc = &minterms.byte_to_class;
+            if no_match_only_mode || frozen.mode == DfaMode::NoMatchOnly {
+                let rem = len - first_cand;
+                if rem < 512 {
+                    let hits = self.mode_c_hits.get();
+                    let misses = self.mode_c_misses.get();
+                    if hits.saturating_add(misses) >= 16 && misses.saturating_mul(3) < hits {
+                        return ReSharpBoundsOutcome::Fallback;
+                    }
+                }
+                let res = match frozen.mode {
+                    DfaMode::FullAnchored => {
+                        if first_cand != 0 {
+                            false
+                        } else {
+                            frozen.run_to_eof(bytes, 0, btc, &mut steps)
+                        }
+                    }
+                    DfaMode::NoMatchOnly => {
+                        if first_cand != 0 {
+                            false
+                        } else {
+                            frozen.run_existence(bytes, 0, btc, &mut steps)
+                        }
+                    }
+                    DfaMode::SuffixAnchored if self.prefilter.anchored_start || sticky => {
+                        frozen.run_to_eof(bytes, first_cand, btc, &mut steps)
+                    }
+                    DfaMode::ExactEnd if self.prefilter.anchored_start || sticky => {
+                        frozen.run_exact_end(bytes, first_cand, btc, &mut steps).is_some()
+                    }
+                    DfaMode::FixedLen(_) if self.prefilter.anchored_start || sticky => {
+                        frozen.run_existence(bytes, first_cand, btc, &mut steps)
+                    }
+                    _ => return ReSharpBoundsOutcome::Fallback,
+                };
+                if !res {
+                    self.mode_c_misses.set(self.mode_c_misses.get().saturating_add(1));
+                    self.mode_c_match_streak.set(0);
+                    return ReSharpBoundsOutcome::NoMatch;
+                }
+                self.mode_c_hits.set(self.mode_c_hits.get().saturating_add(1));
+                let s = self.mode_c_match_streak.get();
+                if s < 8 {
+                    self.mode_c_match_streak.set(s + 1);
+                }
+                return ReSharpBoundsOutcome::Fallback;
+            }
             return match frozen.mode {
                 DfaMode::FullAnchored => {
                     if first_cand != 0 {
@@ -5400,10 +5907,15 @@ impl ReSharpInner {
             return match res {
                 Some(false) => {
                     dfa.mode_c_misses = dfa.mode_c_misses.saturating_add(1);
+                    self.mode_c_match_streak.set(0);
                     ReSharpBoundsOutcome::NoMatch
                 }
                 Some(true) => {
                     dfa.mode_c_hits = dfa.mode_c_hits.saturating_add(1);
+                    let s = self.mode_c_match_streak.get();
+                    if s < 8 {
+                        self.mode_c_match_streak.set(s + 1);
+                    }
                     ReSharpBoundsOutcome::Fallback
                 }
                 None => ReSharpBoundsOutcome::Fallback,
@@ -5570,9 +6082,19 @@ impl ReSharpInner {
         if !matches!(self.kernel, FastKernel::None) {
             return self.exec_fast_kernel(bytes, start_pos, sticky);
         }
+        if self.dfa_is_no_match_only
+            && self.mode_c_match_streak.get() >= 8
+            && (bytes.len() - start_pos) < 4096
+        {
+            return ReSharpBoundsOutcome::Fallback;
+        }
+        // For short `FullAnchored` `FrozenDfa` inputs (e.g. Zod's `email()` regex on 24-byte strings),
+        // the 4x-unrolled zero-multiply FrozenDfa already scans in 1 linear pass with early dead-state
+        // exit — skip the redundant `RequiredFactor` pass (`memchr('@')`) to avoid scanning twice!
+        let check_req = !(self.is_frozen_full_anchored && bytes.len() < 64);
         let Some(first_cand) =
             self.prefilter
-                .quick_check(bytes, start_pos, sticky, true, self.cpu)
+                .quick_check(bytes, start_pos, sticky, check_req, self.cpu)
         else {
             return ReSharpBoundsOutcome::NoMatch;
         };
@@ -5604,19 +6126,33 @@ impl ReSharpInner {
             };
         }
         let can_emit = self.can_emit_exec_captures();
-        if !can_emit {
+        if !can_emit || self.dfa_is_no_match_only {
             let rem_total = bytes.len() - start_pos;
             // For short capture-bearing deterministic inputs (e.g. `/\[prio:(\d+)\]/` on short
-            // strings) or hot-matching Mode-C regexes (e.g. `marked`'s `inline.text`), RE# would
-            // always fall back to `regexp.rs` anyway — avoid paying for a redundant SIMD prefilter
-            // pass before falling back!
-            if (!self.use_mode_c_on_exec && rem_total < 512)
+            // strings) or hot-matching Mode-C / `NoMatchOnly` regexes (e.g. `marked`'s `inline.text`,
+            // `_backpedal`, `/^\||\| *$/g`), RE# would always fall back to `regexp.rs` anyway —
+            // avoid paying for a redundant SIMD prefilter / `RefCell` borrow before falling back!
+            if (!can_emit && !self.use_mode_c_on_exec && rem_total < 512)
                 || (self.mode_c_match_streak.get() >= 8 && rem_total < 4096)
             {
                 return ReSharpExecOutcome::Fallback;
             }
+            // Anchored capture patterns without a DFA (e.g. `block.fences` with backrefs):
+            // on short strings, `RequiredFactor::Set` scans hundreds of bytes only to find a
+            // stray byte later in the doc before falling back — skip straight to NFA!
+            if !can_emit && self.dfa.is_none() && self.prefilter.anchored_start && rem_total < 512 {
+                return ReSharpExecOutcome::Fallback;
+            }
         }
-        let check_req = can_emit || self.use_mode_c_on_exec || !self.prefilter.anchored_start;
+        let check_req = if matches!(self.prefilter.required, RequiredFactor::LinePrefix { .. }) {
+            true
+        } else if self.is_frozen_full_anchored && bytes.len() < 64 {
+            false
+        } else if !can_emit && self.prefilter.anchored_start && (bytes.len() - start_pos) < 512 {
+            false
+        } else {
+            can_emit || self.use_mode_c_on_exec || !self.prefilter.anchored_start
+        };
         let Some(first_cand) =
             self.prefilter
                 .quick_check(bytes, start_pos, sticky, check_req, self.cpu)
@@ -5632,18 +6168,10 @@ impl ReSharpInner {
             }
             if let Some(ref compiled) = self.dfa {
                 return match self.run_dfa(compiled, bytes, first_cand, sticky, true) {
-                    ReSharpBoundsOutcome::NoMatch => {
-                        self.mode_c_match_streak.set(0);
-                        ReSharpExecOutcome::NoMatch
-                    }
-                    ReSharpBoundsOutcome::Matched(_, _) => {
-                        let s = self.mode_c_match_streak.get();
-                        if s < 8 {
-                            self.mode_c_match_streak.set(s + 1);
-                        }
+                    ReSharpBoundsOutcome::NoMatch => ReSharpExecOutcome::NoMatch,
+                    ReSharpBoundsOutcome::Matched(_, _) | ReSharpBoundsOutcome::Fallback => {
                         ReSharpExecOutcome::Fallback
                     }
-                    ReSharpBoundsOutcome::Fallback => ReSharpExecOutcome::Fallback,
                 };
             }
             return ReSharpExecOutcome::Fallback;
