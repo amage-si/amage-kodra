@@ -1,7 +1,7 @@
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, MemFlagsData, Value as ClVal};
 use cranelift_frontend::FunctionBuilder;
-use kodra_ast::Atom;
+use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Chunk, Op, PropIc};
 use kodra_vm::{
     JitFn, ObjKind, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META,
@@ -1544,4 +1544,247 @@ pub fn emit_unbox_obj_addr_and_shape(
     let obj_addr = b.ins().iadd(objs_ptr, offset);
     let obj_shape = b.ins().load(types::I32, mem_trusted, obj_addr, 0);
     (obj_addr, obj_shape)
+}
+
+/// Pinned 16-byte GC-safe inline cache cell for `Op::LoadConst (Constant::Str)`.
+/// Guarded by `vm.ic_valid_epoch` (incremented unconditionally on every Minor GC, Major GC,
+/// prototype mutation, and `RequestCheckpoint::restore_request_checkpoint`) so a cached
+/// `TAG_STR` `Value` can NEVER outlive a collected or restored `JsStr` ID.
+#[repr(C)]
+pub struct JitStrConstCell {
+    pub epoch: u64,
+    pub val_bits: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<JitStrConstCell>() == 16);
+const _: () = assert!(std::mem::offset_of!(JitStrConstCell, epoch) == 0);
+const _: () = assert!(std::mem::offset_of!(JitStrConstCell, val_bits) == 8);
+
+impl JitStrConstCell {
+    pub const EMPTY: Self = Self {
+        epoch: u64::MAX,
+        val_bits: Value::EMPTY.bits(),
+    };
+}
+
+/// Returns the pinned `JitStrConstCell` address for `(chunk_idx, const_idx)`, reusing an
+/// existing cell in `cell_map` when the same string literal appears multiple times in one
+/// compiled function (or its inlined callees).
+#[inline]
+pub fn get_or_alloc_str_const_cell(
+    cells: &mut Vec<Box<JitStrConstCell>>,
+    cell_map: &mut FxHashMap<(usize, u32), usize>,
+    chunk_idx: usize,
+    const_idx: u32,
+) -> usize {
+    *cell_map.entry((chunk_idx, const_idx)).or_insert_with(|| {
+        let mut cell = Box::new(JitStrConstCell::EMPTY);
+        let ptr = (&mut *cell as *mut JitStrConstCell) as usize;
+        cells.push(cell);
+        ptr
+    })
+}
+
+/// Emits a 2-block inline `JitStrConstCell` string constant load guarded by `vm.ic_valid_epoch`.
+/// Hot path executes zero C-ABI calls and preserves all caller-saved registers; cold miss calls
+/// `f_load_str_const_fill(vm, chunk_idx, const_idx, cell_ptr)`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_load_str_const_inline(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    mem_trusted: MemFlagsData,
+    vm_ptr: ClVal,
+    ic_valid_epoch_offset: i32,
+    f_load_str_const_fill: FuncRef,
+    chunk_idx: usize,
+    const_idx: u32,
+    cell_ptr: usize,
+) -> ClVal {
+    let cptr = b.ins().iconst(ptr_ty, cell_ptr as i64);
+    let cur_ep = b
+        .ins()
+        .load(types::I64, mem_trusted, vm_ptr, ic_valid_epoch_offset);
+    let cell_ep = b.ins().load(types::I64, mem_trusted, cptr, 0);
+    let cached_v = b.ins().load(types::I64, mem_trusted, cptr, 8);
+    let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, cell_ep);
+    let miss_blk = b.create_block();
+    b.set_cold_block(miss_blk);
+    let done_blk = b.create_block();
+    b.append_block_param(done_blk, types::I64);
+    b.ins()
+        .brif(ep_ok, done_blk, &[cached_v.into()], miss_blk, &[]);
+
+    b.switch_to_block(miss_blk);
+    let ch_c = b.ins().iconst(types::I32, chunk_idx as i64);
+    let ci_c = b.ins().iconst(types::I32, const_idx as i64);
+    let call = b
+        .ins()
+        .call(f_load_str_const_fill, &[vm_ptr, ch_c, ci_c, cptr]);
+    let fresh_v = b.inst_results(call)[0];
+    b.ins().jump(done_blk, &[fresh_v.into()]);
+
+    b.switch_to_block(done_blk);
+    b.block_params(done_blk)[0]
+}
+
+/// Pure, side-effect-free `Number.*` static predicate builtins inlined directly into Tier-2 IR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberStaticKind {
+    IsNaN,
+    IsFinite,
+    IsInteger,
+    IsSafeInteger,
+}
+
+/// Classifies `fn_val` if it is one of the 4 unmodified built-in `Number.{isNaN,isFinite,isInteger,isSafeInteger}` functions.
+pub fn classify_number_static_builtin(vm: &Vm, fn_val: Value) -> Option<(NumberStaticKind, u32)> {
+    let fn_oid = fn_val.as_obj_id()?;
+    let obj = vm.heap.objects.get(fn_oid as usize)?;
+    if obj.kind != ObjKind::NativeFn {
+        return None;
+    }
+    let native = vm.heap.native_fns.get(obj.extra as usize)?;
+    let num_oid = vm.get_global(atoms::NUMBER)?.as_obj_id()?;
+    let kind = if native.name == atoms::IS_INTEGER
+        && vm.heap.get_own_prop(num_oid, atoms::IS_INTEGER) == Some(fn_val)
+    {
+        NumberStaticKind::IsInteger
+    } else if native.name == atoms::IS_SAFE_INTEGER
+        && vm.heap.get_own_prop(num_oid, atoms::IS_SAFE_INTEGER) == Some(fn_val)
+    {
+        NumberStaticKind::IsSafeInteger
+    } else if native.name == atoms::IS_FINITE
+        && vm.heap.get_own_prop(num_oid, atoms::IS_FINITE) == Some(fn_val)
+    {
+        NumberStaticKind::IsFinite
+    } else if native.name == atoms::IS_NAN
+        && vm.heap.get_own_prop(num_oid, atoms::IS_NAN) == Some(fn_val)
+    {
+        NumberStaticKind::IsNaN
+    } else {
+        return None;
+    };
+    Some((kind, obj.extra))
+}
+
+/// Resolves a fused `GetGlobal 'Number'` + `GetProp` + `CallThis` (1 arg) site for inline codegen.
+pub fn resolve_fused_number_static(
+    vm: &Vm,
+    chunk: &Chunk,
+    leaders: &FxHashSet<usize>,
+    get_pc: usize,
+    atom: Atom,
+    argc: usize,
+) -> Option<(u64, u32, u32, u16, u64, NumberStaticKind)> {
+    if argc != 1
+        || !matches!(
+            atom,
+            atoms::IS_INTEGER | atoms::IS_SAFE_INTEGER | atoms::IS_FINITE | atoms::IS_NAN
+        )
+    {
+        return None;
+    }
+    let recv_reg = chunk.code[get_pc].a;
+    let mut k = get_pc;
+    let mut is_number_global = false;
+    while k > 0 && !leaders.contains(&k) {
+        k -= 1;
+        let prev = chunk.code[k];
+        if instr_writes_reg(prev) == Some(recv_reg) {
+            if prev.op == Op::GetGlobal && Atom(prev.get_u32()) == atoms::NUMBER {
+                is_number_global = true;
+            }
+            break;
+        }
+    }
+    if !is_number_global {
+        return None;
+    }
+    let recv_val = vm.get_global(atoms::NUMBER)?;
+    let recv_oid = recv_val.as_obj_id()?;
+    let recv_obj = vm.heap.objects.get(recv_oid as usize)?;
+    if recv_obj.kind != ObjKind::NativeFn || vm.heap.shapes.get(recv_obj.shape).has_own_accessor {
+        return None;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(recv_oid, atom)) {
+        return None;
+    }
+    let slot = vm.heap.shapes.get(recv_obj.shape).lookup(atom)?;
+    let fn_val = vm.heap.get_slot(recv_oid, slot);
+    let (kind, _) = classify_number_static_builtin(vm, fn_val)?;
+    Some((
+        recv_val.bits(),
+        recv_oid,
+        recv_obj.shape,
+        slot,
+        fn_val.bits(),
+        kind,
+    ))
+}
+
+/// Emits 100% ECMA-262-exact inline machine code for `Number.{isNaN,isFinite,isInteger,isSafeInteger}(v)`.
+pub fn emit_number_static_inline(
+    b: &mut FunctionBuilder,
+    mem_plain: MemFlagsData,
+    kind: NumberStaticKind,
+    v: ClVal,
+) -> ClVal {
+    let true_c = b.ins().iconst(types::I64, Value::TRUE.bits() as i64);
+    let false_c = b.ins().iconst(types::I64, Value::FALSE.bits() as i64);
+    let tag_int_c = b.ins().iconst(types::I64, TAG_INT as i64);
+    let abs_mask = b.ins().iconst(types::I64, 0x7FFF_FFFF_FFFF_FFFFu64 as i64);
+    let inf_bits = b.ins().iconst(types::I64, 0x7FF0_0000_0000_0000u64 as i64);
+
+    match kind {
+        NumberStaticKind::IsNaN => {
+            // IEEE-754 f64 NaN iff `v < TAG_INT` AND `(v & 0x7FFF...) > 0x7FF0...`
+            let is_f64 = b.ins().icmp(IntCC::UnsignedLessThan, v, tag_int_c);
+            let abs_v = b.ins().band(v, abs_mask);
+            let gt_inf = b.ins().icmp(IntCC::UnsignedGreaterThan, abs_v, inf_bits);
+            let ok = b.ins().band(is_f64, gt_inf);
+            b.ins().select(ok, true_c, false_c)
+        }
+        NumberStaticKind::IsFinite => {
+            // Finite number iff `TAG_INT` OR (`v < TAG_INT` AND `(v & 0x7FFF...) < 0x7FF0...`)
+            let is_int = emit_is_tag(b, v, TAG_INT);
+            let is_f64 = b.ins().icmp(IntCC::UnsignedLessThan, v, tag_int_c);
+            let abs_v = b.ins().band(v, abs_mask);
+            let lt_inf = b.ins().icmp(IntCC::UnsignedLessThan, abs_v, inf_bits);
+            let fin_f64 = b.ins().band(is_f64, lt_inf);
+            let ok = b.ins().bor(is_int, fin_f64);
+            b.ins().select(ok, true_c, false_c)
+        }
+        NumberStaticKind::IsInteger | NumberStaticKind::IsSafeInteger => {
+            let is_int = emit_is_tag(b, v, TAG_INT);
+            let chk_f64 = b.create_block();
+            let done = b.create_block();
+            b.append_block_param(done, types::I64);
+            b.ins().brif(is_int, done, &[true_c.into()], chk_f64, &[]);
+
+            b.switch_to_block(chk_f64);
+            let is_f64 = b.ins().icmp(IntCC::UnsignedLessThan, v, tag_int_c);
+            let abs_v = b.ins().band(v, abs_mask);
+            let bound_ok = if kind == NumberStaticKind::IsSafeInteger {
+                // `9007199254740991.0_f64.to_bits() == 0x433F_FFFF_FFFF_FFFF` (implies finite!)
+                let max_safe = b.ins().iconst(types::I64, 0x433F_FFFF_FFFF_FFFFu64 as i64);
+                b.ins().icmp(IntCC::UnsignedLessThanOrEqual, abs_v, max_safe)
+            } else {
+                b.ins().icmp(IntCC::UnsignedLessThan, abs_v, inf_bits)
+            };
+            let cand_f64 = b.ins().band(is_f64, bound_ok);
+            let trunc_blk = b.create_block();
+            b.ins()
+                .brif(cand_f64, trunc_blk, &[], done, &[false_c.into()]);
+
+            b.switch_to_block(trunc_blk);
+            let fv = b.ins().bitcast(types::F64, mem_plain, v);
+            let tv = b.ins().trunc(fv);
+            let eq = b.ins().fcmp(FloatCC::Equal, tv, fv);
+            let res = b.ins().select(eq, true_c, false_c);
+            b.ins().jump(done, &[res.into()]);
+
+            b.switch_to_block(done);
+            b.block_params(done)[0]
+        }
+    }
 }
