@@ -54,6 +54,7 @@ pub enum KnownBuiltin {
     RegExpTest,
     RegExpExec,
     ObjectKeys,
+    ObjectEntries,
     ReflectOwnKeys,
 }
 
@@ -65,7 +66,7 @@ impl KnownBuiltin {
     pub const fn allocates_objects(self) -> bool {
         matches!(
             self,
-            Self::RegExpExec | Self::ObjectKeys | Self::ReflectOwnKeys
+            Self::RegExpExec | Self::ObjectKeys | Self::ObjectEntries | Self::ReflectOwnKeys
         )
     }
 }
@@ -240,7 +241,7 @@ pub fn resolve_fused_math_own_builtin(
     } else if g_atom == atoms::ARRAY {
         kb == KnownBuiltin::ArrIsArray && argc == 1
     } else if g_atom == atoms::OBJECT {
-        kb == KnownBuiltin::ObjectKeys && argc == 1
+        matches!(kb, KnownBuiltin::ObjectKeys | KnownBuiltin::ObjectEntries) && argc == 1
     } else {
         kb == KnownBuiltin::ReflectOwnKeys && argc == 1
     };
@@ -282,6 +283,9 @@ pub fn classify_builtin(vm: &Vm, fn_val: Value) -> Option<KnownBuiltin> {
         }
         if fn_oid == vm.orig_object_keys_oid {
             return Some(KnownBuiltin::ObjectKeys);
+        }
+        if fn_oid == vm.orig_object_entries_oid {
+            return Some(KnownBuiltin::ObjectEntries);
         }
         if fn_oid == vm.orig_reflect_own_keys_oid {
             return Some(KnownBuiltin::ReflectOwnKeys);
@@ -515,6 +519,9 @@ fn resolve_getprop_callee_at_pc(
             if ic.atom == atoms::KEYS && vm.orig_object_keys_oid != u32::MAX {
                 return Some((Value::from_obj_id(vm.orig_object_keys_oid), None));
             }
+            if vm.interner.resolve(ic.atom) == "entries" && vm.orig_object_entries_oid != u32::MAX {
+                return Some((Value::from_obj_id(vm.orig_object_entries_oid), None));
+            }
             if vm.interner.resolve(ic.atom) == "ownKeys" && vm.orig_reflect_own_keys_oid != u32::MAX
             {
                 return Some((Value::from_obj_id(vm.orig_reflect_own_keys_oid), None));
@@ -613,6 +620,7 @@ pub fn scan_callee_guarded_calls(
                 }
                 KnownBuiltin::ArrIsArray
                 | KnownBuiltin::ObjectKeys
+                | KnownBuiltin::ObjectEntries
                 | KnownBuiltin::ReflectOwnKeys => argc == 1,
                 KnownBuiltin::StrTrim
                 | KnownBuiltin::StrToLower

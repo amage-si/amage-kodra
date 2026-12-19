@@ -422,6 +422,7 @@ struct HelperIds {
     regexp_test_fast: FuncId,
     regexp_exec_fast: FuncId,
     object_keys_fast: FuncId,
+    object_entries_fast: FuncId,
     reflect_own_keys_fast: FuncId,
     materialize_array_iter: FuncId,
     str_cmp_fast: FuncId,
@@ -540,6 +541,7 @@ struct HelperRefs {
     regexp_test_fast: FuncRef,
     regexp_exec_fast: FuncRef,
     object_keys_fast: FuncRef,
+    object_entries_fast: FuncRef,
     reflect_own_keys_fast: FuncRef,
     materialize_array_iter: FuncRef,
     str_cmp_fast: FuncRef,
@@ -659,6 +661,7 @@ impl HelperIds {
             regexp_test_fast: module.declare_func_in_func(self.regexp_test_fast, func),
             regexp_exec_fast: module.declare_func_in_func(self.regexp_exec_fast, func),
             object_keys_fast: module.declare_func_in_func(self.object_keys_fast, func),
+            object_entries_fast: module.declare_func_in_func(self.object_entries_fast, func),
             reflect_own_keys_fast: module.declare_func_in_func(self.reflect_own_keys_fast, func),
             materialize_array_iter: module.declare_func_in_func(self.materialize_array_iter, func),
             str_cmp_fast: module.declare_func_in_func(self.str_cmp_fast, func),
@@ -1666,6 +1669,10 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         kodra_vm::jit_fastpaths::jit_object_keys_fast as *const u8,
     );
     jb.symbol(
+        "kodra_jit_object_entries_fast",
+        kodra_vm::jit_fastpaths::jit_object_entries_fast as *const u8,
+    );
+    jb.symbol(
         "kodra_jit_reflect_own_keys_fast",
         kodra_vm::jit_fastpaths::jit_reflect_own_keys_fast as *const u8,
     );
@@ -2140,6 +2147,12 @@ fn build_jit_module(opt_level: &str, single_pass: bool) -> Result<(JITModule, He
         object_keys_fast: decl(
             &mut module,
             "kodra_jit_object_keys_fast",
+            &[ptr_ty, types::I64],
+            Some(types::I64),
+        )?,
+        object_entries_fast: decl(
+            &mut module,
+            "kodra_jit_object_entries_fast",
             &[ptr_ty, types::I64],
             Some(types::I64),
         )?,
@@ -12306,11 +12319,13 @@ fn compile_boxed_body(
                     emit_check_exc(b, r);
                     b.ins().jump(done_blk, &[r.into()]);
                 }
-                intrinsics::KnownBuiltin::ObjectKeys | intrinsics::KnownBuiltin::ReflectOwnKeys => {
-                    let fref = if builtin == intrinsics::KnownBuiltin::ObjectKeys {
-                        h.object_keys_fast
-                    } else {
-                        h.reflect_own_keys_fast
+                intrinsics::KnownBuiltin::ObjectKeys
+                | intrinsics::KnownBuiltin::ObjectEntries
+                | intrinsics::KnownBuiltin::ReflectOwnKeys => {
+                    let fref = match builtin {
+                        intrinsics::KnownBuiltin::ObjectKeys => h.object_keys_fast,
+                        intrinsics::KnownBuiltin::ObjectEntries => h.object_entries_fast,
+                        _ => h.reflect_own_keys_fast,
                     };
                     let call = b.ins().call(fref, &[vm_ptr, arg_vals[0]]);
                     let r = b.inst_results(call)[0];
@@ -17401,12 +17416,15 @@ fn compile_boxed_body(
                                 } else if matches!(
                                     *builtin,
                                     intrinsics::KnownBuiltin::ObjectKeys
+                                        | intrinsics::KnownBuiltin::ObjectEntries
                                         | intrinsics::KnownBuiltin::ReflectOwnKeys
                                 ) {
-                                    let fref = if *builtin == intrinsics::KnownBuiltin::ObjectKeys {
-                                        h.object_keys_fast
-                                    } else {
-                                        h.reflect_own_keys_fast
+                                    let fref = match *builtin {
+                                        intrinsics::KnownBuiltin::ObjectKeys => h.object_keys_fast,
+                                        intrinsics::KnownBuiltin::ObjectEntries => {
+                                            h.object_entries_fast
+                                        }
+                                        _ => h.reflect_own_keys_fast,
                                     };
                                     let call = b.ins().call(fref, &[vm_ptr, arg_vals[0]]);
                                     let r = b.inst_results(call)[0];
@@ -17684,14 +17702,18 @@ fn compile_boxed_body(
                                     if matches!(
                                         *builtin,
                                         intrinsics::KnownBuiltin::ObjectKeys
+                                            | intrinsics::KnownBuiltin::ObjectEntries
                                             | intrinsics::KnownBuiltin::ReflectOwnKeys
                                     ) {
-                                        let fref =
-                                            if *builtin == intrinsics::KnownBuiltin::ObjectKeys {
+                                        let fref = match *builtin {
+                                            intrinsics::KnownBuiltin::ObjectKeys => {
                                                 h.object_keys_fast
-                                            } else {
-                                                h.reflect_own_keys_fast
-                                            };
+                                            }
+                                            intrinsics::KnownBuiltin::ObjectEntries => {
+                                                h.object_entries_fast
+                                            }
+                                            _ => h.reflect_own_keys_fast,
+                                        };
                                         let call = b.ins().call(fref, &[vm_ptr, arg_vals[0]]);
                                         let r = b.inst_results(call)[0];
                                         let is_bail = b.ins().icmp(IntCC::Equal, r, empty_val_c);

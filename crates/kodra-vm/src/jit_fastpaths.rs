@@ -685,6 +685,13 @@ pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64
 }
 
 #[inline(always)]
+fn under_heap_pressure(vm: &Vm) -> bool {
+    vm.heap.max_heap_bytes != 0
+        && (vm.heap.oom_triggered
+            || vm.heap.allocated_bytes.saturating_mul(2) >= vm.heap.max_heap_bytes)
+}
+
+#[inline(always)]
 fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> u64 {
     let tlen = end - start;
     if tlen == 0 {
@@ -698,7 +705,9 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
             return Value::from_str_id(csid).bits();
         }
     }
-    if vm.heap.max_heap_bytes != 0 || vm.heap.max_string_bytes != 0 {
+    if under_heap_pressure(vm)
+        || (vm.heap.max_string_bytes != 0 && tlen > vm.heap.max_string_bytes)
+    {
         return Value::EMPTY.bits();
     }
     let out_sid = if tlen <= STR_INTERN_MAX_LEN {
@@ -986,7 +995,7 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_heap_bytes != 0 || vm_ref.heap.max_string_bytes != 0 {
+    if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
     let bytes = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
@@ -1121,7 +1130,7 @@ pub extern "C" fn jit_str_replace_all_fast(
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_heap_bytes != 0 || vm_ref.heap.max_string_bytes != 0 {
+    if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
     let hay = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
@@ -1206,7 +1215,7 @@ pub extern "C" fn jit_str_replace_all3_fast(
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_heap_bytes != 0 || vm_ref.heap.max_string_bytes != 0 {
+    if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
     let hay = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
@@ -1341,7 +1350,7 @@ pub extern "C" fn jit_arr_join_fast(vm: *mut Vm, arr_bits: u64, sep_bits: u64) -
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_heap_bytes != 0 || vm_ref.heap.max_string_bytes != 0 {
+    if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
     let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
@@ -1868,7 +1877,7 @@ pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64
         || vm_ref.has_sparse_arrays != 0
         || !vm_ref.heap.array_sparse_lengths.is_empty()
         || vm_ref.array_or_obj_proto_has_accessor
-        || vm_ref.heap.max_heap_bytes != 0
+        || under_heap_pressure(vm_ref)
     {
         return Value::EMPTY.bits();
     }
@@ -1877,13 +1886,21 @@ pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64
     if arr.len() >= crate::heap::MAX_DENSE_ARRAY_LEN {
         return Value::EMPTY.bits();
     }
+    let old_cap = arr.capacity();
     arr.push(Value::from_bits(val_bits));
     let new_len = arr.len();
+    let new_cap = arr.capacity();
     let ptr = arr.as_mut_ptr();
     unsafe {
         let hdr = vm_ref.heap.array_headers.get_unchecked_mut(aid);
         hdr.ptr = ptr;
         hdr.len = new_len;
+    }
+    if vm_ref.heap.max_heap_bytes != 0 && new_cap > old_cap {
+        vm_ref
+            .heap
+            .charge_bytes((new_cap - old_cap) * std::mem::size_of::<Value>());
+        vm_ref.poll_jit_gc_request();
     }
     Value::from_int(new_len as i32).bits()
 }
@@ -2414,7 +2431,7 @@ pub extern "C" fn jit_regexp_exec_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_heap_bytes != 0
+    if under_heap_pressure(vm_ref)
         || vm_ref.heap.max_string_bytes != 0
         || vm_ref.heap.max_regexp_steps != 0
     {
@@ -2713,7 +2730,6 @@ pub extern "C" fn jit_array_pop_fast(vm: *mut Vm, arr_bits: u64) -> u64 {
         || vm_ref.has_sparse_arrays != 0
         || !vm_ref.heap.array_sparse_lengths.is_empty()
         || vm_ref.array_or_obj_proto_has_accessor
-        || vm_ref.heap.max_heap_bytes != 0
     {
         return Value::EMPTY.bits();
     }
@@ -2738,7 +2754,7 @@ fn jit_clean_plain_own_keys_array(vm_ref: &mut Vm, arg_bits: u64) -> u64 {
     let Some(oid) = Value::from_bits(arg_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    if vm_ref.heap.max_heap_bytes != 0 {
+    if under_heap_pressure(vm_ref) {
         return Value::EMPTY.bits();
     }
     let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
@@ -2796,4 +2812,79 @@ pub extern "C" fn jit_object_keys_fast(vm: *mut Vm, arg_bits: u64) -> u64 {
 pub extern "C" fn jit_reflect_own_keys_fast(vm: *mut Vm, arg_bits: u64) -> u64 {
     let vm_ref = unsafe { &mut *vm };
     jit_clean_plain_own_keys_array(vm_ref, arg_bits)
+}
+
+/// Fast C-ABI `Object.entries(obj)` backed by `Heap::shape_own_keys_cache` (direct slot read,
+/// zero `call_value` / `Vec` staging for `<= 64` own properties — hot path of Convex `jsonToConvex`
+/// & `convexToJson`!). Returns `Value::EMPTY.bits()` on non-Plain, meta, accessor, or high-pressure heaps.
+pub extern "C" fn jit_object_entries_fast(vm: *mut Vm, arg_bits: u64) -> u64 {
+    let Some(oid) = Value::from_bits(arg_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    if under_heap_pressure(vm_ref) {
+        return Value::EMPTY.bits();
+    }
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::Plain
+        || (obj.flags & (crate::heap::FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) != 0
+        || obj.shape == 0
+    {
+        return Value::EMPTY.bits();
+    }
+    let n = obj.slot_len as usize;
+    if n == 0 {
+        if vm_ref.heap.shapes.get(obj.shape).has_own_accessor {
+            return Value::EMPTY.bits();
+        }
+        let res_oid = vm_ref.heap.alloc_array_from_slice(&[]);
+        vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+        vm_ref.objects_len = vm_ref.heap.objects.len();
+        vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+        vm_ref.poll_jit_gc_request();
+        return Value::from_obj_id(res_oid).bits();
+    }
+    if n > 64
+        || n != vm_ref.heap.shapes.get(obj.shape).prop_order.len()
+        || !vm_ref.ensure_shape_own_keys_cache(obj.shape)
+    {
+        return Value::EMPTY.bits();
+    }
+    if n > crate::heap::INLINE_SLOTS
+        && (obj.overflow == crate::heap::NO_OVERFLOW
+            || vm_ref.heap.overflow_slots[obj.overflow as usize].len()
+                < n - crate::heap::INLINE_SLOTS)
+    {
+        return Value::EMPTY.bits();
+    }
+    let mut kbuf = [0u32; 64];
+    let mut vbuf = [Value::UNDEFINED; 64];
+    {
+        let sids = &vm_ref.heap.shape_own_keys_cache[&obj.shape].1;
+        if sids.len() != n {
+            return Value::EMPTY.bits();
+        }
+        kbuf[..n].copy_from_slice(sids);
+    }
+    let in_n = n.min(crate::heap::INLINE_SLOTS);
+    vbuf[..in_n].copy_from_slice(&obj.inline_slots[..in_n]);
+    if n > crate::heap::INLINE_SLOTS {
+        let ov = &vm_ref.heap.overflow_slots[obj.overflow as usize];
+        vbuf[crate::heap::INLINE_SLOTS..n]
+            .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
+    }
+    let mut pairs = [Value::UNDEFINED; 64];
+    for i in 0..n {
+        let p_oid = vm_ref
+            .heap
+            .alloc_array_from_slice(&[Value::from_str_id(kbuf[i]), vbuf[i]]);
+        pairs[i] = Value::from_obj_id(p_oid);
+    }
+    let res_oid = vm_ref.heap.alloc_array_from_slice(&pairs[..n]);
+    vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+    vm_ref.objects_len = vm_ref.heap.objects.len();
+    vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+    vm_ref.poll_jit_gc_request();
+    Value::from_obj_id(res_oid).bits()
 }

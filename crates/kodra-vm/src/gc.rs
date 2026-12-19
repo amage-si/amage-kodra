@@ -1135,8 +1135,11 @@ impl Vm {
     /// Safety: Refuses to collect while `self.jit_depth > 0 || self.native_depth > 0` because
     /// Cranelift JIT code and active native Rust frames may hold unrooted NaN-boxed `Value`s.
     pub fn collect_garbage(&mut self) -> GcStats {
+        let low_heap_pressure = self.heap.max_heap_bytes == 0
+            || (!self.heap.oom_triggered
+                && self.heap.allocated_bytes.saturating_mul(2) < self.heap.max_heap_bytes);
         let auto_triggered =
-            self.heap.alloc_since_gc >= self.gc_threshold && self.heap.max_heap_bytes == 0;
+            self.heap.alloc_since_gc >= self.gc_threshold && low_heap_pressure;
         self.collect_garbage_inner(!auto_triggered)
     }
 
@@ -1169,9 +1172,12 @@ impl Vm {
             ms.invalidate_sticky();
         }
 
+        let high_heap_pressure = self.heap.max_heap_bytes != 0
+            && (self.heap.oom_triggered
+                || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes);
         let is_major = force_major
             || !sticky_valid
-            || self.heap.max_heap_bytes != 0
+            || high_heap_pressure
             || ms.minor_gc_streak >= MAJOR_GC_INTERVAL
             || self.heap.str_intern.len() > ms.last_major_intern_len.saturating_add(8_192);
 
@@ -1416,6 +1422,7 @@ impl Vm {
             self.orig_str_starts_with_oid,
             self.orig_array_pop_oid,
             self.orig_object_keys_oid,
+            self.orig_object_entries_oid,
             self.orig_reflect_own_keys_oid,
             self.orig_map_get_oid,
             self.orig_map_has_oid,
@@ -2836,7 +2843,10 @@ impl Vm {
         // Update sticky old-gen string snapshot & 512-object card table for next cycle.
         if is_major {
             ms.old_marked_strings.reset(str_n);
-            if self.heap.max_heap_bytes == 0 && str_n > 0 {
+            if str_n > 0
+                && (self.heap.max_heap_bytes == 0
+                    || self.heap.allocated_bytes.saturating_mul(2) < self.heap.max_heap_bytes)
+            {
                 let strings = &self.heap.strings;
                 let dst_words = ms.old_marked_strings.words.as_mut_ptr();
                 ms.marked_strings.for_each_set(|idx| {
@@ -2913,7 +2923,7 @@ impl Vm {
                 .heap
                 .max_heap_bytes
                 .saturating_sub(self.heap.allocated_bytes);
-            let max_sandbox_threshold = (remaining / 128).clamp(512, INITIAL_GC_THRESHOLD);
+            let max_sandbox_threshold = (remaining / 128).clamp(512, 262_144);
             self.gc_threshold = self.gc_threshold.min(max_sandbox_threshold);
         }
 

@@ -15,10 +15,10 @@ use kodra_vm::heap::{
 };
 use kodra_vm::jit_fastpaths::{
     jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast, jit_map_get_fast,
-    jit_map_has_fast, jit_map_set_fast, jit_object_keys_fast, jit_reflect_own_keys_fast,
-    jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast,
-    jit_str_char_code_at_method_fast, jit_str_index_of_from_fast, jit_str_slice2_fast,
-    jit_str_starts_with_pos_fast,
+    jit_map_has_fast, jit_map_set_fast, jit_object_entries_fast, jit_object_keys_fast,
+    jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast,
+    jit_set_has_fast, jit_str_char_code_at_method_fast, jit_str_index_of_from_fast,
+    jit_str_slice2_fast, jit_str_starts_with_pos_fast,
 };
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
@@ -163,6 +163,10 @@ extern "C" fn baseline_object_keys_method(vm: *mut Vm, _this: u64, arg0: u64) ->
     jit_object_keys_fast(vm, arg0)
 }
 
+extern "C" fn baseline_object_entries_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_object_entries_fast(vm, arg0)
+}
+
 extern "C" fn baseline_reflect_own_keys_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
     jit_reflect_own_keys_fast(vm, arg0)
 }
@@ -234,6 +238,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_array_is_array_method as *const () as usize)
                 } else if oid == vm_ref.orig_object_keys_oid {
                     Some(baseline_object_keys_method as *const () as usize)
+                } else if oid == vm_ref.orig_object_entries_oid {
+                    Some(baseline_object_entries_method as *const () as usize)
                 } else if oid == vm_ref.orig_reflect_own_keys_oid {
                     Some(baseline_reflect_own_keys_method as *const () as usize)
                 } else {
@@ -260,6 +266,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
             Some(jit_array_is_array_fast as *const () as usize)
         } else if oid == vm_ref.orig_object_keys_oid {
             Some(jit_object_keys_fast as *const () as usize)
+        } else if oid == vm_ref.orig_object_entries_oid {
+            Some(jit_object_entries_fast as *const () as usize)
         } else if oid == vm_ref.orig_reflect_own_keys_oid {
             Some(jit_reflect_own_keys_fast as *const () as usize)
         } else {

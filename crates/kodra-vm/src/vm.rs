@@ -795,6 +795,8 @@ pub struct Vm {
     /// Scratch buffer receiving flushed captured-local upvalues when an initial async JIT call
     /// suspends (`GEN_STATUS_AWAIT`) or bails out (`GEN_STATUS_BAILOUT`).
     pub jit_flushed_upvalues: Vec<(usize, u32)>,
+    /// Original `Object.entries` builtin OID for direct-native CallIc & Tier-2 fast path.
+    pub orig_object_entries_oid: u32,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1187,6 +1189,7 @@ impl Vm {
             orig_set_add_oid: INVALID_OBJ,
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
+            orig_object_entries_oid: INVALID_OBJ,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1248,6 +1251,13 @@ impl Vm {
                 .get_own_prop(obj_ctor, atoms::KEYS)
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
+            if let Some(a_entries) = vm.interner.lookup("entries") {
+                vm.orig_object_entries_oid = vm
+                    .heap
+                    .get_own_prop(obj_ctor, a_entries)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
         }
         if vm.heap.map_proto != INVALID_OBJ {
             vm.orig_map_get_oid = vm
@@ -1906,7 +1916,12 @@ impl Vm {
     /// next backedge safepoint to run GC at `jit_depth == 0`.
     #[inline(always)]
     pub fn poll_jit_gc_request(&mut self) {
-        if self.jit_depth > 0 && self.heap.alloc_since_gc >= self.gc_threshold {
+        if self.jit_depth > 0
+            && (self.heap.alloc_since_gc >= self.gc_threshold
+                || (self.heap.max_heap_bytes != 0
+                    && (self.heap.bytes_since_gc >= self.heap.gc_byte_budget
+                        || self.heap.oom_triggered)))
+        {
             self.gc_requested = 1;
         }
     }
@@ -3064,67 +3079,17 @@ impl Vm {
         res
     }
 
-    /// When a hard heap limit is active (`max_heap_bytes != 0`), keep chunks whose loops allocate
-    /// heap objects in the interpreter (`jit_depth == 0`) so rescue GC can always collect transient
-    /// garbage without false OOMs, while pure compute/TypedArray loops stay in full Cranelift JIT.
+    /// When a hard heap limit is active (`max_heap_bytes != 0`), allow full Baseline, Tier-2,
+    /// OSR, and Async JIT execution while heap usage is comfortably below half the limit.
+    /// Loop-backedge GC safepoints (`JIT_GC_SAFEPOINT_BITS` / `GEN_STATUS_BAILOUT`) armed by
+    /// `poll_jit_gc_request()` exit cleanly at `jit_depth == 0` so rescue GC collects transient
+    /// garbage without false OOMs. Only when heap usage exceeds 50% of `max_heap_bytes` (or
+    /// `oom_triggered` is set) do we stay in the interpreter for immediate allocation-site GC.
     #[inline(always)]
-    fn should_skip_jit_for_heap_limit(&self, chunk_idx: usize) -> bool {
-        self.heap.max_heap_bytes != 0 && self.chunk_allocates_in_loop_cold(chunk_idx)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn chunk_allocates_in_loop_cold(&self, chunk_idx: usize) -> bool {
-        let Some(ch) = self.program.chunks.get(chunk_idx) else {
-            return false;
-        };
-        let mut has_backedge = false;
-        let mut has_call = false;
-        for (pc, ins) in ch.code.iter().enumerate() {
-            match ins.op {
-                Op::NewObject
-                | Op::NewObjectLiteral
-                | Op::NewArray
-                | Op::ArrayPush
-                | Op::ArraySpread
-                | Op::ObjectSpread
-                | Op::ConcatStr
-                | Op::CreateClosure
-                | Op::Construct
-                | Op::ConstructSpread
-                | Op::IterInit
-                | Op::ForInKeys => {
-                    return true;
-                }
-                Op::Jump
-                | Op::JumpIfFalse
-                | Op::JumpIfTrue
-                | Op::JumpIfNullish
-                | Op::JumpIfNotNullish => {
-                    if (ins.get_u32() as usize) <= pc {
-                        has_backedge = true;
-                    }
-                }
-                Op::LtJumpFalse
-                | Op::LteJumpFalse
-                | Op::GtJumpFalse
-                | Op::GteJumpFalse
-                | Op::StrictEqJumpFalse
-                | Op::StrictNeqJumpFalse => {
-                    if (ins.b as usize) <= pc {
-                        has_backedge = true;
-                    }
-                }
-                Op::Call | Op::CallThis | Op::CallSpread => {
-                    has_call = true;
-                }
-                _ => {}
-            }
-            if has_backedge && has_call {
-                return true;
-            }
-        }
-        false
+    fn should_skip_jit_for_heap_limit(&self, _chunk_idx: usize) -> bool {
+        self.heap.max_heap_bytes != 0
+            && (self.heap.oom_triggered
+                || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes)
     }
 
     /// Parse, compile, and execute a JavaScript source string (registered as `<eval>`).
@@ -18207,6 +18172,7 @@ pub struct BaseRuntimeImage {
     orig_str_starts_with_oid: u32,
     orig_array_pop_oid: u32,
     orig_object_keys_oid: u32,
+    orig_object_entries_oid: u32,
     orig_reflect_own_keys_oid: u32,
     orig_map_get_oid: u32,
     orig_map_has_oid: u32,
@@ -18673,6 +18639,7 @@ impl Vm {
             orig_str_starts_with_oid: self.orig_str_starts_with_oid,
             orig_array_pop_oid: self.orig_array_pop_oid,
             orig_object_keys_oid: self.orig_object_keys_oid,
+            orig_object_entries_oid: self.orig_object_entries_oid,
             orig_reflect_own_keys_oid: self.orig_reflect_own_keys_oid,
             orig_map_get_oid: self.orig_map_get_oid,
             orig_map_has_oid: self.orig_map_has_oid,
@@ -19071,6 +19038,7 @@ impl Vm {
             orig_set_add_oid: img.orig_set_add_oid,
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
+            orig_object_entries_oid: img.orig_object_entries_oid,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();

@@ -899,24 +899,42 @@ fn gen_baseline_exceptions_and_backedge_gc_interrupt_bailout() {
     assert_eq!(sr, GEN_STATUS_RETURN);
     assert_eq!(vm.val_to_rust_string(vr), "10100");
 
-    // 4. Backedge sandbox interrupt bailout
+    // 4. Backedge sandbox interrupts:
+    //    - `INTERRUPT_BUDGET_WATCH` (active budget with remaining quota) runs natively without bailing out
+    //    - `INTERRUPT_CANCELLED` (hard sandbox stop) terminates immediately with `GEN_STATUS_EXCEPTION`
     let gl2 = vm.eval("sumLoopGen(100)").unwrap().as_obj_id().unwrap();
     let gidl2 = vm.heap.objects[gl2 as usize].extra as usize;
     vm.heap.generators[gidl2].yield_dst = u16::MAX;
     unsafe {
         (*vm.interrupt_word_ptr).store(kodra_vm::INTERRUPT_BUDGET_WATCH, Ordering::Relaxed);
     }
-    let (si, _, _, _) = step_gen_native(&mut vm, sl_code, gl2, Value::UNDEFINED);
+    let (sy2, vy2, _, _) = step_gen_native(&mut vm, sl_code, gl2, Value::UNDEFINED);
     unsafe {
         (*vm.interrupt_word_ptr).store(kodra_vm::INTERRUPT_NONE, Ordering::Relaxed);
     }
     assert_eq!(
-        si, GEN_STATUS_BAILOUT,
-        "backedge must bail out cleanly when interrupt word != 0"
+        sy2, GEN_STATUS_YIELD,
+        "INTERRUPT_BUDGET_WATCH within budget must stay in native generator JIT"
     );
-    let (sy2, vy2, _, _) = step_gen_native(&mut vm, sl_code, gl2, Value::UNDEFINED);
-    assert_eq!(sy2, GEN_STATUS_YIELD);
     assert_eq!(vm.val_to_rust_string(vy2), "5050");
+
+    let gl3 = vm.eval("sumLoopGen(100)").unwrap().as_obj_id().unwrap();
+    let gidl3 = vm.heap.objects[gl3 as usize].extra as usize;
+    vm.heap.generators[gidl3].yield_dst = u16::MAX;
+    unsafe {
+        (*vm.interrupt_word_ptr).store(kodra_vm::INTERRUPT_CANCELLED, Ordering::Relaxed);
+    }
+    let (sc, vc, _, _) = step_gen_native(&mut vm, sl_code, gl3, Value::UNDEFINED);
+    unsafe {
+        (*vm.interrupt_word_ptr).store(kodra_vm::INTERRUPT_NONE, Ordering::Relaxed);
+    }
+    assert_eq!(
+        sc, GEN_STATUS_EXCEPTION,
+        "backedge must abort with GEN_STATUS_EXCEPTION when INTERRUPT_CANCELLED is set"
+    );
+    assert_eq!(vc.bits(), JIT_EXCEPTION_BITS);
+    assert_ne!(vm.pending_exception_bits, 0);
+    vm.pending_exception_bits = 0;
 }
 
 #[test]
