@@ -279,7 +279,7 @@ fn version_reports_060_and_help_documents_profile() {
     let vs = stdout_str(&ver);
     assert!(
         vs.contains(
-            "kodra 0.6.1 (amage-kodra · Deegen Baseline + Cranelift Tier-2 · RE# SIMD · Typed TS · Wasm AOT)"
+            "kodra 0.7.0 (amage-kodra · Deegen Baseline + Cranelift Tier-2 · RE# SIMD · Typed TS · Wasm AOT)"
         ),
         "unexpected --version output:\n{vs}"
     );
@@ -288,7 +288,7 @@ fn version_reports_060_and_help_documents_profile() {
     assert_eq!(ver_json.status.code(), Some(0));
     let parsed = parse_json(&stdout_str(&ver_json)).expect("valid --version --json");
     assert_eq!(parsed.get("schema_version").and_then(Json::as_u64), Some(1));
-    assert_eq!(parsed.get("version").and_then(Json::as_str), Some("0.6.1"));
+    assert_eq!(parsed.get("version").and_then(Json::as_str), Some("0.7.0"));
     assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
 
     let help = run_kodra(&["--help"]);
@@ -355,7 +355,7 @@ if (total === 0) throw new Error("unreachable");
     let s = stdout_str(&out);
     assert!(!s.contains("\x1b["), "expected no ANSI codes with --color never:\n{s}");
     assert!(
-        s.contains("kodra 0.6.1 · profile ·"),
+        s.contains("kodra 0.7.0 · profile ·"),
         "expected profile header:\n{s}"
     );
     assert!(s.contains("Phases"), "expected Phases bar:\n{s}");

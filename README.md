@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.1-1F2937?style=flat-square" alt="v0.6.1" />
+  <img src="https://img.shields.io/badge/version-v0.7.0-1F2937?style=flat-square" alt="v0.7.0" />
   <img src="https://img.shields.io/badge/vs%20Node%2026%20LTS%20(V8%2014.6)-1.46%C3%97%E2%80%931.63%C3%97%20(19%2F20)-FF2E4D?style=flat-square" alt="1.46x-1.63x vs Node 26 LTS" />
   <img src="https://img.shields.io/badge/vs%20Bun%201.4.5%20(JSC)-1.14%C3%97%E2%80%931.17%C3%97%20(11%2F20)-FF7A18?style=flat-square" alt="1.14x-1.17x vs Bun 1.4.5" />
-  <img src="https://img.shields.io/badge/Test262-97.93%25%20(38%2C102%2F38%2C909)-2EA043?style=flat-square" alt="Test262 97.93%" />
+  <img src="https://img.shields.io/badge/Test262-97.96%25%20(38%2C114%2F38%2C909)-2EA043?style=flat-square" alt="Test262 97.96%" />
   <img src="https://img.shields.io/badge/Real--World%20npm%20Libs-6%2F6%20Parity%20OK-0EA5E9?style=flat-square" alt="6/6 Real-World npm Libs Parity OK" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
@@ -41,10 +41,11 @@
 
 Built by **AMAGE Systems Infrastructure (`amage-si`)** for multi-tenant serverless isolates, AI coding-agent workflows, and WebAssembly runtimes:
 
-- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. A 12-crate workspace (~222.5k LOC, 0 circular dependencies, 0 compiler warnings, **408/408 tests green**).
-- **2-Tier Native JIT: Deegen-style x86-64 Baseline + Cranelift Tier-2 Optimizer** — compiles cold JS/TS functions in **7–22 µs** with full opcode coverage (`try/catch`, `...rest`, spreads, classes), **4-way 56-byte `PropIcCell` + VM-wide 2,048-entry `PropStubCache`** (`Shape::has_own_accessor` unblocking non-enumerable `defineProperty` metadata), pure inline `typeof`/`.length`/`instanceof`/`new` ICs, zero-copy `0xFE` string slices, and Cranelift Tier-2 with **2-level `CallSiteFeedback` cross-function inlining**, **Escape Analysis + SROA**, and **guarded unboxed TypeScript numeric kernels**.
-- **RE# Linear Symbolic-Derivative DFA + SIMD RegExp & Radix Sort** — `O(n)` derivative RegExp matching with lookaheads/ASCII lookbehinds + SSE2/AVX2 `pshufb` prefilters + heap-direct `CompiledRegex` cache, plus stable pure-comparator **LSD radix `Array.prototype.sort`** (**7.47× faster than Node 26 / 6.51× faster than Bun** on VPS).
-- **97.93% Official TC39 Test262 conformance** — **38,102 / 38,909** across 31 ES2025/2026 suites (**7 suites at 100.00%**, `RegExp` **99.26%**, **0 skipped, 0 timeouts, 0 panics, 0 crashes**), plus **860 / 1,033** on `intl402` with pure-Rust `Intl`, `FinalizationRegistry`, `using`/`await using`, and ES2026 Immutable `ArrayBuffer`.
+- **100% from scratch in Rust** — no V8, no SpiderMonkey, no JavaScriptCore, no QuickJS. A 12-crate workspace (0 circular dependencies, 0 compiler warnings, **472/472 tests green**).
+- **2-Tier Native JIT: Deegen-style x86-64 Baseline + Cranelift Tier-2 Optimizer** — compiles cold JS/TS functions in **7–22 µs** with full opcode coverage (including native **`try`/`catch`/`finally`**, zero-alloc stack array `for..of`, `...rest`, spreads, classes), **4-way 56-byte mixed positive+negative `PropIcCell` + VM-wide 2,048-entry `PropStubCache`**, inline `SetProp` transition ICs, `StrElemIcCell` (inline + overflow) + `SetStrElemIcCell`, pure inline `StrictEq`/`typeof`/`.length`/`instanceof`/`new`/slab-object ICs, 12 direct native builtins, zero-copy `0xFE` string slices, and Cranelift Tier-2 with **3-level `CallSiteFeedback` cross-function inlining**, **Escape Analysis + SROA**, and **guarded unboxed TypeScript numeric kernels**.
+- **RE# Linear Symbolic-Derivative DFA + SIMD RegExp & Radix Sort** — `O(n)` derivative RegExp matching with `AsciiSet` bit-ranges, zero-alloc `RegexCache` (L1=512), anchored `StartGuard` + lookaheads/ASCII lookbehinds + SSE2/AVX2 `pshufb` prefilters + linear ReDoS-safe memoization, plus stable pure-comparator **LSD radix `Array.prototype.sort`** (**7.47× faster than Node 26 / 6.51× faster than Bun** on VPS).
+- **97.96% Official TC39 Test262 conformance** — **38,114 / 38,909** across 31 ES2025/2026 suites (**7 suites at 100.00%**, 13 ES2025/2026 pillar suites at **99.03%**, `Object` **99.33%**, `RegExp` **99.26%**, **0 skipped, 0 timeouts, 0 panics, 0 crashes**), plus **860 / 1,033** on `intl402` with pure-Rust `Intl`, `FinalizationRegistry`, `using`/`await using`, real suspendable `async`/`await`/`for await`, and ES2026 Immutable `ArrayBuffer`.
+- **Production Embedder & Serverless Primitives** — V8-compatible `Error.prepareStackTrace` + `CallSite` (14 methods + `Error.captureStackTrace` + subclass frame stripping), `Send + Sync` **`BaseRuntimeImage`** (`< 1 ms` cold clone of pre-evaluated runtime bundles), airtight **`RequestCheckpoint`** (zero cross-request state leak while keeping 100% of compiled JIT hot), and Zero-JSON direct `ShapeId`/`Value` embedder APIs.
 - **Fast from millisecond one & built-in profiler** — **~2.1 ms** cold startup (**15.7×** faster than Node 26 on TypeScript), **19/20 wins (`1.63×` geomean, `14/14` Real-World)** vs Node 26 LTS and **`1.14×–1.17×` geomean** vs Bun 1.4.5, plus **`kodra profile <file>`** for instant phase/tier/IC/GC diagnostics (human table + strict `--json`).
 - **Hardened multi-tenant sandbox, audited Web Crypto & Wasm AOT** — uncatchable cross-thread CPU interrupts (`< 10 ms` even inside JIT loops), hard heap caps with rescue GC, audited constant-time RustCrypto `crypto.subtle` (**up to 7.44× faster than Node 26 OpenSSL**), and direct JS/TS-to-WebAssembly AOT (`103 B` standalone or `~3 µs/query` sandboxed Wasmtime 51 handlers).
 
@@ -173,8 +174,9 @@ Measured on Arch Linux (WSL2), Node `v26.15.0` (V8 `14.6.202.34`), Bun `1.4.5`:
 Beyond internal benchmarks, `amage-kodra` is tested against **6 unmodified upstream npm libraries** (`R1..R6`) and **6 sustained 1s–4s workloads** (`L1..L6`) where V8 TurboFan and JSC FTL reach full tier-up. Full honest report: [`benchmarks/RESULTS_REALWORLD.md`](benchmarks/RESULTS_REALWORLD.md).
 
 - **Parity (`./benchmarks/bench_realworld.sh --strict-parity`)**: **12 / 12 OK** (100% bit-for-bit checksum match with Node v26.15.0 & Bun 1.4.5 across `zod@4.6.7`, `marked@18.4.2`, `acorn@8.19.2`, `superjson@2.2.7`, `jose@6.3.1`, `yaml@2.9.1`, and `L1..L6`).
-- **v0.6.1 steady-state & Zod gains**: **3 / 6 steady-state workloads now beat V8 TurboFan** (**`L1_json` `1.12×` V8**, **`L2_join` `1.15×` V8 / `1.41×` Bun**, **`L6_crypto` `7.35×` V8 / `7.32×` Bun**), while **`L5_zod` dropped `-16.1%` raw (`-24%` normalized vs V8)**, **`R1_zod` dropped `-12.4%` on VPS**, and **`R5_jose` beats V8 (`2.26×`) and Bun (`1.66×`)**.
-- **Honest gap on large polymorphic OO bundles**: `zod`, `marked`, `acorn`, `superjson`, and `yaml` pass with 100% parity at `0.06×–0.22×` of V8/JSC — driven by heap-allocated `for..of` array iterators (`Op::IterInit`/`IterNext`), deep 5-level call chains staying in Tier-1 Baseline, and generator state machines (`yaml` has 33 generator chunks), which are the top optimization frontier for v0.7.
+- **v0.7.0 real-world gains (Desktop vs v0.6.1, 100% exact checksums)**: `R1_zod` **`-23%` to `-32%`** (`68.26 → 46.24–52.35 ms`, `0` Baseline rejections) & `L5_zod` **`-23.5%`** (`32.1 s → 24.6 s`), `R2_marked` **`-19.6%`** (`121.88 → 97.93 ms`, RegExp `4.1×` faster, `0` Baseline rejections), `R6_yaml` **`-16.8%`**, `R4_superjson` **`-9.6%`**, `L3_acorn` **`-6.6%` to `-11.4%`**, and **`R5_jose` ~`3.0×` V8**.
+- **Steady-state wins**: **3 / 6 steady-state workloads beat V8 TurboFan** (**`L1_json` `1.12×` V8**, **`L2_join` `1.15×` V8 / `1.41×` Bun**, **`L6_crypto` `7.35×` V8 / `7.32×` Bun**).
+- **Honest gap on large polymorphic OO bundles**: `zod`, `marked`, `acorn`, `superjson`, and `yaml` pass with 100% parity but remain below V8 TurboFan/JSC FTL — next frontier for v0.8 (fixed `mmap` object arena, generator state-machine lowering for `yaml`, minor sticky-mark GC, and Maglev-style SSA MIR with post-inlining escape analysis).
 
 ---
 
@@ -198,21 +200,21 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 
 | Test Set | Suites | Passed / Total | Pass Rate | Wall Time |
 |---|---:|---:|---:|---:|
-| Core ES2025/2026 Language & Built-ins | 18 | **33,601 / 34,362** | **97.79%** | 7.65 s |
-| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,501 / 4,547** | **98.99%** | 1.40 s |
-| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,102 / 38,909** | **97.93%** | **9.05 s** |
-| Pure-Rust ECMA-402 `intl402` (8 Suites) | 8 | **860 / 1,033** | **83.25%** (`89.4%` ex-Temporal) | 0.34 s |
+| Core ES2025/2026 Language & Built-ins | 18 | **33,611 / 34,362** | **97.81%** | 7.84 s |
+| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,503 / 4,547** | **99.03%** | 1.70 s |
+| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,114 / 38,909** | **97.96%** | **9.54 s** |
+| Pure-Rust ECMA-402 `intl402` (8 Suites) | 8 | **860 / 1,033** | **83.25%** (`89.4%` ex-Temporal) | 0.29 s |
 
-- Async (`$DONE`) conformance: **5,178 / 5,234 (`98.93%`)**.
+- Async (`$DONE`) conformance: **5,181 / 5,234 (`98.99%`)**.
 - **7 suites at `100.00%`**: `Boolean`, `Math`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `Uint8Array`, `Reflect`.
-- Workspace test suite (`cargo nextest run --release --workspace`): **408 / 408 PASS** in **1.23 s** (**0 compiler warnings**).
+- Workspace test suite (`cargo nextest run --release --workspace`): **472 / 472 PASS** in **0.62 s** (**0 compiler warnings**).
 
 <details>
 <summary><strong>View per-suite breakdown (all 39 TC39 Test262 suites)</strong></summary>
 
 <br/>
 
-#### 18 Core Suites (`33,601 / 34,362` = `97.79%`)
+#### 18 Core Suites (`33,611 / 34,362` = `97.81%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -220,22 +222,22 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 | `built-ins/Math` | 327 | 327 | 0 | **100.00%** |
 | `built-ins/Promise` | 732 | 731 | 1 | **99.86%** |
 | `language/literals` | 536 | 535 | 1 | **99.81%** |
+| `built-ins/Object` | 3,411 | 3,388 | 23 | **99.33%** |
 | `built-ins/RegExp` | 1,883 | 1,869 | 14 | **99.26%** |
 | `built-ins/Set` | 383 | 380 | 3 | **99.22%** |
-| `built-ins/Object` | 3,411 | 3,384 | 27 | **99.21%** |
 | `built-ins/Number` | 340 | 337 | 3 | **99.12%** |
 | `built-ins/String` | 1,223 | 1,212 | 11 | **99.10%** |
 | `built-ins/Date` | 610 | 602 | 8 | **98.69%** |
 | `built-ins/Map` | 204 | 200 | 4 | **98.04%** |
 | `language/expressions` | 11,240 | 10,984 | 256 | **97.72%** |
 | `built-ins/Function` | 509 | 497 | 12 | **97.64%** |
-| `language/statements` | 9,452 | 9,185 | 267 | **97.18%** |
+| `language/statements` | 9,452 | 9,191 | 261 | **97.24%** |
 | `built-ins/Error` | 93 | 89 | 4 | **95.70%** |
-| `language/types` | 113 | 108 | 5 | **95.58%** |
 | `built-ins/Array` | 3,089 | 2,955 | 134 | **95.66%** |
+| `language/types` | 113 | 108 | 5 | **95.58%** |
 | `built-ins/JSON` | 166 | 155 | 11 | **93.37%** |
 
-#### 13 ES2025/2026 Pillar Suites (`4,501 / 4,547` = `98.99%`)
+#### 13 ES2025/2026 Pillar Suites (`4,503 / 4,547` = `99.03%`)
 
 | Suite | Evaluated | Passed | Failed | Pass % |
 |---|---:|---:|---:|---:|
@@ -249,9 +251,9 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 | `built-ins/TypedArrayConstructors` | 744 | 737 | 7 | **99.06%** |
 | `built-ins/WeakSet` | 85 | 84 | 1 | **98.82%** |
 | `built-ins/BigInt` | 77 | 76 | 1 | **98.70%** |
+| `built-ins/Proxy` | 311 | 302 | 9 | **97.11%** |
 | `language/module-code` | 599 | 580 | 19 | **96.83%** |
 | `built-ins/WeakRef` | 29 | 28 | 1 | **96.55%** |
-| `built-ins/Proxy` | 311 | 300 | 11 | **96.46%** |
 
 #### 8 Pure-Rust ECMA-402 `intl402` Suites (`860 / 1,033` = `83.25%`)
 
@@ -303,7 +305,7 @@ Evaluated against upstream `tc39/test262` with **JIT enabled**, **`0` skipped**,
 ## Reproducing Benchmarks & Tests
 
 ```bash
-# Run all 380 workspace tests (0 warnings)
+# Run all 472 workspace tests (0 warnings)
 cargo nextest run --release --workspace
 
 # Run the 20-benchmark suite against Node (V8) & Bun (JSC)
@@ -324,9 +326,9 @@ cargo build --release --bin kodra-test262
 
 ## Roadmap
 
-- **Convex W1 / K1 production runtime integration (`amage/c15-base-nova`):** plug `kodra-vm` + `kodra-wasm-aot` directly into Convex's isolate/syscall layer (`db`, `storage`, `scheduler`, `fetch`) and validate against the Convex runtime test suite.
-- **v0.7 Generator & Polymorphic JIT Frontier:** native JIT compilation for sync generators (accelerating generator-based parsers like `yaml`), megamorphic inline caches, and inline slab allocation in Tier-1 `kodra-baseline`.
-- **Close remaining edge cases:** `Temporal` (TC39 Stage 3/4), UTF-16 lone-surrogate RegExp preservation, and `08_regexp_log_parser` for a clean **20/20** VPS sweep.
+- **Shadow production verification on Synapse (`AMAGE_ENCORE_SHADOW=kodra-all`):** run `amage-kodra` alongside V8 on live production Convex deployments (already verified **10/10 `Identical`** across all 9 Encore dimensions and **6/6** uncached endpoints faster than V8 at **-27% RSS**).
+- **v0.8 Structural JIT & GC Leap:** fixed `mmap` object arena (eliminating base-pointer reloads), sync generator bytecode state-machine lowering (`yaml`), non-moving Minor GC via sticky mark-bits + card table + small-array inline storage, and Maglev-style SSA MIR with post-inlining escape analysis.
+- **Close remaining edge cases:** `Temporal` (TC39 Stage 3/4) and UTF-16 lone-surrogate RegExp preservation.
 
 ---
 
