@@ -618,6 +618,8 @@ pub struct Vm {
     pub(crate) error_ctor_oid: u32,
     pub(crate) callsite_proto: u32,
     pub(crate) in_prepare_stack_trace: bool,
+    // v0.8 non-ASCII UTF-16 index cache (strictly at VERY END of Vm so offsets 0..=72 never move!)
+    pub(crate) utf16_cache: crate::utf16_cache::Utf16StrCache,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -991,6 +993,7 @@ impl Vm {
             error_ctor_oid: INVALID_OBJ,
             callsite_proto: INVALID_OBJ,
             in_prepare_stack_trace: false,
+            utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -17945,6 +17948,7 @@ impl Vm {
             error_ctor_oid: img.error_ctor_oid,
             callsite_proto: img.callsite_proto,
             in_prepare_stack_trace: false,
+            utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -18257,6 +18261,7 @@ impl Vm {
         self.gen_child_cache_epoch = u64::MAX;
         self.heap.shape_keys_cache.clear();
         self.heap.shape_own_keys_cache.clear();
+        self.utf16_cache.clear();
         self.atom_str_cache.clear();
         if gc_ran {
             self.str_atom_cache.clear();

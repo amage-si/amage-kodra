@@ -309,15 +309,31 @@ pub(crate) enum ExportResolution {
     Ambiguous,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingMaterializeMode {
+    /// Exported and mutated in deferred code (or module contains direct `eval`): stays live forever.
+    Live,
+    /// `const` / `using` / anonymous `export default`: materialize read-only immediately in `native_cell_init`.
+    ConstOnInit,
+    /// Non-exported `var`/`let`/`function`/`class` (`!has_direct_eval`): materialize writable immediately in `native_cell_init`.
+    PrivateOnInit,
+    /// Exported non-const `var`/`let`/`function`/`class` never mutated in deferred code (`!has_direct_eval`):
+    /// stays live through instantiation & evaluation (hoisted `var`, circular imports, TDZ), then
+    /// materializes on `env_oid` (writable) and `imp_targets` (read-only) once the SCC finishes evaluation.
+    ExportedOnEval,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BindingCell {
     pub env_oid: u32,
     pub local_atom: Atom,
     pub is_const: bool,
+    pub mode: BindingMaterializeMode,
     pub initialized: bool,
+    pub materialized: bool,
     pub ns_targets: Vec<(u32, Atom)>,
-    /// Importer `(imp_oid, local_atom)` bindings waiting for this `is_const` cell to initialize
-    /// so their getter accessor can be materialized into a plain non-writable data property.
+    /// Importer `(imp_oid, local_atom)` bindings waiting for this `ConstOnInit`/`ExportedOnEval` cell
+    /// to materialize into a plain non-writable data property.
     pub imp_targets: Vec<(u32, Atom)>,
 }
 
@@ -325,6 +341,9 @@ pub(crate) struct BindingCell {
 pub(crate) struct ModuleRecord {
     pub state: ModuleEvalState,
     pub ns_oid: u32,
+    pub env_oid: u32,
+    pub env_has_const: bool,
+    pub eval_materialize_cells: Vec<usize>,
     pub deps: Vec<String>,
     pub resolved_exports: FxHashMap<Atom, ExportResolution>,
     pub body_thunk_oid: Option<u32>,
@@ -474,28 +493,88 @@ fn materialize_const_binding(vm: &mut Vm, oid: u32, atom: Atom, val: Value) {
     vm.heap.maybe_clear_obj_accessor(oid);
 }
 
+#[inline]
+fn materialize_writable_binding(vm: &mut Vm, oid: u32, atom: Atom, val: Value) {
+    vm.heap.remove_accessor(oid, atom);
+    vm.heap.set_own_prop(oid, atom, val);
+    vm.heap.maybe_clear_obj_accessor(oid);
+}
+
 fn native_cell_init(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let idx = this_val.as_int().unwrap_or(0) as usize;
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let (env_oid, local_atom, is_const) = {
+    let (env_oid, local_atom, mode) = {
         let c = &mut vm.module_state.cells[idx];
         c.initialized = true;
-        (c.env_oid, c.local_atom, c.is_const)
+        (c.env_oid, c.local_atom, c.mode)
     };
-    if is_const {
-        materialize_const_binding(vm, env_oid, local_atom, val);
-        let imp_targets = std::mem::take(&mut vm.module_state.cells[idx].imp_targets);
-        for (imp_oid, imp_local) in imp_targets {
-            materialize_const_binding(vm, imp_oid, imp_local, val);
+    match mode {
+        BindingMaterializeMode::ConstOnInit => {
+            materialize_const_binding(vm, env_oid, local_atom, val);
+            vm.module_state.cells[idx].materialized = true;
+            let imp_targets = std::mem::take(&mut vm.module_state.cells[idx].imp_targets);
+            for (imp_oid, imp_local) in imp_targets {
+                materialize_const_binding(vm, imp_oid, imp_local, val);
+            }
         }
-    } else {
-        vm.heap.set_own_prop(env_oid, local_atom, val);
+        BindingMaterializeMode::PrivateOnInit => {
+            materialize_writable_binding(vm, env_oid, local_atom, val);
+            vm.module_state.cells[idx].materialized = true;
+        }
+        BindingMaterializeMode::ExportedOnEval | BindingMaterializeMode::Live => {
+            vm.heap.set_own_prop(env_oid, local_atom, val);
+        }
     }
     let targets = vm.module_state.cells[idx].ns_targets.clone();
     for (ns_oid, export_atom) in targets {
         vm.heap.set_own_prop(ns_oid, export_atom, val);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// Materialize all `ExportedOnEval` bindings once a module's SCC completes evaluation cleanly,
+/// and clear `FLAG_HAS_OWN_META` on `env_oid` when zero accessors and zero `const` bindings remain.
+fn finalize_evaluated_module(vm: &mut Vm, mod_id: &str) {
+    let (env_oid, env_has_const, cells_to_mat) = {
+        let Some(rec) = vm.module_state.records.get_mut(mod_id) else {
+            return;
+        };
+        (
+            rec.env_oid,
+            rec.env_has_const,
+            std::mem::take(&mut rec.eval_materialize_cells),
+        )
+    };
+    for cell_idx in cells_to_mat {
+        let (c_env, local_atom, initialized, materialized) = {
+            let c = &vm.module_state.cells[cell_idx];
+            (c.env_oid, c.local_atom, c.initialized, c.materialized)
+        };
+        if !initialized || materialized {
+            continue;
+        }
+        let val = vm
+            .heap
+            .get_own_prop(c_env, local_atom)
+            .unwrap_or(Value::UNDEFINED);
+        materialize_writable_binding(vm, c_env, local_atom, val);
+        vm.module_state.cells[cell_idx].materialized = true;
+        let imp_targets = std::mem::take(&mut vm.module_state.cells[cell_idx].imp_targets);
+        for (imp_oid, imp_local) in imp_targets {
+            materialize_const_binding(vm, imp_oid, imp_local, val);
+        }
+        let ns_targets = vm.module_state.cells[cell_idx].ns_targets.clone();
+        for (ns_oid, export_atom) in ns_targets {
+            vm.heap.set_own_prop(ns_oid, export_atom, val);
+        }
+    }
+    if env_oid != INVALID_OBJ {
+        vm.heap.maybe_clear_obj_accessor(env_oid);
+        let sh = vm.heap.objects[env_oid as usize].shape;
+        if !env_has_const && !vm.heap.shapes.get(sh).has_own_accessor {
+            vm.heap.objects[env_oid as usize].flags &= !FLAG_HAS_OWN_META;
+        }
+    }
 }
 
 fn native_import_set_err(vm: &mut Vm, _this_val: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -928,6 +1007,7 @@ pub fn check_module_graph(
         let lowered = lower_module_program(
             pm.program,
             &info.local_env_names,
+            &info.live_env_names,
             &info.import_names,
             &mut vm.interner,
         );
@@ -984,6 +1064,7 @@ pub fn compile_module_for_disasm(
             let lowered = lower_module_program(
                 pm.program,
                 &info.local_env_names,
+                &info.live_env_names,
                 &info.import_names,
                 &mut vm.interner,
             );
@@ -1106,10 +1187,14 @@ struct ModuleLinkInfo {
     source_id: SourceId,
     ns_oid: u32,
     env_oid: u32,
+    live_env_oid: u32,
+    env_has_const: bool,
+    eval_materialize_cells: Vec<usize>,
     init_oid: u32,
     imp_oid: u32,
     deps: Vec<String>,
     local_env_names: FxHashSet<Atom>,
+    live_env_names: FxHashSet<Atom>,
     import_names: FxHashSet<Atom>,
     direct_exports: FxHashMap<Atom, usize>,
     indirect_exports: FxHashMap<Atom, (String, Atom)>,
@@ -1292,82 +1377,39 @@ fn link_batch(
     helpers: ModuleNativeHelpers,
 ) -> Result<Vec<ModuleLinkInfo>, Value> {
     let default_slot_atom = vm.interner.intern("\x01default");
+    let eval_atom = vm.interner.intern("eval");
     let mut infos: Vec<ModuleLinkInfo> = Vec::with_capacity(batch.len());
     let mut info_idx_by_id: FxHashMap<String, usize> = FxHashMap::default();
 
-    // Pass A: Allocate module env/init/imp/ns objects & local BindingCells
+    // Pass A: Pre-scan module declarations, exports, and deferred-code mutations, then allocate
+    // `env_oid` (+ optional `live_env_oid`), `init_oid`, `imp_oid`, `ns_oid`, and `BindingCell`s.
     for pm in batch {
-        let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
-        let env_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-        let init_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-        let imp_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
-        let ns_oid = vm.heap.alloc_module_namespace(ModuleNamespaceData::default());
-
-        vm.heap.objects[env_oid as usize].flags |= FLAG_HAS_OWN_META;
-        vm.heap.objects[init_oid as usize].flags |= FLAG_HAS_OWN_META;
-        vm.heap.objects[imp_oid as usize].flags |= FLAG_HAS_OWN_META;
-        vm.module_state
-            .env_roots
-            .extend_from_slice(&[env_oid, init_oid, imp_oid, ns_oid]);
-
-        let mut local_env_names: FxHashSet<Atom> = FxHashSet::default();
-        let mut local_cells: FxHashMap<Atom, usize> = FxHashMap::default();
-        let mut import_names: FxHashSet<Atom> = FxHashSet::default();
-        let mut direct_exports: FxHashMap<Atom, usize> = FxHashMap::default();
-        let mut indirect_exports: FxHashMap<Atom, (String, Atom)> = FxHashMap::default();
-        let mut pending_local_exports: Vec<(Atom, Atom)> = Vec::new();
-        let mut star_exports: Vec<String> = Vec::new();
-        let mut imports: Vec<RawImportEntry> = Vec::new();
-
-        let mut add_local_cell = |vm: &mut Vm, name: Atom, is_const: bool| -> usize {
-            if let Some(&existing) = local_cells.get(&name) {
-                return existing;
+        // Step A1: Collect all local binding declarations, exports, and imports from the AST.
+        let mut local_decl_order: Vec<(Atom, bool)> = Vec::new();
+        let mut local_decl_seen: FxHashSet<Atom> = FxHashSet::default();
+        let mut record_local = |name: Atom, is_const: bool| {
+            if local_decl_seen.insert(name) {
+                local_decl_order.push((name, is_const));
             }
-            let cell_idx = vm.module_state.cells.len();
-            vm.module_state.cells.push(BindingCell {
-                env_oid,
-                local_atom: name,
-                is_const,
-                initialized: false,
-                ns_targets: Vec::new(),
-                imp_targets: Vec::new(),
-            });
-            vm.heap.set_own_prop(env_oid, name, Value::EMPTY);
-            let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
-            let set_fn = alloc_bound_cell_fn(vm, helpers.set_fn_oid, cell_idx);
-            let init_fn = alloc_bound_cell_fn(vm, helpers.init_fn_oid, cell_idx);
-            vm.heap.insert_accessor(
-                env_oid,
-                name,
-                Accessor {
-                    getter: Some(get_fn),
-                    setter: Some(set_fn),
-                },
-            );
-            vm.heap.insert_accessor(
-                init_oid,
-                name,
-                Accessor {
-                    getter: None,
-                    setter: Some(init_fn),
-                },
-            );
-            local_env_names.insert(name);
-            local_cells.insert(name, cell_idx);
-            cell_idx
         };
 
-        // 1. Collect all hoisted `var` names across the module (outside nested functions)
         let mut hoisted_vars: Vec<Atom> = Vec::new();
         for stmt in &pm.program.body {
             collect_module_hoisted_vars_stmt(stmt, &mut hoisted_vars);
         }
         for atom in hoisted_vars {
-            add_local_cell(vm, atom, false);
+            record_local(atom, false);
         }
 
-        // 2. Collect top-level lexical declarations, functions, classes, imports, exports
-        for stmt in &pm.program.body {
+        let mut import_names: FxHashSet<Atom> = FxHashSet::default();
+        let mut top_lex_decl_idx: FxHashMap<Atom, usize> = FxHashMap::default();
+        let mut direct_export_specs: Vec<(Atom, Atom)> = Vec::new(); // (exported_atom, local_atom)
+        let mut indirect_exports: FxHashMap<Atom, (String, Atom)> = FxHashMap::default();
+        let mut pending_local_exports: Vec<(Atom, Atom)> = Vec::new();
+        let mut star_exports: Vec<String> = Vec::new();
+        let mut imports: Vec<RawImportEntry> = Vec::new();
+
+        for (stmt_idx, stmt) in pm.program.body.iter().enumerate() {
             match &stmt.kind {
                 StmtKind::Import(decl) => {
                     let dep_id = pm.dep_map[&*decl.source].clone();
@@ -1406,22 +1448,27 @@ fn link_batch(
                     decls,
                 } => {
                     let is_const = *kind != VarKind::Let;
+                    let track_lex = matches!(kind, VarKind::Let | VarKind::Const);
                     for d in decls {
                         let mut names = Vec::new();
                         collect_binding_atoms(&d.pattern, &mut names);
                         for a in names {
-                            add_local_cell(vm, a, is_const);
+                            record_local(a, is_const);
+                            if track_lex {
+                                top_lex_decl_idx.insert(a, stmt_idx);
+                            }
                         }
                     }
                 }
                 StmtKind::FnDecl(func) => {
                     if let Some(name) = func.name {
-                        add_local_cell(vm, name, false);
+                        record_local(name, false);
                     }
                 }
                 StmtKind::ClassDecl(cls) => {
                     if let Some(name) = cls.name {
-                        add_local_cell(vm, name, false);
+                        record_local(name, false);
+                        top_lex_decl_idx.insert(name, stmt_idx);
                     }
                 }
                 StmtKind::ExportDecl(inner) => match &inner.kind {
@@ -1431,21 +1478,21 @@ fn link_batch(
                             let mut names = Vec::new();
                             collect_binding_atoms(&d.pattern, &mut names);
                             for a in names {
-                                let cell = add_local_cell(vm, a, is_const);
-                                direct_exports.insert(a, cell);
+                                record_local(a, is_const);
+                                direct_export_specs.push((a, a));
                             }
                         }
                     }
                     StmtKind::FnDecl(func) => {
                         if let Some(name) = func.name {
-                            let cell = add_local_cell(vm, name, false);
-                            direct_exports.insert(name, cell);
+                            record_local(name, false);
+                            direct_export_specs.push((name, name));
                         }
                     }
                     StmtKind::ClassDecl(cls) => {
                         if let Some(name) = cls.name {
-                            let cell = add_local_cell(vm, name, false);
-                            direct_exports.insert(name, cell);
+                            record_local(name, false);
+                            direct_export_specs.push((name, name));
                         }
                     }
                     _ => {}
@@ -1457,8 +1504,8 @@ fn link_batch(
                         ExportDefaultKind::Expr(_) => default_slot_atom,
                     };
                     let is_const = slot_atom == default_slot_atom;
-                    let cell = add_local_cell(vm, slot_atom, is_const);
-                    direct_exports.insert(atoms::DEFAULT, cell);
+                    record_local(slot_atom, is_const);
+                    direct_export_specs.push((atoms::DEFAULT, slot_atom));
                 }
                 StmtKind::ExportNamed(decl) => {
                     if let Some(src) = &decl.source {
@@ -1483,12 +1530,17 @@ fn link_batch(
             }
         }
 
-        // Map local `export { a as b }` to either a direct local cell or indirect import (namespace imports handled in Pass B)
-        for (exported, local) in pending_local_exports {
-            if let Some(&cell) = local_cells.get(&local) {
-                direct_exports.insert(exported, cell);
+        // Determine the complete set of locally-declared bindings that are exported.
+        let mut exported_local_atoms: FxHashSet<Atom> = FxHashSet::default();
+        for &(_, local) in &direct_export_specs {
+            exported_local_atoms.insert(local);
+        }
+        for &(exported, local) in &pending_local_exports {
+            if local_decl_seen.contains(&local) {
+                exported_local_atoms.insert(local);
+                direct_export_specs.push((exported, local));
             } else {
-                // Must be a re-export of an imported binding!
+                // Re-export of an imported binding (namespace imports handled in Pass B)
                 for imp in &imports {
                     match imp {
                         RawImportEntry::Default { local: l, dep_id, .. } if *l == local => {
@@ -1508,6 +1560,127 @@ fn link_batch(
             }
         }
 
+        // Exported lexical bindings can be observed by circular importers before `decl_idx`,
+        // so only non-exported lexical bindings qualify for TDZ-accessor elision.
+        for exp_local in &exported_local_atoms {
+            top_lex_decl_idx.remove(exp_local);
+        }
+
+        // Step A2: 1-pass AST scan for direct `eval(...)`, deferred-code mutations, and observable TDZ.
+        let mut_info = scan_module_mutations(
+            &pm.program,
+            &local_decl_seen,
+            &top_lex_decl_idx,
+            eval_atom,
+        );
+
+        // Step A3: Classify each local binding and allocate `env_oid` (+ optional `live_env_oid`).
+        let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+        let env_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let init_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let imp_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+        let ns_oid = vm.heap.alloc_module_namespace(ModuleNamespaceData::default());
+
+        vm.heap.objects[env_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.heap.objects[init_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.heap.objects[imp_oid as usize].flags |= FLAG_HAS_OWN_META;
+        vm.module_state
+            .env_roots
+            .extend_from_slice(&[env_oid, init_oid, imp_oid, ns_oid]);
+
+        let mut live_env_oid = INVALID_OBJ;
+        let mut env_has_const = false;
+        let mut eval_materialize_cells: Vec<usize> = Vec::new();
+        let mut local_env_names: FxHashSet<Atom> = FxHashSet::default();
+        let mut live_env_names: FxHashSet<Atom> = FxHashSet::default();
+        let mut local_cells: FxHashMap<Atom, usize> = FxHashMap::default();
+
+        for (name, is_const) in local_decl_order {
+            let mode = if is_const {
+                BindingMaterializeMode::ConstOnInit
+            } else if mut_info.has_direct_eval {
+                BindingMaterializeMode::Live
+            } else if !exported_local_atoms.contains(&name) {
+                BindingMaterializeMode::PrivateOnInit
+            } else if !mut_info.mutated_in_deferred.contains(&name) {
+                BindingMaterializeMode::ExportedOnEval
+            } else {
+                BindingMaterializeMode::Live
+            };
+
+            let target_env_oid = if mode == BindingMaterializeMode::Live {
+                if live_env_oid == INVALID_OBJ {
+                    let loid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+                    vm.heap.objects[loid as usize].flags |= FLAG_HAS_OWN_META;
+                    vm.module_state.env_roots.push(loid);
+                    live_env_oid = loid;
+                }
+                live_env_names.insert(name);
+                live_env_oid
+            } else {
+                if is_const {
+                    env_has_const = true;
+                }
+                local_env_names.insert(name);
+                env_oid
+            };
+
+            let skip_tdz = !mut_info.has_direct_eval
+                && mode != BindingMaterializeMode::Live
+                && top_lex_decl_idx.contains_key(&name)
+                && !mut_info.tdz_observable.contains(&name);
+
+            let cell_idx = vm.module_state.cells.len();
+            vm.module_state.cells.push(BindingCell {
+                env_oid: target_env_oid,
+                local_atom: name,
+                is_const,
+                mode,
+                initialized: false,
+                materialized: false,
+                ns_targets: Vec::new(),
+                imp_targets: Vec::new(),
+            });
+            if mode == BindingMaterializeMode::ExportedOnEval {
+                eval_materialize_cells.push(cell_idx);
+            }
+            let init_fn = alloc_bound_cell_fn(vm, helpers.init_fn_oid, cell_idx);
+            if skip_tdz {
+                // Proven unreachable before its top-level declaration: pre-reserve plain slot on
+                // `env_oid` WITHOUT installing a TDZ accessor so `env_oid` reaches `has_own_accessor
+                // == false` before long-running top-level entry statements execute!
+                vm.heap.set_own_prop(target_env_oid, name, Value::UNDEFINED);
+            } else {
+                vm.heap.set_own_prop(target_env_oid, name, Value::EMPTY);
+                let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
+                let set_fn = alloc_bound_cell_fn(vm, helpers.set_fn_oid, cell_idx);
+                vm.heap.insert_accessor(
+                    target_env_oid,
+                    name,
+                    Accessor {
+                        getter: Some(get_fn),
+                        setter: Some(set_fn),
+                    },
+                );
+            }
+            vm.heap.insert_accessor(
+                init_oid,
+                name,
+                Accessor {
+                    getter: None,
+                    setter: Some(init_fn),
+                },
+            );
+            local_cells.insert(name, cell_idx);
+        }
+
+        let mut direct_exports: FxHashMap<Atom, usize> = FxHashMap::default();
+        for (exported, local) in direct_export_specs {
+            if let Some(&cell) = local_cells.get(&local) {
+                direct_exports.insert(exported, cell);
+            }
+        }
+
         let idx = infos.len();
         info_idx_by_id.insert(pm.id.clone(), idx);
         infos.push(ModuleLinkInfo {
@@ -1515,10 +1688,14 @@ fn link_batch(
             source_id: pm.source_id,
             ns_oid,
             env_oid,
+            live_env_oid,
+            env_has_const,
+            eval_materialize_cells,
             init_oid,
             imp_oid,
             deps: pm.deps.clone(),
             local_env_names,
+            live_env_names,
             import_names,
             direct_exports,
             indirect_exports,
@@ -1672,11 +1849,12 @@ fn link_batch(
                         ));
                     }
                 };
-                let (t_is_const, t_initialized, t_env_oid, t_local_atom) = {
+                let (t_mode, t_initialized, t_materialized, t_env_oid, t_local_atom) = {
                     let c = &vm.module_state.cells[target_cell];
-                    (c.is_const, c.initialized, c.env_oid, c.local_atom)
+                    (c.mode, c.initialized, c.materialized, c.env_oid, c.local_atom)
                 };
-                if t_is_const && t_initialized {
+                if t_initialized && (t_materialized || t_mode == BindingMaterializeMode::ConstOnInit)
+                {
                     let val = vm
                         .heap
                         .get_own_prop(t_env_oid, t_local_atom)
@@ -1684,7 +1862,11 @@ fn link_batch(
                     vm.heap.set_own_prop(imp_oid, local, val);
                     builtins::set_prop_attrs(vm, imp_oid, local, false, true, false);
                 } else {
-                    if t_is_const {
+                    if matches!(
+                        t_mode,
+                        BindingMaterializeMode::ConstOnInit
+                            | BindingMaterializeMode::ExportedOnEval
+                    ) {
                         vm.module_state.cells[target_cell]
                             .imp_targets
                             .push((imp_oid, local));
@@ -1777,6 +1959,9 @@ fn link_batch(
             ModuleRecord {
                 state: ModuleEvalState::Linked,
                 ns_oid,
+                env_oid: infos[idx].env_oid,
+                env_has_const: infos[idx].env_has_const,
+                eval_materialize_cells: infos[idx].eval_materialize_cells.clone(),
                 deps: infos[idx].deps.clone(),
                 resolved_exports,
                 body_thunk_oid: None,
@@ -1800,7 +1985,9 @@ fn get_or_create_ns_cell(vm: &mut Vm, holder_env_oid: u32, dep_ns_oid: u32) -> u
         env_oid: holder_env_oid,
         local_atom: slot_atom,
         is_const: true,
+        mode: BindingMaterializeMode::ConstOnInit,
         initialized: true,
+        materialized: true,
         ns_targets: Vec::new(),
         imp_targets: Vec::new(),
     });
@@ -1932,6 +2119,7 @@ fn instantiate_module(
     let lowered = lower_module_program(
         pm.program,
         &info.local_env_names,
+        &info.live_env_names,
         &info.import_names,
         &mut vm.interner,
     );
@@ -1986,6 +2174,12 @@ fn instantiate_module(
     });
     vm.module_state.env_roots.push(dyn_import_oid);
 
+    let live_env_val = if info.live_env_oid != INVALID_OBJ {
+        Value::from_obj_id(info.live_env_oid)
+    } else {
+        Value::UNDEFINED
+    };
+
     let root_mark = vm.temp_roots.len();
     vm.temp_roots.push(factory_val);
     let body_thunk_res = vm.call_closure(
@@ -1993,6 +2187,7 @@ fn instantiate_module(
         Value::UNDEFINED,
         &[
             Value::from_obj_id(info.env_oid),
+            live_env_val,
             Value::from_obj_id(info.init_oid),
             Value::from_obj_id(info.imp_oid),
             Value::from_obj_id(meta_oid),
@@ -2135,6 +2330,7 @@ fn inner_evaluate_module(
 
     if tstate.dfs_ancestor[mod_id] == tstate.dfs_index[mod_id] {
         // Complete SCC rooted at `mod_id`
+        let mut completed_mods: Vec<String> = Vec::new();
         let mut to_settle: Vec<(u32, u32)> = Vec::new();
         while let Some(m) = tstate.stack.pop() {
             if let Some(rec) = vm.module_state.records.get_mut(&m) {
@@ -2144,9 +2340,14 @@ fn inner_evaluate_module(
                     to_settle.push((wait_oid, rec.ns_oid));
                 }
             }
-            if m == mod_id {
+            let done = m == mod_id;
+            completed_mods.push(m);
+            if done {
                 break;
             }
+        }
+        for m in &completed_mods {
+            finalize_evaluated_module(vm, m);
         }
         for (wait_oid, ns_oid) in to_settle {
             schedule_eval_waiter_settlement(vm, wait_oid, Ok(Value::from_obj_id(ns_oid)));
@@ -2155,15 +2356,551 @@ fn inner_evaluate_module(
     Ok(())
 }
 
+// ---------- 1-Pass Module AST Mutation & Direct-Eval Scanner ----------
+
+struct ModuleMutationInfo {
+    has_direct_eval: bool,
+    mutated_in_deferred: FxHashSet<Atom>,
+    tdz_observable: FxHashSet<Atom>,
+}
+
+struct MutationScanner<'a> {
+    local_env_names: &'a FxHashSet<Atom>,
+    top_lex_decl_idx: &'a FxHashMap<Atom, usize>,
+    eval_atom: Atom,
+    scopes: Vec<FxHashSet<Atom>>,
+    in_deferred: bool,
+    cur_top_stmt_idx: usize,
+    in_hoisted_top_fn: bool,
+    has_direct_eval: bool,
+    mutated_in_deferred: FxHashSet<Atom>,
+    tdz_observable: FxHashSet<Atom>,
+}
+
+fn scan_module_mutations(
+    program: &Program,
+    local_env_names: &FxHashSet<Atom>,
+    top_lex_decl_idx: &FxHashMap<Atom, usize>,
+    eval_atom: Atom,
+) -> ModuleMutationInfo {
+    let mut scanner = MutationScanner {
+        local_env_names,
+        top_lex_decl_idx,
+        eval_atom,
+        scopes: Vec::new(),
+        in_deferred: false,
+        cur_top_stmt_idx: 0,
+        in_hoisted_top_fn: false,
+        has_direct_eval: false,
+        mutated_in_deferred: FxHashSet::default(),
+        tdz_observable: FxHashSet::default(),
+    };
+    for (stmt_idx, stmt) in program.body.iter().enumerate() {
+        scanner.cur_top_stmt_idx = stmt_idx;
+        scanner.scan_top_stmt(stmt);
+    }
+    ModuleMutationInfo {
+        has_direct_eval: scanner.has_direct_eval,
+        mutated_in_deferred: scanner.mutated_in_deferred,
+        tdz_observable: scanner.tdz_observable,
+    }
+}
+
+impl<'a> MutationScanner<'a> {
+    #[inline]
+    fn is_shadowed(&self, atom: Atom) -> bool {
+        self.scopes.iter().any(|s| s.contains(&atom))
+    }
+
+    #[inline]
+    fn record_ref(&mut self, atom: Atom) {
+        if !self.is_shadowed(atom) {
+            if let Some(&decl_idx) = self.top_lex_decl_idx.get(&atom) {
+                if self.in_hoisted_top_fn || self.cur_top_stmt_idx <= decl_idx {
+                    self.tdz_observable.insert(atom);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_write(&mut self, atom: Atom) {
+        self.record_ref(atom);
+        if self.in_deferred && !self.is_shadowed(atom) && self.local_env_names.contains(&atom) {
+            self.mutated_in_deferred.insert(atom);
+        }
+    }
+
+    fn scan_top_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportAll(_) => {}
+            StmtKind::FnDecl(func) => {
+                let prev = self.in_hoisted_top_fn;
+                self.in_hoisted_top_fn = true;
+                self.scan_function(func);
+                self.in_hoisted_top_fn = prev;
+            }
+            StmtKind::ExportDecl(inner) => self.scan_top_stmt(inner),
+            StmtKind::ExportDefault(kind) => match kind {
+                ExportDefaultKind::FnDecl(func) => {
+                    let prev = self.in_hoisted_top_fn;
+                    self.in_hoisted_top_fn = true;
+                    self.scan_function(func);
+                    self.in_hoisted_top_fn = prev;
+                }
+                ExportDefaultKind::ClassDecl(cls) => self.scan_class(cls),
+                ExportDefaultKind::Expr(expr) => self.scan_expr(expr),
+            },
+            _ => self.scan_stmt(stmt),
+        }
+    }
+
+    fn scan_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Empty
+            | StmtKind::Break(_)
+            | StmtKind::Continue(_)
+            | StmtKind::Import(_)
+            | StmtKind::ExportNamed(_)
+            | StmtKind::ExportAll(_) => {}
+            StmtKind::Block(stmts) => {
+                let block_lex = collect_block_lex_names(stmts);
+                self.scopes.push(block_lex);
+                for s in stmts {
+                    self.scan_stmt(s);
+                }
+                self.scopes.pop();
+            }
+            StmtKind::Expr(e) => self.scan_expr(e),
+            StmtKind::VarDecl { decls, .. } => {
+                for d in decls {
+                    self.scan_binding_pattern(&d.pattern);
+                    if let Some(ref init) = d.init {
+                        self.scan_expr(init);
+                    }
+                }
+            }
+            StmtKind::If { test, consequent, alternate } => {
+                self.scan_expr(test);
+                self.scan_stmt(consequent);
+                if let Some(alt) = alternate {
+                    self.scan_stmt(alt);
+                }
+            }
+            StmtKind::While { test, body } => {
+                self.scan_expr(test);
+                self.scan_stmt(body);
+            }
+            StmtKind::DoWhile { body, test } => {
+                self.scan_stmt(body);
+                self.scan_expr(test);
+            }
+            StmtKind::For { init, test, update, body } => {
+                let mut pushed = false;
+                if let Some(init) = init {
+                    match init {
+                        ForInit::VarDecl(kind, decls) => {
+                            if *kind != VarKind::Var {
+                                let mut sc = FxHashSet::default();
+                                for d in decls {
+                                    let mut names = Vec::new();
+                                    collect_binding_atoms(&d.pattern, &mut names);
+                                    sc.extend(names);
+                                }
+                                self.scopes.push(sc);
+                                pushed = true;
+                            }
+                            for d in decls {
+                                self.scan_binding_pattern(&d.pattern);
+                                if let Some(ref e) = d.init {
+                                    self.scan_expr(e);
+                                }
+                            }
+                        }
+                        ForInit::Expr(e) => self.scan_expr(e),
+                    }
+                }
+                if let Some(t) = test {
+                    self.scan_expr(t);
+                }
+                if let Some(u) = update {
+                    self.scan_expr(u);
+                }
+                self.scan_stmt(body);
+                if pushed {
+                    self.scopes.pop();
+                }
+            }
+            StmtKind::ForIn { lhs, rhs, body } | StmtKind::ForOf { lhs, rhs, body, .. } => {
+                let mut pushed = false;
+                match lhs {
+                    ForLhs::VarDecl(kind, pat) => {
+                        if *kind != VarKind::Var {
+                            let mut sc = FxHashSet::default();
+                            let mut names = Vec::new();
+                            collect_binding_atoms(pat, &mut names);
+                            sc.extend(names);
+                            self.scopes.push(sc);
+                            pushed = true;
+                        }
+                        self.scan_binding_pattern(pat);
+                    }
+                    ForLhs::Target(e) => self.scan_assign_target(e),
+                }
+                self.scan_expr(rhs);
+                self.scan_stmt(body);
+                if pushed {
+                    self.scopes.pop();
+                }
+            }
+            StmtKind::Switch { discriminant, cases } => {
+                self.scan_expr(discriminant);
+                let mut switch_lex = FxHashSet::default();
+                for c in cases {
+                    switch_lex.extend(collect_block_lex_names(&c.consequent));
+                }
+                self.scopes.push(switch_lex);
+                for c in cases {
+                    if let Some(ref t) = c.test {
+                        self.scan_expr(t);
+                    }
+                    for s in &c.consequent {
+                        self.scan_stmt(s);
+                    }
+                }
+                self.scopes.pop();
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    self.scan_expr(e);
+                }
+            }
+            StmtKind::Throw(e) => self.scan_expr(e),
+            StmtKind::Try { block, catch, finally } => {
+                let blk_lex = collect_block_lex_names(block);
+                self.scopes.push(blk_lex);
+                for s in block {
+                    self.scan_stmt(s);
+                }
+                self.scopes.pop();
+                if let Some(c) = catch {
+                    let mut sc = collect_block_lex_names(&c.body);
+                    if let Some(ref p) = c.param {
+                        let mut names = Vec::new();
+                        collect_binding_atoms(p, &mut names);
+                        sc.extend(names);
+                    }
+                    self.scopes.push(sc);
+                    if let Some(ref p) = c.param {
+                        self.scan_binding_pattern(p);
+                    }
+                    for s in &c.body {
+                        self.scan_stmt(s);
+                    }
+                    self.scopes.pop();
+                }
+                if let Some(f) = finally {
+                    let fin_lex = collect_block_lex_names(f);
+                    self.scopes.push(fin_lex);
+                    for s in f {
+                        self.scan_stmt(s);
+                    }
+                    self.scopes.pop();
+                }
+            }
+            StmtKind::Labeled { body, .. } => self.scan_stmt(body),
+            StmtKind::With { obj, body } => {
+                self.scan_expr(obj);
+                self.scan_stmt(body);
+            }
+            StmtKind::FnDecl(func) => self.scan_function(func),
+            StmtKind::ClassDecl(cls) => self.scan_class(cls),
+            StmtKind::ExportDecl(inner) => self.scan_stmt(inner),
+            StmtKind::ExportDefault(kind) => match kind {
+                ExportDefaultKind::FnDecl(func) => self.scan_function(func),
+                ExportDefaultKind::ClassDecl(cls) => self.scan_class(cls),
+                ExportDefaultKind::Expr(expr) => self.scan_expr(expr),
+            },
+        }
+    }
+
+    fn scan_function(&mut self, func: &Function) {
+        let prev_deferred = self.in_deferred;
+        self.in_deferred = true;
+
+        let mut param_scope = FxHashSet::default();
+        for p in &func.params {
+            let mut names = Vec::new();
+            collect_binding_atoms(&p.pattern, &mut names);
+            param_scope.extend(names);
+        }
+        self.scopes.push(param_scope);
+        for p in &func.params {
+            self.scan_binding_pattern(&p.pattern);
+            if let Some(ref def) = p.default {
+                self.scan_expr(def);
+            }
+        }
+
+        let mut body_scope = collect_block_lex_names(&func.body);
+        let mut body_vars = Vec::new();
+        for s in &func.body {
+            collect_module_hoisted_vars_stmt(s, &mut body_vars);
+        }
+        body_scope.extend(body_vars);
+        self.scopes.push(body_scope);
+        for s in &func.body {
+            self.scan_stmt(s);
+        }
+        self.scopes.pop();
+        self.scopes.pop();
+
+        self.in_deferred = prev_deferred;
+    }
+
+    fn scan_class(&mut self, cls: &Class) {
+        if let Some(ref sc) = cls.super_class {
+            self.scan_expr(sc);
+        }
+        if let Some(ref ctor) = cls.constructor {
+            self.scan_function(ctor);
+        }
+        for m in &cls.methods {
+            self.scan_prop_key(&m.key);
+            self.scan_function(&m.func);
+        }
+        let prev_deferred = self.in_deferred;
+        for f in &cls.fields {
+            self.scan_prop_key(&f.key);
+            if let Some(ref init) = f.init {
+                self.in_deferred = true;
+                self.scan_expr(init);
+                self.in_deferred = prev_deferred;
+            }
+        }
+        for blk in &cls.static_blocks {
+            self.in_deferred = true;
+            let mut sc = collect_block_lex_names(blk);
+            let mut vars = Vec::new();
+            for s in blk {
+                collect_module_hoisted_vars_stmt(s, &mut vars);
+            }
+            sc.extend(vars);
+            self.scopes.push(sc);
+            for s in blk {
+                self.scan_stmt(s);
+            }
+            self.scopes.pop();
+            self.in_deferred = prev_deferred;
+        }
+    }
+
+    fn scan_binding_pattern(&mut self, pat: &BindingPattern) {
+        match pat {
+            BindingPattern::Ident(_, _) => {}
+            BindingPattern::Array { elems, rest, .. } => {
+                for opt in elems {
+                    if let Some(be) = opt {
+                        self.scan_binding_pattern(&be.pattern);
+                        if let Some(ref def) = be.default {
+                            self.scan_expr(def);
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    self.scan_binding_pattern(r);
+                }
+            }
+            BindingPattern::Object { props, .. } => {
+                for p in props {
+                    self.scan_prop_key(&p.key);
+                    self.scan_binding_pattern(&p.pattern);
+                    if let Some(ref def) = p.default {
+                        self.scan_expr(def);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_prop_key(&mut self, key: &PropKey) {
+        if let PropKey::Computed(e) = key {
+            self.scan_expr(e);
+        }
+    }
+
+    fn scan_assign_target(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(atom) => self.record_write(*atom),
+            ExprKind::Paren(inner) => self.scan_assign_target(inner),
+            ExprKind::Array(elems) => {
+                for el in elems {
+                    match el {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Expr(e) => {
+                            if let ExprKind::Assign { op: AssignOp::Assign, lhs, rhs } = &e.kind {
+                                self.scan_assign_target(lhs);
+                                self.scan_expr(rhs);
+                            } else {
+                                self.scan_assign_target(e);
+                            }
+                        }
+                        ArrayElem::Spread(e, _) => self.scan_assign_target(e),
+                    }
+                }
+            }
+            ExprKind::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::KeyValue { key, value, .. } => {
+                            self.scan_prop_key(key);
+                            if let ExprKind::Assign { op: AssignOp::Assign, lhs, rhs } = &value.kind
+                            {
+                                self.scan_assign_target(lhs);
+                                self.scan_expr(rhs);
+                            } else {
+                                self.scan_assign_target(value);
+                            }
+                        }
+                        ObjProp::CoverInit { key, default, .. } => {
+                            self.record_write(*key);
+                            self.scan_expr(default);
+                        }
+                        ObjProp::Method { key, func, .. } => {
+                            self.scan_prop_key(key);
+                            self.scan_function(func);
+                        }
+                        ObjProp::Spread(e, _) => self.scan_assign_target(e),
+                    }
+                }
+            }
+            _ => self.scan_expr(expr),
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Str(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::NewTarget
+            | ExprKind::ImportMeta => {}
+            ExprKind::Ident(atom) => self.record_ref(*atom),
+            ExprKind::Paren(inner) => self.scan_expr(inner),
+            ExprKind::Array(elems) => {
+                for el in elems {
+                    match el {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Expr(e) | ArrayElem::Spread(e, _) => self.scan_expr(e),
+                    }
+                }
+            }
+            ExprKind::Object(props) => {
+                for p in props {
+                    match p {
+                        ObjProp::KeyValue { key, value, .. } => {
+                            self.scan_prop_key(key);
+                            self.scan_expr(value);
+                        }
+                        ObjProp::CoverInit { key, default, .. } => {
+                            self.record_ref(*key);
+                            self.scan_expr(default);
+                        }
+                        ObjProp::Method { key, func, .. } => {
+                            self.scan_prop_key(key);
+                            self.scan_function(func);
+                        }
+                        ObjProp::Spread(e, _) => self.scan_expr(e),
+                    }
+                }
+            }
+            ExprKind::Template { exprs, .. } => {
+                for e in exprs {
+                    self.scan_expr(e);
+                }
+            }
+            ExprKind::FnExpr(f) | ExprKind::Arrow(f) => self.scan_function(f),
+            ExprKind::ClassExpr(c) => self.scan_class(c),
+            ExprKind::Unary { arg, .. } => self.scan_expr(arg),
+            ExprKind::Update { arg, .. } => self.scan_assign_target(arg),
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Logical { lhs, rhs, .. } => {
+                self.scan_expr(lhs);
+                self.scan_expr(rhs);
+            }
+            ExprKind::Assign { lhs, rhs, .. } => {
+                self.scan_assign_target(lhs);
+                self.scan_expr(rhs);
+            }
+            ExprKind::Conditional { test, consequent, alternate } => {
+                self.scan_expr(test);
+                self.scan_expr(consequent);
+                self.scan_expr(alternate);
+            }
+            ExprKind::Sequence(exprs) => {
+                for e in exprs {
+                    self.scan_expr(e);
+                }
+            }
+            ExprKind::Member { object, .. } | ExprKind::PrivateMember { object, .. } => {
+                self.scan_expr(object);
+            }
+            ExprKind::PrivateIn { rhs, .. } => self.scan_expr(rhs),
+            ExprKind::Index { object, index, .. } => {
+                self.scan_expr(object);
+                self.scan_expr(index);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if unwrap_ident(callee) == Some(self.eval_atom) {
+                    self.has_direct_eval = true;
+                }
+                self.scan_expr(callee);
+                for a in args {
+                    match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
+                    }
+                }
+            }
+            ExprKind::New { callee, args } => {
+                self.scan_expr(callee);
+                for a in args {
+                    match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => self.scan_expr(e),
+                    }
+                }
+            }
+            ExprKind::Await(inner) => self.scan_expr(inner),
+            ExprKind::Yield { arg, .. } => {
+                if let Some(e) = arg {
+                    self.scan_expr(e);
+                }
+            }
+            ExprKind::DynamicImport { specifier, options, .. } => {
+                self.scan_expr(specifier);
+                if let Some(opts) = options {
+                    self.scan_expr(opts);
+                }
+            }
+        }
+    }
+}
+
 // ---------- AST Lowering for Live Bindings, Hoisting, `import.meta`, and Dynamic `import()` ----------
 
 struct AstLowerer<'a> {
     env_param: Atom,
+    live_env_param: Atom,
     init_param: Atom,
     imp_param: Atom,
     meta_param: Atom,
     dyn_import_param: Atom,
     local_env_names: &'a FxHashSet<Atom>,
+    live_env_names: &'a FxHashSet<Atom>,
     import_names: &'a FxHashSet<Atom>,
     scopes: Vec<FxHashSet<Atom>>,
     in_function: bool,
@@ -2172,10 +2909,12 @@ struct AstLowerer<'a> {
 fn lower_module_program(
     program: Program,
     local_env_names: &FxHashSet<Atom>,
+    live_env_names: &FxHashSet<Atom>,
     import_names: &FxHashSet<Atom>,
     interner: &mut Interner,
 ) -> Program {
     let env_param = interner.intern("\x01mod_env");
+    let live_env_param = interner.intern("\x01mod_live");
     let init_param = interner.intern("\x01mod_init");
     let imp_param = interner.intern("\x01mod_imp");
     let meta_param = interner.intern("\x01mod_meta");
@@ -2184,11 +2923,13 @@ fn lower_module_program(
 
     let mut lowerer = AstLowerer {
         env_param,
+        live_env_param,
         init_param,
         imp_param,
         meta_param,
         dyn_import_param,
         local_env_names,
+        live_env_names,
         import_names,
         scopes: Vec::new(),
         in_function: false,
@@ -2454,6 +3195,7 @@ fn lower_module_program(
             name: None,
             params: vec![
                 make_param(env_param),
+                make_param(live_env_param),
                 make_param(init_param),
                 make_param(imp_param),
                 make_param(meta_param),
@@ -2529,12 +3271,25 @@ impl<'a> AstLowerer<'a> {
         if self.is_shadowed(atom) {
             return None;
         }
-        if self.local_env_names.contains(&atom) {
+        if self.live_env_names.contains(&atom) {
+            Some(self.live_env_param)
+        } else if self.local_env_names.contains(&atom) {
             Some(self.env_param)
         } else if self.import_names.contains(&atom) {
             Some(self.imp_param)
         } else {
             None
+        }
+    }
+
+    #[inline]
+    fn assign_target_obj_for(&self, atom: Atom, use_init: bool) -> Atom {
+        if use_init {
+            self.init_param
+        } else if self.live_env_names.contains(&atom) {
+            self.live_env_param
+        } else {
+            self.env_param
         }
     }
 
@@ -2545,11 +3300,7 @@ impl<'a> AstLowerer<'a> {
         span: Span,
         out: &mut Vec<Stmt>,
     ) {
-        let target_obj = if kind == VarKind::Var {
-            self.env_param
-        } else {
-            self.init_param
-        };
+        let use_init = kind != VarKind::Var;
         for d in decls {
             if kind == VarKind::Var && d.init.is_none() {
                 // `var x;` without initializer must NOT overwrite an already-assigned `x`!
@@ -2565,7 +3316,7 @@ impl<'a> AstLowerer<'a> {
             if let BindingPattern::Ident(name, _) = &d.pattern {
                 infer_anon_name(&mut rhs, *name);
             }
-            let lhs = self.pattern_to_assign_target(d.pattern, target_obj);
+            let lhs = self.pattern_to_assign_target(d.pattern, use_init);
             out.push(Stmt {
                 kind: StmtKind::Expr(Expr {
                     kind: ExprKind::Assign {
@@ -2580,16 +3331,19 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
-    fn pattern_to_assign_target(&mut self, pat: BindingPattern, target_obj: Atom) -> Expr {
+    fn pattern_to_assign_target(&mut self, pat: BindingPattern, use_init: bool) -> Expr {
         match pat {
-            BindingPattern::Ident(name, span) => make_member_expr(target_obj, name, span),
+            BindingPattern::Ident(name, span) => {
+                let target_obj = self.assign_target_obj_for(name, use_init);
+                make_member_expr(target_obj, name, span)
+            }
             BindingPattern::Array { elems, rest, span } => {
                 let mut arr = Vec::with_capacity(elems.len() + usize::from(rest.is_some()));
                 for elem in elems {
                     match elem {
                         None => arr.push(ArrayElem::Hole),
                         Some(be) => {
-                            let mut target = self.pattern_to_assign_target(be.pattern, target_obj);
+                            let mut target = self.pattern_to_assign_target(be.pattern, use_init);
                             if let Some(def) = be.default {
                                 let def_rewritten = self.rewrite_expr(def, false);
                                 let sp = target.span.merge(def_rewritten.span);
@@ -2607,7 +3361,7 @@ impl<'a> AstLowerer<'a> {
                     }
                 }
                 if let Some(r) = rest {
-                    let r_expr = self.pattern_to_assign_target(*r, target_obj);
+                    let r_expr = self.pattern_to_assign_target(*r, use_init);
                     arr.push(ArrayElem::Spread(r_expr, false));
                 }
                 Expr {
@@ -2619,7 +3373,7 @@ impl<'a> AstLowerer<'a> {
                 let mut out_props = Vec::with_capacity(props.len() + usize::from(rest.is_some()));
                 for p in props {
                     let key = self.rewrite_prop_key(p.key);
-                    let mut val = self.pattern_to_assign_target(p.pattern, target_obj);
+                    let mut val = self.pattern_to_assign_target(p.pattern, use_init);
                     if let Some(def) = p.default {
                         let def_rewritten = self.rewrite_expr(def, false);
                         let sp = val.span.merge(def_rewritten.span);
@@ -2639,6 +3393,7 @@ impl<'a> AstLowerer<'a> {
                     });
                 }
                 if let Some(r_atom) = rest {
+                    let target_obj = self.assign_target_obj_for(r_atom, use_init);
                     out_props.push(ObjProp::Spread(
                         make_member_expr(target_obj, r_atom, span),
                         false,
@@ -2710,7 +3465,7 @@ impl<'a> AstLowerer<'a> {
                         for d in decls {
                             if let Some(init_expr) = d.init {
                                 let rhs = self.rewrite_expr(init_expr, false);
-                                let lhs = self.pattern_to_assign_target(d.pattern, self.env_param);
+                                let lhs = self.pattern_to_assign_target(d.pattern, false);
                                 exprs.push(Expr {
                                     kind: ExprKind::Assign {
                                         op: AssignOp::Assign,
@@ -2849,7 +3604,7 @@ impl<'a> AstLowerer<'a> {
     fn rewrite_for_iter(&mut self, lhs: ForLhs, rhs: Expr, body: Stmt) -> (ForLhs, Expr, Stmt) {
         match lhs {
             ForLhs::VarDecl(VarKind::Var, pat) if !self.in_function => {
-                let target = self.pattern_to_assign_target(pat, self.env_param);
+                let target = self.pattern_to_assign_target(pat, false);
                 let rhs = self.rewrite_expr(rhs, false);
                 let body = self.rewrite_stmt(body);
                 (ForLhs::Target(target), rhs, body)

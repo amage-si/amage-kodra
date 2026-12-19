@@ -581,7 +581,7 @@ fn fast_str_is_ascii(vm: &Vm, sid: u32) -> bool {
     unsafe { vm.heap.strings.get_unchecked(sid as usize) }.is_ascii_fast()
 }
 
-/// Fast non-mutating `str.length` (UTF-16 code units, O(1) for ASCII strings!).
+/// Fast non-mutating `str.length` (UTF-16 code units, O(1) for ASCII strings and cached O(1) for Unicode!).
 /// Returns `Value::EMPTY.bits()` iff `str_bits` is not `TAG_STR`.
 pub extern "C" fn jit_str_length_fast(vm: *const Vm, str_bits: u64) -> u64 {
     let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
@@ -595,12 +595,12 @@ pub extern "C" fn jit_str_length_fast(vm: *const Vm, str_bits: u64) -> u64 {
     if js.is_ascii_fast() {
         return Value::from_int(js.len() as i32).bits();
     }
-    let utf16_len: usize = js.as_str().chars().map(char::len_utf16).sum();
+    let utf16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
     Value::from_int(utf16_len as i32).bits()
 }
 
-/// Fast O(1) `String.prototype.charCodeAt(idx)` for ASCII strings + integer indices!
-/// Returns `Value::EMPTY.bits()` on non-string, non-int index, or non-ASCII string (falls back).
+/// Fast O(1) `String.prototype.charCodeAt(idx)` for ASCII AND cached Unicode strings + integer indices!
+/// Returns `Value::EMPTY.bits()` on non-string or non-int index (falls back).
 pub extern "C" fn jit_str_char_code_at_fast(vm: *const Vm, str_bits: u64, idx_bits: u64) -> u64 {
     let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
         return Value::EMPTY.bits();
@@ -615,14 +615,20 @@ pub extern "C" fn jit_str_char_code_at_fast(vm: *const Vm, str_bits: u64, idx_bi
     };
     let vm_ref = unsafe { &*vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if js.is_ascii_fast() {
+        let bytes = js.as_bytes();
+        if idx < 0 || (idx as usize) >= bytes.len() {
+            return Value::NAN.bits();
+        }
+        return Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits();
     }
-    let bytes = js.as_bytes();
-    if idx < 0 || (idx as usize) >= bytes.len() {
+    if idx < 0 {
         return Value::NAN.bits();
     }
-    Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits()
+    match vm_ref.utf16_cache.char_code_at(&vm_ref.heap, sid, idx as usize) {
+        Some(u) => Value::from_int(u as i32).bits(),
+        None => Value::NAN.bits(),
+    }
 }
 
 /// Fast O(1) `String.prototype.codePointAt(idx)` for ASCII strings + integer indices!
@@ -2444,7 +2450,8 @@ pub extern "C" fn jit_regexp_exec_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
 
 /// Fast C-ABI `String.prototype.slice(start[, end])` supporting 0-, 1-, and 2-arg calls
 /// (`start_bits` or `end_bits` may be `Value::EMPTY.bits()` or `Value::UNDEFINED.bits()`).
-/// Returns `Value::EMPTY.bits()` on non-string, non-ASCII, non-integer args, or sandbox limits.
+/// Handles both ASCII and cached non-ASCII strings (bailing only on lone-surrogate splits,
+/// non-string/non-int args, or sandbox limits).
 pub extern "C" fn jit_str_slice2_fast(
     vm: *mut Vm,
     str_bits: u64,
@@ -2465,24 +2472,49 @@ pub extern "C" fn jit_str_slice2_fast(
     };
     let vm_ref = unsafe { &mut *vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if js.is_ascii_fast() {
+        let len = js.len();
+        let ilen = len as isize;
+        let start = if s_raw < 0 {
+            (ilen + s_raw).max(0) as usize
+        } else {
+            (s_raw as usize).min(len)
+        };
+        let end = if end_v.is_undefined() || end_v == Value::EMPTY {
+            len
+        } else if end_v.is_int() {
+            let e_raw = end_v.as_int_unchecked() as isize;
+            if e_raw < 0 {
+                (ilen + e_raw).max(0) as usize
+            } else {
+                (e_raw as usize).min(len)
+            }
+        } else {
+            return Value::EMPTY.bits();
+        };
+        if start >= end {
+            return Value::from_str_id(0).bits();
+        }
+        if start == 0 && end == len {
+            return str_bits;
+        }
+        return alloc_str_slice_fast(vm_ref, sid, start, end);
     }
-    let len = js.len();
-    let ilen = len as isize;
+    let u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
+    let ilen = u16_len as isize;
     let start = if s_raw < 0 {
         (ilen + s_raw).max(0) as usize
     } else {
-        (s_raw as usize).min(len)
+        (s_raw as usize).min(u16_len)
     };
     let end = if end_v.is_undefined() || end_v == Value::EMPTY {
-        len
+        u16_len
     } else if end_v.is_int() {
         let e_raw = end_v.as_int_unchecked() as isize;
         if e_raw < 0 {
             (ilen + e_raw).max(0) as usize
         } else {
-            (e_raw as usize).min(len)
+            (e_raw as usize).min(u16_len)
         }
     } else {
         return Value::EMPTY.bits();
@@ -2490,14 +2522,23 @@ pub extern "C" fn jit_str_slice2_fast(
     if start >= end {
         return Value::from_str_id(0).bits();
     }
-    if start == 0 && end == len {
+    if start == 0 && end == u16_len {
         return str_bits;
     }
-    alloc_str_slice_fast(vm_ref, sid, start, end)
+    let (b_start, s_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, start);
+    let (b_end, e_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, end);
+    if s_lo || e_lo {
+        return Value::EMPTY.bits();
+    }
+    alloc_str_slice_fast(vm_ref, sid, b_start, b_end)
 }
 
 /// Fast C-ABI `String.prototype.charCodeAt([idx])` supporting omitted `idx` (`Value::EMPTY.bits()`).
-/// Returns `Value::EMPTY.bits()` on non-string, non-ASCII, or non-integer index.
+/// Handles both ASCII and cached non-ASCII strings with exact UTF-16 surrogate semantics.
 pub extern "C" fn jit_str_char_code_at_method_fast(
     vm: *const Vm,
     str_bits: u64,
@@ -2516,19 +2557,25 @@ pub extern "C" fn jit_str_char_code_at_method_fast(
     };
     let vm_ref = unsafe { &*vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if js.is_ascii_fast() {
+        let bytes = js.as_bytes();
+        if idx < 0 || (idx as usize) >= bytes.len() {
+            return Value::NAN.bits();
+        }
+        return Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits();
     }
-    let bytes = js.as_bytes();
-    if idx < 0 || (idx as usize) >= bytes.len() {
+    if idx < 0 {
         return Value::NAN.bits();
     }
-    Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits()
+    match vm_ref.utf16_cache.char_code_at(&vm_ref.heap, sid, idx as usize) {
+        Some(u) => Value::from_int(u as i32).bits(),
+        None => Value::NAN.bits(),
+    }
 }
 
-/// Fast C-ABI `String.prototype.indexOf(needle[, fromIndex])` for ASCII haystacks.
+/// Fast C-ABI `String.prototype.indexOf(needle[, fromIndex])` for ASCII and cached Unicode haystacks.
 /// `from_bits` may be `Value::EMPTY.bits()`, `Value::UNDEFINED.bits()`, or `TAG_INT`.
-/// Returns `Value::EMPTY.bits()` on non-string haystack/needle, non-ASCII haystack, or non-int `from`.
+/// Returns `Value::EMPTY.bits()` on non-string haystack/needle or non-int `from`.
 pub extern "C" fn jit_str_index_of_from_fast(
     vm: *const Vm,
     str_bits: u64,
@@ -2551,29 +2598,49 @@ pub extern "C" fn jit_str_index_of_from_fast(
     };
     let vm_ref = unsafe { &*vm };
     let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !hay_js.is_ascii_fast() {
-        return Value::EMPTY.bits();
-    }
     let hay = hay_js.as_str();
-    let hay_len = hay.len();
-    let from = from_raw.min(hay_len);
     let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
     let needle = needle_js.as_str();
+    if hay_js.is_ascii_fast() {
+        let hay_len = hay.len();
+        let from = from_raw.min(hay_len);
+        if needle.is_empty() {
+            return Value::from_int(from as i32).bits();
+        }
+        if from.saturating_add(needle.len()) > hay_len || !needle_js.is_ascii_fast() {
+            return Value::from_int(-1).bits();
+        }
+        return match hay[from..].find(needle) {
+            Some(rel) => Value::from_int((from + rel) as i32).bits(),
+            None => Value::from_int(-1).bits(),
+        };
+    }
+    let hay_u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
+    let from = from_raw.min(hay_u16_len);
     if needle.is_empty() {
         return Value::from_int(from as i32).bits();
     }
-    if from.saturating_add(needle.len()) > hay_len || !needle_js.is_ascii_fast() {
+    let (b_start, is_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, from);
+    let search_start = if is_lo { b_start + 4 } else { b_start };
+    if search_start.saturating_add(needle.len()) > hay.len() {
         return Value::from_int(-1).bits();
     }
-    match hay[from..].find(needle) {
-        Some(rel) => Value::from_int((from + rel) as i32).bits(),
+    match hay[search_start..].find(needle) {
+        Some(rel) => {
+            let u16_pos = vm_ref
+                .utf16_cache
+                .byte_to_utf16_offset(&vm_ref.heap, sid, search_start + rel);
+            Value::from_int(u16_pos as i32).bits()
+        }
         None => Value::from_int(-1).bits(),
     }
 }
 
-/// Fast C-ABI `String.prototype.startsWith(prefix[, position])` for string inputs.
+/// Fast C-ABI `String.prototype.startsWith(prefix[, position])` for ASCII and cached Unicode strings.
 /// `pos_bits` may be `Value::EMPTY.bits()`, `Value::UNDEFINED.bits()`, or `TAG_INT`.
-/// Returns `Value::EMPTY.bits()` on non-string args (incl. RegExp), non-int `pos`, or non-ASCII with `pos > 0`.
+/// Returns `Value::EMPTY.bits()` on non-string args (incl. RegExp) or non-int `pos`.
 pub extern "C" fn jit_str_starts_with_pos_fast(
     vm: *const Vm,
     str_bits: u64,
@@ -2601,13 +2668,26 @@ pub extern "C" fn jit_str_starts_with_pos_fast(
     if pos == 0 {
         return Value::from_bool(hay.starts_with(pre)).bits();
     }
-    if !hay_js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if hay_js.is_ascii_fast() {
+        if pos >= hay.len() {
+            return Value::from_bool(pre.is_empty()).bits();
+        }
+        return Value::from_bool(hay[pos..].starts_with(pre)).bits();
     }
-    if pos >= hay.len() {
-        return Value::from_bool(pre.is_empty()).bits();
+    let hay_u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
+    if pre.is_empty() {
+        return Value::TRUE.bits();
     }
-    Value::from_bool(hay[pos..].starts_with(pre)).bits()
+    if pos >= hay_u16_len {
+        return Value::FALSE.bits();
+    }
+    let (b_start, is_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, pos);
+    if is_lo {
+        return Value::FALSE.bits();
+    }
+    Value::from_bool(hay[b_start..].starts_with(pre)).bits()
 }
 
 /// Fast C-ABI `Array.prototype.pop()` for clean dense non-sparse built-in arrays.

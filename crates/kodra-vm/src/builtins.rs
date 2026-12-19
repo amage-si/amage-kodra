@@ -3512,13 +3512,75 @@ fn object_from_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Valu
 /// ascending canonical array indices, then other string keys, then (if requested) symbol keys.
 pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: bool) -> Vec<Atom> {
     let obj = vm.heap.objects[oid as usize];
+    let has_own_acc = vm.heap.shapes.get(obj.shape).has_own_accessor;
+    let has_meta = (obj.flags & FLAG_HAS_OWN_META) != 0;
+    let key_order_oid = if has_meta {
+        internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id)
+    } else {
+        None
+    };
     if obj.kind == ObjKind::Plain
-        && (obj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
+        && (obj.flags & crate::heap::FLAG_ARGUMENTS) == 0
         && obj.shape != 0
+        && !has_own_acc
+        && key_order_oid.is_none()
         && vm.ensure_shape_own_keys_cache(obj.shape)
     {
         return vm.heap.shape_own_keys_cache[&obj.shape].0.clone();
     }
+
+    // Fast path for non-Array objects without own accessors (`!has_own_acc`):
+    // `shape.prop_order` contains unique keys, avoiding `FxHashSet`, `prop_order.clone()`,
+    // and any linear scan over the global `vm.heap.accessors` map!
+    if (obj.kind != ObjKind::Array || (obj.flags & FLAG_IS_ITERATOR) != 0) && !has_own_acc {
+        let prop_order = &vm.heap.shapes.get(obj.shape).prop_order;
+        if prop_order.is_empty() {
+            return Vec::new();
+        }
+        let mut indices: Vec<(u32, Atom)> = Vec::new();
+        let mut strings: Vec<Atom> = Vec::with_capacity(prop_order.len());
+        let mut symbols: Vec<Atom> = Vec::new();
+        for &atom in prop_order {
+            let s = vm.interner.resolve(atom);
+            if is_internal_key(s) {
+                if include_symbols && parse_sym_key(s).is_some() {
+                    symbols.push(atom);
+                }
+                continue;
+            }
+            if let Some(idx) = parse_canonical_array_index(s) {
+                indices.push((idx, atom));
+            } else {
+                strings.push(atom);
+            }
+        }
+        if indices.len() > 1 {
+            indices.sort_unstable_by_key(|&(idx, _)| idx);
+        }
+        if let Some(order_oid) = key_order_oid {
+            let aid = vm.heap.objects[order_oid as usize].extra as usize;
+            let rank = |a: Atom| -> usize {
+                let target = Value::from_int(a.0 as i32);
+                vm.heap.arrays[aid]
+                    .iter()
+                    .position(|&v| v == target)
+                    .unwrap_or(usize::MAX)
+            };
+            strings.sort_by_key(|&a| rank(a));
+            symbols.sort_by_key(|&a| rank(a));
+        }
+        if indices.is_empty() && symbols.is_empty() {
+            return strings;
+        }
+        let mut out = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
+        for (_, a) in indices {
+            out.push(a);
+        }
+        out.extend(strings);
+        out.extend(symbols);
+        return out;
+    }
+
     let mut seen: rustc_hash::FxHashSet<Atom> = rustc_hash::FxHashSet::default();
     let mut indices: Vec<(u32, Atom)> = Vec::new();
     let mut strings: Vec<Atom> = Vec::new();
@@ -3555,7 +3617,7 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
         }
     }
 
-    if !vm.heap.accessors.is_empty() {
+    if has_own_acc && !vm.heap.accessors.is_empty() {
         let acc_atoms: Vec<Atom> = vm
             .heap
             .accessors
@@ -3580,21 +3642,21 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
         }
     }
 
-    indices.sort_unstable_by_key(|&(idx, _)| idx);
+    if indices.len() > 1 {
+        indices.sort_unstable_by_key(|&(idx, _)| idx);
+    }
     // Preserve exact property insertion order across data <-> accessor conversions when recorded
-    if (obj.flags & FLAG_HAS_OWN_META) != 0 {
-        if let Some(order_oid) = internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id) {
-            let aid = vm.heap.objects[order_oid as usize].extra as usize;
-            let rank = |a: Atom| -> usize {
-                let target = Value::from_int(a.0 as i32);
-                vm.heap.arrays[aid]
-                    .iter()
-                    .position(|&v| v == target)
-                    .unwrap_or(usize::MAX)
-            };
-            strings.sort_by_key(|&a| rank(a));
-            symbols.sort_by_key(|&a| rank(a));
-        }
+    if let Some(order_oid) = key_order_oid {
+        let aid = vm.heap.objects[order_oid as usize].extra as usize;
+        let rank = |a: Atom| -> usize {
+            let target = Value::from_int(a.0 as i32);
+            vm.heap.arrays[aid]
+                .iter()
+                .position(|&v| v == target)
+                .unwrap_or(usize::MAX)
+        };
+        strings.sort_by_key(|&a| rank(a));
+        symbols.sort_by_key(|&a| rank(a));
     }
     let mut out = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
     for (_, a) in indices {
@@ -11891,38 +11953,79 @@ fn str_pad_end(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
+#[inline]
+fn slice_utf16_sid(
+    vm: &mut Vm,
+    sid: u32,
+    orig_val: Value,
+    start: usize,
+    end: usize,
+    u16_len: usize,
+) -> Value {
+    if start >= end {
+        return Value::from_str_id(0);
+    }
+    if start == 0 && end == u16_len {
+        return orig_val;
+    }
+    let (b_start, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, start);
+    let (b_end, e_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, end);
+    if !s_lo && !e_lo {
+        return Value::from_str_id(vm.heap.alloc_str_slice_from_parent(sid, b_start, b_end));
+    }
+    let inner_start = if s_lo { b_start + 4 } else { b_start };
+    let inner_end = b_end;
+    let extra = (if s_lo { 3 } else { 0 }) + (if e_lo { 3 } else { 0 });
+    let mut out = String::with_capacity(inner_end.saturating_sub(inner_start) + extra);
+    if s_lo {
+        out.push('\u{FFFD}');
+    }
+    if inner_start < inner_end {
+        out.push_str(&vm.heap.str_ref(sid)[inner_start..inner_end]);
+    }
+    if e_lo {
+        out.push('\u{FFFD}');
+    }
+    Value::from_str_id(vm.heap.alloc_string(out))
+}
+
 fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let len = vm.heap.strings[sid as usize].len();
-            let start = match args.first().copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            (len as isize + i as isize).max(0) as usize
-                        } else {
-                            (i as usize).min(len)
-                        }
+        let is_ascii = vm.heap.strings[sid as usize].is_ascii_fast();
+        let len = if is_ascii {
+            vm.heap.strings[sid as usize].len()
+        } else {
+            vm.utf16_cache.utf16_len(&vm.heap, sid)
+        };
+        let start = match args.first().copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        (len as isize + i as isize).max(0) as usize
                     } else {
-                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                        (i as usize).min(len)
                     }
+                } else {
+                    to_relative_index(to_integer_or_infinity(vm, v)?, len)
                 }
-                _ => 0,
-            };
-            let end = match args.get(1).copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            (len as isize + i as isize).max(0) as usize
-                        } else {
-                            (i as usize).min(len)
-                        }
+            }
+            _ => 0,
+        };
+        let end = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        (len as isize + i as isize).max(0) as usize
                     } else {
-                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                        (i as usize).min(len)
                     }
+                } else {
+                    to_relative_index(to_integer_or_infinity(vm, v)?, len)
                 }
-                _ => len,
-            };
+            }
+            _ => len,
+        };
+        if is_ascii {
             if start >= end {
                 return Ok(Value::from_str_id(0));
             }
@@ -11933,40 +12036,7 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 vm.heap.alloc_str_slice_from_parent(sid, start, end),
             ));
         }
-        let char_len = vm.heap.str_ref(sid).chars().count();
-        let start = match args.first().copied() {
-            Some(v) if !v.is_undefined() => {
-                to_relative_index(to_integer_or_infinity(vm, v)?, char_len)
-            }
-            _ => 0,
-        };
-        let end = match args.get(1).copied() {
-            Some(v) if !v.is_undefined() => {
-                to_relative_index(to_integer_or_infinity(vm, v)?, char_len)
-            }
-            _ => char_len,
-        };
-        if start >= end {
-            return Ok(Value::from_str_id(0));
-        }
-        if start == 0 && end == char_len {
-            return Ok(this);
-        }
-        let s = vm.heap.str_ref(sid);
-        let mut b_start = 0usize;
-        let mut b_end = s.len();
-        for (ci, (bi, _)) in s.char_indices().enumerate() {
-            if ci == start {
-                b_start = bi;
-            }
-            if ci == end {
-                b_end = bi;
-                break;
-            }
-        }
-        return Ok(Value::from_str_id(
-            vm.heap.alloc_str_slice_from_parent(sid, b_start, b_end),
-        ));
+        return Ok(slice_utf16_sid(vm, sid, this, start, end, len));
     }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
@@ -11987,8 +12057,8 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         }
         return Ok(SmallSub::from_str(&s[start..end]).alloc(vm));
     }
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len();
     let start = match args.first().copied() {
         Some(v) if !v.is_undefined() => to_relative_index(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -12000,37 +12070,42 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if start >= end {
         return Ok(Value::from_str_id(0));
     }
-    let out: String = chars[start..end].iter().collect();
+    let out = String::from_utf16_lossy(&units[start..end]);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
 fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let len = vm.heap.strings[sid as usize].len();
-            let mut a = match args.first().copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i <= 0 { 0 } else { (i as usize).min(len) }
-                    } else {
-                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
-                    }
+        let is_ascii = vm.heap.strings[sid as usize].is_ascii_fast();
+        let len = if is_ascii {
+            vm.heap.strings[sid as usize].len()
+        } else {
+            vm.utf16_cache.utf16_len(&vm.heap, sid)
+        };
+        let mut a = match args.first().copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i <= 0 { 0 } else { (i as usize).min(len) }
+                } else {
+                    clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
                 }
-                _ => 0,
-            };
-            let mut b = match args.get(1).copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i <= 0 { 0 } else { (i as usize).min(len) }
-                    } else {
-                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
-                    }
-                }
-                _ => len,
-            };
-            if a > b {
-                std::mem::swap(&mut a, &mut b);
             }
+            _ => 0,
+        };
+        let mut b = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i <= 0 { 0 } else { (i as usize).min(len) }
+                } else {
+                    clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len)
+                }
+            }
+            _ => len,
+        };
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if is_ascii {
             if a == b {
                 return Ok(Value::from_str_id(0));
             }
@@ -12041,43 +12116,7 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
                 vm.heap.alloc_str_slice_from_parent(sid, a, b),
             ));
         }
-        let char_len = vm.heap.str_ref(sid).chars().count();
-        let mut a = match args.first().copied() {
-            Some(v) if !v.is_undefined() => {
-                clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, char_len)
-            }
-            _ => 0,
-        };
-        let mut b = match args.get(1).copied() {
-            Some(v) if !v.is_undefined() => {
-                clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, char_len)
-            }
-            _ => char_len,
-        };
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        if a == b {
-            return Ok(Value::from_str_id(0));
-        }
-        if a == 0 && b == char_len {
-            return Ok(this);
-        }
-        let s = vm.heap.str_ref(sid);
-        let mut b_start = 0usize;
-        let mut b_end = s.len();
-        for (ci, (bi, _)) in s.char_indices().enumerate() {
-            if ci == a {
-                b_start = bi;
-            }
-            if ci == b {
-                b_end = bi;
-                break;
-            }
-        }
-        return Ok(Value::from_str_id(
-            vm.heap.alloc_str_slice_from_parent(sid, b_start, b_end),
-        ));
+        return Ok(slice_utf16_sid(vm, sid, this, a, b, len));
     }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
@@ -12101,8 +12140,8 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
         }
         return Ok(SmallSub::from_str(&s[a..b]).alloc(vm));
     }
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len();
     let mut a = match args.first().copied() {
         Some(v) if !v.is_undefined() => clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -12117,7 +12156,7 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     if a == b {
         return Ok(Value::from_str_id(0));
     }
-    let out: String = chars[a..b].iter().collect();
+    let out = String::from_utf16_lossy(&units[a..b]);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -12807,34 +12846,60 @@ fn str_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         if let Some(n_id) = search_arg.as_str_id() {
             let from_arg = args.get(1).copied();
             if from_arg.is_none_or(|v| v.is_undefined()) {
-                let sb = vm.heap.str_ref(s_id).as_bytes();
-                let nb = vm.heap.str_ref(n_id).as_bytes();
+                let s_js = &vm.heap.strings[s_id as usize];
+                let sb = s_js.as_bytes();
+                let nb = vm.heap.strings[n_id as usize].as_bytes();
+                let is_ascii = s_js.is_ascii_fast();
                 return match find_bytes_fast(sb, nb) {
                     Some(byte_idx) => {
-                        let u16_idx = count_utf16_units_fast(&sb[..byte_idx]);
+                        let u16_idx = if is_ascii {
+                            byte_idx
+                        } else {
+                            vm.utf16_cache.byte_to_utf16_offset(&vm.heap, s_id, byte_idx)
+                        };
                         Ok(Value::from_int(u16_idx as i32))
                     }
                     None => Ok(Value::from_int(-1)),
                 };
             }
-            let n = to_integer_or_infinity(vm, from_arg.unwrap())?;
-            let s = vm.heap.str_ref(s_id);
-            let needle = vm.heap.str_ref(n_id);
-            let from = clamp_f64_to_usize(n, s.len());
-            if s.is_ascii() {
-                if !needle.is_ascii() {
+            let from_val = from_arg.unwrap();
+            let from_f = if let Some(i) = from_val.as_int() {
+                i as f64
+            } else {
+                to_integer_or_infinity(vm, from_val)?
+            };
+            let is_ascii = vm.heap.strings[s_id as usize].is_ascii_fast();
+            if is_ascii {
+                let s = vm.heap.str_ref(s_id);
+                let needle = vm.heap.str_ref(n_id);
+                let from = clamp_f64_to_usize(from_f, s.len());
+                if needle.is_empty() {
+                    return Ok(Value::from_int(from as i32));
+                }
+                if !vm.heap.strings[n_id as usize].is_ascii_fast() {
                     return Ok(Value::from_int(-1));
                 }
-                let byte_start = from.min(s.len());
-                return match find_bytes_fast(&s.as_bytes()[byte_start..], needle.as_bytes()) {
-                    Some(rel) => Ok(Value::from_int((byte_start + rel) as i32)),
+                return match find_bytes_fast(&s.as_bytes()[from..], needle.as_bytes()) {
+                    Some(rel) => Ok(Value::from_int((from + rel) as i32)),
                     None => Ok(Value::from_int(-1)),
                 };
             }
-            let byte_start = s.char_indices().nth(from).map(|(b, _)| b).unwrap_or(s.len());
-            return match find_bytes_fast(&s.as_bytes()[byte_start..], needle.as_bytes()) {
+            let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_id);
+            let from = clamp_f64_to_usize(from_f, u16_len);
+            let nb = vm.heap.strings[n_id as usize].as_bytes();
+            if nb.is_empty() {
+                return Ok(Value::from_int(from as i32));
+            }
+            let (b_start, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_id, from);
+            let search_start = if is_lo { b_start + 4 } else { b_start };
+            let sb = vm.heap.strings[s_id as usize].as_bytes();
+            if search_start + nb.len() > sb.len() {
+                return Ok(Value::from_int(-1));
+            }
+            return match find_bytes_fast(&sb[search_start..], nb) {
                 Some(rel) => Ok(Value::from_int(
-                    count_utf16_units_fast(&s.as_bytes()[..byte_start + rel]) as i32,
+                    vm.utf16_cache
+                        .byte_to_utf16_offset(&vm.heap, s_id, search_start + rel) as i32,
                 )),
                 None => Ok(Value::from_int(-1)),
             };
@@ -12845,7 +12910,12 @@ fn str_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let from = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => {
             let n = to_integer_or_infinity(vm, v)?;
-            clamp_f64_to_usize(n, s.len())
+            let max_len = if s.is_ascii() {
+                s.len()
+            } else {
+                count_utf16_units_fast(s.as_bytes())
+            };
+            clamp_f64_to_usize(n, max_len)
         }
         _ => 0,
     };
@@ -12859,7 +12929,23 @@ fn str_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
             None => Ok(Value::from_int(-1)),
         };
     }
-    let byte_start = s.char_indices().nth(from).map(|(b, _)| b).unwrap_or(s.len());
+    if needle.is_empty() {
+        return Ok(Value::from_int(from as i32));
+    }
+    let mut u16_pos = 0usize;
+    let mut byte_start = s.len();
+    for (bi, ch) in s.char_indices() {
+        if u16_pos >= from {
+            byte_start = bi;
+            break;
+        }
+        let cl = ch.len_utf16();
+        if cl == 2 && u16_pos + 1 == from {
+            byte_start = bi + ch.len_utf8();
+            break;
+        }
+        u16_pos += cl;
+    }
     if let Some(rel) = find_bytes_fast(&s.as_bytes()[byte_start..], needle.as_bytes()) {
         let u16_idx = count_utf16_units_fast(&s.as_bytes()[..byte_start + rel]);
         Ok(Value::from_int(u16_idx as i32))
@@ -12972,11 +13058,41 @@ fn str_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 fn str_starts_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let search_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let (Some(s_id), Some(p_id)) = (this.as_str_id(), search_arg.as_str_id()) {
-        if args.get(1).is_none_or(|v| v.is_undefined()) {
+        let pos_arg = args.get(1).copied();
+        if pos_arg.is_none_or(|v| v.is_undefined()) {
             return Ok(Value::from_bool(
                 vm.heap.str_ref(s_id).starts_with(vm.heap.str_ref(p_id)),
             ));
         }
+        let pv = pos_arg.unwrap();
+        let pos_f = if let Some(i) = pv.as_int() {
+            i as f64
+        } else {
+            to_integer_or_infinity(vm, pv)?
+        };
+        let is_ascii = vm.heap.strings[s_id as usize].is_ascii_fast();
+        if is_ascii {
+            let sb = vm.heap.strings[s_id as usize].as_bytes();
+            let pb = vm.heap.strings[p_id as usize].as_bytes();
+            let pos = clamp_f64_to_usize(pos_f, sb.len());
+            return Ok(Value::from_bool(sb[pos..].starts_with(pb)));
+        }
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_id);
+        let pos = clamp_f64_to_usize(pos_f, u16_len);
+        let pb = vm.heap.strings[p_id as usize].as_bytes();
+        if pb.is_empty() {
+            return Ok(Value::TRUE);
+        }
+        if pos >= u16_len {
+            return Ok(Value::FALSE);
+        }
+        let (b_start, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_id, pos);
+        if is_lo {
+            return Ok(Value::FALSE);
+        }
+        return Ok(Value::from_bool(
+            vm.heap.strings[s_id as usize].as_bytes()[b_start..].starts_with(pb),
+        ));
     }
     let s = require_str_this(vm, this)?;
     if is_regexp_es(vm, search_arg)? {
@@ -12987,7 +13103,11 @@ fn str_starts_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
         ));
     }
     let prefix = to_string_checked(vm, search_arg)?;
-    let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+    let len = if s.is_ascii() {
+        s.len()
+    } else {
+        count_utf16_units_fast(s.as_bytes())
+    };
     let pos = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -12995,18 +13115,58 @@ fn str_starts_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
     if s.is_ascii() {
         return Ok(Value::from_bool(s[pos..].starts_with(&prefix)));
     }
-    let byte_start = s.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(s.len());
-    Ok(Value::from_bool(s[byte_start..].starts_with(&prefix)))
+    if prefix.is_empty() {
+        return Ok(Value::TRUE);
+    }
+    let mut u16_pos = 0usize;
+    for (bi, ch) in s.char_indices() {
+        if u16_pos == pos {
+            return Ok(Value::from_bool(s[bi..].starts_with(&prefix)));
+        }
+        let cl = ch.len_utf16();
+        if cl == 2 && u16_pos + 1 == pos {
+            return Ok(Value::FALSE);
+        }
+        u16_pos += cl;
+    }
+    Ok(Value::FALSE)
 }
 
 fn str_ends_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let search_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let (Some(s_id), Some(suf_id)) = (this.as_str_id(), search_arg.as_str_id()) {
-        if args.get(1).is_none_or(|v| v.is_undefined()) {
+        let end_arg = args.get(1).copied();
+        if end_arg.is_none_or(|v| v.is_undefined()) {
             return Ok(Value::from_bool(
                 vm.heap.str_ref(s_id).ends_with(vm.heap.str_ref(suf_id)),
             ));
         }
+        let ev = end_arg.unwrap();
+        let end_f = if let Some(i) = ev.as_int() {
+            i as f64
+        } else {
+            to_integer_or_infinity(vm, ev)?
+        };
+        let is_ascii = vm.heap.strings[s_id as usize].is_ascii_fast();
+        if is_ascii {
+            let sb = vm.heap.strings[s_id as usize].as_bytes();
+            let sufb = vm.heap.strings[suf_id as usize].as_bytes();
+            let end = clamp_f64_to_usize(end_f, sb.len());
+            return Ok(Value::from_bool(sb[..end].ends_with(sufb)));
+        }
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_id);
+        let end = clamp_f64_to_usize(end_f, u16_len);
+        let sufb = vm.heap.strings[suf_id as usize].as_bytes();
+        if sufb.is_empty() {
+            return Ok(Value::TRUE);
+        }
+        let (b_end, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_id, end);
+        if is_lo {
+            return Ok(Value::FALSE);
+        }
+        return Ok(Value::from_bool(
+            vm.heap.strings[s_id as usize].as_bytes()[..b_end].ends_with(sufb),
+        ));
     }
     let s = require_str_this(vm, this)?;
     if is_regexp_es(vm, search_arg)? {
@@ -13017,7 +13177,11 @@ fn str_ends_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
         ));
     }
     let suffix = to_string_checked(vm, search_arg)?;
-    let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+    let len = if s.is_ascii() {
+        s.len()
+    } else {
+        count_utf16_units_fast(s.as_bytes())
+    };
     let end = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len),
         _ => len,
@@ -13025,8 +13189,24 @@ fn str_ends_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     if s.is_ascii() {
         return Ok(Value::from_bool(s[..end].ends_with(&suffix)));
     }
-    let byte_end = s.char_indices().nth(end).map(|(b, _)| b).unwrap_or(s.len());
-    Ok(Value::from_bool(s[..byte_end].ends_with(&suffix)))
+    if suffix.is_empty() {
+        return Ok(Value::TRUE);
+    }
+    if end == len {
+        return Ok(Value::from_bool(s.ends_with(&suffix)));
+    }
+    let mut u16_pos = 0usize;
+    for (bi, ch) in s.char_indices() {
+        if u16_pos == end {
+            return Ok(Value::from_bool(s[..bi].ends_with(&suffix)));
+        }
+        let cl = ch.len_utf16();
+        if cl == 2 && u16_pos + 1 == end {
+            return Ok(Value::FALSE);
+        }
+        u16_pos += cl;
+    }
+    Ok(Value::FALSE)
 }
 
 #[inline(always)]
@@ -13472,29 +13652,53 @@ fn str_to_upper(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
 
 fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let idx = match args.first().copied() {
-                None => 0usize,
-                Some(v) => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            return Ok(Value::from_str_id(0));
-                        }
-                        i as usize
-                    } else {
-                        let pos_f = to_integer_or_infinity(vm, v)?;
-                        if !pos_f.is_finite() || pos_f < 0.0 {
-                            return Ok(Value::from_str_id(0));
-                        }
-                        pos_f as usize
+        let idx = match args.first().copied() {
+            None => 0usize,
+            Some(v) => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        return Ok(Value::from_str_id(0));
                     }
+                    i as usize
+                } else {
+                    let pos_f = to_integer_or_infinity(vm, v)?;
+                    if !pos_f.is_finite() || pos_f < 0.0 {
+                        return Ok(Value::from_str_id(0));
+                    }
+                    if pos_f > (usize::MAX as f64) {
+                        return Ok(Value::from_str_id(0));
+                    }
+                    pos_f as usize
                 }
-            };
+            }
+        };
+        if vm.heap.strings[sid as usize].is_ascii_fast() {
             let Some(&b) = vm.heap.str_ref(sid).as_bytes().get(idx) else {
                 return Ok(Value::from_str_id(0));
             };
             return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
         }
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, sid);
+        if idx >= u16_len {
+            return Ok(Value::from_str_id(0));
+        }
+        let (b_off, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, idx);
+        if is_lo {
+            return Ok(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
+        }
+        let bytes = vm.heap.strings[sid as usize].as_bytes();
+        let b0 = bytes[b_off];
+        if b0 < 0x80 {
+            return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b0 as usize]));
+        }
+        if b0 >= 0xF0 {
+            return Ok(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
+        }
+        let clen = if b0 < 0xE0 { 2 } else { 3 };
+        let mut buf = [0u8; 3];
+        buf[..clen].copy_from_slice(&bytes[b_off..b_off + clen]);
+        let cs = unsafe { std::str::from_utf8_unchecked(&buf[..clen]) };
+        return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
     }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
@@ -13511,9 +13715,9 @@ fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         };
         return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
     }
-    if let Some(ch) = s.chars().nth(idx) {
-        let mut buf = [0u8; 4];
-        Ok(Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf))))
+    if let Some(u) = s.encode_utf16().nth(idx) {
+        let cs = String::from_utf16_lossy(&[u]);
+        Ok(Value::from_str_id(vm.heap.alloc_string(cs)))
     } else {
         Ok(Value::from_str_id(0))
     }
@@ -13521,29 +13725,33 @@ fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
 
 fn str_char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let idx = match args.first().copied() {
-                None => 0usize,
-                Some(v) => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            return Ok(Value::NAN);
-                        }
-                        i as usize
-                    } else {
-                        let pos_f = to_integer_or_infinity(vm, v)?;
-                        if !pos_f.is_finite() || pos_f < 0.0 {
-                            return Ok(Value::NAN);
-                        }
-                        pos_f as usize
+        let idx = match args.first().copied() {
+            None => 0usize,
+            Some(v) => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        return Ok(Value::NAN);
                     }
+                    i as usize
+                } else {
+                    let pos_f = to_integer_or_infinity(vm, v)?;
+                    if !pos_f.is_finite() || pos_f < 0.0 || pos_f > (usize::MAX as f64) {
+                        return Ok(Value::NAN);
+                    }
+                    pos_f as usize
                 }
-            };
+            }
+        };
+        if vm.heap.strings[sid as usize].is_ascii_fast() {
             return match vm.heap.str_ref(sid).as_bytes().get(idx) {
                 Some(&b) => Ok(Value::from_int(b as i32)),
                 None => Ok(Value::NAN),
             };
         }
+        return match vm.utf16_cache.char_code_at(&vm.heap, sid, idx) {
+            Some(u) => Ok(Value::from_int(u as i32)),
+            None => Ok(Value::NAN),
+        };
     }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
@@ -13569,29 +13777,33 @@ fn str_char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
 
 fn str_code_point_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let idx = match args.first().copied() {
-                None => 0usize,
-                Some(v) => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            return Ok(Value::UNDEFINED);
-                        }
-                        i as usize
-                    } else {
-                        let pos_f = to_integer_or_infinity(vm, v)?;
-                        if !pos_f.is_finite() || pos_f < 0.0 {
-                            return Ok(Value::UNDEFINED);
-                        }
-                        pos_f as usize
+        let idx = match args.first().copied() {
+            None => 0usize,
+            Some(v) => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        return Ok(Value::UNDEFINED);
                     }
+                    i as usize
+                } else {
+                    let pos_f = to_integer_or_infinity(vm, v)?;
+                    if !pos_f.is_finite() || pos_f < 0.0 || pos_f > (usize::MAX as f64) {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    pos_f as usize
                 }
-            };
+            }
+        };
+        if vm.heap.strings[sid as usize].is_ascii_fast() {
             return match vm.heap.str_ref(sid).as_bytes().get(idx) {
                 Some(&b) => Ok(Value::from_int(b as i32)),
                 None => Ok(Value::UNDEFINED),
             };
         }
+        return match vm.utf16_cache.code_point_at(&vm.heap, sid, idx) {
+            Some(cp) => Ok(Value::from_int(cp as i32)),
+            None => Ok(Value::UNDEFINED),
+        };
     }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {

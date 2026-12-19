@@ -14,6 +14,7 @@ pub(crate) mod regexp_resharp;
 pub mod sandbox;
 pub mod shape;
 pub mod typed_array;
+pub(crate) mod utf16_cache;
 pub mod value;
 pub mod vm;
 pub mod web_apis;
