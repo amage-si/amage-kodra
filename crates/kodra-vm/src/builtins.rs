@@ -392,7 +392,32 @@ pub(crate) fn def_accessor_atom(
     set_prop_attrs(vm, proto, atom, false, false, true);
 }
 
+#[inline]
+fn error_ctor_skip_oid(vm: &Vm, nt: Value, self_fn: NativeFnPtr) -> Option<u32> {
+    let nt_oid = nt.as_obj_id()?;
+    let obj = *vm.heap.objects.get(nt_oid as usize)?;
+    if obj.kind == ObjKind::NativeFn
+        && vm
+            .heap
+            .native_fns
+            .get(obj.extra as usize)
+            .is_some_and(|nf| nf.func as usize == self_fn as usize)
+    {
+        return None;
+    }
+    Some(nt_oid)
+}
+
 fn alloc_error_typed(vm: &mut Vm, name: &str, msg: Option<String>) -> u32 {
+    alloc_error_typed_skip(vm, name, msg, None)
+}
+
+fn alloc_error_typed_skip(
+    vm: &mut Vm,
+    name: &str,
+    msg: Option<String>,
+    skip_oid: Option<u32>,
+) -> u32 {
     let (shape, is_builtin_kind) = match name {
         "TypeError" if vm.heap.type_error_proto != INVALID_OBJ => {
             (vm.heap.type_error_root_shape, true)
@@ -415,7 +440,7 @@ fn alloc_error_typed(vm: &mut Vm, name: &str, msg: Option<String>) -> u32 {
         "Error" if vm.heap.error_proto != INVALID_OBJ => (vm.heap.error_root_shape, true),
         _ => (vm.heap.error_root_shape, false),
     };
-    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack_skipping(skip_oid);
     let msg_str = msg.as_deref().unwrap_or("");
     let code = Some(crate::diag::default_runtime_code(name, msg_str));
     let data = ErrorData {
@@ -18854,13 +18879,22 @@ fn promise_get_resolve(vm: &mut Vm, ctor: Value) -> Result<Value, Value> {
 }
 
 fn alloc_aggregate_error_with_vec(vm: &mut Vm, errors: Vec<Value>, msg: Option<String>) -> Value {
+    alloc_aggregate_error_with_vec_skip(vm, errors, msg, None)
+}
+
+fn alloc_aggregate_error_with_vec_skip(
+    vm: &mut Vm,
+    errors: Vec<Value>,
+    msg: Option<String>,
+    skip_oid: Option<u32>,
+) -> Value {
     let proto_key = vm.interner.intern("\x01agg_err_proto");
     let agg_proto = vm
         .get_global(proto_key)
         .and_then(Value::as_obj_id)
         .unwrap_or(vm.heap.error_proto);
     let shape = vm.heap.shapes.root_for_proto(agg_proto);
-    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack_skipping(skip_oid);
     let data = ErrorData {
         name: "AggregateError".into(),
         message: msg.as_deref().unwrap_or("").into(),
@@ -19938,14 +19972,20 @@ fn error_proto_for_name(vm: &mut Vm, name: &str) -> u32 {
     }
 }
 
-fn make_error(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, Value> {
+fn make_error(
+    vm: &mut Vm,
+    name: &str,
+    self_fn: NativeFnPtr,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let skip_oid = error_ctor_skip_oid(vm, vm.current_new_target, self_fn);
     let default_proto = error_proto_for_name(vm, name);
     let proto = proto_from_new_target(vm, default_proto)?;
     let msg = match args.first().copied() {
         Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
         _ => None,
     };
-    let oid = alloc_error_typed(vm, name, msg);
+    let oid = alloc_error_typed_skip(vm, name, msg, skip_oid);
     if proto != default_proto {
         vm.heap.set_proto(oid, proto);
     }
@@ -20549,27 +20589,28 @@ fn error_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, V
 }
 
 fn error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "Error", args)
+    make_error(vm, "Error", error_ctor, args)
 }
 fn type_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "TypeError", args)
+    make_error(vm, "TypeError", type_error_ctor, args)
 }
 fn range_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "RangeError", args)
+    make_error(vm, "RangeError", range_error_ctor, args)
 }
 fn reference_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "ReferenceError", args)
+    make_error(vm, "ReferenceError", reference_error_ctor, args)
 }
 fn syntax_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "SyntaxError", args)
+    make_error(vm, "SyntaxError", syntax_error_ctor, args)
 }
 fn uri_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "URIError", args)
+    make_error(vm, "URIError", uri_error_ctor, args)
 }
 fn eval_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    make_error(vm, "EvalError", args)
+    make_error(vm, "EvalError", eval_error_ctor, args)
 }
 fn aggregate_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let skip_oid = error_ctor_skip_oid(vm, vm.current_new_target, aggregate_error_ctor);
     let default_proto = error_proto_for_name(vm, "AggregateError");
     let proto = proto_from_new_target(vm, default_proto)?;
     let errors_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -20578,7 +20619,7 @@ fn aggregate_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
         _ => None,
     };
     let errs_list = collect_iterable_es(vm, errors_arg)?;
-    let err_val = alloc_aggregate_error_with_vec(vm, errs_list, msg);
+    let err_val = alloc_aggregate_error_with_vec_skip(vm, errs_list, msg, skip_oid);
     if proto != default_proto {
         if let Some(oid) = err_val.as_obj_id() {
             vm.heap.set_proto(oid, proto);
@@ -24277,6 +24318,7 @@ pub(crate) fn create_suppressed_error(vm: &mut Vm, error: Value, suppressed: Val
 }
 
 fn suppressed_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let skip_oid = error_ctor_skip_oid(vm, vm.current_new_target, suppressed_error_ctor);
     let default_proto = if vm.heap.suppressed_error_proto != INVALID_OBJ {
         vm.heap.suppressed_error_proto
     } else {
@@ -24293,7 +24335,7 @@ fn suppressed_error_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Va
         vm.heap.mark_as_proto(proto);
     }
     let shape = vm.heap.shapes.root_for_proto(proto);
-    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack();
+    let (frames, frames_truncated, omitted_frames) = vm.capture_raw_stack_skipping(skip_oid);
     let data = ErrorData {
         name: "SuppressedError".into(),
         message: msg_opt.as_deref().unwrap_or("").into(),

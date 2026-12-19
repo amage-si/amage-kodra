@@ -1073,3 +1073,70 @@ fn c15_zero_json_direct_value_and_shape_embedder_apis() {
     vm.truncate_host_roots(root_mark);
     assert_eq!(vm.host_roots_len(), root_mark);
 }
+
+#[test]
+fn test_error_subclass_skips_constructor_frames_like_v8() {
+    let mut vm = Vm::new();
+    let out = eval_str(
+        &mut vm,
+        r#"
+        Error.prepareStackTrace = (_err, frames) =>
+            frames.map(f => ({ fn: f.getFunctionName(), ctor: f.isConstructor() }));
+
+        class ConvexError extends Error {
+            constructor(data) {
+                super(typeof data === "string" ? data : JSON.stringify(data));
+                this.name = "ConvexError";
+                this.data = data;
+            }
+        }
+        class DeepConvexError extends ConvexError {
+            constructor(data) { super(data); }
+        }
+        class SubNoCtor extends Error {}
+        class SubAgg extends AggregateError {
+            constructor(errs, msg) { super(errs, msg); }
+        }
+        class NotOnStack extends Error {}
+
+        function h1() { return new ConvexError("boom").stack; }
+        function h2() { return new DeepConvexError("deep").stack; }
+        function h3() { return new SubNoCtor("noctor").stack; }
+        function h4() { return new Error("plain").stack; }
+        function h5() { return Error("call").stack; }
+        function h6() { return new SubAgg([], "agg").stack; }
+        function h7() { return Reflect.construct(Error, ["ref"], NotOnStack).stack; }
+
+        JSON.stringify({
+            s1: h1().slice(0, 1),
+            s2: h2().slice(0, 1),
+            s3: h3().slice(0, 1),
+            s4: h4().slice(0, 1),
+            s5: h5().slice(0, 1),
+            s6: h6().slice(0, 1),
+            s7: h7(),
+        });
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"s1":[{"fn":"h1","ctor":false}],"s2":[{"fn":"h2","ctor":false}],"s3":[{"fn":"h3","ctor":false}],"s4":[{"fn":"h4","ctor":false}],"s5":[{"fn":"h5","ctor":false}],"s6":[{"fn":"h6","ctor":false}],"s7":[]}"#
+    );
+}
+
+#[test]
+fn test_request_checkpoint_restores_lazy_async_resume_helpers() {
+    let mut vm = Vm::new();
+    vm.eval("async function bump(x) { return (await Promise.resolve(x)) + 1; }")
+        .unwrap();
+    // Capture checkpoint BEFORE any async function has run (async_resume_fn_oid is still INVALID_OBJ).
+    let ckpt = vm.capture_request_checkpoint();
+    for i in 0..4 {
+        let p = vm.eval(&format!("bump({i})")).unwrap();
+        let pid = p.as_obj_id().expect("async fn returns Promise");
+        let (state, val) = vm.promise_state(pid).expect("promise state");
+        assert_eq!(state, kodra_vm::PromiseState::Fulfilled);
+        assert_eq!(val.as_int(), Some(i + 1));
+        vm.restore_request_checkpoint(&ckpt);
+    }
+}

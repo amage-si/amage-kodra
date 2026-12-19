@@ -2056,6 +2056,15 @@ fn construct_with_new_target_inner(
                     vm.heap.set_proto(res_oid, p_oid);
                     vm.note_proto_mutation(res_oid);
                 }
+                if vm.heap.objects[res_oid as usize].kind == ObjKind::Error {
+                    if let Some(nt_oid) = new_target.as_obj_id() {
+                        let eid = vm.heap.objects[res_oid as usize].extra as usize;
+                        let (frames, trunc, omitted) = vm.capture_raw_stack_skipping(Some(nt_oid));
+                        vm.heap.errors[eid].frames = frames;
+                        vm.heap.errors[eid].frames_truncated = trunc;
+                        vm.heap.errors[eid].omitted_frames = omitted;
+                    }
+                }
             }
             Ok(res)
         }

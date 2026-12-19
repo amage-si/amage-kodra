@@ -17209,6 +17209,8 @@ pub struct RequestCheckpoint {
     web_apis_state: crate::web_apis::WebApisState,
     web_streams_state: crate::web_streams::WebStreamsState,
     callsite_proto: u32,
+    async_resume_fn_oid: u32,
+    async_dummy_prom_oid: u32,
     module_cache: FxHashMap<String, u32>,
     module_active_stack: Vec<String>,
     module_meta_cache: FxHashMap<String, u32>,
@@ -18020,6 +18022,8 @@ impl Vm {
             web_apis_state: self.web_apis_state.clone(),
             web_streams_state: self.web_streams_state.clone(),
             callsite_proto: self.callsite_proto,
+            async_resume_fn_oid: self.async_resume_fn_oid,
+            async_dummy_prom_oid: self.async_dummy_prom_oid,
             module_cache: self.module_state.cache.clone(),
             module_active_stack: self.module_state.active_stack.clone(),
             module_meta_cache: self.module_state.meta_cache.clone(),
@@ -18262,6 +18266,8 @@ impl Vm {
         self.web_apis_state.clone_from(&ckpt.web_apis_state);
         self.web_streams_state.clone_from(&ckpt.web_streams_state);
         self.callsite_proto = ckpt.callsite_proto;
+        self.async_resume_fn_oid = ckpt.async_resume_fn_oid;
+        self.async_dummy_prom_oid = ckpt.async_dummy_prom_oid;
         self.rng_state = ckpt.rng_state;
 
         self.microtasks.clear();
