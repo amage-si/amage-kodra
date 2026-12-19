@@ -105,6 +105,31 @@ impl ApexEngine {
         }
     }
 
+    /// O(1) OSR compilation/lookup for `chunk_idx` at loop header `osr_pc` (zero Cranelift!).
+    pub fn compile_loop_osr(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+        osr_pc: usize,
+    ) -> Option<JitOsrFn> {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.loop_compiler
+                .compile_chunk_osr(&mut self.exec_mem, vm, chunk_idx, osr_pc)
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = (vm, chunk_idx, osr_pc);
+            None
+        }
+    }
+
+    /// Take the optional `(JitFn1, JitCmp2Fn)` fast entries emitted by the most recent
+    /// `compile_loop_chunk` call.
+    pub fn take_last_loop_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
+        self.loop_compiler.take_last_fast_entries()
+    }
+
     /// Return (or create) the pinned [`ShapeDispatchTable`] pointer for `chunk_idx`.
     pub fn get_or_create_table_ptr(&mut self, chunk_idx: u32) -> *mut ShapeDispatchTable {
         let engine_ptr = self as *mut ApexEngine as *mut std::ffi::c_void;
@@ -464,6 +489,7 @@ pub struct ApexBackend {
     baseline: BaselineJit,
     pub apex: Box<ApexEngine>,
     last_fn1: Option<JitFn1>,
+    last_cmp2: Option<JitCmp2Fn>,
 }
 
 impl Default for ApexBackend {
@@ -478,6 +504,7 @@ impl ApexBackend {
             baseline: BaselineJit::new(),
             apex: Box::new(ApexEngine::new()),
             last_fn1: None,
+            last_cmp2: None,
         }
     }
 }
@@ -495,6 +522,8 @@ impl JitBackend for ApexBackend {
     }
 
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.last_fn1 = None;
+        self.last_cmp2 = None;
         self.baseline.compile_chunk(vm, chunk_idx)
     }
 
@@ -503,23 +532,42 @@ impl JitBackend for ApexBackend {
     }
 
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
-        let fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
-        if let Some((func, fn1)) =
-            self.apex
-                .build_chunk_trampoline(vm, chunk_idx as u32, fallback)
-        {
-            self.last_fn1 = fn1;
-            return JitCompileOutcome::Compiled {
-                func,
-                tier: JitTier::BoxedOpt,
+        let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
+        if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
+            // Pre-compile Tier-2 `loop_compiler` as the trampoline's fallback so any chunk whose
+            // shape specialization misses or blacklists STILL runs at full Tier-2 speed (and
+            // self-heals `vm.jit_entries[chunk_idx]` to bypass the trampoline permanently!).
+            let loop_fallback = match self.apex.compile_loop_chunk(vm, chunk_idx) {
+                JitCompileOutcome::Compiled { func, .. } => Some(func),
+                _ => None,
             };
+            let _ = self.apex.take_last_loop_fast_entries();
+            if let Some((func, fn1)) = self.apex.build_chunk_trampoline(
+                vm,
+                chunk_idx as u32,
+                loop_fallback.or(baseline_fallback),
+            ) {
+                self.last_fn1 = fn1;
+                self.last_cmp2 = None;
+                return JitCompileOutcome::Compiled {
+                    func,
+                    tier: JitTier::BoxedOpt,
+                };
+            }
         }
-        self.last_fn1 = None;
-        self.apex.compile_loop_chunk(vm, chunk_idx)
+        let out = self.apex.compile_loop_chunk(vm, chunk_idx);
+        let (f1, c2) = self.apex.take_last_loop_fast_entries();
+        self.last_fn1 = f1;
+        self.last_cmp2 = c2;
+        out
     }
 
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
-        (self.last_fn1.take(), None)
+        (self.last_fn1.take(), self.last_cmp2.take())
+    }
+
+    fn compile_chunk_osr(&mut self, vm: &Vm, chunk_idx: usize, osr_pc: usize) -> Option<JitOsrFn> {
+        self.apex.compile_loop_osr(vm, chunk_idx, osr_pc)
     }
 
     fn compile_chunk_generator(&mut self, vm: &Vm, chunk_idx: usize) -> Option<(GenJitFn, u16)> {
@@ -645,6 +693,18 @@ pub unsafe extern "C" fn apex_trampoline_slow(
     }
     let table = unsafe { &*table_ptr };
     if let Some(fb) = table.fallback_jit {
+        // Self-heal permanently blacklisted tables with 0 specialized traces so all subsequent
+        // calls bypass the trampoline and dispatch directly to Tier-2 `loop_compiler`!
+        if table.blacklisted != 0 && table.len == 0 {
+            let vm_mut = unsafe { &mut *vm };
+            let cidx = table.chunk_idx as usize;
+            if cidx < vm_mut.jit_entries.len() {
+                vm_mut.jit_entries[cidx] = Some(fb);
+            }
+            if cidx < vm_mut.jit_fn1_entries.len() {
+                vm_mut.jit_fn1_entries[cidx] = None;
+            }
+        }
         return fb(vm, this_bits, args_ptr, argc);
     }
     APEX_DEOPT_BITS
