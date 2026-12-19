@@ -21839,7 +21839,7 @@ impl CraneliftJit {
         }
 
         let btier = if chunk.type_hints.is_some()
-            || (chunk.code.len() <= 180 && chunk_has_typed_array_or_dv(vm, chunk))
+            || (chunk.code.len() <= 180 && chunk_has_ta_or_collection(vm, chunk))
         {
             BoxedCompileTier::OptIon
         } else if chunk.code.len() <= 80 {

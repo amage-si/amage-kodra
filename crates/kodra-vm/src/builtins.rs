@@ -24906,10 +24906,10 @@ mod tests {
                 const h = "hello world".substring(5, 0);
                 const i = "abcdef".charAt(2) + "|" + "abcdef".charCodeAt(2) + "|" + "abcdef".at(-1);
                 const j = "banana".indexOf("na", 3) + "|" + "canal".lastIndexOf("a", 2);
-                const u = "😀a".padStart(4, "★") + "|" + "😀a".slice(0, 1);
+                const u = "😀a".padStart(4, "★") + "|" + "😀a".slice(0, 2) + "|" + "😀a".slice(0, 1).length;
                 [a, b, c, d.length, d.startsWith("xxxx"), e, f.length, g, h, i, j, u].join(",")
             "#),
-            "ff,0,-10000000000000000000000000000000,29,true,ab12121,40,ello worl,hello,c|99|f,4|1,★★😀a|😀"
+            "ff,0,-10000000000000000000000000000000,29,true,ab12121,40,ello worl,hello,c|99|f,4|1,★★😀a|😀|1"
         );
     }
 

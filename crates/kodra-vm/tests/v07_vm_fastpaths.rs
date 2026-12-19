@@ -936,8 +936,14 @@ fn v07_wave2_direct_native_fast_helpers_and_bailouts() {
         Value::from_int(-4).bits(),
     ));
     assert_eq!(sl2.as_str_id(), Some(vm.heap.ascii_char_sids[b'h' as usize]));
+    // v0.8 `Utf16StrCache`: non-ASCII whole-string slice succeeds natively; mid-surrogate cut bails cleanly.
     assert_eq!(
         jit_str_slice2_fast(vm_ptr, u.bits(), Value::from_int(0).bits(), Value::EMPTY.bits()),
+        u.bits()
+    );
+    let emoji = Value::from_str_id(vm.heap.alloc_str("😀a"));
+    assert_eq!(
+        jit_str_slice2_fast(vm_ptr, emoji.bits(), Value::from_int(0).bits(), Value::from_int(1).bits()),
         Value::EMPTY.bits()
     );
     assert_eq!(
@@ -968,8 +974,27 @@ fn v07_wave2_direct_native_fast_helpers_and_bailouts() {
         jit_str_char_code_at_method_fast(vm_ptr, s.bits(), Value::from_int(99).bits()),
         Value::NAN.bits()
     );
+    // v0.8 `Utf16StrCache`: non-ASCII `charCodeAt` succeeds natively; non-int index still bails.
     assert_eq!(
-        jit_str_char_code_at_method_fast(vm_ptr, u.bits(), Value::from_int(0).bits()),
+        Value::from_bits(jit_str_char_code_at_method_fast(
+            vm_ptr,
+            u.bits(),
+            Value::from_int(0).bits()
+        ))
+        .as_int(),
+        Some(b'c' as i32)
+    );
+    assert_eq!(
+        Value::from_bits(jit_str_char_code_at_method_fast(
+            vm_ptr,
+            u.bits(),
+            Value::from_int(3).bits()
+        ))
+        .as_int(),
+        Some(0xE9)
+    );
+    assert_eq!(
+        jit_str_char_code_at_method_fast(vm_ptr, u.bits(), plain.bits()),
         Value::EMPTY.bits()
     );
 
@@ -1014,8 +1039,19 @@ fn v07_wave2_direct_native_fast_helpers_and_bailouts() {
         .as_int(),
         Some(-1)
     );
+    // v0.8 `Utf16StrCache`: non-ASCII `indexOf` succeeds natively with exact UTF-16 index (`5`); non-str needle bails.
     assert_eq!(
-        jit_str_index_of_from_fast(vm_ptr, u.bits(), needle_world.bits(), Value::from_int(0).bits()),
+        Value::from_bits(jit_str_index_of_from_fast(
+            vm_ptr,
+            u.bits(),
+            needle_world.bits(),
+            Value::from_int(0).bits()
+        ))
+        .as_int(),
+        Some(5)
+    );
+    assert_eq!(
+        jit_str_index_of_from_fast(vm_ptr, u.bits(), plain.bits(), Value::from_int(0).bits()),
         Value::EMPTY.bits()
     );
 
@@ -1036,9 +1072,10 @@ fn v07_wave2_direct_native_fast_helpers_and_bailouts() {
         jit_str_starts_with_pos_fast(vm_ptr, s.bits(), re.bits(), Value::from_int(0).bits()),
         Value::EMPTY.bits()
     );
+    // v0.8 `Utf16StrCache`: non-ASCII `startsWith` succeeds natively at UTF-16 offset `5`.
     assert_eq!(
         jit_str_starts_with_pos_fast(vm_ptr, u.bits(), needle_world.bits(), Value::from_int(5).bits()),
-        Value::EMPTY.bits()
+        Value::TRUE.bits()
     );
 
     // 6. `jit_regexp_exec_fast`

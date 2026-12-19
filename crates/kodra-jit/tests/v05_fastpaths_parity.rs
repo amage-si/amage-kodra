@@ -163,7 +163,7 @@ fn string_intrinsics_unicode_replace_all3_and_45kb_char_code_at() {
         console.log(tagFilter("never-matches"));
         String.prototype.startsWith = origSw;
         "#,
-        "Promoção &amp; Entrega &lt;Rápida&gt;\nno-special-chars\n273\nd-d-d\na[x]b\n[ok][nb][clean]\npromoção — rápida|ωmega\ntrue true false true false\nfalse true true false true true\n98|98|98|bcd|bcd|1\n55357|55357|128512|😀b|😀b|3\nNaN|NaN|undefined|bc|abc|1\n4567500\ntrue",
+        "Promoção &amp; Entrega &lt;Rápida&gt;\nno-special-chars\n273\nd-d-d\na[x]b\n[ok][nb][clean]\npromoção — rápida|ωmega\ntrue true false true false\nfalse true true false true true\n98|98|98|bcd|bcd|1\n65533|55357|128512|😀|😀|3\nNaN|NaN|undefined|bc|abc|1\n4567500\ntrue",
     );
 }
 

@@ -5292,6 +5292,13 @@ impl<'a> Compiler<'a> {
         self.cur_mut().emit(Instr::new(Op::CreateClass, dst, ctor_reg, super_reg));
         if let Some(ir) = inner_cls_reg {
             self.cur_mut().emit(Instr::new(Op::Move, ir, dst, 0));
+            // `ir` is now initialized before any class method, static field initializer,
+            // or static block closure is created or reachable — clear `is_tdz_checked` so
+            // methods referencing the class name (e.g. `Lexer.lex`, `new Marked()`) stay
+            // eligible for Baseline & Tier-2 JIT instead of inheriting `skip_jit = true`.
+            if let Some(loc) = self.cur_mut().locals.iter_mut().rev().find(|l| l.reg == ir) {
+                loc.is_tdz_checked = false;
+            }
         }
 
         let proto_reg = self.cur_mut().alloc_reg();
@@ -5596,8 +5603,10 @@ fn expr_is_tdz_safe_default(expr: &Expr, uninit: &[Atom]) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Null
         | ExprKind::BigInt(_)
-        | ExprKind::RegExp { .. } => true,
+        | ExprKind::RegExp { .. }
+        | ExprKind::This => true,
         ExprKind::Ident(a) => !uninit.contains(a),
+        ExprKind::Paren(inner) => expr_is_tdz_safe_default(inner, uninit),
         ExprKind::Unary { arg, .. } => expr_is_tdz_safe_default(arg, uninit),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Logical { lhs, rhs, .. } => {
             expr_is_tdz_safe_default(lhs, uninit) && expr_is_tdz_safe_default(rhs, uninit)
@@ -5606,6 +5615,29 @@ fn expr_is_tdz_safe_default(expr: &Expr, uninit: &[Atom]) -> bool {
             expr_is_tdz_safe_default(test, uninit)
                 && expr_is_tdz_safe_default(consequent, uninit)
                 && expr_is_tdz_safe_default(alternate, uninit)
+        }
+        ExprKind::Array(elems) => elems.iter().all(|e| match e {
+            ArrayElem::Hole => true,
+            ArrayElem::Expr(x) | ArrayElem::Spread(x, _) => expr_is_tdz_safe_default(x, uninit),
+        }),
+        ExprKind::Object(props) => props.iter().all(|p| match p {
+            ObjProp::KeyValue { key, value, .. } => {
+                let key_ok = match key {
+                    PropKey::Ident(_) | PropKey::Str(_) | PropKey::Int(_) | PropKey::Float(_) => true,
+                    PropKey::Computed(k) => expr_is_tdz_safe_default(k, uninit),
+                    PropKey::Private(_) => false,
+                };
+                key_ok && expr_is_tdz_safe_default(value, uninit)
+            }
+            ObjProp::Spread(e, _) => expr_is_tdz_safe_default(e, uninit),
+            _ => false,
+        }),
+        ExprKind::Member { object, .. } => expr_is_tdz_safe_default(object, uninit),
+        ExprKind::Index { object, index, .. } => {
+            expr_is_tdz_safe_default(object, uninit) && expr_is_tdz_safe_default(index, uninit)
+        }
+        ExprKind::Template { exprs, .. } => {
+            exprs.iter().all(|e| expr_is_tdz_safe_default(e, uninit))
         }
         _ => false,
     }
