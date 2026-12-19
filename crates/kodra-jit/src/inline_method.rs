@@ -2579,11 +2579,13 @@ pub struct BoxedInlineEmitCtx<'a> {
     pub f_get_global: FuncRef,
     pub f_get_prop: FuncRef,
     pub f_set_prop: FuncRef,
-    pub f_load_str_const: FuncRef,
+    pub f_load_str_const_fill: FuncRef,
     pub f_call: FuncRef,
     pub f_refill_obj_slab: FuncRef,
     pub f_resolve_obj_lit_shape: FuncRef,
     pub site_shape_cells: &'a mut Vec<Box<u32>>,
+    pub str_const_cells: &'a mut Vec<Box<crate::pic::JitStrConstCell>>,
+    pub str_const_cell_map: &'a mut FxHashMap<(usize, u32), usize>,
 }
 
 #[inline]
@@ -2761,10 +2763,23 @@ pub fn emit_boxed_inline_plan(
                         b.def_var(vars[ins.dst as usize], c);
                     }
                     Constant::Str(_) => {
-                        let ch_c = b.ins().iconst(types::I32, plan.callee_chunk_idx as i64);
-                        let ci_c = b.ins().iconst(types::I32, ci as i64);
-                        let call = b.ins().call(ctx.f_load_str_const, &[vm_ptr, ch_c, ci_c]);
-                        let sv = b.inst_results(call)[0];
+                        let cell_ptr = crate::pic::get_or_alloc_str_const_cell(
+                            ctx.str_const_cells,
+                            ctx.str_const_cell_map,
+                            plan.callee_chunk_idx,
+                            ci,
+                        );
+                        let sv = crate::pic::emit_load_str_const_inline(
+                            b,
+                            ptr_ty,
+                            mem_trusted,
+                            vm_ptr,
+                            crate::VM_IC_VALID_EPOCH_OFFSET,
+                            ctx.f_load_str_const_fill,
+                            plan.callee_chunk_idx,
+                            ci,
+                            cell_ptr,
+                        );
                         b.def_var(vars[ins.dst as usize], sv);
                     }
                     _ => unreachable!(),
