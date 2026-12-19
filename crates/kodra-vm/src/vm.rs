@@ -127,12 +127,150 @@ pub const JIT_ENTRY_FLAG_ASYNC_OR_GEN: u8 = 1 << 3;
 /// to `globalThis` (unlocks `$ZodObjectJIT`'s `new Function(...)` validators!).
 pub const JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL: u8 = 1 << 4;
 
-/// Number of slots in the VM-wide direct-mapped megamorphic `GetProp` cache (`2048 × 16 B = 32 KiB`).
-pub const PROP_STUB_CACHE_LEN: usize = 2048;
+/// Number of slots in the VM-wide direct-mapped megamorphic `GetProp` cache (`4096 × 16 B = 64 KiB`).
+pub const PROP_STUB_CACHE_LEN: usize = 4096;
 pub const PROP_STUB_CACHE_MASK: usize = PROP_STUB_CACHE_LEN - 1;
 pub const PROP_STUB_HASH_MULT: u32 = 0x9E37_79B9;
 /// Sentinel `PropStubEntry::proto_oid` marking a verified negative-lookup ("property absent -> `undefined`").
 pub const PROP_STUB_MISSING: u32 = u32::MAX - 1;
+
+#[inline]
+fn alloc_prop_stub_cache() -> Box<[PropStubEntry; PROP_STUB_CACHE_LEN]> {
+    vec![PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("PROP_STUB_CACHE_LEN matches")
+}
+
+/// Indices into `Vm::internal_store_atoms` for O(1) zero-hash internal store lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum InternalStoreSlot {
+    Pmeta = 0,
+    Prim = 1,
+    Iter = 2,
+    RawJson = 3,
+    SymReg = 4,
+    SymRev = 5,
+    KeyOrder = 6,
+    PromHandled = 7,
+    DummyPromise = 8,
+    PromThenFn = 9,
+    PromAllFulFn = 10,
+    PromAllRejFn = 11,
+}
+
+pub(crate) const INTERNAL_STORE_COUNT: usize = 12;
+
+const INTERNAL_STORE_NAMES: [&str; INTERNAL_STORE_COUNT] = [
+    "\x01store:pmeta",
+    "\x01store:prim",
+    "\x01store:iter",
+    "\x01store:raw_json",
+    "\x01store:sym_reg",
+    "\x01store:sym_rev",
+    "\x01store:key_order",
+    "\x01store:prom_handled",
+    "\x01store:dummy_promise",
+    "\x01store:prom_then_fn",
+    "\x01store:prom_all_ful_fn",
+    "\x01store:prom_all_rej_fn",
+];
+
+const WELL_KNOWN_SYM_KEY_STRS: [&str; 15] = [
+    "\x01sym:0",
+    "\x01sym:1",
+    "\x01sym:2",
+    "\x01sym:3",
+    "\x01sym:4",
+    "\x01sym:5",
+    "\x01sym:6",
+    "\x01sym:7",
+    "\x01sym:8",
+    "\x01sym:9",
+    "\x01sym:10",
+    "\x01sym:11",
+    "\x01sym:12",
+    "\x01sym:13",
+    "\x01sym:14",
+];
+
+/// Pre-interned hot static atoms cached directly on `Vm` to eliminate repeated
+/// `HashMap<Box<str>, Atom>` lookups across builtins and VM runtime paths.
+#[derive(Clone, Copy)]
+pub(crate) struct CachedCommonAtoms {
+    pub writable: Atom,
+    pub enumerable: Atom,
+    pub configurable: Atom,
+    pub ret: Atom,
+    pub throw: Atom,
+    pub index: Atom,
+    pub input: Atom,
+    pub groups: Atom,
+    pub indices: Atom,
+    pub cause: Atom,
+    pub stack_trace_limit: Atom,
+    pub prepare_stack_trace: Atom,
+    pub agg_err_proto: Atom,
+    pub sym_name_iterator: Atom,
+    pub sym_name_async_iterator: Atom,
+    pub sym_name_has_instance: Atom,
+    pub sym_name_to_primitive: Atom,
+    pub sym_name_to_string_tag: Atom,
+    pub arr_iter_proto_key: Atom,
+    pub map_iter_proto_key: Atom,
+    pub set_iter_proto_key: Atom,
+    pub str_iter_proto_key: Atom,
+    pub regexp_str_iter_proto_key: Atom,
+    pub well_known_sym_keys: [Atom; 15],
+    pub legacy_sym_checked_len: usize,
+    pub legacy_sym_atoms: [Atom; 15],
+    pub small_ints: [Atom; 64],
+}
+
+impl CachedCommonAtoms {
+    fn intern_all(interner: &mut Interner) -> Self {
+        let mut well_known_sym_keys = [atoms::EMPTY; 15];
+        for (i, &s) in WELL_KNOWN_SYM_KEY_STRS.iter().enumerate() {
+            well_known_sym_keys[i] = interner.intern(s);
+        }
+        let mut small_ints = [atoms::EMPTY; 64];
+        let mut buf = [0u8; 16];
+        for (i, slot) in small_ints.iter_mut().enumerate() {
+            *slot = interner.intern(format_u32_stack(i as u32, &mut buf));
+        }
+        Self {
+            writable: interner.intern("writable"),
+            enumerable: interner.intern("enumerable"),
+            configurable: interner.intern("configurable"),
+            ret: interner.intern("return"),
+            throw: interner.intern("throw"),
+            index: interner.intern("index"),
+            input: interner.intern("input"),
+            groups: interner.intern("groups"),
+            indices: interner.intern("indices"),
+            cause: interner.intern("cause"),
+            stack_trace_limit: interner.intern("stackTraceLimit"),
+            prepare_stack_trace: interner.intern("prepareStackTrace"),
+            agg_err_proto: interner.intern("\x01agg_err_proto"),
+            sym_name_iterator: interner.intern("iterator"),
+            sym_name_async_iterator: interner.intern("asyncIterator"),
+            sym_name_has_instance: interner.intern("hasInstance"),
+            sym_name_to_primitive: interner.intern("toPrimitive"),
+            sym_name_to_string_tag: interner.intern("toStringTag"),
+            arr_iter_proto_key: interner.intern("\x01arr_iter_proto"),
+            map_iter_proto_key: interner.intern("\x01map_iter_proto"),
+            set_iter_proto_key: interner.intern("\x01set_iter_proto"),
+            str_iter_proto_key: interner.intern("\x01str_iter_proto"),
+            regexp_str_iter_proto_key: interner.intern("\x01regexp_str_iter_proto"),
+            well_known_sym_keys,
+            legacy_sym_checked_len: 0,
+            legacy_sym_atoms: [Atom(u32::MAX); 15],
+            small_ints,
+        }
+    }
+}
 
 /// Direct-mapped 16-byte entry in `Vm::prop_stub_cache` consulted inline by Tier-1 and Tier-2 JITs.
 #[repr(C)]
@@ -586,7 +724,7 @@ pub struct Vm {
     /// Monotonic epoch bumped on BOTH `proto_epoch` mutations AND mark-sweep GC cycles so unrooted
     /// JIT IC cells (`InstanceofIcCell`, `ConstructIcCell`) can validate cached `oid`s in 1 load.
     pub ic_valid_epoch: u64,
-    /// Raw pointer to `prop_stub_cache` (`2048 × 16 B = 32 KiB`, direct-mapped megamorphic `GetProp` cache).
+    /// Raw pointer to `prop_stub_cache` (`4096 × 16 B = 64 KiB`, direct-mapped megamorphic `GetProp` cache).
     pub prop_stub_cache_ptr: *mut PropStubEntry,
     /// `proto_epoch` snapshot at which prototype entries in `prop_stub_cache` were recorded.
     pub prop_stub_epoch: u64,
@@ -641,6 +779,12 @@ pub struct Vm {
     // v0.8 Sync Generator Baseline JIT cache (strictly at VERY END of Vm)
     pub(crate) jit_gen_entries: Vec<Option<(GenJitFn, u16)>>,
     pub(crate) jit_gen_attempted: Vec<bool>,
+    // v0.8.2 Fixed Mmap ObjectsArena & Pre-Cached Hot Atoms (strictly at VERY END of Vm)
+    /// `true` iff `heap.objects` is backed by a fixed virtual `mmap` reservation whose base pointer
+    /// (`objects_ptr`) stays invariant while `len <= capacity`. Flips to `false` on `Vec` fallback.
+    pub objects_ptr_fixed: bool,
+    pub(crate) internal_store_atoms: [Atom; INTERNAL_STORE_COUNT],
+    pub(crate) cached_atoms: CachedCommonAtoms,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -842,6 +986,14 @@ impl Vm {
     pub fn new() -> Self {
         let sandbox = crate::sandbox::SandboxState::new();
         let interrupt_word_ptr = sandbox.interrupt.as_ptr();
+        let heap = Heap::new();
+        let objects_ptr_fixed = heap.objects.is_fixed_mmap();
+        let mut interner = Interner::new();
+        let mut internal_store_atoms = [atoms::EMPTY; INTERNAL_STORE_COUNT];
+        for (i, &name) in INTERNAL_STORE_NAMES.iter().enumerate() {
+            internal_store_atoms[i] = interner.intern(name);
+        }
+        let cached_atoms = CachedCommonAtoms::intern_all(&mut interner);
         let mut vm = Self {
             objects_ptr: std::ptr::null(),
             objects_len: 0,
@@ -858,8 +1010,8 @@ impl Vm {
             upvalues_ptr: std::ptr::null_mut(),
             closure_headers_ptr: std::ptr::null(),
             regs_ptr: std::ptr::null_mut(),
-            heap: Heap::new(),
-            interner: Interner::new(),
+            heap,
+            interner,
             program: CompiledProgram { chunks: Vec::new() },
             global_slots: vec![Value::EMPTY; 256],
             global_obj: INVALID_OBJ,
@@ -984,7 +1136,7 @@ impl Vm {
             ic_valid_epoch: 1,
             prop_stub_cache_ptr: std::ptr::null_mut(),
             prop_stub_epoch: 1,
-            prop_stub_cache: Box::new([PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]),
+            prop_stub_cache: alloc_prop_stub_cache(),
             orig_array_is_array_oid: INVALID_OBJ,
             orig_regexp_test_oid: INVALID_OBJ,
             orig_fn_has_instance_oid: INVALID_OBJ,
@@ -1017,6 +1169,9 @@ impl Vm {
             utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
             jit_gen_entries: Vec::new(),
             jit_gen_attempted: Vec::new(),
+            objects_ptr_fixed,
+            internal_store_atoms,
+            cached_atoms,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1124,10 +1279,9 @@ impl Vm {
             }
         }
         if vm.heap.array_proto != INVALID_OBJ {
-            let push_atom = vm.interner.intern("push");
             if let Some(oid) = vm
                 .heap
-                .get_own_prop(vm.heap.array_proto, push_atom)
+                .get_own_prop(vm.heap.array_proto, atoms::PUSH)
                 .and_then(Value::as_obj_id)
             {
                 vm.orig_array_push_oid = oid;
@@ -1727,6 +1881,7 @@ impl Vm {
     pub fn sync_jit_ptrs(&mut self) {
         self.objects_ptr = self.heap.objects.as_ptr();
         self.objects_len = self.heap.objects.len();
+        self.objects_ptr_fixed = self.heap.objects.is_fixed_mmap();
         self.array_headers_ptr = self.heap.array_headers.as_ptr();
         self.global_slots_ptr = self.global_slots.as_ptr();
         self.global_slots_len = self.global_slots.len();
@@ -2021,6 +2176,30 @@ impl Vm {
         self.str_id_to_atom_slow(sid)
     }
 
+    /// O(1) GC-safe read-only lookup of an arena string ID's `Atom` (checks `str_atom_cache` first).
+    #[inline(always)]
+    pub(crate) fn lookup_str_atom_cached(&self, sid: u32) -> Option<Atom> {
+        let idx = sid as usize;
+        if idx < self.str_atom_cache.len() {
+            let cached = self.str_atom_cache[idx];
+            if cached.0 != u32::MAX {
+                return Some(cached);
+            }
+        }
+        self.interner.lookup(self.heap.str_ref(sid))
+    }
+
+    /// O(1) conversion of a `u32` index to an `Atom` (uses pre-interned `small_ints` for `0..64`).
+    #[inline(always)]
+    pub(crate) fn u32_key_atom(&mut self, n: u32) -> Atom {
+        if (n as usize) < self.cached_atoms.small_ints.len() {
+            return self.cached_atoms.small_ints[n as usize];
+        }
+        let mut buf = [0u8; 16];
+        let s = format_u32_stack(n, &mut buf);
+        self.interner.intern(s)
+    }
+
     #[cold]
     fn str_id_to_atom_slow(&mut self, sid: u32) -> Atom {
         let s = self.heap.str_ref(sid);
@@ -2135,7 +2314,7 @@ impl Vm {
         {
             return false;
         }
-        if let Some(ret_atom) = self.interner.lookup("return") {
+        if let Some(ret_atom) = Some(self.cached_atoms.ret) {
             for proto in [aip, ip, op] {
                 if self.heap.get_own_prop(proto, ret_atom).is_some()
                     || self.heap.accessors.contains_key(&(proto, ret_atom))
@@ -2203,7 +2382,7 @@ impl Vm {
     }
 
     /// Record a verified negative lookup ("property absent -> `Value::UNDEFINED`") into the
-    /// VM-wide 2048-entry `PropStubCache` (`proto_oid = PROP_STUB_MISSING`).
+    /// VM-wide `PropStubCache` (`proto_oid = PROP_STUB_MISSING`).
     #[inline]
     pub fn record_prop_stub_missing(&mut self, obj_kind: ObjKind, shape_id: u32, atom: Atom) {
         if (obj_kind as u8) >= (ObjKind::Proxy as u8) || obj_kind == ObjKind::TypedArray {
@@ -2303,7 +2482,7 @@ impl Vm {
         false
     }
 
-    /// Record a clean data property lookup into the VM-wide 2048-entry `PropStubCache`.
+    /// Record a clean data property lookup into the VM-wide `PropStubCache`.
     #[inline]
     pub fn record_prop_stub(
         &mut self,
@@ -3287,6 +3466,9 @@ impl Vm {
     /// Shared convention with `builtins.rs` (DO NOT CHANGE THIS FORMAT).
     #[inline]
     pub fn symbol_key_atom(&mut self, sym_id: u32) -> Atom {
+        if (sym_id as usize) < self.cached_atoms.well_known_sym_keys.len() {
+            return self.cached_atoms.well_known_sym_keys[sym_id as usize];
+        }
         let mut buf = [0u8; 24];
         let s = format_sym_key_stack(sym_id, &mut buf);
         self.interner.intern(s)
@@ -3295,9 +3477,15 @@ impl Vm {
     /// Lookup a well-known Symbol ID on the global `Symbol` constructor (e.g. `"iterator"`).
     #[inline]
     pub fn well_known_symbol_id(&self, name: &str) -> Option<u32> {
-        let sym_ctor_atom = self.interner.lookup("Symbol")?;
-        let sym_ctor_oid = self.get_global(sym_ctor_atom)?.as_obj_id()?;
-        let prop_atom = self.interner.lookup(name)?;
+        let sym_ctor_oid = self.get_global(atoms::SYMBOL)?.as_obj_id()?;
+        let prop_atom = match name {
+            "iterator" => self.cached_atoms.sym_name_iterator,
+            "asyncIterator" => self.cached_atoms.sym_name_async_iterator,
+            "hasInstance" => self.cached_atoms.sym_name_has_instance,
+            "toPrimitive" => self.cached_atoms.sym_name_to_primitive,
+            "toStringTag" => self.cached_atoms.sym_name_to_string_tag,
+            _ => self.interner.lookup(name)?,
+        };
         self.heap.get_own_prop(sym_ctor_oid, prop_atom)?.as_sym_id()
     }
 
@@ -4083,6 +4271,21 @@ impl Vm {
                 } else {
                     let s = builtins::fn_name_of_obj(self, oid);
                     return Ok(Value::from_str_id(self.heap.alloc_string(s)));
+                }
+            }
+            // Megamorphic IC: consult VM-wide `PropStubCache` in O(1) before walking prototype chain!
+            if self.program.chunks[chunk_idx].prop_ics[ic_idx].state == 255 {
+                let entry = self.prop_stub_cache[prop_stub_index(obj_shape, atom.0)];
+                if entry.shape_id == obj_shape && entry.atom_id == atom.0 {
+                    if entry.proto_oid == INVALID_OBJ {
+                        return Ok(self.heap.get_slot(oid, entry.enc as u16));
+                    }
+                    if self.prop_stub_epoch == self.proto_epoch {
+                        if entry.proto_oid == PROP_STUB_MISSING {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        return Ok(self.heap.get_slot(entry.proto_oid, entry.enc as u16));
+                    }
                 }
             }
             // Single-pass prototype chain walk: skips `accessors` completely when bloom misses,
@@ -4954,8 +5157,7 @@ impl Vm {
                         }
                         return Ok(());
                     }
-                    let mut buf = [0u8; 16];
-                    let atom = self.interner.intern(format_u32_stack(idx, &mut buf));
+                    let atom = self.u32_key_atom(idx);
                     if let Some(acc) = self.find_accessor(oid, atom) {
                         if let Some(setter) = acc.setter {
                             self.call_value(setter, Value::from_obj_id(oid), &[val])?;
@@ -5077,8 +5279,12 @@ impl Vm {
                 }
             }
             if kind == ObjKind::ModuleNamespace && !key_val.is_sym() {
-                let ks = self.val_to_rust_string(key_val);
-                let atom = self.interner.intern(&ks);
+                let atom = if let Some(sid) = key_val.as_str_id() {
+                    self.str_id_to_atom(sid)
+                } else {
+                    let ks = self.val_to_rust_string(key_val);
+                    self.interner.intern(&ks)
+                };
                 return crate::modules::module_ns_get(self, oid, atom);
             }
         }
@@ -5100,6 +5306,7 @@ impl Vm {
         }
         if let Some(oid) = obj_val.as_obj_id() {
             let obj = self.heap.objects[oid as usize];
+            let mut cached_str_atom: Option<Atom> = None;
             // Fast path for Plain object indexed by string key (`obj[str_key]` — zero String alloc, zero intern!)
             if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
                 if let Some(sid) = key_val.as_str_id() {
@@ -5120,6 +5327,7 @@ impl Vm {
                         self.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
                         return Ok(self.heap.get_slot(oid, slot));
                     }
+                    cached_str_atom = Some(atom);
                 }
             }
             if obj.kind == ObjKind::Array {
@@ -5131,8 +5339,7 @@ impl Vm {
                         if u < arr.len() && arr[u] != Value::EMPTY {
                             return Ok(arr[u]);
                         }
-                        let mut buf = [0u8; 16];
-                        let atom = self.interner.intern(format_u32_stack(idx as u32, &mut buf));
+                        let atom = self.u32_key_atom(idx as u32);
                         if let Some(acc) = self.find_accessor(oid, atom) {
                             if let Some(getter) = acc.getter {
                                 return self.call_value(getter, obj_val, &[]);
@@ -5152,8 +5359,7 @@ impl Vm {
                         if u < arr.len() && arr[u] != Value::EMPTY {
                             return Ok(arr[u]);
                         }
-                        let mut buf = [0u8; 16];
-                        let atom = self.interner.intern(format_u32_stack(f as u32, &mut buf));
+                        let atom = self.u32_key_atom(f as u32);
                         if let Some(acc) = self.find_accessor(oid, atom) {
                             if let Some(getter) = acc.getter {
                                 return self.call_value(getter, obj_val, &[]);
@@ -5168,17 +5374,32 @@ impl Vm {
                     }
                 }
             }
-            let key_str = self.val_to_rust_string(key_val);
-            if obj.kind == ObjKind::Array {
-                let aid = obj.extra as usize;
-                if let Some(idx) = parse_canonical_array_index(&key_str) {
-                    let arr = &self.heap.arrays[aid];
-                    if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
-                        return Ok(arr[idx as usize]);
+            let atom = if let Some(a) = cached_str_atom {
+                a
+            } else if let Some(sid) = key_val.as_str_id() {
+                if obj.kind == ObjKind::Array {
+                    let aid = obj.extra as usize;
+                    if let Some(idx) = parse_canonical_array_index(self.heap.str_ref(sid)) {
+                        let arr = &self.heap.arrays[aid];
+                        if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
+                            return Ok(arr[idx as usize]);
+                        }
                     }
                 }
-            }
-            let atom = self.interner.intern(&key_str);
+                self.str_id_to_atom(sid)
+            } else {
+                let key_str = self.val_to_rust_string(key_val);
+                if obj.kind == ObjKind::Array {
+                    let aid = obj.extra as usize;
+                    if let Some(idx) = parse_canonical_array_index(&key_str) {
+                        let arr = &self.heap.arrays[aid];
+                        if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
+                            return Ok(arr[idx as usize]);
+                        }
+                    }
+                }
+                self.interner.intern(&key_str)
+            };
             if atom == atoms::LENGTH && obj.kind == ObjKind::Array {
                 return Ok(self.heap.array_len_value(obj.extra as usize));
             }
@@ -5228,8 +5449,25 @@ impl Vm {
                 }
                 return Ok(Value::UNDEFINED);
             }
-            let key_str = self.val_to_rust_string(key_val);
-            if let Some(idx) = parse_canonical_array_index(&key_str) {
+            let (opt_idx, atom) = if let Some(ksid) = key_val.as_str_id() {
+                let idx = parse_canonical_array_index(self.heap.str_ref(ksid));
+                let a = if idx.is_some() {
+                    atoms::EMPTY
+                } else {
+                    self.str_id_to_atom(ksid)
+                };
+                (idx, a)
+            } else {
+                let key_str = self.val_to_rust_string(key_val);
+                let idx = parse_canonical_array_index(&key_str);
+                let a = if idx.is_some() {
+                    atoms::EMPTY
+                } else {
+                    self.interner.intern(&key_str)
+                };
+                (idx, a)
+            };
+            if let Some(idx) = opt_idx {
                 let u = idx as usize;
                 let js = &self.heap.strings[sid as usize];
                 if js.is_ascii_fast() {
@@ -5246,12 +5484,21 @@ impl Vm {
                     let cs = ch.encode_utf8(&mut buf);
                     return Ok(Value::from_str_id(self.heap.alloc_str(cs)));
                 }
+                let fallback_atom = if let Some(ksid) = key_val.as_str_id() {
+                    self.str_id_to_atom(ksid)
+                } else {
+                    self.u32_key_atom(idx)
+                };
+                return self.get_prim_prop(obj_val, fallback_atom);
             }
-            let atom = self.interner.intern(&key_str);
             return self.get_prim_prop(obj_val, atom);
         }
-        let key_str = self.val_to_rust_string(key_val);
-        let atom = self.interner.intern(&key_str);
+        let atom = if let Some(ksid) = key_val.as_str_id() {
+            self.str_id_to_atom(ksid)
+        } else {
+            let key_str = self.val_to_rust_string(key_val);
+            self.interner.intern(&key_str)
+        };
         self.get_prim_prop(obj_val, atom)
     }
 
@@ -5260,6 +5507,8 @@ impl Vm {
         let Some(oid) = obj_val.as_obj_id() else {
             let atom = if let Some(sym_id) = key_val.as_sym_id() {
                 self.symbol_key_atom(sym_id)
+            } else if let Some(ksid) = key_val.as_str_id() {
+                self.str_id_to_atom(ksid)
             } else {
                 let ks = self.val_to_rust_string(key_val);
                 self.interner.intern(&ks)
@@ -5325,6 +5574,7 @@ impl Vm {
             return Ok(());
         }
 
+        let mut cached_str_atom: Option<Atom> = None;
         if obj.kind == ObjKind::Plain
             && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
             && oid != self.global_obj
@@ -5338,6 +5588,7 @@ impl Vm {
                     Some(e.3)
                 } else {
                     let atom = self.str_id_to_atom(sid);
+                    cached_str_atom = Some(atom);
                     let found = self.heap.shapes.get(shape).lookup(atom);
                     if let Some(slot) = found {
                         self.reflect_slot_cache[idx] = (shape, sid, gc_gen, slot);
@@ -5367,17 +5618,31 @@ impl Vm {
             }
         }
 
-        let key_str = self.val_to_rust_string(key_val);
-        if obj.kind == ObjKind::Array {
-            if key_str == "length" {
-                return self.set_array_length(oid, val);
+        let atom = if let Some(a) = cached_str_atom {
+            a
+        } else if let Some(sid) = key_val.as_str_id() {
+            if obj.kind == ObjKind::Array {
+                let ks = self.heap.str_ref(sid);
+                if ks == "length" {
+                    return self.set_array_length(oid, val);
+                }
+                if let Some(idx) = parse_canonical_array_index(ks) {
+                    return self.set_array_index(oid, obj.extra as usize, idx, val, true);
+                }
             }
-            if let Some(idx) = parse_canonical_array_index(&key_str) {
-                return self.set_array_index(oid, obj.extra as usize, idx, val, true);
+            self.str_id_to_atom(sid)
+        } else {
+            let key_str = self.val_to_rust_string(key_val);
+            if obj.kind == ObjKind::Array {
+                if key_str == "length" {
+                    return self.set_array_length(oid, val);
+                }
+                if let Some(idx) = parse_canonical_array_index(&key_str) {
+                    return self.set_array_index(oid, obj.extra as usize, idx, val, true);
+                }
             }
-        }
-
-        let atom = self.interner.intern(&key_str);
+            self.interner.intern(&key_str)
+        };
         if (atom == atoms::LENGTH || atom == atoms::NAME)
             && matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
             && self.heap.get_own_prop(oid, atom).is_none()
@@ -5385,6 +5650,7 @@ impl Vm {
             && !builtins::is_virtual_prop_deleted(self, oid, atom)
         {
             if is_strict {
+                let key_str = self.interner.resolve(atom).to_owned();
                 return Err(self.throw_type_error(format!(
                     "Cannot assign to read only property '{key_str}'"
                 )));
@@ -5398,6 +5664,7 @@ impl Vm {
             }
             if acc.getter.is_some() {
                 if is_strict {
+                    let key_str = self.interner.resolve(atom).to_owned();
                     return Err(self.throw_type_error(format!(
                         "Cannot set property '{key_str}' which has only a getter"
                     )));
@@ -5407,6 +5674,7 @@ impl Vm {
         }
         if (flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(oid, atom) {
             if is_strict {
+                let key_str = self.interner.resolve(atom).to_owned();
                 return Err(self.throw_type_error(format!(
                     "Cannot assign to read only property '{key_str}'"
                 )));
@@ -5416,6 +5684,7 @@ impl Vm {
         let has_own = self.heap.get_own_prop(oid, atom).is_some();
         if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
             if is_strict {
+                let key_str = self.interner.resolve(atom).to_owned();
                 return Err(self.throw_type_error(format!(
                     "Cannot assign to read only property '{key_str}'"
                 )));
@@ -5424,6 +5693,7 @@ impl Vm {
         }
         if (flags & FLAG_NON_EXTENSIBLE) != 0 && !has_own {
             if is_strict {
+                let key_str = self.interner.resolve(atom).to_owned();
                 return Err(self.throw_type_error(format!(
                     "Cannot add property '{key_str}', object is not extensible"
                 )));
@@ -5497,16 +5767,29 @@ impl Vm {
                 }
             }
         }
-        let key_str = self.val_to_rust_string(key_prim);
-        if obj.kind == ObjKind::Array {
-            if key_str == "length" {
-                return self.set_array_length(oid, val);
+        let atom = if let Some(sid) = key_prim.as_str_id() {
+            if obj.kind == ObjKind::Array {
+                let ks = self.heap.str_ref(sid);
+                if ks == "length" {
+                    return self.set_array_length(oid, val);
+                }
+                if let Some(idx) = parse_canonical_array_index(ks) {
+                    return self.set_array_index(oid, obj.extra as usize, idx, val, false);
+                }
             }
-            if let Some(idx) = parse_canonical_array_index(&key_str) {
-                return self.set_array_index(oid, obj.extra as usize, idx, val, false);
+            self.str_id_to_atom(sid)
+        } else {
+            let key_str = self.val_to_rust_string(key_prim);
+            if obj.kind == ObjKind::Array {
+                if key_str == "length" {
+                    return self.set_array_length(oid, val);
+                }
+                if let Some(idx) = parse_canonical_array_index(&key_str) {
+                    return self.set_array_index(oid, obj.extra as usize, idx, val, false);
+                }
             }
-        }
-        let atom = self.interner.intern(&key_str);
+            self.interner.intern(&key_str)
+        };
         if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
             self.heap.maybe_clear_obj_accessor(oid);
         }
@@ -6328,7 +6611,11 @@ impl Vm {
     #[inline(never)]
     fn try_compile_jit_cold(&mut self, chunk_idx: usize) -> Option<JitFn> {
         self.jit_attempted[chunk_idx] = true;
-        if self.program.chunks[chunk_idx].skip_jit {
+        let ch = &self.program.chunks[chunk_idx];
+        // Sync generators (`function*`) are compiled by `compile_chunk_generator` inside
+        // `try_step_gen_jit`; never attempt standard `JitFn` compilation or inflate
+        // `jit_stats.rejected_chunks` when a generator factory is invoked.
+        if ch.skip_jit || (ch.is_generator && !ch.is_async) {
             return None;
         }
         let mut backend = self.jit.take()?;
@@ -7161,10 +7448,8 @@ impl Vm {
     fn alloc_arguments_object(&mut self, args: &[Value]) -> u32 {
         let oid = self.heap.alloc_plain_obj();
         self.heap.objects[oid as usize].flags |= FLAG_ARGUMENTS;
-        let mut buf = [0u8; 16];
         for (i, &arg) in args.iter().enumerate() {
-            let s = format_u32_stack(i as u32, &mut buf);
-            let atom = self.interner.intern(s);
+            let atom = self.u32_key_atom(i as u32);
             self.heap.set_own_prop(oid, atom, arg);
         }
         self.heap
@@ -9383,7 +9668,7 @@ impl Vm {
             let src_extra = self.heap.objects[soid as usize].extra;
             if src_kind == ObjKind::Proxy {
                 let own = crate::proxy_reflect::proxy_own_keys(self, soid)?;
-                let enum_atom = self.interner.intern("enumerable");
+                let enum_atom = self.cached_atoms.enumerable;
                 for kv in own {
                     let desc = crate::proxy_reflect::proxy_get_own_prop_desc(self, soid, kv)?;
                     let Some(desc_oid) = desc.as_obj_id() else { continue };
@@ -9399,12 +9684,11 @@ impl Vm {
             }
             if src_kind == ObjKind::Array {
                 let elems = self.heap.arrays[src_extra as usize].clone();
-                let mut buf = [0u8; 16];
                 for (i, v) in elems.into_iter().enumerate() {
                     if v == Value::EMPTY {
                         continue;
                     }
-                    let atom = self.interner.intern(format_u32_stack(i as u32, &mut buf));
+                    let atom = self.u32_key_atom(i as u32);
                     self.heap.set_own_prop(doid, atom, v);
                 }
             }
@@ -9448,10 +9732,9 @@ impl Vm {
             }
         } else if let (Some(doid), Some(sid)) = (dst_val.as_obj_id(), src_val.as_str_id()) {
             let chars: Vec<char> = self.heap.str_ref(sid).chars().collect();
-            let mut ibuf = [0u8; 16];
             let mut cbuf = [0u8; 4];
             for (i, ch) in chars.into_iter().enumerate() {
-                let atom = self.interner.intern(format_u32_stack(i as u32, &mut ibuf));
+                let atom = self.u32_key_atom(i as u32);
                 let cs = ch.encode_utf8(&mut cbuf);
                 let v = Value::from_str_id(self.heap.alloc_str(cs));
                 self.heap.set_own_prop(doid, atom, v);
@@ -9538,8 +9821,12 @@ impl Vm {
                 let atom = self.symbol_key_atom(sym_id);
                 return Ok(!crate::modules::module_ns_has(self, oid, atom));
             }
-            let ks = self.val_to_rust_string(key);
-            let atom = self.interner.intern(&ks);
+            let atom = if let Some(sid) = key.as_str_id() {
+                self.str_id_to_atom(sid)
+            } else {
+                let ks = self.val_to_rust_string(key);
+                self.interner.intern(&ks)
+            };
             return Ok(!crate::modules::module_ns_has(self, oid, atom));
         }
         let sealed = (o_flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
@@ -9562,10 +9849,17 @@ impl Vm {
                 Ok(ok)
             }
         } else {
-            let k = self.val_to_rust_string(key);
+            let key_sid = key.as_str_id();
+            let k_owned;
+            let k: &str = if let Some(sid) = key_sid {
+                self.heap.str_ref(sid)
+            } else {
+                k_owned = self.val_to_rust_string(key);
+                &k_owned
+            };
             if o_kind == ObjKind::TypedArray {
                 // ECMA-262 §10.4.5.4 TypedArray.[[Delete]](P): valid integer index returns false; invalid numeric index returns true.
-                if crate::typed_array::has_typed_array_elem(self, oid, &k) {
+                if crate::typed_array::has_typed_array_elem(self, oid, k) {
                     return Ok(false);
                 }
                 if k == "-0"
@@ -9589,20 +9883,25 @@ impl Vm {
             {
                 Ok(false)
             } else if o_kind == ObjKind::Array
-                && parse_canonical_array_index(&k)
+                && parse_canonical_array_index(k)
                     .is_some_and(|idx| (idx as usize) < self.heap.arrays[o_extra as usize].len())
             {
+                let idx = parse_canonical_array_index(k).unwrap() as usize;
+                let looked_atom = if let Some(sid) = key_sid {
+                    self.lookup_str_atom_cached(sid)
+                } else {
+                    self.interner.lookup(k)
+                };
                 let non_cfg = has_meta
-                    && self.interner.lookup(&k).is_some_and(|a| {
+                    && looked_atom.is_some_and(|a| {
                         matches!(builtins::get_prop_attrs(self, oid, a), Some((_, _, false)))
                     });
-                let idx = parse_canonical_array_index(&k).unwrap() as usize;
                 let has_el = self.heap.arrays[o_extra as usize][idx] != Value::EMPTY;
                 if (sealed && has_el) || non_cfg {
                     Ok(false)
                 } else {
                     self.heap.arrays[o_extra as usize][idx] = Value::EMPTY;
-                    if let Some(a) = self.interner.lookup(&k) {
+                    if let Some(a) = looked_atom {
                         if self.heap.remove_accessor(oid, a).is_some() {
                             self.heap.maybe_clear_obj_accessor(oid);
                         }
@@ -9610,7 +9909,11 @@ impl Vm {
                     Ok(true)
                 }
             } else {
-                let atom = self.interner.intern(&k);
+                let atom = if let Some(sid) = key_sid {
+                    self.str_id_to_atom(sid)
+                } else {
+                    self.interner.intern(k)
+                };
                 if sealed {
                     let has_virtual = (atom == atoms::LENGTH || atom == atoms::NAME)
                         && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn)
@@ -9850,7 +10153,7 @@ impl Vm {
             };
             if o_kind == ObjKind::Proxy {
                 let own = crate::proxy_reflect::proxy_own_keys(self, oid)?;
-                let enum_atom = self.interner.intern("enumerable");
+                let enum_atom = self.cached_atoms.enumerable;
                 for k in own {
                     if !k.is_sym() {
                         let desc = crate::proxy_reflect::proxy_get_own_prop_desc(self, oid, k)?;
@@ -10636,7 +10939,7 @@ impl Vm {
         if !iter_val.is_obj() {
             return Ok(());
         }
-        let ret_atom = self.interner.intern("return");
+        let ret_atom = self.cached_atoms.ret;
         if is_abrupt {
             if let Ok(func) = self.get_prop_atom_val(iter_val, ret_atom) {
                 if !func.is_nullish() {
@@ -10671,7 +10974,7 @@ impl Vm {
                 (res, false)
             }
             GenResume::Throw(err) => {
-                let throw_atom = self.interner.intern("throw");
+                let throw_atom = self.cached_atoms.throw;
                 if let Some(throw_fn) = self.get_method_val(inner_iter, throw_atom)? {
                     let res = self.call_value(throw_fn, inner_iter, &[err])?;
                     (res, false)
@@ -10683,7 +10986,7 @@ impl Vm {
                 }
             }
             GenResume::Return(val) => {
-                let ret_atom = self.interner.intern("return");
+                let ret_atom = self.cached_atoms.ret;
                 if let Some(ret_fn) = self.get_method_val(inner_iter, ret_atom)? {
                     let res = self.call_value(ret_fn, inner_iter, &[val])?;
                     (res, true)
@@ -10778,7 +11081,7 @@ impl Vm {
         if !iter_val.is_obj() {
             return Ok(());
         }
-        let ret_atom = self.interner.intern("return");
+        let ret_atom = self.cached_atoms.ret;
         if is_abrupt {
             if let Ok(func) = self.get_prop_atom_val(iter_val, ret_atom) {
                 if !func.is_nullish() {
@@ -10809,7 +11112,7 @@ impl Vm {
                 (res, false)
             }
             GenResume::Throw(err) => {
-                let throw_atom = self.interner.intern("throw");
+                let throw_atom = self.cached_atoms.throw;
                 if let Some(throw_fn) = self.get_method_val(inner_iter, throw_atom)? {
                     let res = self.call_value(throw_fn, inner_iter, &[err])?;
                     (res, false)
@@ -10821,7 +11124,7 @@ impl Vm {
                 }
             }
             GenResume::Return(val) => {
-                let ret_atom = self.interner.intern("return");
+                let ret_atom = self.cached_atoms.ret;
                 if let Some(ret_fn) = self.get_method_val(inner_iter, ret_atom)? {
                     let res = self.call_value(ret_fn, inner_iter, &[val])?;
                     (res, true)
@@ -11948,6 +12251,7 @@ impl Vm {
     #[inline(never)]
     fn gen_alloc_obj_grow_cold(&mut self) -> u32 {
         self.heap.grow_objects();
+        self.objects_ptr_fixed = self.heap.objects.is_fixed_mmap();
         let len = self.heap.objects.len();
         unsafe {
             self.heap.objects.set_len(len + 1);
@@ -13989,6 +14293,9 @@ impl Vm {
             };
             return Ok((atom, Some(display)));
         }
+        if let Some(sid) = prim.as_str_id() {
+            return Ok((self.str_id_to_atom(sid), None));
+        }
         let s = self.val_to_rust_string(prim);
         let atom = self.interner.intern(&s);
         Ok((atom, None))
@@ -15144,7 +15451,7 @@ impl Vm {
         if !iter_val.is_obj() {
             return Ok(None);
         }
-        let ret_atom = self.interner.intern("return");
+        let ret_atom = self.cached_atoms.ret;
         let Some(ret_fn) = self.get_method_val(iter_val, ret_atom)? else {
             return Ok(None);
         };
@@ -16015,6 +16322,7 @@ pub mod jit_helpers {
         let id = vm.heap.alloc_plain_obj();
         vm.objects_ptr = vm.heap.objects.as_ptr();
         vm.objects_len = vm.heap.objects.len();
+        vm.objects_ptr_fixed = vm.heap.objects.is_fixed_mmap();
         vm.poll_jit_gc_request();
         Value::from_obj_id(id).bits()
     }
@@ -16037,6 +16345,7 @@ pub mod jit_helpers {
         let id = vm.heap.alloc_literal_obj(shape, slice);
         vm.objects_ptr = vm.heap.objects.as_ptr();
         vm.objects_len = vm.heap.objects.len();
+        vm.objects_ptr_fixed = vm.heap.objects.is_fixed_mmap();
         if count as usize > INLINE_SLOTS {
             vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
         }
@@ -17010,33 +17319,50 @@ fn guarded_object_define_property(vm: &mut Vm, this: Value, args: &[Value]) -> R
     if let (Some(oid), Some(doid)) = (obj.as_obj_id(), desc.as_obj_id()) {
         let target_obj = vm.heap.objects[oid as usize];
         if target_obj.kind == ObjKind::Array && !key.is_sym() {
-            let ks = vm.val_to_rust_string(key);
-            let has_get_or_set = vm.heap.get_prop_chain(doid, atoms::GET).is_some()
-                || vm.heap.get_prop_chain(doid, atoms::SET_FN).is_some();
-            if !has_get_or_set {
-                if let Some(idx) = parse_canonical_array_index(&ks) {
-                    if (idx as usize) >= MAX_DENSE_ARRAY_LEN {
-                        let atom = vm.interner.intern(&ks);
-                        let exists = vm.heap.get_own_prop(oid, atom).is_some()
-                            || vm.heap.accessors.contains_key(&(oid, atom));
-                        if !exists && (target_obj.flags & FLAG_NON_EXTENSIBLE) != 0 {
-                            return Err(vm.throw_type_error(format!(
-                                "Cannot define property {ks}, object is not extensible"
-                            )));
-                        }
-                        if let Some((val, _, _)) = vm.heap.get_prop_chain(doid, atoms::VALUE) {
-                            vm.set_array_index(oid, target_obj.extra as usize, idx, val, false)?;
-                        } else if !exists {
-                            vm.set_array_index(
-                                oid,
-                                target_obj.extra as usize,
-                                idx,
-                                Value::UNDEFINED,
-                                false,
-                            )?;
-                        }
-                        return Ok(obj);
+            let sparse_idx = if let Some(i) = key.as_int() {
+                if i >= 0 && (i as usize) >= MAX_DENSE_ARRAY_LEN {
+                    Some((i as u32, None))
+                } else {
+                    None
+                }
+            } else if let Some(sid) = key.as_str_id() {
+                parse_canonical_array_index(vm.heap.str_ref(sid))
+                    .filter(|&idx| (idx as usize) >= MAX_DENSE_ARRAY_LEN)
+                    .map(|idx| (idx, Some(sid)))
+            } else {
+                let ks = vm.val_to_rust_string(key);
+                parse_canonical_array_index(&ks)
+                    .filter(|&idx| (idx as usize) >= MAX_DENSE_ARRAY_LEN)
+                    .map(|idx| (idx, None))
+            };
+            if let Some((idx, opt_sid)) = sparse_idx {
+                let has_get_or_set = vm.heap.get_prop_chain(doid, atoms::GET).is_some()
+                    || vm.heap.get_prop_chain(doid, atoms::SET_FN).is_some();
+                if !has_get_or_set {
+                    let atom = if let Some(sid) = opt_sid {
+                        vm.str_id_to_atom(sid)
+                    } else {
+                        vm.u32_key_atom(idx)
+                    };
+                    let exists = vm.heap.get_own_prop(oid, atom).is_some()
+                        || vm.heap.accessors.contains_key(&(oid, atom));
+                    if !exists && (target_obj.flags & FLAG_NON_EXTENSIBLE) != 0 {
+                        return Err(vm.throw_type_error(format!(
+                            "Cannot define property {idx}, object is not extensible"
+                        )));
                     }
+                    if let Some((val, _, _)) = vm.heap.get_prop_chain(doid, atoms::VALUE) {
+                        vm.set_array_index(oid, target_obj.extra as usize, idx, val, false)?;
+                    } else if !exists {
+                        vm.set_array_index(
+                            oid,
+                            target_obj.extra as usize,
+                            idx,
+                            Value::UNDEFINED,
+                            false,
+                        )?;
+                    }
+                    return Ok(obj);
                 }
             }
         }
@@ -17344,6 +17670,8 @@ pub struct BaseRuntimeImage {
     module_env_roots: Vec<u32>,
     module_records: FxHashMap<String, crate::modules::ModuleRecord>,
     module_cells: Vec<crate::modules::BindingCell>,
+    internal_store_atoms: [Atom; INTERNAL_STORE_COUNT],
+    cached_atoms: CachedCommonAtoms,
 }
 
 const _: fn() = || {
@@ -17563,7 +17891,7 @@ impl Vm {
                         if let Some(sid) = nv.as_str_id() {
                             let s = self.heap.str_ref(sid);
                             if !s.is_empty() && !s.starts_with('\x01') {
-                                runtime_name = self.interner.intern(s);
+                                runtime_name = self.str_id_to_atom(sid);
                             }
                         }
                     }
@@ -17597,7 +17925,7 @@ impl Vm {
             }
         }
         let heap = HeapImage {
-            objects: self.heap.objects.clone(),
+            objects: self.heap.objects.to_vec(),
             overflow_slots: self.heap.overflow_slots.clone(),
             strings: self.heap.strings.clone(),
             str_intern: self.heap.str_intern.clone(),
@@ -17805,6 +18133,8 @@ impl Vm {
             module_env_roots: self.module_state.env_roots.clone(),
             module_records: self.module_state.records.clone(),
             module_cells: self.module_state.cells.clone(),
+            internal_store_atoms: self.internal_store_atoms,
+            cached_atoms: self.cached_atoms,
         }
     }
 
@@ -17813,7 +18143,7 @@ impl Vm {
     pub fn from_base_image(img: &BaseRuntimeImage) -> Vm {
         let hi = &img.heap;
         let mut heap = Heap {
-            objects: hi.objects.clone(),
+            objects: crate::heap::ObjectsArena::from_slice(&hi.objects),
             overflow_slots: hi.overflow_slots.clone(),
             overflow_headers: Vec::with_capacity(hi.overflow_slots.len()),
             strings: hi.strings.clone(),
@@ -18003,6 +18333,7 @@ impl Vm {
         let interrupt_word_ptr = sandbox.interrupt.as_ptr();
         let has_sparse = (!heap.array_sparse_lengths.is_empty()) as u8;
         let ascii_sids = heap.ascii_char_sids;
+        let objects_ptr_fixed = heap.objects.is_fixed_mmap();
 
         let mut vm = Self {
             objects_ptr: std::ptr::null(),
@@ -18146,7 +18477,7 @@ impl Vm {
             ic_valid_epoch: 1,
             prop_stub_cache_ptr: std::ptr::null_mut(),
             prop_stub_epoch: img.proto_epoch,
-            prop_stub_cache: Box::new([PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]),
+            prop_stub_cache: alloc_prop_stub_cache(),
             orig_array_is_array_oid: img.orig_array_is_array_oid,
             orig_regexp_test_oid: img.orig_regexp_test_oid,
             orig_fn_has_instance_oid: img.orig_fn_has_instance_oid,
@@ -18179,6 +18510,9 @@ impl Vm {
             utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
             jit_gen_entries: vec![None; n_chunks],
             jit_gen_attempted: vec![false; n_chunks],
+            objects_ptr_fixed,
+            internal_store_atoms: img.internal_store_atoms,
+            cached_atoms: img.cached_atoms,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -18195,7 +18529,7 @@ impl Vm {
             free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
         }
         RequestCheckpoint {
-            objects: self.heap.objects.clone(),
+            objects: self.heap.objects.to_vec(),
             overflow_slots: self.heap.overflow_slots.clone(),
             strings: self.heap.strings.clone(),
             str_intern: self.heap.str_intern.clone(),
@@ -18349,8 +18683,7 @@ impl Vm {
 
         // 2. Restore objects & mutable arena prefixes (NOTE: `self.heap.shapes` is NEVER truncated!).
         self.jit_free_buf_len = 0;
-        self.heap.objects.truncate(obj_wm);
-        self.heap.objects.copy_from_slice(&ckpt.objects);
+        self.heap.objects.reset_from_slice(&ckpt.objects);
 
         self.heap.overflow_slots.clone_from(&ckpt.overflow_slots);
         self.heap.sync_all_overflow_headers();
@@ -18498,6 +18831,7 @@ impl Vm {
         self.heap.shape_keys_cache.clear();
         self.heap.shape_own_keys_cache.clear();
         self.utf16_cache.clear();
+        self.cached_atoms.legacy_sym_checked_len = 0;
         self.atom_str_cache.clear();
         if gc_ran {
             self.str_atom_cache.clear();
@@ -18735,7 +19069,7 @@ impl Vm {
         }
         if obj.kind == ObjKind::Proxy {
             let own = crate::proxy_reflect::proxy_own_keys(self, oid)?;
-            let enum_atom = self.interner.intern("enumerable");
+            let enum_atom = self.cached_atoms.enumerable;
             let root_mark = self.temp_roots.len();
             self.temp_roots.extend_from_slice(&own);
             for k in own {
@@ -18769,8 +19103,12 @@ impl Vm {
                     }
                 };
                 self.temp_roots.push(val);
-                let ks = self.val_to_rust_string(k);
-                let atom = self.interner.intern(&ks);
+                let atom = if let Some(sid) = k.as_str_id() {
+                    self.str_id_to_atom(sid)
+                } else {
+                    let ks = self.val_to_rust_string(k);
+                    self.interner.intern(&ks)
+                };
                 out.push((atom, val));
             }
             self.temp_roots.truncate(root_mark);

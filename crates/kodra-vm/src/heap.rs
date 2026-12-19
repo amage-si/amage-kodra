@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::slice::SliceIndex;
 
 pub const INLINE_SLOTS: usize = 6;
 /// Maximum UTF-8 byte length guaranteed to stay inline for ANY UTF-8 string (including multi-byte tails).
@@ -797,6 +798,433 @@ pub struct JsObject {
 }
 
 const _: () = assert!(std::mem::size_of::<JsObject>() == 64);
+const _: () = assert!(!std::mem::needs_drop::<JsObject>());
+
+/// Default fixed virtual reservation for [`ObjectsArena`]: 4,194,304 `JsObject`s (`256 MiB` VA,
+/// `0 B` physical RSS until touched thanks to `MAP_ANONYMOUS | MAP_NORESERVE` demand paging).
+pub const OBJECTS_ARENA_FIXED_CAP: usize = 4_194_304;
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod os_mmap {
+    use std::ffi::c_void;
+
+    pub(super) const PROT_READ: i32 = 1;
+    pub(super) const PROT_WRITE: i32 = 2;
+    pub(super) const MAP_PRIVATE: i32 = 0x02;
+
+    #[cfg(target_os = "macos")]
+    pub(super) const MAP_ANONYMOUS: i32 = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    pub(super) const MAP_ANONYMOUS: i32 = 0x20;
+
+    #[cfg(target_os = "macos")]
+    pub(super) const MAP_NORESERVE: i32 = 0x0040;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const MAP_NORESERVE: i32 = 0x4000;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    pub(super) const MAP_NORESERVE: i32 = 0;
+
+    pub(super) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    unsafe extern "C" {
+        pub(super) fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut c_void;
+        pub(super) fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+}
+
+/// Contiguous `JsObject` arena backed on 64-bit Unix by a fixed `mmap` virtual reservation
+/// (`OBJECTS_ARENA_FIXED_CAP` = 4,194,304 objects = 256 MiB VA, 0 B physical RSS until touched)
+/// so `as_ptr()` stays completely invariant during normal execution.
+///
+/// Falls back seamlessly to a standard heap `Vec<JsObject>` if running on non-64-bit-Unix,
+/// if `mmap` fails (e.g. strict `RLIMIT_AS`), or if `len` ever exceeds the fixed reservation
+/// (migrating existing elements into `Vec`, unmapping the fixed VA region, and flipping
+/// `is_fixed_mmap()` to `false`).
+pub struct ObjectsArena {
+    ptr: *mut JsObject,
+    len: usize,
+    cap: usize,
+    is_mmap: bool,
+}
+
+// SAFETY: `ObjectsArena` exclusively owns its backing memory and `JsObject: Copy + Send + Sync`.
+unsafe impl Send for ObjectsArena {}
+unsafe impl Sync for ObjectsArena {}
+
+impl ObjectsArena {
+    /// Create a new arena backed by the default 4M-object (`256 MiB` VA) fixed `mmap` reservation.
+    #[inline]
+    pub fn new() -> Self {
+        Self::with_fixed_cap(OBJECTS_ARENA_FIXED_CAP)
+    }
+
+    /// Create a new arena with a custom fixed `mmap` reservation of `fixed_cap` objects
+    /// (falling back seamlessly to `Vec<JsObject>` if `fixed_cap == 0`, on non-64-bit-Unix,
+    /// or if `mmap` fails).
+    pub fn with_fixed_cap(fixed_cap: usize) -> Self {
+        if fixed_cap == 0 {
+            return Self::from_vec(Vec::new());
+        }
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            if let Some(bytes) = fixed_cap.checked_mul(std::mem::size_of::<JsObject>()) {
+                let raw = unsafe {
+                    os_mmap::mmap(
+                        std::ptr::null_mut(),
+                        bytes,
+                        os_mmap::PROT_READ | os_mmap::PROT_WRITE,
+                        os_mmap::MAP_PRIVATE | os_mmap::MAP_ANONYMOUS | os_mmap::MAP_NORESERVE,
+                        -1,
+                        0,
+                    )
+                };
+                if raw != os_mmap::MAP_FAILED
+                    && !raw.is_null()
+                    && (raw as usize).is_multiple_of(std::mem::align_of::<JsObject>())
+                {
+                    return Self {
+                        ptr: raw as *mut JsObject,
+                        len: 0,
+                        cap: fixed_cap,
+                        is_mmap: true,
+                    };
+                }
+            }
+        }
+        Self::from_vec(Vec::with_capacity(fixed_cap.min(1536)))
+    }
+
+    /// Construct an arena backed directly by an existing `Vec<JsObject>` (non-mmap fallback mode).
+    #[inline]
+    pub fn from_vec(v: Vec<JsObject>) -> Self {
+        let mut v = ManuallyDrop::new(v);
+        Self {
+            ptr: v.as_mut_ptr(),
+            len: v.len(),
+            cap: v.capacity(),
+            is_mmap: false,
+        }
+    }
+
+    /// Construct a live fixed-`mmap` arena initialized by copying `src` (falls back to `Vec` if
+    /// `src.len() > OBJECTS_ARENA_FIXED_CAP` or `mmap` fails).
+    #[inline]
+    pub fn from_slice(src: &[JsObject]) -> Self {
+        if src.len() > OBJECTS_ARENA_FIXED_CAP {
+            return Self::from_vec(src.to_vec());
+        }
+        let mut arena = Self::new();
+        arena.extend_from_slice(src);
+        arena
+    }
+
+    /// Alias for [`Self::from_slice`] used when hydrating a live `Heap` from a snapshot slice/`Vec`.
+    #[inline]
+    pub fn clone_from_slice_or_vec(src: &[JsObject]) -> Self {
+        Self::from_slice(src)
+    }
+
+    /// Restore the arena contents in-place from `src`, preserving the fixed `mmap` base pointer
+    /// whenever `src.len() <= self.capacity()`.
+    #[inline]
+    pub fn reset_from_slice(&mut self, src: &[JsObject]) {
+        if src.len() > self.cap {
+            self.len = 0;
+            self.reserve(src.len());
+        }
+        if !src.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
+            }
+        }
+        self.len = src.len();
+    }
+
+    /// Returns `true` iff this arena is currently backed by a fixed virtual `mmap` reservation
+    /// whose base pointer will not move while `len <= capacity`.
+    #[inline(always)]
+    pub fn is_fixed_mmap(&self) -> bool {
+        self.is_mmap
+    }
+
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const JsObject {
+        self.ptr as *const JsObject
+    }
+
+    #[inline(always)]
+    pub fn as_mut_ptr(&mut self) -> *mut JsObject {
+        self.ptr
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[JsObject] {
+        // SAFETY: `self.ptr` is always valid for `self.len` initialized `JsObject`s.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [JsObject] {
+        // SAFETY: `self.ptr` is always valid for `self.len` initialized `JsObject`s.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// # Safety
+    /// Caller must ensure `new_len <= self.capacity()` and all elements `0..new_len` are initialized.
+    #[inline(always)]
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.cap);
+        self.len = new_len;
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, obj: JsObject) {
+        if self.len == self.cap {
+            self.grow_to_vec(self.len.checked_add(1).expect("ObjectsArena capacity overflow"));
+        }
+        unsafe {
+            std::ptr::write(self.ptr.add(self.len), obj);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<JsObject> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len -= 1;
+            Some(unsafe { std::ptr::read(self.ptr.add(self.len)) })
+        }
+    }
+
+    #[inline(always)]
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self
+            .len
+            .checked_add(additional)
+            .expect("ObjectsArena capacity overflow");
+        if needed <= self.cap {
+            return;
+        }
+        self.grow_to_vec(needed);
+    }
+
+    #[inline(always)]
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, src: &[JsObject]) {
+        if src.is_empty() {
+            return;
+        }
+        self.reserve(src.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(self.len), src.len());
+        }
+        self.len += src.len();
+    }
+
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[JsObject]) {
+        self.as_mut_slice().copy_from_slice(src);
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<JsObject> {
+        self.as_slice().to_vec()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_to_vec(&mut self, min_cap: usize) {
+        if self.is_mmap {
+            let new_cap = min_cap.max(self.cap.saturating_mul(2)).max(1536);
+            let mut v: Vec<JsObject> = Vec::with_capacity(new_cap);
+            unsafe {
+                if self.len > 0 {
+                    std::ptr::copy_nonoverlapping(self.ptr, v.as_mut_ptr(), self.len);
+                }
+                v.set_len(self.len);
+            }
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            let old_ptr = self.ptr;
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            let old_bytes = self.cap * std::mem::size_of::<JsObject>();
+            let mut v = ManuallyDrop::new(v);
+            self.ptr = v.as_mut_ptr();
+            self.len = v.len();
+            self.cap = v.capacity();
+            self.is_mmap = false;
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            unsafe {
+                os_mmap::munmap(old_ptr as *mut std::ffi::c_void, old_bytes);
+            }
+        } else {
+            let old_ptr = self.ptr;
+            let old_len = self.len;
+            let old_cap = self.cap;
+            // Reset before allocation so Drop never double-frees if Vec::reserve panics on OOM.
+            self.ptr = std::ptr::NonNull::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            let mut v = if old_cap > 0 {
+                unsafe { Vec::from_raw_parts(old_ptr, old_len, old_cap) }
+            } else {
+                Vec::new()
+            };
+            v.reserve(min_cap - old_len);
+            let mut v = ManuallyDrop::new(v);
+            self.ptr = v.as_mut_ptr();
+            self.len = v.len();
+            self.cap = v.capacity();
+        }
+    }
+}
+
+impl Default for ObjectsArena {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ObjectsArena {
+    fn drop(&mut self) {
+        if self.is_mmap {
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            if self.cap > 0 {
+                let bytes = self.cap * std::mem::size_of::<JsObject>();
+                unsafe {
+                    os_mmap::munmap(self.ptr as *mut std::ffi::c_void, bytes);
+                }
+            }
+        } else if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            }
+        }
+    }
+}
+
+impl Clone for ObjectsArena {
+    fn clone(&self) -> Self {
+        let mut out = if self.is_mmap {
+            Self::with_fixed_cap(self.cap)
+        } else {
+            Self::from_vec(Vec::with_capacity(self.len))
+        };
+        out.extend_from_slice(self.as_slice());
+        out
+    }
+}
+
+impl Deref for ObjectsArena {
+    type Target = [JsObject];
+
+    #[inline(always)]
+    fn deref(&self) -> &[JsObject] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for ObjectsArena {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [JsObject] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[JsObject]> for ObjectsArena {
+    #[inline(always)]
+    fn as_ref(&self) -> &[JsObject] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[JsObject]> for ObjectsArena {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut [JsObject] {
+        self.as_mut_slice()
+    }
+}
+
+impl<I: SliceIndex<[JsObject]>> Index<I> for ObjectsArena {
+    type Output = I::Output;
+
+    #[inline(always)]
+    fn index(&self, index: I) -> &Self::Output {
+        Index::index(self.as_slice(), index)
+    }
+}
+
+impl<I: SliceIndex<[JsObject]>> IndexMut<I> for ObjectsArena {
+    #[inline(always)]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        IndexMut::index_mut(self.as_mut_slice(), index)
+    }
+}
+
+impl<'a> IntoIterator for &'a ObjectsArena {
+    type Item = &'a JsObject;
+    type IntoIter = std::slice::Iter<'a, JsObject>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ObjectsArena {
+    type Item = &'a mut JsObject;
+    type IntoIter = std::slice::IterMut<'a, JsObject>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl fmt::Debug for ObjectsArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectsArena")
+            .field("len", &self.len)
+            .field("cap", &self.cap)
+            .field("is_mmap", &self.is_mmap)
+            .finish()
+    }
+}
 
 impl JsObject {
     #[inline]
@@ -1226,7 +1654,7 @@ const _: () = assert!(std::mem::size_of::<ArrayHeader>() == 16);
 ///
 /// Zero `Rc`, zero `RefCell`, zero per-object `malloc` for objects <= 6 properties.
 pub struct Heap {
-    pub objects: Vec<JsObject>,
+    pub objects: ObjectsArena,
     pub overflow_slots: Vec<Vec<Value>>,
     pub overflow_headers: Vec<ArrayHeader>,
     pub strings: Vec<JsStr>,
@@ -1441,8 +1869,9 @@ impl Default for Heap {
 impl Heap {
     pub fn new() -> Self {
         let mut heap = Self {
-            // Startup installs ~1,133 objects (72 KB): 1,536 stays under glibc's 128 KB mmap threshold!
-            objects: Vec::with_capacity(1536),
+            // Fixed 4M-object (`256 MiB` VA, 0 B physical RSS until touched) mmap arena on 64-bit Unix;
+            // base pointer stays invariant for JIT inline paths without per-call reloads.
+            objects: ObjectsArena::new(),
             overflow_slots: Vec::with_capacity(64),
             overflow_headers: Vec::with_capacity(64),
             // Startup interns ~392 strings + 128 pinned ASCII chars: 768 avoids startup reallocs.
@@ -1738,10 +2167,10 @@ impl Heap {
     #[inline(never)]
     pub fn grow_objects(&mut self) {
         let cap = self.objects.capacity();
-        // 4x growth for arenas >= 4096 (1536 -> 6144 -> 24576 -> 98304 -> 393216 -> 1572864):
-        // cuts realloc+memcpy volume by ~35-40% on large allocation workloads (`14_tree_ast_eval`,
-        // `07_json`, `13_strings`, `19_generator`) with zero extra physical RAM (OS demand paging).
-        let additional = if cap >= 4096 {
+        let additional = if self.objects.is_fixed_mmap() {
+            // Exceeded fixed mmap reservation: migrate to Vec fallback with bounded step.
+            cap.min(1_048_576).max(1)
+        } else if cap >= 4096 {
             cap.saturating_mul(3)
         } else {
             (cap.saturating_mul(3)).max(4608)
