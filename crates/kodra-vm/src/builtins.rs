@@ -20185,7 +20185,10 @@ fn build_call_sites_array(vm: &mut Vm, raw_frames: &[crate::heap::RawStackFrame]
     for (rf, frame) in raw_frames.iter().zip(resolved.iter()) {
         let is_native = frame.tier == kodra_diag::FrameTier::Native;
         let is_ctor = frame.is_constructor;
-        let is_async = frame.is_async;
+        // V8 `CallSite.prototype.isAsync()` is ONLY `true` for stitched async parent continuation
+        // frames resumed across an `await` boundary — NEVER for active synchronous stack frames
+        // (even inside an `async` function).
+        let is_async = false;
         let (is_eval, is_method) = if is_native {
             (false, false)
         } else if let Some(ch) = vm.program.chunks.get(rf.chunk_idx as usize) {

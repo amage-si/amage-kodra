@@ -17251,30 +17251,33 @@ impl Vm {
         true
     }
 
-    /// Capture raw stack frames for `Error.captureStackTrace(target, constructorOpt?)`, optionally
-    /// skipping all frames from the top up to and including `skip_ctor_oid`.
+    /// Capture raw stack frames for `Error` construction / `Error.captureStackTrace(target, constructorOpt?)`,
+    /// optionally skipping all frames from the top up to and including `skip_ctor_oid`.
+    /// Also respects runtime-assigned closure `.name` (e.g. esbuild `keepNames: true` via
+    /// `Object.defineProperty(fn, "name", { value: "handler" })`), matching V8's `CallSite.getFunctionName()`.
     pub(crate) fn capture_raw_stack_skipping(
-        &self,
+        &mut self,
         skip_ctor_oid: Option<u32>,
     ) -> (Vec<RawStackFrame>, bool, u32) {
-        let Some(skip_oid) = skip_ctor_oid else {
-            return self.capture_raw_stack();
-        };
-        let skip_chunk = if (skip_oid as usize) < self.heap.objects.len()
-            && self.heap.objects[skip_oid as usize].kind == ObjKind::Closure
-        {
-            Some(self.heap.closures[self.heap.objects[skip_oid as usize].extra as usize].chunk_idx)
-        } else {
-            None
-        };
+        let skip_chunk = skip_ctor_oid.and_then(|skip_oid| {
+            if (skip_oid as usize) < self.heap.objects.len()
+                && self.heap.objects[skip_oid as usize].kind == ObjKind::Closure
+            {
+                Some(self.heap.closures[self.heap.objects[skip_oid as usize].extra as usize].chunk_idx)
+            } else {
+                None
+            }
+        });
 
         let cap = self.max_stack_frames.max(1);
         let mut out = Vec::with_capacity(self.active_frames.len().min(cap));
         let mut omitted = 0u32;
-        let mut found_skip = false;
+        let mut found_skip = skip_ctor_oid.is_none();
 
-        for frame in self.active_frames.iter().rev() {
+        for i in (0..self.active_frames.len()).rev() {
+            let frame = self.active_frames[i];
             if !found_skip {
+                let skip_oid = skip_ctor_oid.unwrap();
                 let matches_ctor = frame.closure_obj == skip_oid
                     || skip_chunk.is_some_and(|c| frame.chunk_idx == c);
                 if matches_ctor {
@@ -17310,20 +17313,35 @@ impl Vm {
             if (frame.flags & FRAME_CONSTRUCT) != 0 {
                 flags |= RAW_FRAME_CONSTRUCT;
             }
+            let mut runtime_name = Atom(0);
             if is_native {
                 flags |= RAW_FRAME_NATIVE;
-            } else if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
-                if chunk.kind == ChunkKind::ModuleBody {
-                    flags |= RAW_FRAME_MODULE;
+            } else {
+                if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
+                    if chunk.kind == ChunkKind::ModuleBody {
+                        flags |= RAW_FRAME_MODULE;
+                    }
+                    if chunk.is_async {
+                        flags |= RAW_FRAME_ASYNC;
+                    }
                 }
-                if chunk.is_async {
-                    flags |= RAW_FRAME_ASYNC;
+                if frame.closure_obj != INVALID_OBJ
+                    && (frame.closure_obj as usize) < self.heap.objects.len()
+                {
+                    if let Some(nv) = self.heap.get_own_prop(frame.closure_obj, atoms::NAME) {
+                        if let Some(sid) = nv.as_str_id() {
+                            let s = self.heap.str_ref(sid);
+                            if !s.is_empty() && !s.starts_with('\x01') {
+                                runtime_name = self.interner.intern(s);
+                            }
+                        }
+                    }
                 }
             }
             out.push(RawStackFrame {
                 chunk_idx: frame.chunk_idx,
                 pc: frame.pc,
-                native_name: Atom(0),
+                native_name: runtime_name,
                 flags,
             });
         }

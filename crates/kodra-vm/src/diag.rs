@@ -7,9 +7,7 @@ use crate::heap::{
 };
 use crate::shape::INVALID_OBJ;
 use crate::value::{format_js_number, Value};
-use crate::vm::{
-    RuntimeError, Vm, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE, PC_UNKNOWN,
-};
+use crate::vm::{RuntimeError, Vm, PC_UNKNOWN};
 use kodra_ast::Atom;
 use kodra_bytecode::{ChunkKind, Instr};
 use kodra_diag::codes;
@@ -29,60 +27,8 @@ impl Vm {
     ///
     /// Skips internal module factory/helper frames (`ChunkKind::ModuleFactory` / `InternalHelper`)
     /// and caps at `self.max_stack_frames` so stack overflow or retained errors stay O(1).
-    pub fn capture_raw_stack(&self) -> (Vec<RawStackFrame>, bool, u32) {
-        let cap = self.max_stack_frames.max(1);
-        let mut out = Vec::with_capacity(self.active_frames.len().min(cap));
-        let mut omitted = 0u32;
-
-        for frame in self.active_frames.iter().rev() {
-            let is_native = (frame.flags & FRAME_NATIVE) != 0 || frame.chunk_idx == u32::MAX;
-            if !is_native {
-                if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
-                    if matches!(
-                        chunk.kind,
-                        ChunkKind::ModuleFactory | ChunkKind::InternalHelper
-                    ) {
-                        continue;
-                    }
-                    if chunk
-                        .name
-                        .is_some_and(|a| self.interner.resolve(a).starts_with('\x01'))
-                    {
-                        continue;
-                    }
-                }
-            }
-            if out.len() >= cap {
-                omitted = omitted.saturating_add(1);
-                continue;
-            }
-            let mut flags = 0u8;
-            if (frame.flags & FRAME_JIT) != 0 {
-                flags |= RAW_FRAME_JIT;
-            }
-            if (frame.flags & FRAME_CONSTRUCT) != 0 {
-                flags |= RAW_FRAME_CONSTRUCT;
-            }
-            if is_native {
-                flags |= RAW_FRAME_NATIVE;
-            } else if let Some(chunk) = self.program.chunks.get(frame.chunk_idx as usize) {
-                if chunk.kind == ChunkKind::ModuleBody {
-                    flags |= RAW_FRAME_MODULE;
-                }
-                if chunk.is_async {
-                    flags |= RAW_FRAME_ASYNC;
-                }
-            }
-            out.push(RawStackFrame {
-                chunk_idx: frame.chunk_idx,
-                pc: frame.pc,
-                native_name: Atom(0),
-                flags,
-            });
-        }
-
-        let truncated = omitted > 0;
-        (out, truncated, omitted)
+    pub fn capture_raw_stack(&mut self) -> (Vec<RawStackFrame>, bool, u32) {
+        self.capture_raw_stack_skipping(None)
     }
 
     /// Resolve scalar `RawStackFrame`s into displayable/serializable `StackFrame`s.
@@ -120,20 +66,29 @@ impl Vm {
             let Some(chunk) = self.program.chunks.get(rf.chunk_idx as usize) else {
                 continue;
             };
-            let function_name = match chunk.name {
-                Some(a) => {
-                    let s = self.interner.resolve(a);
-                    if s.is_empty() || s.starts_with('\x01') {
-                        String::new()
-                    } else {
-                        s.to_owned()
-                    }
+            let function_name = if rf.native_name.0 != 0 {
+                let s = self.interner.resolve(rf.native_name);
+                if s.is_empty() || s.starts_with('\x01') {
+                    String::new()
+                } else {
+                    s.to_owned()
                 }
-                None => match chunk.kind {
-                    ChunkKind::Script => String::new(),
-                    ChunkKind::ModuleBody => String::new(),
-                    _ => "<anonymous>".to_owned(),
-                },
+            } else {
+                match chunk.name {
+                    Some(a) => {
+                        let s = self.interner.resolve(a);
+                        if s.is_empty() || s.starts_with('\x01') {
+                            String::new()
+                        } else {
+                            s.to_owned()
+                        }
+                    }
+                    None => match chunk.kind {
+                        ChunkKind::Script => String::new(),
+                        ChunkKind::ModuleBody => String::new(),
+                        _ => "<anonymous>".to_owned(),
+                    },
+                }
             };
 
             let (span, precision) = if rf.pc != PC_UNKNOWN {

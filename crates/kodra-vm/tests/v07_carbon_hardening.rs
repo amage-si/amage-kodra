@@ -1081,7 +1081,7 @@ fn test_error_subclass_skips_constructor_frames_like_v8() {
         &mut vm,
         r#"
         Error.prepareStackTrace = (_err, frames) =>
-            frames.map(f => ({ fn: f.getFunctionName(), ctor: f.isConstructor() }));
+            frames.map(f => ({ fn: f.getFunctionName(), ctor: f.isConstructor(), isAsync: f.isAsync() }));
 
         class ConvexError extends Error {
             constructor(data) {
@@ -1098,6 +1098,7 @@ fn test_error_subclass_skips_constructor_frames_like_v8() {
             constructor(errs, msg) { super(errs, msg); }
         }
         class NotOnStack extends Error {}
+        const __name = (target, value) => Object.defineProperty(target, "name", { value, configurable: true });
 
         function h1() { return new ConvexError("boom").stack; }
         function h2() { return new DeepConvexError("deep").stack; }
@@ -1106,6 +1107,9 @@ fn test_error_subclass_skips_constructor_frames_like_v8() {
         function h5() { return Error("call").stack; }
         function h6() { return new SubAgg([], "agg").stack; }
         function h7() { return Reflect.construct(Error, ["ref"], NotOnStack).stack; }
+        const h8 = __name(async () => { throw new ConvexError("async-sync-part"); }, "handler");
+        let s8 = null;
+        h8().catch(e => { s8 = e.stack.slice(0, 1); });
 
         JSON.stringify({
             s1: h1().slice(0, 1),
@@ -1120,8 +1124,10 @@ fn test_error_subclass_skips_constructor_frames_like_v8() {
     );
     assert_eq!(
         out,
-        r#"{"s1":[{"fn":"h1","ctor":false}],"s2":[{"fn":"h2","ctor":false}],"s3":[{"fn":"h3","ctor":false}],"s4":[{"fn":"h4","ctor":false}],"s5":[{"fn":"h5","ctor":false}],"s6":[{"fn":"h6","ctor":false}],"s7":[]}"#
+        r#"{"s1":[{"fn":"h1","ctor":false,"isAsync":false}],"s2":[{"fn":"h2","ctor":false,"isAsync":false}],"s3":[{"fn":"h3","ctor":false,"isAsync":false}],"s4":[{"fn":"h4","ctor":false,"isAsync":false}],"s5":[{"fn":"h5","ctor":false,"isAsync":false}],"s6":[{"fn":"h6","ctor":false,"isAsync":false}],"s7":[]}"#
     );
+    let s8 = eval_str(&mut vm, "JSON.stringify(s8)");
+    assert_eq!(s8, r#"[{"fn":"handler","ctor":false,"isAsync":false}]"#);
 }
 
 #[test]
