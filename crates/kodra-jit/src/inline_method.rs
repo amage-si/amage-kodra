@@ -1783,6 +1783,7 @@ impl BoxedInlinePlan {
 
 /// Fast check for `LazyCraneliftJit::compile_chunk_opt`: does `chunk_idx` have at least one
 /// actionable `vm.call_feedback` (`state in 1..=2`) target small enough for Tier-2 inlining?
+#[allow(dead_code)]
 pub fn has_actionable_call_feedback_inline(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(sites) = vm.call_feedback.get(chunk_idx) else {
         return false;
