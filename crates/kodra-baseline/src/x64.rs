@@ -68,26 +68,53 @@ pub enum Cc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
 
-/// Fast linear x86-64 code buffer with label fixups.
+/// Fast linear x86-64 code buffer with label fixups and zero-cost hot/cold section splitting.
+///
+/// Cold stubs emitted between `enter_cold()` and `leave_cold()` are accumulated in `cold_buf`
+/// and appended cleanly after the hot body in `finish()`, keeping hot loops densely packed inside
+/// L1i cache with straight-line fallthrough (zero `jmp done` on hot paths!).
 pub struct Assembler {
     buf: Vec<u8>,
-    labels: Vec<Option<usize>>,
+    cold_buf: Vec<u8>,
+    in_cold: bool,
+    labels: Vec<Option<(bool, usize)>>,
     fixups: Vec<(usize, Label)>,
+    cold_fixups: Vec<(usize, Label)>,
 }
 
 impl Assembler {
     pub fn with_capacity(cap: usize) -> Self {
+        let est_labels = (cap / 24).max(64);
         Self {
-            buf: Vec::with_capacity(cap),
-            labels: Vec::with_capacity(64),
-            fixups: Vec::with_capacity(64),
+            buf: Vec::with_capacity(cap / 2 + 64),
+            cold_buf: Vec::with_capacity(cap + 64),
+            in_cold: false,
+            labels: Vec::with_capacity(est_labels),
+            fixups: Vec::with_capacity(est_labels),
+            cold_fixups: Vec::with_capacity(est_labels),
         }
+    }
+
+    #[inline(always)]
+    pub fn enter_cold(&mut self) {
+        debug_assert!(!self.in_cold, "nested enter_cold()");
+        self.in_cold = true;
+    }
+
+    #[inline(always)]
+    pub fn leave_cold(&mut self) {
+        debug_assert!(self.in_cold, "leave_cold() without enter_cold()");
+        self.in_cold = false;
     }
 
     #[inline(always)]
     #[allow(dead_code)]
     pub fn pos(&self) -> usize {
-        self.buf.len()
+        if self.in_cold {
+            self.cold_buf.len()
+        } else {
+            self.buf.len()
+        }
     }
 
     #[inline(always)]
@@ -100,15 +127,39 @@ impl Assembler {
     #[inline(always)]
     pub fn bind_label(&mut self, lbl: Label) {
         debug_assert!(self.labels[lbl.0].is_none(), "label bound twice");
-        self.labels[lbl.0] = Some(self.buf.len());
+        let off = if self.in_cold {
+            self.cold_buf.len()
+        } else {
+            self.buf.len()
+        };
+        self.labels[lbl.0] = Some((self.in_cold, off));
     }
 
-    /// Resolve all `rel32` jump and RIP-relative `lea` fixups and return the finished code slice.
+    /// Resolve all `rel32` jump and RIP-relative `lea` fixups across hot & cold sections and
+    /// return the finished code buffer (`[hot_buf || cold_buf]`).
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        debug_assert!(!self.in_cold, "unclosed enter_cold() before finish()");
+        let cold_base = self.buf.len();
+        self.buf.extend_from_slice(&self.cold_buf);
+
+        let resolve = |lbl: Label, labels: &[Option<(bool, usize)>]| -> Result<usize, String> {
+            match labels[lbl.0] {
+                Some((false, off)) => Ok(off),
+                Some((true, off)) => Ok(cold_base + off),
+                None => Err(format!("unbound baseline JIT label {}", lbl.0)),
+            }
+        };
+
         for (patch_pos, lbl) in self.fixups {
-            let Some(target) = self.labels[lbl.0] else {
-                return Err(format!("unbound baseline JIT label {}", lbl.0));
-            };
+            let target = resolve(lbl, &self.labels)?;
+            let rel = (target as isize) - ((patch_pos + 4) as isize);
+            let rel32 = i32::try_from(rel)
+                .map_err(|_| format!("baseline JIT branch displacement out of rel32 range: {rel}"))?;
+            self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel32.to_le_bytes());
+        }
+        for (cold_pos, lbl) in self.cold_fixups {
+            let patch_pos = cold_base + cold_pos;
+            let target = resolve(lbl, &self.labels)?;
             let rel = (target as isize) - ((patch_pos + 4) as isize);
             let rel32 = i32::try_from(rel)
                 .map_err(|_| format!("baseline JIT branch displacement out of rel32 range: {rel}"))?;
@@ -118,23 +169,32 @@ impl Assembler {
     }
 
     #[inline(always)]
+    fn cur_buf_mut(&mut self) -> &mut Vec<u8> {
+        if self.in_cold {
+            &mut self.cold_buf
+        } else {
+            &mut self.buf
+        }
+    }
+
+    #[inline(always)]
     fn emit_u8(&mut self, b: u8) {
-        self.buf.push(b);
+        self.cur_buf_mut().push(b);
     }
 
     #[inline(always)]
     fn emit_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.cur_buf_mut().extend_from_slice(&v.to_le_bytes());
     }
 
     #[inline(always)]
     fn emit_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.cur_buf_mut().extend_from_slice(&v.to_le_bytes());
     }
 
     #[inline(always)]
     fn emit_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.cur_buf_mut().extend_from_slice(&v.to_le_bytes());
     }
 
     #[inline(always)]
@@ -209,8 +269,13 @@ impl Assembler {
 
     #[inline(always)]
     fn record_rel32(&mut self, lbl: Label) {
-        let pos = self.buf.len();
-        self.fixups.push((pos, lbl));
+        if self.in_cold {
+            let pos = self.cold_buf.len();
+            self.cold_fixups.push((pos, lbl));
+        } else {
+            let pos = self.buf.len();
+            self.fixups.push((pos, lbl));
+        }
         self.emit_i32(0);
     }
 
@@ -957,6 +1022,26 @@ mod tests {
         assert_eq!(
             a.finish().unwrap(),
             vec![0x4C, 0x31, 0xC1, 0x41, 0x8B, 0x0C, 0x88]
+        );
+
+        // Hot/cold section splitting: hot jcc -> cold -> hot jmp back!
+        let mut a = Assembler::with_capacity(64);
+        let cold = a.create_label();
+        let done = a.create_label();
+        a.jcc(Cc::E, cold); // hot [0..6]: 0F 84 +rel32 -> target at offset 7 (rel = +1)
+        a.bind_label(done);
+        a.ret(); // hot [6..7]: C3
+        a.enter_cold();
+        a.bind_label(cold); // cold [7..12]: E9 +rel32 -> target at offset 6 (rel = -6)
+        a.jmp(done);
+        a.leave_cold();
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0x0F, 0x84, 0x01, 0x00, 0x00, 0x00, // je +1 (to 7)
+                0xC3, // ret (at 6)
+                0xE9, 0xFA, 0xFF, 0xFF, 0xFF, // jmp -6 (to 6)
+            ]
         );
     }
 }
