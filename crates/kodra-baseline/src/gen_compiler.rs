@@ -85,6 +85,83 @@ pub(crate) struct GenChunkPlan {
     pub frame_regs: usize,
     pub max_scratch: usize,
     pub has_bailouts: bool,
+    pub has_yield_star: bool,
+    pub native_handlers: bool,
+    pub has_captured_locals: bool,
+    pub captured_locals: Vec<bool>,
+}
+
+/// Check whether all `PushHandler`/`PopHandler` pairs in `chunk` are pure non-yielding
+/// iterator-destructuring guards (`catch_pc` starts with `Op::IterClose`, no `finally`,
+/// no `Yield`/`YieldStar`, no backedges, and no jumps escaping out of the handler span).
+#[cfg(all(target_arch = "x86_64", unix))]
+fn can_use_native_destructuring_handlers(chunk: &Chunk, frame_regs: usize) -> bool {
+    let code = &chunk.code;
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (push_pc, catch_pc)
+    let mut spans: Vec<(usize, usize)> = Vec::new(); // (push_pc, pop_pc)
+    let mut total_pushes = 0usize;
+
+    for (pc, ins) in code.iter().enumerate() {
+        match ins.op {
+            Op::PushHandler => {
+                total_pushes += 1;
+                if total_pushes > 24 || ins.b != 0xFFFF || ins.a == 0xFFFF {
+                    return false;
+                }
+                let catch_pc = ins.a as usize;
+                if catch_pc >= code.len()
+                    || (ins.dst as usize) >= frame_regs
+                    || code[catch_pc].op != Op::IterClose
+                {
+                    return false;
+                }
+                stack.push((pc, catch_pc));
+            }
+            Op::PopHandler => {
+                let Some((push_pc, _)) = stack.pop() else {
+                    return false;
+                };
+                spans.push((push_pc, pc));
+            }
+            Op::EndFinally => return false,
+            Op::Yield | Op::YieldStar => {
+                if !stack.is_empty() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() || total_pushes == 0 {
+        return false;
+    }
+
+    // Verify no jump inside any handler span escapes the span or jumps backward.
+    for &(push_pc, pop_pc) in &spans {
+        for pc in (push_pc + 1)..pop_pc {
+            let ins = code[pc];
+            let target = match ins.op {
+                Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => Some(ins.get_u32() as usize),
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => Some(ins.b as usize),
+                _ => None,
+            };
+            if let Some(t) = target {
+                if t <= pc || t > pop_pc {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Verify sync generator eligibility and compute stack scratch requirements.
@@ -117,6 +194,10 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
     let code_len = chunk.code.len();
     let mut max_scratch: usize = 4;
     let mut has_bailouts = false;
+    let mut has_yield_star = false;
+    let mut has_handlers = false;
+    let mut has_captured_locals = false;
+    let mut captured_locals: Vec<bool> = Vec::new();
 
     for ins in &chunk.code {
         match ins.op {
@@ -130,9 +211,14 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                     return Err("super_eval_or_with_op");
                 }
             }
-            Op::YieldStar | Op::PushHandler | Op::PopHandler | Op::EndFinally => {
-                // Supported via clean per-op bailout to interpreter (do NOT reject the whole chunk!).
+            Op::YieldStar => {
+                // Fast-path native delegation for compiled sync generators & clean arrays,
+                // with clean per-op bailout to interpreter for custom iterators / uncompiled callees.
                 has_bailouts = true;
+                has_yield_star = true;
+            }
+            Op::PushHandler | Op::PopHandler | Op::EndFinally => {
+                has_handlers = true;
             }
             Op::IterInit | Op::IterNext => {
                 if ins.flags != 0 {
@@ -166,11 +252,15 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 };
                 for u in &tch.upvalues {
                     if u.is_local {
-                        // Capturing a generator's own local into an inner closure requires
-                        // `GeneratorData.saved_upvalues` synchronization across yields.
-                        return Err("gen_captured_local");
-                    }
-                    if (u.index as usize) >= chunk.upvalues.len() {
+                        if (u.index as usize) >= frame_regs {
+                            return Err("bad_closure_local");
+                        }
+                        if captured_locals.is_empty() {
+                            captured_locals.resize(frame_regs, false);
+                        }
+                        captured_locals[u.index as usize] = true;
+                        has_captured_locals = true;
+                    } else if (u.index as usize) >= chunk.upvalues.len() {
                         return Err("bad_closure_upvalue");
                     }
                 }
@@ -204,10 +294,25 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
         }
     }
 
+    let native_handlers =
+        has_handlers && !has_captured_locals && can_use_native_destructuring_handlers(chunk, frame_regs);
+    if has_handlers && !native_handlers {
+        has_bailouts = true;
+        if has_captured_locals {
+            // Soundness guard: avoid handler bailouts while open upvalue cells are live on stack
+            // in `resume_sync_gen_next_fast`.
+            return Err("gen_captured_local_with_handler");
+        }
+    }
+
     Ok(GenChunkPlan {
         frame_regs,
         max_scratch,
         has_bailouts,
+        has_yield_star,
+        native_handlers,
+        has_captured_locals,
+        captured_locals,
     })
 }
 

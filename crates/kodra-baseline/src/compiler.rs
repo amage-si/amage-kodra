@@ -20,15 +20,17 @@ use crate::helpers::{
     baseline_add_slow, baseline_bit_op, baseline_call_ic_resolve_native, baseline_concat_str,
     baseline_create_closure_arrow_no_uv, baseline_create_closure_with_cells,
     baseline_define_global_hoist, baseline_define_prop, baseline_eq_checked,
+    baseline_gen_call_yield_star, baseline_gen_flush_cells, baseline_gen_yield_star,
     baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic, baseline_gt_checked,
     baseline_gte_checked, baseline_iter_close, baseline_iter_init, baseline_iter_next,
     baseline_load_str_const_cached, baseline_lt_checked, baseline_lte_checked,
     baseline_record_call_feedback, baseline_resolve_obj_lit_shape, baseline_set_global,
     baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic, baseline_throw_const_assign,
-    baseline_throw_stack_overflow, baseline_throw_tdz, baseline_to_number, CallIcCell,
-    ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell, StrConstCell, StrElemIcCell,
-    CALL_IC_FLAG_JS_SAFE_THIS, CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS, CALL_IC_FLAG_NATIVE,
-    GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK,
+    baseline_throw_stack_overflow, baseline_throw_tdz, baseline_to_number, register_gen_entry,
+    CallIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell, StrConstCell,
+    StrElemIcCell, CALL_IC_FLAG_JS_SAFE_THIS, CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS,
+    CALL_IC_FLAG_NATIVE, FUSED_YS_BAILOUT_AT_YS, FUSED_YS_FALLBACK, FUSED_YS_YIELD,
+    GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK, YS_STATUS_BAILOUT, YS_STATUS_YIELD,
 };
 use crate::x64::{Assembler, Cc, Label, Reg};
 use kodra_ast::atoms;
@@ -180,6 +182,7 @@ const FIXED_SPILL_BYTES: usize = 80;
 const GEN_OUT_PC_OFF: i32 = 80;
 const GEN_OUT_DST_OFF: i32 = 88;
 const GEN_OUT_STATUS_OFF: i32 = 96;
+const GEN_HAS_CELLS_OFF: i32 = 104;
 const GEN_FIXED_SPILL_BYTES: usize = 112;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,6 +665,8 @@ pub(crate) fn compile_chunk(
     let mut c = Emitter {
         a: Assembler::with_capacity(est_code_cap),
         mode: CompileMode::Normal,
+        gen_has_yield_star: false,
+        fused_call_ys: Vec::new(),
         chunk_idx,
         chunk,
         plan,
@@ -738,6 +743,234 @@ pub(crate) fn compile_chunk(
     }
 }
 
+/// Conservative sound forward liveness check: returns `true` ONLY if `reg` is guaranteed
+/// never to be read along ANY reachable path starting from `start_pc` before overwrite/return.
+fn is_reg_dead_from_gen(chunk: &Chunk, start_pc: usize, reg: u16) -> bool {
+    let code = &chunk.code;
+    let n = code.len();
+    if start_pc >= n {
+        return true;
+    }
+    let mut visited = vec![false; n];
+    let mut stack = Vec::with_capacity(16);
+    stack.push(start_pc);
+    let mut steps = 0usize;
+    while let Some(p) = stack.pop() {
+        if p >= n {
+            continue;
+        }
+        if visited[p] {
+            continue;
+        }
+        visited[p] = true;
+        steps += 1;
+        if steps > 128 {
+            return false;
+        }
+        let ins = code[p];
+        match ins.op {
+            Op::ReturnUndefined => continue,
+            Op::Return | Op::Throw => {
+                if ins.a == reg {
+                    return false;
+                }
+                continue;
+            }
+            Op::Jump => {
+                let t = ins.get_u32() as usize;
+                stack.push(t);
+            }
+            Op::JumpIfFalse | Op::JumpIfTrue | Op::JumpIfNullish | Op::JumpIfNotNullish => {
+                if ins.dst == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+                stack.push(ins.get_u32() as usize);
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                if ins.dst == reg || ins.a == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+                stack.push(ins.b as usize);
+            }
+            Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadBool
+            | Op::LoadInt
+            | Op::LoadConst
+            | Op::LoadThis
+            | Op::GetGlobal
+            | Op::TypeofGlobal
+            | Op::GetUpvalue
+            | Op::NewObject
+            | Op::CreateClosure => {
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::Move
+            | Op::AddIntImm
+            | Op::Neg
+            | Op::ToNumber
+            | Op::Not
+            | Op::BitNot
+            | Op::Typeof
+            | Op::GetProp
+            | Op::DeleteProp
+            | Op::GetLength
+            | Op::ForInKeys
+            | Op::IterInit
+            | Op::Yield
+            | Op::YieldStar => {
+                if ins.a == reg {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::Pow
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr
+            | Op::Eq
+            | Op::Neq
+            | Op::StrictEq
+            | Op::StrictNeq
+            | Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::In
+            | Op::Instanceof
+            | Op::GetElem
+            | Op::DeleteElem => {
+                if ins.a == reg || ins.b == reg {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::SetProp | Op::DefineProp | Op::ArrayPush | Op::ArraySpread | Op::ObjectSpread => {
+                if ins.dst == reg || ins.a == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::SetElem | Op::DefineComputedProp => {
+                if ins.dst == reg || ins.a == reg || ins.b == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::SetGlobal | Op::DefineGlobal => {
+                if ins.dst == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::SetUpvalue | Op::RequireObjectCoercible => {
+                if ins.a == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::Inc | Op::Dec => {
+                if ins.dst == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::Call | Op::Construct => {
+                let argc = ins.flags as u16;
+                if ins.a == reg || (reg >= ins.b && reg < ins.b.wrapping_add(argc)) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::CallThis => {
+                let argc = ins.flags as u16;
+                if ins.a == reg || ins.b == reg || (reg > ins.b && reg <= ins.b.wrapping_add(argc)) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::NewObjectLiteral => {
+                let cnt = ins.flags as u16;
+                if reg >= ins.b && reg < ins.b.wrapping_add(cnt) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::NewArray | Op::ConcatStr => {
+                if reg >= ins.a && reg < ins.a.wrapping_add(ins.b) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::IterNext => {
+                if ins.a == reg {
+                    return false;
+                }
+                if ins.dst == reg || ins.b == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::IterClose => {
+                if ins.a == reg || ins.b == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::PopHandler | Op::CloseUpvalues => {
+                stack.push(p + 1);
+            }
+            Op::PushHandler => {
+                stack.push(p + 1);
+                if ins.a != 0xFFFF {
+                    stack.push(ins.a as usize);
+                }
+                if ins.b != 0xFFFF {
+                    stack.push(ins.b as usize);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Compile synchronous generator `chunk_idx` directly into native x86-64 machine code (`BaselineGenFn`).
 pub(crate) fn compile_generator_chunk_inner(
     exec_mem: &mut ExecMem,
@@ -748,18 +981,93 @@ pub(crate) fn compile_generator_chunk_inner(
 ) -> Result<BaselineGenCode, &'static str> {
     let chunk = &vm.program.chunks[chunk_idx];
     // Generator frames operate directly in-place on `GeneratorData.saved_regs` (`R13 = regs_ptr`),
-    // so the native stack frame only holds fixed spill slots + scratch args buffer!
-    let args_off = align_up(GEN_FIXED_SPILL_BYTES, 16);
-    let frame_bytes = align_up(args_off + gplan.max_scratch.max(4) * 8, 16);
+    // so the native stack frame holds fixed spill slots, optional destructuring handlers,
+    // scratch args buffer, and (iff captured locals exist) `cells_off`!
+    let mut off = GEN_FIXED_SPILL_BYTES;
+    let handlers_off = align_up(off, 16);
+    if gplan.native_handlers {
+        off = handlers_off + MAX_HANDLERS * 24;
+    }
+    let args_off = align_up(off, 16);
+    off = args_off + gplan.max_scratch.max(4) * 8;
+    let cells_off = align_up(off, 8);
+    if gplan.has_captured_locals {
+        off = cells_off + align_up(gplan.frame_regs.max(1) * 4, 8);
+    }
+    let frame_bytes = align_up(off, 16);
     let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
+
+    // Detect fusible `Call`/`CallThis` + `Op::YieldStar` pairs (`yield* this.sub(...)`).
+    let code_len = chunk.code.len();
+    let mut fused_call_ys = Vec::new();
+    if gplan.has_yield_star && code_len >= 3 {
+        let mut is_jump_target = vec![false; code_len];
+        for ins in &chunk.code {
+            match ins.op {
+                Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    let t = ins.get_u32() as usize;
+                    if t < code_len {
+                        is_jump_target[t] = true;
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    let t = ins.b as usize;
+                    if t < code_len {
+                        is_jump_target[t] = true;
+                    }
+                }
+                Op::PushHandler => {
+                    if ins.a != 0xFFFF && (ins.a as usize) < code_len {
+                        is_jump_target[ins.a as usize] = true;
+                    }
+                    if ins.b != 0xFFFF && (ins.b as usize) < code_len {
+                        is_jump_target[ins.b as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        fused_call_ys.resize(code_len, false);
+        for pc in 0..(code_len - 2) {
+            let ins = chunk.code[pc];
+            if !matches!(ins.op, Op::Call | Op::CallThis) || is_jump_target[pc + 1] {
+                continue;
+            }
+            let nxt = chunk.code[pc + 1];
+            if nxt.op != Op::YieldStar || nxt.a != ins.dst {
+                continue;
+            }
+            let is_cap = gplan.has_captured_locals
+                && gplan
+                    .captured_locals
+                    .get(ins.dst as usize)
+                    .copied()
+                    .unwrap_or(false);
+            if is_cap {
+                continue;
+            }
+            if ins.dst == nxt.dst || is_reg_dead_from_gen(chunk, pc + 2, ins.dst) {
+                fused_call_ys[pc] = true;
+            }
+        }
+    }
 
     let plan = ChunkPlan {
         frame_regs: gplan.frame_regs,
         max_scratch: gplan.max_scratch,
-        has_handlers: false,
+        has_handlers: gplan.native_handlers,
         has_finally: false,
-        has_captured_locals: false,
-        captured_locals: Vec::new(),
+        has_captured_locals: gplan.has_captured_locals,
+        captured_locals: gplan.captured_locals,
         fast_iter_slot: Vec::new(),
         fast_iter_regs: Vec::new(),
     };
@@ -783,15 +1091,17 @@ pub(crate) fn compile_generator_chunk_inner(
     let mut c = Emitter {
         a: Assembler::with_capacity(est_code_cap),
         mode: CompileMode::Generator,
+        gen_has_yield_star: gplan.has_yield_star,
+        fused_call_ys,
         chunk_idx,
         chunk,
         plan,
-        handlers_off: 0,
+        handlers_off: handlers_off as i32,
         finally_stack_off: 0,
         iters_off: 0,
         regs_off: 0,
         args_off: args_off as i32,
-        cells_off: 0,
+        cells_off: cells_off as i32,
         frame_bytes: frame_bytes as i32,
         max_direct_depth,
         epilogue_lbl: Label_placeholder(),
@@ -853,9 +1163,18 @@ pub(crate) fn compile_generator_chunk_inner(
         ics.call_ics.push(call_arena);
     }
     let func: BaselineGenFn = unsafe { std::mem::transmute::<*const u8, BaselineGenFn>(entry_ptr) };
+    let num_regs = gplan.frame_regs as u16;
+    let needs_active_stack = gplan.has_yield_star || gplan.has_captured_locals;
+    ics.obj_lit_ics.push(register_gen_entry(
+        vm,
+        chunk_idx,
+        func,
+        num_regs,
+        needs_active_stack,
+    ));
     Ok(BaselineGenCode {
         func,
-        num_regs: gplan.frame_regs as u16,
+        num_regs,
         code_len: chunk.code.len() as u32,
         has_bailouts: gplan.has_bailouts,
     })
@@ -870,6 +1189,8 @@ fn Label_placeholder() -> Label {
 struct Emitter<'a> {
     a: Assembler,
     mode: CompileMode,
+    gen_has_yield_star: bool,
+    fused_call_ys: Vec<bool>,
     chunk_idx: usize,
     chunk: &'a Chunk,
     plan: ChunkPlan,
@@ -1156,6 +1477,23 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rsp, GEN_OUT_DST_OFF, Reg::R9);
         self.a.mov_mr64(Reg::Rsp, GEN_OUT_STATUS_OFF, Reg::R10);
 
+        // Initialize captured-local cell_ids to u32::MAX (-1) & clear live-cells flag (preserves ECX=resume_pc!).
+        if self.plan.has_captured_locals {
+            self.a.mov_mi64_sext(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+            self.a.lea(Reg::R8, Reg::Rsp, self.cells_off);
+            self.a
+                .mov_r_imm32(Reg::R9, self.plan.frame_regs.max(1) as u32);
+            let cell_loop = self.a.create_label();
+            self.a.bind_label(cell_loop);
+            self.a.mov_mi32(Reg::R8, 0, -1);
+            self.a.add_ri(Reg::R8, 4);
+            self.a.sub_ri(Reg::R9, 1);
+            self.a.jcc(Cc::Ne, cell_loop);
+        }
+        if self.plan.has_handlers {
+            self.a.mov_mi64_sext(Reg::Rsp, HANDLER_SP_OFF, 0);
+        }
+
         self.reload_objs_ptr();
 
         // Zero-extend resume_pc (u32 in ECX), bounds check, and O(1) jump-table dispatch!
@@ -1197,6 +1535,41 @@ impl<'a> Emitter<'a> {
     ///   or `vm.gc_requested != 0` — zero register copy since `R13` is already `saved_regs`!
     fn emit_backedge_checks(&mut self, target_pc: usize) {
         if self.mode == CompileMode::Generator {
+            if self.plan.has_captured_locals {
+                // Handle interrupts inline & skip GC bailout while live captured-local cells exist
+                // on stack (mirrors Normal mode and guarantees zero un-restored upvalue bailouts).
+                let do_int = self.a.create_label();
+                let no_int = self.a.create_label();
+                self.a
+                    .mov_rm64(Reg::Rax, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+                self.a.cmp_m32_i(Reg::Rax, 0, 0);
+                self.a.jcc(Cc::Ne, do_int);
+                self.a.bind_label(no_int);
+
+                let bail_gc = self.a.create_label();
+                let no_gc = self.a.create_label();
+                self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
+                self.a.jcc(Cc::Ne, bail_gc);
+                self.a.bind_label(no_gc);
+
+                self.a.enter_cold();
+                self.a.bind_label(do_int);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rsi, 1);
+                self.a
+                    .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                self.reload_objs_ptr();
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ne, self.exc_lbl);
+                self.a.jmp(no_int);
+
+                self.a.bind_label(bail_gc);
+                self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                self.a.jcc(Cc::Ne, no_gc);
+                self.emit_gen_bailout_at(target_pc);
+                self.a.leave_cold();
+                return;
+            }
             let bail = self.a.create_label();
             self.a
                 .mov_rm64(Reg::Rax, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
@@ -1866,6 +2239,91 @@ impl<'a> Emitter<'a> {
         self.a.leave_cold();
     }
 
+    /// Emit fused `Call`/`CallThis` + `Op::YieldStar` prefix in `CompileMode::Generator`.
+    /// On `FUSED_YS_DONE`, stores result in `ys_ins.dst` and jumps directly to `pc_labels[pc + 2]`
+    /// (zero heap `GeneratorData` / `JsObject` / `saved_regs` allocation!). On `FUSED_YS_FALLBACK`,
+    /// falls through cleanly into the regular `emit_call(pc)` + `Op::YieldStar(pc + 1)`.
+    fn emit_fused_call_yield_star_prefix(
+        &mut self,
+        pc: usize,
+        call_ins: kodra_bytecode::Instr,
+        ys_ins: kodra_bytecode::Instr,
+    ) {
+        let is_method = call_ins.op == Op::CallThis;
+        let argc = call_ins.flags as usize;
+        let first_arg = if is_method {
+            call_ins.b + 1
+        } else {
+            call_ins.b
+        };
+        for i in 0..argc {
+            self.load_reg_val(Reg::Rax, first_arg + i as u16);
+            self.a.mov_mr64(Reg::R15, (i * 8) as i32, Reg::Rax);
+        }
+        if self.plan.has_captured_locals {
+            self.a.mov_rm32(Reg::Rax, Reg::Rsp, GEN_HAS_CELLS_OFF);
+            self.a.shl_ri(Reg::Rax, 32);
+            if argc != 0 {
+                self.a.mov_r_imm32(Reg::Rcx, argc as u32);
+                self.a.or_rr(Reg::Rax, Reg::Rcx);
+            }
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+        } else {
+            self.a.mov_mi64_sext(Reg::Rsp, TMP_SLOT_OFF, argc as i32);
+        }
+
+        // Load callee -> RDX, this -> RCX BEFORE setting RDI/RSI (in case captured load uses R10/R11)
+        self.load_reg_val(Reg::Rdx, call_ins.a);
+        if is_method {
+            self.load_reg_val(Reg::Rcx, call_ins.b);
+        } else {
+            self.a.mov_r_imm64(Reg::Rcx, Value::UNDEFINED.bits());
+        }
+        self.a.mov_rr(Reg::Rdi, Reg::Rbx); // vm
+        self.a.mov_rr(Reg::Rsi, Reg::R13); // parent_regs_ptr
+        self.a.mov_rr(Reg::R8, Reg::R15); // args_ptr
+        self.a.lea(Reg::R9, Reg::Rsp, TMP_SLOT_OFF); // status_and_argc
+        self.a
+            .call_abs(baseline_gen_call_yield_star as *const () as usize);
+        self.reload_objs_ptr();
+
+        let not_done = self.a.create_label();
+        let fallback_call = self.a.create_label();
+
+        // Fast path fallthrough: status == FUSED_YS_DONE (0)
+        self.a.mov_rm32(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+        self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+        self.a.jcc(Cc::Ne, not_done);
+        self.store_reg_val(ys_ins.dst, Reg::Rax);
+        let skip_ys_lbl = self.pc_labels[pc + 2];
+        self.a.jmp(skip_ys_lbl);
+
+        self.a.enter_cold();
+        self.a.bind_label(not_done);
+        let check_bail = self.a.create_label();
+        let check_fb = self.a.create_label();
+
+        self.a.cmp32_ri(Reg::Rcx, FUSED_YS_YIELD as i32);
+        self.a.jcc(Cc::Ne, check_bail);
+        self.a.mov_r_imm32(Reg::Rcx, (pc + 2) as u32);
+        self.a.mov_r_imm32(Reg::Rdx, ys_ins.dst as u32);
+        self.a.jmp(self.gen_yield_lbl);
+
+        self.a.bind_label(check_bail);
+        self.a.cmp32_ri(Reg::Rcx, FUSED_YS_BAILOUT_AT_YS as i32);
+        self.a.jcc(Cc::Ne, check_fb);
+        self.store_reg_val(call_ins.dst, Reg::Rax);
+        self.emit_gen_bailout_at(pc + 1);
+
+        self.a.bind_label(check_fb);
+        self.a.cmp32_ri(Reg::Rcx, FUSED_YS_FALLBACK as i32);
+        self.a.jcc(Cc::E, fallback_call);
+        self.a.jmp(self.exc_lbl);
+        self.a.leave_cold();
+
+        self.a.bind_label(fallback_call);
+    }
+
     /// Emit all bytecode instructions in `chunk.code`.
     fn emit_body(&mut self) {
         let code_len = self.chunk.code.len();
@@ -1873,6 +2331,12 @@ impl<'a> Emitter<'a> {
             let lbl = self.pc_labels[pc];
             self.a.bind_label(lbl);
             let ins = self.chunk.code[pc];
+            if self.mode == CompileMode::Generator
+                && self.fused_call_ys.get(pc).copied().unwrap_or(false)
+            {
+                let ys_ins = self.chunk.code[pc + 1];
+                self.emit_fused_call_yield_star_prefix(pc, ins, ys_ins);
+            }
             self.emit_instr(pc, ins);
         }
         // Implicit fallthrough return undefined
@@ -4040,6 +4504,11 @@ impl<'a> Emitter<'a> {
                     }
                     self.a
                         .call_abs(baseline_create_closure_with_cells as *const () as usize);
+                    if self.mode == CompileMode::Generator
+                        && tch.upvalues.iter().any(|u| u.is_local)
+                    {
+                        self.a.mov_mi64_sext(Reg::Rsp, GEN_HAS_CELLS_OFF, 1);
+                    }
                 }
                 self.reload_objs_ptr();
                 self.store_reg_val(ins.dst, Reg::Rax);
@@ -4285,7 +4754,7 @@ impl<'a> Emitter<'a> {
 
             // ---- Exceptions (`try / catch / finally`) ----
             Op::PushHandler => {
-                if self.mode == CompileMode::Generator {
+                if self.mode == CompileMode::Generator && !self.plan.has_handlers {
                     self.emit_gen_bailout_at(pc);
                     return;
                 }
@@ -4339,7 +4808,7 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(skip);
             }
             Op::PopHandler => {
-                if self.mode == CompileMode::Generator {
+                if self.mode == CompileMode::Generator && !self.plan.has_handlers {
                     self.emit_gen_bailout_at(pc);
                     return;
                 }
@@ -4738,8 +5207,45 @@ impl<'a> Emitter<'a> {
             }
             Op::YieldStar => {
                 debug_assert!(self.mode == CompileMode::Generator);
-                // Clean 2-instruction bailout to interpreter for exact ECMA-262 `yield*` delegation!
+                // Native `yield*` delegation via `baseline_gen_yield_star`:
+                // - Compiled sync child generator returning `Done(val)` -> straight-line fallthrough!
+                // - Compiled sync child generator / clean array yielding -> jumps to `gen_yield_lbl`!
+                // - Custom iterator / uncompiled child -> clean zero-side-effect bailout at `pc`!
+                self.load_reg_val(Reg::Rdx, ins.a); // arg3: iterable_bits (before RDI/RSI!)
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+                self.a.mov_rr(Reg::Rsi, Reg::R13); // arg2: parent_regs_ptr
+                self.a.lea(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF); // arg4: status_out
+                if self.plan.has_captured_locals {
+                    self.a.mov_rm32(Reg::R8, Reg::Rsp, GEN_HAS_CELLS_OFF); // arg5: has_live_cells
+                } else {
+                    self.a.xor32_rr(Reg::R8, Reg::R8);
+                }
+                self.a
+                    .call_abs(baseline_gen_yield_star as *const () as usize);
+                self.reload_objs_ptr();
+
+                let not_done = self.a.create_label();
+                let done = self.a.create_label();
+                self.a.mov_rm32(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::Ne, not_done);
+                self.store_reg_val(ins.dst, Reg::Rax);
+                self.a.bind_label(done);
+
+                self.a.enter_cold();
+                self.a.bind_label(not_done);
+                let check_bail = self.a.create_label();
+                self.a.cmp32_ri(Reg::Rcx, YS_STATUS_YIELD as i32);
+                self.a.jcc(Cc::Ne, check_bail);
+                self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                self.a.mov_r_imm32(Reg::Rdx, ins.dst as u32);
+                self.a.jmp(self.gen_yield_lbl);
+
+                self.a.bind_label(check_bail);
+                self.a.cmp32_ri(Reg::Rcx, YS_STATUS_BAILOUT as i32);
+                self.a.jcc(Cc::Ne, self.exc_lbl);
                 self.emit_gen_bailout_at(pc);
+                self.a.leave_cold();
             }
 
             // Ineligible ops rejected by `analyze_eligibility` / `analyze_gen_eligibility`
@@ -4948,6 +5454,37 @@ impl<'a> Emitter<'a> {
             self.a.mov_mr16(Reg::R8, 0, Reg::Rdx);
             self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_STATUS_OFF);
             self.a.mov_mi32(Reg::R8, 0, GEN_STATUS_YIELD as i32);
+            if self.plan.has_captured_locals {
+                let do_flush = self.a.create_label();
+                if !self.gen_has_yield_star {
+                    self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                    self.a.jcc(Cc::E, self.epilogue_lbl);
+                }
+                self.a.bind_label(do_flush);
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_rr(Reg::Rsi, Reg::R13);
+                if self.gen_has_yield_star {
+                    let pass_cells = self.a.create_label();
+                    let call_flush = self.a.create_label();
+                    self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                    self.a.jcc(Cc::Ne, pass_cells);
+                    self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+                    self.a.jmp(call_flush);
+                    self.a.bind_label(pass_cells);
+                    self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+                    self.a.bind_label(call_flush);
+                    self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+                    self.a.mov_r_imm32(Reg::R8, 1); // force_not_simple so future bailouts go via resume_generator_core
+                } else {
+                    self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+                    self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+                    self.a.xor32_rr(Reg::R8, Reg::R8);
+                }
+                self.a
+                    .call_abs(baseline_gen_flush_cells as *const () as usize);
+                self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT_OFF);
+            }
             self.a.jmp(self.epilogue_lbl);
 
             // Generator bailout to interpreter (`ECX` = bail_pc)
@@ -4959,6 +5496,19 @@ impl<'a> Emitter<'a> {
             self.a.mov_mr16(Reg::R8, 0, Reg::Rax);
             self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_STATUS_OFF);
             self.a.mov_mi32(Reg::R8, 0, GEN_STATUS_BAILOUT as i32);
+            if self.plan.has_captured_locals {
+                let skip_bail_flush = self.a.create_label();
+                self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                self.a.jcc(Cc::E, skip_bail_flush);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_rr(Reg::Rsi, Reg::R13);
+                self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+                self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+                self.a.xor32_rr(Reg::R8, Reg::R8);
+                self.a
+                    .call_abs(baseline_gen_flush_cells as *const () as usize);
+                self.a.bind_label(skip_bail_flush);
+            }
             self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
         }
 
