@@ -332,6 +332,9 @@ pub(crate) struct ModuleRecord {
     pub error_key: Option<Atom>,
     /// Cycle root canonical module ID (Tarjan SCC root per ECMA-262 §16.2.1.5.3).
     pub cycle_root: Option<String>,
+    /// Pending waiter Promise created on demand if a dynamic `import()` arrives while this
+    /// module is still in `ModuleEvalState::Evaluating` (e.g. suspended on top-level `await`).
+    pub eval_waiter_oid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -342,6 +345,8 @@ struct ModuleNativeHelpers {
     imp_err_fn_oid: u32,
     dyn_import_fn_oid: u32,
     dyn_import_job_fn_oid: u32,
+    identity_fn_oid: u32,
+    rethrow_fn_oid: u32,
 }
 
 /// Per-VM ES module graph cache, loader, and active referrer stack.
@@ -387,12 +392,16 @@ fn ensure_native_helpers(vm: &mut Vm) -> ModuleNativeHelpers {
     let a_err = vm.interner.intern("\x01mod_imp_err");
     let a_dyn = vm.interner.intern("\x01mod_dyn_import");
     let a_job = vm.interner.intern("\x01mod_dyn_job");
+    let a_id = vm.interner.intern("\x01mod_wait_ok");
+    let a_rej = vm.interner.intern("\x01mod_wait_err");
     let get_fn_oid = vm.heap.alloc_native_fn(a_get, native_cell_get);
     let set_fn_oid = vm.heap.alloc_native_fn(a_set, native_cell_set);
     let init_fn_oid = vm.heap.alloc_native_fn(a_init, native_cell_init);
     let imp_err_fn_oid = vm.heap.alloc_native_fn(a_err, native_import_set_err);
     let dyn_import_fn_oid = vm.heap.alloc_native_fn(a_dyn, native_module_dynamic_import);
     let dyn_import_job_fn_oid = vm.heap.alloc_native_fn(a_job, native_dynamic_import_job);
+    let identity_fn_oid = vm.heap.alloc_native_fn(a_id, native_waiter_identity);
+    let rethrow_fn_oid = vm.heap.alloc_native_fn(a_rej, native_waiter_rethrow);
     vm.module_state.env_roots.extend_from_slice(&[
         get_fn_oid,
         set_fn_oid,
@@ -400,6 +409,8 @@ fn ensure_native_helpers(vm: &mut Vm) -> ModuleNativeHelpers {
         imp_err_fn_oid,
         dyn_import_fn_oid,
         dyn_import_job_fn_oid,
+        identity_fn_oid,
+        rethrow_fn_oid,
     ]);
     let h = ModuleNativeHelpers {
         get_fn_oid,
@@ -408,6 +419,8 @@ fn ensure_native_helpers(vm: &mut Vm) -> ModuleNativeHelpers {
         imp_err_fn_oid,
         dyn_import_fn_oid,
         dyn_import_job_fn_oid,
+        identity_fn_oid,
+        rethrow_fn_oid,
     };
     vm.module_state.helpers = Some(h);
     h
@@ -489,6 +502,28 @@ fn native_import_set_err(vm: &mut Vm, _this_val: Value, _args: &[Value]) -> Resu
     Err(vm.throw_type_error("Assignment to constant variable."))
 }
 
+fn native_waiter_identity(_vm: &mut Vm, _this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args.first().copied().unwrap_or(Value::UNDEFINED))
+}
+
+fn native_waiter_rethrow(_vm: &mut Vm, _this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    Err(args.first().copied().unwrap_or(Value::UNDEFINED))
+}
+
+fn schedule_eval_waiter_settlement(vm: &mut Vm, wait_oid: u32, outcome: Result<Value, Value>) {
+    let helpers = ensure_native_helpers(vm);
+    let wait_pid = vm.heap.objects[wait_oid as usize].extra;
+    let (cb, arg) = match outcome {
+        Ok(v) => (helpers.identity_fn_oid, v),
+        Err(e) => (helpers.rethrow_fn_oid, e),
+    };
+    vm.microtasks.push_back(Microtask {
+        callback: Value::from_obj_id(cb),
+        arg,
+        target_promise: wait_pid,
+    });
+}
+
 fn native_module_dynamic_import(
     vm: &mut Vm,
     this_referrer: Value,
@@ -538,6 +573,32 @@ fn native_dynamic_import_job(
         return Err(vm.throw_syntax_error(
             "Source phase import is not supported for source text modules",
         ));
+    }
+    // ECMA-262 §16.2.1.5.2 ContinueDynamicImport: if the target module is still actively
+    // evaluating (e.g. suspended on a top-level `await`) and its cycle root has NOT errored,
+    // wait for its evaluation to settle instead of resolving this second `import()` ahead of the first.
+    if let Some(rec) = vm.module_state.records.get(&resolved) {
+        let root_errored = rec.cycle_root.as_ref().is_some_and(|rid| {
+            vm.module_state
+                .records
+                .get(rid)
+                .is_some_and(|r| r.state == ModuleEvalState::Errored)
+        });
+        if rec.state == ModuleEvalState::Evaluating && !root_errored {
+            if let Some(wait_oid) = rec.eval_waiter_oid {
+                return Ok(Value::from_obj_id(wait_oid));
+            }
+            let (wait_oid, _) = vm.heap.alloc_promise_data(PromiseData {
+                state: PromiseState::Pending,
+                result: Value::UNDEFINED,
+                reactions: Vec::new(),
+            });
+            vm.module_state.env_roots.push(wait_oid);
+            if let Some(rec_mut) = vm.module_state.records.get_mut(&resolved) {
+                rec_mut.eval_waiter_oid = Some(wait_oid);
+            }
+            return Ok(Value::from_obj_id(wait_oid));
+        }
     }
     let ns_oid = load_link_eval_entry(vm, &resolved, None, false)?;
     Ok(Value::from_obj_id(ns_oid))
@@ -620,9 +681,15 @@ fn record_eval_error(vm: &mut Vm, mod_id: &str, err: Value) {
     };
     let key = vm.interner.intern(&format!("\x01mod_err:{mod_id}"));
     vm.heap.set_own_prop(holder, key, err);
-    if let Some(rec) = vm.module_state.records.get_mut(mod_id) {
+    let waiter = if let Some(rec) = vm.module_state.records.get_mut(mod_id) {
         rec.state = ModuleEvalState::Errored;
         rec.error_key = Some(key);
+        rec.eval_waiter_oid.take()
+    } else {
+        None
+    };
+    if let Some(wait_oid) = waiter {
+        schedule_eval_waiter_settlement(vm, wait_oid, Err(err));
     }
 }
 
@@ -1715,6 +1782,7 @@ fn link_batch(
                 body_thunk_oid: None,
                 error_key: None,
                 cycle_root: None,
+                eval_waiter_oid: None,
             },
         );
     }
@@ -2045,29 +2113,43 @@ fn inner_evaluate_module(
         vm.module_state.active_stack.pop();
         if let Err(err) = res {
             // Propagate cycle_root for every module in this SCC so importing any cycle member rejects!
+            let mut to_reject: Vec<u32> = Vec::new();
             while let Some(m) = tstate.stack.pop() {
                 if let Some(rec) = vm.module_state.records.get_mut(&m) {
                     rec.cycle_root = Some(mod_id.to_owned());
+                    if let Some(wait_oid) = rec.eval_waiter_oid.take() {
+                        to_reject.push(wait_oid);
+                    }
                 }
                 if m == mod_id {
                     break;
                 }
             }
             record_eval_error(vm, mod_id, err);
+            for wait_oid in to_reject {
+                schedule_eval_waiter_settlement(vm, wait_oid, Err(err));
+            }
             return Err(err);
         }
     }
 
     if tstate.dfs_ancestor[mod_id] == tstate.dfs_index[mod_id] {
         // Complete SCC rooted at `mod_id`
+        let mut to_settle: Vec<(u32, u32)> = Vec::new();
         while let Some(m) = tstate.stack.pop() {
             if let Some(rec) = vm.module_state.records.get_mut(&m) {
                 rec.state = ModuleEvalState::Evaluated;
                 rec.cycle_root = Some(mod_id.to_owned());
+                if let Some(wait_oid) = rec.eval_waiter_oid.take() {
+                    to_settle.push((wait_oid, rec.ns_oid));
+                }
             }
             if m == mod_id {
                 break;
             }
+        }
+        for (wait_oid, ns_oid) in to_settle {
+            schedule_eval_waiter_settlement(vm, wait_oid, Ok(Value::from_obj_id(ns_oid)));
         }
     }
     Ok(())

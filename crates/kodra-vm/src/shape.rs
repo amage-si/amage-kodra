@@ -14,8 +14,8 @@ const SMALL_SHAPE_THRESHOLD: usize = 16;
 
 /// For large shapes (`> 16` properties), materialize `prop_index` lazily only after this many
 /// `lookup()` calls on that shape. Intermediate shapes created linearly while building built-in
-/// prototypes during cold startup are looked up only once and incur ZERO `FxHashMap` allocations!
-const LAZY_INDEX_MIN_LOOKUPS: u8 = 2;
+/// prototypes or large array-like plain objects are looked up a few times and incur ZERO `FxHashMap` allocations!
+const LAZY_INDEX_MIN_LOOKUPS: u8 = 4;
 
 /// Hidden class (V8 `Map` / SpiderMonkey `Shape`) describing object layout and prototype.
 ///
@@ -139,6 +139,16 @@ impl Shape {
         }
     }
 
+    /// Lookup without bumping `lookup_hits` or materializing a throwaway `prop_index` `FxHashMap`
+    /// (used inside `ShapeTable::transition_add` when leaving a transient intermediate shape).
+    #[inline(always)]
+    fn lookup_no_alloc(&self, key: Atom) -> Option<u16> {
+        if let Some(map) = self.prop_index.get() {
+            return map.get(&key).copied();
+        }
+        self.lookup_linear(key)
+    }
+
     #[inline]
     pub fn prop_count(&self) -> usize {
         self.prop_order.len()
@@ -208,8 +218,8 @@ impl ShapeTable {
                 return (fnext, parent.prop_order.len() as u16);
             }
         }
-        // Fast path 2: property already exists in `from`
-        if let Some(slot) = parent.lookup(key) {
+        // Fast path 2: property already exists in `from` (do not build a throwaway HashMap on transient parent!)
+        if let Some(slot) = parent.lookup_no_alloc(key) {
             return (from, slot);
         }
         // Fast path 3: cached outgoing transition in spill map (only allocated if > 4 children)
