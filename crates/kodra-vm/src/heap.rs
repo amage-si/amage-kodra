@@ -122,7 +122,13 @@ struct JsStrHeapRepr {
     cap: u32,
     /// Cached ASCII status (`0` = unknown, `1` = pure ASCII, `2` = contains non-ASCII).
     ascii_flag: u8,
-    _pad: [u8; 6],
+    /// `1` iff this `0xFF` buffer was promoted into a geometric prefix-sharing append buffer
+    /// (normal one-shot heap strings stay `0` so 3-part concats like `a + b + c` produce a `0xFF` root).
+    appendable: u8,
+    /// Native-endian `u32` tracking initialized bytes in `ptr[0..filled_len]` for O(1) prefix-sharing
+    /// append buffers (`len <= filled_len <= cap`). Stored as `[u8; 4]` to keep `size_of::<JsStr>() == 24`.
+    filled_len: [u8; 4],
+    _pad1: u8,
     tag: u8, // == JS_STR_HEAP_TAG (0xFF)
 }
 
@@ -266,6 +272,60 @@ impl JsStr {
         })
     }
 
+    /// Returns total initialized bytes (`filled_len`) of a `0xFF` heap string buffer.
+    #[inline(always)]
+    pub(crate) fn heap_filled_len(&self) -> usize {
+        debug_assert!(self.is_heap());
+        unsafe { u32::from_ne_bytes(self.0.heap.filled_len) as usize }
+    }
+
+    /// Returns backing capacity of a `0xFF` heap string buffer.
+    #[inline(always)]
+    pub(crate) fn heap_cap(&self) -> usize {
+        debug_assert!(self.is_heap());
+        unsafe { self.0.heap.cap as usize }
+    }
+
+    /// Returns `true` iff this `0xFF` heap string was promoted into a prefix-sharing append buffer.
+    #[inline(always)]
+    pub(crate) fn heap_is_appendable(&self) -> bool {
+        debug_assert!(self.is_heap());
+        unsafe { self.0.heap.appendable != 0 }
+    }
+
+    /// Construct a `0xFF` heap `JsStr` from an owned `String` WITHOUT shrinking spare capacity.
+    /// Set `appendable = true` when promoting into a geometric prefix-sharing append buffer.
+    #[inline(always)]
+    fn from_append_buf(mut s: String, ascii_flag: u8, appendable: bool) -> Self {
+        debug_assert!(!Self::fits_inline(s.as_bytes()));
+        assert!(s.len() <= u32::MAX as usize, "JS string exceeds 4 GiB limit");
+        if s.capacity() > u32::MAX as usize {
+            s.shrink_to_fit();
+        }
+        let resolved_ascii = if ascii_flag != 0 {
+            ascii_flag
+        } else if is_ascii_simd(s.as_bytes()) {
+            1
+        } else {
+            2
+        };
+        let len_u32 = s.len() as u32;
+        let cap_u32 = s.capacity() as u32;
+        let mut s = ManuallyDrop::new(s);
+        Self(JsStrInner {
+            heap: JsStrHeapRepr {
+                ptr: s.as_mut_ptr(),
+                len: len_u32,
+                cap: cap_u32,
+                ascii_flag: resolved_ascii,
+                appendable: appendable as u8,
+                filled_len: len_u32.to_ne_bytes(),
+                _pad1: 0,
+                tag: JS_STR_HEAP_TAG,
+            },
+        })
+    }
+
     /// Heap backing buffer size in bytes (`0` for 0..=24B inline strings AND `0xFE` zero-copy slices,
     /// whose backing memory is accounted on `owner_sid` to avoid double-counting under `max_heap_bytes`).
     #[inline(always)]
@@ -405,14 +465,17 @@ impl JsStr {
         {
             s.shrink_to_fit();
         }
+        let len_u32 = s.len() as u32;
         let mut s = ManuallyDrop::new(s);
         Self(JsStrInner {
             heap: JsStrHeapRepr {
                 ptr: s.as_mut_ptr(),
-                len: s.len() as u32,
+                len: len_u32,
                 cap: s.capacity() as u32,
                 ascii_flag: resolved_ascii,
-                _pad: [0; 6],
+                appendable: 0,
+                filled_len: len_u32.to_ne_bytes(),
+                _pad1: 0,
                 tag: JS_STR_HEAP_TAG,
             },
         })
@@ -971,7 +1034,7 @@ impl ObjectsArena {
             #[cfg(all(unix, target_pointer_width = "64"))]
             {
                 const KEEP_HEADROOM_OBJS: usize = 4096; // 256 KiB warm headroom
-                const MIN_RECLAIM_OBJS: usize = 4096; // 256 KiB minimum syscall threshold
+                const MIN_RECLAIM_OBJS: usize = 16_384; // 1 MiB minimum growth -> avoids TLB shootdowns on small requests
                 let keep_objs = self.len.saturating_add(KEEP_HEADROOM_OBJS).min(self.cap);
                 let high = self.high_water_len.min(self.cap);
                 if high > keep_objs.saturating_add(MIN_RECLAIM_OBJS) {
@@ -1778,6 +1841,9 @@ pub struct Heap {
     /// Last `self.accessors.len()` observed by `insert_accessor`/`remove_accessor`/`sync_accessor_tracking`.
     /// Guards against external crates inserting directly into `heap.accessors` without updating the bloom filter.
     pub(crate) accessors_tracked_len: usize,
+    /// Monotonic counter bumped on every mutation to `self.accessors` (lets `restore_request_checkpoint`
+    /// skip cloning `accessors` in O(1) when untouched during a request).
+    pub(crate) accessors_gen: u64,
     pub shapes: ShapeTable,
 
     // Built-in prototype object IDs (initialized on VM startup)
@@ -1922,6 +1988,9 @@ pub struct Heap {
     /// `true` iff any `JsStr` in `self.strings` may currently be a zero-copy `0xFE` slice.
     /// Avoids scanning `marked_strings` during GC when no slices exist.
     pub(crate) has_str_slices: bool,
+    /// String watermark captured by `RequestCheckpoint`: prefix-sharing append buffers NEVER mutate
+    /// any `0xFF` root with `root_sid < checkpoint_strings_len`, preserving pre-checkpoint immutability.
+    pub(crate) checkpoint_strings_len: std::sync::atomic::AtomicUsize,
     /// Shape-indexed cache of enumerable own string key `str_id`s for fast `Object.keys` on clean
     /// plain objects (preserved across GC by marking cached `str_id`s; evicted above 4096 entries or OOM pressure).
     pub shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
@@ -1988,6 +2057,7 @@ impl Heap {
             accessors: FxHashMap::default(),
             accessor_atoms_bloom: 0,
             accessors_tracked_len: 0,
+            accessors_gen: 0,
             shapes: ShapeTable::new(),
             object_proto: INVALID_OBJ,
             array_proto: INVALID_OBJ,
@@ -2108,6 +2178,7 @@ impl Heap {
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
+            checkpoint_strings_len: std::sync::atomic::AtomicUsize::new(0),
             shape_keys_cache: FxHashMap::default(),
             shape_own_keys_cache: FxHashMap::default(),
             ascii_char_sids: [0u32; 128],
@@ -2691,7 +2762,7 @@ impl Heap {
             let root_sid = parent.slice_owner_sid().unwrap_or(parent_sid);
             let root = &self.strings[root_sid as usize];
             if root.is_heap() {
-                let root_len = root.len();
+                let root_len = root.heap_filled_len().max(root.len());
                 if root_len <= JS_STR_SLICE_MAX_UNCOND_ROOT
                     || slice_len.saturating_mul(4) >= root_len
                 {
@@ -2816,6 +2887,260 @@ impl Heap {
         self.alloc_string_slot(js)
     }
 
+    /// Compute geometric `2×` capacity for a new prefix-sharing append buffer, respecting
+    /// `max_heap_bytes` headroom so tight sandboxes never OOM prematurely from over-allocation.
+    #[inline]
+    fn append_grow_cap(&self, total: usize) -> usize {
+        let doubled = total.saturating_mul(2).max(256).min(u32::MAX as usize);
+        if self.max_heap_bytes == 0 {
+            return doubled;
+        }
+        let rem = self.max_heap_bytes.saturating_sub(self.allocated_bytes);
+        if doubled <= rem / 2 {
+            doubled
+        } else {
+            total
+        }
+    }
+
+    /// O(1)-amortized prefix-sharing concatenation of `self.strings[ida]` + `self.strings[idb]`:
+    /// - `< 48B`: stack buffer + canonical interning (`<= 32B`) / pooled heap (`33..=47B`).
+    /// - `>= 48B`: if `lhs` sits at the live tail (`offset == 0 && len == root.filled_len`) of a
+    ///   post-checkpoint `0xFF` root buffer with spare capacity, appends `rhs` in place (0 malloc,
+    ///   0 copy of `lhs`) and returns a 24B `0xFE` slice; on overflow freezes the old buffer and
+    ///   allocates a new `2×` `0xFF` buffer so all existing aliases/snapshots stay 100% immutable!
+    #[inline]
+    pub fn concat_str_ids(&mut self, ida: u32, idb: u32) -> u32 {
+        let lhs = unsafe { self.strings.get_unchecked(ida as usize) };
+        let lhs_len = lhs.len();
+        if lhs_len == 0 {
+            return idb;
+        }
+        let rhs = unsafe { self.strings.get_unchecked(idb as usize) };
+        let rhs_len = rhs.len();
+        if rhs_len == 0 {
+            return ida;
+        }
+        let total = lhs_len.checked_add(rhs_len).expect("JS string length overflow");
+        if total < JS_STR_SLICE_MIN_LEN {
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); JS_STR_SLICE_MIN_LEN];
+            unsafe {
+                let dst = buf.as_mut_ptr() as *mut u8;
+                std::ptr::copy_nonoverlapping(lhs.as_bytes().as_ptr(), dst, lhs_len);
+                std::ptr::copy_nonoverlapping(rhs.as_bytes().as_ptr(), dst.add(lhs_len), rhs_len);
+                let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
+                return self.alloc_str(s);
+            }
+        }
+        let lhs_is_ascii = lhs.is_ascii_fast();
+        let rhs_is_ascii = rhs.is_ascii_fast();
+        let lhs_ptr = lhs.as_bytes().as_ptr();
+        let rhs_ptr = rhs.as_bytes().as_ptr();
+        let lhs_tag = unsafe { lhs.0.bytes[23] };
+        let root_sid_opt = if lhs_tag == JS_STR_HEAP_TAG {
+            Some(ida)
+        } else if lhs_tag == JS_STR_SLICE_TAG {
+            let owner = unsafe { lhs.0.slice.owner_sid };
+            let owner_js = unsafe { self.strings.get_unchecked(owner as usize) };
+            if owner_js.is_heap()
+                && (unsafe { owner_js.0.heap.ptr } as *const u8) == lhs_ptr
+            {
+                Some(owner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ckpt_wm = self
+            .checkpoint_strings_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let new_ascii_flag: u8 = if lhs_is_ascii && rhs_is_ascii { 1 } else { 2 };
+        if let Some(root_sid) = root_sid_opt {
+            if (root_sid as usize) >= ckpt_wm {
+                let (root_filled, root_cap, root_appendable) = {
+                    let r = unsafe { self.strings.get_unchecked(root_sid as usize) };
+                    (r.heap_filled_len(), r.heap_cap(), r.heap_is_appendable())
+                };
+                if lhs_len == root_filled {
+                    if root_appendable && total <= root_cap {
+                        // O(1) in-place append into spare tail capacity -> 0 malloc, 0 lhs copy!
+                        let slice_js = unsafe {
+                            let root_mut = self.strings.get_unchecked_mut(root_sid as usize);
+                            let dst = root_mut.0.heap.ptr.add(lhs_len);
+                            std::ptr::copy_nonoverlapping(rhs_ptr, dst, rhs_len);
+                            root_mut.0.heap.filled_len = (total as u32).to_ne_bytes();
+                            if !rhs_is_ascii {
+                                root_mut.0.heap.ascii_flag = 2;
+                            }
+                            JsStr::from_slice_raw(
+                                root_mut.0.heap.ptr as *const u8,
+                                total as u32,
+                                root_sid,
+                                new_ascii_flag,
+                            )
+                        };
+                        self.has_str_slices = true;
+                        return self.alloc_string_slot(slice_js);
+                    }
+                    // Either promoting a regular `0xFF` string into an append chain or old capacity
+                    // exhausted: freeze old buffer (existing slices stay valid forever!) and allocate
+                    // a fresh 2x geometric `0xFF` append buffer.
+                    let new_cap = self.append_grow_cap(total);
+                    let mut out = String::with_capacity(new_cap);
+                    unsafe {
+                        let v = out.as_mut_vec();
+                        let dst = v.as_mut_ptr();
+                        std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+                        std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+                        v.set_len(total);
+                    }
+                    return self.alloc_string_slot(JsStr::from_append_buf(
+                        out,
+                        new_ascii_flag,
+                        true,
+                    ));
+                }
+            }
+        }
+        // First concat reaching >= 48B or branching off an earlier snapshot / pre-checkpoint string:
+        // use pooled buffer for <= 512B (zero malloc) and exact cap for > 512B with `appendable=false`
+        // (avoids 2x RAM waste on one-shot large concats; next tail append promotes to 2x geometric!).
+        let mut out = if let Some(b) = str_pool_bucket_for_len(total) {
+            self.str_pool_demand_mask |= 1u8 << b;
+            match self.str_buf_pool[b].pop() {
+                Some(mut recycled) => {
+                    debug_assert!(recycled.capacity() >= total);
+                    recycled.clear();
+                    recycled
+                }
+                None => String::with_capacity(STR_POOL_CAPS[b]),
+            }
+        } else {
+            String::with_capacity(total)
+        };
+        unsafe {
+            let v = out.as_mut_vec();
+            let dst = v.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+            std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+            v.set_len(total);
+        }
+        self.alloc_string_slot(JsStr::from_append_buf(out, new_ascii_flag, false))
+    }
+
+    /// O(1)-amortized prefix-sharing concatenation of `self.strings[ida]` + borrowed `rhs: &str`.
+    #[inline]
+    pub fn concat_str_id_and_str(&mut self, ida: u32, rhs: &str, rhs_is_ascii: bool) -> u32 {
+        let rhs_len = rhs.len();
+        if rhs_len == 0 {
+            return ida;
+        }
+        let lhs = unsafe { self.strings.get_unchecked(ida as usize) };
+        let lhs_len = lhs.len();
+        if lhs_len == 0 {
+            return self.alloc_str(rhs);
+        }
+        let total = lhs_len.checked_add(rhs_len).expect("JS string length overflow");
+        if total < JS_STR_SLICE_MIN_LEN {
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); JS_STR_SLICE_MIN_LEN];
+            unsafe {
+                let dst = buf.as_mut_ptr() as *mut u8;
+                std::ptr::copy_nonoverlapping(lhs.as_bytes().as_ptr(), dst, lhs_len);
+                std::ptr::copy_nonoverlapping(rhs.as_ptr(), dst.add(lhs_len), rhs_len);
+                let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
+                return self.alloc_str(s);
+            }
+        }
+        let lhs_is_ascii = lhs.is_ascii_fast();
+        let lhs_ptr = lhs.as_bytes().as_ptr();
+        let rhs_ptr = rhs.as_ptr();
+        let lhs_tag = unsafe { lhs.0.bytes[23] };
+        let root_sid_opt = if lhs_tag == JS_STR_HEAP_TAG {
+            Some(ida)
+        } else if lhs_tag == JS_STR_SLICE_TAG {
+            let owner = unsafe { lhs.0.slice.owner_sid };
+            let owner_js = unsafe { self.strings.get_unchecked(owner as usize) };
+            if owner_js.is_heap()
+                && (unsafe { owner_js.0.heap.ptr } as *const u8) == lhs_ptr
+            {
+                Some(owner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ckpt_wm = self
+            .checkpoint_strings_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let new_ascii_flag: u8 = if lhs_is_ascii && rhs_is_ascii { 1 } else { 2 };
+        if let Some(root_sid) = root_sid_opt {
+            if (root_sid as usize) >= ckpt_wm {
+                let (root_filled, root_cap, root_appendable) = {
+                    let r = unsafe { self.strings.get_unchecked(root_sid as usize) };
+                    (r.heap_filled_len(), r.heap_cap(), r.heap_is_appendable())
+                };
+                if lhs_len == root_filled {
+                    if root_appendable && total <= root_cap {
+                        let slice_js = unsafe {
+                            let root_mut = self.strings.get_unchecked_mut(root_sid as usize);
+                            let dst = root_mut.0.heap.ptr.add(lhs_len);
+                            std::ptr::copy_nonoverlapping(rhs_ptr, dst, rhs_len);
+                            root_mut.0.heap.filled_len = (total as u32).to_ne_bytes();
+                            if !rhs_is_ascii {
+                                root_mut.0.heap.ascii_flag = 2;
+                            }
+                            JsStr::from_slice_raw(
+                                root_mut.0.heap.ptr as *const u8,
+                                total as u32,
+                                root_sid,
+                                new_ascii_flag,
+                            )
+                        };
+                        self.has_str_slices = true;
+                        return self.alloc_string_slot(slice_js);
+                    }
+                    let new_cap = self.append_grow_cap(total);
+                    let mut out = String::with_capacity(new_cap);
+                    unsafe {
+                        let v = out.as_mut_vec();
+                        let dst = v.as_mut_ptr();
+                        std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+                        std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+                        v.set_len(total);
+                    }
+                    return self.alloc_string_slot(JsStr::from_append_buf(
+                        out,
+                        new_ascii_flag,
+                        true,
+                    ));
+                }
+            }
+        }
+        let mut out = if let Some(b) = str_pool_bucket_for_len(total) {
+            self.str_pool_demand_mask |= 1u8 << b;
+            match self.str_buf_pool[b].pop() {
+                Some(mut recycled) => {
+                    debug_assert!(recycled.capacity() >= total);
+                    recycled.clear();
+                    recycled
+                }
+                None => String::with_capacity(STR_POOL_CAPS[b]),
+            }
+        } else {
+            String::with_capacity(total)
+        };
+        unsafe {
+            let v = out.as_mut_vec();
+            let dst = v.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+            std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+            v.set_len(total);
+        }
+        self.alloc_string_slot(JsStr::from_append_buf(out, new_ascii_flag, false))
+    }
+
     #[inline(always)]
     pub fn str_ref(&self, id: u32) -> &str {
         self.strings[id as usize].as_str()
@@ -2829,6 +3154,9 @@ impl Heap {
         }
         let obj = JsObject::new(shape, kind, extra);
         if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
@@ -3052,6 +3380,9 @@ impl Heap {
             inline_slots,
         };
         if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
@@ -3084,6 +3415,9 @@ impl Heap {
             inline_slots,
         };
         if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -3125,6 +3459,9 @@ impl Heap {
             ],
         };
         if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -3166,6 +3503,9 @@ impl Heap {
             inline_slots: [v0, v1, v2, v3, Value::UNDEFINED, Value::UNDEFINED],
         };
         if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -3248,6 +3588,7 @@ impl Heap {
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
         self.mark_obj_accessor(oid);
         self.accessors_tracked_len = self.accessors.len();
+        self.accessors_gen = self.accessors_gen.wrapping_add(1);
     }
 
     /// Set or update the getter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
@@ -3261,6 +3602,7 @@ impl Heap {
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
         self.mark_obj_accessor(oid);
         self.accessors_tracked_len = self.accessors.len();
+        self.accessors_gen = self.accessors_gen.wrapping_add(1);
     }
 
     /// Set or update the setter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
@@ -3274,6 +3616,7 @@ impl Heap {
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
         self.mark_obj_accessor(oid);
         self.accessors_tracked_len = self.accessors.len();
+        self.accessors_gen = self.accessors_gen.wrapping_add(1);
     }
 
     /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` synchronized.
@@ -3285,6 +3628,7 @@ impl Heap {
                 self.accessor_atoms_bloom = 0;
             }
             self.accessors_tracked_len = self.accessors.len();
+            self.accessors_gen = self.accessors_gen.wrapping_add(1);
         }
         prev
     }
@@ -3309,6 +3653,7 @@ impl Heap {
         }
         self.accessor_atoms_bloom = bloom;
         self.accessors_tracked_len = self.accessors.len();
+        self.accessors_gen = self.accessors_gen.wrapping_add(1);
     }
 
     #[inline]
@@ -3486,6 +3831,9 @@ impl Heap {
             ],
         };
         let oid = if let Some(id) = self.free_objects.pop() {
+            if self.gc_scratch.card_table_active {
+                self.gc_scratch.clear_old_object(id);
+            }
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -4285,6 +4633,9 @@ impl Heap {
             if ov_id == NO_OVERFLOW {
                 ov_id = self.alloc_overflow_with_cap(8);
                 self.objects[obj_id as usize].overflow = ov_id;
+                // Newly attached young overflow vector on an existing object must dirty its card
+                // even when `val` is a primitive so Minor GC marks `ov_id`!
+                self.mark_card_dirty(obj_id);
             }
             let ov = &mut self.overflow_slots[ov_id as usize];
             let mut grow_bytes = 0usize;
@@ -4365,6 +4716,7 @@ impl Heap {
             } else {
                 let id = self.alloc_overflow_from_slice(&vals[INLINE_SLOTS..]);
                 self.objects[obj_id as usize].overflow = id;
+                self.mark_card_dirty(obj_id);
             }
         } else {
             self.objects[obj_id as usize].overflow = NO_OVERFLOW;
@@ -4411,10 +4763,13 @@ impl Heap {
     /// Returns approximate physical `ObjectsArena` bytes advised via `madvise(MADV_DONTNEED)`.
     pub fn shrink_after_checkpoint_restore(&mut self) -> usize {
         #[inline]
-        fn shrink_vec<T>(v: &mut Vec<T>, min_keep: usize) {
+        fn shrink_vec<T>(v: &mut Vec<T>, min_keep: usize) -> bool {
             let target = v.len().saturating_mul(2).max(min_keep);
             if v.capacity() > target.saturating_mul(2) {
                 v.shrink_to(target);
+                true
+            } else {
+                false
             }
         }
         #[inline]
@@ -4442,11 +4797,11 @@ impl Heap {
 
         shrink_vec(&mut self.strings, 2048);
         shrink_map(&mut self.str_intern, 2048);
-        shrink_vec(&mut self.arrays, 1024);
+        let shrank_arrays = shrink_vec(&mut self.arrays, 1024);
         shrink_vec(&mut self.array_headers, 1024);
-        shrink_vec(&mut self.overflow_slots, 1024);
+        let shrank_overflow = shrink_vec(&mut self.overflow_slots, 1024);
         shrink_vec(&mut self.overflow_headers, 1024);
-        shrink_vec(&mut self.closures, 1024);
+        let shrank_closures = shrink_vec(&mut self.closures, 1024);
         shrink_vec(&mut self.closure_headers, 1024);
         shrink_vec(&mut self.upvalues, 1024);
         shrink_vec(&mut self.native_fns, 512);
@@ -4497,10 +4852,16 @@ impl Heap {
         shrink_map(&mut self.shape_keys_cache, 128);
         shrink_map(&mut self.shape_own_keys_cache, 128);
 
-        // Re-sync side header tables in case `arrays`/`overflow_slots`/`closures` shrank or moved
-        self.sync_all_array_headers();
-        self.sync_all_overflow_headers();
-        self.sync_all_closure_headers();
+        // Re-sync side header tables ONLY when the backing Vec actually shrank/reallocated
+        if shrank_arrays {
+            self.sync_all_array_headers();
+        }
+        if shrank_overflow {
+            self.sync_all_overflow_headers();
+        }
+        if shrank_closures {
+            self.sync_all_closure_headers();
+        }
         advised_bytes
     }
 }

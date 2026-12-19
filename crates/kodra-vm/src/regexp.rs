@@ -10850,6 +10850,215 @@ impl RxCompiler {
 }
 
 // ============================================================================
+// Static Non-ASCII & Simple Range Analysis (O(1) ASCII Skip / Direct UTF-8 Strip)
+// ============================================================================
+
+fn class_item_requires_non_ascii(
+    item: ClassItem,
+    ignore_case: bool,
+    unicode: bool,
+    v_mode: bool,
+) -> bool {
+    match item {
+        ClassItem::Single(c) => {
+            if c < 0x80 {
+                return false;
+            }
+            if !ignore_case {
+                return true;
+            }
+            !(0u32..128).any(|b| chars_eq_u32(b, c, true, unicode))
+        }
+        ClassItem::Range(lo, hi) => {
+            if lo < 0x80 || lo > hi {
+                return false;
+            }
+            if !ignore_case {
+                return true;
+            }
+            !(0u32..128).any(|b| match_class_item(item, b, true, unicode, v_mode))
+        }
+        ClassItem::Digit(_) | ClassItem::Word(_) | ClassItem::Space(_) => false,
+        ClassItem::UnicodeProp(prop, pos) => {
+            !(0u32..128).any(|b| match_unicode_prop_u32(prop, pos, b, ignore_case, v_mode))
+        }
+    }
+}
+
+fn node_requires_non_ascii(node: &Node, ignore_case: bool, unicode: bool, v_mode: bool) -> bool {
+    match node {
+        Node::Char(cp) => {
+            if *cp < 0x80 {
+                return false;
+            }
+            if !ignore_case {
+                return true;
+            }
+            !(0u32..128).any(|b| chars_eq_u32(b, *cp, true, unicode))
+        }
+        Node::CharClass(cls) => {
+            !cls.negated
+                && !cls.items.is_empty()
+                && cls
+                    .items
+                    .iter()
+                    .all(|&it| class_item_requires_non_ascii(it, ignore_case, unicode, v_mode))
+        }
+        Node::BuiltinClass(it) => class_item_requires_non_ascii(*it, ignore_case, unicode, v_mode),
+        Node::Group { body, .. } => node_requires_non_ascii(body, ignore_case, unicode, v_mode),
+        Node::ModifierGroup { set_ic, body, .. } => {
+            let ic = set_ic.unwrap_or(ignore_case);
+            node_requires_non_ascii(body, ic, unicode, v_mode)
+        }
+        Node::Seq(xs) => xs
+            .iter()
+            .any(|x| node_requires_non_ascii(x, ignore_case, unicode, v_mode)),
+        Node::Alt(branches) => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|b| node_requires_non_ascii(b, ignore_case, unicode, v_mode))
+        }
+        Node::Repeat { body, min, .. } => {
+            *min >= 1 && node_requires_non_ascii(body, ignore_case, unicode, v_mode)
+        }
+        Node::Empty
+        | Node::Dot
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBoundary(_)
+        | Node::VClass(_)
+        | Node::DecimalEscape(_, _)
+        | Node::NamedBackref(_)
+        | Node::Backref(_)
+        | Node::MultiBackref(_)
+        | Node::Lookaround { .. } => false,
+    }
+}
+
+/// Fast compiled representation of a single non-negated BMP non-surrogate character class
+/// (e.g. `/[\u0300-\u036f]/g` or `/[áàâãäéèêëíìîïóòôõöúùûüçñ]/g`) with `!ignore_case`.
+pub struct SingleBmpClass {
+    /// 512-bit direct lookup bitmap covering `U+0000..=U+01FF` (1-cycle membership test).
+    pub low_bits: [u64; 8],
+    /// Sorted inclusive non-overlapping ranges `(lo, hi)` in `0x0200..=0xD7FF`.
+    pub high_ranges: Box<[(u32, u32)]>,
+    /// `true` iff pattern is `[...]+`, `false` iff `[...]`.
+    pub is_plus: bool,
+    /// Minimum matching code point (`>= 0x80` enables instant byte skip of all ASCII bytes).
+    pub min_cp: u32,
+}
+
+impl SingleBmpClass {
+    #[inline(always)]
+    pub fn contains(&self, cp: u32) -> bool {
+        if cp < 512 {
+            (self.low_bits[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0
+        } else {
+            for &(lo, hi) in self.high_ranges.iter() {
+                if cp < lo {
+                    return false;
+                }
+                if cp <= hi {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn extract_single_bmp_class(ast: &Node, ignore_case: bool) -> Option<SingleBmpClass> {
+    if ignore_case {
+        return None;
+    }
+    let mut cur = ast;
+    loop {
+        match cur {
+            Node::Group { index: None, body } => cur = body,
+            Node::Seq(xs) if xs.len() == 1 => cur = &xs[0],
+            _ => break,
+        }
+    }
+    let (inner, is_plus) = match cur {
+        Node::Repeat {
+            body,
+            min: 1,
+            max: None,
+            greedy: true,
+            ..
+        } => {
+            let mut b = body.as_ref();
+            loop {
+                match b {
+                    Node::Group { index: None, body } => b = body,
+                    Node::Seq(xs) if xs.len() == 1 => b = &xs[0],
+                    _ => break,
+                }
+            }
+            (b, true)
+        }
+        other => (other, false),
+    };
+    let Node::CharClass(cls) = inner else {
+        return None;
+    };
+    if cls.negated || cls.items.is_empty() {
+        return None;
+    }
+    let mut low_bits = [0u64; 8];
+    let mut high_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut min_cp = u32::MAX;
+    for &item in &cls.items {
+        let (lo, hi) = match item {
+            ClassItem::Single(c) => (c, c),
+            ClassItem::Range(lo, hi) if lo <= hi => (lo, hi),
+            _ => return None,
+        };
+        if hi > 0xD7FF {
+            return None;
+        }
+        if lo < min_cp {
+            min_cp = lo;
+        }
+        if lo < 512 {
+            let low_end = hi.min(511);
+            for c in lo..=low_end {
+                low_bits[(c >> 6) as usize] |= 1u64 << (c & 63);
+            }
+        }
+        if hi >= 512 {
+            high_ranges.push((lo.max(512), hi));
+        }
+    }
+    if min_cp == u32::MAX {
+        return None;
+    }
+    if high_ranges.len() > 1 {
+        high_ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(high_ranges.len());
+        for (lo, hi) in high_ranges {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1.saturating_add(1) {
+                    if hi > last.1 {
+                        last.1 = hi;
+                    }
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        high_ranges = merged;
+    }
+    Some(SingleBmpClass {
+        low_bits,
+        high_ranges: high_ranges.into_boxed_slice(),
+        is_plus,
+        min_cp,
+    })
+}
+
+// ============================================================================
 // CompiledRegex (Rc-backed, Cached, Deref to CompiledRegexInner)
 // ============================================================================
 
@@ -10863,6 +11072,11 @@ pub struct CompiledRegexInner {
     pub flags: RegExpFlags,
     pub num_captures: usize,
     pub group_names: Vec<Option<String>>,
+    /// Statically proven `true` iff this regex CANNOT match any pure-ASCII string (`0x00..=0x7F`).
+    pub requires_non_ascii: bool,
+    /// Optional fast single-char BMP class table (e.g. `/[\u0300-\u036f]/g`, `/[áàâã...]/g`)
+    /// enabling zero-Match-Array single-pass UTF-8 string & callback replacements!
+    pub single_bmp_class: Option<SingleBmpClass>,
     has_named: bool,
     force_unicode_engine: bool,
     // ASCII fast engine
@@ -11143,6 +11357,9 @@ impl CompiledRegex {
         let anchored_start_unicode = is_anchored_start(&ast, flags.multiline);
 
         let is_unicode = flags.unicode || flags.unicode_sets;
+        let requires_non_ascii =
+            node_requires_non_ascii(&ast, flags.ignore_case, is_unicode, flags.unicode_sets);
+        let single_bmp_class = extract_single_bmp_class(&ast, flags.ignore_case);
         // 1. Compile ASCII fast bytecode + peephole superinstruction fusion
         let mut ascii_comp = AsciiCompiler::new(is_unicode, flags.unicode_sets, num_captures);
         ascii_comp.emit_node(
@@ -11261,6 +11478,8 @@ impl CompiledRegex {
             flags,
             num_captures,
             group_names,
+            requires_non_ascii,
+            single_bmp_class,
             has_named,
             force_unicode_engine,
             ascii_code: ascii_comp.code,
@@ -11431,7 +11650,7 @@ impl CompiledRegexInner {
         start_pos: usize,
         sticky: bool,
     ) -> Option<(usize, usize)> {
-        if start_pos > bytes.len() {
+        if self.requires_non_ascii || start_pos > bytes.len() {
             return None;
         }
         if self.force_unicode_engine {
@@ -11770,7 +11989,7 @@ impl CompiledRegexInner {
         out: &mut AsciiMatch,
     ) -> bool {
         let len = bytes.len();
-        if start_pos > len {
+        if self.requires_non_ascii || start_pos > len {
             return false;
         }
         if self.force_unicode_engine {

@@ -1340,6 +1340,7 @@ fn enter_jit_closure(vm: &mut Vm, cb_oid: u32) -> (u32, *const u32) {
     vm.jit_closure_uv_ptr = vm.heap.closures[cid].upvalues.as_ptr();
     vm.pending_exception_bits = 0;
     vm.sync_jit_ptrs();
+    vm.jit_ran_since_gc = true;
     vm.jit_depth += 1;
     prev
 }
@@ -11653,53 +11654,141 @@ fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
-fn str_locale_compare(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let a = require_str_this(vm, this)?;
-    let b = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let ord = {
-        let mut ca = a.chars();
-        let mut cb = b.chars();
-        let mut primary = std::cmp::Ordering::Equal;
-        let mut case_tie = std::cmp::Ordering::Equal;
-        loop {
-            match (ca.next(), cb.next()) {
-                (None, None) => break,
-                (None, Some(_)) => {
-                    primary = std::cmp::Ordering::Less;
+#[inline]
+fn locale_compare_ascii_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let min_len = a.len().min(b.len());
+    let mut i = 0usize;
+    let mut case_tie = std::cmp::Ordering::Equal;
+    // Fast 8-byte SWAR equal-prefix skip
+    while i + 8 <= min_len {
+        let wa = u64::from_ne_bytes(unsafe { *(a.as_ptr().add(i) as *const [u8; 8]) });
+        let wb = u64::from_ne_bytes(unsafe { *(b.as_ptr().add(i) as *const [u8; 8]) });
+        if wa != wb {
+            break;
+        }
+        i += 8;
+    }
+    while i < min_len {
+        let x = unsafe { *a.get_unchecked(i) };
+        let y = unsafe { *b.get_unchecked(i) };
+        if x != y {
+            let lx = x.to_ascii_lowercase();
+            let ly = y.to_ascii_lowercase();
+            if lx != ly {
+                return lx.cmp(&ly);
+            }
+            if case_tie == std::cmp::Ordering::Equal {
+                case_tie = if x.is_ascii_lowercase() {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+        }
+        i += 1;
+    }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => case_tie,
+        ord => ord,
+    }
+}
+
+#[inline]
+fn locale_compare_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ca = a.chars();
+    let mut cb = b.chars();
+    let mut primary = std::cmp::Ordering::Equal;
+    let mut case_tie = std::cmp::Ordering::Equal;
+    loop {
+        match (ca.next(), cb.next()) {
+            (None, None) => break,
+            (None, Some(_)) => {
+                primary = std::cmp::Ordering::Less;
+                break;
+            }
+            (Some(_), None) => {
+                primary = std::cmp::Ordering::Greater;
+                break;
+            }
+            (Some(x), Some(y)) => {
+                if x == y {
+                    continue;
+                }
+                let lx = if x.is_ascii() {
+                    x.to_ascii_lowercase()
+                } else {
+                    x.to_lowercase().next().unwrap_or(x)
+                };
+                let ly = if y.is_ascii() {
+                    y.to_ascii_lowercase()
+                } else {
+                    y.to_lowercase().next().unwrap_or(y)
+                };
+                if lx != ly {
+                    primary = lx.cmp(&ly);
                     break;
                 }
-                (Some(_), None) => {
-                    primary = std::cmp::Ordering::Greater;
-                    break;
-                }
-                (Some(x), Some(y)) => {
-                    if x == y {
-                        continue;
-                    }
-                    let lx = x.to_lowercase().next().unwrap_or(x);
-                    let ly = y.to_lowercase().next().unwrap_or(y);
-                    if lx != ly {
-                        primary = lx.cmp(&ly);
-                        break;
-                    }
-                    if case_tie == std::cmp::Ordering::Equal {
-                        let x_lower = x.is_lowercase();
-                        let y_lower = y.is_lowercase();
-                        case_tie = if x_lower && !y_lower {
-                            std::cmp::Ordering::Less
-                        } else if !x_lower && y_lower {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            x.cmp(&y)
-                        };
-                    }
+                if case_tie == std::cmp::Ordering::Equal {
+                    let x_lower = x.is_lowercase();
+                    let y_lower = y.is_lowercase();
+                    case_tie = if x_lower && !y_lower {
+                        std::cmp::Ordering::Less
+                    } else if !x_lower && y_lower {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        x.cmp(&y)
+                    };
                 }
             }
         }
-        if primary != std::cmp::Ordering::Equal {
-            primary
+    }
+    if primary != std::cmp::Ordering::Equal {
+        primary
+    } else {
+        case_tie
+    }
+}
+
+fn str_locale_compare(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let ord = if let (Some(aid), Some(bid)) = (this.as_str_id(), arg0.as_str_id()) {
+        if aid == bid {
+            return Ok(Value::from_int(0));
+        }
+        let ja = &vm.heap.strings[aid as usize];
+        let jb = &vm.heap.strings[bid as usize];
+        if args.get(2).is_none_or(|v| v.is_undefined())
+            && ja.is_ascii_fast()
+            && jb.is_ascii_fast()
+        {
+            locale_compare_ascii_bytes(ja.as_bytes(), jb.as_bytes())
         } else {
-            case_tie
+            locale_compare_str(ja.as_str(), jb.as_str())
+        }
+    } else if let Some(aid) = this.as_str_id() {
+        let b = to_string_checked(vm, arg0)?;
+        let ja = &vm.heap.strings[aid as usize];
+        if args.get(2).is_none_or(|v| v.is_undefined()) && ja.is_ascii_fast() && b.is_ascii() {
+            locale_compare_ascii_bytes(ja.as_bytes(), b.as_bytes())
+        } else {
+            locale_compare_str(ja.as_str(), &b)
+        }
+    } else {
+        let a = require_str_this(vm, this)?;
+        if let Some(bid) = arg0.as_str_id() {
+            let jb = &vm.heap.strings[bid as usize];
+            if args.get(2).is_none_or(|v| v.is_undefined()) && a.is_ascii() && jb.is_ascii_fast() {
+                locale_compare_ascii_bytes(a.as_bytes(), jb.as_bytes())
+            } else {
+                locale_compare_str(&a, jb.as_str())
+            }
+        } else {
+            let b = to_string_checked(vm, arg0)?;
+            if args.get(2).is_none_or(|v| v.is_undefined()) && a.is_ascii() && b.is_ascii() {
+                locale_compare_ascii_bytes(a.as_bytes(), b.as_bytes())
+            } else {
+                locale_compare_str(&a, &b)
+            }
         }
     };
     let res = match ord {
@@ -12164,58 +12253,133 @@ fn normalize_unicode_latin(s: &str, compat: bool, recompose: bool) -> String {
     out
 }
 
+enum NfdFastResult {
+    Unchanged,
+    Replaced(String),
+    Fallback,
+}
+
+/// Single-pass NFD fast path streaming Latin-1 + Latin Extended-A decompositions directly into
+/// one pre-sized `String` without building intermediate `String` clones or `Vec<char>` buffers.
+/// Falls back to full canonical decomposition + CCC sort if any pre-existing combining mark is found.
+#[inline]
+fn normalize_nfd_latin_fast(s: &str) -> NfdFastResult {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut copied_up_to = 0usize;
+    let mut out: Option<String> = None;
+    while i < len {
+        let b = unsafe { *bytes.get_unchecked(i) };
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        // SAFETY: `i` is always on a valid UTF-8 char boundary.
+        let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
+        let clen = ch.len_utf8();
+        if combining_class(ch) != 0 {
+            return NfdFastResult::Fallback;
+        }
+        if let Some((base, comb)) = decompose_canonical_latin(ch) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(len.saturating_add(16)));
+            if i > copied_up_to {
+                buf.push_str(unsafe { s.get_unchecked(copied_up_to..i) });
+            }
+            buf.push(base);
+            buf.push(comb);
+            copied_up_to = i + clen;
+        }
+        i += clen;
+    }
+    match out {
+        None => NfdFastResult::Unchanged,
+        Some(mut buf) => {
+            if copied_up_to < len {
+                buf.push_str(unsafe { s.get_unchecked(copied_up_to..len) });
+            }
+            NfdFastResult::Replaced(buf)
+        }
+    }
+}
+
+#[inline]
+fn parse_normalize_form_str(form: &str) -> Option<(bool, bool)> {
+    match form {
+        "NFC" => Some((false, true)),
+        "NFD" => Some((false, false)),
+        "NFKC" => Some((true, true)),
+        "NFKD" => Some((true, false)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn resolve_normalize_form(vm: &mut Vm, arg: Option<Value>) -> Result<(bool, bool), Value> {
+    let form_opt = match arg {
+        None => Some((false, true)),
+        Some(v) if v.is_undefined() => Some((false, true)),
+        Some(v) => {
+            if let Some(fsid) = v.as_str_id() {
+                parse_normalize_form_str(vm.heap.strings[fsid as usize].as_str())
+            } else {
+                let form_owned = to_string_checked(vm, v)?;
+                parse_normalize_form_str(&form_owned)
+            }
+        }
+    };
+    form_opt.ok_or_else(|| {
+        throw_error_kind(
+            vm,
+            "RangeError",
+            "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+        )
+    })
+}
+
 fn str_normalize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     // ECMA-262 22.1.3.14: RequireObjectCoercible(this) & ToString(this) MUST precede ToString(form)!
     if let Some(sid) = this.as_str_id() {
-        let form = match args.first().copied() {
-            Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
-            _ => "NFC".to_owned(),
-        };
-        let (compat, recompose) = match form.as_str() {
-            "NFC" => (false, true),
-            "NFD" => (false, false),
-            "NFKC" => (true, true),
-            "NFKD" => (true, false),
-            _ => {
-                return Err(throw_error_kind(
-                    vm,
-                    "RangeError",
-                    "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
-                ));
-            }
-        };
+        let (compat, recompose) = resolve_normalize_form(vm, args.first().copied())?;
         // O(1) zero-alloc fast path for pure-ASCII JS strings (ASCII is invariant under all 4 forms!)
         let js = &vm.heap.strings[sid as usize];
         if js.is_ascii_fast() {
             return Ok(this);
         }
-        let owned = js.as_str().to_owned();
-        let normalized = normalize_unicode_latin(&owned, compat, recompose);
-        if normalized == owned {
+        let s = js.as_str();
+        if !compat && !recompose {
+            match normalize_nfd_latin_fast(s) {
+                NfdFastResult::Unchanged => return Ok(this),
+                NfdFastResult::Replaced(buf) => {
+                    return Ok(Value::from_str_id(vm.heap.alloc_string(buf)));
+                }
+                NfdFastResult::Fallback => {}
+            }
+        } else if !compat && recompose {
+            // NFC with zero combining marks in input is always invariant under canonical Latin tables.
+            if !s.chars().any(|c| combining_class(c) != 0) {
+                return Ok(this);
+            }
+        }
+        let normalized = normalize_unicode_latin(s, compat, recompose);
+        if normalized == s {
             return Ok(this);
         }
         return Ok(Value::from_str_id(vm.heap.alloc_string(normalized)));
     }
     let s = require_str_this(vm, this)?;
-    let form = match args.first().copied() {
-        Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
-        _ => "NFC".to_owned(),
-    };
-    let (compat, recompose) = match form.as_str() {
-        "NFC" => (false, true),
-        "NFD" => (false, false),
-        "NFKC" => (true, true),
-        "NFKD" => (true, false),
-        _ => {
-            return Err(throw_error_kind(
-                vm,
-                "RangeError",
-                "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
-            ));
-        }
-    };
+    let (compat, recompose) = resolve_normalize_form(vm, args.first().copied())?;
     if s.is_ascii() {
         return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
+    }
+    if !compat && !recompose {
+        match normalize_nfd_latin_fast(&s) {
+            NfdFastResult::Unchanged => return Ok(Value::from_str_id(vm.heap.alloc_string(s))),
+            NfdFastResult::Replaced(buf) => {
+                return Ok(Value::from_str_id(vm.heap.alloc_string(buf)));
+            }
+            NfdFastResult::Fallback => {}
+        }
     }
     let normalized = normalize_unicode_latin(&s, compat, recompose);
     Ok(Value::from_str_id(vm.heap.alloc_string(normalized)))
@@ -23617,6 +23781,173 @@ fn regexp_sym_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
     Ok(Value::from_obj_id(iter_oid))
 }
 
+/// Single-pass UTF-8 deletion / `$`-free literal replacement for a global non-sticky BMP class
+/// `/[...]/g` or greedy `/[...]+/g` (e.g. `/[\u0300-\u036f]/g`, `/[áàâã...]/g`).
+/// Returns `None` iff zero characters matched (so caller can return `arg0` directly with 0 allocs).
+#[inline]
+fn replace_single_bmp_class_str(
+    s: &str,
+    cls: &regexp_engine::SingleBmpClass,
+    repl: &str,
+) -> Option<String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let skip_ascii = cls.min_cp >= 0x80;
+    let is_plus = cls.is_plus;
+    let mut i = 0usize;
+    let mut copied_up_to = 0usize;
+    let mut out: Option<String> = None;
+    while i < len {
+        if skip_ascii {
+            while i < len && unsafe { *bytes.get_unchecked(i) } < 0x80 {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+        }
+        let b = unsafe { *bytes.get_unchecked(i) };
+        let (cp, clen) = if b < 0x80 {
+            (b as u32, 1usize)
+        } else if b < 0xE0 {
+            let b1 = unsafe { *bytes.get_unchecked(i + 1) };
+            ((((b & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32), 2usize)
+        } else {
+            let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
+            (ch as u32, ch.len_utf8())
+        };
+        if cls.contains(cp) {
+            let match_start = i;
+            i += clen;
+            if is_plus && !repl.is_empty() {
+                while i < len {
+                    let nb = unsafe { *bytes.get_unchecked(i) };
+                    if skip_ascii && nb < 0x80 {
+                        break;
+                    }
+                    let (ncp, nclen) = if nb < 0x80 {
+                        (nb as u32, 1usize)
+                    } else if nb < 0xE0 {
+                        let nb1 = unsafe { *bytes.get_unchecked(i + 1) };
+                        ((((nb & 0x1F) as u32) << 6) | ((nb1 & 0x3F) as u32), 2usize)
+                    } else {
+                        let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
+                        (ch as u32, ch.len_utf8())
+                    };
+                    if !cls.contains(ncp) {
+                        break;
+                    }
+                    i += nclen;
+                }
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+            if match_start > copied_up_to {
+                buf.push_str(unsafe { s.get_unchecked(copied_up_to..match_start) });
+            }
+            if !repl.is_empty() {
+                buf.push_str(repl);
+            }
+            copied_up_to = i;
+        } else {
+            i += clen;
+        }
+    }
+    if let Some(mut buf) = out {
+        if copied_up_to < len {
+            buf.push_str(unsafe { s.get_unchecked(copied_up_to..len) });
+        }
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Single-pass UTF-8 match collector for global non-sticky BMP class callback replacements.
+/// Returns `(byte_start, byte_end, utf16_pos)` tuples without building `InputText` or Match Arrays.
+#[inline]
+fn collect_single_bmp_class_matches(
+    s: &str,
+    cls: &regexp_engine::SingleBmpClass,
+) -> Vec<(usize, usize, usize)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let skip_ascii = cls.min_cp >= 0x80;
+    let is_plus = cls.is_plus;
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut u16_pos = 0usize;
+    while i < len {
+        if skip_ascii {
+            let start = i;
+            while i < len && unsafe { *bytes.get_unchecked(i) } < 0x80 {
+                i += 1;
+            }
+            u16_pos += i - start;
+            if i >= len {
+                break;
+            }
+        }
+        let b = unsafe { *bytes.get_unchecked(i) };
+        let (cp, clen, u16_len) = if b < 0x80 {
+            (b as u32, 1usize, 1usize)
+        } else if b < 0xE0 {
+            let b1 = unsafe { *bytes.get_unchecked(i + 1) };
+            (
+                (((b & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32),
+                2usize,
+                1usize,
+            )
+        } else if b < 0xF0 {
+            let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
+            (ch as u32, 3usize, 1usize)
+        } else {
+            // 4-byte UTF-8 (>= U+10000): surrogate pair (2 UTF-16 code units), never in BMP class.
+            i += 4;
+            u16_pos += 2;
+            continue;
+        };
+        if cls.contains(cp) {
+            let match_start = i;
+            let match_u16_pos = u16_pos;
+            i += clen;
+            u16_pos += u16_len;
+            if is_plus {
+                while i < len {
+                    let nb = unsafe { *bytes.get_unchecked(i) };
+                    if skip_ascii && nb < 0x80 {
+                        break;
+                    }
+                    let (ncp, nclen, nu16) = if nb < 0x80 {
+                        (nb as u32, 1usize, 1usize)
+                    } else if nb < 0xE0 {
+                        let nb1 = unsafe { *bytes.get_unchecked(i + 1) };
+                        (
+                            (((nb & 0x1F) as u32) << 6) | ((nb1 & 0x3F) as u32),
+                            2usize,
+                            1usize,
+                        )
+                    } else if nb < 0xF0 {
+                        let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
+                        (ch as u32, 3usize, 1usize)
+                    } else {
+                        break;
+                    };
+                    if !cls.contains(ncp) {
+                        break;
+                    }
+                    i += nclen;
+                    u16_pos += nu16;
+                }
+            }
+            matches.push((match_start, i, match_u16_pos));
+        } else {
+            i += clen;
+            u16_pos += u16_len;
+        }
+    }
+    matches
+}
+
 #[inline]
 fn regexp_sym_replace_direct(
     vm: &mut Vm,
@@ -23625,196 +23956,396 @@ fn regexp_sym_replace_direct(
     repl_arg: Value,
     exec_clean: bool,
 ) -> Result<Value, Value> {
-    if exec_clean && arg0.is_str() && repl_arg.is_str() {
-        let ex = vm.heap.objects[oid as usize].extra as usize;
-        let s_sid = arg0.as_str_id().unwrap();
-        let r_sid = repl_arg.as_str_id().unwrap();
-        if vm.heap.strings[s_sid as usize].is_ascii_cached() {
+    if exec_clean && arg0.is_str() {
+        // ECMA-262 §22.2.6.10 step 6: non-callable Objects and Symbols may throw or side-effect
+        // during `ToString(replaceValue)`, so only bypass §22.2.6.10 when `repl_arg` is a string,
+        // callable, or side-effect-free primitive!
+        let repl_is_str = repl_arg.is_str();
+        let repl_is_fn = !repl_is_str && is_callable(vm, repl_arg);
+        let repl_no_side_effect = repl_is_str
+            || repl_is_fn
+            || repl_arg.is_number()
+            || repl_arg.is_bool()
+            || repl_arg.is_nullish();
+        if repl_no_side_effect {
+            let ex = vm.heap.objects[oid as usize].extra as usize;
+            let s_sid = arg0.as_str_id().unwrap();
             if !vm.heap.has_regexp_compiled(ex) {
                 vm.heap
                     .populate_regexp_compiled(ex)
                     .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
             }
-            enum ReplacePlan {
-                NoMatch {
-                    update_li: bool,
-                },
-                Single3Part {
-                    update_li: bool,
-                    li: usize,
-                    ms: usize,
-                    me: usize,
-                },
-                Owned {
-                    update_li: bool,
-                    li: usize,
-                    out: String,
-                },
-            }
-            let plan = {
-                let compiled = unsafe {
+            let is_ascii = vm.heap.strings[s_sid as usize].is_ascii_fast();
+            let (requires_non_ascii, has_bmp_cls, global, sticky) = {
+                let c = unsafe {
                     vm.heap
                         .regexp_compiled
                         .get_unchecked(ex)
                         .as_ref()
                         .unwrap_unchecked()
                 };
-                let stored_li = vm.heap.regexps[ex].last_index;
-                let s = vm.heap.strings[s_sid as usize].as_str();
-                let bytes = s.as_bytes();
-                let repl = vm.heap.strings[r_sid as usize].as_str();
-                let rb = repl.as_bytes();
-                let has_dollar = find_byte_fast(rb, b'$').is_some();
-                let global = compiled.flags.global;
-                let sticky = compiled.flags.sticky;
-                let update_li = global || sticky;
-                let start_pos = if !global && sticky { stored_li } else { 0 };
-                if start_pos > bytes.len() {
-                    ReplacePlan::NoMatch { update_li }
-                } else if !has_dollar {
-                    if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky) {
-                        let second = if global {
-                            let next_pos = if me == ms {
-                                if me >= bytes.len() {
-                                    None
+                (
+                    c.requires_non_ascii,
+                    c.single_bmp_class.is_some(),
+                    c.flags.global,
+                    c.flags.sticky,
+                )
+            };
+
+            // Fast Path 1: O(1) pure-ASCII rejection for non-ASCII patterns (works for BOTH string & closure replacers!)
+            if requires_non_ascii && is_ascii {
+                if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                    vm.heap.regexps[ex].last_index = 0;
+                }
+                return Ok(arg0);
+            }
+
+            // Fast Path 2: Single-pass UTF-8 string OR callback replacement for global non-sticky
+            // single BMP char-class regexes (e.g. `/[\u0300-\u036f]/g`, `/[áàâã...]/g`).
+            if has_bmp_cls && (repl_is_str || repl_is_fn) && global && !sticky {
+                if repl_is_str {
+                    let r_sid = repl_arg.as_str_id().unwrap();
+                    let repl_empty = r_sid == 0;
+                    let repl_bytes = vm.heap.strings[r_sid as usize].as_bytes();
+                    let s_len = vm.heap.strings[s_sid as usize].len();
+                    let oom_safe = vm.heap.max_heap_bytes == 0
+                        || repl_empty
+                        || !vm
+                            .heap
+                            .would_exceed_memory_limit(s_len.saturating_mul(repl_bytes.len()));
+                    let can_fast =
+                        oom_safe && (repl_empty || find_byte_fast(repl_bytes, b'$').is_none());
+                    if can_fast {
+                        if vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                        let replaced = {
+                            let c = unsafe {
+                                vm.heap
+                                    .regexp_compiled
+                                    .get_unchecked(ex)
+                                    .as_ref()
+                                    .unwrap_unchecked()
+                            };
+                            let cls = unsafe { c.single_bmp_class.as_ref().unwrap_unchecked() };
+                            if is_ascii && cls.min_cp >= 0x80 {
+                                None
+                            } else {
+                                let s = vm.heap.strings[s_sid as usize].as_str();
+                                let repl = vm.heap.strings[r_sid as usize].as_str();
+                                replace_single_bmp_class_str(s, cls, repl)
+                            }
+                        };
+                        return match replaced {
+                            None => Ok(arg0),
+                            Some(out) => {
+                                if out.is_empty() {
+                                    Ok(Value::from_str_id(0))
                                 } else {
-                                    Some(me + 1)
+                                    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+                                }
+                            }
+                        };
+                    }
+                } else {
+                    // Callback replacement (`repl_is_fn`): zero Match Array JsObjects, zero InputText!
+                    let matches = {
+                        let c = unsafe {
+                            vm.heap
+                                .regexp_compiled
+                                .get_unchecked(ex)
+                                .as_ref()
+                                .unwrap_unchecked()
+                        };
+                        let cls = unsafe { c.single_bmp_class.as_ref().unwrap_unchecked() };
+                        if is_ascii && cls.min_cp >= 0x80 {
+                            Vec::new()
+                        } else {
+                            let s = vm.heap.strings[s_sid as usize].as_str();
+                            collect_single_bmp_class_matches(s, cls)
+                        }
+                    };
+                    // ECMA-262 §22.2.6.10: global replace resets `lastIndex = 0` before calling replacer
+                    if vm.heap.regexps[ex].last_index != 0 {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                    if matches.is_empty() {
+                        return Ok(arg0);
+                    }
+                    let s_len = vm.heap.strings[s_sid as usize].len();
+                    let mut out = String::with_capacity(s_len);
+                    let mut cursor = 0usize;
+                    let roots_base = vm.temp_roots.len();
+                    vm.temp_roots.push(arg0);
+                    vm.temp_roots.push(repl_arg);
+                    for (bs, be, u16_pos) in matches {
+                        if bs > cursor {
+                            let s = vm.heap.strings[s_sid as usize].as_str();
+                            out.push_str(unsafe { s.get_unchecked(cursor..bs) });
+                        }
+                        let matched_sid = vm.heap.alloc_str_slice_from_parent(s_sid, bs, be);
+                        let pos_val = if u16_pos <= i32::MAX as usize {
+                            Value::from_int(u16_pos as i32)
+                        } else {
+                            Value::from_number(u16_pos as f64)
+                        };
+                        let call_args = [Value::from_str_id(matched_sid), pos_val, arg0];
+                        let rv = match vm.call_value(repl_arg, Value::UNDEFINED, &call_args) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                vm.temp_roots.truncate(roots_base);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(rv_sid) = rv.as_str_id() {
+                            out.push_str(vm.heap.strings[rv_sid as usize].as_str());
+                        } else {
+                            let r_owned = match to_string_checked(vm, rv) {
+                                Ok(rs) => rs,
+                                Err(e) => {
+                                    vm.temp_roots.truncate(roots_base);
+                                    return Err(e);
+                                }
+                            };
+                            out.push_str(&r_owned);
+                        }
+                        if vm.heap.max_heap_bytes != 0
+                            && vm.heap.would_exceed_memory_limit(out.len())
+                        {
+                            vm.temp_roots.truncate(roots_base);
+                            let used = vm.heap.allocated_bytes.saturating_add(out.len());
+                            return Err(vm.trigger_termination(
+                                crate::sandbox::TerminationReason::OutOfMemory {
+                                    used_bytes: used,
+                                    limit_bytes: vm.heap.max_heap_bytes,
+                                },
+                            ));
+                        }
+                        cursor = be;
+                    }
+                    vm.temp_roots.truncate(roots_base);
+                    let s = vm.heap.strings[s_sid as usize].as_str();
+                    if cursor < s.len() {
+                        out.push_str(unsafe { s.get_unchecked(cursor..s.len()) });
+                    }
+                    return if out.is_empty() {
+                        Ok(Value::from_str_id(0))
+                    } else {
+                        Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+                    };
+                }
+            }
+
+            // Fast Path 3: General no-match hoist for ASCII closure replacers (avoids §22.2.6.10 setup & String clone!)
+            // Kept ASCII-only so non-ASCII patterns without `single_bmp_class` never double-scan on matches.
+            if repl_is_fn && is_ascii {
+                let stored_li = vm.heap.regexps[ex].last_index;
+                let start_pos = if !global && sticky { stored_li } else { 0 };
+                let no_match = {
+                    let compiled = unsafe {
+                        vm.heap
+                            .regexp_compiled
+                            .get_unchecked(ex)
+                            .as_ref()
+                            .unwrap_unchecked()
+                    };
+                    let bytes = vm.heap.strings[s_sid as usize].as_bytes();
+                    start_pos > bytes.len()
+                        || compiled.find_ascii_bounds(bytes, start_pos, sticky).is_none()
+                };
+                regexp_engine::check_regexp_step_limit(vm)?;
+                if no_match {
+                    if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                    return Ok(arg0);
+                }
+            }
+
+            // Fast Path 4: Full ASCII string-replacement engine
+            if repl_is_str && is_ascii {
+                let r_sid = repl_arg.as_str_id().unwrap();
+                enum ReplacePlan {
+                    NoMatch {
+                        update_li: bool,
+                    },
+                    Single3Part {
+                        update_li: bool,
+                        li: usize,
+                        ms: usize,
+                        me: usize,
+                    },
+                    Owned {
+                        update_li: bool,
+                        li: usize,
+                        out: String,
+                    },
+                }
+                let plan = {
+                    let compiled = unsafe {
+                        vm.heap
+                            .regexp_compiled
+                            .get_unchecked(ex)
+                            .as_ref()
+                            .unwrap_unchecked()
+                    };
+                    let stored_li = vm.heap.regexps[ex].last_index;
+                    let s = vm.heap.strings[s_sid as usize].as_str();
+                    let bytes = s.as_bytes();
+                    let repl = vm.heap.strings[r_sid as usize].as_str();
+                    let rb = repl.as_bytes();
+                    let has_dollar = find_byte_fast(rb, b'$').is_some();
+                    let update_li = global || sticky;
+                    let start_pos = if !global && sticky { stored_li } else { 0 };
+                    if start_pos > bytes.len() {
+                        ReplacePlan::NoMatch { update_li }
+                    } else if !has_dollar {
+                        if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky)
+                        {
+                            let second = if global {
+                                let next_pos = if me == ms {
+                                    if me >= bytes.len() {
+                                        None
+                                    } else {
+                                        Some(me + 1)
+                                    }
+                                } else {
+                                    Some(me)
+                                };
+                                next_pos.and_then(|np| compiled.find_ascii_bounds(bytes, np, sticky))
+                            } else {
+                                None
+                            };
+                            if let Some((mut ms2, mut me2)) = second {
+                                let mut out =
+                                    String::with_capacity(s.len().saturating_add(repl.len() * 2));
+                                out.push_str(&s[..ms]);
+                                out.push_str(repl);
+                                let mut cursor = me;
+                                loop {
+                                    out.push_str(&s[cursor..ms2]);
+                                    out.push_str(repl);
+                                    cursor = me2;
+                                    let next_pos = if me2 == ms2 {
+                                        if me2 >= bytes.len() {
+                                            break;
+                                        }
+                                        me2 + 1
+                                    } else {
+                                        me2
+                                    };
+                                    let Some((ns, ne)) =
+                                        compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                                    else {
+                                        break;
+                                    };
+                                    ms2 = ns;
+                                    me2 = ne;
+                                }
+                                out.push_str(&s[cursor..]);
+                                ReplacePlan::Owned {
+                                    update_li,
+                                    li: 0,
+                                    out,
                                 }
                             } else {
-                                Some(me)
-                            };
-                            next_pos.and_then(|np| compiled.find_ascii_bounds(bytes, np, sticky))
-                        } else {
-                            None
-                        };
-                        if let Some((mut ms2, mut me2)) = second {
-                            let mut out =
-                                String::with_capacity(s.len().saturating_add(repl.len() * 2));
-                            out.push_str(&s[..ms]);
-                            out.push_str(repl);
-                            let mut cursor = me;
-                            loop {
-                                out.push_str(&s[cursor..ms2]);
-                                out.push_str(repl);
-                                cursor = me2;
-                                let next_pos = if me2 == ms2 {
-                                    if me2 >= bytes.len() {
-                                        break;
-                                    }
-                                    me2 + 1
+                                let li = if global {
+                                    0
+                                } else if sticky {
+                                    me
                                 } else {
-                                    me2
+                                    0
                                 };
-                                let Some((ns, ne)) =
-                                    compiled.find_ascii_bounds(bytes, next_pos, sticky)
-                                else {
-                                    break;
-                                };
-                                ms2 = ns;
-                                me2 = ne;
-                            }
-                            out.push_str(&s[cursor..]);
-                            ReplacePlan::Owned {
-                                update_li,
-                                li: 0,
-                                out,
+                                ReplacePlan::Single3Part {
+                                    update_li,
+                                    li,
+                                    ms,
+                                    me,
+                                }
                             }
                         } else {
-                            let li = if global {
-                                0
-                            } else if sticky {
-                                me
-                            } else {
-                                0
-                            };
-                            ReplacePlan::Single3Part {
-                                update_li,
-                                li,
-                                ms,
-                                me,
+                            ReplacePlan::NoMatch { update_li }
+                        }
+                    } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
+                        let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                        let mut cursor = 0usize;
+                        let mut last_end;
+                        loop {
+                            out.push_str(&s[cursor..m.start]);
+                            regexp_engine::push_expanded_ascii(
+                                &mut out,
+                                repl,
+                                s,
+                                &m,
+                                &compiled.group_names,
+                            );
+                            cursor = m.end;
+                            last_end = m.end;
+                            if !global {
+                                break;
                             }
+                            let next_pos = if m.end == m.start {
+                                if m.end >= bytes.len() {
+                                    break;
+                                }
+                                m.end + 1
+                            } else {
+                                m.end
+                            };
+                            let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
+                                break;
+                            };
+                            m = nm;
+                        }
+                        out.push_str(&s[cursor..]);
+                        let li = if global {
+                            0
+                        } else if sticky {
+                            last_end
+                        } else {
+                            0
+                        };
+                        ReplacePlan::Owned {
+                            update_li,
+                            li,
+                            out,
                         }
                     } else {
                         ReplacePlan::NoMatch { update_li }
                     }
-                } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
-                    let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
-                    let mut cursor = 0usize;
-                    let mut last_end;
-                    loop {
-                        out.push_str(&s[cursor..m.start]);
-                        regexp_engine::push_expanded_ascii(
-                            &mut out,
-                            repl,
-                            s,
-                            &m,
-                            &compiled.group_names,
-                        );
-                        cursor = m.end;
-                        last_end = m.end;
-                        if !global {
-                            break;
+                };
+                regexp_engine::check_regexp_step_limit(vm)?;
+
+                return match plan {
+                    ReplacePlan::NoMatch { update_li } => {
+                        if update_li && vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
                         }
-                        let next_pos = if m.end == m.start {
-                            if m.end >= bytes.len() {
-                                break;
-                            }
-                            m.end + 1
-                        } else {
-                            m.end
-                        };
-                        let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
-                            break;
-                        };
-                        m = nm;
+                        Ok(arg0)
                     }
-                    out.push_str(&s[cursor..]);
-                    let li = if global {
-                        0
-                    } else if sticky {
-                        last_end
-                    } else {
-                        0
-                    };
-                    ReplacePlan::Owned {
+                    ReplacePlan::Single3Part {
                         update_li,
                         li,
-                        out,
+                        ms,
+                        me,
+                    } => {
+                        if update_li && vm.heap.regexps[ex].last_index != li {
+                            vm.heap.regexps[ex].last_index = li;
+                        }
+                        let repl_is_ascii = vm.heap.strings[r_sid as usize].is_ascii_cached();
+                        let sid = vm
+                            .heap
+                            .alloc_replace_3part_pooled(s_sid, ms, r_sid, me, repl_is_ascii);
+                        Ok(Value::from_str_id(sid))
                     }
-                } else {
-                    ReplacePlan::NoMatch { update_li }
-                }
-            };
-
-            return match plan {
-                ReplacePlan::NoMatch { update_li } => {
-                    if update_li && vm.heap.regexps[ex].last_index != 0 {
-                        vm.heap.regexps[ex].last_index = 0;
+                    ReplacePlan::Owned { update_li, li, out } => {
+                        if update_li && vm.heap.regexps[ex].last_index != li {
+                            vm.heap.regexps[ex].last_index = li;
+                        }
+                        Ok(Value::from_str_id(vm.heap.alloc_string(out)))
                     }
-                    Ok(arg0)
-                }
-                ReplacePlan::Single3Part {
-                    update_li,
-                    li,
-                    ms,
-                    me,
-                } => {
-                    if update_li && vm.heap.regexps[ex].last_index != li {
-                        vm.heap.regexps[ex].last_index = li;
-                    }
-                    let repl_is_ascii = vm.heap.strings[r_sid as usize].is_ascii_cached();
-                    let sid = vm
-                        .heap
-                        .alloc_replace_3part_pooled(s_sid, ms, r_sid, me, repl_is_ascii);
-                    Ok(Value::from_str_id(sid))
-                }
-                ReplacePlan::Owned { update_li, li, out } => {
-                    if update_li && vm.heap.regexps[ex].last_index != li {
-                        vm.heap.regexps[ex].last_index = li;
-                    }
-                    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
-                }
-            };
+                };
+            }
         }
     }
 

@@ -5,11 +5,12 @@
 //! ECMA-262 §6.1.4.
 //!
 //! Soundness invariant:
-//! - `Heap::strings[sid]` is immutable for its entire lifetime; `sid` is ONLY returned to
-//!   `Heap::free_strings` during mark-sweep GC (`heap.total_gc_runs += 1`) or
-//!   `Vm::restore_request_checkpoint` (which also increments `heap.total_gc_runs` and calls
-//!   `utf16_cache.clear()`).
-//! - Therefore validating `self.gc_gen == heap.total_gc_runs` guarantees 100% soundness with zero
+//! - `Heap::strings[sid]` is immutable for its entire lifetime (even when an `0xFF` root grows
+//!   its prefix-sharing append buffer via `filled_len`, its own `len` and `as_bytes()` NEVER change).
+//! - A `sid` is ONLY recycled during mark-sweep GC (which calls `Utf16StrCache::retain_marked` to
+//!   prune strictly the freed `sid`s while preserving every surviving string's checkpoint table!)
+//!   or `Vm::restore_request_checkpoint` (which prunes/clears post-watermark entries).
+//! - Therefore live entries stay 100% sound and hot across Minor & Major GC cycles with zero
 //!   GC root pinning overhead and zero stale-entry risk.
 
 use crate::heap::Heap;
@@ -338,7 +339,6 @@ impl Utf16StrIndex {
 }
 
 struct Utf16StrCacheInner {
-    gc_gen: usize,
     last_sid: u32,
     last_slot: usize,
     next_evict: usize,
@@ -349,7 +349,6 @@ struct Utf16StrCacheInner {
 impl Utf16StrCacheInner {
     fn new() -> Self {
         Self {
-            gc_gen: usize::MAX,
             last_sid: u32::MAX,
             last_slot: 0,
             next_evict: 0,
@@ -359,8 +358,7 @@ impl Utf16StrCacheInner {
     }
 
     #[inline(always)]
-    fn clear_for_gen(&mut self, gc_gen: usize) {
-        self.gc_gen = gc_gen;
+    fn clear(&mut self) {
         self.last_sid = u32::MAX;
         self.last_slot = 0;
         self.next_evict = 0;
@@ -369,28 +367,22 @@ impl Utf16StrCacheInner {
     }
 
     #[inline(always)]
-    fn get_or_build<'a>(&'a mut self, heap: &Heap, sid: u32, bytes: &[u8]) -> &'a mut Utf16StrIndex {
-        let gc_gen = heap.total_gc_runs;
-        if self.gc_gen == gc_gen
-            && self.last_sid == sid
+    fn get_or_build<'a>(&'a mut self, sid: u32, bytes: &[u8]) -> &'a mut Utf16StrIndex {
+        if self.last_sid == sid
             && unsafe { self.entries.get_unchecked(self.last_slot).byte_len as usize } == bytes.len()
         {
             return unsafe { self.entries.get_unchecked_mut(self.last_slot) };
         }
-        self.get_or_build_cold(gc_gen, sid, bytes)
+        self.get_or_build_cold(sid, bytes)
     }
 
     #[cold]
     #[inline(never)]
     fn get_or_build_cold<'a>(
         &'a mut self,
-        gc_gen: usize,
         sid: u32,
         bytes: &[u8],
     ) -> &'a mut Utf16StrIndex {
-        if self.gc_gen != gc_gen {
-            self.clear_for_gen(gc_gen);
-        }
         if let Some(&slot_u16) = self.by_sid.get(&sid) {
             let slot = slot_u16 as usize;
             if self.entries[slot].byte_len as usize == bytes.len() {
@@ -443,7 +435,42 @@ impl Utf16StrCache {
     #[inline]
     pub(crate) fn clear(&self) {
         // SAFETY: `Vm` is single-threaded (`!Sync`) and `Utf16StrCache` methods never re-enter.
-        unsafe { (*self.0.get()).clear_for_gen(usize::MAX) };
+        unsafe { (*self.0.get()).clear() };
+    }
+
+    /// Selectively prune ONLY dead `sid`s (`!is_live(sid)`), keeping every surviving non-ASCII
+    /// string's checkpoint table & sequential cursor 100% hot across Minor & Major GC cycles.
+    #[inline]
+    pub(crate) fn retain_marked(&self, mut is_live: impl FnMut(u32) -> bool) {
+        // SAFETY: `Vm` is single-threaded (`!Sync`) and `retain_marked` is invoked exclusively
+        // from GC / checkpoint restore with no concurrent cache access.
+        let inner = unsafe { &mut *self.0.get() };
+        if inner.entries.is_empty() {
+            return;
+        }
+        let mut i = 0usize;
+        let mut removed_any = false;
+        while i < inner.entries.len() {
+            let sid = inner.entries[i].sid;
+            if is_live(sid) {
+                i += 1;
+            } else {
+                inner.by_sid.remove(&sid);
+                inner.entries.swap_remove(i);
+                if i < inner.entries.len() {
+                    let moved_sid = inner.entries[i].sid;
+                    inner.by_sid.insert(moved_sid, i as u16);
+                }
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            inner.last_sid = u32::MAX;
+            inner.last_slot = 0;
+            if inner.next_evict >= inner.entries.len() {
+                inner.next_evict = 0;
+            }
+        }
     }
 
     /// Exact ECMA-262 UTF-16 code unit length of `heap.strings[sid]`.
@@ -459,7 +486,7 @@ impl Utf16StrCache {
         let bytes = js.as_bytes();
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner.get_or_build(heap, sid, bytes).utf16_len as usize
+        inner.get_or_build(sid, bytes).utf16_len as usize
     }
 
     /// Exact ECMA-262 `String.prototype.charCodeAt(u16_idx)` code unit (`None` iff out of bounds).
@@ -475,9 +502,7 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner
-            .get_or_build(heap, sid, bytes)
-            .char_code_at(bytes, u16_idx)
+        inner.get_or_build(sid, bytes).char_code_at(bytes, u16_idx)
     }
 
     /// Exact ECMA-262 `String.prototype.codePointAt(u16_idx)` (`None` iff out of bounds).
@@ -493,9 +518,7 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner
-            .get_or_build(heap, sid, bytes)
-            .code_point_at(bytes, u16_idx)
+        inner.get_or_build(sid, bytes).code_point_at(bytes, u16_idx)
     }
 
     /// Convert UTF-16 code unit offset `u16_idx` into `(utf8_byte_offset, is_low_surrogate)`.
@@ -521,7 +544,7 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        let entry = inner.get_or_build(heap, sid, bytes);
+        let entry = inner.get_or_build(sid, bytes);
         if u16_idx >= entry.utf16_len as usize {
             return (bytes.len(), false);
         }
@@ -542,7 +565,7 @@ impl Utf16StrCache {
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
         inner
-            .get_or_build(heap, sid, bytes)
+            .get_or_build(sid, bytes)
             .byte_to_utf16(bytes, byte_off)
     }
 

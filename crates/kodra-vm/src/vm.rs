@@ -813,6 +813,23 @@ pub struct Vm {
     /// `(old_shape, str_id, ic_valid_epoch, new_shape, slot)` accelerating object builders
     /// (`jsonToConvex`, `convexToJson`, `Object.fromEntries`, etc.) beyond the 3-way inline IC.
     pub(crate) set_elem_trans_cache: Box<[(u32, u32, u64, u32, u16); 1024]>,
+    // Onda A1 generational GC & Delta/Undo RequestCheckpoint trackers (strictly at VERY END of Vm!)
+    /// Set `true` whenever JIT code executes (`jit_depth` entered), cleared after GC so Minor GC
+    /// knows whether `dirty_cards` alone is complete or if unbarriered JIT stores require old scan.
+    pub(crate) jit_ran_since_gc: bool,
+    /// Object watermark set by `capture_request_checkpoint` / `restore_request_checkpoint`
+    /// (`usize::MAX` when no checkpoint is active).
+    pub(crate) checkpoint_obj_wm: std::sync::atomic::AtomicUsize,
+    /// `true` iff any `PropIc` recorded a `proto_obj >= checkpoint_obj_wm` since last restore.
+    pub(crate) post_ckpt_proto_ic_dirty: bool,
+    /// `true` iff `prop_stub_cache` recorded a `proto_oid >= checkpoint_obj_wm` since last restore.
+    pub(crate) prop_stub_has_post_ckpt_proto: bool,
+    /// `true` iff `const_cache` cached a post-checkpoint `str_id` or `bigint_id` since last restore.
+    pub(crate) const_cache_post_ckpt_dirty: bool,
+    /// `true` iff `Op::DynamicImport` ran since last checkpoint restore.
+    pub(crate) dynamic_import_since_ckpt: bool,
+    /// `true` iff any `ClosureData::home_proto` was mutated since last checkpoint restore.
+    pub(crate) closures_home_proto_dirty: bool,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1207,6 +1224,13 @@ impl Vm {
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: INVALID_OBJ,
             set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
+            jit_ran_since_gc: false,
+            checkpoint_obj_wm: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            post_ckpt_proto_ic_dirty: false,
+            prop_stub_has_post_ckpt_proto: false,
+            const_cache_post_ckpt_dirty: false,
+            dynamic_import_since_ckpt: false,
+            closures_home_proto_dirty: false,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1873,6 +1897,9 @@ impl Vm {
         // sweep) followed by fresh IDs `base+0..base+need-1` in strictly ascending order!
         while count < 256 {
             if let Some(id) = self.heap.free_objects.pop() {
+                if self.heap.gc_scratch.card_table_active {
+                    self.heap.gc_scratch.clear_old_object(id);
+                }
                 buf[255 - count] = id;
                 count += 1;
             } else {
@@ -2575,6 +2602,13 @@ impl Vm {
             if !self.mark_proto_chain_to_owner(oid, owner) {
                 return;
             }
+            if (owner as usize)
+                >= self
+                    .checkpoint_obj_wm
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.prop_stub_has_post_ckpt_proto = true;
+            }
             if self.prop_stub_epoch != self.proto_epoch {
                 for e in self.prop_stub_cache.iter_mut() {
                     if e.proto_oid != INVALID_OBJ {
@@ -2668,6 +2702,17 @@ impl Vm {
                 slot_vec.resize(self.program.chunks[chunk_idx].consts.len(), Value::EMPTY);
             }
             slot_vec[ci] = val;
+            if val.is_bigint()
+                || val.as_str_id().is_some_and(|sid| {
+                    (sid as usize)
+                        >= self
+                            .heap
+                            .checkpoint_strings_len
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                })
+            {
+                self.const_cache_post_ckpt_dirty = true;
+            }
         }
         val
     }
@@ -3805,49 +3850,12 @@ impl Vm {
     #[inline]
     fn concat_two_values_fast(&mut self, a: Value, b: Value) -> Value {
         if let (Some(ida), Some(idb)) = (a.as_str_id(), b.as_str_id()) {
-            let sa = self.heap.str_ref(ida);
-            if sa.is_empty() {
-                return b;
-            }
-            let sb = self.heap.str_ref(idb);
-            if sb.is_empty() {
-                return a;
-            }
-            let total = sa.len() + sb.len();
-            if total <= 256 {
-                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-                unsafe {
-                    let dst = buf.as_mut_ptr() as *mut u8;
-                    std::ptr::copy_nonoverlapping(sa.as_ptr(), dst, sa.len());
-                    std::ptr::copy_nonoverlapping(sb.as_ptr(), dst.add(sa.len()), sb.len());
-                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
-                    return Value::from_str_id(self.heap.alloc_str(s));
-                }
-            }
-            let mut out = String::with_capacity(total);
-            out.push_str(sa);
-            out.push_str(sb);
-            return Value::from_str_id(self.heap.alloc_string(out));
+            return Value::from_str_id(self.heap.concat_str_ids(ida, idb));
         }
         if let (Some(ida), Some(bi)) = (a.as_str_id(), b.as_int()) {
             let mut ibuf = [0u8; 16];
             let num_s = format_i32_stack(bi, &mut ibuf);
-            let sa = self.heap.str_ref(ida);
-            let total = sa.len() + num_s.len();
-            if total <= 256 {
-                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-                unsafe {
-                    let dst = buf.as_mut_ptr() as *mut u8;
-                    std::ptr::copy_nonoverlapping(sa.as_ptr(), dst, sa.len());
-                    std::ptr::copy_nonoverlapping(num_s.as_ptr(), dst.add(sa.len()), num_s.len());
-                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, total));
-                    return Value::from_str_id(self.heap.alloc_str(s));
-                }
-            }
-            let mut out = String::with_capacity(total);
-            out.push_str(sa);
-            out.push_str(num_s);
-            return Value::from_str_id(self.heap.alloc_string(out));
+            return Value::from_str_id(self.heap.concat_str_id_and_str(ida, num_s, true));
         }
         if let (Some(ai), Some(idb)) = (a.as_int(), b.as_str_id()) {
             let mut ibuf = [0u8; 16];
@@ -3868,6 +3876,13 @@ impl Vm {
             out.push_str(num_s);
             out.push_str(sb);
             return Value::from_str_id(self.heap.alloc_string(out));
+        }
+        if let Some(ida) = a.as_str_id() {
+            if self.heap.strings[ida as usize].len() >= crate::heap::JS_STR_SLICE_MIN_LEN {
+                let bs = self.val_to_rust_string(b);
+                let is_ascii = crate::heap::is_ascii_simd(bs.as_bytes());
+                return Value::from_str_id(self.heap.concat_str_id_and_str(ida, &bs, is_ascii));
+            }
         }
         let mut s = self.val_to_rust_string(a);
         s.push_str(&self.val_to_rust_string(b));
@@ -4396,6 +4411,14 @@ impl Vm {
                             kind,
                             _pad: 0,
                         };
+                        if kind == 3
+                            && (owner as usize)
+                                >= self
+                                    .checkpoint_obj_wm
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            self.post_ckpt_proto_ic_dirty = true;
+                        }
                         let ic_mut = &mut self.program.chunks[chunk_idx].prop_ics[ic_idx];
                         match ic_mut.state {
                             0 => {
@@ -6806,6 +6829,7 @@ impl Vm {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
@@ -6864,6 +6888,7 @@ impl Vm {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
@@ -6923,6 +6948,7 @@ impl Vm {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
@@ -6987,6 +7013,7 @@ impl Vm {
             (ch.max_regs as usize, ch.param_count as usize)
         };
         self.call_depth += 1;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
@@ -7251,6 +7278,7 @@ impl Vm {
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = self.heap.closures[cid].upvalues.as_ptr();
         self.pending_exception_bits = 0;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
         self.sync_jit_ptrs();
@@ -9625,6 +9653,7 @@ impl Vm {
                 }
                 Op::DynamicImport => {
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                    self.dynamic_import_since_ckpt = true;
                     let spec = self.regs[base + ins.a as usize];
                     let phase = ins.flags & 3;
                     let opts = if (ins.flags & 4) != 0 {
@@ -10316,10 +10345,116 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn exec_concat_str(&mut self, start: usize, count: usize) -> Result<Value, Value> {
+    fn exec_concat_str(&mut self, mut start: usize, mut count: usize) -> Result<Value, Value> {
         const STACK_CAP: usize = 512;
+        while count > 0
+            && self.regs[start]
+                .as_str_id()
+                .is_some_and(|sid| sid == 0 || self.heap.strings[sid as usize].is_empty())
+        {
+            start += 1;
+            count -= 1;
+        }
         if count == 0 {
             return Ok(Value::from_str_id(0));
+        }
+        if count == 1 && self.regs[start].is_str() {
+            return Ok(self.regs[start]);
+        }
+        if count >= 2 {
+            if let Some(sid0) = self.regs[start].as_str_id() {
+                if self.heap.strings[sid0 as usize].len() >= crate::heap::JS_STR_SLICE_MIN_LEN {
+                    if count == 2 {
+                        if let Some(sid1) = self.regs[start + 1].as_str_id() {
+                            return Ok(Value::from_str_id(self.heap.concat_str_ids(sid0, sid1)));
+                        }
+                    }
+                    let mut tail_buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
+                    let dst_base = tail_buf.as_mut_ptr() as *mut u8;
+                    let mut pos = 0usize;
+                    let mut ibuf = [0u8; 16];
+                    let mut spilled: Option<String> = None;
+                    for i in 1..count {
+                        let v = self.regs[start + i];
+                        if let Some(ref mut out) = spilled {
+                            if let Some(sid) = v.as_str_id() {
+                                out.push_str(self.heap.str_ref(sid));
+                            } else if v.is_int() {
+                                out.push_str(format_i32_stack(v.as_int_unchecked(), &mut ibuf));
+                            } else if v == Value::TRUE {
+                                out.push_str("true");
+                            } else if v == Value::FALSE {
+                                out.push_str("false");
+                            } else if v == Value::NULL {
+                                out.push_str("null");
+                            } else if v == Value::UNDEFINED {
+                                out.push_str("undefined");
+                            } else {
+                                let part = self.try_to_string_implicit(v)?;
+                                out.push_str(&part);
+                            }
+                            continue;
+                        }
+                        let pb: &[u8] = if let Some(sid) = v.as_str_id() {
+                            self.heap.str_ref(sid).as_bytes()
+                        } else if v.is_int() {
+                            format_i32_stack(v.as_int_unchecked(), &mut ibuf).as_bytes()
+                        } else if v == Value::TRUE {
+                            b"true"
+                        } else if v == Value::FALSE {
+                            b"false"
+                        } else if v == Value::NULL {
+                            b"null"
+                        } else if v == Value::UNDEFINED {
+                            b"undefined"
+                        } else if v.is_sym() {
+                            return Err(
+                                self.throw_type_error("Cannot convert a Symbol value to a string")
+                            );
+                        } else {
+                            let mut out = String::with_capacity(pos + (count - i) * 16);
+                            out.push_str(unsafe {
+                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                    dst_base, pos,
+                                ))
+                            });
+                            let part = self.try_to_string_implicit(v)?;
+                            out.push_str(&part);
+                            spilled = Some(out);
+                            continue;
+                        };
+                        let n = pb.len();
+                        if pos + n <= STACK_CAP {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(pb.as_ptr(), dst_base.add(pos), n);
+                            }
+                            pos += n;
+                        } else {
+                            let mut out = String::with_capacity(pos + n + (count - i) * 16);
+                            out.push_str(unsafe {
+                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                    dst_base, pos,
+                                ))
+                            });
+                            out.push_str(unsafe { std::str::from_utf8_unchecked(pb) });
+                            spilled = Some(out);
+                        }
+                    }
+                    if let Some(tail) = spilled {
+                        let is_ascii = crate::heap::is_ascii_simd(tail.as_bytes());
+                        return Ok(Value::from_str_id(
+                            self.heap.concat_str_id_and_str(sid0, &tail, is_ascii),
+                        ));
+                    }
+                    let tail = unsafe {
+                        std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst_base, pos))
+                    };
+                    let is_ascii = crate::heap::is_ascii_simd(tail.as_bytes());
+                    return Ok(Value::from_str_id(
+                        self.heap.concat_str_id_and_str(sid0, tail, is_ascii),
+                    ));
+                }
+            }
         }
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
         let dst_base = buf.as_mut_ptr() as *mut u8;
@@ -10396,10 +10531,114 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub(crate) fn concat_values_slice(&mut self, slice: &[Value]) -> Result<Value, Value> {
+    pub(crate) fn concat_values_slice(&mut self, mut slice: &[Value]) -> Result<Value, Value> {
         const STACK_CAP: usize = 512;
+        while !slice.is_empty()
+            && slice[0]
+                .as_str_id()
+                .is_some_and(|sid| sid == 0 || self.heap.strings[sid as usize].is_empty())
+        {
+            slice = &slice[1..];
+        }
         if slice.is_empty() {
             return Ok(Value::from_str_id(0));
+        }
+        if slice.len() == 1 && slice[0].is_str() {
+            return Ok(slice[0]);
+        }
+        if slice.len() >= 2 {
+            if let Some(sid0) = slice[0].as_str_id() {
+                if self.heap.strings[sid0 as usize].len() >= crate::heap::JS_STR_SLICE_MIN_LEN {
+                    if slice.len() == 2 {
+                        if let Some(sid1) = slice[1].as_str_id() {
+                            return Ok(Value::from_str_id(self.heap.concat_str_ids(sid0, sid1)));
+                        }
+                    }
+                    let mut tail_buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
+                    let dst_base = tail_buf.as_mut_ptr() as *mut u8;
+                    let mut pos = 0usize;
+                    let mut ibuf = [0u8; 16];
+                    let mut spilled: Option<String> = None;
+                    for (idx, &v) in slice[1..].iter().enumerate() {
+                        if let Some(ref mut out) = spilled {
+                            if let Some(sid) = v.as_str_id() {
+                                out.push_str(self.heap.str_ref(sid));
+                            } else if v.is_int() {
+                                out.push_str(format_i32_stack(v.as_int_unchecked(), &mut ibuf));
+                            } else if v == Value::TRUE {
+                                out.push_str("true");
+                            } else if v == Value::FALSE {
+                                out.push_str("false");
+                            } else if v == Value::NULL {
+                                out.push_str("null");
+                            } else if v == Value::UNDEFINED {
+                                out.push_str("undefined");
+                            } else {
+                                let part = self.try_to_string_implicit(v)?;
+                                out.push_str(&part);
+                            }
+                            continue;
+                        }
+                        let pb: &[u8] = if let Some(sid) = v.as_str_id() {
+                            self.heap.str_ref(sid).as_bytes()
+                        } else if v.is_int() {
+                            format_i32_stack(v.as_int_unchecked(), &mut ibuf).as_bytes()
+                        } else if v == Value::TRUE {
+                            b"true"
+                        } else if v == Value::FALSE {
+                            b"false"
+                        } else if v == Value::NULL {
+                            b"null"
+                        } else if v == Value::UNDEFINED {
+                            b"undefined"
+                        } else if v.is_sym() {
+                            return Err(
+                                self.throw_type_error("Cannot convert a Symbol value to a string")
+                            );
+                        } else {
+                            let mut out = String::with_capacity(pos + (slice.len() - idx) * 16);
+                            out.push_str(unsafe {
+                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                    dst_base, pos,
+                                ))
+                            });
+                            let part = self.try_to_string_implicit(v)?;
+                            out.push_str(&part);
+                            spilled = Some(out);
+                            continue;
+                        };
+                        let n = pb.len();
+                        if pos + n <= STACK_CAP {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(pb.as_ptr(), dst_base.add(pos), n);
+                            }
+                            pos += n;
+                        } else {
+                            let mut out = String::with_capacity(pos + n + (slice.len() - idx) * 16);
+                            out.push_str(unsafe {
+                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                    dst_base, pos,
+                                ))
+                            });
+                            out.push_str(unsafe { std::str::from_utf8_unchecked(pb) });
+                            spilled = Some(out);
+                        }
+                    }
+                    if let Some(tail) = spilled {
+                        let is_ascii = crate::heap::is_ascii_simd(tail.as_bytes());
+                        return Ok(Value::from_str_id(
+                            self.heap.concat_str_id_and_str(sid0, &tail, is_ascii),
+                        ));
+                    }
+                    let tail = unsafe {
+                        std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst_base, pos))
+                    };
+                    let is_ascii = crate::heap::is_ascii_simd(tail.as_bytes());
+                    return Ok(Value::from_str_id(
+                        self.heap.concat_str_id_and_str(sid0, tail, is_ascii),
+                    ));
+                }
+            }
         }
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
         let dst_base = buf.as_mut_ptr() as *mut u8;
@@ -10587,6 +10826,8 @@ impl Vm {
         {
             builtins::set_prop_attrs(self, ctor_proto, atoms::CONSTRUCTOR, true, false, true);
             self.heap.closures[ctor_cid_home].home_proto = ctor_proto;
+            self.heap.mark_card_dirty(ctor_oid);
+            self.closures_home_proto_dirty = true;
         }
         builtins::set_prop_attrs(self, ctor_oid, atoms::PROTOTYPE, false, false, false);
         let ctor_cid = self.heap.objects[ctor_oid as usize].extra as usize;
@@ -12609,6 +12850,7 @@ impl Vm {
         self.jit_active_gen_gid = u32::MAX;
         self.jit_flushed_upvalues.clear();
         self.pending_exception_bits = 0;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.call_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
@@ -12975,6 +13217,7 @@ impl Vm {
         self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
         self.jit_active_gen_gid = gid as u32;
         self.pending_exception_bits = 0;
+        self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.call_depth += 1;
         self.jit_stats.jit_entry_calls += 1;
@@ -14661,6 +14904,8 @@ impl Vm {
             let fn_obj = self.heap.objects[fn_oid as usize];
             if fn_obj.kind == ObjKind::Closure {
                 self.heap.closures[fn_obj.extra as usize].home_proto = oid;
+                self.heap.mark_card_dirty(fn_oid);
+                self.closures_home_proto_dirty = true;
                 let key_display = if let Some(d) = sym_display {
                     d.to_owned()
                 } else {
@@ -18345,6 +18590,7 @@ pub struct RequestCheckpoint {
     accessors: FxHashMap<(u32, Atom), crate::heap::Accessor>,
     accessor_atoms_bloom: u64,
     accessors_tracked_len: usize,
+    accessors_gen: u64,
     finalization_registries: Vec<crate::heap::FinalizationRegistryData>,
     finalization_registry_by_oid: FxHashMap<u32, usize>,
     pending_finalizers: Vec<(Value, Value)>,
@@ -18402,6 +18648,7 @@ pub struct RequestCheckpoint {
     module_env_roots: Vec<u32>,
     module_records: FxHashMap<String, crate::modules::ModuleRecord>,
     module_cells: Vec<crate::modules::BindingCell>,
+    all_modules_evaluated: bool,
     rng_state: u64,
 }
 
@@ -18810,6 +19057,7 @@ impl Vm {
             accessors: hi.accessors.clone(),
             accessor_atoms_bloom: hi.accessor_atoms_bloom,
             accessors_tracked_len: hi.accessors_tracked_len,
+            accessors_gen: 0,
             shapes: hi.shapes.clone(),
             object_proto: hi.object_proto,
             array_proto: hi.array_proto,
@@ -18930,6 +19178,7 @@ impl Vm {
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
+            checkpoint_strings_len: std::sync::atomic::AtomicUsize::new(0),
             shape_keys_cache: hi.shape_keys_cache.clone(),
             shape_own_keys_cache: hi.shape_own_keys_cache.clone(),
             ascii_char_sids: hi.ascii_char_sids,
@@ -19150,6 +19399,13 @@ impl Vm {
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: img.orig_object_entries_oid,
             set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
+            jit_ran_since_gc: false,
+            checkpoint_obj_wm: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            post_ckpt_proto_ic_dirty: false,
+            prop_stub_has_post_ckpt_proto: false,
+            const_cache_post_ckpt_dirty: false,
+            dynamic_import_since_ckpt: false,
+            closures_home_proto_dirty: false,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -19161,10 +19417,28 @@ impl Vm {
 
     /// Capture a fast per-request checkpoint after module evaluation on a warm `Vm`.
     pub fn capture_request_checkpoint(&self) -> RequestCheckpoint {
+        // Freeze pre-checkpoint strings against in-place prefix-sharing appends & record object wm!
+        let cur_str_wm = self
+            .heap
+            .checkpoint_strings_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.heap.strings.len() > cur_str_wm {
+            self.heap
+                .checkpoint_strings_len
+                .store(self.heap.strings.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.checkpoint_obj_wm
+            .store(self.heap.objects.len(), std::sync::atomic::Ordering::Relaxed);
+
         let mut free_objects = self.heap.free_objects.clone();
         if self.jit_free_buf_len > 0 {
             free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
         }
+        let all_modules_evaluated = self
+            .module_state
+            .records
+            .values()
+            .all(|r| r.state == crate::modules::ModuleEvalState::Evaluated);
         RequestCheckpoint {
             objects: self.heap.objects.to_vec(),
             overflow_slots: self.heap.overflow_slots.clone(),
@@ -19199,6 +19473,7 @@ impl Vm {
             accessors: self.heap.accessors.clone(),
             accessor_atoms_bloom: self.heap.accessor_atoms_bloom,
             accessors_tracked_len: self.heap.accessors_tracked_len,
+            accessors_gen: self.heap.accessors_gen,
             finalization_registries: self.heap.finalization_registries.clone(),
             finalization_registry_by_oid: self.heap.finalization_registry_by_oid.clone(),
             pending_finalizers: self.heap.pending_finalizers.clone(),
@@ -19253,6 +19528,7 @@ impl Vm {
             module_env_roots: self.module_state.env_roots.clone(),
             module_records: self.module_state.records.clone(),
             module_cells: self.module_state.cells.clone(),
+            all_modules_evaluated,
             rng_state: self.rng_state,
         }
     }
@@ -19263,6 +19539,13 @@ impl Vm {
         let obj_wm = ckpt.objects.len();
         let str_wm = ckpt.strings.len();
         let gc_ran = self.heap.total_gc_runs != ckpt.total_gc_runs;
+        let proto_changed = self.proto_epoch != ckpt.proto_epoch;
+
+        self.checkpoint_obj_wm
+            .store(obj_wm, std::sync::atomic::Ordering::Relaxed);
+        self.heap
+            .checkpoint_strings_len
+            .store(str_wm, std::sync::atomic::Ordering::Relaxed);
 
         // 1. Discard any dynamic chunks added during the request (`eval`/`new Function`), while
         // keeping `0..ckpt.chunks_len` compiled Baseline & Tier-2 machine code 100% HOT!
@@ -19299,52 +19582,122 @@ impl Vm {
             }
         }
 
-        // Scrub any PropIc referencing a post-watermark prototype object (prevent OOB after truncate).
-        for ch in &mut self.program.chunks {
-            for ic in &mut ch.prop_ics {
-                let bad_mono = ic.proto_obj != INVALID_OBJ && (ic.proto_obj as usize) >= obj_wm;
-                let bad_pic = ic
-                    .entries
-                    .iter()
-                    .any(|e| e.proto_obj != INVALID_OBJ && (e.proto_obj as usize) >= obj_wm);
-                if bad_mono || bad_pic {
-                    ic.state = 0;
-                    ic.pic_len = 0;
-                    ic.proto_obj = INVALID_OBJ;
-                    for e in &mut ic.entries {
-                        e.proto_obj = INVALID_OBJ;
+        // Scrub PropIcs referencing a post-watermark prototype object ONLY when one was actually recorded!
+        if self.post_ckpt_proto_ic_dirty {
+            for ch in &mut self.program.chunks {
+                for ic in &mut ch.prop_ics {
+                    let bad_mono = ic.proto_obj != INVALID_OBJ && (ic.proto_obj as usize) >= obj_wm;
+                    let bad_pic = ic
+                        .entries
+                        .iter()
+                        .any(|e| e.proto_obj != INVALID_OBJ && (e.proto_obj as usize) >= obj_wm);
+                    if bad_mono || bad_pic {
+                        ic.state = 0;
+                        ic.pic_len = 0;
+                        ic.proto_obj = INVALID_OBJ;
+                        for e in &mut ic.entries {
+                            e.proto_obj = INVALID_OBJ;
+                        }
                     }
                 }
             }
+            self.post_ckpt_proto_ic_dirty = false;
         }
 
         // 2. Restore objects & mutable arena prefixes (NOTE: `self.heap.shapes` is NEVER truncated!).
         self.jit_free_buf_len = 0;
         self.heap.objects.reset_from_slice(&ckpt.objects);
 
-        self.heap.overflow_slots.clone_from(&ckpt.overflow_slots);
-        self.heap.sync_all_overflow_headers();
-
-        self.heap.arrays.clone_from(&ckpt.arrays);
-        self.heap.sync_all_array_headers();
-        self.heap
-            .array_sparse_lengths
-            .clone_from(&ckpt.array_sparse_lengths);
-
-        // Strings: zero-alloc fast path when no GC ran during the request; full restore if GC ran.
-        if !gc_ran {
-            self.heap.strings.truncate(str_wm);
-            for &fid in &ckpt.free_strings {
-                if (fid as usize) < str_wm {
-                    self.heap.strings[fid as usize] = crate::heap::JsStr::EMPTY;
+        // Diff-restore `overflow_slots` & `arrays`: read-only slice compare skips untouched Vecs with
+        // ZERO memcpy, ZERO malloc/free, and ZERO redundant `sync_all_*_headers`!
+        let ov_wm = ckpt.overflow_slots.len();
+        if self.heap.overflow_slots.len() >= ov_wm && self.heap.overflow_headers.len() >= ov_wm {
+            self.heap.overflow_slots.truncate(ov_wm);
+            self.heap.overflow_headers.truncate(ov_wm);
+            for i in 0..ov_wm {
+                let cur = &mut self.heap.overflow_slots[i];
+                let saved = &ckpt.overflow_slots[i];
+                if cur.as_slice() != saved.as_slice() {
+                    cur.clone_from(saved);
+                    self.heap.overflow_headers[i] = ArrayHeader {
+                        ptr: cur.as_mut_ptr(),
+                        len: cur.len(),
+                    };
                 }
             }
-            let strings = &self.heap.strings;
-            self.heap.str_intern.retain(|_, &mut id| {
-                (id as usize) < str_wm && (id == 0 || !strings[id as usize].is_empty())
-            });
-            if self.heap.str_intern.len() != ckpt.str_intern.len() {
-                self.heap.str_intern.clone_from(&ckpt.str_intern);
+        } else {
+            self.heap.overflow_slots.clone_from(&ckpt.overflow_slots);
+            self.heap.sync_all_overflow_headers();
+        }
+
+        let arr_wm = ckpt.arrays.len();
+        if self.heap.arrays.len() >= arr_wm && self.heap.array_headers.len() >= arr_wm {
+            self.heap.arrays.truncate(arr_wm);
+            self.heap.array_headers.truncate(arr_wm);
+            for i in 0..arr_wm {
+                let cur = &mut self.heap.arrays[i];
+                let saved = &ckpt.arrays[i];
+                if cur.as_slice() != saved.as_slice() {
+                    cur.clone_from(saved);
+                    self.heap.array_headers[i] = ArrayHeader {
+                        ptr: cur.as_mut_ptr(),
+                        len: cur.len(),
+                    };
+                }
+            }
+        } else {
+            self.heap.arrays.clone_from(&ckpt.arrays);
+            self.heap.sync_all_array_headers();
+        }
+        if !self.heap.array_sparse_lengths.is_empty() || !ckpt.array_sparse_lengths.is_empty() {
+            self.heap
+                .array_sparse_lengths
+                .clone_from(&ckpt.array_sparse_lengths);
+        }
+
+        // Strings: delta-prune `str_intern` when `!gc_ran` (avoids scanning 3,000+ intern buckets!).
+        let no_ckpt_free_strs = ckpt.free_strings.is_empty();
+        if !gc_ran {
+            let cur_str_len = self.heap.strings.len();
+            if no_ckpt_free_strs && cur_str_len >= str_wm {
+                if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                    let added = cur_str_len - str_wm;
+                    if added <= 256 {
+                        for idx in str_wm..cur_str_len {
+                            let js = &self.heap.strings[idx];
+                            if !js.is_slice() && js.len() <= crate::heap::STR_INTERN_MAX_LEN {
+                                let s = js.as_str();
+                                if self.heap.str_intern.get(s) == Some(&(idx as u32)) {
+                                    self.heap.str_intern.remove(s);
+                                }
+                            }
+                        }
+                    }
+                    if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                        let strings = &self.heap.strings;
+                        self.heap.str_intern.retain(|_, &mut id| {
+                            (id as usize) < str_wm && (id == 0 || !strings[id as usize].is_empty())
+                        });
+                        if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                            self.heap.str_intern.clone_from(&ckpt.str_intern);
+                        }
+                    }
+                }
+                self.heap.strings.truncate(str_wm);
+            } else {
+                self.heap.strings.truncate(str_wm);
+                for &fid in &ckpt.free_strings {
+                    if (fid as usize) < str_wm {
+                        self.heap.strings[fid as usize] = crate::heap::JsStr::EMPTY;
+                    }
+                }
+                let strings = &self.heap.strings;
+                self.heap.str_intern.retain(|_, &mut id| {
+                    (id as usize) < str_wm && (id == 0 || !strings[id as usize].is_empty())
+                });
+                if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                    self.heap.str_intern.clone_from(&ckpt.str_intern);
+                }
             }
         } else {
             self.heap.strings.clone_from(&ckpt.strings);
@@ -19353,90 +19706,256 @@ impl Vm {
         }
         self.heap.str_l1 = ckpt.str_l1;
 
-        self.heap.closures.clone_from(&ckpt.closures);
-        self.heap.sync_all_closure_headers();
+        // Immutable-after-creation arenas when `!gc_ran`: truncate + restore any pre-ckpt free slots
+        // (eliminates thousands of Vec/Box<str> clones on `closures`, `regexps`, `bound_fns`, `symbols`!)
+        if !gc_ran && self.heap.closures.len() >= ckpt.closures.len() {
+            let n = ckpt.closures.len();
+            self.heap.closures.truncate(n);
+            self.heap.closure_headers.truncate(n);
+            for &fid in &ckpt.free_closures {
+                let idx = fid as usize;
+                if idx < n {
+                    self.heap.closures[idx] = ckpt.closures[idx].clone();
+                    let cl = &self.heap.closures[idx];
+                    self.heap.closure_headers[idx] = ClosureHeader {
+                        chunk_idx: cl.chunk_idx,
+                        uv_len: cl.upvalues.len() as u32,
+                        uv_ptr: cl.upvalues.as_ptr(),
+                    };
+                }
+            }
+            if self.closures_home_proto_dirty {
+                for i in 0..n {
+                    self.heap.closures[i].home_proto = ckpt.closures[i].home_proto;
+                }
+            }
+        } else {
+            self.heap.closures.clone_from(&ckpt.closures);
+            self.heap.sync_all_closure_headers();
+        }
+        self.closures_home_proto_dirty = false;
+
         self.heap.upvalues.clone_from(&ckpt.upvalues);
-        self.heap.native_fns.clone_from(&ckpt.native_fns);
-        self.heap.bound_fns.clone_from(&ckpt.bound_fns);
-        self.heap.maps.clone_from(&ckpt.maps);
-        self.heap.sets.clone_from(&ckpt.sets);
-        self.heap.dates.clone_from(&ckpt.dates);
-        self.heap.regexps.clone_from(&ckpt.regexps);
-        self.heap.regexp_compiled.truncate(ckpt.regexps.len());
+
+        if !gc_ran && self.heap.native_fns.len() >= ckpt.native_fns.len() {
+            let n = ckpt.native_fns.len();
+            self.heap.native_fns.truncate(n);
+            for &fid in &ckpt.free_native_fns {
+                if (fid as usize) < n {
+                    self.heap.native_fns[fid as usize] = ckpt.native_fns[fid as usize];
+                }
+            }
+        } else {
+            self.heap.native_fns.clone_from(&ckpt.native_fns);
+        }
+
+        if !gc_ran && self.heap.bound_fns.len() >= ckpt.bound_fns.len() {
+            let n = ckpt.bound_fns.len();
+            self.heap.bound_fns.truncate(n);
+            for &fid in &ckpt.free_bound_fns {
+                if (fid as usize) < n {
+                    self.heap.bound_fns[fid as usize] = ckpt.bound_fns[fid as usize].clone();
+                }
+            }
+        } else {
+            self.heap.bound_fns.clone_from(&ckpt.bound_fns);
+        }
+
+        // Maps & Sets: skip cloning untouched maps (e.g. 2,000-entry `STORE_PMETA` FxHashMap!)
+        let map_wm = ckpt.maps.len();
+        if self.heap.maps.len() >= map_wm {
+            self.heap.maps.truncate(map_wm);
+            for i in 0..map_wm {
+                let cur = &mut self.heap.maps[i];
+                let saved = &ckpt.maps[i];
+                if cur.live_count != saved.live_count || cur.entries != saved.entries {
+                    cur.clone_from(saved);
+                }
+            }
+        } else {
+            self.heap.maps.clone_from(&ckpt.maps);
+        }
+
+        let set_wm = ckpt.sets.len();
+        if self.heap.sets.len() >= set_wm {
+            self.heap.sets.truncate(set_wm);
+            for i in 0..set_wm {
+                let cur = &mut self.heap.sets[i];
+                let saved = &ckpt.sets[i];
+                if cur.live_count != saved.live_count || cur.items != saved.items {
+                    cur.clone_from(saved);
+                }
+            }
+        } else {
+            self.heap.sets.clone_from(&ckpt.sets);
+        }
+
+        if !self.heap.dates.is_empty() || !ckpt.dates.is_empty() {
+            self.heap.dates.clone_from(&ckpt.dates);
+        }
+
+        // RegExps: `pattern` and `flags` are immutable when `!gc_ran`; restore ONLY `last_index`!
+        let rx_wm = ckpt.regexps.len();
+        if !gc_ran && self.heap.regexps.len() >= rx_wm {
+            self.heap.regexps.truncate(rx_wm);
+            for &fid in &ckpt.free_regexps {
+                if (fid as usize) < rx_wm {
+                    self.heap.regexps[fid as usize] = ckpt.regexps[fid as usize].clone();
+                }
+            }
+            for i in 0..rx_wm {
+                self.heap.regexps[i].last_index = ckpt.regexps[i].last_index;
+            }
+        } else {
+            self.heap.regexps.clone_from(&ckpt.regexps);
+        }
+        self.heap.regexp_compiled.truncate(rx_wm);
         for &fid in &ckpt.free_regexps {
             if (fid as usize) < self.heap.regexp_compiled.len() {
                 self.heap.regexp_compiled[fid as usize] = None;
             }
         }
-        self.heap.errors.clone_from(&ckpt.errors);
-        self.heap
-            .prepared_error_stacks
-            .clone_from(&ckpt.prepared_error_stacks);
-        self.heap.promises.clone_from(&ckpt.promises);
-        self.heap.iters.clone_from(&ckpt.iters);
-        self.heap.generators.clone_from(&ckpt.generators);
-        self.heap.bigints.clone_from(&ckpt.bigints);
-        self.heap.array_buffers.clone_from(&ckpt.array_buffers);
-        self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
-        self.heap.data_views.clone_from(&ckpt.data_views);
-        self.heap.proxies.clone_from(&ckpt.proxies);
-        self.heap.weak_maps.clone_from(&ckpt.weak_maps);
-        self.heap.weak_sets.clone_from(&ckpt.weak_sets);
-        self.heap.weak_refs.clone_from(&ckpt.weak_refs);
-        self.heap
-            .module_namespaces
-            .clone_from(&ckpt.module_namespaces);
-        self.heap.symbols.clone_from(&ckpt.symbols);
-        self.heap.accessors.clone_from(&ckpt.accessors);
-        self.heap.accessor_atoms_bloom = ckpt.accessor_atoms_bloom;
-        self.heap.accessors_tracked_len = ckpt.accessors_tracked_len;
-        self.heap
-            .finalization_registries
-            .clone_from(&ckpt.finalization_registries);
-        self.heap
-            .finalization_registry_by_oid
-            .clone_from(&ckpt.finalization_registry_by_oid);
-        self.heap
-            .pending_finalizers
-            .clone_from(&ckpt.pending_finalizers);
-        self.heap
-            .disposable_stacks
-            .clone_from(&ckpt.disposable_stacks);
-        self.heap
-            .disposable_stack_by_oid
-            .clone_from(&ckpt.disposable_stack_by_oid);
 
-        self.heap.free_objects.clone_from(&ckpt.free_objects);
-        self.heap.free_arrays.clone_from(&ckpt.free_arrays);
-        self.heap.free_overflow.clone_from(&ckpt.free_overflow);
-        self.heap.free_strings.clone_from(&ckpt.free_strings);
-        self.heap.free_closures.clone_from(&ckpt.free_closures);
-        self.heap.free_upvalues.clone_from(&ckpt.free_upvalues);
-        self.heap.free_maps.clone_from(&ckpt.free_maps);
-        self.heap.free_sets.clone_from(&ckpt.free_sets);
-        self.heap.free_dates.clone_from(&ckpt.free_dates);
-        self.heap.free_regexps.clone_from(&ckpt.free_regexps);
-        self.heap.free_errors.clone_from(&ckpt.free_errors);
-        self.heap.free_promises.clone_from(&ckpt.free_promises);
-        self.heap.free_iters.clone_from(&ckpt.free_iters);
-        self.heap.free_generators.clone_from(&ckpt.free_generators);
-        self.heap.free_bigints.clone_from(&ckpt.free_bigints);
-        self.heap
-            .free_array_buffers
-            .clone_from(&ckpt.free_array_buffers);
-        self.heap
-            .free_typed_arrays
-            .clone_from(&ckpt.free_typed_arrays);
-        self.heap.free_data_views.clone_from(&ckpt.free_data_views);
-        self.heap.free_proxies.clone_from(&ckpt.free_proxies);
-        self.heap.free_weak_maps.clone_from(&ckpt.free_weak_maps);
-        self.heap.free_weak_sets.clone_from(&ckpt.free_weak_sets);
-        self.heap.free_weak_refs.clone_from(&ckpt.free_weak_refs);
-        self.heap
-            .free_module_namespaces
-            .clone_from(&ckpt.free_module_namespaces);
-        self.heap.free_bound_fns.clone_from(&ckpt.free_bound_fns);
-        self.heap.free_native_fns.clone_from(&ckpt.free_native_fns);
+        if !self.heap.errors.is_empty() || !ckpt.errors.is_empty() {
+            self.heap.errors.clone_from(&ckpt.errors);
+        }
+        if !self.heap.prepared_error_stacks.is_empty() || !ckpt.prepared_error_stacks.is_empty() {
+            self.heap
+                .prepared_error_stacks
+                .clone_from(&ckpt.prepared_error_stacks);
+        }
+        if !self.heap.promises.is_empty() || !ckpt.promises.is_empty() {
+            self.heap.promises.clone_from(&ckpt.promises);
+        }
+        if !self.heap.iters.is_empty() || !ckpt.iters.is_empty() {
+            self.heap.iters.clone_from(&ckpt.iters);
+        }
+        if !self.heap.generators.is_empty() || !ckpt.generators.is_empty() {
+            self.heap.generators.clone_from(&ckpt.generators);
+        }
+        if self.heap.bigints.len() != ckpt.bigints.len() || gc_ran {
+            self.heap.bigints.clone_from(&ckpt.bigints);
+        }
+        if !self.heap.array_buffers.is_empty() || !ckpt.array_buffers.is_empty() {
+            self.heap.array_buffers.clone_from(&ckpt.array_buffers);
+        }
+        if !self.heap.typed_arrays.is_empty() || !ckpt.typed_arrays.is_empty() {
+            self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
+        }
+        if !self.heap.data_views.is_empty() || !ckpt.data_views.is_empty() {
+            self.heap.data_views.clone_from(&ckpt.data_views);
+        }
+        if !self.heap.proxies.is_empty() || !ckpt.proxies.is_empty() {
+            self.heap.proxies.clone_from(&ckpt.proxies);
+        }
+        if !self.heap.weak_maps.is_empty() || !ckpt.weak_maps.is_empty() {
+            self.heap.weak_maps.clone_from(&ckpt.weak_maps);
+        }
+        if !self.heap.weak_sets.is_empty() || !ckpt.weak_sets.is_empty() {
+            self.heap.weak_sets.clone_from(&ckpt.weak_sets);
+        }
+        if !self.heap.weak_refs.is_empty() || !ckpt.weak_refs.is_empty() {
+            self.heap.weak_refs.clone_from(&ckpt.weak_refs);
+        }
+        if !gc_ran && self.heap.module_namespaces.len() >= ckpt.module_namespaces.len() {
+            let n = ckpt.module_namespaces.len();
+            self.heap.module_namespaces.truncate(n);
+            for &fid in &ckpt.free_module_namespaces {
+                if (fid as usize) < n {
+                    self.heap.module_namespaces[fid as usize] =
+                        ckpt.module_namespaces[fid as usize].clone();
+                }
+            }
+        } else if !self.heap.module_namespaces.is_empty() || !ckpt.module_namespaces.is_empty() {
+            self.heap
+                .module_namespaces
+                .clone_from(&ckpt.module_namespaces);
+        }
+        // Symbols are strictly append-only & immutable -> O(1) truncate, ZERO Box<str> clones!
+        if self.heap.symbols.len() >= ckpt.symbols.len() {
+            self.heap.symbols.truncate(ckpt.symbols.len());
+        } else {
+            self.heap.symbols.clone_from(&ckpt.symbols);
+        }
+        // Accessors: skip FxHashMap clone completely when `accessors_gen` & len match!
+        if self.heap.accessors_gen != ckpt.accessors_gen
+            || self.heap.accessors.len() != ckpt.accessors.len()
+            || self.heap.accessors.len() != self.heap.accessors_tracked_len
+        {
+            self.heap.accessors.clone_from(&ckpt.accessors);
+            self.heap.accessor_atoms_bloom = ckpt.accessor_atoms_bloom;
+            self.heap.accessors_tracked_len = ckpt.accessors_tracked_len;
+            self.heap.accessors_gen = ckpt.accessors_gen;
+        }
+        if !self.heap.finalization_registries.is_empty() || !ckpt.finalization_registries.is_empty()
+        {
+            self.heap
+                .finalization_registries
+                .clone_from(&ckpt.finalization_registries);
+        }
+        if !self.heap.finalization_registry_by_oid.is_empty()
+            || !ckpt.finalization_registry_by_oid.is_empty()
+        {
+            self.heap
+                .finalization_registry_by_oid
+                .clone_from(&ckpt.finalization_registry_by_oid);
+        }
+        if !self.heap.pending_finalizers.is_empty() || !ckpt.pending_finalizers.is_empty() {
+            self.heap
+                .pending_finalizers
+                .clone_from(&ckpt.pending_finalizers);
+        }
+        if !self.heap.disposable_stacks.is_empty() || !ckpt.disposable_stacks.is_empty() {
+            self.heap
+                .disposable_stacks
+                .clone_from(&ckpt.disposable_stacks);
+        }
+        if !self.heap.disposable_stack_by_oid.is_empty() || !ckpt.disposable_stack_by_oid.is_empty()
+        {
+            self.heap
+                .disposable_stack_by_oid
+                .clone_from(&ckpt.disposable_stack_by_oid);
+        }
+
+        macro_rules! restore_free_vec {
+            ($dst:expr, $src:expr) => {
+                if !$dst.is_empty() || !$src.is_empty() {
+                    if $src.is_empty() {
+                        $dst.clear();
+                    } else if $dst != $src {
+                        $dst.clone_from($src);
+                    }
+                }
+            };
+        }
+        restore_free_vec!(&mut self.heap.free_objects, &ckpt.free_objects);
+        restore_free_vec!(&mut self.heap.free_arrays, &ckpt.free_arrays);
+        restore_free_vec!(&mut self.heap.free_overflow, &ckpt.free_overflow);
+        restore_free_vec!(&mut self.heap.free_strings, &ckpt.free_strings);
+        restore_free_vec!(&mut self.heap.free_closures, &ckpt.free_closures);
+        restore_free_vec!(&mut self.heap.free_upvalues, &ckpt.free_upvalues);
+        restore_free_vec!(&mut self.heap.free_maps, &ckpt.free_maps);
+        restore_free_vec!(&mut self.heap.free_sets, &ckpt.free_sets);
+        restore_free_vec!(&mut self.heap.free_dates, &ckpt.free_dates);
+        restore_free_vec!(&mut self.heap.free_regexps, &ckpt.free_regexps);
+        restore_free_vec!(&mut self.heap.free_errors, &ckpt.free_errors);
+        restore_free_vec!(&mut self.heap.free_promises, &ckpt.free_promises);
+        restore_free_vec!(&mut self.heap.free_iters, &ckpt.free_iters);
+        restore_free_vec!(&mut self.heap.free_generators, &ckpt.free_generators);
+        restore_free_vec!(&mut self.heap.free_bigints, &ckpt.free_bigints);
+        restore_free_vec!(&mut self.heap.free_array_buffers, &ckpt.free_array_buffers);
+        restore_free_vec!(&mut self.heap.free_typed_arrays, &ckpt.free_typed_arrays);
+        restore_free_vec!(&mut self.heap.free_data_views, &ckpt.free_data_views);
+        restore_free_vec!(&mut self.heap.free_proxies, &ckpt.free_proxies);
+        restore_free_vec!(&mut self.heap.free_weak_maps, &ckpt.free_weak_maps);
+        restore_free_vec!(&mut self.heap.free_weak_sets, &ckpt.free_weak_sets);
+        restore_free_vec!(&mut self.heap.free_weak_refs, &ckpt.free_weak_refs);
+        restore_free_vec!(
+            &mut self.heap.free_module_namespaces,
+            &ckpt.free_module_namespaces
+        );
+        restore_free_vec!(&mut self.heap.free_bound_fns, &ckpt.free_bound_fns);
+        restore_free_vec!(&mut self.heap.free_native_fns, &ckpt.free_native_fns);
 
         self.heap.has_heap_bigints = ckpt.has_heap_bigints;
         self.has_sparse_arrays = ckpt.has_sparse_arrays;
@@ -19451,48 +19970,125 @@ impl Vm {
         // 3. Monotonic epoch invalidation for string/OID caches without touching JIT machine code!
         self.heap.total_gc_runs = self.heap.total_gc_runs.wrapping_add(1);
         self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
-        if self.proto_epoch != ckpt.proto_epoch {
+        if proto_changed {
             self.proto_epoch = self.proto_epoch.wrapping_add(1);
             self.regexp_proto_clean_epoch = 0;
             self.gen_next_clean_epoch = 0;
             self.clean_proxy_proto_epoch = 0;
         }
-        self.prop_stub_cache.fill(PropStubEntry::EMPTY);
+        // `prop_stub_cache` (64 KiB): keep own-property stubs AND pre-checkpoint prototype stubs
+        // 100% HOT when no post-checkpoint prototype was cached and `proto_epoch` did not change!
+        if self.prop_stub_has_post_ckpt_proto || proto_changed {
+            for e in self.prop_stub_cache.iter_mut() {
+                if e.proto_oid != INVALID_OBJ {
+                    *e = PropStubEntry::EMPTY;
+                }
+            }
+            self.prop_stub_has_post_ckpt_proto = false;
+        }
         self.prop_stub_epoch = self.proto_epoch;
-        self.reflect_slot_cache
-            .fill((u32::MAX, u32::MAX, u32::MAX, 0));
+        // `reflect_slot_cache` (32 KiB) validates `e.2 == heap.total_gc_runs as u32`, so bumping
+        // `total_gc_runs` already invalidates every entry in O(1) without a 32 KiB memset!
+        if (self.heap.total_gc_runs as u32) == 0 {
+            self.reflect_slot_cache
+                .fill((u32::MAX, u32::MAX, u32::MAX, 0));
+        }
         self.proxy_handler_cache = [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4];
         self.gen_fastmod_cache = [(0, 0); 16];
         self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
         self.gen_child_cache_epoch = u64::MAX;
-        self.heap.shape_keys_cache.clear();
-        self.heap.shape_own_keys_cache.clear();
-        self.utf16_cache.clear();
-        self.cached_atoms.legacy_sym_checked_len = 0;
-        self.atom_str_cache.clear();
-        if gc_ran {
+        if gc_ran || !no_ckpt_free_strs {
+            self.heap.shape_keys_cache.clear();
+            self.heap.shape_own_keys_cache.clear();
+            self.utf16_cache.clear();
+            self.atom_str_cache.clear();
             self.str_atom_cache.clear();
-        } else if self.str_atom_cache.len() > str_wm {
-            self.str_atom_cache.truncate(str_wm);
+            for c in &mut self.const_cache {
+                c.clear();
+            }
+        } else {
+            if !self.heap.shape_keys_cache.is_empty() {
+                self.heap
+                    .shape_keys_cache
+                    .retain(|_, sids| sids.iter().all(|&s| (s as usize) < str_wm));
+            }
+            if !self.heap.shape_own_keys_cache.is_empty() {
+                self.heap
+                    .shape_own_keys_cache
+                    .retain(|_, (_, sids)| sids.iter().all(|&s| (s as usize) < str_wm));
+            }
+            self.utf16_cache
+                .retain_marked(|sid| (sid as usize) < str_wm);
+            for slot in &mut self.atom_str_cache {
+                if *slot != u32::MAX && (*slot as usize) >= str_wm {
+                    *slot = u32::MAX;
+                }
+            }
+            if self.str_atom_cache.len() > str_wm {
+                self.str_atom_cache.truncate(str_wm);
+            }
+            if self.const_cache_post_ckpt_dirty {
+                let bi_wm = ckpt.bigints.len();
+                for c in &mut self.const_cache {
+                    for slot in c {
+                        if let Some(sid) = slot.as_str_id() {
+                            if (sid as usize) >= str_wm {
+                                *slot = Value::EMPTY;
+                            }
+                        } else if let Some(bid) = slot.as_bigint_id() {
+                            if (bid as usize) >= bi_wm {
+                                *slot = Value::EMPTY;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        for c in &mut self.const_cache {
-            c.clear();
-        }
+        self.const_cache_post_ckpt_dirty = false;
+        self.cached_atoms.legacy_sym_checked_len = 0;
 
         // 4. Restore globals, module cells/state, web platform side tables, and reset transient stacks.
         self.global_slots.clone_from(&ckpt.global_slots);
-        self.module_state.cache.clone_from(&ckpt.module_cache);
-        self.module_state
-            .active_stack
-            .clone_from(&ckpt.module_active_stack);
-        self.module_state
-            .meta_cache
-            .clone_from(&ckpt.module_meta_cache);
-        self.module_state
-            .env_roots
-            .clone_from(&ckpt.module_env_roots);
-        self.module_state.records.clone_from(&ckpt.module_records);
-        self.module_state.cells.clone_from(&ckpt.module_cells);
+        let modules_clean = ckpt.all_modules_evaluated
+            && !self.dynamic_import_since_ckpt
+            && self.module_state.records.len() == ckpt.module_records.len()
+            && self.module_state.cache.len() == ckpt.module_cache.len()
+            && self.module_state.meta_cache.len() == ckpt.module_meta_cache.len()
+            && self.module_state.env_roots == ckpt.module_env_roots;
+        if !modules_clean {
+            self.module_state.cache.clone_from(&ckpt.module_cache);
+            self.module_state
+                .meta_cache
+                .clone_from(&ckpt.module_meta_cache);
+            self.module_state
+                .env_roots
+                .clone_from(&ckpt.module_env_roots);
+            self.module_state.records.clone_from(&ckpt.module_records);
+        }
+        if !self.module_state.active_stack.is_empty() || !ckpt.module_active_stack.is_empty() {
+            self.module_state
+                .active_stack
+                .clone_from(&ckpt.module_active_stack);
+        }
+        let cells_wm = ckpt.module_cells.len();
+        if self.module_state.cells.len() >= cells_wm {
+            self.module_state.cells.truncate(cells_wm);
+            for i in 0..cells_wm {
+                let cur = &mut self.module_state.cells[i];
+                let saved = &ckpt.module_cells[i];
+                if cur.initialized != saved.initialized
+                    || cur.materialized != saved.materialized
+                    || cur.ns_targets.len() != saved.ns_targets.len()
+                    || cur.imp_targets.len() != saved.imp_targets.len()
+                {
+                    cur.clone_from(saved);
+                }
+            }
+        } else {
+            self.module_state.cells.clone_from(&ckpt.module_cells);
+        }
+        self.dynamic_import_since_ckpt = false;
+
         self.web_apis_state.clone_from(&ckpt.web_apis_state);
         self.web_streams_state.clone_from(&ckpt.web_streams_state);
         self.callsite_proto = ckpt.callsite_proto;
@@ -19531,6 +20127,8 @@ impl Vm {
         self.unsettled_awaits = 0;
         self.jit_active_gen_gid = u32::MAX;
         self.jit_flushed_upvalues.clear();
+        self.jit_ran_since_gc = false;
+        self.heap.gc_scratch.invalidate_sticky();
         if let Some(jit) = self.jit.as_mut() {
             jit.on_request_checkpoint_restore(obj_wm, str_wm);
         }

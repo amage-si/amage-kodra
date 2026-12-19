@@ -3,7 +3,7 @@ use crate::heap::{
     GeneratorData, GeneratorState, Heap, IterData, IterKind, JsObject, JsStr, MapData,
     ModuleNamespaceData, NativeFnData, ObjKind, PromiseData, PromiseReaction, PromiseState,
     ProxyData, RawStackFrame, RegExpData, SetData, TypedArrayData, UpvalueState,
-    WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, NO_EXTRA, NO_OVERFLOW,
+    WeakMapData, WeakRefData, WeakSetData, FLAG_GC_FREE, FLAG_IS_PROTO, NO_EXTRA, NO_OVERFLOW,
 };
 use crate::sandbox::TerminationReason;
 use crate::shape::INVALID_OBJ;
@@ -23,10 +23,6 @@ const MAX_POOLED_VEC_CAP: usize = 64;
 
 /// Number of consecutive automatic Minor GC cycles before promoting to a Full Major GC.
 const MAJOR_GC_INTERVAL: u8 = 8;
-
-/// Maximum UTF-8 byte length of a non-slice string eligible for sticky old-gen promotion across Minor GCs.
-/// Huge heap strings (> 4 KiB) and `0xFE` slices are NEVER sticky-pinned so large dead buffers are freed immediately.
-const STICKY_STR_MAX_LEN: usize = 4096;
 
 /// Log2 of the number of `JsObject`s covered by each byte in the generational card table (`1 << 9 = 512`).
 const CARD_SHIFT: u32 = 9;
@@ -113,6 +109,16 @@ impl BitSet {
             // SAFETY: `reset(len)` ensures `self.words.len() >= len.div_ceil(64)`.
             unsafe {
                 *self.words.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clear_bit(&mut self, idx: usize) {
+        if idx < self.len {
+            // SAFETY: `reset(len)` ensures `self.words.len() >= len.div_ceil(64)`.
+            unsafe {
+                *self.words.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
             }
         }
     }
@@ -264,20 +270,44 @@ pub(crate) struct GcScratch {
     /// Expected `heap.total_gc_runs` matching the sticky/prev snapshots below.
     /// Any external bump (e.g. `RequestCheckpoint::restore_request_checkpoint`) invalidates sticky state automatically!
     sticky_expected_gc_runs: usize,
-    /// Previous GC's live object bitmap (swapped zero-copy with `marked_objects`), enabling O(N/64)
-    /// free-list derivation without `populate_from_free_list` random scatter writes.
-    prev_marked_objects: BitSet,
+    /// Previous GC's live object bitmap (`old_marked_objects`, swapped zero-copy with `marked_objects`),
+    /// driving BOTH generational Minor GC old-gen pinning & O(N/64) monotonic free-list sweep!
+    old_marked_objects: BitSet,
     prev_obj_len: usize,
+    prev_live_objects: usize,
+    last_major_live_objects: usize,
     prev_free_objects_len: usize,
     prev_free_objects_sorted: bool,
-    /// Previous GC's live string bitmap (swapped zero-copy with `marked_strings`).
-    prev_marked_strings: BitSet,
+    /// Previous GC's live string bitmap (`old_marked_strings`, swapped zero-copy with `marked_strings`).
+    old_marked_strings: BitSet,
     prev_str_len: usize,
     prev_free_strings_len: usize,
     prev_free_strings_sorted: bool,
-    /// Promoted old-gen non-slice strings (`<= 4 KiB`) surviving the last Major GC; pinned across Minor GCs
-    /// to keep `str_intern`, `const_cache`, and `atom_str_cache` hot without full intern-table scans.
-    old_marked_strings: BitSet,
+    /// Previous GC's live side-table bitmaps (swapped zero-copy with `marked_*` so Minor GC pins
+    /// all old-gen backing slots and sweeps ONLY dead young allocations!).
+    old_marked_arrays: BitSet,
+    old_marked_overflow: BitSet,
+    old_marked_closures: BitSet,
+    old_marked_upvalues: BitSet,
+    old_marked_native_fns: BitSet,
+    old_marked_bound_fns: BitSet,
+    old_marked_maps: BitSet,
+    old_marked_sets: BitSet,
+    old_marked_dates: BitSet,
+    old_marked_regexps: BitSet,
+    old_marked_errors: BitSet,
+    old_marked_promises: BitSet,
+    old_marked_iters: BitSet,
+    old_marked_generators: BitSet,
+    old_marked_bigints: BitSet,
+    old_marked_array_buffers: BitSet,
+    old_marked_typed_arrays: BitSet,
+    old_marked_data_views: BitSet,
+    old_marked_proxies: BitSet,
+    old_marked_weak_maps: BitSet,
+    old_marked_weak_sets: BitSet,
+    old_marked_weak_refs: BitSet,
+    old_marked_module_namespaces: BitSet,
     /// Always-zero scratch bitmap transiently holding `<= 256` returned `jit_free_buf` IDs during object sweep.
     jit_free_bits: BitSet,
     /// Consecutive automatic Minor GCs since last Major GC.
@@ -325,15 +355,39 @@ impl Default for GcScratch {
             dirty_cards: Vec::new(),
             card_table_active: false,
             sticky_expected_gc_runs: usize::MAX,
-            prev_marked_objects: BitSet::default(),
+            old_marked_objects: BitSet::default(),
             prev_obj_len: 0,
+            prev_live_objects: 0,
+            last_major_live_objects: 0,
             prev_free_objects_len: 0,
             prev_free_objects_sorted: false,
-            prev_marked_strings: BitSet::default(),
+            old_marked_strings: BitSet::default(),
             prev_str_len: 0,
             prev_free_strings_len: 0,
             prev_free_strings_sorted: false,
-            old_marked_strings: BitSet::default(),
+            old_marked_arrays: BitSet::default(),
+            old_marked_overflow: BitSet::default(),
+            old_marked_closures: BitSet::default(),
+            old_marked_upvalues: BitSet::default(),
+            old_marked_native_fns: BitSet::default(),
+            old_marked_bound_fns: BitSet::default(),
+            old_marked_maps: BitSet::default(),
+            old_marked_sets: BitSet::default(),
+            old_marked_dates: BitSet::default(),
+            old_marked_regexps: BitSet::default(),
+            old_marked_errors: BitSet::default(),
+            old_marked_promises: BitSet::default(),
+            old_marked_iters: BitSet::default(),
+            old_marked_generators: BitSet::default(),
+            old_marked_bigints: BitSet::default(),
+            old_marked_array_buffers: BitSet::default(),
+            old_marked_typed_arrays: BitSet::default(),
+            old_marked_data_views: BitSet::default(),
+            old_marked_proxies: BitSet::default(),
+            old_marked_weak_maps: BitSet::default(),
+            old_marked_weak_sets: BitSet::default(),
+            old_marked_weak_refs: BitSet::default(),
+            old_marked_module_namespaces: BitSet::default(),
             jit_free_bits: BitSet::default(),
             minor_gc_streak: 0,
             churn_streak: 0,
@@ -353,21 +407,404 @@ impl GcScratch {
         }
     }
 
-    fn invalidate_sticky(&mut self) {
-        self.prev_marked_objects.clear();
+    #[inline(always)]
+    pub(crate) fn clear_old_object(&mut self, oid: u32) {
+        self.old_marked_objects.clear_bit(oid as usize);
+    }
+
+    pub(crate) fn invalidate_sticky(&mut self) {
+        self.old_marked_objects.clear();
         self.prev_obj_len = 0;
+        self.prev_live_objects = 0;
+        self.last_major_live_objects = 0;
         self.prev_free_objects_len = 0;
         self.prev_free_objects_sorted = false;
-        self.prev_marked_strings.clear();
+        self.old_marked_strings.clear();
         self.prev_str_len = 0;
         self.prev_free_strings_len = 0;
         self.prev_free_strings_sorted = false;
-        self.old_marked_strings.clear();
+        self.old_marked_arrays.clear();
+        self.old_marked_overflow.clear();
+        self.old_marked_closures.clear();
+        self.old_marked_upvalues.clear();
+        self.old_marked_native_fns.clear();
+        self.old_marked_bound_fns.clear();
+        self.old_marked_maps.clear();
+        self.old_marked_sets.clear();
+        self.old_marked_dates.clear();
+        self.old_marked_regexps.clear();
+        self.old_marked_errors.clear();
+        self.old_marked_promises.clear();
+        self.old_marked_iters.clear();
+        self.old_marked_generators.clear();
+        self.old_marked_bigints.clear();
+        self.old_marked_array_buffers.clear();
+        self.old_marked_typed_arrays.clear();
+        self.old_marked_data_views.clear();
+        self.old_marked_proxies.clear();
+        self.old_marked_weak_maps.clear();
+        self.old_marked_weak_sets.clear();
+        self.old_marked_weak_refs.clear();
+        self.old_marked_module_namespaces.clear();
         self.dirty_cards.clear();
         self.card_table_active = false;
         self.minor_gc_streak = 0;
         self.churn_streak = 0;
         self.last_major_intern_len = 0;
+    }
+
+    /// Pre-seed all `marked_*` bitsets from `old_marked_*` at the start of a Minor GC so tracing
+    /// stops immediately upon hitting any old object and sweeping skips all old-gen slots!
+    fn seed_minor_marks_from_old(&mut self) {
+        self.marked_objects.or_assign(&self.old_marked_objects);
+        self.marked_strings.or_assign(&self.old_marked_strings);
+        self.marked_arrays.or_assign(&self.old_marked_arrays);
+        self.marked_overflow.or_assign(&self.old_marked_overflow);
+        self.marked_closures.or_assign(&self.old_marked_closures);
+        self.marked_upvalues.or_assign(&self.old_marked_upvalues);
+        self.marked_native_fns.or_assign(&self.old_marked_native_fns);
+        self.marked_bound_fns.or_assign(&self.old_marked_bound_fns);
+        self.marked_maps.or_assign(&self.old_marked_maps);
+        self.marked_sets.or_assign(&self.old_marked_sets);
+        self.marked_dates.or_assign(&self.old_marked_dates);
+        self.marked_regexps.or_assign(&self.old_marked_regexps);
+        self.marked_errors.or_assign(&self.old_marked_errors);
+        self.marked_promises.or_assign(&self.old_marked_promises);
+        self.marked_iters.or_assign(&self.old_marked_iters);
+        self.marked_generators.or_assign(&self.old_marked_generators);
+        self.marked_bigints.or_assign(&self.old_marked_bigints);
+        self.marked_array_buffers
+            .or_assign(&self.old_marked_array_buffers);
+        self.marked_typed_arrays
+            .or_assign(&self.old_marked_typed_arrays);
+        self.marked_data_views.or_assign(&self.old_marked_data_views);
+        self.marked_proxies.or_assign(&self.old_marked_proxies);
+        self.marked_weak_maps.or_assign(&self.old_marked_weak_maps);
+        self.marked_weak_sets.or_assign(&self.old_marked_weak_sets);
+        self.marked_weak_refs.or_assign(&self.old_marked_weak_refs);
+        self.marked_module_namespaces
+            .or_assign(&self.old_marked_module_namespaces);
+    }
+
+    /// Zero-copy swap of live bitsets into `old_marked_*` at the end of GC.
+    fn promote_marks_to_old(&mut self) {
+        std::mem::swap(&mut self.marked_objects, &mut self.old_marked_objects);
+        std::mem::swap(&mut self.marked_strings, &mut self.old_marked_strings);
+        std::mem::swap(&mut self.marked_arrays, &mut self.old_marked_arrays);
+        std::mem::swap(&mut self.marked_overflow, &mut self.old_marked_overflow);
+        std::mem::swap(&mut self.marked_closures, &mut self.old_marked_closures);
+        std::mem::swap(&mut self.marked_upvalues, &mut self.old_marked_upvalues);
+        std::mem::swap(&mut self.marked_native_fns, &mut self.old_marked_native_fns);
+        std::mem::swap(&mut self.marked_bound_fns, &mut self.old_marked_bound_fns);
+        std::mem::swap(&mut self.marked_maps, &mut self.old_marked_maps);
+        std::mem::swap(&mut self.marked_sets, &mut self.old_marked_sets);
+        std::mem::swap(&mut self.marked_dates, &mut self.old_marked_dates);
+        std::mem::swap(&mut self.marked_regexps, &mut self.old_marked_regexps);
+        std::mem::swap(&mut self.marked_errors, &mut self.old_marked_errors);
+        std::mem::swap(&mut self.marked_promises, &mut self.old_marked_promises);
+        std::mem::swap(&mut self.marked_iters, &mut self.old_marked_iters);
+        std::mem::swap(&mut self.marked_generators, &mut self.old_marked_generators);
+        std::mem::swap(&mut self.marked_bigints, &mut self.old_marked_bigints);
+        std::mem::swap(
+            &mut self.marked_array_buffers,
+            &mut self.old_marked_array_buffers,
+        );
+        std::mem::swap(
+            &mut self.marked_typed_arrays,
+            &mut self.old_marked_typed_arrays,
+        );
+        std::mem::swap(&mut self.marked_data_views, &mut self.old_marked_data_views);
+        std::mem::swap(&mut self.marked_proxies, &mut self.old_marked_proxies);
+        std::mem::swap(&mut self.marked_weak_maps, &mut self.old_marked_weak_maps);
+        std::mem::swap(&mut self.marked_weak_sets, &mut self.old_marked_weak_sets);
+        std::mem::swap(&mut self.marked_weak_refs, &mut self.old_marked_weak_refs);
+        std::mem::swap(
+            &mut self.marked_module_namespaces,
+            &mut self.old_marked_module_namespaces,
+        );
+    }
+
+    /// Scan an old object's own inline/overflow property slots, prototype, and closure `home_proto`
+    /// for newly stored young references (unconditionally visits `overflow` even when `ov_idx` is
+    /// already marked in `old_marked_overflow`).
+    #[inline]
+    fn trace_old_object_slots(&mut self, heap: &Heap, oid: u32) {
+        let obj = unsafe { heap.objects.get_unchecked(oid as usize) };
+        if (obj.flags & FLAG_GC_FREE) != 0 {
+            return;
+        }
+        let proto = heap.shapes.get(obj.shape).proto;
+        if proto != INVALID_OBJ {
+            self.mark_obj(proto);
+        }
+        if obj.kind == ObjKind::Closure && obj.extra != NO_EXTRA {
+            let hp = heap.closures[obj.extra as usize].home_proto;
+            if hp != INVALID_OBJ {
+                self.mark_obj(hp);
+            }
+        }
+        let inline_n = (obj.slot_len as usize).min(crate::heap::INLINE_SLOTS);
+        if inline_n > 0 {
+            let slots = unsafe { obj.inline_slots.get_unchecked(..inline_n) };
+            self.mark_values_slice(slots);
+        }
+        let overflow = obj.overflow;
+        if overflow != NO_OVERFLOW {
+            let ov_idx = overflow as usize;
+            self.marked_overflow.set(ov_idx);
+            let ov = unsafe { heap.overflow_slots.get_unchecked(ov_idx) };
+            if !ov.is_empty() {
+                self.mark_values_slice(ov);
+            }
+        }
+    }
+
+    /// Scan an old generator's mutable fields for newly stored young references during Minor GC.
+    #[inline]
+    fn trace_old_generator(&mut self, heap: &Heap, gid: u32) {
+        let g = &heap.generators[gid as usize];
+        if g.state == GeneratorState::Completed {
+            return;
+        }
+        if let Some(aoid) = g.args_obj {
+            self.mark_obj(aoid);
+        }
+        if let Some(v) = g.yield_star_iter {
+            self.mark_value(v);
+        }
+        if let Some(v) = g.yield_star_next {
+            self.mark_value(v);
+        }
+        for pf in &g.pending_finally_stack {
+            if let Some(v) = pf.err {
+                self.mark_value(v);
+            }
+            if let Some(v) = pf.ret {
+                self.mark_value(v);
+            }
+        }
+        if g.state != GeneratorState::Executing && !g.saved_regs.is_empty() {
+            self.mark_values_slice(&g.saved_regs);
+        }
+        if !g.saved_args.is_empty() {
+            self.mark_values_slice(&g.saved_args);
+        }
+        for &(_, uv_id) in &g.saved_upvalues {
+            self.mark_upvalue(heap, uv_id);
+        }
+    }
+
+    /// Scan remembered old-gen roots during Minor GC:
+    /// - If `cards_complete` (no unbarriered JIT / `Reflect.set` fast-path writes occurred since
+    ///   last GC), scans ONLY `dirty_cards` (`dirty_cards[card] != 0`, 512 objects/card)!
+    /// - Otherwise performs a linear prefetchable sequential scan over `old_marked_objects` (no DFS!).
+    /// - Always scans the 6 mutable old container side-tables (`arrays`, `maps` excl. weak stores,
+    ///   `sets`, `upvalues`, `promises`, `generators`) + `old_marked_weak_maps` + `prepared_error_stacks`.
+    fn trace_minor_remembered_set(
+        &mut self,
+        heap: &Heap,
+        cards_complete: bool,
+        weak_leaf_mids: &[u32],
+        weak_iter_mid: Option<u32>,
+        weak_flag_mid: Option<u32>,
+    ) {
+        // 1. Old JsObject own inline/overflow slots (card-filtered when write barriers are complete!)
+        let old_obj_len = self.old_marked_objects.len;
+        if old_obj_len > 0 {
+            let old_words = self.old_marked_objects.words.as_ptr();
+            let total_words = old_obj_len.div_ceil(64);
+            if cards_complete {
+                let n_cards = self.dirty_cards.len();
+                let cards_ptr = self.dirty_cards.as_ptr();
+                for card in 0..n_cards {
+                    if unsafe { *cards_ptr.add(card) } == 0 {
+                        continue;
+                    }
+                    let w_start = card << 3; // 512 objs / 64 bits = 8 words per card
+                    let w_end = (w_start + 8).min(total_words);
+                    for w in w_start..w_end {
+                        let mut word = unsafe { *old_words.add(w) };
+                        if (w + 1) * 64 > old_obj_len {
+                            word &= (1u64 << (old_obj_len - w * 64)) - 1;
+                        }
+                        while word != 0 {
+                            let bit = word.trailing_zeros() as usize;
+                            let oid = ((w << 6) | bit) as u32;
+                            self.trace_old_object_slots(heap, oid);
+                            word &= word - 1;
+                        }
+                    }
+                }
+            } else {
+                for w in 0..total_words {
+                    let mut word = unsafe { *old_words.add(w) };
+                    if (w + 1) * 64 > old_obj_len {
+                        word &= (1u64 << (old_obj_len - w * 64)) - 1;
+                    }
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        let oid = ((w << 6) | bit) as u32;
+                        self.trace_old_object_slots(heap, oid);
+                        word &= word - 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Old mutable container side tables (`arrays`, `maps`, `sets`, `upvalues`, `promises`, `generators`)
+        let old_arr_len = self.old_marked_arrays.len;
+        if old_arr_len > 0 {
+            let ptr = self.old_marked_arrays.words.as_ptr();
+            let words = old_arr_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_arr_len {
+                    word &= (1u64 << (old_arr_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let aid = (w << 6) | bit;
+                    let elems = unsafe { heap.arrays.get_unchecked(aid) };
+                    if !elems.is_empty() {
+                        self.mark_values_slice(elems);
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let old_map_len = self.old_marked_maps.len;
+        if old_map_len > 0 {
+            let ptr = self.old_marked_maps.words.as_ptr();
+            let words = old_map_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_map_len {
+                    word &= (1u64 << (old_map_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let mid = ((w << 6) | bit) as u32;
+                    let is_weak_store = weak_iter_mid == Some(mid)
+                        || weak_flag_mid == Some(mid)
+                        || weak_leaf_mids.contains(&mid);
+                    if !is_weak_store {
+                        for &(k, v) in &heap.maps[mid as usize].entries {
+                            if k != Value::EMPTY {
+                                self.mark_value(k);
+                                self.mark_value(v);
+                            }
+                        }
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let old_set_len = self.old_marked_sets.len;
+        if old_set_len > 0 {
+            let ptr = self.old_marked_sets.words.as_ptr();
+            let words = old_set_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_set_len {
+                    word &= (1u64 << (old_set_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let sid = (w << 6) | bit;
+                    for &v in &heap.sets[sid].items {
+                        if v != Value::EMPTY {
+                            self.mark_value(v);
+                        }
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let old_uv_len = self.old_marked_upvalues.len;
+        if old_uv_len > 0 {
+            let ptr = self.old_marked_upvalues.words.as_ptr();
+            let words = old_uv_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_uv_len {
+                    word &= (1u64 << (old_uv_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let uv_id = (w << 6) | bit;
+                    if let UpvalueState::Closed(v) = heap.upvalues[uv_id] {
+                        self.mark_value(v);
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let old_prom_len = self.old_marked_promises.len;
+        if old_prom_len > 0 {
+            let ptr = self.old_marked_promises.words.as_ptr();
+            let words = old_prom_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_prom_len {
+                    word &= (1u64 << (old_prom_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let pid = ((w << 6) | bit) as u32;
+                    self.trace_promise(heap, pid);
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let old_gen_len = self.old_marked_generators.len;
+        if old_gen_len > 0 {
+            let ptr = self.old_marked_generators.words.as_ptr();
+            let words = old_gen_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_gen_len {
+                    word &= (1u64 << (old_gen_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let gid = ((w << 6) | bit) as u32;
+                    self.trace_old_generator(heap, gid);
+                    word &= word - 1;
+                }
+            }
+        }
+
+        // Old live WeakMaps must participate in the ephemeron fixpoint (`oldKey -> youngVal`!)
+        let old_wm_len = self.old_marked_weak_maps.len;
+        if old_wm_len > 0 {
+            let ptr = self.old_marked_weak_maps.words.as_ptr();
+            let words = old_wm_len.div_ceil(64);
+            for w in 0..words {
+                let mut word = unsafe { *ptr.add(w) };
+                if (w + 1) * 64 > old_wm_len {
+                    word &= (1u64 << (old_wm_len - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let wmid = ((w << 6) | bit) as u32;
+                    self.live_weak_maps.push(wmid);
+                    word &= word - 1;
+                }
+            }
+        }
+
+        if !heap.prepared_error_stacks.is_empty() {
+            for (&eid, &v) in &heap.prepared_error_stacks {
+                if self.old_marked_errors.get(eid as usize) {
+                    self.mark_value(v);
+                }
+            }
+        }
     }
 
     fn reset_card_table(&mut self, obj_n: usize) {
@@ -1167,7 +1604,11 @@ impl Vm {
         // or an arena shrank. Guarantees 100% soundness with zero edits to `vm.rs`!
         let sticky_valid = self.heap.total_gc_runs == ms.sticky_expected_gc_runs
             && ms.prev_obj_len <= obj_n
-            && ms.prev_str_len <= str_n;
+            && ms.prev_str_len <= str_n
+            && ms.old_marked_objects.len == ms.prev_obj_len
+            && ms.old_marked_strings.len == ms.prev_str_len
+            && ms.old_marked_arrays.len <= self.heap.arrays.len()
+            && ms.old_marked_overflow.len <= self.heap.overflow_slots.len();
         if !sticky_valid {
             ms.invalidate_sticky();
         }
@@ -1179,9 +1620,16 @@ impl Vm {
             || !sticky_valid
             || high_heap_pressure
             || ms.minor_gc_streak >= MAJOR_GC_INTERVAL
+            || ms.prev_live_objects
+                > ms.last_major_live_objects
+                    .saturating_mul(2)
+                    .saturating_add(16_384)
             || self.heap.str_intern.len() > ms.last_major_intern_len.saturating_add(8_192);
 
         ms.prepare(&self.heap);
+        if !is_major {
+            ms.seed_minor_marks_from_old();
+        }
 
         // Identify hidden `oid`-keyed internal store `Map`s (`\x01store:{pmeta,prim,iter,raw_json,key_order,prom_handled}`)
         // and pre-mark their `MapData` slots BEFORE Step 1 so `global_slots` marks the `Map` object itself
@@ -1507,6 +1955,22 @@ impl Vm {
             ms.mark_value(v)
         });
 
+        // --- 1b. Generational Minor GC remembered set (dirty_cards + mutable old containers) ---
+        if !is_major {
+            let cur_gen = self.heap.total_gc_runs as u32;
+            let reflect_fast_active = self.reflect_slot_cache[..16]
+                .iter()
+                .any(|e| e.2 == cur_gen);
+            let cards_complete = !self.jit_ran_since_gc && !reflect_fast_active;
+            ms.trace_minor_remembered_set(
+                &self.heap,
+                cards_complete,
+                &weak_leaf_mids[..weak_leaf_count],
+                weak_iter_mid,
+                weak_flag_mid,
+            );
+        }
+
         // --- 2. Iterative worklist mark phase + WeakMap / Ephemeron Store / FinalizationRegistry / DisposableStack / Accessor fixpoint ---
         ms.drain_worklists(&self.heap);
         ms.pending_accessors_tmp.clear();
@@ -1694,13 +2158,6 @@ impl Vm {
             }
         }
 
-        // On Minor GC (`!is_major`), keep sticky old-gen non-slice strings (<= 4 KiB) alive so
-        // `str_intern`, `const_cache`, and `atom_str_cache` stay hot without scanning `str_intern`
-        // on every cycle. Huge strings (> 4 KiB) and `0xFE` slices are never in `old_marked_strings`.
-        if !is_major {
-            ms.marked_strings.or_assign(&ms.old_marked_strings);
-        }
-
         // 2b. Depth-1 zero-copy `0xFE` string slice owner pinning: ONE pass over `ms.marked_strings`
         // marks the backing `0xFF` `owner_sid` for every live slice BEFORE sweeping and sandbox memory
         // reconciliation. Zero cost when no slices exist (`!self.heap.has_str_slices`).
@@ -1830,6 +2287,7 @@ impl Vm {
                 }
                 self.heap.accessor_atoms_bloom = bloom;
                 self.heap.accessors_tracked_len = self.heap.accessors.len();
+                self.heap.accessors_gen = self.heap.accessors_gen.wrapping_add(1);
             }
             if self.heap.accessors.capacity() > 512
                 && self.heap.accessors.len().saturating_mul(4) < self.heap.accessors.capacity()
@@ -2048,9 +2506,31 @@ impl Vm {
 
         // 3a. Objects arena: O(N/64) monotonic-floor sweep eliminating `populate_from_free_list`
         // random bit-scatter writes (150k+ writes/GC on `L3_acorn`!), touching `JsObject.flags`
-        // ONLY on newly-dead slots, and keeping `free_objects` strictly descending for sequential pop!
+        // ONLY on newly-dead slots, tracking `freed_proto`/`freed_callable` for IC preservation,
+        // and keeping `free_objects` strictly descending for sequential pop!
         let mut live_objects = 0usize;
         let mut freed_objects = 0usize;
+        let mut freed_proto = false;
+        let mut freed_callable = false;
+        #[inline(always)]
+        unsafe fn sweep_dead_obj(
+            objects: *mut JsObject,
+            idx: usize,
+            freed_proto: &mut bool,
+            freed_callable: &mut bool,
+        ) {
+            let obj = unsafe { &mut *objects.add(idx) };
+            if (obj.flags & FLAG_IS_PROTO) != 0 {
+                *freed_proto = true;
+                *freed_callable = true;
+            } else if matches!(
+                obj.kind,
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn | ObjKind::Proxy
+            ) {
+                *freed_callable = true;
+            }
+            obj.flags = FLAG_GC_FREE;
+        }
         if obj_n > 0 {
             let rem_free_len = self.heap.free_objects.len();
             live_objects = ms.marked_objects.count_ones();
@@ -2091,7 +2571,7 @@ impl Vm {
                             ms.jit_free_bits.set(id as usize);
                         }
                     }
-                    let prev_m_ptr = ms.prev_marked_objects.words.as_ptr();
+                    let prev_m_ptr = ms.old_marked_objects.words.as_ptr();
                     let jit_f_ptr = ms.jit_free_bits.words.as_ptr();
 
                     #[inline(always)]
@@ -2163,7 +2643,12 @@ impl Vm {
                                 let bit = 63 - (dead_w.leading_zeros() as usize);
                                 let idx = (w << 6) | bit;
                                 unsafe {
-                                    (*objects.add(idx)).flags = FLAG_GC_FREE;
+                                    sweep_dead_obj(
+                                        objects,
+                                        idx,
+                                        &mut freed_proto,
+                                        &mut freed_callable,
+                                    );
                                 }
                                 dead_w ^= 1u64 << bit;
                             }
@@ -2194,7 +2679,12 @@ impl Vm {
                                 let base = w << 6;
                                 for k in (0..64usize).rev() {
                                     unsafe {
-                                        (*objects.add(base + k)).flags = FLAG_GC_FREE;
+                                        sweep_dead_obj(
+                                            objects,
+                                            base + k,
+                                            &mut freed_proto,
+                                            &mut freed_callable,
+                                        );
                                         *dst = (base + k) as u32;
                                         dst = dst.add(1);
                                     }
@@ -2204,7 +2694,12 @@ impl Vm {
                                     let bit = 63 - (dead_w.leading_zeros() as usize);
                                     let idx = (w << 6) | bit;
                                     unsafe {
-                                        (*objects.add(idx)).flags = FLAG_GC_FREE;
+                                        sweep_dead_obj(
+                                            objects,
+                                            idx,
+                                            &mut freed_proto,
+                                            &mut freed_callable,
+                                        );
                                         *dst = idx as u32;
                                         dst = dst.add(1);
                                     }
@@ -2238,7 +2733,12 @@ impl Vm {
                                 let base = w << 6;
                                 for k in (0..64usize).rev() {
                                     unsafe {
-                                        (*objects.add(base + k)).flags = FLAG_GC_FREE;
+                                        sweep_dead_obj(
+                                            objects,
+                                            base + k,
+                                            &mut freed_proto,
+                                            &mut freed_callable,
+                                        );
                                     }
                                 }
                             } else {
@@ -2246,7 +2746,12 @@ impl Vm {
                                     let bit = 63 - (dead_w.leading_zeros() as usize);
                                     let idx = (w << 6) | bit;
                                     unsafe {
-                                        (*objects.add(idx)).flags = FLAG_GC_FREE;
+                                        sweep_dead_obj(
+                                            objects,
+                                            idx,
+                                            &mut freed_proto,
+                                            &mut freed_callable,
+                                        );
                                     }
                                     dead_w ^= 1u64 << bit;
                                 }
@@ -2291,7 +2796,12 @@ impl Vm {
                             let base = w << 6;
                             for k in (0..64usize).rev() {
                                 unsafe {
-                                    (*objects.add(base + k)).flags = FLAG_GC_FREE;
+                                    sweep_dead_obj(
+                                        objects,
+                                        base + k,
+                                        &mut freed_proto,
+                                        &mut freed_callable,
+                                    );
                                 }
                             }
                         } else {
@@ -2299,7 +2809,12 @@ impl Vm {
                                 let bit = 63 - (dead_w.leading_zeros() as usize);
                                 let idx = (w << 6) | bit;
                                 unsafe {
-                                    (*objects.add(idx)).flags = FLAG_GC_FREE;
+                                    sweep_dead_obj(
+                                        objects,
+                                        idx,
+                                        &mut freed_proto,
+                                        &mut freed_callable,
+                                    );
                                 }
                                 dead_w ^= 1u64 << bit;
                             }
@@ -2365,7 +2880,7 @@ impl Vm {
                     } else {
                         prev_n
                     };
-                    let prev_m_ptr = ms.prev_marked_strings.words.as_ptr();
+                    let prev_m_ptr = ms.old_marked_strings.words.as_ptr();
                     let strings = &mut self.heap.strings;
                     let str_buf_pool = &mut self.heap.str_buf_pool;
                     let str_intern = &mut self.heap.str_intern;
@@ -2840,30 +3355,33 @@ impl Vm {
             self.reconcile_sandbox_memory_after_gc(&ms, live_objects, live_strings);
         }
 
-        // Update sticky old-gen string snapshot & 512-object card table for next cycle.
-        if is_major {
-            ms.old_marked_strings.reset(str_n);
-            if str_n > 0
-                && (self.heap.max_heap_bytes == 0
-                    || self.heap.allocated_bytes.saturating_mul(2) < self.heap.max_heap_bytes)
-            {
-                let strings = &self.heap.strings;
-                let dst_words = ms.old_marked_strings.words.as_mut_ptr();
-                ms.marked_strings.for_each_set(|idx| {
-                    let s = unsafe { strings.get_unchecked(idx) };
-                    if !s.is_slice() && s.len() <= STICKY_STR_MAX_LEN {
-                        unsafe {
-                            *dst_words.add(idx >> 6) |= 1u64 << (idx & 63);
-                        }
-                    }
-                });
+        // Selectively prune dead entries from `utf16_cache` (ZERO wipe of live non-ASCII strings!)
+        // and scrub `prop_stub_cache` ONLY if a prototype object actually died (skips 64 KiB memset!).
+        if freed_strings > 0 {
+            self.utf16_cache
+                .retain_marked(|sid| ms.marked_strings.get(sid as usize));
+        }
+        if freed_proto {
+            for e in self.prop_stub_cache.iter_mut() {
+                if e.proto_oid != INVALID_OBJ
+                    && e.proto_oid != crate::vm::PROP_STUB_MISSING
+                    && !ms.marked_objects.get(e.proto_oid as usize)
+                {
+                    *e = crate::vm::PropStubEntry::EMPTY;
+                }
             }
+        }
+
+        // Update generational streak counters & reset 512-object card table for next cycle.
+        if is_major {
             ms.last_major_intern_len = self.heap.str_intern.len();
+            ms.last_major_live_objects = live_objects;
             ms.minor_gc_streak = 0;
         } else {
             ms.minor_gc_streak = ms.minor_gc_streak.saturating_add(1);
         }
         ms.reset_card_table(obj_n);
+        self.jit_ran_since_gc = false;
 
         let total_live = live_objects + live_strings;
         let total_freed = freed_objects + freed_strings;
@@ -2886,11 +3404,11 @@ impl Vm {
             INITIAL_GC_THRESHOLD
         };
 
-        // Zero-copy swap of live bitsets into `prev_marked_*` for next cycle's O(N/64) monotonic sweep.
-        std::mem::swap(&mut ms.marked_objects, &mut ms.prev_marked_objects);
+        // Zero-copy swap of live bitsets into `old_marked_*` for next Minor GC & O(N/64) monotonic sweep.
+        ms.promote_marks_to_old();
         ms.prev_obj_len = obj_n;
+        ms.prev_live_objects = live_objects;
         ms.prev_free_objects_len = self.heap.free_objects.len();
-        std::mem::swap(&mut ms.marked_strings, &mut ms.prev_marked_strings);
         ms.prev_str_len = str_n;
         ms.prev_free_strings_len = self.heap.free_strings.len();
 
@@ -2906,8 +3424,11 @@ impl Vm {
         if pause_us > self.gc_max_pause_us {
             self.gc_max_pause_us = pause_us;
         }
-        self.prop_stub_cache.fill(crate::vm::PropStubEntry::EMPTY);
-        self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+        // Only bump `ic_valid_epoch` on Major GC or when a callable/proto/string was actually freed,
+        // eliminating global Tier-1/Tier-2/Apex IC amnesia on pure object-churn Minor GCs!
+        if is_major || freed_callable || freed_strings > 0 {
+            self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+        }
         self.sync_jit_ptrs();
         self.heap.alloc_since_gc = 0;
         self.heap.total_freed_objects += freed_objects;
