@@ -26,7 +26,7 @@ pub const STR_INTERN_MAX_LEN: usize = 32;
 /// so recycled strings `25..=512B` avoid `malloc`/`free` churn during GC & steady-state execution.
 pub(crate) const STR_POOL_BUCKETS: usize = 5;
 const STR_POOL_CAPS: [usize; STR_POOL_BUCKETS] = [32, 64, 128, 256, 512];
-const STR_POOL_LIMITS: [usize; STR_POOL_BUCKETS] = [2048, 4096, 2048, 2048, 1024];
+const STR_POOL_LIMITS: [usize; STR_POOL_BUCKETS] = [4096, 8192, 6144, 4096, 2048];
 const STR_POOL_MAX_CAP: usize = 768;
 
 #[inline(always)]
@@ -3744,6 +3744,25 @@ impl Heap {
         }
     }
 
+    /// Record a 512-object card table write barrier hit when `val` is a heap-tagged reference
+    /// (`TAG_STR..=TAG_BIGINT`, single unsigned compare `>= TAG_STR`).
+    /// Zero overhead when `card_table_active == false` (single predicted not-taken branch).
+    #[inline(always)]
+    pub fn write_barrier_obj(&mut self, obj_id: u32, val: Value) {
+        if self.gc_scratch.card_table_active && val.bits() >= crate::value::TAG_STR {
+            self.gc_scratch.mark_card_dirty(obj_id);
+        }
+    }
+
+    /// Mark the 512-object card containing `obj_id` dirty (for direct mutations such as `set_proto`
+    /// or future JIT/VM write-barrier integration).
+    #[inline(always)]
+    pub fn mark_card_dirty(&mut self, obj_id: u32) {
+        if self.gc_scratch.card_table_active {
+            self.gc_scratch.mark_card_dirty(obj_id);
+        }
+    }
+
     #[inline]
     pub fn set_slot(&mut self, obj_id: u32, slot: u16, val: Value) {
         let idx = slot as usize;
@@ -3782,6 +3801,7 @@ impl Heap {
                 self.objects[obj_id as usize].slot_len = slot + 1;
             }
         }
+        self.write_barrier_obj(obj_id, val);
     }
 
     #[inline]
@@ -3868,6 +3888,9 @@ impl Heap {
         let old_shape = self.objects[obj_id as usize].shape;
         let new_shape = self.shapes.with_proto(old_shape, new_proto);
         self.objects[obj_id as usize].shape = new_shape;
+        if new_proto != INVALID_OBJ {
+            self.mark_card_dirty(obj_id);
+        }
     }
 
     #[inline]
