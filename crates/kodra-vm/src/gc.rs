@@ -2923,7 +2923,7 @@ impl Vm {
                 .heap
                 .max_heap_bytes
                 .saturating_sub(self.heap.allocated_bytes);
-            let max_sandbox_threshold = (remaining / 128).clamp(512, 262_144);
+            let max_sandbox_threshold = (remaining / 128).clamp(512, 524_288);
             self.gc_threshold = self.gc_threshold.min(max_sandbox_threshold);
         }
 

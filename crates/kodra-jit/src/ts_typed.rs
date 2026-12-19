@@ -414,6 +414,16 @@ pub extern "C" fn jit_set_str_elem_fill_ic(
     val_bits: u64,
     cell_ptr: *mut SetStrElemIcCell,
 ) -> u64 {
+    // Once the 3-way inline IC is saturated for the active epoch (e.g. polymorphic object-builder
+    // loops `out[k] = v` with 15+ keys), skip per-call MRU thrashing & proto-chain re-walks and
+    // dispatch straight to `jit_set_elem` (backed by VM's 1024-entry `set_elem_trans_cache`).
+    {
+        let vm_ref = unsafe { &*vm };
+        let cell = unsafe { &*cell_ptr };
+        if cell.valid_epoch == vm_ref.ic_valid_epoch && cell.entries[2].shape_id != u32::MAX {
+            return jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
+        }
+    }
     let pre_info = {
         let vm_ref = unsafe { &*vm };
         Value::from_bits(obj_bits).as_obj_id().and_then(|oid| {

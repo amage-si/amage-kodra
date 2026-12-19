@@ -2872,6 +2872,16 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
     val_bits: u64,
     cell_ptr: *mut SetStrElemIcCell,
 ) -> u64 {
+    {
+        let vm_ref = unsafe { &*vm };
+        let cell = unsafe { &*cell_ptr };
+        if cell.valid_epoch == vm_ref.ic_valid_epoch && cell.entries[2].shape_id != u32::MAX {
+            let res = jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
+            let vm_mut = unsafe { &mut *vm };
+            vm_mut.strings_ptr = vm_mut.heap.strings.as_ptr();
+            return res;
+        }
+    }
     let pre_info = {
         let vm_ref = unsafe { &*vm };
         Value::from_bits(obj_bits).as_obj_id().and_then(|oid| {

@@ -797,6 +797,10 @@ pub struct Vm {
     pub jit_flushed_upvalues: Vec<(usize, u32)>,
     /// Original `Object.entries` builtin OID for direct-native CallIc & Tier-2 fast path.
     pub orig_object_entries_oid: u32,
+    /// Direct-mapped 1024-entry polymorphic `Plain[str] = val` shape-transition cache
+    /// `(old_shape, str_id, ic_valid_epoch, new_shape, slot)` accelerating object builders
+    /// (`jsonToConvex`, `convexToJson`, `Object.fromEntries`, etc.) beyond the 3-way inline IC.
+    pub(crate) set_elem_trans_cache: Box<[(u32, u32, u64, u32, u16); 1024]>,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1190,6 +1194,7 @@ impl Vm {
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: INVALID_OBJ,
+            set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -16751,6 +16756,31 @@ pub mod jit_helpers {
                 && (o_flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_HAS_OWN_META)) == 0
             {
                 if let Some(sid) = key_val.as_str_id() {
+                    // 1. O(1) polymorphic shape-transition fast path (handles both inline AND
+                    //    overflow property additions on clean `Object.prototype` plain objects).
+                    const TRANS_FORBIDDEN: u8 = FLAG_FROZEN
+                        | FLAG_SEALED
+                        | FLAG_NON_EXTENSIBLE
+                        | FLAG_HAS_OWN_META
+                        | FLAG_IS_PROTO;
+                    let t_idx = (o_shape.wrapping_mul(0x9E37_79B9) ^ sid) as usize & 1023;
+                    if oid != vm.global_obj && (o_flags & TRANS_FORBIDDEN) == 0 {
+                        let te = vm.set_elem_trans_cache[t_idx];
+                        if te.0 == o_shape
+                            && te.1 == sid
+                            && te.2 == vm.ic_valid_epoch
+                            && vm.heap.objects[oid as usize].slot_len == te.4
+                        {
+                            vm.heap.objects[oid as usize].shape = te.3;
+                            vm.heap.set_slot(oid, te.4, val_v);
+                            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                            if vm.heap.max_heap_bytes != 0 {
+                                vm.poll_jit_gc_request();
+                            }
+                            return 0;
+                        }
+                    }
+                    // 2. Existing-property overwrite fast path (inline AND overflow slots).
                     let idx = ((o_shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
                     let gc_gen = vm.heap.total_gc_runs as u32;
                     let e = vm.reflect_slot_cache[idx];
@@ -16765,19 +16795,78 @@ pub mod jit_helpers {
                         found
                     };
                     if let Some(slot) = slot_opt {
-                        if (slot as usize) < INLINE_SLOTS {
-                            vm.heap.objects[oid as usize].inline_slots[slot as usize] = val_v;
-                            if (o_flags & FLAG_IS_PROTO) != 0 {
-                                vm.bump_proto_epoch();
-                            }
-                            return 0;
+                        vm.heap.set_slot(oid, slot, val_v);
+                        vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                        if (o_flags & FLAG_IS_PROTO) != 0 {
+                            vm.bump_proto_epoch();
                         }
+                        return 0;
                     }
                 }
             }
         }
+        let pre_trans = obj_val.as_obj_id().and_then(|oid| {
+            if oid == vm.global_obj {
+                return None;
+            }
+            let sid = key_val.as_str_id()?;
+            let o = &vm.heap.objects[oid as usize];
+            const TRANS_FORBIDDEN: u8 =
+                FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META | FLAG_IS_PROTO;
+            (o.kind == ObjKind::Plain
+                && (o.flags & TRANS_FORBIDDEN) == 0
+                && !vm.array_or_obj_proto_has_accessor
+                && vm.heap.shapes.get(o.shape).proto == vm.heap.object_proto
+                && !vm.heap.shapes.get(o.shape).has_own_accessor)
+                .then_some((oid, o.shape, sid))
+        });
         match vm.set_elem(obj_val, key_val, val_v) {
             Ok(()) => {
+                if let Some((oid, old_shape, sid)) = pre_trans {
+                    let hdr = vm.heap.objects[oid as usize];
+                    const TRANS_FORBIDDEN: u8 = FLAG_FROZEN
+                        | FLAG_SEALED
+                        | FLAG_NON_EXTENSIBLE
+                        | FLAG_HAS_OWN_META
+                        | FLAG_IS_PROTO;
+                    if hdr.shape != old_shape
+                        && hdr.kind == ObjKind::Plain
+                        && (hdr.flags & TRANS_FORBIDDEN) == 0
+                        && !vm.array_or_obj_proto_has_accessor
+                    {
+                        let old_sh = vm.heap.shapes.get(old_shape);
+                        let new_sh = vm.heap.shapes.get(hdr.shape);
+                        if !new_sh.has_own_accessor
+                            && new_sh.proto == vm.heap.object_proto
+                            && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
+                            && hdr.slot_len as usize == new_sh.prop_order.len()
+                        {
+                            let s = vm.heap.str_ref(sid);
+                            if s != "__proto__"
+                                && !s.starts_with("__kodra_priv_")
+                                && !s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            {
+                                if let Some(atom) = vm.interner.lookup(s) {
+                                    if vm.heap.get_own_prop(vm.heap.object_proto, atom).is_none()
+                                        && new_sh.lookup(atom)
+                                            == Some(old_sh.prop_order.len() as u16)
+                                    {
+                                        let t_idx = (old_shape.wrapping_mul(0x9E37_79B9) ^ sid)
+                                            as usize
+                                            & 1023;
+                                        vm.set_elem_trans_cache[t_idx] = (
+                                            old_shape,
+                                            sid,
+                                            vm.ic_valid_epoch,
+                                            hdr.shape,
+                                            old_sh.prop_order.len() as u16,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 vm.sync_jit_ptrs();
                 0
             }
@@ -19039,6 +19128,7 @@ impl Vm {
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: img.orig_object_entries_oid,
+            set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
