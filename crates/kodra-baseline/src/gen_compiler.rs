@@ -34,9 +34,11 @@ pub const GEN_STATUS_YIELD: u32 = 1;
 pub const GEN_STATUS_BAILOUT: u32 = 2;
 /// Status written to `*out_status` when an uncaught exception was thrown (`vm.pending_exception_bits`).
 pub const GEN_STATUS_EXCEPTION: u32 = 3;
+/// Status written to `*out_status` when an `async` function suspends at `Op::Await` on a pending Promise.
+pub const GEN_STATUS_AWAIT: u32 = 4;
 
-/// Maximum `chunk.max_regs` supported for sync generator baseline compilation.
-pub const MAX_GEN_BASELINE_REGS: u16 = 256;
+/// Maximum `chunk.max_regs` supported for sync generator & `async` function baseline compilation.
+pub const MAX_GEN_BASELINE_REGS: u16 = 512;
 
 /// Entry signature for a Baseline-compiled sync generator step:
 /// - `vm`: `*mut Vm` (caller must ensure `vm.jit_depth > 0`, `vm.jit_closure_obj`, and
@@ -79,16 +81,19 @@ pub struct BaselineGenCode {
     pub has_bailouts: bool,
 }
 
-/// Static analysis summary for a sync generator chunk.
+/// Static analysis summary for a sync generator or non-generator `async` function chunk.
 #[cfg(all(target_arch = "x86_64", unix))]
 pub(crate) struct GenChunkPlan {
     pub frame_regs: usize,
     pub max_scratch: usize,
+    pub is_async_fn: bool,
     pub has_bailouts: bool,
     pub has_yield_star: bool,
     pub native_handlers: bool,
     pub has_captured_locals: bool,
     pub captured_locals: Vec<bool>,
+    pub fast_iter_slot: Vec<i16>,
+    pub fast_iter_regs: Vec<u16>,
 }
 
 /// Check whether all `PushHandler`/`PopHandler` pairs in `chunk` are pure non-yielding
@@ -124,7 +129,7 @@ fn can_use_native_destructuring_handlers(chunk: &Chunk, frame_regs: usize) -> bo
                 spans.push((push_pc, pc));
             }
             Op::EndFinally => return false,
-            Op::Yield | Op::YieldStar => {
+            Op::Yield | Op::YieldStar | Op::Await => {
                 if !stack.is_empty() {
                     return false;
                 }
@@ -164,13 +169,14 @@ fn can_use_native_destructuring_handlers(chunk: &Chunk, frame_regs: usize) -> bo
     true
 }
 
-/// Verify sync generator eligibility and compute stack scratch requirements.
+/// Verify sync generator OR non-generator `async` function eligibility and compute stack layout.
 #[cfg(all(target_arch = "x86_64", unix))]
 pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunkPlan, &'static str> {
-    if !chunk.is_generator {
-        return Err("not_generator");
+    let is_async_fn = chunk.is_async && !chunk.is_generator;
+    if !chunk.is_generator && !is_async_fn {
+        return Err("not_generator_or_async");
     }
-    if chunk.is_async {
+    if chunk.is_generator && chunk.is_async {
         return Err("async_generator");
     }
     if chunk.uses_arguments {
@@ -198,13 +204,23 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
     let mut has_handlers = false;
     let mut has_captured_locals = false;
     let mut captured_locals: Vec<bool> = Vec::new();
+    let mut has_sync_iter_init = false;
 
     for ins in &chunk.code {
         match ins.op {
             Op::LoadArguments => return Err("uses_arguments"),
             Op::LoadSuperProto => return Err("super_proto"),
             Op::DynamicImport | Op::LoadImportMeta => return Err("module_op"),
-            Op::Await | Op::WrapPromise => return Err("async_op"),
+            Op::Await | Op::WrapPromise => {
+                if !is_async_fn {
+                    return Err("async_op");
+                }
+            }
+            Op::Yield => {
+                if is_async_fn {
+                    return Err("generator_op");
+                }
+            }
             Op::LoadSuperCtor => {
                 // Reject `eval`, `with`, `super`, `using` (only allow pure scalar/NFE sub-ops).
                 if !matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20) {
@@ -212,6 +228,9 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 }
             }
             Op::YieldStar => {
+                if is_async_fn {
+                    return Err("generator_op");
+                }
                 // Fast-path native delegation for compiled sync generators & clean arrays,
                 // with clean per-op bailout to interpreter for custom iterators / uncompiled callees.
                 has_bailouts = true;
@@ -220,7 +239,13 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
             Op::PushHandler | Op::PopHandler | Op::EndFinally => {
                 has_handlers = true;
             }
-            Op::IterInit | Op::IterNext => {
+            Op::IterInit => {
+                if ins.flags != 0 {
+                    return Err("async_iter");
+                }
+                has_sync_iter_init = true;
+            }
+            Op::IterNext => {
                 if ins.flags != 0 {
                     return Err("async_iter");
                 }
@@ -294,25 +319,234 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
         }
     }
 
-    let native_handlers =
-        has_handlers && !has_captured_locals && can_use_native_destructuring_handlers(chunk, frame_regs);
+    // Pure non-suspending destructuring guards (`const [a, b] = ...`) execute natively even when
+    // the function also captures locals (`exc_lbl` already mirrors `err_reg` into `cells_off`!).
+    let native_handlers = has_handlers
+        && (is_async_fn || !has_captured_locals)
+        && can_use_native_destructuring_handlers(chunk, frame_regs);
     if has_handlers && !native_handlers {
         has_bailouts = true;
-        if has_captured_locals {
-            // Soundness guard: avoid handler bailouts while open upvalue cells are live on stack
-            // in `resume_sync_gen_next_fast`.
+        if !is_async_fn && has_captured_locals {
+            // Soundness guard for sync generators inside `resume_sync_gen_next_fast`.
             return Err("gen_captured_local_with_handler");
+        }
+    }
+
+    // Zero-alloc stack array iteration (`for (const x of arr)`) inside `async` functions!
+    // Active fast iterators are automatically materialized onto the heap before any `GEN_STATUS_AWAIT`
+    // or `GEN_STATUS_BAILOUT` exit, so loops without `await` inside run 100% zero-alloc!
+    let mut fast_iter_slot = Vec::new();
+    let mut fast_iter_regs = Vec::new();
+    if is_async_fn && has_sync_iter_init {
+        const MAX_ASYNC_FAST_ITERS: usize = 16;
+        let mut is_iter_init = vec![false; frame_regs];
+        let mut bad = vec![false; frame_regs];
+        let param_end =
+            (chunk.param_count as usize + usize::from(chunk.has_rest_param)).min(frame_regs);
+        for b in &mut bad[..param_end] {
+            *b = true;
+        }
+        if has_captured_locals {
+            for (r, &cap) in captured_locals.iter().enumerate() {
+                if cap {
+                    bad[r] = true;
+                }
+            }
+        }
+        let mark_bad = |bad: &mut [bool], r: u16| {
+            if let Some(slot) = bad.get_mut(r as usize) {
+                *slot = true;
+            }
+        };
+        for ins in &chunk.code {
+            match ins.op {
+                Op::IterInit => {
+                    mark_bad(&mut bad, ins.a);
+                    if ins.flags == 0 && (ins.dst as usize) < frame_regs {
+                        is_iter_init[ins.dst as usize] = true;
+                    } else {
+                        mark_bad(&mut bad, ins.dst);
+                    }
+                }
+                Op::IterNext => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.b);
+                    if ins.flags != 0 {
+                        mark_bad(&mut bad, ins.a);
+                    }
+                }
+                Op::IterClose => {
+                    mark_bad(&mut bad, ins.b);
+                    if (ins.flags & 2) != 0 {
+                        mark_bad(&mut bad, ins.a);
+                    }
+                }
+                Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadConst
+                | Op::LoadThis
+                | Op::GetGlobal
+                | Op::TypeofGlobal
+                | Op::GetUpvalue
+                | Op::NewObject
+                | Op::CreateClosure
+                | Op::SetGlobal
+                | Op::DefineGlobal
+                | Op::Inc
+                | Op::Dec
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    mark_bad(&mut bad, ins.dst);
+                }
+                Op::LoadSuperCtor => {
+                    if ins.flags != 6 {
+                        mark_bad(&mut bad, ins.dst);
+                    }
+                    if matches!(ins.flags, 9 | 13 | 20) {
+                        mark_bad(&mut bad, ins.a);
+                    }
+                }
+                Op::SetUpvalue | Op::Return | Op::Throw | Op::RequireObjectCoercible => {
+                    mark_bad(&mut bad, ins.a);
+                }
+                Op::Move
+                | Op::AddIntImm
+                | Op::Neg
+                | Op::ToNumber
+                | Op::Not
+                | Op::BitNot
+                | Op::Typeof
+                | Op::GetProp
+                | Op::SetProp
+                | Op::DefineProp
+                | Op::DeleteProp
+                | Op::GetLength
+                | Op::ForInKeys
+                | Op::ArrayPush
+                | Op::ArraySpread
+                | Op::ObjectSpread
+                | Op::DefineMethod
+                | Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse
+                | Op::Await
+                | Op::WrapPromise => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.a);
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Pow
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::Eq
+                | Op::Neq
+                | Op::StrictEq
+                | Op::StrictNeq
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::In
+                | Op::Instanceof
+                | Op::GetElem
+                | Op::SetElem
+                | Op::DeleteElem
+                | Op::DefineComputedProp
+                | Op::CallSpread
+                | Op::ConstructSpread => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.a);
+                    mark_bad(&mut bad, ins.b);
+                }
+                Op::CreateClass => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.a);
+                    if ins.b != 0xFFFF {
+                        mark_bad(&mut bad, ins.b);
+                    }
+                }
+                Op::NewObjectLiteral => {
+                    mark_bad(&mut bad, ins.dst);
+                    for i in 0..ins.flags as u16 {
+                        mark_bad(&mut bad, ins.b.wrapping_add(i));
+                    }
+                }
+                Op::NewArray | Op::ConcatStr => {
+                    mark_bad(&mut bad, ins.dst);
+                    for i in 0..ins.b {
+                        mark_bad(&mut bad, ins.a.wrapping_add(i));
+                    }
+                }
+                Op::Call | Op::Construct => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.a);
+                    for i in 0..ins.flags as u16 {
+                        mark_bad(&mut bad, ins.b.wrapping_add(i));
+                    }
+                }
+                Op::CallThis => {
+                    mark_bad(&mut bad, ins.dst);
+                    mark_bad(&mut bad, ins.a);
+                    mark_bad(&mut bad, ins.b);
+                    for i in 0..ins.flags as u16 {
+                        mark_bad(&mut bad, ins.b.wrapping_add(1 + i));
+                    }
+                }
+                Op::PushHandler => {
+                    if ins.a != 0xFFFF {
+                        mark_bad(&mut bad, ins.dst);
+                    }
+                }
+                Op::CloseUpvalues
+                | Op::Jump
+                | Op::ReturnUndefined
+                | Op::PopHandler
+                | Op::EndFinally => {}
+                Op::LoadArguments
+                | Op::LoadSuperProto
+                | Op::Yield
+                | Op::YieldStar
+                | Op::DynamicImport
+                | Op::LoadImportMeta => {
+                    unreachable!("rejected in first eligibility pass");
+                }
+            }
+        }
+        fast_iter_slot.resize(frame_regs, -1);
+        for r in 0..frame_regs {
+            if is_iter_init[r] && !bad[r] && fast_iter_regs.len() < MAX_ASYNC_FAST_ITERS {
+                fast_iter_slot[r] = fast_iter_regs.len() as i16;
+                fast_iter_regs.push(r as u16);
+            }
         }
     }
 
     Ok(GenChunkPlan {
         frame_regs,
         max_scratch,
+        is_async_fn,
         has_bailouts,
         has_yield_star,
         native_handlers,
         has_captured_locals,
         captured_locals,
+        fast_iter_slot,
+        fast_iter_regs,
     })
 }
 

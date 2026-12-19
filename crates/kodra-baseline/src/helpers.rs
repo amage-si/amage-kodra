@@ -15,9 +15,10 @@ use kodra_vm::heap::{
 };
 use kodra_vm::jit_fastpaths::{
     jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast, jit_map_get_fast,
-    jit_object_keys_fast, jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast,
-    jit_set_has_fast, jit_str_char_code_at_method_fast, jit_str_index_of_from_fast,
-    jit_str_slice2_fast, jit_str_starts_with_pos_fast,
+    jit_map_has_fast, jit_map_set_fast, jit_object_keys_fast, jit_reflect_own_keys_fast,
+    jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast,
+    jit_str_char_code_at_method_fast, jit_str_index_of_from_fast, jit_str_slice2_fast,
+    jit_str_starts_with_pos_fast,
 };
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
@@ -33,6 +34,9 @@ const FLAG_IS_ITERATOR: u8 = 1 << 6;
 const MAX_DIRECT_GEN_DEPTH: usize = 256;
 const STACK_GEN_MAX_REGS: usize = 32;
 const LAZY_GEN_GID: usize = usize::MAX - 1;
+
+/// Status codes returned via `*status_out` from `baseline_async_await`.
+pub const AWAIT_STATUS_SUSPEND: u32 = 1;
 
 /// Status codes returned via `*status_out` from `baseline_gen_yield_star`.
 pub const YS_STATUS_DONE: u32 = 0;
@@ -214,8 +218,12 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_char_code_at_method_fast as *const () as usize)
                 } else if oid == vm_ref.orig_map_get_oid {
                     Some(jit_map_get_fast as *const () as usize)
+                } else if oid == vm_ref.orig_map_has_oid {
+                    Some(jit_map_has_fast as *const () as usize)
                 } else if oid == vm_ref.orig_set_has_oid {
                     Some(jit_set_has_fast as *const () as usize)
+                } else if oid == vm_ref.orig_set_add_oid {
+                    Some(jit_set_add_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_slice_oid {
                     Some(jit_str_slice2_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_index_of_oid {
@@ -233,7 +241,9 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                 }
             }
             2 => {
-                if oid == vm_ref.orig_str_slice_oid {
+                if oid == vm_ref.orig_map_set_oid {
+                    Some(jit_map_set_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_slice_oid {
                     Some(jit_str_slice2_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_index_of_oid {
                     Some(jit_str_index_of_from_fast as *const () as usize)
@@ -1281,9 +1291,68 @@ fn find_executing_gen_idx_cold(vm: &Vm, target: usize, slot: usize) -> Option<us
     None
 }
 
+/// Hydrate `cells_off` on entry to a resumed `BaselineGenFn` (`resume_pc != 0`) from
+/// `GeneratorData.saved_upvalues`, returning `1` iff at least one captured-local cell was loaded.
+pub extern "C" fn baseline_gen_load_cells(
+    vm: *mut Vm,
+    regs_ptr: *mut u64,
+    cell_ids: *mut u32,
+    num_regs: u32,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let gid = vm_ref.jit_active_gen_gid as usize;
+    if gid >= vm_ref.heap.generators.len() || cell_ids.is_null() {
+        return 0;
+    }
+    let g = &vm_ref.heap.generators[gid];
+    if g.saved_upvalues.is_empty() {
+        return 0;
+    }
+    let n = num_regs as usize;
+    let mut loaded = 0u64;
+    for &(r, uv_id) in &g.saved_upvalues {
+        if r < n {
+            unsafe {
+                *cell_ids.add(r) = uv_id;
+                if let Some(UpvalueState::Closed(v)) = vm_ref.heap.upvalues.get(uv_id as usize) {
+                    *regs_ptr.add(r) = v.bits();
+                }
+            }
+            loaded = 1;
+        }
+    }
+    loaded
+}
+
+/// `Op::WrapPromise` inside native x86-64 `async` Baseline JIT.
+pub extern "C" fn baseline_wrap_promise(vm: *mut Vm, val_bits: u64) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let p = vm_ref.alloc_resolved_promise(Value::from_bits(val_bits));
+    vm_ref.sync_jit_ptrs();
+    p.bits()
+}
+
+/// `Op::Await` inside native x86-64 `async` Baseline JIT:
+/// - Fast path for already-settled Promises, primitives, and directly pending Promises (zero alloc!).
+/// - Full `resolve_awaitable_for_async` / `await_value` parity for custom thenables & microtask queues.
+pub extern "C" fn baseline_async_await(
+    vm: *mut Vm,
+    val_bits: u64,
+    pc: u32,
+    status_out: *mut u32,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let (res_bits, status) = vm_ref.baseline_async_await_step(Value::from_bits(val_bits), pc);
+    unsafe {
+        *status_out = status;
+    }
+    res_bits
+}
+
 /// Flush any live captured-local `UpvalueState::Closed` cells from a Baseline-compiled sync
-/// generator's stack frame into `GeneratorData.saved_upvalues` (or `LAZY_PENDING_UPVALUES` for
-/// stack-allocated fused generators) before `GEN_STATUS_YIELD` or `GEN_STATUS_BAILOUT`.
+/// generator or `async` function's stack frame into `GeneratorData.saved_upvalues` (or
+/// `vm.jit_flushed_upvalues` during an initial stack-buffered async call, or
+/// `LAZY_PENDING_UPVALUES` for stack-allocated fused generators) before suspend / bailout.
 pub extern "C" fn baseline_gen_flush_cells(
     vm: *mut Vm,
     regs_ptr: *mut u64,
@@ -1323,7 +1392,30 @@ pub extern "C" fn baseline_gen_flush_cells(
         }
         return;
     }
-    let Some(gid) = find_executing_gen_idx(vm_ref, regs_ptr) else {
+    let active_gid = vm_ref.jit_active_gen_gid as usize;
+    let gid_opt = if active_gid < vm_ref.heap.generators.len() {
+        Some(active_gid)
+    } else {
+        find_executing_gen_idx(vm_ref, regs_ptr)
+    };
+    let Some(gid) = gid_opt else {
+        // Initial stack-buffered `async` call before `GeneratorData` exists: flush into `vm.jit_flushed_upvalues`!
+        if !cell_ids.is_null() {
+            vm_ref.jit_flushed_upvalues.clear();
+            for r in 0..n {
+                let uv_id = unsafe { *cell_ids.add(r) };
+                if uv_id != u32::MAX {
+                    if let Some(UpvalueState::Closed(val)) =
+                        vm_ref.heap.upvalues.get(uv_id as usize)
+                    {
+                        unsafe {
+                            *regs_ptr.add(r) = val.bits();
+                        }
+                    }
+                    vm_ref.jit_flushed_upvalues.push((r, uv_id));
+                }
+            }
+        }
         return;
     };
     let mut flushed_any = false;

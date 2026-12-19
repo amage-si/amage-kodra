@@ -469,7 +469,7 @@ enum GenStepOut {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum AwaitStep {
+pub enum AwaitStep {
     Ready(Value),
     Suspend(u32),
 }
@@ -785,6 +785,16 @@ pub struct Vm {
     pub objects_ptr_fixed: bool,
     pub(crate) internal_store_atoms: [Atom; INTERNAL_STORE_COUNT],
     pub(crate) cached_atoms: CachedCommonAtoms,
+    // v0.9 Async Baseline JIT & Map/Set direct-native CallIc OIDs (strictly at VERY END of Vm)
+    pub orig_map_has_oid: u32,
+    pub orig_map_set_oid: u32,
+    pub orig_set_add_oid: u32,
+    /// Active `GeneratorData` index during `BaselineGenFn` execution (`u32::MAX` during initial
+    /// stack-buffered async invocation before any suspension allocates a `GeneratorData`).
+    pub jit_active_gen_gid: u32,
+    /// Scratch buffer receiving flushed captured-local upvalues when an initial async JIT call
+    /// suspends (`GEN_STATUS_AWAIT`) or bails out (`GEN_STATUS_BAILOUT`).
+    pub jit_flushed_upvalues: Vec<(usize, u32)>,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1172,6 +1182,11 @@ impl Vm {
             objects_ptr_fixed,
             internal_store_atoms,
             cached_atoms,
+            orig_map_has_oid: INVALID_OBJ,
+            orig_map_set_oid: INVALID_OBJ,
+            orig_set_add_oid: INVALID_OBJ,
+            jit_active_gen_gid: u32::MAX,
+            jit_flushed_upvalues: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1240,6 +1255,18 @@ impl Vm {
                 .get_own_prop(vm.heap.map_proto, atoms::GET)
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
+            vm.orig_map_has_oid = vm
+                .heap
+                .get_own_prop(vm.heap.map_proto, atoms::HAS)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+            if let Some(a_set) = vm.interner.lookup("set") {
+                vm.orig_map_set_oid = vm
+                    .heap
+                    .get_own_prop(vm.heap.map_proto, a_set)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
         }
         if vm.heap.set_proto != INVALID_OBJ {
             vm.orig_set_has_oid = vm
@@ -1247,6 +1274,13 @@ impl Vm {
                 .get_own_prop(vm.heap.set_proto, atoms::HAS)
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
+            if let Some(a_add) = vm.interner.lookup("add") {
+                vm.orig_set_add_oid = vm
+                    .heap
+                    .get_own_prop(vm.heap.set_proto, a_add)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
         }
         if vm.heap.iterator_proto != INVALID_OBJ {
             vm.orig_iter_next = vm.heap.get_own_prop(vm.heap.iterator_proto, atoms::NEXT);
@@ -2942,15 +2976,15 @@ impl Vm {
             }
             self.fuel_remaining -= 1;
         }
-        if self.heap.max_heap_bytes != 0 {
+        let s = self.sandbox.budget_check_stride.wrapping_add(1);
+        self.sandbox.budget_check_stride = s;
+        if self.heap.max_heap_bytes != 0 && (s & 31) == 0 {
             self.heap.sync_dynamic_collection_bytes();
         }
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
         }
         if let Some(limit_ms) = self.sandbox.config.timeout_ms {
-            let s = self.sandbox.budget_check_stride.wrapping_add(1);
-            self.sandbox.budget_check_stride = s;
             if (s & 63) == 0 {
                 let elapsed = self.sandbox.elapsed_cpu_ms();
                 if elapsed >= limit_ms {
@@ -6211,9 +6245,14 @@ impl Vm {
         }
         let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
         let chunk_idx = unsafe { self.heap.closures.get_unchecked(cid).chunk_idx as usize };
-        let (is_class_ctor, is_strict, is_arrow) = {
+        let (is_class_ctor, is_strict, is_arrow, is_async_fn) = {
             let ch = &self.program.chunks[chunk_idx];
-            (ch.is_class_ctor, ch.is_strict, ch.is_arrow)
+            (
+                ch.is_class_ctor,
+                ch.is_strict,
+                ch.is_arrow,
+                ch.is_async && !ch.is_generator,
+            )
         };
         if is_class_ctor {
             return Err(self.throw_type_error("Class constructor cannot be invoked without 'new'"));
@@ -6230,6 +6269,19 @@ impl Vm {
         let prev_nt = self.current_new_target;
         self.current_new_target = Value::UNDEFINED;
         let out = if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
+            if is_async_fn {
+                if let Some(r) = self.try_run_async_jit_initial(
+                    closure_obj,
+                    cid,
+                    chunk_idx,
+                    this_val,
+                    args,
+                    0,
+                ) {
+                    self.current_new_target = prev_nt;
+                    return r;
+                }
+            }
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
                     let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
@@ -6500,9 +6552,14 @@ impl Vm {
         }
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let chunk_idx = self.heap.closures[cid].chunk_idx as usize;
-        let (is_class_ctor, is_strict, is_arrow) = {
+        let (is_class_ctor, is_strict, is_arrow, is_async_fn) = {
             let ch = &self.program.chunks[chunk_idx];
-            (ch.is_class_ctor, ch.is_strict, ch.is_arrow)
+            (
+                ch.is_class_ctor,
+                ch.is_strict,
+                ch.is_arrow,
+                ch.is_async && !ch.is_generator,
+            )
         };
         let is_construct = (frame_flags & FRAME_CONSTRUCT) != 0;
         if is_class_ctor && !is_construct {
@@ -6522,8 +6579,24 @@ impl Vm {
             self.current_new_target = Value::UNDEFINED;
         }
 
-        // Fast Cranelift JIT dispatch (supports upvalue closures, direct register entries, & dual-entry OSR)
+        // Fast Cranelift / Baseline JIT dispatch (supports upvalue closures, direct register entries,
+        // dual-entry OSR, AND resumable x86-64 Baseline JIT for `async` functions!)
         if self.jit_enabled && !self.should_skip_jit_for_heap_limit(chunk_idx) {
+            if is_async_fn {
+                if let Some(r) = self.try_run_async_jit_initial(
+                    closure_obj,
+                    cid,
+                    chunk_idx,
+                    this_val,
+                    args,
+                    frame_flags,
+                ) {
+                    if !is_construct {
+                        self.current_new_target = prev_nt;
+                    }
+                    return r;
+                }
+            }
             if args.len() == 1 {
                 if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
                     let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
@@ -6612,10 +6685,10 @@ impl Vm {
     fn try_compile_jit_cold(&mut self, chunk_idx: usize) -> Option<JitFn> {
         self.jit_attempted[chunk_idx] = true;
         let ch = &self.program.chunks[chunk_idx];
-        // Sync generators (`function*`) are compiled by `compile_chunk_generator` inside
-        // `try_step_gen_jit`; never attempt standard `JitFn` compilation or inflate
-        // `jit_stats.rejected_chunks` when a generator factory is invoked.
-        if ch.skip_jit || (ch.is_generator && !ch.is_async) {
+        // Sync generators (`function*`) and non-generator `async` functions are compiled by
+        // `compile_chunk_generator` (`BaselineGenFn` ABI); never attempt standard `JitFn`
+        // compilation or inflate `jit_stats.rejected_chunks`.
+        if ch.skip_jit || ch.is_generator || ch.is_async {
             return None;
         }
         let mut backend = self.jit.take()?;
@@ -10769,7 +10842,7 @@ impl Vm {
         }
     }
 
-    pub(crate) fn await_value(&mut self, val: Value) -> Result<Value, Value> {
+    pub fn await_value(&mut self, val: Value) -> Result<Value, Value> {
         if !self.microtasks.is_empty() {
             self.drain_microtasks();
         }
@@ -12433,53 +12506,30 @@ impl Vm {
         Some(entry)
     }
 
-    /// Zero-copy, single-frame coroutine stepper for chained simple sync generators.
+    /// Initial native x86-64 Baseline JIT execution for non-generator `async` functions (`pc = 0`).
     ///
-    /// Executes directly inside each generator's preallocated `saved_regs` buffer (zero
-    /// register memcpy on yield/resume), switches between chained generators in-place via
-    /// `self.gen_chain_stack`, and keeps ONLY hot opcodes inline (all rare opcodes & slow
-    /// paths live in `#[cold]` helpers for maximum L1 I-cache density and zero spills).
-    /// Try executing one `.next(sent_val)` step of a synchronous generator directly inside
-    /// `kodra-baseline`'s in-place x86-64 Generator JIT (`GenJitFn`).
-    ///
-    /// Returns `Some(Ok/Err)` when the generator yielded, returned, or threw natively; returns
-    /// `None` if ineligible or if the JIT hit a per-op bailout (`YieldStar`, `PushHandler`,
-    /// `gc_requested`, or sandbox interrupt), leaving `g.pc` & `g.saved_regs` ready for the
-    /// exact interpreter to resume with zero lost state.
+    /// Executes directly on a stack-allocated register buffer (zero `GeneratorData` allocation when
+    /// the function finishes without suspending!), suspends cleanly on `GEN_STATUS_AWAIT` (4),
+    /// hands off seamlessly to `exec_loop` on `GEN_STATUS_BAILOUT` (2), and wraps uncaught
+    /// exceptions into a rejected `Promise` on `GEN_STATUS_EXCEPTION` (3).
     #[inline]
-    fn try_step_gen_jit(
+    fn try_run_async_jit_initial(
         &mut self,
-        _gen_oid: u32,
-        gid: usize,
-        sent_val: Value,
-    ) -> Option<Result<GenStepOut, Value>> {
-        if !self.jit_enabled
-            || self.jit.is_none()
+        closure_obj: u32,
+        cid: usize,
+        chunk_idx: usize,
+        this_val: Value,
+        args: &[Value],
+        frame_flags: u32,
+    ) -> Option<Result<Value, Value>> {
+        if self.jit.is_none()
             || self.jit_depth >= self.effective_max_call_depth
             || self.call_depth >= self.effective_max_call_depth
-            || self.interrupt_word_fast() != 0
+            || self.is_sandbox_terminated()
             || self.gc_requested != 0
         {
             return None;
         }
-        let (chunk_idx, closure_obj, this_val, state) = {
-            let g = unsafe { self.heap.generators.get_unchecked(gid) };
-            if g.is_async
-                || !g.saved_handlers.is_empty()
-                || !g.saved_upvalues.is_empty()
-                || g.yield_star_iter.is_some()
-                || !g.pending_finally_stack.is_empty()
-                || g.args_obj.is_some()
-                || !g.saved_args.is_empty()
-                || !matches!(
-                    g.state,
-                    GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
-                )
-            {
-                return None;
-            }
-            (g.chunk_idx as usize, g.closure_obj, g.this_val, g.state)
-        };
         if chunk_idx >= self.program.chunks.len() {
             return None;
         }
@@ -12494,12 +12544,389 @@ impl Vm {
                 if self.jit_gen_attempted[chunk_idx] {
                     return None;
                 }
-                let hc = {
+                let (hc, code_len, skip_jit) = {
                     let ch = &mut self.program.chunks[chunk_idx];
                     ch.hot_count = ch.hot_count.saturating_add(1);
-                    ch.hot_count
+                    (ch.hot_count, ch.code.len(), ch.skip_jit)
                 };
-                if hc < 2 {
+                if skip_jit {
+                    self.jit_gen_attempted[chunk_idx] = true;
+                    return None;
+                }
+                // Compile real async handlers (`>= 12` ops, e.g. Convex queries/mutations & loops)
+                // on call #1 (~5-15 us compile cost vs tens of ms of interpreted loops!), while
+                // keeping 1-shot tiny stubs (`< 12` ops) at threshold 2.
+                let thresh = if code_len >= 12 { 1 } else { 2 };
+                if hc < thresh {
+                    return None;
+                }
+                self.jit_gen_attempted[chunk_idx] = true;
+                self.jit_stats.compile_attempts += 1;
+                let mut backend = self.jit.take()?;
+                let t0 = Instant::now();
+                let compiled = backend.compile_chunk_generator(self, chunk_idx);
+                let dt_us = t0.elapsed().as_micros() as u64;
+                self.jit = Some(backend);
+                self.jit_stats.compile_time_us = self.jit_stats.compile_time_us.saturating_add(dt_us);
+                if let Some(e) = compiled {
+                    self.jit_gen_entries[chunk_idx] = Some(e);
+                    if chunk_idx < self.jit_tiers.len() {
+                        self.jit_tiers[chunk_idx] = JIT_TIER_BASELINE;
+                    }
+                    self.jit_stats.compiled_chunks += 1;
+                    self.jit_stats.baseline_chunks += 1;
+                    e
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        let (gen_fn, num_regs) = entry;
+        let frame_regs = num_regs as usize;
+        let (param_count, has_rest) = {
+            let ch = &self.program.chunks[chunk_idx];
+            (ch.param_count as usize, ch.has_rest_param)
+        };
+        let copy_n = param_count.min(args.len());
+        let mut stack_buf = [Value::UNDEFINED.bits(); 64];
+        let mut heap_buf: Vec<u64> = Vec::new();
+        let regs_slice: &mut [u64] = if frame_regs <= 64 {
+            &mut stack_buf[..frame_regs]
+        } else {
+            heap_buf.resize(frame_regs, Value::UNDEFINED.bits());
+            heap_buf.as_mut_slice()
+        };
+        for i in 0..copy_n {
+            regs_slice[i] = args[i].bits();
+        }
+        if has_rest {
+            let rest_elems = if args.len() > param_count {
+                args[param_count..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let rest_arr = self.heap.alloc_array(rest_elems);
+            regs_slice[param_count] = Value::from_obj_id(rest_arr).bits();
+        }
+
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        let prev_active_gid = self.jit_active_gen_gid;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
+        self.jit_active_gen_gid = u32::MAX;
+        self.jit_flushed_upvalues.clear();
+        self.pending_exception_bits = 0;
+        self.jit_depth += 1;
+        self.call_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.push_active_frame_fast(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: 0,
+            flags: frame_flags | FRAME_JIT,
+        });
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
+
+        let mut out_pc: u32 = 0;
+        let mut out_dst: u16 = u16::MAX;
+        let mut out_status: u32 = 2;
+        let ret_bits = unsafe {
+            gen_fn(
+                self as *mut Vm,
+                regs_slice.as_mut_ptr(),
+                this_val.bits(),
+                0,
+                &mut out_pc,
+                &mut out_dst,
+                &mut out_status,
+            )
+        };
+
+        self.active_frames.pop();
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.jit_active_gen_gid = prev_active_gid;
+        self.jit_depth -= 1;
+        self.call_depth -= 1;
+
+        match out_status {
+            0 => {
+                // GEN_STATUS_RETURN: `Op::WrapPromise` already wrapped return value in a Promise!
+                self.jit_flushed_upvalues.clear();
+                let ret_val = Value::from_bits(ret_bits);
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(ret_val);
+                    self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
+                }
+                Some(Ok(ret_val))
+            }
+            4 => {
+                // GEN_STATUS_AWAIT: allocate `GeneratorData` suspension frame & attach resume reaction!
+                let awaited_oid = Value::from_bits(ret_bits).as_obj_id().unwrap();
+                let saved_upvalues = std::mem::take(&mut self.jit_flushed_upvalues);
+                let mut saved_regs = Vec::with_capacity(frame_regs);
+                for &bits in regs_slice.iter() {
+                    saved_regs.push(Value::from_bits(bits));
+                }
+                let gen_data = GeneratorData {
+                    closure_obj,
+                    chunk_idx: chunk_idx as u32,
+                    this_val,
+                    pc: out_pc as usize,
+                    yield_dst: out_dst,
+                    saved_regs,
+                    saved_handlers: Vec::new(),
+                    saved_upvalues,
+                    args_obj: None,
+                    saved_args: Vec::new(),
+                    yield_star_iter: None,
+                    yield_star_next: None,
+                    yield_star_async: false,
+                    yield_star_sync_wrap: false,
+                    pending_finally_stack: Vec::new(),
+                    is_async: true,
+                    state: GeneratorState::SuspendedYield,
+                    is_simple: false,
+                    cached_clean_shape: u32::MAX,
+                    cached_clean_epoch: 0,
+                    async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
+                };
+                let proto = self.heap.async_generator_proto;
+                let gen_oid = self.heap.alloc_generator(proto, gen_data);
+                let out_prom = self.finish_suspended_async(gen_oid, awaited_oid);
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(out_prom);
+                    self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
+                }
+                Some(Ok(out_prom))
+            }
+            2 => {
+                // GEN_STATUS_BAILOUT: seamlessly hand off in-progress registers & upvalues to `exec_loop`!
+                let flushed_uvs = std::mem::take(&mut self.jit_flushed_upvalues);
+                Some(self.resume_async_initial_bailout(
+                    closure_obj,
+                    chunk_idx,
+                    this_val,
+                    args,
+                    frame_flags,
+                    out_pc as usize,
+                    regs_slice,
+                    flushed_uvs,
+                ))
+            }
+            _ => {
+                // GEN_STATUS_EXCEPTION (3): reject returned Promise (unless sandbox terminated!)
+                self.jit_flushed_upvalues.clear();
+                let exc_val = Value::from_bits(self.pending_exception_bits);
+                self.pending_exception_bits = 0;
+                if self.is_sandbox_terminated() {
+                    return Some(Err(exc_val));
+                }
+                let rej = self.alloc_rejected_promise(exc_val);
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(rej);
+                    self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
+                }
+                Some(Ok(rej))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn resume_async_initial_bailout(
+        &mut self,
+        closure_obj: u32,
+        chunk_idx: usize,
+        this_val: Value,
+        args: &[Value],
+        frame_flags: u32,
+        bail_pc: usize,
+        regs_slice: &[u64],
+        flushed_uvs: Vec<(usize, u32)>,
+    ) -> Result<Value, Value> {
+        let frame_regs = regs_slice.len();
+        self.call_depth += 1;
+        let base = self.reg_top;
+        let needed = base + frame_regs + 4;
+        if needed > self.regs.len() {
+            self.regs
+                .resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
+        }
+        let prev_top = self.reg_top;
+        self.reg_top = base + frame_regs;
+        for (i, &bits) in regs_slice.iter().enumerate() {
+            self.regs[base + i] = Value::from_bits(bits);
+        }
+        if !flushed_uvs.is_empty() {
+            self.restore_open_upvalues(base, &flushed_uvs);
+        }
+
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: bail_pc as u32,
+            flags: frame_flags,
+        });
+        let root_mark = self.temp_roots.len();
+        let param_count = self.program.chunks[chunk_idx].param_count as usize;
+        if args.len() > param_count {
+            self.temp_roots.extend_from_slice(&args[param_count..]);
+        }
+        let finally_mark = self.pending_finally_stack.len();
+        if self.jit_depth == 0 && self.gc_requested != 0 {
+            self.maybe_collect_garbage_safe();
+        }
+        let handler_mark = self.handlers.len();
+        let with_mark = self.with_stack.len();
+        let res = self.exec_loop(
+            closure_obj,
+            chunk_idx,
+            base,
+            frame_regs,
+            this_val,
+            args,
+            bail_pc,
+            None,
+            None,
+        );
+
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
+        if self.temp_roots.len() != root_mark {
+            self.temp_roots.truncate(root_mark);
+        }
+        self.active_frames.pop();
+        if self.handlers.len() != handler_mark {
+            self.handlers.truncate(handler_mark);
+        }
+        if self.with_stack.len() != with_mark {
+            self.with_stack.truncate(with_mark);
+        }
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues_from(base);
+        }
+        self.reg_top = prev_top;
+        self.call_depth -= 1;
+        match res {
+            Ok(ExecOutcome::Returned(v)) => Ok(v),
+            Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
+            Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => Ok(v),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
+            Err(e) => {
+                if !self.is_sandbox_terminated() {
+                    Ok(self.alloc_rejected_promise(e))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Zero-copy, single-frame coroutine stepper for chained simple sync generators.
+    ///
+    /// Executes directly inside each generator's preallocated `saved_regs` buffer (zero
+    /// register memcpy on yield/resume), switches between chained generators in-place via
+    /// `self.gen_chain_stack`, and keeps ONLY hot opcodes inline (all rare opcodes & slow
+    /// paths live in `#[cold]` helpers for maximum L1 I-cache density and zero spills).
+    /// Try executing one step of a synchronous generator OR a resumed non-generator `async` function
+    /// directly inside `kodra-baseline`'s in-place x86-64 Resumable JIT (`GenJitFn`).
+    ///
+    /// Returns `Some(Ok/Err)` when the frame yielded, awaited, returned, or threw natively; returns
+    /// `None` if ineligible or if the JIT hit a per-op bailout (`YieldStar`, `PushHandler`,
+    /// `gc_requested`, or sandbox interrupt), leaving `g.pc` & `g.saved_regs` ready for the
+    /// exact interpreter to resume with zero lost state.
+    #[inline]
+    fn try_step_gen_jit(
+        &mut self,
+        gen_oid: u32,
+        gid: usize,
+        sent_val: Value,
+    ) -> Option<Result<GenStepOut, Value>> {
+        if !self.jit_enabled
+            || self.jit.is_none()
+            || self.jit_depth >= self.effective_max_call_depth
+            || self.call_depth >= self.effective_max_call_depth
+            || self.is_sandbox_terminated()
+            || self.gc_requested != 0
+        {
+            return None;
+        }
+        let (chunk_idx, closure_obj, this_val, state, is_async) = {
+            let g = unsafe { self.heap.generators.get_unchecked(gid) };
+            if !g.saved_handlers.is_empty()
+                || g.yield_star_iter.is_some()
+                || !g.pending_finally_stack.is_empty()
+                || g.args_obj.is_some()
+                || !g.saved_args.is_empty()
+                || (!g.is_async && !g.saved_upvalues.is_empty())
+                || (g.is_async && g.async_iter_done_reg != ASYNC_SUSPEND_AWAIT)
+                || !matches!(
+                    g.state,
+                    GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
+                )
+            {
+                return None;
+            }
+            (
+                g.chunk_idx as usize,
+                g.closure_obj,
+                g.this_val,
+                g.state,
+                g.is_async,
+            )
+        };
+        if chunk_idx >= self.program.chunks.len() {
+            return None;
+        }
+        // Reject async generators (`async function*`), allow sync generators & plain `async` functions!
+        if is_async && self.program.chunks[chunk_idx].is_generator {
+            return None;
+        }
+        if self.jit_gen_entries.len() < self.program.chunks.len() {
+            self.jit_gen_entries.resize(self.program.chunks.len(), None);
+            self.jit_gen_attempted
+                .resize(self.program.chunks.len(), false);
+        }
+        let entry = match self.jit_gen_entries[chunk_idx] {
+            Some(e) => e,
+            None => {
+                if self.jit_gen_attempted[chunk_idx] {
+                    return None;
+                }
+                let (hc, code_len, skip_jit) = {
+                    let ch = &mut self.program.chunks[chunk_idx];
+                    ch.hot_count = ch.hot_count.saturating_add(1);
+                    (ch.hot_count, ch.code.len(), ch.skip_jit)
+                };
+                if skip_jit {
+                    self.jit_gen_attempted[chunk_idx] = true;
+                    return None;
+                }
+                let thresh = if is_async && code_len >= 12 { 1 } else { 2 };
+                if hc < thresh {
                     return None;
                 }
                 self.jit_gen_attempted[chunk_idx] = true;
@@ -12526,13 +12953,24 @@ impl Vm {
 
         let (gen_fn, num_regs) = entry;
         let (regs_ptr, resume_pc) = {
-            let g = unsafe { self.heap.generators.get_unchecked_mut(gid) };
+            let h = &mut self.heap;
+            let g = unsafe { h.generators.get_unchecked_mut(gid) };
             let req = num_regs as usize;
             if g.saved_regs.len() < req {
                 g.saved_regs.resize(req, Value::UNDEFINED);
             }
             if state == GeneratorState::SuspendedYield && g.yield_dst != u16::MAX {
-                g.saved_regs[g.yield_dst as usize] = sent_val;
+                let dst = g.yield_dst as usize;
+                g.saved_regs[dst] = sent_val;
+                if !g.saved_upvalues.is_empty() {
+                    for &(rel, uv_id) in &g.saved_upvalues {
+                        if rel == dst {
+                            if let Some(slot) = h.upvalues.get_mut(uv_id as usize) {
+                                *slot = UpvalueState::Closed(sent_val);
+                            }
+                        }
+                    }
+                }
             }
             g.state = GeneratorState::Executing;
             (g.saved_regs.as_mut_ptr() as *mut u64, g.pc as u32)
@@ -12541,8 +12979,10 @@ impl Vm {
         let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
         let prev_jit_closure_obj = self.jit_closure_obj;
         let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        let prev_active_gid = self.jit_active_gen_gid;
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
+        self.jit_active_gen_gid = gid as u32;
         self.pending_exception_bits = 0;
         self.jit_depth += 1;
         self.call_depth += 1;
@@ -12581,6 +13021,7 @@ impl Vm {
         self.active_frames.pop();
         self.jit_closure_obj = prev_jit_closure_obj;
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.jit_active_gen_gid = prev_active_gid;
         self.jit_depth -= 1;
         self.call_depth -= 1;
 
@@ -12588,10 +13029,14 @@ impl Vm {
             0 => {
                 // GEN_STATUS_RETURN
                 self.heap.generators[gid].clear_state();
+                let ret_val = Value::from_bits(ret_bits);
                 if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(ret_val);
                     self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
                 }
-                Some(Ok(GenStepOut::Done(Value::from_bits(ret_bits))))
+                Some(Ok(GenStepOut::Done(ret_val)))
             }
             1 => {
                 // GEN_STATUS_YIELD
@@ -12599,10 +13044,35 @@ impl Vm {
                 g.state = GeneratorState::SuspendedYield;
                 g.pc = out_pc as usize;
                 g.yield_dst = out_dst;
+                let yv = Value::from_bits(ret_bits);
                 if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(Value::from_obj_id(gen_oid));
+                    self.temp_roots.push(yv);
                     self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
                 }
-                Some(Ok(GenStepOut::YieldVal(Value::from_bits(ret_bits))))
+                Some(Ok(GenStepOut::YieldVal(yv)))
+            }
+            4 => {
+                // GEN_STATUS_AWAIT (resumed async function suspended at another `Op::Await`)
+                let g = unsafe { self.heap.generators.get_unchecked_mut(gid) };
+                g.state = GeneratorState::SuspendedYield;
+                g.pc = out_pc as usize;
+                g.yield_dst = out_dst;
+                g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
+                let awaited_oid = Value::from_bits(ret_bits).as_obj_id().unwrap();
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(Value::from_obj_id(gen_oid));
+                    self.temp_roots.push(Value::from_obj_id(awaited_oid));
+                    self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
+                }
+                Some(Ok(GenStepOut::SuspendedAwait {
+                    gen_oid,
+                    awaited_oid,
+                }))
             }
             2 => {
                 // GEN_STATUS_BAILOUT: leave `saved_regs` in place and hand off seamlessly to interpreter
@@ -12610,20 +13080,27 @@ impl Vm {
                 g.state = GeneratorState::SuspendedYield;
                 g.pc = out_pc as usize;
                 g.yield_dst = u16::MAX;
+                g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
                 if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(Value::from_obj_id(gen_oid));
                     self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
                 }
                 None
             }
             _ => {
                 // GEN_STATUS_EXCEPTION (3)
                 self.heap.generators[gid].clear_state();
-                let exc_bits = self.pending_exception_bits;
+                let exc_val = Value::from_bits(self.pending_exception_bits);
                 self.pending_exception_bits = 0;
                 if self.jit_depth == 0 && self.gc_requested != 0 {
+                    let rm = self.temp_roots.len();
+                    self.temp_roots.push(exc_val);
                     self.maybe_collect_garbage_safe();
+                    self.temp_roots.truncate(rm);
                 }
-                Some(Err(Value::from_bits(exc_bits)))
+                Some(Err(exc_val))
             }
         }
     }
@@ -15201,13 +15678,83 @@ impl Vm {
     }
 
     #[inline]
-    pub(crate) fn mark_promise_handled_pid(&mut self, pid: u32) {
+    pub fn mark_promise_handled_pid(&mut self, pid: u32) {
         if !self.unhandled_rejected_pids.is_empty() {
             self.unhandled_rejected_pids.retain(|&p| p != pid);
         }
     }
 
-    fn resolve_awaitable_for_async(&mut self, val: Value) -> Result<AwaitStep, Value> {
+    /// Single-step `Op::Await` entry point for `kodra-baseline`'s native `async` JIT.
+    /// Returns `(value_or_awaited_oid_bits, status)` where `status` is:
+    /// - `0`: ready (`value_bits` is the awaited JS value)
+    /// - `1`: suspend (`value_bits` is the pending Promise `Value::from_obj_id(oid).bits()`)
+    /// - `2`: exception (`self.pending_exception_bits` is set, returns `JIT_EXCEPTION_BITS`)
+    pub fn baseline_async_await_step(&mut self, val: Value, pc: u32) -> (u64, u32) {
+        if self.microtasks.is_empty() {
+            if let Some(oid) = val.as_obj_id() {
+                let o = self.heap.objects[oid as usize];
+                if o.kind == ObjKind::Promise {
+                    let pid = o.extra;
+                    let (state, result) = {
+                        let pd = &self.heap.promises[pid as usize];
+                        (pd.state, pd.result)
+                    };
+                    match state {
+                        PromiseState::Fulfilled => return (result.bits(), 0),
+                        PromiseState::Rejected => {
+                            self.mark_promise_handled_pid(pid);
+                            if let Some(f) = self.active_frames.last_mut() {
+                                f.pc = pc;
+                            }
+                            self.pending_exception_bits = result.bits();
+                            return (JIT_EXCEPTION_BITS, 2);
+                        }
+                        PromiseState::Pending => {
+                            if !self.fail_on_pending_await && self.with_stack.is_empty() {
+                                return (val.bits(), 1);
+                            }
+                        }
+                    }
+                }
+            } else {
+                return (val.bits(), 0);
+            }
+        }
+        if let Some(f) = self.active_frames.last_mut() {
+            f.pc = pc;
+        }
+        if !self.fail_on_pending_await && self.with_stack.is_empty() {
+            match self.resolve_awaitable_for_async(val) {
+                Ok(AwaitStep::Ready(awaited)) => {
+                    self.sync_jit_ptrs();
+                    (awaited.bits(), 0)
+                }
+                Ok(AwaitStep::Suspend(awaited_oid)) => {
+                    self.sync_jit_ptrs();
+                    (Value::from_obj_id(awaited_oid).bits(), 1)
+                }
+                Err(e) => {
+                    self.sync_jit_ptrs();
+                    self.pending_exception_bits = e.bits();
+                    (JIT_EXCEPTION_BITS, 2)
+                }
+            }
+        } else {
+            match self.await_value(val) {
+                Ok(awaited) => {
+                    self.sync_jit_ptrs();
+                    (awaited.bits(), 0)
+                }
+                Err(e) => {
+                    self.sync_jit_ptrs();
+                    self.pending_exception_bits = e.bits();
+                    (JIT_EXCEPTION_BITS, 2)
+                }
+            }
+        }
+    }
+
+    pub fn resolve_awaitable_for_async(&mut self, val: Value) -> Result<AwaitStep, Value> {
         if self.is_sandbox_terminated() {
             return Err(self.termination_error_value());
         }
@@ -17662,7 +18209,10 @@ pub struct BaseRuntimeImage {
     orig_object_keys_oid: u32,
     orig_reflect_own_keys_oid: u32,
     orig_map_get_oid: u32,
+    orig_map_has_oid: u32,
+    orig_map_set_oid: u32,
     orig_set_has_oid: u32,
+    orig_set_add_oid: u32,
     error_ctor_oid: u32,
     callsite_proto: u32,
     module_cache: FxHashMap<String, u32>,
@@ -18125,7 +18675,10 @@ impl Vm {
             orig_object_keys_oid: self.orig_object_keys_oid,
             orig_reflect_own_keys_oid: self.orig_reflect_own_keys_oid,
             orig_map_get_oid: self.orig_map_get_oid,
+            orig_map_has_oid: self.orig_map_has_oid,
+            orig_map_set_oid: self.orig_map_set_oid,
             orig_set_has_oid: self.orig_set_has_oid,
+            orig_set_add_oid: self.orig_set_add_oid,
             error_ctor_oid: self.error_ctor_oid,
             callsite_proto: self.callsite_proto,
             module_cache: self.module_state.cache.clone(),
@@ -18513,6 +19066,11 @@ impl Vm {
             objects_ptr_fixed,
             internal_store_atoms: img.internal_store_atoms,
             cached_atoms: img.cached_atoms,
+            orig_map_has_oid: img.orig_map_has_oid,
+            orig_map_set_oid: img.orig_map_set_oid,
+            orig_set_add_oid: img.orig_set_add_oid,
+            jit_active_gen_gid: u32::MAX,
+            jit_flushed_upvalues: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -18892,6 +19450,34 @@ impl Vm {
         self.output_bytes_recorded = 0;
         self.output_truncated = false;
         self.unsettled_awaits = 0;
+        self.jit_active_gen_gid = u32::MAX;
+        self.jit_flushed_upvalues.clear();
+
+        // 5. Reclaim physical mmap tail pages & bloated Vec/HashMap capacities from spike requests
+        // while keeping warm headroom so normal requests pay zero reallocations.
+        self.heap.shrink_after_checkpoint_restore();
+        if self.regs.capacity() > 8192 {
+            self.regs.shrink_to(4096);
+        }
+        let sac_target = self.str_atom_cache.len().saturating_mul(2).max(2048);
+        if self.str_atom_cache.capacity() > sac_target.saturating_mul(2) {
+            self.str_atom_cache.shrink_to(sac_target);
+        }
+        if self.microtasks.capacity() > 512 {
+            self.microtasks.shrink_to(128);
+        }
+        if self.temp_roots.capacity() > 1024 {
+            self.temp_roots.shrink_to(256);
+        }
+        if self.gc_bailout_regs.capacity() > 1024 {
+            self.gc_bailout_regs.shrink_to(0);
+        }
+        if self.output_lines.capacity() > 256 {
+            self.output_lines.shrink_to(64);
+        }
+        if self.output_events.capacity() > 256 {
+            self.output_events.shrink_to(64);
+        }
 
         self.refresh_array_iter_clean_epoch();
         self.sync_jit_ptrs();

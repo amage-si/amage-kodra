@@ -21,8 +21,8 @@ mod helpers;
 mod x64;
 
 pub use gen_compiler::{
-    BaselineGenCode, BaselineGenFn, GEN_STATUS_BAILOUT, GEN_STATUS_EXCEPTION, GEN_STATUS_RETURN,
-    GEN_STATUS_YIELD, MAX_GEN_BASELINE_REGS,
+    BaselineGenCode, BaselineGenFn, GEN_STATUS_AWAIT, GEN_STATUS_BAILOUT, GEN_STATUS_EXCEPTION,
+    GEN_STATUS_RETURN, GEN_STATUS_YIELD, MAX_GEN_BASELINE_REGS,
 };
 
 use kodra_vm::{JitCompileOutcome, Vm};

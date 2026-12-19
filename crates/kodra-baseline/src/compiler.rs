@@ -13,24 +13,25 @@
 
 use crate::exec_mem::ExecMem;
 use crate::gen_compiler::{
-    BaselineGenCode, BaselineGenFn, GenChunkPlan, GEN_STATUS_BAILOUT, GEN_STATUS_EXCEPTION,
-    GEN_STATUS_RETURN, GEN_STATUS_YIELD,
+    BaselineGenCode, BaselineGenFn, GenChunkPlan, GEN_STATUS_AWAIT, GEN_STATUS_BAILOUT,
+    GEN_STATUS_EXCEPTION, GEN_STATUS_RETURN, GEN_STATUS_YIELD,
 };
 use crate::helpers::{
-    baseline_add_slow, baseline_bit_op, baseline_call_ic_resolve_native, baseline_concat_str,
-    baseline_create_closure_arrow_no_uv, baseline_create_closure_with_cells,
+    baseline_add_slow, baseline_async_await, baseline_bit_op, baseline_call_ic_resolve_native,
+    baseline_concat_str, baseline_create_closure_arrow_no_uv, baseline_create_closure_with_cells,
     baseline_define_global_hoist, baseline_define_prop, baseline_eq_checked,
-    baseline_gen_call_yield_star, baseline_gen_flush_cells, baseline_gen_yield_star,
-    baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic, baseline_gt_checked,
-    baseline_gte_checked, baseline_iter_close, baseline_iter_init, baseline_iter_next,
-    baseline_load_str_const_cached, baseline_lt_checked, baseline_lte_checked,
+    baseline_gen_call_yield_star, baseline_gen_flush_cells, baseline_gen_load_cells,
+    baseline_gen_yield_star, baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic,
+    baseline_gt_checked, baseline_gte_checked, baseline_iter_close, baseline_iter_init,
+    baseline_iter_next, baseline_load_str_const_cached, baseline_lt_checked, baseline_lte_checked,
     baseline_record_call_feedback, baseline_resolve_obj_lit_shape, baseline_set_global,
     baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic, baseline_throw_const_assign,
-    baseline_throw_stack_overflow, baseline_throw_tdz, baseline_to_number, register_gen_entry,
-    CallIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell, StrConstCell,
-    StrElemIcCell, CALL_IC_FLAG_JS_SAFE_THIS, CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS,
-    CALL_IC_FLAG_NATIVE, FUSED_YS_BAILOUT_AT_YS, FUSED_YS_FALLBACK, FUSED_YS_YIELD,
-    GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK, YS_STATUS_BAILOUT, YS_STATUS_YIELD,
+    baseline_throw_stack_overflow, baseline_throw_tdz, baseline_to_number, baseline_wrap_promise,
+    register_gen_entry, CallIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell,
+    StrConstCell, StrElemIcCell, AWAIT_STATUS_SUSPEND, CALL_IC_FLAG_JS_SAFE_THIS,
+    CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS, CALL_IC_FLAG_NATIVE, FUSED_YS_BAILOUT_AT_YS,
+    FUSED_YS_FALLBACK, FUSED_YS_YIELD, GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK,
+    YS_STATUS_BAILOUT, YS_STATUS_YIELD,
 };
 use crate::x64::{Assembler, Cc, Label, Reg};
 use kodra_ast::atoms;
@@ -685,6 +686,7 @@ pub(crate) fn compile_chunk(
         stack_ovf_lbl: Label_placeholder(),
         gen_return_lbl: Label_placeholder(),
         gen_yield_lbl: Label_placeholder(),
+        gen_await_lbl: Label_placeholder(),
         gen_bailout_lbl: Label_placeholder(),
         gen_jmptbl_lbl: Label_placeholder(),
         pc_labels: Vec::with_capacity(chunk.code.len()),
@@ -988,6 +990,10 @@ pub(crate) fn compile_generator_chunk_inner(
     if gplan.native_handlers {
         off = handlers_off + MAX_HANDLERS * 24;
     }
+    let iters_off = align_up(off, 16);
+    if !gplan.fast_iter_regs.is_empty() {
+        off = iters_off + gplan.fast_iter_regs.len() * 16;
+    }
     let args_off = align_up(off, 16);
     off = args_off + gplan.max_scratch.max(4) * 8;
     let cells_off = align_up(off, 8);
@@ -1061,6 +1067,7 @@ pub(crate) fn compile_generator_chunk_inner(
         }
     }
 
+    let is_async_fn = gplan.is_async_fn;
     let plan = ChunkPlan {
         frame_regs: gplan.frame_regs,
         max_scratch: gplan.max_scratch,
@@ -1068,8 +1075,8 @@ pub(crate) fn compile_generator_chunk_inner(
         has_finally: false,
         has_captured_locals: gplan.has_captured_locals,
         captured_locals: gplan.captured_locals,
-        fast_iter_slot: Vec::new(),
-        fast_iter_regs: Vec::new(),
+        fast_iter_slot: gplan.fast_iter_slot,
+        fast_iter_regs: gplan.fast_iter_regs,
     };
 
     let mut n_prop = 0usize;
@@ -1098,7 +1105,7 @@ pub(crate) fn compile_generator_chunk_inner(
         plan,
         handlers_off: handlers_off as i32,
         finally_stack_off: 0,
-        iters_off: 0,
+        iters_off: iters_off as i32,
         regs_off: 0,
         args_off: args_off as i32,
         cells_off: cells_off as i32,
@@ -1111,6 +1118,7 @@ pub(crate) fn compile_generator_chunk_inner(
         stack_ovf_lbl: Label_placeholder(),
         gen_return_lbl: Label_placeholder(),
         gen_yield_lbl: Label_placeholder(),
+        gen_await_lbl: Label_placeholder(),
         gen_bailout_lbl: Label_placeholder(),
         gen_jmptbl_lbl: Label_placeholder(),
         pc_labels: Vec::with_capacity(chunk.code.len()),
@@ -1138,6 +1146,7 @@ pub(crate) fn compile_generator_chunk_inner(
     c.stack_ovf_lbl = c.a.create_label();
     c.gen_return_lbl = c.a.create_label();
     c.gen_yield_lbl = c.a.create_label();
+    c.gen_await_lbl = c.a.create_label();
     c.gen_bailout_lbl = c.a.create_label();
     c.gen_jmptbl_lbl = c.a.create_label();
     for _ in 0..chunk.code.len() {
@@ -1164,14 +1173,16 @@ pub(crate) fn compile_generator_chunk_inner(
     }
     let func: BaselineGenFn = unsafe { std::mem::transmute::<*const u8, BaselineGenFn>(entry_ptr) };
     let num_regs = gplan.frame_regs as u16;
-    let needs_active_stack = gplan.has_yield_star || gplan.has_captured_locals;
-    ics.obj_lit_ics.push(register_gen_entry(
-        vm,
-        chunk_idx,
-        func,
-        num_regs,
-        needs_active_stack,
-    ));
+    if !is_async_fn {
+        let needs_active_stack = gplan.has_yield_star || gplan.has_captured_locals;
+        ics.obj_lit_ics.push(register_gen_entry(
+            vm,
+            chunk_idx,
+            func,
+            num_regs,
+            needs_active_stack,
+        ));
+    }
     Ok(BaselineGenCode {
         func,
         num_regs,
@@ -1209,6 +1220,7 @@ struct Emitter<'a> {
     stack_ovf_lbl: Label,
     gen_return_lbl: Label,
     gen_yield_lbl: Label,
+    gen_await_lbl: Label,
     gen_bailout_lbl: Label,
     gen_jmptbl_lbl: Label,
     pc_labels: Vec<Label>,
@@ -1489,6 +1501,28 @@ impl<'a> Emitter<'a> {
             self.a.add_ri(Reg::R8, 4);
             self.a.sub_ri(Reg::R9, 1);
             self.a.jcc(Cc::Ne, cell_loop);
+
+            // On resume (`resume_pc != 0`), hydrate `cells_off` from `GeneratorData.saved_upvalues`
+            // so pre-await closures share live `UpvalueState::Closed` cells natively!
+            let skip_load_cells = self.a.create_label();
+            self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+            self.a.jcc(Cc::E, skip_load_cells);
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_rr(Reg::Rsi, Reg::R13);
+            self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+            self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+            self.a
+                .call_abs(baseline_gen_load_cells as *const () as usize);
+            self.a.mov_mr64(Reg::Rsp, GEN_HAS_CELLS_OFF, Reg::Rax);
+            self.a.mov_rm64(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+            self.a.bind_label(skip_load_cells);
+        }
+        if !self.plan.fast_iter_regs.is_empty() {
+            for slot_idx in 0..self.plan.fast_iter_regs.len() {
+                self.a
+                    .mov_mi64_sext(Reg::Rsp, self.iters_off + (slot_idx as i32) * 16, 0);
+            }
         }
         if self.plan.has_handlers {
             self.a.mov_mi64_sext(Reg::Rsp, HANDLER_SP_OFF, 0);
@@ -1535,50 +1569,39 @@ impl<'a> Emitter<'a> {
     ///   or `vm.gc_requested != 0` — zero register copy since `R13` is already `saved_regs`!
     fn emit_backedge_checks(&mut self, target_pc: usize) {
         if self.mode == CompileMode::Generator {
-            if self.plan.has_captured_locals {
-                // Handle interrupts inline & skip GC bailout while live captured-local cells exist
-                // on stack (mirrors Normal mode and guarantees zero un-restored upvalue bailouts).
-                let do_int = self.a.create_label();
-                let no_int = self.a.create_label();
-                self.a
-                    .mov_rm64(Reg::Rax, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
-                self.a.cmp_m32_i(Reg::Rax, 0, 0);
-                self.a.jcc(Cc::Ne, do_int);
-                self.a.bind_label(no_int);
-
-                let bail_gc = self.a.create_label();
-                let no_gc = self.a.create_label();
-                self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
-                self.a.jcc(Cc::Ne, bail_gc);
-                self.a.bind_label(no_gc);
-
-                self.a.enter_cold();
-                self.a.bind_label(do_int);
-                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_r_imm32(Reg::Rsi, 1);
-                self.a
-                    .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
-                self.reload_objs_ptr();
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ne, self.exc_lbl);
-                self.a.jmp(no_int);
-
-                self.a.bind_label(bail_gc);
-                self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
-                self.a.jcc(Cc::Ne, no_gc);
-                self.emit_gen_bailout_at(target_pc);
-                self.a.leave_cold();
-                return;
-            }
-            let bail = self.a.create_label();
+            // Handle sandbox interrupts/fuel/timeout inline via `jit_check_interrupt(vm, 1)` so
+            // active `INTERRUPT_BUDGET_WATCH` sandboxes (Convex `timeout_ms`/`max_heap_bytes`/fuel)
+            // NEVER bail out to the interpreter on every loop backedge!
+            let do_int = self.a.create_label();
+            let no_int = self.a.create_label();
             self.a
                 .mov_rm64(Reg::Rax, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
             self.a.cmp_m32_i(Reg::Rax, 0, 0);
-            self.a.jcc(Cc::Ne, bail);
+            self.a.jcc(Cc::Ne, do_int);
+            self.a.bind_label(no_int);
+
+            let bail_gc = self.a.create_label();
+            let no_gc = self.a.create_label();
             self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
-            self.a.jcc(Cc::Ne, bail);
+            self.a.jcc(Cc::Ne, bail_gc);
+            self.a.bind_label(no_gc);
+
             self.a.enter_cold();
-            self.a.bind_label(bail);
+            self.a.bind_label(do_int);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_r_imm32(Reg::Rsi, 1);
+            self.a
+                .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, self.exc_lbl);
+            self.a.jmp(no_int);
+
+            self.a.bind_label(bail_gc);
+            if self.plan.has_captured_locals && !self.chunk.is_async {
+                self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                self.a.jcc(Cc::Ne, no_gc);
+            }
             self.emit_gen_bailout_at(target_pc);
             self.a.leave_cold();
             return;
@@ -5248,11 +5271,47 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
 
+            // ---- Async function ops (`CompileMode::Generator` with `chunk.is_async`) ----
+            Op::WrapPromise => {
+                debug_assert!(self.mode == CompileMode::Generator && self.chunk.is_async);
+                self.load_reg_val(Reg::Rsi, ins.a);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(baseline_wrap_promise as *const () as usize);
+                self.reload_objs_ptr();
+                self.store_reg_val(ins.dst, Reg::Rax);
+            }
+            Op::Await => {
+                debug_assert!(self.mode == CompileMode::Generator && self.chunk.is_async);
+                self.load_reg_val(Reg::Rsi, ins.a); // arg2: val_bits (before RDI!)
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+                self.a.mov_r_imm32(Reg::Rdx, pc as u32); // arg3: pc
+                self.a.lea(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF); // arg4: status_out
+                self.a
+                    .call_abs(baseline_async_await as *const () as usize);
+                self.reload_objs_ptr();
+
+                let not_ready = self.a.create_label();
+                let done = self.a.create_label();
+                self.a.mov_rm32(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::Ne, not_ready);
+                self.store_reg_val(ins.dst, Reg::Rax);
+                self.a.bind_label(done);
+
+                self.a.enter_cold();
+                self.a.bind_label(not_ready);
+                self.a.cmp32_ri(Reg::Rcx, AWAIT_STATUS_SUSPEND as i32);
+                self.a.jcc(Cc::Ne, self.exc_lbl);
+                self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                self.a.mov_r_imm32(Reg::Rdx, ins.dst as u32);
+                self.a.jmp(self.gen_await_lbl);
+                self.a.leave_cold();
+            }
+
             // Ineligible ops rejected by `analyze_eligibility` / `analyze_gen_eligibility`
             Op::LoadArguments
             | Op::LoadSuperProto
-            | Op::Await
-            | Op::WrapPromise
             | Op::DynamicImport
             | Op::LoadImportMeta => {
                 unreachable!("ineligible op {:?} reached baseline emitter", ins.op);
@@ -5487,7 +5546,52 @@ impl<'a> Emitter<'a> {
             }
             self.a.jmp(self.epilogue_lbl);
 
-            // Generator bailout to interpreter (`ECX` = bail_pc)
+            // Async function `Op::Await` suspension (`RAX` = awaited Promise bits, `ECX` = next_pc, `DX` = dst_reg)
+            self.a.bind_label(self.gen_await_lbl);
+            self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_PC_OFF);
+            self.a.mov_mr32(Reg::R8, 0, Reg::Rcx);
+            self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_DST_OFF);
+            self.a.mov_mr16(Reg::R8, 0, Reg::Rdx);
+            self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_STATUS_OFF);
+            self.a.mov_mi32(Reg::R8, 0, GEN_STATUS_AWAIT as i32);
+            if !self.plan.fast_iter_regs.is_empty() || self.plan.has_captured_locals {
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rax);
+                if !self.plan.fast_iter_regs.is_empty() {
+                    let iter_regs = self.plan.fast_iter_regs.clone();
+                    for (slot_idx, iter_reg) in iter_regs.into_iter().enumerate() {
+                        let skip_it = self.a.create_label();
+                        let it_off = self.iters_off + (slot_idx as i32) * 16;
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
+                        self.a.test_rr(Reg::Rsi, Reg::Rsi);
+                        self.a.jcc(Cc::E, skip_it);
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                        self.a
+                            .call_abs(jit_materialize_array_iter as *const () as usize);
+                        self.reload_objs_ptr();
+                        self.store_reg_val(iter_reg, Reg::Rax);
+                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                        self.a.bind_label(skip_it);
+                    }
+                }
+                if self.plan.has_captured_locals {
+                    let skip_await_flush = self.a.create_label();
+                    self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
+                    self.a.jcc(Cc::E, skip_await_flush);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::Rsi, Reg::R13);
+                    self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+                    self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+                    self.a.xor32_rr(Reg::R8, Reg::R8);
+                    self.a
+                        .call_abs(baseline_gen_flush_cells as *const () as usize);
+                    self.a.bind_label(skip_await_flush);
+                }
+                self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT2_OFF);
+            }
+            self.a.jmp(self.epilogue_lbl);
+
+            // Generator / Async bailout to interpreter (`ECX` = bail_pc)
             self.a.bind_label(self.gen_bailout_lbl);
             self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_PC_OFF);
             self.a.mov_mr32(Reg::R8, 0, Reg::Rcx);
@@ -5496,6 +5600,24 @@ impl<'a> Emitter<'a> {
             self.a.mov_mr16(Reg::R8, 0, Reg::Rax);
             self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_STATUS_OFF);
             self.a.mov_mi32(Reg::R8, 0, GEN_STATUS_BAILOUT as i32);
+            if !self.plan.fast_iter_regs.is_empty() {
+                let iter_regs = self.plan.fast_iter_regs.clone();
+                for (slot_idx, iter_reg) in iter_regs.into_iter().enumerate() {
+                    let skip_it = self.a.create_label();
+                    let it_off = self.iters_off + (slot_idx as i32) * 16;
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
+                    self.a.test_rr(Reg::Rsi, Reg::Rsi);
+                    self.a.jcc(Cc::E, skip_it);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                    self.a
+                        .call_abs(jit_materialize_array_iter as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.store_reg_val(iter_reg, Reg::Rax);
+                    self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                    self.a.bind_label(skip_it);
+                }
+            }
             if self.plan.has_captured_locals {
                 let skip_bail_flush = self.a.create_label();
                 self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);

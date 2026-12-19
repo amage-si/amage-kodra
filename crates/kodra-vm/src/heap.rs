@@ -824,6 +824,11 @@ mod os_mmap {
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     pub(super) const MAP_NORESERVE: i32 = 0;
 
+    #[cfg(target_os = "macos")]
+    pub(super) const MADV_RECLAIM: i32 = 5; // MADV_FREE
+    #[cfg(not(target_os = "macos"))]
+    pub(super) const MADV_RECLAIM: i32 = 4; // MADV_DONTNEED
+
     pub(super) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
     unsafe extern "C" {
@@ -836,6 +841,7 @@ mod os_mmap {
             offset: isize,
         ) -> *mut c_void;
         pub(super) fn munmap(addr: *mut c_void, length: usize) -> i32;
+        pub(super) fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     }
 }
 
@@ -851,6 +857,7 @@ pub struct ObjectsArena {
     ptr: *mut JsObject,
     len: usize,
     cap: usize,
+    high_water_len: usize,
     is_mmap: bool,
 }
 
@@ -893,6 +900,7 @@ impl ObjectsArena {
                         ptr: raw as *mut JsObject,
                         len: 0,
                         cap: fixed_cap,
+                        high_water_len: 0,
                         is_mmap: true,
                     };
                 }
@@ -909,6 +917,7 @@ impl ObjectsArena {
             ptr: v.as_mut_ptr(),
             len: v.len(),
             cap: v.capacity(),
+            high_water_len: v.len(),
             is_mmap: false,
         }
     }
@@ -935,6 +944,9 @@ impl ObjectsArena {
     /// whenever `src.len() <= self.capacity()`.
     #[inline]
     pub fn reset_from_slice(&mut self, src: &[JsObject]) {
+        if self.len > self.high_water_len {
+            self.high_water_len = self.len;
+        }
         if src.len() > self.cap {
             self.len = 0;
             self.reserve(src.len());
@@ -945,6 +957,65 @@ impl ObjectsArena {
             }
         }
         self.len = src.len();
+    }
+
+    /// Return unused physical pages above `self.len` (+ 256 KiB warm headroom) back to the OS via
+    /// `madvise(MADV_DONTNEED)` while keeping the fixed `mmap` virtual base pointer 100% invariant.
+    /// In `Vec` fallback mode, shrinks severely bloated backing capacity with 2× hysteresis.
+    /// Returns the number of bytes advised/reclaimed (`0` for normal requests with no spike).
+    pub fn release_unused_pages(&mut self) -> usize {
+        if self.len > self.high_water_len {
+            self.high_water_len = self.len;
+        }
+        if self.is_mmap {
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            {
+                const KEEP_HEADROOM_OBJS: usize = 4096; // 256 KiB warm headroom
+                const MIN_RECLAIM_OBJS: usize = 4096; // 256 KiB minimum syscall threshold
+                let keep_objs = self.len.saturating_add(KEEP_HEADROOM_OBJS).min(self.cap);
+                let high = self.high_water_len.min(self.cap);
+                if high > keep_objs.saturating_add(MIN_RECLAIM_OBJS) {
+                    let obj_sz = std::mem::size_of::<JsObject>();
+                    let page = 4096usize;
+                    let start_off = ((keep_objs * obj_sz) + (page - 1)) & !(page - 1);
+                    let end_off = (((high * obj_sz) + (page - 1)) & !(page - 1))
+                        .min(self.cap * obj_sz);
+                    if end_off > start_off {
+                        let reclaim_bytes = end_off - start_off;
+                        unsafe {
+                            let _ = os_mmap::madvise(
+                                (self.ptr as *mut u8).add(start_off) as *mut std::ffi::c_void,
+                                reclaim_bytes,
+                                os_mmap::MADV_RECLAIM,
+                            );
+                        }
+                        self.high_water_len = start_off / obj_sz;
+                        return reclaim_bytes;
+                    }
+                }
+            }
+            return 0;
+        }
+        // Non-mmap Vec fallback: shrink if capacity spiked > 4× above active watermark
+        let target = (self.len.saturating_mul(2)).max(4096);
+        if self.cap > target.saturating_mul(2) {
+            let old_cap = self.cap;
+            let old_ptr = self.ptr;
+            let old_len = self.len;
+            self.ptr = std::ptr::NonNull::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            let mut v = unsafe { Vec::from_raw_parts(old_ptr, old_len, old_cap) };
+            v.shrink_to(target);
+            let new_cap = v.capacity();
+            let mut v = ManuallyDrop::new(v);
+            self.ptr = v.as_mut_ptr();
+            self.len = v.len();
+            self.cap = new_cap;
+            self.high_water_len = self.len;
+            return old_cap.saturating_sub(new_cap) * std::mem::size_of::<JsObject>();
+        }
+        0
     }
 
     /// Returns `true` iff this arena is currently backed by a fixed virtual `mmap` reservation
@@ -1035,12 +1106,18 @@ impl ObjectsArena {
     #[inline(always)]
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.len {
+            if self.len > self.high_water_len {
+                self.high_water_len = self.len;
+            }
             self.len = new_len;
         }
     }
 
     #[inline(always)]
     pub fn clear(&mut self) {
+        if self.len > self.high_water_len {
+            self.high_water_len = self.len;
+        }
         self.len = 0;
     }
 
@@ -1086,6 +1163,7 @@ impl ObjectsArena {
             self.ptr = v.as_mut_ptr();
             self.len = v.len();
             self.cap = v.capacity();
+            self.high_water_len = self.len;
             self.is_mmap = false;
             #[cfg(all(unix, target_pointer_width = "64"))]
             unsafe {
@@ -4326,6 +4404,104 @@ impl Heap {
     pub fn get_proto(&self, obj_id: u32) -> u32 {
         let shape = self.objects[obj_id as usize].shape;
         self.shapes.get(shape).proto
+    }
+
+    /// Reclaim excess physical pages & bloated `Vec`/`FxHashMap` capacities after
+    /// `Vm::restore_request_checkpoint` while keeping 2× warm headroom (0 reallocs on normal requests).
+    /// Returns approximate physical `ObjectsArena` bytes advised via `madvise(MADV_DONTNEED)`.
+    pub fn shrink_after_checkpoint_restore(&mut self) -> usize {
+        #[inline]
+        fn shrink_vec<T>(v: &mut Vec<T>, min_keep: usize) {
+            let target = v.len().saturating_mul(2).max(min_keep);
+            if v.capacity() > target.saturating_mul(2) {
+                v.shrink_to(target);
+            }
+        }
+        #[inline]
+        fn shrink_map<K, V, S>(m: &mut std::collections::HashMap<K, V, S>, min_keep: usize)
+        where
+            K: Eq + Hash,
+            S: std::hash::BuildHasher,
+        {
+            let target = m.len().saturating_mul(2).max(min_keep);
+            if m.capacity() > target.saturating_mul(2) {
+                m.shrink_to(target);
+            }
+        }
+
+        let advised_bytes = self.objects.release_unused_pages();
+
+        // Cap idle recycled heap String buffer pool (~3.5 MiB/VM worst case -> ~40 KiB warm cache)
+        const CHECKPOINT_POOL_CAPS: [usize; STR_POOL_BUCKETS] = [64, 64, 32, 16, 8];
+        for (bucket, &cap_lim) in self.str_buf_pool.iter_mut().zip(CHECKPOINT_POOL_CAPS.iter()) {
+            if bucket.len() > cap_lim {
+                bucket.truncate(cap_lim);
+            }
+            shrink_vec(bucket, cap_lim);
+        }
+
+        shrink_vec(&mut self.strings, 2048);
+        shrink_map(&mut self.str_intern, 2048);
+        shrink_vec(&mut self.arrays, 1024);
+        shrink_vec(&mut self.array_headers, 1024);
+        shrink_vec(&mut self.overflow_slots, 1024);
+        shrink_vec(&mut self.overflow_headers, 1024);
+        shrink_vec(&mut self.closures, 1024);
+        shrink_vec(&mut self.closure_headers, 1024);
+        shrink_vec(&mut self.upvalues, 1024);
+        shrink_vec(&mut self.native_fns, 512);
+        shrink_vec(&mut self.bound_fns, 256);
+        shrink_vec(&mut self.maps, 256);
+        shrink_vec(&mut self.sets, 256);
+        shrink_vec(&mut self.dates, 128);
+        shrink_vec(&mut self.regexps, 128);
+        shrink_vec(&mut self.regexp_compiled, 128);
+        shrink_vec(&mut self.errors, 128);
+        shrink_vec(&mut self.promises, 512);
+        shrink_vec(&mut self.iters, 256);
+        shrink_vec(&mut self.generators, 256);
+        shrink_vec(&mut self.bigints, 128);
+        shrink_vec(&mut self.array_buffers, 64);
+        shrink_vec(&mut self.typed_arrays, 64);
+        shrink_vec(&mut self.data_views, 64);
+        shrink_vec(&mut self.proxies, 64);
+        shrink_vec(&mut self.weak_maps, 32);
+        shrink_vec(&mut self.weak_sets, 32);
+        shrink_vec(&mut self.weak_refs, 32);
+        shrink_vec(&mut self.module_namespaces, 64);
+
+        shrink_vec(&mut self.free_objects, 256);
+        shrink_vec(&mut self.free_arrays, 256);
+        shrink_vec(&mut self.free_overflow, 256);
+        shrink_vec(&mut self.free_strings, 256);
+        shrink_vec(&mut self.free_closures, 256);
+        shrink_vec(&mut self.free_upvalues, 256);
+        shrink_vec(&mut self.free_maps, 128);
+        shrink_vec(&mut self.free_sets, 128);
+        shrink_vec(&mut self.free_dates, 128);
+        shrink_vec(&mut self.free_regexps, 128);
+        shrink_vec(&mut self.free_errors, 128);
+        shrink_vec(&mut self.free_promises, 256);
+        shrink_vec(&mut self.free_iters, 128);
+        shrink_vec(&mut self.free_generators, 128);
+        shrink_vec(&mut self.free_bigints, 64);
+        shrink_vec(&mut self.free_array_buffers, 64);
+        shrink_vec(&mut self.free_typed_arrays, 64);
+        shrink_vec(&mut self.free_data_views, 64);
+        shrink_vec(&mut self.free_proxies, 64);
+        shrink_vec(&mut self.free_bound_fns, 128);
+        shrink_vec(&mut self.free_native_fns, 128);
+
+        shrink_map(&mut self.array_sparse_lengths, 64);
+        shrink_map(&mut self.prepared_error_stacks, 64);
+        shrink_map(&mut self.shape_keys_cache, 128);
+        shrink_map(&mut self.shape_own_keys_cache, 128);
+
+        // Re-sync side header tables in case `arrays`/`overflow_slots`/`closures` shrank or moved
+        self.sync_all_array_headers();
+        self.sync_all_overflow_headers();
+        self.sync_all_closure_headers();
+        advised_bytes
     }
 }
 

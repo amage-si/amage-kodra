@@ -1418,7 +1418,10 @@ impl Vm {
             self.orig_object_keys_oid,
             self.orig_reflect_own_keys_oid,
             self.orig_map_get_oid,
+            self.orig_map_has_oid,
+            self.orig_map_set_oid,
             self.orig_set_has_oid,
+            self.orig_set_add_oid,
             self.error_ctor_oid,
             self.callsite_proto,
         ] {
