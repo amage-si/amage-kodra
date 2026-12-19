@@ -4871,6 +4871,20 @@ impl<'a> Specializer<'a> {
                     sample: None,
                 });
             }
+            if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+                if let AVal::VirtualClosure(vcid) = cb {
+                    let cc = self.vclosures[vcid as usize].chunk_idx;
+                    let ch = &self.vm.program.chunks[cc as usize];
+                    eprintln!(
+                        "[APEX] map_cb_reject cb_chunk={cc} params={} code_len={} ops={:?}",
+                        ch.param_count,
+                        ch.code.len(),
+                        ch.code.iter().map(|i| i.op).collect::<Vec<_>>()
+                    );
+                } else {
+                    eprintln!("[APEX] map_cb_reject non-virtual cb");
+                }
+            }
             return Err("array_map_unsupported_cb");
         }
 
@@ -5249,6 +5263,7 @@ impl<'a> Specializer<'a> {
         }
         let mut called_once = false;
         let mut pending_global_guards: Vec<(u32, Value)> = Vec::new();
+        let mut pending_obj_slot_guards: Vec<(u32, u32, u16, Value)> = Vec::new();
         let mut pure_str_captures: Vec<AVal> = Vec::new();
         let mut call_extras: Vec<CbExtra> = Vec::new();
 
@@ -5264,6 +5279,12 @@ impl<'a> Specializer<'a> {
                     regs[ins.dst as usize] = CbVal::Const(Value::from_bool(ins.flags != 0))
                 }
                 Op::LoadInt => regs[ins.dst as usize] = CbVal::Const(Value::from_int(ins.get_i32())),
+                Op::Not => {
+                    let CbVal::Const(v) = regs[ins.a as usize] else {
+                        return Ok(None);
+                    };
+                    regs[ins.dst as usize] = CbVal::Const(Value::from_bool(!self.vm.is_truthy(v)));
+                }
                 Op::LoadConst => {
                     let ci = ins.get_u32() as usize;
                     let Some(c) = self.vm.program.chunks[cb_chunk as usize].consts.get(ci) else {
@@ -5311,6 +5332,46 @@ impl<'a> Specializer<'a> {
                         regs[ins.dst as usize] = CbVal::RootFn;
                     } else {
                         regs[ins.dst as usize] = CbVal::Captured(uv_val);
+                    }
+                }
+                Op::GetProp => {
+                    let obj_v = match regs[ins.a as usize] {
+                        CbVal::Const(v) | CbVal::Captured(AVal::Const(v)) => v,
+                        _ => return Ok(None),
+                    };
+                    let Some(oid) = obj_v.as_obj_id() else {
+                        return Ok(None);
+                    };
+                    let Some(atom) = self.vm.program.chunks[cb_chunk as usize]
+                        .prop_ics
+                        .get(ins.b as usize)
+                        .map(|ic| ic.atom)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(obj) = self.vm.heap.objects.get(oid as usize).copied() else {
+                        return Ok(None);
+                    };
+                    if matches!(obj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+                        return Ok(None);
+                    }
+                    let shape = self.vm.heap.shapes.get(obj.shape);
+                    if self.vm.heap.accessors.contains_key(&(oid, atom))
+                        || ((obj.flags & FLAG_IS_PROTO) == 0 && shape.has_own_accessor)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(slot) = shape.lookup(atom) else {
+                        return Ok(None);
+                    };
+                    let slot_val = self.vm.heap.get_slot(oid, slot);
+                    if (obj.flags & FLAG_IS_PROTO) == 0 {
+                        pending_obj_slot_guards.push((oid, obj.shape, slot, slot_val));
+                    }
+                    if self.is_root_closure_val(AVal::Const(slot_val)) {
+                        regs[ins.dst as usize] = CbVal::RootFn;
+                    } else {
+                        regs[ins.dst as usize] = CbVal::Const(slot_val);
                     }
                 }
                 Op::ConcatStr => {
@@ -5389,6 +5450,16 @@ impl<'a> Specializer<'a> {
                                 expected_bits: v.bits(),
                             });
                             self.trace.add_root(v);
+                        }
+                        for (obj_oid, shape_id, slot, slot_val) in pending_obj_slot_guards {
+                            self.trace.add_guard(PrologueGuard::ObjSlotEq {
+                                obj_oid,
+                                shape_id,
+                                slot,
+                                expected_bits: slot_val.bits(),
+                            });
+                            self.trace.add_root(Value::from_obj_id(obj_oid));
+                            self.trace.add_root(slot_val);
                         }
                         let mut mat_extras = Vec::with_capacity(call_extras.len());
                         for (j, ex) in call_extras.into_iter().enumerate() {

@@ -441,12 +441,13 @@ pub unsafe extern "C" fn apex_dispatch_n(
             args_slice,
         ) {
             Some(f) => {
+                table.miss_failures = 0;
                 table.insert(key_lo, key_hi, f);
                 f
             }
             None => {
                 table.miss_failures = table.miss_failures.saturating_add(1);
-                if table.miss_failures >= 8 {
+                if table.miss_failures >= 16 {
                     table.blacklisted = 1;
                 }
                 return APEX_DEOPT_BITS;
