@@ -106,6 +106,11 @@ pub trait JitBackend {
     fn compile_chunk_generator(&mut self, _vm: &Vm, _chunk_idx: usize) -> Option<(GenJitFn, u16)> {
         None
     }
+
+    /// Hook invoked after [`Vm::restore_request_checkpoint`] truncates heap objects/strings back
+    /// to `(obj_wm, str_wm)` so backends with embedded heap constants can evict post-watermark traces
+    /// while keeping all pre-checkpoint compiled machine code hot.
+    fn on_request_checkpoint_restore(&mut self, _obj_wm: usize, _str_wm: usize) {}
 }
 
 /// Chunk JIT compilation tier stored in `Vm::jit_tiers`.
@@ -674,7 +679,7 @@ pub struct Vm {
     /// Initial clean shapes of `Array.prototype` & `Object.prototype` for O(1) sparse-hole skip.
     pub(crate) clean_array_proto_shape: u32,
     pub(crate) clean_object_proto_shape: u32,
-    pub(crate) array_or_obj_proto_has_accessor: bool,
+    pub array_or_obj_proto_has_accessor: bool,
     /// Set to `1` when heap allocations cross `gc_threshold` while `jit_depth > 0`.
     /// Polled at JIT loop backedges (1-byte load) so outermost JIT frames can cleanly spill
     /// live registers, exit to `jit_depth == 0`, run mark-sweep GC, and re-enter via OSR.
@@ -19510,6 +19515,9 @@ impl Vm {
         self.unsettled_awaits = 0;
         self.jit_active_gen_gid = u32::MAX;
         self.jit_flushed_upvalues.clear();
+        if let Some(jit) = self.jit.as_mut() {
+            jit.on_request_checkpoint_restore(obj_wm, str_wm);
+        }
 
         // 5. Reclaim physical mmap tail pages & bloated Vec/HashMap capacities from spike requests
         // while keeping warm headroom so normal requests pay zero reallocations.

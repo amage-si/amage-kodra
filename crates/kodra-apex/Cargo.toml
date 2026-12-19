@@ -1,0 +1,18 @@
+[package]
+name = "kodra-apex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kodra-ast = { workspace = true }
+kodra-bytecode = { workspace = true }
+kodra-diag = { workspace = true }
+kodra-vm = { workspace = true }
+kodra-baseline = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+kodra-parser = { workspace = true }
+kodra-jit = { workspace = true }

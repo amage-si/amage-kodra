@@ -8,6 +8,7 @@ members = [
     "crates/kodra-bytecode",
     "crates/kodra-vm",
     "crates/kodra-baseline",
+    "crates/kodra-apex",
     "crates/kodra-jit",
     "crates/kodra-wasm-aot",
     "crates/kodra-ts",
@@ -29,6 +30,7 @@ kodra-parser = { path = "crates/kodra-parser" }
 kodra-bytecode = { path = "crates/kodra-bytecode" }
 kodra-vm = { path = "crates/kodra-vm" }
 kodra-baseline = { path = "crates/kodra-baseline" }
+kodra-apex = { path = "crates/kodra-apex" }
 kodra-jit = { path = "crates/kodra-jit" }
 kodra-wasm-aot = { path = "crates/kodra-wasm-aot" }
 kodra-ts = { path = "crates/kodra-ts" }

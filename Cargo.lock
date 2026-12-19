@@ -902,6 +902,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodra-apex"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-baseline",
+ "kodra-bytecode",
+ "kodra-diag",
+ "kodra-jit",
+ "kodra-parser",
+ "kodra-vm",
+ "rustc-hash",
+]
+
+[[package]]
 name = "kodra-ast"
 version = "0.1.0"
 dependencies = [

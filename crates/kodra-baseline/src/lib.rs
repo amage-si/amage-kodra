@@ -13,12 +13,12 @@
 #[cfg(all(target_arch = "x86_64", unix))]
 mod compiler;
 #[cfg(all(target_arch = "x86_64", unix))]
-mod exec_mem;
+pub mod exec_mem;
 mod gen_compiler;
 #[cfg(all(target_arch = "x86_64", unix))]
 mod helpers;
 #[cfg(all(target_arch = "x86_64", unix))]
-mod x64;
+pub mod x64;
 
 pub use gen_compiler::{
     BaselineGenCode, BaselineGenFn, GEN_STATUS_AWAIT, GEN_STATUS_BAILOUT, GEN_STATUS_EXCEPTION,
