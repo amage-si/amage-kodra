@@ -40,6 +40,18 @@ pub type JitCmp2Fn = extern "C" fn(*mut Vm, u64, u64) -> u64;
 /// `(vm_ptr, regs_ptr, entry_pc) -> result_bits` (or `JIT_BAILOUT_BITS` / `JIT_EXCEPTION_BITS`).
 pub type JitOsrFn = extern "C" fn(*mut Vm, *mut u64, u32) -> u64;
 
+/// Direct x86-64 Baseline JIT entry for synchronous JS generators (`function*`):
+/// `(vm_ptr, regs_ptr, this_bits, resume_pc, out_pc, out_dst_reg, out_status) -> result_bits`.
+pub type GenJitFn = unsafe extern "C" fn(
+    *mut Vm,
+    *mut u64,
+    u64,
+    u32,
+    *mut u32,
+    *mut u16,
+    *mut u32,
+) -> u64;
+
 /// Detailed result returned by a JIT compiler backend for observability (`VmStats` / `--trace-jit`).
 #[derive(Debug, Clone)]
 pub enum JitCompileOutcome {
@@ -86,6 +98,12 @@ pub trait JitBackend {
 
     /// Optional OSR entry for jumping from interpreter loop backedge `osr_pc` directly into native code.
     fn compile_chunk_osr(&mut self, _vm: &Vm, _chunk_idx: usize, _osr_pc: usize) -> Option<JitOsrFn> {
+        None
+    }
+
+    /// Optional Tier-1 Baseline JIT compilation for synchronous `function*` generators.
+    /// Returns `(func, num_regs)` on success.
+    fn compile_chunk_generator(&mut self, _vm: &Vm, _chunk_idx: usize) -> Option<(GenJitFn, u16)> {
         None
     }
 }
@@ -620,6 +638,9 @@ pub struct Vm {
     pub(crate) in_prepare_stack_trace: bool,
     // v0.8 non-ASCII UTF-16 index cache (strictly at VERY END of Vm so offsets 0..=72 never move!)
     pub(crate) utf16_cache: crate::utf16_cache::Utf16StrCache,
+    // v0.8 Sync Generator Baseline JIT cache (strictly at VERY END of Vm)
+    pub(crate) jit_gen_entries: Vec<Option<(GenJitFn, u16)>>,
+    pub(crate) jit_gen_attempted: Vec<bool>,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -994,6 +1015,8 @@ impl Vm {
             callsite_proto: INVALID_OBJ,
             in_prepare_stack_trace: false,
             utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
+            jit_gen_entries: Vec::new(),
+            jit_gen_attempted: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -4312,10 +4335,10 @@ impl Vm {
         if let Some(sid) = val.as_str_id() {
             if atom == atoms::LENGTH {
                 let js = &mut self.heap.strings[sid as usize];
-                let len = if js.is_ascii_cached() {
+                let len = if js.is_ascii_fast() {
                     js.len()
                 } else {
-                    js.as_str().encode_utf16().count()
+                    self.utf16_cache.utf16_len(&self.heap, sid)
                 };
                 return Ok(Value::from_int(len as i32));
             }
@@ -8571,10 +8594,10 @@ impl Vm {
                         }
                     } else if let Some(sid) = obj.as_str_id() {
                         let js = &mut self.heap.strings[sid as usize];
-                        let len = if js.is_ascii_cached() {
+                        let len = if js.is_ascii_fast() {
                             js.len()
                         } else {
-                            js.as_str().encode_utf16().count()
+                            self.utf16_cache.utf16_len(&self.heap, sid)
                         };
                         self.regs[base + ins.dst as usize] = Value::from_int(len as i32);
                         continue;
@@ -9915,7 +9938,7 @@ impl Vm {
                 depth += 1;
             }
         } else if let Some(sid) = obj.as_str_id() {
-            let len = self.heap.str_ref(sid).encode_utf16().count();
+            let len = self.utf16_cache.utf16_len(&self.heap, sid);
             let mut buf = [0u8; 16];
             for i in 0..len {
                 let s = self.heap.alloc_str(format_u32_stack(i as u32, &mut buf));
@@ -12112,6 +12135,195 @@ impl Vm {
     /// register memcpy on yield/resume), switches between chained generators in-place via
     /// `self.gen_chain_stack`, and keeps ONLY hot opcodes inline (all rare opcodes & slow
     /// paths live in `#[cold]` helpers for maximum L1 I-cache density and zero spills).
+    /// Try executing one `.next(sent_val)` step of a synchronous generator directly inside
+    /// `kodra-baseline`'s in-place x86-64 Generator JIT (`GenJitFn`).
+    ///
+    /// Returns `Some(Ok/Err)` when the generator yielded, returned, or threw natively; returns
+    /// `None` if ineligible or if the JIT hit a per-op bailout (`YieldStar`, `PushHandler`,
+    /// `gc_requested`, or sandbox interrupt), leaving `g.pc` & `g.saved_regs` ready for the
+    /// exact interpreter to resume with zero lost state.
+    #[inline]
+    fn try_step_gen_jit(
+        &mut self,
+        _gen_oid: u32,
+        gid: usize,
+        sent_val: Value,
+    ) -> Option<Result<GenStepOut, Value>> {
+        if !self.jit_enabled
+            || self.jit.is_none()
+            || self.jit_depth >= self.effective_max_call_depth
+            || self.call_depth >= self.effective_max_call_depth
+            || self.interrupt_word_fast() != 0
+            || self.gc_requested != 0
+        {
+            return None;
+        }
+        let (chunk_idx, closure_obj, this_val, state) = {
+            let g = unsafe { self.heap.generators.get_unchecked(gid) };
+            if g.is_async
+                || !g.saved_handlers.is_empty()
+                || !g.saved_upvalues.is_empty()
+                || g.yield_star_iter.is_some()
+                || !g.pending_finally_stack.is_empty()
+                || g.args_obj.is_some()
+                || !g.saved_args.is_empty()
+                || !matches!(
+                    g.state,
+                    GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
+                )
+            {
+                return None;
+            }
+            (g.chunk_idx as usize, g.closure_obj, g.this_val, g.state)
+        };
+        if chunk_idx >= self.program.chunks.len() {
+            return None;
+        }
+        if self.jit_gen_entries.len() < self.program.chunks.len() {
+            self.jit_gen_entries.resize(self.program.chunks.len(), None);
+            self.jit_gen_attempted
+                .resize(self.program.chunks.len(), false);
+        }
+        let entry = match self.jit_gen_entries[chunk_idx] {
+            Some(e) => e,
+            None => {
+                if self.jit_gen_attempted[chunk_idx] {
+                    return None;
+                }
+                let hc = {
+                    let ch = &mut self.program.chunks[chunk_idx];
+                    ch.hot_count = ch.hot_count.saturating_add(1);
+                    ch.hot_count
+                };
+                if hc < 2 {
+                    return None;
+                }
+                self.jit_gen_attempted[chunk_idx] = true;
+                self.jit_stats.compile_attempts += 1;
+                let mut backend = self.jit.take()?;
+                let t0 = std::time::Instant::now();
+                let compiled = backend.compile_chunk_generator(self, chunk_idx);
+                let dt_us = t0.elapsed().as_micros() as u64;
+                self.jit = Some(backend);
+                self.jit_stats.compile_time_us = self.jit_stats.compile_time_us.saturating_add(dt_us);
+                if let Some(e) = compiled {
+                    self.jit_gen_entries[chunk_idx] = Some(e);
+                    if chunk_idx < self.jit_tiers.len() {
+                        self.jit_tiers[chunk_idx] = JIT_TIER_BASELINE;
+                    }
+                    self.jit_stats.compiled_chunks += 1;
+                    self.jit_stats.baseline_chunks += 1;
+                    e
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        let (gen_fn, num_regs) = entry;
+        let (regs_ptr, resume_pc) = {
+            let g = unsafe { self.heap.generators.get_unchecked_mut(gid) };
+            let req = num_regs as usize;
+            if g.saved_regs.len() < req {
+                g.saved_regs.resize(req, Value::UNDEFINED);
+            }
+            if state == GeneratorState::SuspendedYield && g.yield_dst != u16::MAX {
+                g.saved_regs[g.yield_dst as usize] = sent_val;
+            }
+            g.state = GeneratorState::Executing;
+            (g.saved_regs.as_mut_ptr() as *mut u64, g.pc as u32)
+        };
+
+        let cid = unsafe { self.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
+        let prev_jit_closure_obj = self.jit_closure_obj;
+        let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
+        self.jit_closure_obj = closure_obj;
+        self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
+        self.pending_exception_bits = 0;
+        self.jit_depth += 1;
+        self.call_depth += 1;
+        self.jit_stats.jit_entry_calls += 1;
+        self.push_active_frame_fast(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: resume_pc,
+            flags: FRAME_JIT,
+        });
+        if self.jit_depth == 1
+            || self.objects_ptr != self.heap.objects.as_ptr()
+            || self.objects_len != self.heap.objects.len()
+            || self.upvalues_ptr != self.heap.upvalues.as_mut_ptr()
+            || self.regs_ptr != self.regs.as_mut_ptr()
+        {
+            self.sync_jit_ptrs();
+        }
+
+        let mut out_pc: u32 = resume_pc;
+        let mut out_dst: u16 = u16::MAX;
+        let mut out_status: u32 = 2;
+        let ret_bits = unsafe {
+            gen_fn(
+                self as *mut Vm,
+                regs_ptr,
+                this_val.bits(),
+                resume_pc,
+                &mut out_pc,
+                &mut out_dst,
+                &mut out_status,
+            )
+        };
+
+        self.active_frames.pop();
+        self.jit_closure_obj = prev_jit_closure_obj;
+        self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
+        self.jit_depth -= 1;
+        self.call_depth -= 1;
+
+        match out_status {
+            0 => {
+                // GEN_STATUS_RETURN
+                self.heap.generators[gid].clear_state();
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    self.maybe_collect_garbage_safe();
+                }
+                Some(Ok(GenStepOut::Done(Value::from_bits(ret_bits))))
+            }
+            1 => {
+                // GEN_STATUS_YIELD
+                let g = unsafe { self.heap.generators.get_unchecked_mut(gid) };
+                g.state = GeneratorState::SuspendedYield;
+                g.pc = out_pc as usize;
+                g.yield_dst = out_dst;
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    self.maybe_collect_garbage_safe();
+                }
+                Some(Ok(GenStepOut::YieldVal(Value::from_bits(ret_bits))))
+            }
+            2 => {
+                // GEN_STATUS_BAILOUT: leave `saved_regs` in place and hand off seamlessly to interpreter
+                let g = unsafe { self.heap.generators.get_unchecked_mut(gid) };
+                g.state = GeneratorState::SuspendedYield;
+                g.pc = out_pc as usize;
+                g.yield_dst = u16::MAX;
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    self.maybe_collect_garbage_safe();
+                }
+                None
+            }
+            _ => {
+                // GEN_STATUS_EXCEPTION (3)
+                self.heap.generators[gid].clear_state();
+                let exc_bits = self.pending_exception_bits;
+                self.pending_exception_bits = 0;
+                if self.jit_depth == 0 && self.gc_requested != 0 {
+                    self.maybe_collect_garbage_safe();
+                }
+                Some(Err(Value::from_bits(exc_bits)))
+            }
+        }
+    }
+
     #[inline(never)]
     fn step_simple_gen_chain(
         &mut self,
@@ -12124,6 +12336,9 @@ impl Vm {
         if self.interrupt_word_fast() != 0 {
             self.poll_budget_tick_cold()?;
         }
+        if let Some(res) = self.try_step_gen_jit(root_gen_oid, root_gid, Value::UNDEFINED) {
+            return res;
+        }
         let stack_base = self.gen_chain_stack.len();
         self.call_depth += 1;
 
@@ -12132,7 +12347,7 @@ impl Vm {
             let was_yield = g.state == GeneratorState::SuspendedYield;
             g.state = GeneratorState::Executing;
             let rptr = g.saved_regs.as_mut_ptr();
-            if was_yield {
+            if was_yield && g.yield_dst != u16::MAX {
                 unsafe {
                     *rptr.add(g.yield_dst as usize) = Value::UNDEFINED;
                 }
@@ -13024,6 +13239,9 @@ impl Vm {
         if self.interrupt_word_fast() != 0 {
             self.poll_budget_tick_cold()?;
         }
+        if let Some(res) = self.try_step_gen_jit(gen_oid, gid, Value::UNDEFINED) {
+            return res;
+        }
         let (closure_obj, chunk_idx, this_val, start_pc, yield_dst, frame_regs) = {
             let g = &mut self.heap.generators[gid];
             g.state = GeneratorState::Executing;
@@ -13048,7 +13266,9 @@ impl Vm {
             let g = &self.heap.generators[gid];
             self.regs[base..base + frame_regs].copy_from_slice(&g.saved_regs);
         }
-        self.regs[base + yield_dst as usize] = Value::UNDEFINED;
+        if yield_dst != u16::MAX {
+            self.regs[base + yield_dst as usize] = Value::UNDEFINED;
+        }
 
         let finally_mark = self.pending_finally_stack.len();
 
@@ -13191,6 +13411,14 @@ impl Vm {
                 GenResume::Next(_) => {}
             },
             GeneratorState::SuspendedYield => {}
+        }
+
+        if !expect_async {
+            if let GenResume::Next(sent_val) = resume {
+                if let Some(res) = self.try_step_gen_jit(gen_oid, gid, sent_val) {
+                    return res;
+                }
+            }
         }
 
         let (
@@ -13424,7 +13652,7 @@ impl Vm {
                                 }
                             }
                         }
-                    } else {
+                    } else if yield_dst != u16::MAX {
                         self.regs[base + yield_dst as usize] = v;
                     }
                 }
@@ -15751,10 +15979,10 @@ pub mod jit_helpers {
             }
         } else if let Some(sid) = v.as_str_id() {
             let js = &mut vm.heap.strings[sid as usize];
-            let len = if js.is_ascii_cached() {
+            let len = if js.is_ascii_fast() {
                 js.len()
             } else {
-                js.as_str().encode_utf16().count()
+                vm.utf16_cache.utf16_len(&vm.heap, sid)
             };
             return Value::from_int(len as i32).bits();
         }
@@ -17949,6 +18177,8 @@ impl Vm {
             callsite_proto: img.callsite_proto,
             in_prepare_stack_trace: false,
             utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
+            jit_gen_entries: vec![None; n_chunks],
+            jit_gen_attempted: vec![false; n_chunks],
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -18081,6 +18311,12 @@ impl Vm {
             self.jit_entry_flags.truncate(n);
             self.jit_tier_counters.truncate(n);
             self.jit_tier_counter_inits.truncate(n);
+            if self.jit_gen_entries.len() > n {
+                self.jit_gen_entries.truncate(n);
+            }
+            if self.jit_gen_attempted.len() > n {
+                self.jit_gen_attempted.truncate(n);
+            }
             if self.jit_deopt_counts.len() > n {
                 self.jit_deopt_counts.truncate(n);
             }

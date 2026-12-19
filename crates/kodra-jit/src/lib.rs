@@ -21146,6 +21146,20 @@ impl JitBackend for LazyCraneliftJit {
     ) -> Option<kodra_vm::JitOsrFn> {
         self.ensure_init().ok()?.compile_chunk_osr(vm, chunk_idx, osr_pc)
     }
+
+    fn compile_chunk_generator(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+    ) -> Option<(kodra_vm::GenJitFn, u16)> {
+        if !self.baseline.is_supported() {
+            return None;
+        }
+        self.baseline
+            .compile_generator_chunk(vm, chunk_idx)
+            .ok()
+            .map(|c| (c.func, c.num_regs))
+    }
 }
 
 impl JitBackend for CraneliftJit {
