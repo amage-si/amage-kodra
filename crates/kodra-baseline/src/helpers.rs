@@ -11,14 +11,15 @@ use kodra_ast::{atoms, Atom};
 use kodra_bytecode::Op;
 use kodra_vm::heap::{
     GeneratorData, GeneratorState, IterKind, NativeFnPtr, ObjKind, UpvalueState, NO_EXTRA,
-    NO_OVERFLOW,
+    NO_OVERFLOW, STR_INTERN_MAX_LEN,
 };
 use kodra_vm::jit_fastpaths::{
-    jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast, jit_map_get_fast,
-    jit_map_has_fast, jit_map_set_fast, jit_object_entries_fast, jit_object_keys_fast,
-    jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast,
-    jit_set_has_fast, jit_str_char_code_at_method_fast, jit_str_index_of_from_fast,
-    jit_str_slice2_fast, jit_str_starts_with_pos_fast,
+    jit_arr_join_fast, jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast,
+    jit_map_get_fast, jit_map_has_fast, jit_map_set_fast, jit_object_entries_fast,
+    jit_object_keys_fast, jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast,
+    jit_set_add_fast, jit_set_has_fast, jit_str_char_at_fast, jit_str_char_code_at_method_fast,
+    jit_str_ends_with_fast, jit_str_index_of_from_fast, jit_str_slice2_fast,
+    jit_str_starts_with_pos_fast, jit_str_substring_fast, jit_str_to_lower_fast, jit_str_trim_fast,
 };
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
@@ -32,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 const INVALID_OBJ: u32 = u32::MAX;
 const FLAG_IS_ITERATOR: u8 = 1 << 6;
 const MAX_DIRECT_GEN_DEPTH: usize = 256;
-const STACK_GEN_MAX_REGS: usize = 32;
+const STACK_GEN_MAX_REGS: usize = 64;
 const LAZY_GEN_GID: usize = usize::MAX - 1;
 
 /// Status codes returned via `*status_out` from `baseline_async_await`.
@@ -171,6 +172,243 @@ extern "C" fn baseline_reflect_own_keys_method(vm: *mut Vm, _this: u64, arg0: u6
     jit_reflect_own_keys_fast(vm, arg0)
 }
 
+extern "C" fn baseline_str_substring_method(
+    vm: *mut Vm,
+    str_bits: u64,
+    start_bits: u64,
+    end_bits: u64,
+) -> u64 {
+    let empty = Value::EMPTY.bits();
+    let undef = Value::UNDEFINED.bits();
+    let s = if start_bits == empty { undef } else { start_bits };
+    let e = if end_bits == empty { undef } else { end_bits };
+    jit_str_substring_fast(vm, str_bits, s, e)
+}
+
+extern "C" fn baseline_str_substr_method(
+    vm: *mut Vm,
+    str_bits: u64,
+    start_bits: u64,
+    len_bits: u64,
+) -> u64 {
+    let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+    if !js.is_ascii_fast() {
+        return Value::EMPTY.bits();
+    }
+    let len = js.len();
+    let sv = Value::from_bits(start_bits);
+    let start = if sv.is_undefined() || sv == Value::EMPTY {
+        0usize
+    } else if sv.is_int() {
+        let i = sv.as_int_unchecked();
+        if i < 0 {
+            (len as isize + i as isize).max(0) as usize
+        } else {
+            (i as usize).min(len)
+        }
+    } else {
+        return Value::EMPTY.bits();
+    };
+    let max_len = len - start;
+    let lv = Value::from_bits(len_bits);
+    let count = if lv.is_undefined() || lv == Value::EMPTY {
+        max_len
+    } else if lv.is_int() {
+        let i = lv.as_int_unchecked();
+        if i <= 0 {
+            0usize
+        } else {
+            (i as usize).min(max_len)
+        }
+    } else {
+        return Value::EMPTY.bits();
+    };
+    if count == 0 {
+        return Value::from_str_id(0).bits();
+    }
+    if start == 0 && count == len {
+        return str_bits;
+    }
+    if count == 1 {
+        let b = unsafe {
+            *vm_ref
+                .heap
+                .strings
+                .get_unchecked(sid as usize)
+                .as_bytes()
+                .get_unchecked(start)
+        };
+        let csid = unsafe { *vm_ref.heap.ascii_char_sids.get_unchecked(b as usize) };
+        return Value::from_str_id(csid).bits();
+    }
+    if (vm_ref.heap.max_heap_bytes != 0
+        && (vm_ref.heap.oom_triggered
+            || vm_ref.heap.allocated_bytes.saturating_mul(2) >= vm_ref.heap.max_heap_bytes))
+        || (vm_ref.heap.max_string_bytes != 0 && count > vm_ref.heap.max_string_bytes)
+    {
+        return Value::EMPTY.bits();
+    }
+    let out_sid = if count <= STR_INTERN_MAX_LEN {
+        let mut buf = [0u8; STR_INTERN_MAX_LEN];
+        let src = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr().add(start), buf.as_mut_ptr(), count);
+        }
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..count]) };
+        vm_ref.heap.alloc_str(s)
+    } else {
+        vm_ref.heap.alloc_str_slice(sid, start, start + count)
+    };
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+    vm_ref.poll_jit_gc_request();
+    Value::from_str_id(out_sid).bits()
+}
+
+extern "C" fn baseline_str_char_at_method(vm: *mut Vm, str_bits: u64, idx_bits: u64) -> u64 {
+    let idx = if idx_bits == Value::EMPTY.bits() {
+        Value::UNDEFINED.bits()
+    } else {
+        idx_bits
+    };
+    jit_str_char_at_fast(vm, str_bits, idx)
+}
+
+extern "C" fn baseline_arr_join_method(vm: *mut Vm, arr_bits: u64, sep_bits: u64) -> u64 {
+    let sep = if sep_bits == Value::EMPTY.bits() {
+        Value::UNDEFINED.bits()
+    } else {
+        sep_bits
+    };
+    jit_arr_join_fast(vm, arr_bits, sep)
+}
+
+extern "C" fn baseline_weak_map_get_method(vm: *mut Vm, wm_bits: u64, key_bits: u64) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let wm = unsafe { vm_ref.heap.weak_maps.get_unchecked_mut(obj.extra as usize) };
+    if wm.inline_key == key_bits {
+        return wm.inline_val.bits();
+    }
+    if wm.entries.is_empty() {
+        return Value::UNDEFINED.bits();
+    }
+    if let Some(&v) = wm.entries.get(&key_bits) {
+        wm.inline_key = key_bits;
+        wm.inline_val = v;
+        v.bits()
+    } else {
+        Value::UNDEFINED.bits()
+    }
+}
+
+extern "C" fn baseline_weak_map_has_method(vm: *const Vm, wm_bits: u64, key_bits: u64) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let wm = unsafe { vm_ref.heap.weak_maps.get_unchecked(obj.extra as usize) };
+    if wm.inline_key == key_bits {
+        return Value::TRUE.bits();
+    }
+    if wm.entries.is_empty() {
+        return Value::FALSE.bits();
+    }
+    Value::from_bool(wm.entries.contains_key(&key_bits)).bits()
+}
+
+extern "C" fn baseline_weak_map_set_method(
+    vm: *mut Vm,
+    wm_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::WeakMap {
+        return Value::EMPTY.bits();
+    }
+    if !Value::from_bits(key_bits).is_obj() {
+        return Value::EMPTY.bits();
+    }
+    let val = Value::from_bits(val_bits);
+    let wm = unsafe { vm_ref.heap.weak_maps.get_unchecked_mut(obj.extra as usize) };
+    if wm.inline_key == 0 || wm.inline_key == key_bits {
+        wm.inline_key = key_bits;
+        wm.inline_val = val;
+        if !wm.entries.is_empty() {
+            wm.entries.insert(key_bits, val);
+        }
+    } else {
+        if wm.entries.is_empty() {
+            wm.entries.insert(wm.inline_key, wm.inline_val);
+        }
+        wm.entries.insert(key_bits, val);
+        wm.inline_key = key_bits;
+        wm.inline_val = val;
+    }
+    wm_bits
+}
+
+extern "C" fn baseline_object_get_proto_fast(vm: *const Vm, target_bits: u64) -> u64 {
+    let target = Value::from_bits(target_bits);
+    if target.is_nullish() {
+        return Value::EMPTY.bits();
+    }
+    let vm_ref = unsafe { &*vm };
+    if let Some(oid) = target.as_obj_id() {
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind == ObjKind::Proxy {
+            return Value::EMPTY.bits();
+        }
+        let p = vm_ref.heap.get_proto(oid);
+        return if p == INVALID_OBJ {
+            Value::NULL.bits()
+        } else {
+            Value::from_obj_id(p).bits()
+        };
+    }
+    if target.is_str() {
+        Value::from_obj_id(vm_ref.heap.string_proto).bits()
+    } else if target.is_number() {
+        Value::from_obj_id(vm_ref.heap.number_proto).bits()
+    } else if target.is_bool() {
+        Value::from_obj_id(vm_ref.heap.boolean_proto).bits()
+    } else if target.is_sym() {
+        Value::from_obj_id(vm_ref.heap.symbol_proto).bits()
+    } else if target.is_bigint() {
+        Value::from_obj_id(vm_ref.heap.bigint_proto).bits()
+    } else {
+        Value::EMPTY.bits()
+    }
+}
+
+extern "C" fn baseline_object_get_proto_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+    baseline_object_get_proto_fast(vm, arg0)
+}
+
 /// Cold-path resolver for direct native built-in calls (`ObjKind::NativeFn`) in `CallIcCell`.
 /// Runs ONCE per monomorphic built-in call site per GC (never allocates, never throws, never moves
 /// `objects_ptr`). JS closures NEVER call this helper — they resolve & fill `CallIcCell` 100% inline!
@@ -198,6 +436,37 @@ pub extern "C" fn baseline_call_ic_resolve_native(
     }
     let is_method = (packed_meta >> 8) != 0;
     let argc = (packed_meta & 0xFF) as u8;
+    let callee_val = Value::from_obj_id(oid);
+    let native_name = vm_ref
+        .heap
+        .native_fns
+        .get(hdr.extra as usize)
+        .map(|nf| nf.name);
+    let is_str_proto_fn = |name: &str| -> bool {
+        let Some(na) = native_name else { return false };
+        vm_ref.interner.resolve(na) == name
+            && vm_ref.heap.string_proto != INVALID_OBJ
+            && vm_ref.heap.get_own_prop(vm_ref.heap.string_proto, na) == Some(callee_val)
+    };
+    let is_wm_proto_fn = |atom: Atom| -> bool {
+        native_name == Some(atom)
+            && vm_ref.heap.weak_map_proto != INVALID_OBJ
+            && vm_ref.heap.get_own_prop(vm_ref.heap.weak_map_proto, atom) == Some(callee_val)
+    };
+    let is_obj_get_proto = || -> bool {
+        native_name == Some(atoms::GET_PROTOTYPE_OF)
+            && vm_ref
+                .get_global(atoms::OBJECT)
+                .and_then(Value::as_obj_id)
+                .and_then(|o| vm_ref.heap.get_own_prop(o, atoms::GET_PROTOTYPE_OF))
+                == Some(callee_val)
+    };
+    let is_arr_join = || -> bool {
+        let Some(na) = native_name else { return false };
+        vm_ref.interner.resolve(na) == "join"
+            && vm_ref.heap.array_proto != INVALID_OBJ
+            && vm_ref.heap.get_own_prop(vm_ref.heap.array_proto, na) == Some(callee_val)
+    };
     let hit: Option<usize> = if is_method {
         match argc {
             0 => {
@@ -207,6 +476,18 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_char_code_at_method_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_slice_oid {
                     Some(jit_str_slice2_fast as *const () as usize)
+                } else if is_str_proto_fn("substring") {
+                    Some(baseline_str_substring_method as *const () as usize)
+                } else if is_str_proto_fn("substr") {
+                    Some(baseline_str_substr_method as *const () as usize)
+                } else if is_str_proto_fn("trim") {
+                    Some(jit_str_trim_fast as *const () as usize)
+                } else if is_str_proto_fn("toLowerCase") {
+                    Some(jit_str_to_lower_fast as *const () as usize)
+                } else if is_str_proto_fn("charAt") {
+                    Some(baseline_str_char_at_method as *const () as usize)
+                } else if is_arr_join() {
+                    Some(baseline_arr_join_method as *const () as usize)
                 } else {
                     None
                 }
@@ -242,6 +523,22 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_object_entries_method as *const () as usize)
                 } else if oid == vm_ref.orig_reflect_own_keys_oid {
                     Some(baseline_reflect_own_keys_method as *const () as usize)
+                } else if is_str_proto_fn("substring") {
+                    Some(baseline_str_substring_method as *const () as usize)
+                } else if is_str_proto_fn("substr") {
+                    Some(baseline_str_substr_method as *const () as usize)
+                } else if is_str_proto_fn("charAt") {
+                    Some(baseline_str_char_at_method as *const () as usize)
+                } else if is_str_proto_fn("endsWith") {
+                    Some(jit_str_ends_with_fast as *const () as usize)
+                } else if is_wm_proto_fn(atoms::GET) {
+                    Some(baseline_weak_map_get_method as *const () as usize)
+                } else if is_wm_proto_fn(atoms::HAS) {
+                    Some(baseline_weak_map_has_method as *const () as usize)
+                } else if is_obj_get_proto() {
+                    Some(baseline_object_get_proto_method as *const () as usize)
+                } else if is_arr_join() {
+                    Some(baseline_arr_join_method as *const () as usize)
                 } else {
                     None
                 }
@@ -255,6 +552,12 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_index_of_from_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_starts_with_oid {
                     Some(jit_str_starts_with_pos_fast as *const () as usize)
+                } else if is_str_proto_fn("substring") {
+                    Some(baseline_str_substring_method as *const () as usize)
+                } else if is_str_proto_fn("substr") {
+                    Some(baseline_str_substr_method as *const () as usize)
+                } else if is_wm_proto_fn(atoms::SET_FN) {
+                    Some(baseline_weak_map_set_method as *const () as usize)
                 } else {
                     None
                 }
@@ -270,6 +573,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
             Some(jit_object_entries_fast as *const () as usize)
         } else if oid == vm_ref.orig_reflect_own_keys_oid {
             Some(jit_reflect_own_keys_fast as *const () as usize)
+        } else if is_obj_get_proto() {
+            Some(baseline_object_get_proto_fast as *const () as usize)
         } else {
             None
         }
