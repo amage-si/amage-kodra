@@ -111,6 +111,13 @@ pub trait JitBackend {
     /// to `(obj_wm, str_wm)` so backends with embedded heap constants can evict post-watermark traces
     /// while keeping all pre-checkpoint compiled machine code hot.
     fn on_request_checkpoint_restore(&mut self, _obj_wm: usize, _str_wm: usize) {}
+
+    /// Returns `true` when `compile_chunk_opt` compiles in `< 100 µs` (e.g. `ApexBackend`'s
+    /// zero-Cranelift direct x86-64 compiler) rather than Cranelift's multi-millisecond pipeline,
+    /// allowing much earlier Tier-2 promotion on warm real-world libraries (`zod`/`marked`/`acorn`).
+    fn fast_tier2_promotion(&self) -> bool {
+        false
+    }
 }
 
 /// Chunk JIT compilation tier stored in `Vm::jit_tiers`.
@@ -6713,8 +6720,17 @@ impl Vm {
                     if tier == JitTier::Baseline {
                         self.jit_entry_flags[chunk_idx] |= JIT_ENTRY_FLAG_IS_BASELINE;
                         let prof = self.chunk_jit_profile(chunk_idx);
-                        let init_counter =
+                        let raw_counter =
                             Self::compute_initial_tier_counter(&self.program.chunks[chunk_idx], prof);
+                        let fast_t2 = self
+                            .jit
+                            .as_ref()
+                            .is_some_and(|b| b.fast_tier2_promotion());
+                        let init_counter = if fast_t2 && self.program.chunks[chunk_idx].type_hints.is_none() {
+                            (raw_counter / 16).clamp(64, 1536)
+                        } else {
+                            raw_counter
+                        };
                         if chunk_idx < self.jit_tier_counters.len() {
                             self.jit_tier_counters[chunk_idx] = init_counter;
                         }

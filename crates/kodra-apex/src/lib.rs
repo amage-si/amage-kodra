@@ -16,13 +16,17 @@
 pub mod codegen;
 pub mod helpers;
 pub mod ir;
+pub mod loop_compiler;
 pub mod specializer;
 
 use helpers::{
-    apex_dispatch_1, apex_dispatch_2, ApexTraceFn, DispatchEntry, ShapeDispatchTable,
-    DISPATCH_SLOTS, KEY_ARRAY_SENTINEL,
+    apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, ApexTraceFn, DispatchEntry,
+    ShapeDispatchTable, DISPATCH_SLOTS, KEY_ARGC_N_BASE, KEY_ARRAY_SENTINEL,
 };
-use ir::{ApexTrace, EntryKey, IrOp, PrologueGuard, APEX_DEOPT_BITS};
+use ir::{
+    ApexTrace, EntryKey, IrOp, PrologueGuard, APEX_DEOPT_BITS, PRIM_ID_JSON, PRIM_ID_NONE,
+    PRIM_ID_SAFE_JSON,
+};
 use kodra_baseline::{exec_mem::ExecMem, BaselineJit};
 use kodra_diag::JitTier;
 use kodra_vm::{
@@ -51,6 +55,8 @@ pub struct ApexEngine {
     #[cfg(all(target_arch = "x86_64", unix))]
     exec_mem: ExecMem,
     tables: FxHashMap<u32, Box<ShapeDispatchTable>>,
+    /// Direct x86-64 register-pinned loop & method compiler (dropped AFTER `exec_mem`!).
+    loop_compiler: loop_compiler::LoopCompilerState,
     /// Compiled `JitFn` trampolines per chunk.
     trampolines: FxHashMap<u32, (JitFn, Option<JitFn1>)>,
     /// Per-compiled-entry `(max_obj_id, max_str_id)` referenced by live IR ops/guards so
@@ -72,6 +78,7 @@ impl ApexEngine {
             #[cfg(all(target_arch = "x86_64", unix))]
             exec_mem: ExecMem::new(),
             tables: FxHashMap::default(),
+            loop_compiler: loop_compiler::LoopCompilerState::new(),
             trampolines: FxHashMap::default(),
             entry_watermarks: FxHashMap::default(),
             stats: ApexStats::default(),
@@ -81,6 +88,21 @@ impl ApexEngine {
     #[inline]
     pub fn is_supported(&self) -> bool {
         cfg!(all(target_arch = "x86_64", unix))
+    }
+
+    /// Compile a general loop-heavy or OO method chunk directly to native x86-64 via our
+    /// 2-pass `O(N)` register-pinned loop compiler (zero Cranelift!).
+    pub fn compile_loop_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.loop_compiler
+                .compile_chunk(&mut self.exec_mem, vm, chunk_idx)
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = (vm, chunk_idx);
+            JitCompileOutcome::Ineligible("unsupported_arch")
+        }
     }
 
     /// Return (or create) the pinned [`ShapeDispatchTable`] pointer for `chunk_idx`.
@@ -126,13 +148,29 @@ impl ApexEngine {
                     }
                 };
             trace.run_dce();
+            trace.observed_args_mask = trace.compute_observed_args_mask();
+            // Enforce table-wide dead error-arg elimination soundness: no arg erased to `""` on
+            // recursive self-calls may ever be observed by any compiled trace of this chunk!
+            if let Some(tbl) = self.tables.get(&chunk_idx) {
+                let combined_erased = tbl.erased_str_args_mask | trace.erased_str_args_mask;
+                let combined_observed = tbl.observed_args_mask | trace.observed_args_mask;
+                if (combined_erased & combined_observed) != 0 {
+                    self.stats.traces_rejected += 1;
+                    return None;
+                }
+            } else if (trace.erased_str_args_mask & trace.observed_args_mask) != 0 {
+                self.stats.traces_rejected += 1;
+                return None;
+            }
             // Compute ONLY the actually live heap constants remaining AFTER DCE (ignoring dead
             // compile-time `Object.entries` key strings that vanished during specialization!).
             let (max_oid, max_sid, live_roots) = collect_live_const_bounds(&trace);
             for root in live_roots {
                 vm.push_host_root(root);
             }
-            let is_prim_id = trace.is_prim_identity;
+            let prim_mode = trace.prim_identity_mode;
+            let obs_mask = trace.observed_args_mask;
+            let erased_mask = trace.erased_str_args_mask;
             let self_ptr = self as *mut ApexEngine;
             let compiled = {
                 // SAFETY: `resolve_table` only inserts into `self.tables` (pinned `Box`es), never
@@ -160,15 +198,14 @@ impl ApexEngine {
                 Ok((func, code_bytes)) => {
                     if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
                         eprintln!(
-                            "[APEX] COMPILED chunk={chunk_idx} key={key:?} ops={} guards={} code={}B time={}us prim_id={} gc_req={} proto_ep={} glob_len={}",
+                            "[APEX] COMPILED chunk={chunk_idx} key={key:?} ops={} guards={} code={}B time={}us prim_mode={} obs={:#x} erased={:#x}",
                             trace.ops.len(),
                             trace.guards.len(),
                             code_bytes,
                             elapsed_us,
-                            is_prim_id,
-                            vm.gc_requested,
-                            vm.proto_epoch,
-                            vm.global_slots_len
+                            prim_mode,
+                            obs_mask,
+                            erased_mask,
                         );
                         eprintln!("  guards={:?}", trace.guards);
                         eprintln!("  ops={:?}", &trace.ops[..trace.ops.len().min(12)]);
@@ -179,9 +216,24 @@ impl ApexEngine {
                     let (klo, khi) = entry_key_to_pair(key);
                     self.entry_watermarks
                         .insert((chunk_idx, klo, khi), (max_oid, max_sid));
+                    let safe_guards = if prim_mode == PRIM_ID_SAFE_JSON {
+                        Some(specializer::probe_prim_identity_with_guards(vm, chunk_idx).1)
+                    } else {
+                        None
+                    };
                     if let Some(tbl) = self.tables.get_mut(&chunk_idx) {
-                        if is_prim_id {
-                            tbl.is_prim_identity = 1;
+                        tbl.observed_args_mask |= obs_mask;
+                        tbl.erased_str_args_mask |= erased_mask;
+                        if prim_mode == PRIM_ID_JSON {
+                            tbl.is_prim_identity = PRIM_ID_JSON;
+                            tbl.prim_guards.clear();
+                        } else if prim_mode == PRIM_ID_SAFE_JSON
+                            && tbl.is_prim_identity == PRIM_ID_NONE
+                        {
+                            tbl.is_prim_identity = PRIM_ID_SAFE_JSON;
+                            if let Some(gs) = safe_guards {
+                                tbl.prim_guards = gs;
+                            }
                         }
                     }
                     Some(func)
@@ -232,11 +284,18 @@ impl ApexEngine {
             if !specializer::is_chunk_apex_candidate(vm, chunk_idx) {
                 return None;
             }
-            let prim_id = specializer::probe_prim_identity(vm, chunk_idx);
+            let uses_this = specializer::chunk_uses_this(vm, chunk_idx);
+            let (prim_mode, prim_guards) = if uses_this {
+                (PRIM_ID_NONE, Vec::new())
+            } else {
+                specializer::probe_prim_identity_with_guards(vm, chunk_idx)
+            };
             let tbl_ptr = self.get_or_create_table_ptr(chunk_idx);
             unsafe {
                 (*tbl_ptr).fallback_jit = fallback_jit;
-                (*tbl_ptr).is_prim_identity = prim_id as u8;
+                (*tbl_ptr).uses_this = uses_this as u8;
+                (*tbl_ptr).is_prim_identity = prim_mode;
+                (*tbl_ptr).prim_guards = prim_guards.clone();
             }
             let param_count = vm
                 .program
@@ -244,9 +303,15 @@ impl ApexEngine {
                 .get(chunk_idx as usize)
                 .map(|c| c.param_count as u8)
                 .unwrap_or(0);
-            let (jit_fn, jit_fn1) =
-                codegen::emit_dispatch_trampoline(&mut self.exec_mem, tbl_ptr, param_count, prim_id)
-                    .ok()?;
+            let (jit_fn, jit_fn1) = codegen::emit_dispatch_trampoline_v2(
+                &mut self.exec_mem,
+                tbl_ptr,
+                param_count,
+                prim_mode,
+                uses_this,
+                &prim_guards,
+            )
+            .ok()?;
             self.trampolines.insert(chunk_idx, (jit_fn, jit_fn1));
             Some((jit_fn, jit_fn1))
         }
@@ -316,6 +381,7 @@ impl ApexEngine {
             }
             tbl.len = keep as u32;
         }
+        self.loop_compiler.evict_above_watermarks(obj_wm, str_wm);
     }
 }
 
@@ -332,6 +398,13 @@ fn entry_key_to_pair(key: EntryKey) -> (u32, u32) {
             arg0_shape,
             arg1_shape,
         } => (arg1_shape, arg0_shape),
+        EntryKey::Arg0PlainShapeN { shape, argc } => (shape, KEY_ARGC_N_BASE - (argc as u32)),
+        EntryKey::Arg0ArrayN { argc } => (KEY_ARRAY_SENTINEL, KEY_ARGC_N_BASE - (argc as u32)),
+        EntryKey::ThisExactObjArg0PlainShape {
+            this_oid,
+            arg0_shape,
+            argc,
+        } => (arg0_shape, this_oid | ((argc as u32) << 28)),
     }
 }
 
@@ -359,6 +432,7 @@ fn collect_live_const_bounds(trace: &ApexTrace) -> (Option<u32>, Option<u32>, Ve
         match *g {
             PrologueGuard::GlobalEq { expected_bits, .. }
             | PrologueGuard::UpvalueEq { expected_bits, .. }
+            | PrologueGuard::ThisExactBits(expected_bits)
             | PrologueGuard::ArgExactBits { expected_bits, .. } => record(expected_bits),
             PrologueGuard::ObjSlotEq {
                 obj_oid,
@@ -440,7 +514,8 @@ impl JitBackend for ApexBackend {
                 tier: JitTier::BoxedOpt,
             };
         }
-        JitCompileOutcome::Ineligible("apex_not_candidate")
+        self.last_fn1 = None;
+        self.apex.compile_loop_chunk(vm, chunk_idx)
     }
 
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
@@ -456,6 +531,10 @@ impl JitBackend for ApexBackend {
 
     fn on_request_checkpoint_restore(&mut self, obj_wm: usize, str_wm: usize) {
         self.apex.evict_above_watermarks(obj_wm, str_wm);
+    }
+
+    fn fast_tier2_promotion(&self) -> bool {
+        true
     }
 }
 
@@ -548,13 +627,8 @@ pub unsafe extern "C" fn apex_trampoline_slow(
     let vm_ref = unsafe { &*vm };
     let res = if vm_ref.jit_depth >= 64 {
         APEX_DEOPT_BITS
-    } else if argc == 1 && !args_ptr.is_null() {
-        let a0 = unsafe { *args_ptr };
-        unsafe { apex_dispatch_1(vm, table_ptr, a0) }
-    } else if argc == 2 && !args_ptr.is_null() {
-        let a0 = unsafe { *args_ptr };
-        let a1 = unsafe { *args_ptr.add(1) };
-        unsafe { apex_dispatch_2(vm, table_ptr, a0, a1) }
+    } else if (1..=4).contains(&argc) && !args_ptr.is_null() {
+        unsafe { apex_dispatch_n(vm, table_ptr, this_bits, args_ptr, argc) }
     } else {
         APEX_DEOPT_BITS
     };

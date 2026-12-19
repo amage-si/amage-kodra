@@ -6,11 +6,15 @@
 //! [`ShapeDispatchTable`].
 
 use crate::helpers::{
-    apex_dispatch_1, apex_dispatch_2, apex_map_dense_array_self, apex_materialize_array,
-    apex_materialize_obj, apex_num_binop_f64, apex_num_cmp_f64, apex_str_len, ApexTraceFn,
-    DispatchEntry, ShapeDispatchTable, KEY_ARRAY_SENTINEL,
+    apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, apex_map_dense_array_self_n,
+    apex_materialize_array, apex_materialize_obj, apex_num_binop_f64, apex_num_cmp_f64,
+    apex_str_len, ApexTraceFn, DispatchEntry, ShapeDispatchTable, KEY_ARGC_N_BASE,
+    KEY_ARRAY_SENTINEL, PINNED_THIS_OID_LIMIT,
 };
-use crate::ir::{ApexTrace, IrId, IrOp, NumCmpOp, PrologueGuard, ValueType, APEX_DEOPT_BITS};
+use crate::ir::{
+    ApexTrace, IrId, IrOp, NumCmpOp, PrologueGuard, ValueType, APEX_DEOPT_BITS, PRIM_ID_JSON,
+    PRIM_ID_NONE, PRIM_ID_SAFE_JSON,
+};
 use kodra_baseline::exec_mem::ExecMem;
 use kodra_baseline::x64::{Assembler, Cc, Label, Reg};
 use kodra_vm::heap::{
@@ -151,6 +155,7 @@ fn is_value_op(op: &IrOp) -> bool {
             | IrOp::GuardNumCmp { .. }
             | IrOp::GuardStrLenCmp { .. }
             | IrOp::GuardFiniteNumber { .. }
+            | IrOp::GuardSafeNumber { .. }
             | IrOp::Return(_)
     )
 }
@@ -200,6 +205,15 @@ pub fn compile_trace(
             }
             IrOp::MaterializeArray { elems } => {
                 max_mat_slots = max_mat_slots.max(elems.len());
+            }
+            IrOp::SelfCallOrSafeJsonPrim { extra_args, .. } => {
+                max_mat_slots = max_mat_slots.max(1 + extra_args.len());
+            }
+            IrOp::DispatchN { args, .. } => {
+                max_mat_slots = max_mat_slots.max(args.len());
+            }
+            IrOp::MapDenseArraySelf { extra_args, .. } => {
+                max_mat_slots = max_mat_slots.max(extra_args.len());
             }
             _ => {}
         }
@@ -568,6 +582,11 @@ impl<'a> TraceCompiler<'a> {
                 self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
                 self.a.jcc(Cc::Ne, self.deopt_lbl);
             }
+            PrologueGuard::ThisExactBits(expected_bits) => {
+                self.a.mov_r_imm64(Reg::Rcx, expected_bits);
+                self.a.cmp_rr(Reg::R15, Reg::Rcx);
+                self.a.jcc(Cc::Ne, self.deopt_lbl);
+            }
             PrologueGuard::ArgExactBits {
                 arg_idx,
                 expected_bits,
@@ -679,6 +698,28 @@ impl<'a> TraceCompiler<'a> {
                     self.a.jcc(Cc::E, self.deopt_lbl);
                     self.a.bind_label(pass);
                 }
+                IrOp::GuardSafeNumber { val } => {
+                    let pass = self.a.create_label();
+                    self.load_val(Reg::Rax, *val);
+                    // Non-number (>= TAG_PRIM) -> deopt.
+                    self.a.mov_r_imm64(Reg::Rcx, TAG_PRIM);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ae, self.deopt_lbl);
+                    // Inline i32 (>= TAG_INT) -> always finite and never -0.0!
+                    self.a.mov_r_imm64(Reg::Rcx, TAG_INT);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ae, pass);
+                    // Reject -0.0 and NaN / ±Inf.
+                    self.a.mov_r_imm64(Reg::Rcx, (-0.0f64).to_bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.deopt_lbl);
+                    self.a.mov_r_imm64(Reg::Rcx, 0x7ff0_0000_0000_0000);
+                    self.a.mov_rr(Reg::Rdx, Reg::Rax);
+                    self.a.and_rr(Reg::Rdx, Reg::Rcx);
+                    self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.deopt_lbl);
+                    self.a.bind_label(pass);
+                }
                 IrOp::LoadSlot { obj, slot } => {
                     self.load_val(Reg::Rcx, *obj);
                     self.a.mov32_rr(Reg::Rcx, Reg::Rcx); // oid (zero-ext u64)
@@ -762,6 +803,65 @@ impl<'a> TraceCompiler<'a> {
                     // At `done`, RAX holds `id` on both hot & cold paths; `store_result(id)` sets it.
                     self.rax_holds = Some(id);
                 }
+                IrOp::SelfCallOrSafeJsonPrim { val, extra_args } => {
+                    let slow_call = self.a.create_label();
+                    let done = self.a.create_label();
+
+                    self.load_val(Reg::Rax, *val);
+                    // 1. val < TAG_OBJ && val != UNDEFINED && val != EMPTY
+                    self.a.mov_r_imm64(Reg::Rdx, TAG_OBJ);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    self.a.jcc(Cc::Ae, slow_call);
+                    self.a.mov_r_imm64(Reg::Rdx, Value::UNDEFINED.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    self.a.jcc(Cc::E, slow_call);
+                    self.a.mov_r_imm64(Reg::Rdx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    self.a.jcc(Cc::E, slow_call);
+                    // 2. val >= TAG_INT (inline i32, null, bool, string) -> safe!
+                    self.a.mov_r_imm64(Reg::Rdx, TAG_INT);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    self.a.jcc(Cc::Ae, done);
+                    // 3. Raw IEEE-754 f64: reject -0.0 and NaN / ±Inf.
+                    self.a.mov_r_imm64(Reg::Rdx, (-0.0f64).to_bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    self.a.jcc(Cc::E, slow_call);
+                    self.a.mov_r_imm64(Reg::Rdx, 0x7ff0_0000_0000_0000);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                    self.a.and_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.jcc(Cc::E, slow_call);
+
+                    self.a.bind_label(done);
+                    self.store_result(id);
+
+                    self.a.enter_cold();
+                    self.invalidate_rax();
+                    self.a.bind_label(slow_call);
+                    // Stage [val, extra_args...] into scratch stack [Rsp + 0..].
+                    self.a.mov_mr64(Reg::Rsp, 0, Reg::Rax);
+                    for (i, &ea) in extra_args.iter().enumerate() {
+                        self.load_val(Reg::Rax, ea);
+                        self.a.mov_mr64(Reg::Rsp, ((i + 1) * 8) as i32, Reg::Rax);
+                    }
+                    self.invalidate_rax();
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::Rsi, Reg::R13);
+                    self.a.mov_rr(Reg::Rdx, Reg::R15);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rsp);
+                    self.a.mov_r_imm32(Reg::R8, (1 + extra_args.len()) as u32);
+                    self.a.call_abs(apex_dispatch_n as *const () as usize);
+                    self.reload_objects_ptr();
+                    self.a.mov_r_imm64(Reg::Rcx, APEX_DEOPT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.deopt_lbl);
+                    self.a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.exc_lbl);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                    self.rax_holds = Some(id);
+                }
                 IrOp::Dispatch1 { target_chunk, arg0 } => {
                     self.load_val(Reg::Rdx, *arg0);
                     self.invalidate_rax();
@@ -806,14 +906,55 @@ impl<'a> TraceCompiler<'a> {
                     self.a.jcc(Cc::E, self.exc_lbl);
                     self.store_result(id);
                 }
-                IrOp::MapDenseArraySelf { arr, prim_identity } => {
-                    self.load_val(Reg::Rdx, *arr);
+                IrOp::DispatchN {
+                    target_chunk,
+                    this_val,
+                    args,
+                } => {
+                    for (i, &a) in args.iter().enumerate() {
+                        self.load_val(Reg::Rax, a);
+                        self.a.mov_mr64(Reg::Rsp, (i * 8) as i32, Reg::Rax);
+                    }
+                    self.load_val(Reg::Rdx, *this_val);
+                    self.invalidate_rax();
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    if *target_chunk == self.trace.chunk_idx {
+                        self.a.mov_rr(Reg::Rsi, Reg::R13);
+                    } else {
+                        let tbl_ptr = resolve_table(*target_chunk);
+                        self.a.mov_r_imm64(Reg::Rsi, tbl_ptr as u64);
+                    }
+                    self.a.mov_rr(Reg::Rcx, Reg::Rsp);
+                    self.a.mov_r_imm32(Reg::R8, args.len() as u32);
+                    self.a.call_abs(apex_dispatch_n as *const () as usize);
+                    self.reload_objects_ptr();
+                    self.a.mov_r_imm64(Reg::Rcx, APEX_DEOPT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.deopt_lbl);
+                    self.a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.exc_lbl);
+                    self.store_result(id);
+                }
+                IrOp::MapDenseArraySelf {
+                    arr,
+                    prim_mode,
+                    extra_args,
+                } => {
+                    for (i, &ea) in extra_args.iter().enumerate() {
+                        self.load_val(Reg::Rax, ea);
+                        self.a.mov_mr64(Reg::Rsp, (i * 8) as i32, Reg::Rax);
+                    }
+                    self.load_val(Reg::Rcx, *arr);
                     self.invalidate_rax();
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_rr(Reg::Rsi, Reg::R13);
-                    self.a.mov_r_imm32(Reg::Rcx, u32::from(*prim_identity));
+                    self.a.mov_rr(Reg::Rdx, Reg::R15);
+                    self.a.mov_rr(Reg::R8, Reg::Rsp);
+                    let packed = (*prim_mode as u32) | ((extra_args.len() as u32) << 8);
+                    self.a.mov_r_imm32(Reg::R9, packed);
                     self.a
-                        .call_abs(apex_map_dense_array_self as *const () as usize);
+                        .call_abs(apex_map_dense_array_self_n as *const () as usize);
                     self.reload_objects_ptr();
                     self.a.mov_r_imm64(Reg::Rcx, APEX_DEOPT_BITS);
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
@@ -1233,11 +1374,33 @@ pub fn emit_dispatch_trampoline(
     param_count: u8,
     is_prim_identity: bool,
 ) -> Result<(JitFn, Option<JitFn1>), String> {
-    let mut a = Assembler::with_capacity(512);
+    emit_dispatch_trampoline_v2(
+        exec_mem,
+        table_ptr,
+        param_count,
+        if is_prim_identity {
+            PRIM_ID_JSON
+        } else {
+            PRIM_ID_NONE
+        },
+        false,
+        &[],
+    )
+}
 
-    let check_2arg = a.create_label();
-    let check_arr_1arg = a.create_label();
-    let lookup_1arg = a.create_label();
+/// Emit a fast native `JitFn` (+ optional 1-arg `JitFn1`) dispatch trampoline for `table_ptr`,
+/// supporting `argc: 1..=4`, `PRIM_ID_JSON` / `PRIM_ID_SAFE_JSON` (with inline `prim_guards`),
+/// and pinned-`this` pure class methods (`uses_this == true`).
+pub fn emit_dispatch_trampoline_v2(
+    exec_mem: &mut ExecMem,
+    table_ptr: *mut ShapeDispatchTable,
+    param_count: u8,
+    prim_mode: u8,
+    uses_this: bool,
+    prim_guards: &[PrologueGuard],
+) -> Result<(JitFn, Option<JitFn1>), String> {
+    let mut a = Assembler::with_capacity(768);
+
     let do_lookup = a.create_label();
     let scan_more = a.create_label();
     let hit = a.create_label();
@@ -1248,52 +1411,328 @@ pub fn emit_dispatch_trampoline(
     // Entry (SysV AMD64 JitFn): rdi=vm, rsi=this, rdx=args, ecx=argc; Rsp % 16 == 8.
     // Never touch callee-saved regs (rbx/rbp/r12..r15); keep rdi/rsi/rdx/rcx intact until `hit` or `slow`.
 
-    // ---- Ultra-fast 1-arg path (argc == 1) ----
-    a.cmp32_ri(Reg::Rcx, 1);
-    a.jcc(Cc::Ne, check_2arg);
-    a.test_rr(Reg::Rdx, Reg::Rdx);
-    a.jcc(Cc::E, slow);
-    a.mov_rm64(Reg::R8, Reg::Rdx, 0); // r8 = arg0
+    if uses_this {
+        // ---- Pinned-`this` method path (`argc: 1..=4`, `this` = obj, `arg0` = clean Plain) ----
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::B, slow);
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::A, slow);
+        a.test_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::E, slow);
 
-    if is_prim_identity {
-        // Inline JsonPrim bypass (null | bool | int | f64 | string): zero stack frame, zero calls!
-        let not_prim = a.create_label();
-        a.mov_r_imm64(Reg::R9, TAG_OBJ);
-        a.cmp_rr(Reg::R8, Reg::R9);
-        a.jcc(Cc::Ae, not_prim);
-        a.mov_r_imm64(Reg::R9, Value::UNDEFINED.bits());
-        a.cmp_rr(Reg::R8, Reg::R9);
+        // Verify `this` (`rsi`) is TAG_OBJ with `this_oid < PINNED_THIS_OID_LIMIT`.
+        a.mov_rr(Reg::R8, Reg::Rsi);
+        a.shr_ri(Reg::R8, 48);
+        a.cmp32_ri(Reg::R8, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+        a.mov32_rr(Reg::R8, Reg::Rsi); // R8 = this_oid (zero-ext u64)
+        a.cmp32_ri(Reg::R8, PINNED_THIS_OID_LIMIT as i32);
+        a.jcc(Cc::Ae, slow);
+
+        // Verify `arg0` is TAG_OBJ & clean Plain -> extract `arg0.shape`.
+        a.mov_rm64(Reg::R9, Reg::Rdx, 0);
+        a.mov_rr(Reg::Rax, Reg::R9);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov32_rr(Reg::R9, Reg::R9); // arg0_oid
+        a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
+        a.shl_ri(Reg::R9, 6);
+        a.add_rr(Reg::R9, Reg::R10); // &objects[arg0_oid]
+        a.movzx_rm16(Reg::Rax, Reg::R9, 4);
+        a.and32_ri(Reg::Rax, KIND_BAD_FLAGS_MASK16);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = arg0.shape
+
+        // key_hi = this_oid | (argc << 28); packed = (key_hi << 32) | key_lo
+        a.mov32_rr(Reg::Rax, Reg::Rcx);
+        a.shl_ri(Reg::Rax, 28);
+        a.or_rr(Reg::R8, Reg::Rax);
+        a.shl_ri(Reg::R8, 32);
+        a.or_rr(Reg::R8, Reg::R9);
+        a.jmp(do_lookup);
+    } else {
+        let check_2arg = a.create_label();
+        let check_narg = a.create_label();
+        let check_narg_obj0 = a.create_label();
+        let check_arr_1arg = a.create_label();
+        let check_arr_narg = a.create_label();
+        let lookup_1arg = a.create_label();
+        let lookup_narg = a.create_label();
+        let safe_prim_ret = a.create_label();
+
+        // Helper closure emitting inline JsonPrim or SafeJsonPrim check on `R8` (`arg0`).
+        let emit_prim_bypass = |a: &mut Assembler| {
+            if prim_mode == PRIM_ID_JSON {
+                let not_prim = a.create_label();
+                a.mov_r_imm64(Reg::R9, TAG_OBJ);
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::Ae, not_prim);
+                a.mov_r_imm64(Reg::R9, Value::UNDEFINED.bits());
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.mov_rr(Reg::Rax, Reg::R8);
+                a.ret();
+                a.bind_label(not_prim);
+            } else if prim_mode == PRIM_ID_SAFE_JSON {
+                let not_prim = a.create_label();
+                a.mov_r_imm64(Reg::R9, TAG_OBJ);
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::Ae, not_prim);
+                a.mov_r_imm64(Reg::R9, Value::UNDEFINED.bits());
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.mov_r_imm64(Reg::R9, TAG_INT);
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::Ae, safe_prim_ret);
+                // Raw f64: reject -0.0 and NaN / ±Inf.
+                a.mov_r_imm64(Reg::R9, (-0.0f64).to_bits());
+                a.cmp_rr(Reg::R8, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.mov_r_imm64(Reg::R9, 0x7ff0_0000_0000_0000);
+                a.mov_rr(Reg::R10, Reg::R8);
+                a.and_rr(Reg::R10, Reg::R9);
+                a.cmp_rr(Reg::R10, Reg::R9);
+                a.jcc(Cc::E, slow);
+                a.jmp(safe_prim_ret);
+                a.bind_label(not_prim);
+            }
+        };
+
+        // ---- Ultra-fast 1-arg path (argc == 1) ----
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::Ne, check_2arg);
+        a.test_rr(Reg::Rdx, Reg::Rdx);
         a.jcc(Cc::E, slow);
-        a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
-        a.cmp_rr(Reg::R8, Reg::R9);
+        a.mov_rm64(Reg::R8, Reg::Rdx, 0); // r8 = arg0
+        emit_prim_bypass(&mut a);
+
+        // Check arg0 is TAG_OBJ.
+        a.mov_rr(Reg::R9, Reg::R8);
+        a.shr_ri(Reg::R9, 48);
+        a.cmp32_ri(Reg::R9, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        // obj_ptr = vm.objects_ptr + oid * 64.
+        a.mov32_rr(Reg::R9, Reg::R8); // oid (zero-ext u64)
+        a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
+        a.shl_ri(Reg::R9, 6);
+        a.add_rr(Reg::R9, Reg::R10); // &objects[oid]
+
+        // Check clean flags & kind (Plain falls through straight-line!).
+        a.test_m8_i(Reg::R9, 5, BAD_OBJ_FLAGS);
+        a.jcc(Cc::Ne, slow);
+        a.cmp_m8_i(Reg::R9, 4, ObjKind::Plain as u8);
+        a.jcc(Cc::Ne, check_arr_1arg);
+        a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = obj.shape (zero-ext u64)
+
+        a.bind_label(lookup_1arg);
+        a.mov_r_imm64(Reg::R8, 0xFFFF_FFFF_0000_0000u64); // key_hi = u32::MAX
+        a.or_rr(Reg::R8, Reg::R9); // r8 = packed_key = (key_hi << 32) | key_lo
+        a.jmp(do_lookup);
+
+        // ---- 2-arg path (argc == 2): (arg0_oid, arg1.shape) OR fallback to N-arg ----
+        a.bind_label(check_2arg);
+        a.cmp32_ri(Reg::Rcx, 2);
+        a.jcc(Cc::Ne, check_narg);
+        a.test_rr(Reg::Rdx, Reg::Rdx);
         a.jcc(Cc::E, slow);
+
+        a.mov_rm64(Reg::R8, Reg::Rdx, 0); // arg0
+        a.mov_rm64(Reg::R9, Reg::Rdx, 8); // arg1
+
         a.mov_rr(Reg::Rax, Reg::R8);
-        a.ret();
-        a.bind_label(not_prim);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        // If arg1 is NOT TAG_OBJ (e.g. `fn(obj, flag)`), dispatch via Arg0PlainShapeN/Arg0ArrayN!
+        a.mov_rr(Reg::Rax, Reg::R9);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, check_narg_obj0);
+
+        a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
+
+        // Check arg0 is clean Plain with oid < PINNED_THIS_OID_LIMIT; keep arg0_oid in R8.
+        a.mov32_rr(Reg::R8, Reg::R8); // arg0_oid (zero-ext)
+        a.cmp32_ri(Reg::R8, PINNED_THIS_OID_LIMIT as i32);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rr(Reg::Rax, Reg::R8);
+        a.shl_ri(Reg::Rax, 6);
+        a.add_rr(Reg::Rax, Reg::R10); // &objects[arg0_oid]
+        a.movzx_rm16(Reg::Rax, Reg::Rax, 4);
+        a.and32_ri(Reg::Rax, KIND_BAD_FLAGS_MASK16);
+        a.test32_rr(Reg::Rax, Reg::Rax); // Plain == 0 && bad_flags == 0
+        a.jcc(Cc::Ne, slow);
+
+        // Check arg1 is clean Plain & extract arg1.shape.
+        a.mov32_rr(Reg::R9, Reg::R9); // arg1_oid
+        a.shl_ri(Reg::R9, 6);
+        a.add_rr(Reg::R9, Reg::R10); // &objects[arg1_oid]
+        a.movzx_rm16(Reg::Rax, Reg::R9, 4);
+        a.and32_ri(Reg::Rax, KIND_BAD_FLAGS_MASK16);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = arg1.shape (zero-ext)
+        a.shl_ri(Reg::R8, 32); // key_hi = arg0_oid << 32
+        a.or_rr(Reg::R8, Reg::R9); // packed_key = (arg0_oid << 32) | arg1.shape
+        a.jmp(do_lookup);
+
+        // ---- Fast 3-arg / 4-arg path (argc == 3 || argc == 4, e.g. convexToJsonInternal!) ----
+        a.bind_label(check_narg);
+        a.cmp32_ri(Reg::Rcx, 3);
+        a.jcc(Cc::B, slow);
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::A, slow);
+        a.test_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::E, slow);
+        a.mov_rm64(Reg::R8, Reg::Rdx, 0); // r8 = arg0
+        emit_prim_bypass(&mut a);
+
+        a.bind_label(check_narg_obj0);
+        // Check arg0 (R8) is TAG_OBJ.
+        a.mov_rr(Reg::R9, Reg::R8);
+        a.shr_ri(Reg::R9, 48);
+        a.cmp32_ri(Reg::R9, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov32_rr(Reg::R9, Reg::R8); // oid
+        a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
+        a.shl_ri(Reg::R9, 6);
+        a.add_rr(Reg::R9, Reg::R10); // &objects[oid]
+
+        a.test_m8_i(Reg::R9, 5, BAD_OBJ_FLAGS);
+        a.jcc(Cc::Ne, slow);
+        a.cmp_m8_i(Reg::R9, 4, ObjKind::Plain as u8);
+        a.jcc(Cc::Ne, check_arr_narg);
+        a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = obj.shape
+
+        a.bind_label(lookup_narg);
+        // key_hi = KEY_ARGC_N_BASE - argc
+        a.mov_r_imm32(Reg::R8, KEY_ARGC_N_BASE);
+        a.sub32_rr(Reg::R8, Reg::Rcx);
+        a.shl_ri(Reg::R8, 32);
+        a.or_rr(Reg::R8, Reg::R9);
+        // Fall through straight into `do_lookup`!
+
+        // Emit cold array handlers + SafeJsonPrim guard verifier.
+        a.enter_cold();
+
+        a.bind_label(check_arr_1arg);
+        a.cmp_m8_i(Reg::R9, 4, ObjKind::Array as u8);
+        a.jcc(Cc::Ne, slow);
+        a.cmp_m8_i(Reg::Rdi, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+        a.jcc(Cc::Ne, slow);
+        a.mov_r_imm32(Reg::R9, KEY_ARRAY_SENTINEL);
+        a.jmp(lookup_1arg);
+
+        a.bind_label(check_arr_narg);
+        a.cmp_m8_i(Reg::R9, 4, ObjKind::Array as u8);
+        a.jcc(Cc::Ne, slow);
+        a.cmp_m8_i(Reg::Rdi, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+        a.jcc(Cc::Ne, slow);
+        a.mov_r_imm32(Reg::R9, KEY_ARRAY_SENTINEL);
+        a.jmp(lookup_narg);
+
+        if prim_mode == PRIM_ID_SAFE_JSON {
+            a.bind_label(safe_prim_ret);
+            // Verify all `prim_guards` using ONLY Rax/R9/R10/R11 (keeping Rdi/Rsi/Rdx/Rcx/R8 intact!).
+            for g in prim_guards {
+                match *g {
+                    PrologueGuard::ProtoEpoch(expected) => {
+                        a.mov_rm64(Reg::Rax, Reg::Rdi, VM_PROTO_EPOCH_OFF);
+                        a.mov_r_imm64(Reg::R9, expected);
+                        a.cmp_rr(Reg::Rax, Reg::R9);
+                        a.jcc(Cc::Ne, slow);
+                    }
+                    PrologueGuard::GlobalEq {
+                        atom_id,
+                        expected_bits,
+                    } => {
+                        a.mov_r_imm32(Reg::R9, atom_id);
+                        a.cmp_rm64(Reg::R9, Reg::Rdi, VM_GLOBAL_SLOTS_LEN_OFF);
+                        a.jcc(Cc::Ae, slow);
+                        a.mov_rm64(Reg::R10, Reg::Rdi, VM_GLOBAL_SLOTS_PTR_OFF);
+                        a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::R9, 8, 0);
+                        a.mov_r_imm64(Reg::R10, expected_bits);
+                        a.cmp_rr(Reg::Rax, Reg::R10);
+                        a.jcc(Cc::Ne, slow);
+                    }
+                    PrologueGuard::UpvalueEq {
+                        uv_idx,
+                        expected_bits,
+                    } => {
+                        a.mov_rm64(Reg::R9, Reg::Rdi, VM_JIT_CLOSURE_UV_PTR_OFF);
+                        a.test_rr(Reg::R9, Reg::R9);
+                        a.jcc(Cc::E, slow);
+                        a.mov_rm32(Reg::Rax, Reg::R9, (uv_idx as i32) * 4);
+                        a.shl_ri(Reg::Rax, 4);
+                        a.mov_rm64(Reg::R10, Reg::Rdi, VM_UPVALUES_PTR_OFF);
+                        a.add_rr(Reg::Rax, Reg::R10);
+                        a.cmp_m8_i(Reg::Rax, 0, 1);
+                        a.jcc(Cc::Ne, slow);
+                        a.mov_rm64(Reg::R9, Reg::Rax, 8);
+                        a.mov_r_imm64(Reg::R10, expected_bits);
+                        a.cmp_rr(Reg::R9, Reg::R10);
+                        a.jcc(Cc::Ne, slow);
+                    }
+                    PrologueGuard::ObjSlotEq {
+                        obj_oid,
+                        shape_id,
+                        slot,
+                        expected_bits,
+                    } => {
+                        a.mov_r_imm32(Reg::R9, obj_oid);
+                        a.cmp_rm64(Reg::R9, Reg::Rdi, VM_OBJECTS_LEN_OFF);
+                        a.jcc(Cc::Ae, slow);
+                        a.shl_ri(Reg::R9, 6);
+                        a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
+                        a.add_rr(Reg::R9, Reg::R10);
+                        a.cmp_m32_i(Reg::R9, 0, shape_id as i32);
+                        a.jcc(Cc::Ne, slow);
+                        a.test_m8_i(Reg::R9, 5, FLAG_GC_FREE);
+                        a.jcc(Cc::Ne, slow);
+                        if (slot as usize) < INLINE_SLOTS {
+                            a.mov_rm64(Reg::Rax, Reg::R9, (16 + (slot as usize) * 8) as i32);
+                        } else {
+                            let ov_idx = (slot as usize) - INLINE_SLOTS;
+                            a.mov_rm32(Reg::R10, Reg::R9, 12);
+                            a.cmp32_ri(Reg::R10, -1);
+                            a.jcc(Cc::E, slow);
+                            a.shl_ri(Reg::R10, 4);
+                            a.mov_rm64(Reg::R11, Reg::Rdi, VM_OVERFLOW_HEADERS_PTR_OFF);
+                            a.add_rr(Reg::R10, Reg::R11);
+                            a.mov_r_imm32(Reg::R11, ov_idx as u32);
+                            a.cmp_rm64(Reg::R11, Reg::R10, 8);
+                            a.jcc(Cc::Ae, slow);
+                            a.mov_rm64(Reg::R10, Reg::R10, 0);
+                            a.mov_rm64(Reg::Rax, Reg::R10, (ov_idx * 8) as i32);
+                        }
+                        a.mov_r_imm64(Reg::R10, expected_bits);
+                        a.cmp_rr(Reg::Rax, Reg::R10);
+                        a.jcc(Cc::Ne, slow);
+                    }
+                    _ => {
+                        a.jmp(slow);
+                    }
+                }
+            }
+            a.mov_rr(Reg::Rax, Reg::R8);
+            a.ret();
+        }
+
+        a.leave_cold();
     }
-
-    // Check arg0 is TAG_OBJ.
-    a.mov_rr(Reg::R9, Reg::R8);
-    a.shr_ri(Reg::R9, 48);
-    a.cmp32_ri(Reg::R9, TAG_OBJ_HI);
-    a.jcc(Cc::Ne, slow);
-
-    // obj_ptr = vm.objects_ptr + oid * 64.
-    a.mov32_rr(Reg::R9, Reg::R8); // oid (zero-ext u64)
-    a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
-    a.shl_ri(Reg::R9, 6);
-    a.add_rr(Reg::R9, Reg::R10); // &objects[oid]
-
-    // Check clean flags & kind (Plain falls through straight-line!).
-    a.test_m8_i(Reg::R9, 5, BAD_OBJ_FLAGS);
-    a.jcc(Cc::Ne, slow);
-    a.cmp_m8_i(Reg::R9, 4, ObjKind::Plain as u8);
-    a.jcc(Cc::Ne, check_arr_1arg);
-    a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = obj.shape (zero-ext u64)
-
-    a.bind_label(lookup_1arg);
-    a.mov_r_imm64(Reg::R8, 0xFFFF_FFFF_0000_0000u64); // key_hi = u32::MAX
-    a.or_rr(Reg::R8, Reg::R9); // r8 = packed_key = (key_hi << 32) | key_lo
 
     // ---- Shared polymorphic table lookup (r8 = packed_key) ----
     a.bind_label(do_lookup);
@@ -1336,62 +1775,8 @@ pub fn emit_dispatch_trampoline(
     a.add_ri(Reg::Rsp, 40);
     a.ret();
 
-    // ---- 2-arg path (argc == 2): key_hi = arg0_oid, key_lo = arg1.shape ----
-    a.bind_label(check_2arg);
-    a.cmp32_ri(Reg::Rcx, 2);
-    a.jcc(Cc::Ne, slow);
-    a.test_rr(Reg::Rdx, Reg::Rdx);
-    a.jcc(Cc::E, slow);
-
-    a.mov_rm64(Reg::R8, Reg::Rdx, 0); // arg0
-    a.mov_rm64(Reg::R9, Reg::Rdx, 8); // arg1
-
-    a.mov_rr(Reg::Rax, Reg::R8);
-    a.shr_ri(Reg::Rax, 48);
-    a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
-    a.jcc(Cc::Ne, slow);
-
-    a.mov_rr(Reg::Rax, Reg::R9);
-    a.shr_ri(Reg::Rax, 48);
-    a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
-    a.jcc(Cc::Ne, slow);
-
-    a.mov_rm64(Reg::R10, Reg::Rdi, VM_OBJECTS_PTR_OFF);
-
-    // Check arg0 is clean Plain; keep arg0_oid in R8.
-    a.mov32_rr(Reg::R8, Reg::R8); // arg0_oid (zero-ext)
-    a.mov_rr(Reg::Rax, Reg::R8);
-    a.shl_ri(Reg::Rax, 6);
-    a.add_rr(Reg::Rax, Reg::R10); // &objects[arg0_oid]
-    a.movzx_rm16(Reg::Rax, Reg::Rax, 4);
-    a.and32_ri(Reg::Rax, KIND_BAD_FLAGS_MASK16);
-    a.test32_rr(Reg::Rax, Reg::Rax); // Plain == 0 && bad_flags == 0
-    a.jcc(Cc::Ne, slow);
-
-    // Check arg1 is clean Plain & extract arg1.shape.
-    a.mov32_rr(Reg::R9, Reg::R9); // arg1_oid
-    a.shl_ri(Reg::R9, 6);
-    a.add_rr(Reg::R9, Reg::R10); // &objects[arg1_oid]
-    a.movzx_rm16(Reg::Rax, Reg::R9, 4);
-    a.and32_ri(Reg::Rax, KIND_BAD_FLAGS_MASK16);
-    a.test32_rr(Reg::Rax, Reg::Rax);
-    a.jcc(Cc::Ne, slow);
-
-    a.mov_rm32(Reg::R9, Reg::R9, 0); // key_lo = arg1.shape (zero-ext)
-    a.shl_ri(Reg::R8, 32); // key_hi = arg0_oid << 32
-    a.or_rr(Reg::R8, Reg::R9); // packed_key = (arg0_oid << 32) | arg1.shape
-    a.jmp(do_lookup);
-
-    // ---- Cold paths: 1-arg dense Array, polymorphic scan entries[1..len], deopt fallback, slow ----
+    // ---- Shared cold paths: polymorphic scan entries[1..len], deopt fallback, slow ----
     a.enter_cold();
-
-    a.bind_label(check_arr_1arg);
-    a.cmp_m8_i(Reg::R9, 4, ObjKind::Array as u8);
-    a.jcc(Cc::Ne, slow);
-    a.cmp_m8_i(Reg::Rdi, VM_HAS_SPARSE_ARRAYS_OFF, 0);
-    a.jcc(Cc::Ne, slow);
-    a.mov_r_imm32(Reg::R9, KEY_ARRAY_SENTINEL);
-    a.jmp(lookup_1arg);
 
     a.bind_label(scan_more);
     a.sub32_ri(Reg::Rax, 1);
@@ -1433,11 +1818,11 @@ pub fn emit_dispatch_trampoline(
     let jit_ptr = exec_mem.emit_code(&code)?;
     let jit_fn: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(jit_ptr) };
 
-    // Emit dedicated register-passed 1-arg `JitFn1` wrapper when `param_count == 1`.
-    let jit_fn1 = if param_count == 1 {
+    // Emit dedicated register-passed 1-arg `JitFn1` wrapper when `param_count == 1 && !uses_this`.
+    let jit_fn1 = if param_count == 1 && !uses_this {
         let mut a1 = Assembler::with_capacity(96);
         // Entry: rdi = vm, rsi = arg0; Rsp % 16 == 8.
-        if is_prim_identity {
+        if prim_mode == PRIM_ID_JSON {
             let call_main = a1.create_label();
             a1.mov_r_imm64(Reg::Rcx, TAG_OBJ);
             a1.cmp_rr(Reg::Rsi, Reg::Rcx);
@@ -1836,7 +2221,8 @@ mod tests {
         let mapped = tr_arr.push(
             IrOp::MapDenseArraySelf {
                 arr: aa,
-                prim_identity: true,
+                prim_mode: PRIM_ID_JSON,
+                extra_args: Vec::new(),
             },
             ValueType::Array,
         );

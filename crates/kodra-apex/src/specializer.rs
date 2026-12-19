@@ -8,7 +8,10 @@
 //! emitting a flat linear SSA [`ApexTrace`] with sound cold side-exit guards.
 
 use crate::helpers::under_heap_pressure;
-use crate::ir::{ApexTrace, EntryKey, IrId, IrOp, NumCmpOp, PrologueGuard, ValueType};
+use crate::ir::{
+    ApexTrace, EntryKey, IrId, IrOp, NumCmpOp, PrologueGuard, ValueType, PRIM_ID_JSON,
+    PRIM_ID_NONE, PRIM_ID_SAFE_JSON,
+};
 use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Constant, Instr, Op};
 use kodra_vm::heap::{
@@ -18,18 +21,26 @@ use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{Value, Vm};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-const MAX_CANDIDATE_OPS: usize = 512;
-const MAX_PROBE_STEPS: usize = 128;
-const MAX_TOTAL_STEPS: usize = 4096;
+const MAX_CANDIDATE_OPS: usize = 768;
+const MAX_PROBE_STEPS: usize = 160;
+const MAX_TOTAL_STEPS: usize = 16384;
 const MAX_FRAME_DEPTH: usize = 8;
 const MAX_TRACE_OPS: usize = 512;
 const MAX_VIRTUAL_PROPS: usize = 64;
 const MAX_VIRTUAL_ARRAY_LEN: usize = 64;
-const MAX_CALLBACK_STEPS: usize = 24;
+const MAX_CALLBACK_STEPS: usize = 48;
 
 // ============================================================================
 // 1. Static Candidate Pre-Filter
 // ============================================================================
+
+/// Returns `true` iff `chunk_idx` reads `this` (`Op::LoadThis`).
+pub fn chunk_uses_this(vm: &Vm, chunk_idx: u32) -> bool {
+    vm.program
+        .chunks
+        .get(chunk_idx as usize)
+        .is_some_and(|ch| ch.code.iter().any(|ins| ins.op == Op::LoadThis))
+}
 
 /// Quick static pre-filter deciding whether `chunk_idx` can benefit from Apex
 /// Shape-Driven Partial Evaluation / Virtual Objects.
@@ -45,7 +56,7 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
         || ch.uses_arguments
         || ch.code.is_empty()
         || ch.param_count == 0
-        || ch.param_count > 2
+        || ch.param_count > 4
         || ch.code.len() > MAX_CANDIDATE_OPS
     {
         return false;
@@ -55,15 +66,16 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
 
     for &ins in &ch.code {
         match ins.op {
-            // Never hijack methods that depend on `this`/super or mutate globals/upvalues.
-            Op::LoadThis
-            | Op::LoadSuperCtor
-            | Op::LoadSuperProto
+            // Never hijack super-constructors or chunks mutating globals/upvalues/deleting props.
+            // Note: `Op::LoadThis` IS allowed when paired with `has_shape_iter` (so pinned-`this`
+            // pure class methods like Zod schemas qualify while `QueryImpl.withIndex` stays excluded!).
+            Op::LoadSuperProto
             | Op::SetGlobal
             | Op::DefineGlobal
             | Op::SetUpvalue
             | Op::DeleteProp
             | Op::DeleteElem => return false,
+            Op::LoadSuperCtor if !matches!(ins.flags, 2 | 5 | 9 | 13 | 20) => return false,
             Op::ForInKeys => {
                 has_shape_iter = true;
             }
@@ -82,12 +94,16 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
 }
 
 // ============================================================================
-// 2. Sound Static Primitive-Identity Prover (`probe_prim_identity`)
+// 2. Sound Static Primitive-Identity Prover (`probe_prim_identity_mode`)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ProbeVal<'a> {
     Arg0(ValueType),
+    /// Any finite, non-`-0.0` number (`!NaN && isFinite && !Object.is(n, -0)`).
+    Arg0SafeNumber,
+    /// Unconstrained formal parameter `1..param_count` — reading it rejects primitive identity!
+    UnknownArg,
     Const(Value),
     Str(&'a str),
 }
@@ -96,6 +112,31 @@ enum ProbeVal<'a> {
 /// with zero side effects, zero globals/calls, and zero throws for ALL 4 `JsonPrim` types:
 /// `Null`, `Bool`, `Number` (including `NaN`/`Infinity`), and `Str`.
 pub fn probe_prim_identity(vm: &Vm, chunk_idx: u32) -> bool {
+    probe_prim_identity_json(vm, chunk_idx)
+}
+
+/// Prove primitive-identity mode for `chunk_idx`:
+/// - `PRIM_ID_JSON` (`1`): returns `arg0` for all `JsonPrim` (`null | bool | int | f64 | string`), zero guards.
+/// - `PRIM_ID_SAFE_JSON` (`2`): returns `arg0` for `SafeJsonPrim` (`null | bool | int | finite non-`-0.0` f64 | string`).
+/// - `PRIM_ID_NONE` (`0`): otherwise.
+pub fn probe_prim_identity_mode(vm: &Vm, chunk_idx: u32) -> u8 {
+    probe_prim_identity_with_guards(vm, chunk_idx).0
+}
+
+/// Same as [`probe_prim_identity_mode`], also returning any [`PrologueGuard`]s required for
+/// `PRIM_ID_SAFE_JSON` soundness (e.g. `GlobalEq`/`UpvalueEq`/`ObjSlotEq` on `isSpecial`,
+/// `Number.isNaN`, `Number.isFinite`, `Object.is`).
+pub fn probe_prim_identity_with_guards(vm: &Vm, chunk_idx: u32) -> (u8, Vec<PrologueGuard>) {
+    if probe_prim_identity_json(vm, chunk_idx) {
+        return (PRIM_ID_JSON, Vec::new());
+    }
+    if let Some(guards) = probe_prim_identity_safe_json(vm, chunk_idx) {
+        return (PRIM_ID_SAFE_JSON, guards);
+    }
+    (PRIM_ID_NONE, Vec::new())
+}
+
+fn probe_prim_identity_json(vm: &Vm, chunk_idx: u32) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx as usize) else {
         return false;
     };
@@ -107,7 +148,7 @@ pub fn probe_prim_identity(vm: &Vm, chunk_idx: u32) -> bool {
         || ch.uses_arguments
         || ch.code.is_empty()
         || ch.param_count == 0
-        || ch.param_count > 2
+        || ch.param_count > 4
         || ch.code.len() > MAX_CANDIDATE_OPS
     {
         return false;
@@ -127,10 +168,415 @@ pub fn probe_prim_identity(vm: &Vm, chunk_idx: u32) -> bool {
     true
 }
 
+fn probe_prim_identity_safe_json(vm: &Vm, chunk_idx: u32) -> Option<Vec<PrologueGuard>> {
+    let ch = vm.program.chunks.get(chunk_idx as usize)?;
+    if ch.is_async
+        || ch.is_generator
+        || ch.is_class_ctor
+        || ch.is_derived_ctor
+        || ch.has_rest_param
+        || ch.uses_arguments
+        || ch.code.is_empty()
+        || ch.param_count == 0
+        || ch.param_count > 4
+        || ch.code.len() > MAX_CANDIDATE_OPS
+    {
+        return None;
+    }
+
+    let mut guards = Vec::new();
+    let test_vals = [
+        ProbeVal::Arg0(ValueType::Null),
+        ProbeVal::Arg0(ValueType::Bool),
+        ProbeVal::Arg0SafeNumber,
+        ProbeVal::Arg0(ValueType::Str),
+    ];
+    for arg0 in test_vals {
+        let mut steps = 0usize;
+        let ret = probe_eval_safe_frame(
+            vm,
+            chunk_idx,
+            None,
+            &[arg0],
+            0,
+            &mut steps,
+            &mut guards,
+        )?;
+        let ok = match (arg0, ret) {
+            (ProbeVal::Arg0(a), ProbeVal::Arg0(b)) => a == b,
+            (ProbeVal::Arg0(ValueType::Null), ProbeVal::Const(v)) => v.is_null(),
+            (ProbeVal::Arg0SafeNumber, ProbeVal::Arg0SafeNumber) => true,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(guards)
+}
+
+fn probe_add_guard(guards: &mut Vec<PrologueGuard>, g: PrologueGuard) {
+    if !guards.contains(&g) {
+        guards.push(g);
+    }
+}
+
+fn probe_eval_safe_frame<'a>(
+    vm: &'a Vm,
+    chunk_idx: u32,
+    callee_coid: Option<u32>,
+    args: &[ProbeVal<'a>],
+    depth: usize,
+    steps: &mut usize,
+    guards: &mut Vec<PrologueGuard>,
+) -> Option<ProbeVal<'a>> {
+    if depth > 2 {
+        return None;
+    }
+    let ch = vm.program.chunks.get(chunk_idx as usize)?;
+    if ch.is_async
+        || ch.is_generator
+        || ch.is_class_ctor
+        || ch.is_derived_ctor
+        || ch.has_rest_param
+        || ch.uses_arguments
+        || ch.code.is_empty()
+        || ch.code.len() > MAX_CANDIDATE_OPS
+    {
+        return None;
+    }
+    let reg_count = (ch.max_regs as usize)
+        .max(ch.param_count as usize)
+        .max(args.len())
+        .max(1);
+    let mut regs = vec![ProbeVal::Const(Value::UNDEFINED); reg_count];
+    for i in 0..(ch.param_count as usize) {
+        regs[i] = args.get(i).copied().unwrap_or(ProbeVal::UnknownArg);
+    }
+
+    let code = &ch.code;
+    let mut pc = 0usize;
+    while pc < code.len() {
+        *steps += 1;
+        if *steps > MAX_PROBE_STEPS {
+            return None;
+        }
+        let ins = code[pc];
+        pc += 1;
+
+        match ins.op {
+            Op::Move => {
+                let &v = regs.get(ins.a as usize)?;
+                *regs.get_mut(ins.dst as usize)? = v;
+            }
+            Op::LoadUndefined => regs[ins.dst as usize] = ProbeVal::Const(Value::UNDEFINED),
+            Op::LoadNull => regs[ins.dst as usize] = ProbeVal::Const(Value::NULL),
+            Op::LoadBool => {
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(ins.flags != 0))
+            }
+            Op::LoadInt => regs[ins.dst as usize] = ProbeVal::Const(Value::from_int(ins.get_i32())),
+            Op::LoadConst => {
+                let ci = ins.get_u32() as usize;
+                let c = ch.consts.get(ci)?;
+                regs[ins.dst as usize] = match c {
+                    Constant::Float(f) => ProbeVal::Const(Value::from_f64(*f)),
+                    Constant::Str(s) => ProbeVal::Str(s.as_ref()),
+                    Constant::Func(cid) => ProbeVal::Const(Value::from_int(*cid as i32)),
+                    _ => return None,
+                };
+            }
+            Op::LoadSuperCtor => match ins.flags {
+                5 => regs[ins.dst as usize] = ProbeVal::Const(Value::EMPTY),
+                9 => {
+                    let v = regs[ins.a as usize];
+                    if matches!(v, ProbeVal::Const(c) if c == Value::EMPTY) {
+                        return None;
+                    }
+                    regs[ins.dst as usize] = v;
+                }
+                13 => {
+                    let v = regs[ins.a as usize];
+                    let not_empty = !matches!(v, ProbeVal::Const(c) if c == Value::EMPTY);
+                    regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(not_empty));
+                }
+                20 => {
+                    let v = regs[ins.a as usize];
+                    regs[ins.dst as usize] = if matches!(v, ProbeVal::Const(c) if c == Value::EMPTY)
+                    {
+                        ProbeVal::Const(Value::UNDEFINED)
+                    } else {
+                        v
+                    };
+                }
+                _ => return None,
+            },
+            Op::CloseUpvalues => {}
+            Op::GetGlobal => {
+                let atom = Atom(ins.get_u32());
+                let v = vm.get_global(atom)?;
+                if vm.global_obj != INVALID_OBJ
+                    && vm.heap.accessors.contains_key(&(vm.global_obj, atom))
+                {
+                    return None;
+                }
+                probe_add_guard(
+                    guards,
+                    PrologueGuard::GlobalEq {
+                        atom_id: atom.0,
+                        expected_bits: v.bits(),
+                    },
+                );
+                regs[ins.dst as usize] = ProbeVal::Const(v);
+            }
+            Op::GetUpvalue => {
+                let uv_idx = ins.a as usize;
+                let v = if depth == 0 {
+                    if vm.jit_closure_uv_ptr.is_null() || vm.jit_closure_obj == INVALID_OBJ {
+                        return None;
+                    }
+                    let obj = *vm.heap.objects.get(vm.jit_closure_obj as usize)?;
+                    if obj.kind != ObjKind::Closure {
+                        return None;
+                    }
+                    let clos = vm.heap.closures.get(obj.extra as usize)?;
+                    if clos.chunk_idx != chunk_idx || uv_idx >= clos.upvalues.len() {
+                        return None;
+                    }
+                    let uv_id = unsafe { *vm.jit_closure_uv_ptr.add(uv_idx) };
+                    match vm.heap.upvalues.get(uv_id as usize) {
+                        Some(&UpvalueState::Closed(v)) => {
+                            probe_add_guard(
+                                guards,
+                                PrologueGuard::UpvalueEq {
+                                    uv_idx: uv_idx as u32,
+                                    expected_bits: v.bits(),
+                                },
+                            );
+                            v
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    let coid = callee_coid?;
+                    let obj = *vm.heap.objects.get(coid as usize)?;
+                    if obj.kind != ObjKind::Closure {
+                        return None;
+                    }
+                    let clos = vm.heap.closures.get(obj.extra as usize)?;
+                    let &uv_id = clos.upvalues.get(uv_idx)?;
+                    match vm.heap.upvalues.get(uv_id as usize) {
+                        Some(&UpvalueState::Closed(v)) => v,
+                        _ => return None,
+                    }
+                };
+                regs[ins.dst as usize] = ProbeVal::Const(v);
+            }
+            Op::GetProp => {
+                let ProbeVal::Const(ov) = regs[ins.a as usize] else {
+                    return None;
+                };
+                let oid = ov.as_obj_id()?;
+                let atom = ch.prop_ics.get(ins.b as usize)?.atom;
+                let obj = *vm.heap.objects.get(oid as usize)?;
+                if matches!(obj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+                    || vm.heap.accessors.contains_key(&(oid, atom))
+                {
+                    return None;
+                }
+                let shape = vm.heap.shapes.get(obj.shape);
+                let slot = shape.lookup(atom)?;
+                let pv = vm.heap.get_slot(oid, slot);
+                if (obj.flags & FLAG_IS_PROTO) != 0 {
+                    probe_add_guard(guards, PrologueGuard::ProtoEpoch(vm.proto_epoch));
+                } else {
+                    probe_add_guard(
+                        guards,
+                        PrologueGuard::ObjSlotEq {
+                            obj_oid: oid,
+                            shape_id: obj.shape,
+                            slot,
+                            expected_bits: pv.bits(),
+                        },
+                    );
+                }
+                regs[ins.dst as usize] = ProbeVal::Const(pv);
+            }
+            Op::Neg => {
+                let ProbeVal::Const(c) = regs[ins.a as usize] else {
+                    return None;
+                };
+                let neg = if c.is_int() {
+                    let i = c.as_int_unchecked();
+                    if i == 0 {
+                        Value::from_f64(-0.0)
+                    } else if let Some(n) = i.checked_neg() {
+                        Value::from_int(n)
+                    } else {
+                        Value::from_f64(-(i as f64))
+                    }
+                } else if let Some(f) = c.as_f64() {
+                    Value::from_f64(-f)
+                } else {
+                    return None;
+                };
+                regs[ins.dst as usize] = ProbeVal::Const(neg);
+            }
+            Op::Typeof => {
+                let s = probe_typeof(vm, regs[ins.a as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Str(s);
+            }
+            Op::Not => {
+                let truthy = probe_truthy(vm, regs[ins.a as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(!truthy));
+            }
+            Op::StrictEq => {
+                let eq = probe_strict_eq(vm, regs[ins.a as usize], regs[ins.b as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(eq));
+            }
+            Op::StrictNeq => {
+                let eq = probe_strict_eq(vm, regs[ins.a as usize], regs[ins.b as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(!eq));
+            }
+            Op::Eq => {
+                let eq = probe_abstract_eq(vm, regs[ins.a as usize], regs[ins.b as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(eq));
+            }
+            Op::Neq => {
+                let eq = probe_abstract_eq(vm, regs[ins.a as usize], regs[ins.b as usize])?;
+                regs[ins.dst as usize] = ProbeVal::Const(Value::from_bool(!eq));
+            }
+            Op::Jump => pc = ins.get_u32() as usize,
+            Op::JumpIfFalse => {
+                if !probe_truthy(vm, regs[ins.dst as usize])? {
+                    pc = ins.get_u32() as usize;
+                }
+            }
+            Op::JumpIfTrue => {
+                if probe_truthy(vm, regs[ins.dst as usize])? {
+                    pc = ins.get_u32() as usize;
+                }
+            }
+            Op::JumpIfNullish => {
+                if probe_is_nullish(regs[ins.dst as usize])? {
+                    pc = ins.get_u32() as usize;
+                }
+            }
+            Op::JumpIfNotNullish => {
+                if !probe_is_nullish(regs[ins.dst as usize])? {
+                    pc = ins.get_u32() as usize;
+                }
+            }
+            Op::StrictEqJumpFalse => {
+                if !probe_strict_eq(vm, regs[ins.dst as usize], regs[ins.a as usize])? {
+                    pc = ins.b as usize;
+                }
+            }
+            Op::StrictNeqJumpFalse => {
+                if probe_strict_eq(vm, regs[ins.dst as usize], regs[ins.a as usize])? {
+                    pc = ins.b as usize;
+                }
+            }
+            Op::Call | Op::CallThis => {
+                let ProbeVal::Const(fn_val) = regs[ins.a as usize] else {
+                    return None;
+                };
+                let fn_oid = fn_val.as_obj_id()?;
+                let obj = *vm.heap.objects.get(fn_oid as usize)?;
+                let argc = ins.flags as usize;
+                let arg_base = if ins.op == Op::CallThis {
+                    ins.b as usize + 1
+                } else {
+                    ins.b as usize
+                };
+                let call_args: Vec<ProbeVal<'a>> =
+                    regs.get(arg_base..arg_base + argc)?.to_vec();
+                let res = match obj.kind {
+                    ObjKind::NativeFn => {
+                        if is_orig_number_is_nan(vm, fn_val) {
+                            match call_args.first().copied() {
+                                Some(ProbeVal::Arg0SafeNumber) => ProbeVal::Const(Value::FALSE),
+                                Some(ProbeVal::Const(v)) => ProbeVal::Const(Value::from_bool(
+                                    v.as_number().is_some_and(f64::is_nan),
+                                )),
+                                Some(ProbeVal::Arg0(
+                                    ValueType::Null | ValueType::Bool | ValueType::Str,
+                                )) => ProbeVal::Const(Value::FALSE),
+                                _ => return None,
+                            }
+                        } else if is_orig_number_is_finite(vm, fn_val) {
+                            match call_args.first().copied() {
+                                Some(ProbeVal::Arg0SafeNumber) => ProbeVal::Const(Value::TRUE),
+                                Some(ProbeVal::Const(v)) => ProbeVal::Const(Value::from_bool(
+                                    v.as_number().is_some_and(f64::is_finite),
+                                )),
+                                Some(ProbeVal::Arg0(
+                                    ValueType::Null | ValueType::Bool | ValueType::Str,
+                                )) => ProbeVal::Const(Value::FALSE),
+                                _ => return None,
+                            }
+                        } else if is_orig_object_is(vm, fn_val) {
+                            let a = call_args
+                                .first()
+                                .copied()
+                                .unwrap_or(ProbeVal::Const(Value::UNDEFINED));
+                            let b = call_args
+                                .get(1)
+                                .copied()
+                                .unwrap_or(ProbeVal::Const(Value::UNDEFINED));
+                            match (a, b) {
+                                (ProbeVal::Arg0SafeNumber, ProbeVal::Const(c))
+                                | (ProbeVal::Const(c), ProbeVal::Arg0SafeNumber)
+                                    if c.bits() == (-0.0f64).to_bits()
+                                        || c.as_number().is_some_and(|f| !f.is_finite())
+                                        || !c.is_number() =>
+                                {
+                                    ProbeVal::Const(Value::FALSE)
+                                }
+                                (ProbeVal::Const(va), ProbeVal::Const(vb)) => {
+                                    ProbeVal::Const(Value::from_bool(same_value(vm, va, vb)))
+                                }
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    ObjKind::Closure => {
+                        let callee_chunk = vm.heap.closures.get(obj.extra as usize)?.chunk_idx;
+                        if callee_chunk == chunk_idx {
+                            return None;
+                        }
+                        probe_eval_safe_frame(
+                            vm,
+                            callee_chunk,
+                            Some(fn_oid),
+                            &call_args,
+                            depth + 1,
+                            steps,
+                            guards,
+                        )?
+                    }
+                    _ => return None,
+                };
+                regs[ins.dst as usize] = res;
+            }
+            Op::Return => {
+                return Some(regs[ins.a as usize]);
+            }
+            Op::ReturnUndefined => return Some(ProbeVal::Const(Value::UNDEFINED)),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn probe_single_prim_type(vm: &Vm, ch: &kodra_bytecode::Chunk, ty: ValueType) -> bool {
     let reg_count = (ch.max_regs as usize).max(ch.param_count as usize).max(1);
     let mut regs = vec![ProbeVal::Const(Value::UNDEFINED); reg_count];
     regs[0] = ProbeVal::Arg0(ty);
+    for i in 1..(ch.param_count as usize) {
+        regs[i] = ProbeVal::UnknownArg;
+    }
 
     let code = &ch.code;
     let mut pc = 0usize;
@@ -319,6 +765,8 @@ fn probe_typeof(vm: &Vm, v: ProbeVal<'_>) -> Option<&'static str> {
             ValueType::Str => Some("string"),
             _ => None,
         },
+        ProbeVal::Arg0SafeNumber => Some("number"),
+        ProbeVal::UnknownArg => None,
         ProbeVal::Str(_) => Some("string"),
         ProbeVal::Const(c) => typeof_str_of_const_val(vm, c),
     }
@@ -327,7 +775,7 @@ fn probe_typeof(vm: &Vm, v: ProbeVal<'_>) -> Option<&'static str> {
 fn probe_truthy(vm: &Vm, v: ProbeVal<'_>) -> Option<bool> {
     match v {
         ProbeVal::Arg0(ValueType::Null) => Some(false),
-        ProbeVal::Arg0(_) => None, // Bool/Number/Str truthiness depends on concrete value
+        ProbeVal::Arg0(_) | ProbeVal::Arg0SafeNumber | ProbeVal::UnknownArg => None,
         ProbeVal::Const(c) => Some(vm.is_truthy(c)),
         ProbeVal::Str(s) => Some(!s.is_empty()),
     }
@@ -336,7 +784,8 @@ fn probe_truthy(vm: &Vm, v: ProbeVal<'_>) -> Option<bool> {
 fn probe_is_nullish(v: ProbeVal<'_>) -> Option<bool> {
     match v {
         ProbeVal::Arg0(ValueType::Null) => Some(true),
-        ProbeVal::Arg0(ValueType::Bool | ValueType::Number | ValueType::Str) => Some(false),
+        ProbeVal::Arg0(ValueType::Bool | ValueType::Number | ValueType::Str)
+        | ProbeVal::Arg0SafeNumber => Some(false),
         ProbeVal::Const(c) => Some(c.is_nullish()),
         ProbeVal::Str(_) => Some(false),
         _ => None,
@@ -354,6 +803,21 @@ fn probe_strict_eq(vm: &Vm, a: ProbeVal<'_>, b: ProbeVal<'_>) -> Option<bool> {
                 Some(false)
             }
         }
+        (ProbeVal::Arg0SafeNumber, ProbeVal::Const(c))
+        | (ProbeVal::Const(c), ProbeVal::Arg0SafeNumber) => {
+            if c.is_number() {
+                if c.as_number().is_some_and(|f| !f.is_finite()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                Some(false)
+            }
+        }
+        (ProbeVal::Arg0SafeNumber, ProbeVal::Str(_))
+        | (ProbeVal::Str(_), ProbeVal::Arg0SafeNumber) => Some(false),
+        (ProbeVal::Arg0SafeNumber, ProbeVal::Arg0SafeNumber) => Some(true),
         (ProbeVal::Arg0(ty), ProbeVal::Const(c)) | (ProbeVal::Const(c), ProbeVal::Arg0(ty)) => {
             match ty {
                 ValueType::Null => Some(c.is_null()),
@@ -401,6 +865,12 @@ fn probe_strict_eq(vm: &Vm, a: ProbeVal<'_>, b: ProbeVal<'_>) -> Option<bool> {
 
 fn probe_abstract_eq(vm: &Vm, a: ProbeVal<'_>, b: ProbeVal<'_>) -> Option<bool> {
     match (a, b) {
+        (ProbeVal::Arg0SafeNumber, ProbeVal::Const(c))
+        | (ProbeVal::Const(c), ProbeVal::Arg0SafeNumber)
+            if c.is_nullish() =>
+        {
+            Some(false)
+        }
         (ProbeVal::Arg0(ty), ProbeVal::Const(c)) | (ProbeVal::Const(c), ProbeVal::Arg0(ty))
             if c.is_nullish() =>
         {
@@ -479,6 +949,10 @@ enum GuardPred {
         val: IrId,
         negate: bool,
     },
+    SafeNumber {
+        val: IrId,
+        negate: bool,
+    },
     IsDenseArray {
         val: IrId,
         sample: Value,
@@ -525,6 +999,10 @@ impl GuardPred {
                 val,
                 negate: !negate,
             },
+            Self::SafeNumber { val, negate } => Self::SafeNumber {
+                val,
+                negate: !negate,
+            },
             Self::IsDenseArray {
                 val,
                 sample,
@@ -560,6 +1038,9 @@ enum AVal {
         pred: GuardPred,
         sample_truth: bool,
     },
+    /// Unmaterialized pure string concatenation involving a string-guarded arg (e.g. `context + "." + k`).
+    /// Eliminated to ZERO allocations when only passed as an unused error-context arg to recursive self-calls!
+    VirtualConcat,
     VirtualObj(u32),
     VirtualEntries(u32),
     VirtualKeys(u32),
@@ -631,19 +1112,41 @@ fn specialize_chunk_inner(
         return Err("chunk_ineligible");
     }
 
-    let is_prim_identity = probe_prim_identity(vm, chunk_idx);
+    let (prim_identity_mode, prim_guards) = probe_prim_identity_with_guards(vm, chunk_idx);
     let expected_argc: u8 = match key {
         EntryKey::Arg0PlainShape(_) | EntryKey::Arg0Array => 1,
         EntryKey::Arg0ExactObjArg1PlainShape { .. }
         | EntryKey::Arg0PlainShapeArg1PlainShape { .. } => 2,
+        EntryKey::Arg0PlainShapeN { argc, .. }
+        | EntryKey::Arg0ArrayN { argc }
+        | EntryKey::ThisExactObjArg0PlainShape { argc, .. } => argc,
     };
 
     let mut trace = ApexTrace::new(chunk_idx, key, expected_argc);
-    trace.is_prim_identity = is_prim_identity;
+    trace.prim_identity_mode = prim_identity_mode;
+    trace.is_prim_identity = prim_identity_mode == PRIM_ID_JSON;
     trace.add_guard(PrologueGuard::ProtoEpoch(vm.proto_epoch));
+    for g in prim_guards {
+        match g {
+            PrologueGuard::GlobalEq { expected_bits, .. }
+            | PrologueGuard::UpvalueEq { expected_bits, .. } => {
+                trace.add_root(Value::from_bits(expected_bits));
+            }
+            PrologueGuard::ObjSlotEq {
+                obj_oid,
+                expected_bits,
+                ..
+            } => {
+                trace.add_root(Value::from_obj_id(obj_oid));
+                trace.add_root(Value::from_bits(expected_bits));
+            }
+            _ => {}
+        }
+        trace.add_guard(g);
+    }
 
-    let mut entry_args = Vec::with_capacity(2);
-    let mut pinned_arg0_oid: Option<u32> = None;
+    let mut entry_args = Vec::with_capacity(expected_argc as usize);
+    let mut entry_frame_this: Option<AVal> = None;
 
     match key {
         EntryKey::Arg0PlainShape(shape_id) => {
@@ -701,7 +1204,6 @@ fn specialize_chunk_inner(
                 shape_id: arg1_shape,
             });
             trace.add_root(obj0_val);
-            pinned_arg0_oid = Some(arg0_oid);
             entry_args.push(AVal::Const(obj0_val));
             let id1 = trace.push(IrOp::LoadArg(1), ValueType::PlainObj(arg1_shape));
             entry_args.push(AVal::Dyn {
@@ -745,13 +1247,112 @@ fn specialize_chunk_inner(
                 sample: sample1,
             });
         }
+        EntryKey::Arg0PlainShapeN { shape: shape_id, argc } => {
+            if argc < 2 || argc > 4 {
+                return Err("bad_n_argc");
+            }
+            verify_valid_plain_shape(vm, shape_id)?;
+            let sample0 = args.first().copied().map(Value::from_bits);
+            if let Some(s0) = sample0 {
+                verify_sample_plain_shape(vm, s0, shape_id)?;
+            }
+            trace.add_guard(PrologueGuard::ArgPlainShape {
+                arg_idx: 0,
+                shape_id,
+            });
+            let id0 = trace.push(IrOp::LoadArg(0), ValueType::PlainObj(shape_id));
+            entry_args.push(AVal::Dyn {
+                id: id0,
+                ty: ValueType::PlainObj(shape_id),
+                sample: sample0,
+            });
+            for k in 1..(argc as usize) {
+                let sample_k = args.get(k).copied().map(Value::from_bits);
+                let id_k = trace.push(IrOp::LoadArg(k as u8), ValueType::Unknown);
+                entry_args.push(AVal::Dyn {
+                    id: id_k,
+                    ty: ValueType::Unknown,
+                    sample: sample_k,
+                });
+            }
+        }
+        EntryKey::Arg0ArrayN { argc } => {
+            if argc < 2 || argc > 4 {
+                return Err("bad_n_argc");
+            }
+            if vm.has_sparse_arrays != 0 || !vm.heap.array_sparse_lengths.is_empty() {
+                return Err("sparse_arrays_present");
+            }
+            let sample0 = args.first().copied().map(Value::from_bits);
+            if let Some(s0) = sample0 {
+                verify_sample_dense_array(vm, s0)?;
+            }
+            trace.add_guard(PrologueGuard::ArgDenseArray { arg_idx: 0 });
+            let id0 = trace.push(IrOp::LoadArg(0), ValueType::Array);
+            entry_args.push(AVal::Dyn {
+                id: id0,
+                ty: ValueType::Array,
+                sample: sample0,
+            });
+            for k in 1..(argc as usize) {
+                let sample_k = args.get(k).copied().map(Value::from_bits);
+                let id_k = trace.push(IrOp::LoadArg(k as u8), ValueType::Unknown);
+                entry_args.push(AVal::Dyn {
+                    id: id_k,
+                    ty: ValueType::Unknown,
+                    sample: sample_k,
+                });
+            }
+        }
+        EntryKey::ThisExactObjArg0PlainShape {
+            this_oid,
+            arg0_shape,
+            argc,
+        } => {
+            if argc == 0 || argc > 4 {
+                return Err("bad_this_argc");
+            }
+            if (this_oid as usize) >= vm.heap.objects.len() {
+                return Err("invalid_this_oid");
+            }
+            let this_val = Value::from_obj_id(this_oid);
+            if this_bits != this_val.bits() {
+                return Err("this_bits_mismatch");
+            }
+            verify_valid_plain_shape(vm, arg0_shape)?;
+            let sample0 = args.first().copied().map(Value::from_bits);
+            if let Some(s0) = sample0 {
+                verify_sample_plain_shape(vm, s0, arg0_shape)?;
+            }
+            trace.add_guard(PrologueGuard::ThisExactBits(this_val.bits()));
+            trace.add_root(this_val);
+            trace.add_guard(PrologueGuard::ArgPlainShape {
+                arg_idx: 0,
+                shape_id: arg0_shape,
+            });
+            entry_frame_this = Some(AVal::Const(this_val));
+            let id0 = trace.push(IrOp::LoadArg(0), ValueType::PlainObj(arg0_shape));
+            entry_args.push(AVal::Dyn {
+                id: id0,
+                ty: ValueType::PlainObj(arg0_shape),
+                sample: sample0,
+            });
+            for k in 1..(argc as usize) {
+                let sample_k = args.get(k).copied().map(Value::from_bits);
+                let id_k = trace.push(IrOp::LoadArg(k as u8), ValueType::Unknown);
+                entry_args.push(AVal::Dyn {
+                    id: id_k,
+                    ty: ValueType::Unknown,
+                    sample: sample_k,
+                });
+            }
+        }
     }
 
     let mut spec = Specializer {
         vm,
         root_chunk_idx: chunk_idx,
         trace,
-        pinned_arg0_oid,
         entry_this_bits: this_bits,
         entry_this_ir: None,
         total_steps: 0,
@@ -801,7 +1402,7 @@ fn specialize_chunk_inner(
         chunk_idx,
         UpvalueSource::EntryRoot,
         entry_coid,
-        None,
+        entry_frame_this,
         &entry_args,
         0,
     )?;
@@ -809,6 +1410,10 @@ fn specialize_chunk_inner(
     let ret_id = spec.materialize(ret_val)?;
     spec.push_op(IrOp::Return(ret_id), ValueType::Unknown)?;
     spec.trace.run_dce();
+    spec.trace.observed_args_mask = spec.trace.compute_observed_args_mask();
+    if (spec.trace.observed_args_mask & spec.trace.erased_str_args_mask) != 0 {
+        return Err("erased_str_arg_observed");
+    }
     Ok(spec.trace)
 }
 
@@ -816,7 +1421,6 @@ struct Specializer<'a> {
     vm: &'a mut Vm,
     root_chunk_idx: u32,
     trace: ApexTrace,
-    pinned_arg0_oid: Option<u32>,
     entry_this_bits: u64,
     entry_this_ir: Option<IrId>,
     total_steps: usize,
@@ -1319,6 +1923,10 @@ impl<'a> Specializer<'a> {
                     regs[ins.dst as usize] =
                         self.eval_in(regs[ins.a as usize], regs[ins.b as usize])?;
                 }
+                Op::Instanceof => {
+                    regs[ins.dst as usize] =
+                        self.eval_instanceof(regs[ins.a as usize], regs[ins.b as usize])?;
+                }
                 Op::Jump => {
                     pc = ins.get_u32() as usize;
                 }
@@ -1563,15 +2171,23 @@ impl<'a> Specializer<'a> {
                 Op::ConcatStr => {
                     let start = ins.a as usize;
                     let count = ins.b as usize;
-                    let mut buf = String::new();
-                    for i in 0..count {
-                        let AVal::Const(v) = regs[start + i] else {
-                            return Err("dyn_concat_str");
-                        };
-                        append_const_to_string(self.vm, v, &mut buf)?;
+                    let all_const = (0..count).all(|i| matches!(regs[start + i], AVal::Const(_)));
+                    if all_const {
+                        let mut buf = String::new();
+                        for i in 0..count {
+                            let AVal::Const(v) = regs[start + i] else {
+                                unreachable!();
+                            };
+                            append_const_to_string(self.vm, v, &mut buf)?;
+                        }
+                        let sid = self.alloc_str_rooted(&buf);
+                        regs[ins.dst as usize] = AVal::Const(Value::from_str_id(sid));
+                    } else {
+                        for i in 0..count {
+                            self.verify_pure_str_part(regs[start + i])?;
+                        }
+                        regs[ins.dst as usize] = AVal::VirtualConcat;
                     }
-                    let sid = self.alloc_str_rooted(&buf);
-                    regs[ins.dst as usize] = AVal::Const(Value::from_str_id(sid));
                 }
                 Op::PushHandler => {
                     _handler_depth += 1;
@@ -1613,6 +2229,7 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
             | AVal::VirtualClosure(_)
+            | AVal::VirtualConcat
             | AVal::TypeofOf { .. }
             | AVal::StrLenOf { .. }
             | AVal::GuardCond { .. } => Ok(()),
@@ -1677,7 +2294,7 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_) => Some("object"),
             AVal::VirtualClosure(_) => Some("function"),
-            AVal::TypeofOf { .. } => Some("string"),
+            AVal::TypeofOf { .. } | AVal::VirtualConcat => Some("string"),
             AVal::StrLenOf { .. } => Some("number"),
             AVal::GuardCond { .. } => Some("boolean"),
             AVal::Dyn { id, ty, sample } => {
@@ -1783,6 +2400,50 @@ impl<'a> Specializer<'a> {
         }
     }
 
+    fn verify_pure_str_part(&mut self, part: AVal) -> Result<(), &'static str> {
+        match part {
+            AVal::VirtualConcat | AVal::TypeofOf { .. } | AVal::StrLenOf { .. } => Ok(()),
+            AVal::Const(v) => {
+                if v.is_str() || v.is_number() || v.is_bool() || v.is_null() || v.is_undefined() {
+                    Ok(())
+                } else {
+                    Err("non_prim_concat_part")
+                }
+            }
+            AVal::Dyn { id, ty, sample } => match self.refined_ty(id, ty) {
+                ValueType::Str
+                | ValueType::Int
+                | ValueType::Number
+                | ValueType::Bool
+                | ValueType::Null
+                | ValueType::Undefined => Ok(()),
+                ValueType::Unknown | ValueType::JsonPrim => {
+                    let s = sample.ok_or("dyn_concat_no_sample")?;
+                    if s.is_str() {
+                        self.emit_guard_type(id, ValueType::Str)?;
+                        Ok(())
+                    } else if s.is_number() {
+                        self.emit_guard_type(id, ValueType::Number)?;
+                        Ok(())
+                    } else if s.is_bool() {
+                        self.emit_guard_type(id, ValueType::Bool)?;
+                        Ok(())
+                    } else if s.is_null() {
+                        self.emit_guard_type(id, ValueType::Null)?;
+                        Ok(())
+                    } else if s.is_undefined() {
+                        self.emit_guard_type(id, ValueType::Undefined)?;
+                        Ok(())
+                    } else {
+                        Err("dyn_concat_non_prim")
+                    }
+                }
+                _ => Err("dyn_concat_non_prim"),
+            },
+            _ => Err("unsupported_concat_part"),
+        }
+    }
+
     fn eval_add(&mut self, lhs: AVal, rhs: AVal) -> Result<AVal, &'static str> {
         if let (AVal::Const(a), AVal::Const(b)) = (lhs, rhs) {
             if a.is_int() && b.is_int() {
@@ -1805,6 +2466,20 @@ impl<'a> Specializer<'a> {
                 return Ok(AVal::Const(Value::from_str_id(sid)));
             }
             return Err("unsupported_const_add");
+        }
+        // Pure string concatenation with at least one known string/VirtualConcat side (e.g.
+        // `context + "." + k` in Convex `convexToJsonInternal`): keep virtual so DCE eliminates
+        // all allocations when only passed as an unused error-context argument!
+        let lhs_is_str = matches!(lhs, AVal::VirtualConcat | AVal::TypeofOf { .. })
+            || matches!(lhs, AVal::Const(v) if v.is_str())
+            || matches!(lhs, AVal::Dyn { id, ty, .. } if self.refined_ty(id, ty) == ValueType::Str);
+        let rhs_is_str = matches!(rhs, AVal::VirtualConcat | AVal::TypeofOf { .. })
+            || matches!(rhs, AVal::Const(v) if v.is_str())
+            || matches!(rhs, AVal::Dyn { id, ty, .. } if self.refined_ty(id, ty) == ValueType::Str);
+        if lhs_is_str || rhs_is_str {
+            self.verify_pure_str_part(lhs)?;
+            self.verify_pure_str_part(rhs)?;
+            return Ok(AVal::VirtualConcat);
         }
         let (lid, ls) = self.ensure_num_ir(lhs)?;
         let (rid, rs) = self.ensure_num_ir(rhs)?;
@@ -2537,27 +3212,13 @@ impl<'a> Specializer<'a> {
                     ValueType::Bool => {
                         let s = sample.ok_or("branch_bool_no_sample")?;
                         let b = s.as_bool().ok_or("branch_bool_bad_sample")?;
-                        self.push_op(
-                            IrOp::GuardEqBits {
-                                val: id,
-                                expected_bits: s.bits(),
-                                negate: false,
-                            },
-                            ValueType::Unknown,
-                        )?;
+                        self.emit_eq_bits_guard(id, s.bits(), false)?;
                         Ok(b)
                     }
                     ValueType::Unknown | ValueType::JsonPrim => {
                         let s = sample.ok_or("branch_dyn_no_sample")?;
                         if s.is_bool() || s.is_null() || s.is_undefined() {
-                            self.push_op(
-                                IrOp::GuardEqBits {
-                                    val: id,
-                                    expected_bits: s.bits(),
-                                    negate: false,
-                                },
-                                ValueType::Unknown,
-                            )?;
+                            self.emit_eq_bits_guard(id, s.bits(), false)?;
                             Ok(self.vm.is_truthy(s))
                         } else if s.is_obj() {
                             self.guard_by_sample_type(id, s)?;
@@ -2615,6 +3276,7 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
             | AVal::VirtualClosure(_)
+            | AVal::VirtualConcat
             | AVal::TypeofOf { .. }
             | AVal::StrLenOf { .. }
             | AVal::GuardCond { .. } => Ok(false),
@@ -2676,6 +3338,38 @@ impl<'a> Specializer<'a> {
             },
             AVal::VirtualIter(_) => Err("nullish_iter"),
         }
+    }
+
+    fn emit_eq_bits_guard(
+        &mut self,
+        val: IrId,
+        expected_bits: u64,
+        negate: bool,
+    ) -> Result<(), &'static str> {
+        let ev = Value::from_bits(expected_bits);
+        self.trace.add_root(ev);
+        // Hoist exact primitive checks on formal args `1..4` directly into the trace prologue!
+        if !negate
+            && (ev.is_bool() || ev.is_null() || ev.is_undefined() || ev.is_int())
+            && matches!(self.trace.ops.get(val.0 as usize), Some(&IrOp::LoadArg(k)) if k >= 1)
+        {
+            if let Some(&IrOp::LoadArg(k)) = self.trace.ops.get(val.0 as usize) {
+                self.trace.add_guard(PrologueGuard::ArgExactBits {
+                    arg_idx: k,
+                    expected_bits,
+                });
+                return Ok(());
+            }
+        }
+        self.push_op(
+            IrOp::GuardEqBits {
+                val,
+                expected_bits,
+                negate,
+            },
+            ValueType::Unknown,
+        )?;
+        Ok(())
     }
 
     fn emit_guard_pred(&mut self, pred: GuardPred) -> Result<(), &'static str> {
@@ -2745,15 +3439,7 @@ impl<'a> Specializer<'a> {
                     return Err("cannot_guard_negated_bits");
                 }
                 let ev = Value::from_bits(expected_bits);
-                self.trace.add_root(ev);
-                self.push_op(
-                    IrOp::GuardEqBits {
-                        val,
-                        expected_bits,
-                        negate,
-                    },
-                    ValueType::Unknown,
-                )?;
+                self.emit_eq_bits_guard(val, expected_bits, negate)?;
                 if !negate {
                     if ev.is_null() {
                         self.refined_types.insert(val, ValueType::Null);
@@ -2780,6 +3466,14 @@ impl<'a> Specializer<'a> {
                     return Err("cannot_guard_non_finite");
                 }
                 self.push_op(IrOp::GuardFiniteNumber { val }, ValueType::Unknown)?;
+                self.refined_types.insert(val, ValueType::Number);
+                Ok(())
+            }
+            GuardPred::SafeNumber { val, negate } => {
+                if negate {
+                    return Err("cannot_guard_non_safe_number");
+                }
+                self.push_op(IrOp::GuardSafeNumber { val }, ValueType::Unknown)?;
                 self.refined_types.insert(val, ValueType::Number);
                 Ok(())
             }
@@ -2874,32 +3568,218 @@ impl<'a> Specializer<'a> {
         }
     }
 
+    fn eval_instanceof(&mut self, lhs: AVal, rhs: AVal) -> Result<AVal, &'static str> {
+        let AVal::Const(rhs_val) = rhs else {
+            return Err("dyn_instanceof_rhs");
+        };
+        let rhs_oid = rhs_val.as_obj_id().ok_or("instanceof_rhs_non_obj")?;
+        let rhs_obj = *self
+            .vm
+            .heap
+            .objects
+            .get(rhs_oid as usize)
+            .ok_or("bad_rhs_oid")?;
+        if !matches!(rhs_obj.kind, ObjKind::Closure | ObjKind::NativeFn) {
+            return Err("instanceof_rhs_not_callable");
+        }
+
+        // Verify `[Symbol.hasInstance]` is unmodified `Function.prototype[Symbol.hasInstance]`
+        // (and not shadowed or overridden by an accessor on `rhs` or its prototype chain).
+        let sym_id = self
+            .vm
+            .well_known_symbol_id("hasInstance")
+            .ok_or("missing_has_instance_sym")?;
+        let sym_atom = self.vm.symbol_key_atom(sym_id);
+        if self.vm.heap.accessors.contains_key(&(rhs_oid, sym_atom))
+            || self
+                .vm
+                .heap
+                .accessors
+                .contains_key(&(rhs_oid, atoms::PROTOTYPE))
+        {
+            return Err("instanceof_rhs_accessor");
+        }
+        let rhs_shape = self.vm.heap.shapes.get(rhs_obj.shape);
+        if rhs_shape.lookup(sym_atom).is_some() {
+            return Err("instanceof_custom_has_instance");
+        }
+        let proto_slot = rhs_shape
+            .lookup(atoms::PROTOTYPE)
+            .ok_or("instanceof_no_own_prototype")?;
+        let proto_val = self.vm.heap.get_slot(rhs_oid, proto_slot);
+        let target_proto = proto_val
+            .as_obj_id()
+            .ok_or("instanceof_non_obj_prototype")?;
+
+        // Walk `rhs`'s own prototype chain up to `Function.prototype` confirming no intermediate
+        // object overrides `[Symbol.hasInstance]`.
+        let mut cur_r = rhs_shape.proto;
+        let mut r_depth = 0usize;
+        let mut found_orig_has_instance = false;
+        while cur_r != INVALID_OBJ && r_depth < 64 {
+            let co = *self
+                .vm
+                .heap
+                .objects
+                .get(cur_r as usize)
+                .ok_or("bad_rhs_proto")?;
+            if co.kind == ObjKind::Proxy
+                || self.vm.heap.accessors.contains_key(&(cur_r, sym_atom))
+            {
+                return Err("instanceof_proto_has_instance_override");
+            }
+            if let Some(s) = self.vm.heap.shapes.get(co.shape).lookup(sym_atom) {
+                let v = self.vm.heap.get_slot(cur_r, s);
+                if cur_r == self.vm.heap.function_proto
+                    && v == Value::from_obj_id(self.vm.orig_fn_has_instance_oid)
+                {
+                    found_orig_has_instance = true;
+                    break;
+                }
+                return Err("instanceof_custom_proto_has_instance");
+            }
+            if (co.flags & FLAG_IS_PROTO) == 0 {
+                self.guard_const_obj_shape(cur_r, co.shape)?;
+            }
+            cur_r = self.vm.heap.shapes.get(co.shape).proto;
+            r_depth += 1;
+        }
+        if !found_orig_has_instance && cur_r != INVALID_OBJ {
+            return Err("instanceof_rhs_chain_too_deep");
+        }
+
+        // Guard `rhs_oid.shape` + `rhs_oid.prototype` slot (catches both `rhs[Symbol.hasInstance] = ...`
+        // and `rhs.prototype = ...` mutations!). `FLAG_IS_PROTO` built-ins are guarded by `ProtoEpoch`.
+        if (rhs_obj.flags & FLAG_IS_PROTO) == 0 {
+            self.trace.add_guard(PrologueGuard::ObjSlotEq {
+                obj_oid: rhs_oid,
+                shape_id: rhs_obj.shape,
+                slot: proto_slot,
+                expected_bits: proto_val.bits(),
+            });
+            self.trace.add_root(rhs_val);
+            self.trace.add_root(proto_val);
+        }
+
+        // Helper walking a verified prototype chain to check membership of `target_proto`.
+        let check_proto_chain = |vm: &Vm, start_proto: u32| -> Result<bool, &'static str> {
+            let mut cur = start_proto;
+            let mut depth = 0usize;
+            while cur != INVALID_OBJ && depth < 64 {
+                if cur == target_proto {
+                    return Ok(true);
+                }
+                let o = *vm.heap.objects.get(cur as usize).ok_or("bad_lhs_proto")?;
+                if o.kind == ObjKind::Proxy {
+                    return Err("instanceof_lhs_proxy_proto");
+                }
+                if (o.flags & FLAG_IS_PROTO) == 0 && cur != vm.heap.object_proto {
+                    return Err("instanceof_non_proto_in_chain");
+                }
+                cur = vm.heap.shapes.get(o.shape).proto;
+                depth += 1;
+            }
+            if cur != INVALID_OBJ {
+                return Err("instanceof_lhs_chain_too_deep");
+            }
+            Ok(false)
+        };
+
+        match lhs {
+            AVal::Const(v) => {
+                let Some(loid) = v.as_obj_id() else {
+                    return Ok(AVal::Const(Value::FALSE));
+                };
+                let lo = *self
+                    .vm
+                    .heap
+                    .objects
+                    .get(loid as usize)
+                    .ok_or("bad_lhs_oid")?;
+                if lo.kind == ObjKind::Proxy {
+                    return Err("instanceof_lhs_proxy");
+                }
+                if (lo.flags & FLAG_IS_PROTO) == 0 {
+                    self.guard_const_obj_shape(loid, lo.shape)?;
+                }
+                let start = self.vm.heap.shapes.get(lo.shape).proto;
+                Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                    self.vm, start,
+                )?)))
+            }
+            AVal::TypeofOf { .. }
+            | AVal::StrLenOf { .. }
+            | AVal::GuardCond { .. }
+            | AVal::VirtualConcat => Ok(AVal::Const(Value::FALSE)),
+            AVal::VirtualObj(vid) => {
+                let sh = self.vobjs[vid as usize].shape;
+                let start = self.vm.heap.shapes.get(sh).proto;
+                Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                    self.vm, start,
+                )?)))
+            }
+            AVal::VirtualArray(_) | AVal::VirtualEntries(_) | AVal::VirtualKeys(_) => {
+                Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                    self.vm,
+                    self.vm.heap.array_proto,
+                )?)))
+            }
+            AVal::VirtualClosure(_) => Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                self.vm,
+                self.vm.heap.function_proto,
+            )?))),
+            AVal::Dyn { id, ty, sample } => {
+                let mut rty = self.refined_ty(id, ty);
+                if matches!(rty, ValueType::Unknown | ValueType::AnyObj) {
+                    let s = sample.ok_or("instanceof_no_sample")?;
+                    rty = self.guard_by_sample_type(id, s)?;
+                }
+                match rty {
+                    ValueType::Null
+                    | ValueType::Undefined
+                    | ValueType::Bool
+                    | ValueType::Int
+                    | ValueType::Number
+                    | ValueType::Str
+                    | ValueType::JsonPrim => Ok(AVal::Const(Value::FALSE)),
+                    ValueType::PlainObj(shape_id) => {
+                        let start = self.vm.heap.shapes.get(shape_id).proto;
+                        Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                            self.vm, start,
+                        )?)))
+                    }
+                    ValueType::Array => Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                        self.vm,
+                        self.vm.heap.array_proto,
+                    )?))),
+                    ValueType::Closure(_) => Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                        self.vm,
+                        self.vm.heap.function_proto,
+                    )?))),
+                    _ => Err("instanceof_unsupported_lhs_ty"),
+                }
+            }
+            AVal::VirtualIter(_) => Err("instanceof_iter"),
+        }
+    }
+
     fn guard_const_obj_shape(&mut self, oid: u32, shape_id: u32) -> Result<(), &'static str> {
         let obj = self.vm.heap.objects[oid as usize];
         if (obj.flags & FLAG_IS_PROTO) != 0 {
             return Ok(());
         }
-        let prop_count = self.vm.heap.shapes.get(shape_id).prop_order.len();
-        if prop_count > 0 {
-            let slot0 = self.vm.heap.get_slot(oid, 0);
-            self.trace.add_guard(PrologueGuard::ObjSlotEq {
-                obj_oid: oid,
-                shape_id,
-                slot: 0,
-                expected_bits: slot0.bits(),
-            });
-            self.trace.add_root(Value::from_obj_id(oid));
-            self.trace.add_root(slot0);
-            Ok(())
-        } else if self.pinned_arg0_oid == Some(oid) {
-            self.trace.add_guard(PrologueGuard::ArgPlainShape {
-                arg_idx: 0,
-                shape_id,
-            });
-            Ok(())
-        } else {
-            Err("cannot_guard_empty_const_obj")
-        }
+        // `inline_slots[0]` is always initialized (`Value::UNDEFINED` when `slot_len == 0`), so
+        // `ObjSlotEq { slot: 0 }` soundly pins `obj.shape == shape_id` even for empty class instances!
+        let slot0 = self.vm.heap.get_slot(oid, 0);
+        self.trace.add_guard(PrologueGuard::ObjSlotEq {
+            obj_oid: oid,
+            shape_id,
+            slot: 0,
+            expected_bits: slot0.bits(),
+        });
+        self.trace.add_root(Value::from_obj_id(oid));
+        self.trace.add_root(slot0);
+        Ok(())
     }
 
     fn eval_get_prop(&mut self, obj_val: AVal, atom: Atom) -> Result<AVal, &'static str> {
@@ -2949,17 +3829,44 @@ impl<'a> Specializer<'a> {
                         self.trace.add_root(slot_val);
                         return Ok(AVal::Const(slot_val));
                     }
-                    if obj.kind == ObjKind::Plain
-                        && shape.proto == self.vm.heap.object_proto
-                        && !self.vm.array_or_obj_proto_has_accessor
-                        && self
-                            .vm
-                            .heap
-                            .get_prop_chain(self.vm.heap.object_proto, atom)
-                            .is_none()
-                    {
-                        self.guard_const_obj_shape(oid, obj.shape)?;
-                        return Ok(AVal::Const(Value::UNDEFINED));
+                    if obj.kind == ObjKind::Plain && !self.vm.array_or_obj_proto_has_accessor {
+                        // Inherited property/method lookup on `FLAG_IS_PROTO` prototype chain
+                        // (e.g. `validator.parse` on a class instance -> guarded by `ProtoEpoch` + `guard_const_obj_shape`).
+                        let mut cur = shape.proto;
+                        let mut depth = 0usize;
+                        let mut all_protos = true;
+                        let mut found: Option<Value> = None;
+                        while cur != INVALID_OBJ && depth < 64 {
+                            let co = *self
+                                .vm
+                                .heap
+                                .objects
+                                .get(cur as usize)
+                                .ok_or("bad_const_proto")?;
+                            if co.kind == ObjKind::Proxy
+                                || self.vm.heap.accessors.contains_key(&(cur, atom))
+                            {
+                                all_protos = false;
+                                break;
+                            }
+                            if (co.flags & FLAG_IS_PROTO) == 0 && cur != self.vm.heap.object_proto {
+                                all_protos = false;
+                                break;
+                            }
+                            let cs = self.vm.heap.shapes.get(co.shape);
+                            if let Some(pslot) = cs.lookup(atom) {
+                                found = Some(self.vm.heap.get_slot(cur, pslot));
+                                break;
+                            }
+                            cur = cs.proto;
+                            depth += 1;
+                        }
+                        if all_protos && (found.is_some() || cur == INVALID_OBJ) {
+                            self.guard_const_obj_shape(oid, obj.shape)?;
+                            let pv = found.unwrap_or(Value::UNDEFINED);
+                            self.trace.add_root(pv);
+                            return Ok(AVal::Const(pv));
+                        }
                     }
                     return Err("const_obj_prop_miss");
                 }
@@ -3072,6 +3979,21 @@ impl<'a> Specializer<'a> {
             AVal::VirtualArray(aid) if atom == atoms::LENGTH => Ok(AVal::Const(Value::from_int(
                 self.varrs[aid as usize].len() as i32,
             ))),
+            AVal::VirtualEntries(_) | AVal::VirtualKeys(_) | AVal::VirtualArray(_)
+                if atom == atoms::SORT && !self.vm.array_or_obj_proto_has_accessor =>
+            {
+                let sort_fn = self
+                    .vm
+                    .heap
+                    .get_own_prop(self.vm.heap.array_proto, atoms::SORT)
+                    .ok_or("missing_array_sort")?;
+                if is_orig_array_sort(self.vm, sort_fn) {
+                    self.trace.add_root(sort_fn);
+                    Ok(AVal::Const(sort_fn))
+                } else {
+                    Err("patched_array_sort")
+                }
+            }
             _ => Err("get_prop_unsupported"),
         }
     }
@@ -3558,6 +4480,7 @@ impl<'a> Specializer<'a> {
                 }
                 AVal::VirtualObj(_)
                 | AVal::VirtualClosure(_)
+                | AVal::VirtualConcat
                 | AVal::TypeofOf { .. }
                 | AVal::StrLenOf { .. }
                 | AVal::GuardCond { .. } => Ok(AVal::Const(Value::FALSE)),
@@ -3675,7 +4598,112 @@ impl<'a> Specializer<'a> {
             return Ok(AVal::Const(Value::from_int(pos)));
         }
 
-        // 8. Number.isFinite(x)
+        // 8. Number.isFinite(x) / Number.isNaN(x) / Object.is(a, b)
+        if is_orig_number_is_nan(self.vm, fn_val) {
+            let x = call_args
+                .first()
+                .copied()
+                .unwrap_or(AVal::Const(Value::UNDEFINED));
+            return match x {
+                AVal::Const(v) => Ok(AVal::Const(Value::from_bool(
+                    v.as_number().is_some_and(f64::is_nan),
+                ))),
+                AVal::StrLenOf { .. }
+                | AVal::VirtualObj(_)
+                | AVal::VirtualArray(_)
+                | AVal::VirtualEntries(_)
+                | AVal::VirtualKeys(_)
+                | AVal::VirtualClosure(_)
+                | AVal::VirtualConcat
+                | AVal::TypeofOf { .. }
+                | AVal::GuardCond { .. } => Ok(AVal::Const(Value::FALSE)),
+                AVal::Dyn { id, ty, sample } => match self.refined_ty(id, ty) {
+                    ValueType::Int
+                    | ValueType::Null
+                    | ValueType::Undefined
+                    | ValueType::Bool
+                    | ValueType::Str
+                    | ValueType::PlainObj(_)
+                    | ValueType::Array
+                    | ValueType::AnyObj
+                    | ValueType::Closure(_) => Ok(AVal::Const(Value::FALSE)),
+                    ValueType::Number | ValueType::Unknown | ValueType::JsonPrim => {
+                        let s = sample.ok_or("is_nan_no_sample")?;
+                        if let Some(f) = s.as_number() {
+                            if f.is_nan() {
+                                return Err("is_nan_sample_nan");
+                            }
+                            if f.is_finite() {
+                                Ok(AVal::GuardCond {
+                                    pred: GuardPred::FiniteNumber {
+                                        val: id,
+                                        negate: true,
+                                    },
+                                    sample_truth: false,
+                                })
+                            } else {
+                                Err("is_nan_sample_inf")
+                            }
+                        } else {
+                            self.guard_by_sample_type(id, s)?;
+                            Ok(AVal::Const(Value::FALSE))
+                        }
+                    }
+                },
+                AVal::VirtualIter(_) => Err("is_nan_iter"),
+            };
+        }
+
+        if is_orig_object_is(self.vm, fn_val) {
+            let a = call_args
+                .first()
+                .copied()
+                .unwrap_or(AVal::Const(Value::UNDEFINED));
+            let b = call_args
+                .get(1)
+                .copied()
+                .unwrap_or(AVal::Const(Value::UNDEFINED));
+            if let (AVal::Const(va), AVal::Const(vb)) = (a, b) {
+                return Ok(AVal::Const(Value::from_bool(same_value(self.vm, va, vb))));
+            }
+            if let (AVal::Dyn { id, ty, sample }, AVal::Const(c))
+            | (AVal::Const(c), AVal::Dyn { id, ty, sample }) = (a, b)
+            {
+                let rty = self.refined_ty(id, ty);
+                // `Object.is(x, -0)` — exact check used in Convex `isSpecial(n)`!
+                if c.bits() == (-0.0f64).to_bits() {
+                    return match rty {
+                        ValueType::Int
+                        | ValueType::Null
+                        | ValueType::Undefined
+                        | ValueType::Bool
+                        | ValueType::Str
+                        | ValueType::PlainObj(_)
+                        | ValueType::Array
+                        | ValueType::AnyObj
+                        | ValueType::Closure(_) => Ok(AVal::Const(Value::FALSE)),
+                        ValueType::Number | ValueType::Unknown | ValueType::JsonPrim => {
+                            let s = sample.ok_or("object_is_neg0_no_sample")?;
+                            let eq = s.bits() == (-0.0f64).to_bits();
+                            Ok(AVal::GuardCond {
+                                pred: GuardPred::EqBits {
+                                    val: id,
+                                    expected_bits: (-0.0f64).to_bits(),
+                                    can_negate: true,
+                                    negate: false,
+                                },
+                                sample_truth: eq,
+                            })
+                        }
+                    };
+                }
+                if c.is_null() || c.is_undefined() || c.is_bool() || c.is_obj() {
+                    return self.eval_strict_eq(a, b, false);
+                }
+            }
+            return Err("unsupported_object_is");
+        }
+
         if is_orig_number_is_finite(self.vm, fn_val) {
             let x = call_args
                 .first()
@@ -3706,6 +4734,7 @@ impl<'a> Specializer<'a> {
                 | AVal::VirtualEntries(_)
                 | AVal::VirtualKeys(_)
                 | AVal::VirtualClosure(_)
+                | AVal::VirtualConcat
                 | AVal::TypeofOf { .. }
                 | AVal::GuardCond { .. } => Ok(AVal::Const(Value::FALSE)),
                 AVal::VirtualIter(_) => Err("is_finite_iter"),
@@ -3791,7 +4820,15 @@ impl<'a> Specializer<'a> {
             return self.eval_has_own(this_arg, key);
         }
 
-        // 11. Array.prototype.map(cb)
+        // 11. Array.prototype.sort([compareFn]) at COMPILE TIME on VirtualEntries / VirtualKeys / VirtualArray!
+        if is_orig_array_sort(self.vm, fn_val) {
+            if self.vm.array_or_obj_proto_has_accessor {
+                return Err("array_sort_proto_accessor");
+            }
+            return self.eval_virtual_sort(this_arg, call_args);
+        }
+
+        // 12. Array.prototype.map(cb)
         if is_orig_array_map(self.vm, fn_val) {
             if self.vm.array_or_obj_proto_has_accessor
                 || self.vm.has_sparse_arrays != 0
@@ -3817,12 +4854,13 @@ impl<'a> Specializer<'a> {
                 return Err("array_map_non_array");
             }
             let cb = call_args[0];
-            if self.is_self_map_callback(cb)? {
-                let prim_identity = self.trace.is_prim_identity;
+            if let Some(extra_args) = self.match_self_map_callback(cb)? {
+                let prim_mode = self.trace.prim_identity_mode;
                 let res_id = self.push_op(
                     IrOp::MapDenseArraySelf {
                         arr: arr_id,
-                        prim_identity,
+                        prim_mode,
+                        extra_args,
                     },
                     ValueType::Array,
                 )?;
@@ -3837,6 +4875,254 @@ impl<'a> Specializer<'a> {
         }
 
         Err("unsupported_native_call")
+    }
+
+    /// Compile-time stable sort of `VirtualEntries`, `VirtualKeys`, or `VirtualArray` of `Const`
+    /// strings, mutating the virtual collection in place and returning `this_arg` (`0` runtime ops!).
+    fn eval_virtual_sort(
+        &mut self,
+        this_arg: AVal,
+        call_args: &[AVal],
+    ) -> Result<AVal, &'static str> {
+        let cmp_opt = match call_args.first().copied() {
+            None => None,
+            Some(AVal::Const(v)) if v.is_undefined() => None,
+            Some(cmp) => Some(cmp),
+        };
+
+        // Case A: default JS UTF-16 lexicographical sort (`argc == 0` or `undefined` comparator).
+        if cmp_opt.is_none() {
+            match this_arg {
+                AVal::VirtualKeys(kid) => {
+                    let vm_ref = &*self.vm;
+                    self.vkeys[kid as usize].sort_by(|&a, &b| {
+                        vm_ref
+                            .heap
+                            .str_ref(a)
+                            .encode_utf16()
+                            .cmp(vm_ref.heap.str_ref(b).encode_utf16())
+                    });
+                    return Ok(this_arg);
+                }
+                AVal::VirtualArray(aid) => {
+                    let all_str = self.varrs[aid as usize]
+                        .iter()
+                        .all(|e| matches!(e, AVal::Const(v) if v.is_str()));
+                    if !all_str {
+                        return Err("sort_default_non_str_arr");
+                    }
+                    let vm_ref = &*self.vm;
+                    self.varrs[aid as usize].sort_by(|&a, &b| {
+                        let AVal::Const(va) = a else { unreachable!() };
+                        let AVal::Const(vb) = b else { unreachable!() };
+                        vm_ref
+                            .heap
+                            .str_ref(va.as_str_id().unwrap())
+                            .encode_utf16()
+                            .cmp(vm_ref.heap.str_ref(vb.as_str_id().unwrap()).encode_utf16())
+                    });
+                    self.mat_varrs.remove(&aid);
+                    return Ok(this_arg);
+                }
+                AVal::VirtualEntries(eid) => {
+                    // JS default `[k, v].toString()` is `k + "," + v`. When all keys are distinct
+                    // and no key contains `,`, comparing `k + ","` in UTF-16 is 100% independent of `v`!
+                    for &(ksid, _) in &self.ventries[eid as usize] {
+                        if self.vm.heap.str_ref(ksid).contains(',') {
+                            return Err("sort_entries_default_comma_key");
+                        }
+                    }
+                    let vm_ref = &*self.vm;
+                    self.ventries[eid as usize].sort_by(|&(ka, _), &(kb, _)| {
+                        let ia = vm_ref
+                            .heap
+                            .str_ref(ka)
+                            .encode_utf16()
+                            .chain(std::iter::once(b',' as u16));
+                        let ib = vm_ref
+                            .heap
+                            .str_ref(kb)
+                            .encode_utf16()
+                            .chain(std::iter::once(b',' as u16));
+                        ia.cmp(ib)
+                    });
+                    return Ok(this_arg);
+                }
+                _ => return Err("sort_non_virtual"),
+            }
+        }
+
+        // Case B: user-supplied JS comparator closure (e.g. `([k1, _v1], [k2, _v2]) => ...`).
+        let cmp_fn = cmp_opt.unwrap();
+        let (cmp_chunk, cmp_uv, cmp_oid) = match cmp_fn {
+            AVal::VirtualClosure(vcid) => (
+                self.vclosures[vcid as usize].chunk_idx,
+                UpvalueSource::Virtual(vcid),
+                None,
+            ),
+            AVal::Const(v) => {
+                let oid = v.as_obj_id().ok_or("sort_cmp_non_obj")?;
+                let o = *self
+                    .vm
+                    .heap
+                    .objects
+                    .get(oid as usize)
+                    .ok_or("bad_cmp_oid")?;
+                if o.kind != ObjKind::Closure {
+                    return Err("sort_cmp_not_closure");
+                }
+                let cid = self.vm.heap.closures[o.extra as usize].chunk_idx;
+                (cid, UpvalueSource::ConcreteClosure(oid), Some(oid))
+            }
+            _ => return Err("sort_cmp_unsupported"),
+        };
+
+        // Helper running `cmp_fn(a, b)` purely at compile time; rejects if ANY runtime IR op is
+        // emitted or if result is not a compile-time `Const(Number)`.
+        let eval_cmp_pair = |spec: &mut Self, a: AVal, b: AVal| -> Result<std::cmp::Ordering, &'static str> {
+            let ops_before = spec.trace.ops.len();
+            let vobjs_before = spec.vobjs.len();
+            let varrs_before = spec.varrs.len();
+            let viters_before = spec.viters.len();
+            let ret = spec.eval_frame(
+                cmp_chunk,
+                cmp_uv,
+                cmp_oid,
+                Some(AVal::Const(Value::UNDEFINED)),
+                &[a, b],
+                1,
+            )?;
+            // Reclaim temporary virtual containers created inside the pure comparator.
+            spec.vobjs.truncate(vobjs_before);
+            spec.varrs.truncate(varrs_before);
+            spec.viters.truncate(viters_before);
+            if spec.trace.ops.len() != ops_before {
+                return Err("sort_cmp_emitted_ir");
+            }
+            let AVal::Const(rv) = ret else {
+                return Err("sort_cmp_non_const");
+            };
+            let n = rv.as_number().ok_or("sort_cmp_non_num")?;
+            if n < 0.0 {
+                Ok(std::cmp::Ordering::Less)
+            } else if n > 0.0 {
+                Ok(std::cmp::Ordering::Greater)
+            } else {
+                Ok(std::cmp::Ordering::Equal)
+            }
+        };
+
+        // Stable bottom-up merge sort on index permutation `order = [0..n]`.
+        let stable_merge_sort = |spec: &mut Self,
+                                 n: usize,
+                                 mk_arg: &dyn Fn(&mut Self, usize) -> AVal|
+         -> Result<Vec<usize>, &'static str> {
+            let mut order: Vec<usize> = (0..n).collect();
+            let mut buf = vec![0usize; n];
+            let mut width = 1usize;
+            while width < n {
+                let mut left = 0usize;
+                while left < n {
+                    let mid = (left + width).min(n);
+                    let right = (left + 2 * width).min(n);
+                    let mut i = left;
+                    let mut j = mid;
+                    let mut k = left;
+                    while i < mid && j < right {
+                        let va = mk_arg(spec, order[i]);
+                        let vb = mk_arg(spec, order[j]);
+                        let ord = eval_cmp_pair(spec, va, vb)?;
+                        if ord != std::cmp::Ordering::Greater {
+                            buf[k] = order[i];
+                            i += 1;
+                        } else {
+                            buf[k] = order[j];
+                            j += 1;
+                        }
+                        k += 1;
+                    }
+                    while i < mid {
+                        buf[k] = order[i];
+                        i += 1;
+                        k += 1;
+                    }
+                    while j < right {
+                        buf[k] = order[j];
+                        j += 1;
+                        k += 1;
+                    }
+                    order[left..right].copy_from_slice(&buf[left..right]);
+                    left += 2 * width;
+                }
+                width *= 2;
+            }
+            Ok(order)
+        };
+
+        match this_arg {
+            AVal::VirtualEntries(eid) => {
+                let orig = self.ventries[eid as usize].clone();
+                let n = orig.len();
+                if n <= 1 {
+                    return Ok(this_arg);
+                }
+                // Pass an opaque `Dyn { sample: None }` for `_v` so any comparator that reads
+                // runtime slot values immediately fails instead of silently sorting on stale data!
+                let mk_arg = |spec: &mut Self, idx: usize| -> AVal {
+                    let (ksid, v) = orig[idx];
+                    let opaque_v = match v {
+                        AVal::Const(cv) => AVal::Const(cv),
+                        AVal::Dyn { id, .. } => AVal::Dyn {
+                            id,
+                            ty: ValueType::Unknown,
+                            sample: None,
+                        },
+                        _ => AVal::Dyn {
+                            id: IrId(0),
+                            ty: ValueType::Unknown,
+                            sample: None,
+                        },
+                    };
+                    let pid = spec.varrs.len() as u32;
+                    spec.varrs
+                        .push(vec![AVal::Const(Value::from_str_id(ksid)), opaque_v]);
+                    AVal::VirtualArray(pid)
+                };
+                let order = stable_merge_sort(self, n, &mk_arg)?;
+                let sorted: Vec<(u32, AVal)> = order.into_iter().map(|i| orig[i]).collect();
+                self.ventries[eid as usize] = sorted;
+                Ok(this_arg)
+            }
+            AVal::VirtualKeys(kid) => {
+                let orig = self.vkeys[kid as usize].clone();
+                let n = orig.len();
+                if n <= 1 {
+                    return Ok(this_arg);
+                }
+                let mk_arg = |_spec: &mut Self, idx: usize| -> AVal {
+                    AVal::Const(Value::from_str_id(orig[idx]))
+                };
+                let order = stable_merge_sort(self, n, &mk_arg)?;
+                self.vkeys[kid as usize] = order.into_iter().map(|i| orig[i]).collect();
+                Ok(this_arg)
+            }
+            AVal::VirtualArray(aid) => {
+                let orig = self.varrs[aid as usize].clone();
+                let n = orig.len();
+                if n <= 1 {
+                    return Ok(this_arg);
+                }
+                if !orig.iter().all(|e| matches!(e, AVal::Const(_))) {
+                    return Err("sort_varr_non_const");
+                }
+                let mk_arg = |_spec: &mut Self, idx: usize| -> AVal { orig[idx] };
+                let order = stable_merge_sort(self, n, &mk_arg)?;
+                self.varrs[aid as usize] = order.into_iter().map(|i| orig[i]).collect();
+                self.mat_varrs.remove(&aid);
+                Ok(this_arg)
+            }
+            _ => Err("sort_non_virtual"),
+        }
     }
 
     fn eval_has_own(&mut self, target: AVal, key: AVal) -> Result<AVal, &'static str> {
@@ -3885,37 +5171,39 @@ impl<'a> Specializer<'a> {
         }
     }
 
-    /// Verify that `cb` is either `root_chunk_idx` directly or a pure 1-arg passthrough
-    /// wrapper `(v) => root_fn(v)` (emitting any needed `GlobalEq` guard).
-    fn is_self_map_callback(&mut self, cb: AVal) -> Result<bool, &'static str> {
+    /// Verify that `cb` is either `root_chunk_idx` directly or a pure 1- or 2-arg passthrough
+    /// wrapper `(v[, i]) => root_fn(v, extra_args...)` (such as Convex's
+    /// `(value, i) => convexToJsonInternal(value, originalValue, context + \`[${i}]\`, false)`),
+    /// returning the materialized `extra_args` (empty for 1-arg `jsonToConvex`).
+    fn match_self_map_callback(&mut self, cb: AVal) -> Result<Option<Vec<IrId>>, &'static str> {
         let (cb_chunk, uv_source) = match cb {
             AVal::Const(v) => {
                 let Some(oid) = v.as_obj_id() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let obj = *self.vm.heap.objects.get(oid as usize).ok_or("bad_cb_oid")?;
                 if obj.kind != ObjKind::Closure {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let cid = self.vm.heap.closures[obj.extra as usize].chunk_idx;
                 if cid == self.root_chunk_idx {
-                    return Ok(true);
+                    return Ok(Some(Vec::new()));
                 }
                 (cid, UpvalueSource::ConcreteClosure(oid))
             }
             AVal::VirtualClosure(vcid) => {
                 let cid = self.vclosures[vcid as usize].chunk_idx;
                 if cid == self.root_chunk_idx {
-                    return Ok(true);
+                    return Ok(Some(Vec::new()));
                 }
                 (cid, UpvalueSource::Virtual(vcid))
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
 
         let (code_len, max_regs, param_count) = {
             let Some(ch) = self.vm.program.chunks.get(cb_chunk as usize) else {
-                return Ok(false);
+                return Ok(None);
             };
             if ch.is_async
                 || ch.is_generator
@@ -3923,29 +5211,46 @@ impl<'a> Specializer<'a> {
                 || ch.is_derived_ctor
                 || ch.has_rest_param
                 || ch.uses_arguments
-                || ch.param_count != 1
+                || ch.param_count == 0
+                || ch.param_count > 2
                 || ch.code.is_empty()
                 || ch.code.len() > MAX_CALLBACK_STEPS
             {
-                return Ok(false);
+                return Ok(None);
             }
             (ch.code.len(), ch.max_regs as usize, ch.param_count as usize)
         };
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy)]
         enum CbVal {
             Empty,
             Arg0,
+            Arg1Index,
             RootFn,
+            Const(Value),
+            ConstStr,
+            Captured(AVal),
+            PureStr,
             CallResult,
             Other,
+        }
+
+        enum CbExtra {
+            Const(Value),
+            Captured(AVal),
+            ErasedStr,
         }
 
         let reg_count = max_regs.max(param_count).max(1);
         let mut regs = vec![CbVal::Other; reg_count];
         regs[0] = CbVal::Arg0;
+        if param_count >= 2 {
+            regs[1] = CbVal::Arg1Index;
+        }
         let mut called_once = false;
-        let mut pending_global_guard: Option<(u32, Value)> = None;
+        let mut pending_global_guards: Vec<(u32, Value)> = Vec::new();
+        let mut pure_str_captures: Vec<AVal> = Vec::new();
+        let mut call_extras: Vec<CbExtra> = Vec::new();
 
         for pc in 0..code_len {
             let ins = self.vm.program.chunks[cb_chunk as usize].code[pc];
@@ -3953,72 +5258,162 @@ impl<'a> Specializer<'a> {
                 Op::Move => {
                     regs[ins.dst as usize] = regs[ins.a as usize];
                 }
+                Op::LoadUndefined => regs[ins.dst as usize] = CbVal::Const(Value::UNDEFINED),
+                Op::LoadNull => regs[ins.dst as usize] = CbVal::Const(Value::NULL),
+                Op::LoadBool => {
+                    regs[ins.dst as usize] = CbVal::Const(Value::from_bool(ins.flags != 0))
+                }
+                Op::LoadInt => regs[ins.dst as usize] = CbVal::Const(Value::from_int(ins.get_i32())),
+                Op::LoadConst => {
+                    let ci = ins.get_u32() as usize;
+                    let Some(c) = self.vm.program.chunks[cb_chunk as usize].consts.get(ci) else {
+                        return Ok(None);
+                    };
+                    regs[ins.dst as usize] = match c {
+                        Constant::Float(f) => CbVal::Const(Value::from_f64(*f)),
+                        Constant::Str(_) => CbVal::ConstStr,
+                        _ => return Ok(None),
+                    };
+                }
                 Op::CloseUpvalues => {}
                 Op::LoadSuperCtor => match ins.flags {
                     5 => regs[ins.dst as usize] = CbVal::Empty,
                     9 => {
-                        if regs[ins.a as usize] == CbVal::Empty {
-                            return Ok(false);
+                        if matches!(regs[ins.a as usize], CbVal::Empty) {
+                            return Ok(None);
                         }
                         regs[ins.dst as usize] = regs[ins.a as usize];
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(None),
                 },
                 Op::GetGlobal => {
                     let atom = Atom(ins.get_u32());
                     let Some(v) = self.vm.get_global(atom) else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     if self.vm.global_obj != INVALID_OBJ
                         && self.vm.heap.accessors.contains_key(&(self.vm.global_obj, atom))
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
+                    pending_global_guards.push((atom.0, v));
                     if self.is_root_closure_val(AVal::Const(v)) {
-                        pending_global_guard = Some((atom.0, v));
                         regs[ins.dst as usize] = CbVal::RootFn;
                     } else {
-                        return Ok(false);
+                        regs[ins.dst as usize] = CbVal::Const(v);
                     }
                 }
                 Op::GetUpvalue => {
                     let Ok(uv_val) = self.resolve_upvalue(uv_source, ins.a as usize) else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     if self.is_root_closure_val(uv_val) {
                         regs[ins.dst as usize] = CbVal::RootFn;
                     } else {
-                        return Ok(false);
+                        regs[ins.dst as usize] = CbVal::Captured(uv_val);
                     }
                 }
+                Op::ConcatStr => {
+                    let start = ins.a as usize;
+                    let count = ins.b as usize;
+                    for i in 0..count {
+                        match regs[start + i] {
+                            CbVal::ConstStr | CbVal::Arg1Index | CbVal::PureStr => {}
+                            CbVal::Const(v)
+                                if v.is_str()
+                                    || v.is_number()
+                                    || v.is_bool()
+                                    || v.is_null()
+                                    || v.is_undefined() => {}
+                            CbVal::Captured(av) => pure_str_captures.push(av),
+                            _ => return Ok(None),
+                        }
+                    }
+                    regs[ins.dst as usize] = CbVal::PureStr;
+                }
+                Op::Add => {
+                    let la = regs[ins.a as usize];
+                    let rb = regs[ins.b as usize];
+                    let has_str = matches!(la, CbVal::ConstStr | CbVal::PureStr)
+                        || matches!(rb, CbVal::ConstStr | CbVal::PureStr)
+                        || matches!(la, CbVal::Const(v) if v.is_str())
+                        || matches!(rb, CbVal::Const(v) if v.is_str());
+                    if !has_str {
+                        return Ok(None);
+                    }
+                    for part in [la, rb] {
+                        match part {
+                            CbVal::ConstStr | CbVal::Arg1Index | CbVal::PureStr => {}
+                            CbVal::Const(v)
+                                if v.is_str()
+                                    || v.is_number()
+                                    || v.is_bool()
+                                    || v.is_null()
+                                    || v.is_undefined() => {}
+                            CbVal::Captured(av) => pure_str_captures.push(av),
+                            _ => return Ok(None),
+                        }
+                    }
+                    regs[ins.dst as usize] = CbVal::PureStr;
+                }
                 Op::Call => {
+                    let argc = ins.flags as usize;
                     if called_once
-                        || ins.flags != 1
-                        || regs[ins.a as usize] != CbVal::RootFn
-                        || regs[ins.b as usize] != CbVal::Arg0
+                        || argc == 0
+                        || argc > 4
+                        || !matches!(regs[ins.a as usize], CbVal::RootFn)
+                        || !matches!(regs[ins.b as usize], CbVal::Arg0)
                     {
-                        return Ok(false);
+                        return Ok(None);
+                    }
+                    call_extras.clear();
+                    for k in 1..argc {
+                        match regs[ins.b as usize + k] {
+                            CbVal::Const(v) => call_extras.push(CbExtra::Const(v)),
+                            CbVal::Captured(av) => call_extras.push(CbExtra::Captured(av)),
+                            CbVal::PureStr => call_extras.push(CbExtra::ErasedStr),
+                            _ => return Ok(None),
+                        }
                     }
                     called_once = true;
                     regs[ins.dst as usize] = CbVal::CallResult;
                 }
                 Op::Return => {
-                    if called_once && regs[ins.a as usize] == CbVal::CallResult {
-                        if let Some((atom_id, v)) = pending_global_guard {
+                    if called_once && matches!(regs[ins.a as usize], CbVal::CallResult) {
+                        for cap in pure_str_captures {
+                            self.verify_pure_str_part(cap)?;
+                        }
+                        for (atom_id, v) in pending_global_guards {
                             self.trace.add_guard(PrologueGuard::GlobalEq {
                                 atom_id,
                                 expected_bits: v.bits(),
                             });
                             self.trace.add_root(v);
                         }
-                        return Ok(true);
+                        let mut mat_extras = Vec::with_capacity(call_extras.len());
+                        for (j, ex) in call_extras.into_iter().enumerate() {
+                            let arg_pos = (j + 1) as u8;
+                            match ex {
+                                CbExtra::Const(v) => mat_extras.push(self.emit_const(v)?),
+                                CbExtra::Captured(AVal::VirtualConcat) | CbExtra::ErasedStr => {
+                                    self.trace.erased_str_args_mask |= 1u8 << arg_pos;
+                                    let empty_sid = self.alloc_str_rooted("");
+                                    mat_extras
+                                        .push(self.emit_const(Value::from_str_id(empty_sid))?);
+                                }
+                                CbExtra::Captured(av) => {
+                                    mat_extras.push(self.materialize(av)?);
+                                }
+                            }
+                        }
+                        return Ok(Some(mat_extras));
                     }
-                    return Ok(false);
+                    return Ok(None);
                 }
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn is_root_closure_val(&self, v: AVal) -> bool {
@@ -4050,52 +5445,87 @@ impl<'a> Specializer<'a> {
         call_args: &[AVal],
         frame_depth: usize,
     ) -> Result<AVal, &'static str> {
-        // Recursive self-call
-        if callee_chunk == self.root_chunk_idx {
-            if call_args.len() == 1 {
-                let a0 = call_args[0];
-                if self.trace.is_prim_identity && self.is_known_json_prim(a0) {
-                    return Ok(a0);
-                }
-                let a0_id = self.materialize(a0)?;
-                let res_id = if self.trace.is_prim_identity {
-                    self.push_op(
-                        IrOp::SelfCallOrPrimIdentity { val: a0_id },
-                        ValueType::Unknown,
-                    )?
-                } else {
-                    self.push_op(
-                        IrOp::Dispatch1 {
-                            target_chunk: self.root_chunk_idx,
-                            arg0: a0_id,
-                        },
-                        ValueType::Unknown,
-                    )?
-                };
-                return Ok(AVal::Dyn {
-                    id: res_id,
-                    ty: ValueType::Unknown,
-                    sample: None,
-                });
+        // Recursive self-call (unless calling a DIFFERENT concrete `this` instance of a class
+        // method, e.g. nested `z.object({ meta: z.object({...}) })` — which we inline cleanly!).
+        let is_distinct_const_this = matches!(this_arg, AVal::Const(v) if v.is_obj() && v.bits() != self.entry_this_bits);
+        if callee_chunk == self.root_chunk_idx && !is_distinct_const_this {
+            if call_args.is_empty() || call_args.len() > 4 {
+                return Err("unsupported_self_call_arity");
             }
-            if call_args.len() == 2 {
-                let a0_id = self.materialize(call_args[0])?;
-                let a1_id = self.materialize(call_args[1])?;
-                let res_id = self.push_op(
+            let a0 = call_args[0];
+            if self.trace.prim_identity_mode == PRIM_ID_JSON
+                && call_args.len() == 1
+                && self.is_known_json_prim(a0)
+            {
+                return Ok(a0);
+            }
+            let a0_id = self.materialize(a0)?;
+            let mut extra_ids = Vec::with_capacity(call_args.len() - 1);
+            for (j, &arg) in call_args[1..].iter().enumerate() {
+                let arg_pos = (j + 1) as u8;
+                if matches!(arg, AVal::VirtualConcat) {
+                    // Dead error-context string (`context + "." + k`): pass `""` and record in
+                    // `erased_str_args_mask` so `compile_for_key` enforces zero-observation soundness!
+                    self.trace.erased_str_args_mask |= 1u8 << arg_pos;
+                    let empty_sid = self.alloc_str_rooted("");
+                    extra_ids.push(self.emit_const(Value::from_str_id(empty_sid))?);
+                } else {
+                    extra_ids.push(self.materialize(arg)?);
+                }
+            }
+            let res_id = if self.trace.prim_identity_mode == PRIM_ID_SAFE_JSON {
+                self.push_op(
+                    IrOp::SelfCallOrSafeJsonPrim {
+                        val: a0_id,
+                        extra_args: extra_ids,
+                    },
+                    ValueType::Unknown,
+                )?
+            } else if self.trace.prim_identity_mode == PRIM_ID_JSON && call_args.len() == 1 {
+                self.push_op(
+                    IrOp::SelfCallOrPrimIdentity { val: a0_id },
+                    ValueType::Unknown,
+                )?
+            } else if call_args.len() == 1
+                && matches!(this_arg, AVal::Const(v) if v.is_undefined())
+            {
+                self.push_op(
+                    IrOp::Dispatch1 {
+                        target_chunk: self.root_chunk_idx,
+                        arg0: a0_id,
+                    },
+                    ValueType::Unknown,
+                )?
+            } else if call_args.len() == 2
+                && matches!(this_arg, AVal::Const(v) if v.is_undefined())
+            {
+                self.push_op(
                     IrOp::Dispatch2 {
                         target_chunk: self.root_chunk_idx,
                         arg0: a0_id,
-                        arg1: a1_id,
+                        arg1: extra_ids[0],
                     },
                     ValueType::Unknown,
-                )?;
-                return Ok(AVal::Dyn {
-                    id: res_id,
-                    ty: ValueType::Unknown,
-                    sample: None,
-                });
-            }
-            return Err("unsupported_self_call_arity");
+                )?
+            } else {
+                let this_id = self.materialize(this_arg)?;
+                let mut all_args = Vec::with_capacity(call_args.len());
+                all_args.push(a0_id);
+                all_args.extend(extra_ids);
+                self.push_op(
+                    IrOp::DispatchN {
+                        target_chunk: self.root_chunk_idx,
+                        this_val: this_id,
+                        args: all_args,
+                    },
+                    ValueType::Unknown,
+                )?
+            };
+            return Ok(AVal::Dyn {
+                id: res_id,
+                ty: ValueType::Unknown,
+                sample: None,
+            });
         }
 
         // Helper closure call -> inline directly, keeping VirtualObj/VirtualArray virtual!
@@ -4216,9 +5646,10 @@ impl<'a> Specializer<'a> {
                 self.refined_types.insert(id, ValueType::Array);
                 Ok(id)
             }
-            AVal::TypeofOf { .. } | AVal::VirtualIter(_) | AVal::VirtualClosure(_) => {
-                Err("cannot_materialize_virtual")
-            }
+            AVal::TypeofOf { .. }
+            | AVal::VirtualConcat
+            | AVal::VirtualIter(_)
+            | AVal::VirtualClosure(_) => Err("cannot_materialize_virtual"),
         }
     }
 }
@@ -4375,6 +5806,82 @@ fn is_orig_str_ends_with(vm: &Vm, fn_val: Value) -> bool {
     };
     native.name == atoms::ENDS_WITH
         && vm.heap.get_own_prop(vm.heap.string_proto, atoms::ENDS_WITH) == Some(fn_val)
+}
+
+fn same_value(vm: &Vm, a: Value, b: Value) -> bool {
+    if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+        if fa.is_nan() && fb.is_nan() {
+            return true;
+        }
+        return fa.to_bits() == fb.to_bits();
+    }
+    vm.strict_eq(a, b)
+}
+
+fn is_orig_number_is_nan(vm: &Vm, fn_val: Value) -> bool {
+    let Some(oid) = fn_val.as_obj_id() else {
+        return false;
+    };
+    let Some(obj) = vm.heap.objects.get(oid as usize) else {
+        return false;
+    };
+    if obj.kind != ObjKind::NativeFn {
+        return false;
+    }
+    let Some(native) = vm.heap.native_fns.get(obj.extra as usize) else {
+        return false;
+    };
+    if native.name != atoms::IS_NAN {
+        return false;
+    }
+    let Some(num_oid) = vm.get_global(atoms::NUMBER).and_then(Value::as_obj_id) else {
+        return false;
+    };
+    vm.heap.get_own_prop(num_oid, atoms::IS_NAN) == Some(fn_val)
+        && vm.get_global(atoms::IS_NAN) != Some(fn_val)
+}
+
+fn is_orig_object_is(vm: &Vm, fn_val: Value) -> bool {
+    let Some(oid) = fn_val.as_obj_id() else {
+        return false;
+    };
+    let Some(obj) = vm.heap.objects.get(oid as usize) else {
+        return false;
+    };
+    if obj.kind != ObjKind::NativeFn {
+        return false;
+    }
+    let Some(native) = vm.heap.native_fns.get(obj.extra as usize) else {
+        return false;
+    };
+    if native.name != atoms::IS {
+        return false;
+    }
+    let Some(obj_ctor) = vm.get_global(atoms::OBJECT).and_then(Value::as_obj_id) else {
+        return false;
+    };
+    vm.heap.get_own_prop(obj_ctor, atoms::IS) == Some(fn_val)
+}
+
+fn is_orig_array_sort(vm: &Vm, fn_val: Value) -> bool {
+    let Some(oid) = fn_val.as_obj_id() else {
+        return false;
+    };
+    let Some(obj) = vm.heap.objects.get(oid as usize) else {
+        return false;
+    };
+    if obj.kind != ObjKind::NativeFn {
+        return false;
+    }
+    let Some(native) = vm.heap.native_fns.get(obj.extra as usize) else {
+        return false;
+    };
+    native.name == atoms::SORT
+        && vm.heap.get_own_prop(vm.heap.array_proto, atoms::SORT) == Some(fn_val)
+        && vm
+            .heap
+            .get_own_prop(vm.heap.typed_array_proto, atoms::SORT)
+            != Some(fn_val)
 }
 
 fn is_orig_number_is_finite(vm: &Vm, fn_val: Value) -> bool {
@@ -4932,11 +6439,11 @@ mod tests {
             arr_trace.ops.iter().any(|op| matches!(
                 op,
                 IrOp::MapDenseArraySelf {
-                    prim_identity: true,
+                    prim_mode: PRIM_ID_JSON,
                     ..
                 }
             )),
-            "expected MapDenseArraySelf {{ prim_identity: true }}, got: {:?}",
+            "expected MapDenseArraySelf {{ prim_mode: PRIM_ID_JSON }}, got: {:?}",
             arr_trace.ops
         );
     }
@@ -5153,8 +6660,10 @@ mod tests {
 
         let chunk_idx = global_closure_chunk(&mut vm, "convexToJson");
         assert!(is_chunk_apex_candidate(&vm, chunk_idx));
-        // Soundness check: NaN/Infinity are NOT identity, so probe MUST return false!
+        // Soundness check: NaN/Infinity are NOT unconditional JsonPrim identity, so probe MUST
+        // return false for JsonPrim (1) and PRIM_ID_SAFE_JSON (2) for SafeJsonPrim!
         assert!(!probe_prim_identity(&vm, chunk_idx));
+        assert_eq!(probe_prim_identity_mode(&vm, chunk_idx), PRIM_ID_SAFE_JSON);
 
         let row_atom = vm.interner.intern("row");
         let row_val = vm.get_global(row_atom).unwrap();
@@ -5169,12 +6678,13 @@ mod tests {
         .expect("specialize convexToJson");
 
         assert!(!trace.is_prim_identity);
-        let dispatch1_count = trace
+        assert_eq!(trace.prim_identity_mode, PRIM_ID_SAFE_JSON);
+        let safe_self_count = trace
             .ops
             .iter()
-            .filter(|op| matches!(op, IrOp::Dispatch1 { target_chunk, .. } if *target_chunk == chunk_idx))
+            .filter(|op| matches!(op, IrOp::SelfCallOrSafeJsonPrim { .. }))
             .count();
-        assert_eq!(dispatch1_count, 3, "expected 3 Dispatch1 self-calls");
+        assert_eq!(safe_self_count, 3, "expected 3 SelfCallOrSafeJsonPrim self-calls");
     }
 
     #[test]
@@ -5358,9 +6868,239 @@ mod tests {
         assert!(arr_trace.ops.iter().any(|op| matches!(
             op,
             IrOp::MapDenseArraySelf {
-                prim_identity: true,
+                prim_mode: PRIM_ID_JSON,
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn specializes_real_convex_to_json_internal_4_params_sort_instanceof_zero_concat() {
+        let mut vm = Vm::new();
+        let src = r#"
+            class CommitTsPlaceholder {}
+            function isSpecial(n) {
+                return Number.isNaN(n) || !Number.isFinite(n) || Object.is(n, -0);
+            }
+            function isSimpleObject(value) {
+                const isObject = typeof value === "object";
+                const prototype = Object.getPrototypeOf(value);
+                const isSimple =
+                    prototype === null ||
+                    prototype === Object.prototype ||
+                    prototype?.constructor?.name === "Object";
+                return isObject && isSimple;
+            }
+            function validateObjectField(k) {
+                if (k.length > 1024) throw new Error("too long");
+                if (k.startsWith("$")) throw new Error("reserved");
+                for (let i = 0; i < k.length; i += 1) {
+                    const c = k.charCodeAt(i);
+                    if (c < 32 || c >= 127) throw new Error("non-ascii");
+                }
+            }
+            function convexToJsonInternal(value, originalValue, context, includeTopLevelUndefined) {
+                if (value === undefined) throw new Error("undef " + context);
+                if (value === null) return value;
+                if (typeof value === "bigint") throw new Error("bigint");
+                if (typeof value === "number") {
+                    if (isSpecial(value)) return { $float: "special" };
+                    return value;
+                }
+                if (typeof value === "boolean") return value;
+                if (typeof value === "string") return value;
+                if (value instanceof ArrayBuffer) return { $bytes: "b64" };
+                if (value instanceof CommitTsPlaceholder) return { $commitTs: null };
+                if (Array.isArray(value)) {
+                    return value.map((v, i) =>
+                        convexToJsonInternal(v, originalValue, context + `[${i}]`, false),
+                    );
+                }
+                if (value instanceof Set) throw new Error("Set");
+                if (value instanceof Map) throw new Error("Map");
+                if (!isSimpleObject(value)) throw new Error("Not simple");
+                const out = {};
+                const entries = Object.entries(value);
+                entries.sort(([k1, _v1], [k2, _v2]) => (k1 === k2 ? 0 : k1 < k2 ? -1 : 1));
+                for (const [k, v] of entries) {
+                    if (v !== undefined) {
+                        validateObjectField(k);
+                        out[k] = convexToJsonInternal(v, originalValue, context + `.${k}`, false);
+                    } else if (includeTopLevelUndefined) {
+                        validateObjectField(k);
+                        out[k] = { $undefined: null };
+                    }
+                }
+                return out;
+            }
+            const sample = { z: "last", m: 42, a: true, _id: "doc1" };
+            const sampleArr = [sample];
+            const emptyCtx = "";
+        "#;
+        vm.eval(src).expect("eval convexToJsonInternal");
+
+        let chunk_idx = global_closure_chunk(&mut vm, "convexToJsonInternal");
+        assert!(is_chunk_apex_candidate(&vm, chunk_idx));
+        assert!(!chunk_uses_this(&vm, chunk_idx));
+        assert!(!probe_prim_identity(&vm, chunk_idx));
+        assert_eq!(probe_prim_identity_mode(&vm, chunk_idx), PRIM_ID_SAFE_JSON);
+
+        let sample_atom = vm.interner.intern("sample");
+        let sample_val = vm.get_global(sample_atom).unwrap();
+        let arr_atom = vm.interner.intern("sampleArr");
+        let arr_val = vm.get_global(arr_atom).unwrap();
+        let ctx_atom = vm.interner.intern("emptyCtx");
+        let empty_ctx = vm.get_global(ctx_atom).unwrap();
+        let in_shape = vm.heap.objects[sample_val.as_obj_id().unwrap() as usize].shape;
+
+        let obj_trace = specialize_chunk(
+            &mut vm,
+            chunk_idx,
+            EntryKey::Arg0PlainShapeN {
+                shape: in_shape,
+                argc: 4,
+            },
+            Value::UNDEFINED.bits(),
+            &[
+                sample_val.bits(),
+                sample_val.bits(),
+                empty_ctx.bits(),
+                Value::FALSE.bits(),
+            ],
+        )
+        .expect("specialize convexToJsonInternal PlainObj");
+
+        assert_eq!(obj_trace.prim_identity_mode, PRIM_ID_SAFE_JSON);
+        assert_eq!(obj_trace.erased_str_args_mask, 1 << 2);
+        assert_eq!(obj_trace.observed_args_mask & (1 << 2), 0);
+
+        let safe_calls = obj_trace
+            .ops
+            .iter()
+            .filter(|op| matches!(op, IrOp::SelfCallOrSafeJsonPrim { extra_args, .. } if extra_args.len() == 3))
+            .count();
+        assert_eq!(safe_calls, 4, "expected 4 SelfCallOrSafeJsonPrim ops");
+
+        // Verify output shape keys are sorted: ["_id", "a", "m", "z"]!
+        let out_shape = obj_trace
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                IrOp::MaterializeObj { shape_id, slots } if slots.len() == 4 => Some(*shape_id),
+                _ => None,
+            })
+            .expect("expected 1 4-slot MaterializeObj");
+        let sorted_keys: Vec<&str> = vm
+            .heap
+            .shapes
+            .get(out_shape)
+            .prop_order
+            .iter()
+            .map(|&a| vm.interner.resolve(a))
+            .collect();
+        assert_eq!(sorted_keys, vec!["_id", "a", "m", "z"]);
+
+        let arr_trace = specialize_chunk(
+            &mut vm,
+            chunk_idx,
+            EntryKey::Arg0ArrayN { argc: 4 },
+            Value::UNDEFINED.bits(),
+            &[
+                arr_val.bits(),
+                arr_val.bits(),
+                empty_ctx.bits(),
+                Value::FALSE.bits(),
+            ],
+        )
+        .expect("specialize convexToJsonInternal Array");
+        assert!(arr_trace.ops.iter().any(|op| matches!(
+            op,
+            IrOp::MapDenseArraySelf {
+                prim_mode: PRIM_ID_SAFE_JSON,
+                extra_args,
+                ..
+            } if extra_args.len() == 3
+        )));
+    }
+
+    #[test]
+    fn rejects_value_dependent_sort_comparator_and_specializes_pinned_this_method() {
+        let mut vm = Vm::new();
+        let src = r#"
+            function sortByValue(obj) {
+                const entries = Object.entries(obj);
+                entries.sort(([k1, v1], [k2, v2]) => v1 - v2);
+                const out = {};
+                for (const [k, v] of entries) out[k] = v;
+                return out;
+            }
+            class Checker {
+                constructor(fields) { this.fields = fields; }
+                run(row) {
+                    const out = {};
+                    for (const [k, kind] of Object.entries(this.fields)) {
+                        const v = row[k];
+                        if (typeof v !== kind) return { ok: false };
+                        out[k] = v;
+                    }
+                    return { ok: true, value: out };
+                }
+            }
+            const checker = new Checker({ name: "string", age: "number" });
+            const row = { name: "Ian", age: 29 };
+            const nums = { a: 5, b: 2, c: 9 };
+        "#;
+        vm.eval(src).expect("eval script");
+
+        let sort_chunk = global_closure_chunk(&mut vm, "sortByValue");
+        let nums_atom = vm.interner.intern("nums");
+        let nums_val = vm.get_global(nums_atom).unwrap();
+        let nums_shape = vm.heap.objects[nums_val.as_obj_id().unwrap() as usize].shape;
+        assert!(
+            specialize_chunk(
+                &mut vm,
+                sort_chunk,
+                EntryKey::Arg0PlainShape(nums_shape),
+                Value::UNDEFINED.bits(),
+                &[nums_val.bits()],
+            )
+            .is_err(),
+            "comparator inspecting runtime slot values MUST reject compile-time sort"
+        );
+
+        let checker_atom = vm.interner.intern("checker");
+        let checker_val = vm.get_global(checker_atom).unwrap();
+        let checker_oid = checker_val.as_obj_id().unwrap();
+        let row_atom = vm.interner.intern("row");
+        let row_val = vm.get_global(row_atom).unwrap();
+        let row_shape = vm.heap.objects[row_val.as_obj_id().unwrap() as usize].shape;
+        let run_atom = vm.interner.intern("run");
+        let run_fn = vm
+            .heap
+            .get_prop_chain(checker_oid, run_atom)
+            .unwrap()
+            .0
+            .as_obj_id()
+            .unwrap();
+        let run_chunk = vm.heap.closures[vm.heap.objects[run_fn as usize].extra as usize].chunk_idx;
+        assert!(is_chunk_apex_candidate(&vm, run_chunk));
+        assert!(chunk_uses_this(&vm, run_chunk));
+
+        let trace = specialize_chunk(
+            &mut vm,
+            run_chunk,
+            EntryKey::ThisExactObjArg0PlainShape {
+                this_oid: checker_oid,
+                arg0_shape: row_shape,
+                argc: 1,
+            },
+            checker_val.bits(),
+            &[row_val.bits()],
+        )
+        .expect("specialize pinned-this Checker.run");
+        assert!(trace
+            .guards
+            .iter()
+            .any(|g| matches!(g, PrologueGuard::ThisExactBits(b) if *b == checker_val.bits())));
     }
 }

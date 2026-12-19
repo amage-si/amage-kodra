@@ -6,9 +6,11 @@
 //! - Sync `vm.objects_ptr`, `vm.objects_len`, `vm.array_headers_ptr`, `vm.overflow_headers_ptr`,
 //!   and `vm.poll_jit_gc_request()` after any heap allocation.
 
-use crate::ir::{EntryKey, APEX_DEOPT_BITS};
-use kodra_vm::heap::{ObjKind, FLAG_ARGUMENTS, FLAG_HAS_OWN_META};
-use kodra_vm::value::{TAG_OBJ, TAG_PRIM};
+use crate::ir::{
+    EntryKey, PrologueGuard, APEX_DEOPT_BITS, PRIM_ID_JSON, PRIM_ID_NONE, PRIM_ID_SAFE_JSON,
+};
+use kodra_vm::heap::{ObjKind, UpvalueState, FLAG_ARGUMENTS, FLAG_GC_FREE, FLAG_HAS_OWN_META};
+use kodra_vm::value::{TAG_INT, TAG_OBJ, TAG_PRIM};
 use kodra_vm::{Value, Vm, JIT_EXCEPTION_BITS};
 
 /// Compiled native Apex trace function signature:
@@ -40,11 +42,18 @@ impl DispatchEntry {
     };
 }
 
-/// Sentinel `key_lo` identifying the dense-Array specialization slot (`EntryKey::Arg0Array`).
+/// Sentinel `key_lo` identifying the dense-Array specialization slot (`EntryKey::Arg0Array` / `Arg0ArrayN`).
 pub const KEY_ARRAY_SENTINEL: u32 = u32::MAX - 1;
 
-/// Callback type invoked by [`apex_dispatch_1`] / [`apex_dispatch_2`] when an unseen shape
-/// arrives at runtime, compiling a fresh specialized trace on the fly in ~40–80 µs.
+/// Base `key_hi` for N-argument (`argc: 2..=4`) `arg0`-keyed entries (`key_hi = KEY_ARGC_N_BASE - argc`).
+/// Disjoint from `u32::MAX` (1-arg) and from all heap OIDs (`< 2^28`).
+pub const KEY_ARGC_N_BASE: u32 = u32::MAX - 10;
+
+/// Exclusive upper bound on `this_oid` for bit-packed pinned-`this` keys (`this_oid | (argc << 28)`).
+pub const PINNED_THIS_OID_LIMIT: u32 = 1 << 28;
+
+/// Callback type invoked by [`apex_dispatch_1`] / [`apex_dispatch_2`] / [`apex_dispatch_n`] when
+/// an unseen shape arrives at runtime, compiling a fresh specialized trace on the fly in ~40–80 µs.
 pub type CompileMissFn = fn(
     engine_ptr: *mut std::ffi::c_void,
     vm: &mut Vm,
@@ -57,15 +66,22 @@ pub type CompileMissFn = fn(
 /// Pinned, `#[repr(C)]` polymorphic dispatch table owned per Apex-active JS chunk.
 ///
 /// Accessed both from native x86-64 code (for fast inline lookup / self-recursion) and from
-/// thin C-ABI helpers (`apex_dispatch_1`, `apex_dispatch_2`, `apex_map_dense_array_self`).
+/// thin C-ABI helpers (`apex_dispatch_1`, `apex_dispatch_2`, `apex_dispatch_n`, `apex_map_dense_array_self_n`).
 #[repr(C)]
 pub struct ShapeDispatchTable {
     pub chunk_idx: u32,
     pub len: u32,
-    /// `1` iff this chunk is proven pure-identity on all `JsonPrim` values.
+    /// `0` = none, `1` = `JsonPrim` identity, `2` = `SafeJsonPrim` identity.
     pub is_prim_identity: u8,
     /// `1` iff this chunk has been blacklisted after failing specialization too many times.
     pub blacklisted: u8,
+    /// `1` iff this chunk uses `this` (pinned-`this` method dispatch).
+    pub uses_this: u8,
+    /// Bitmask of formal args `0..4` whose values are observed by at least one compiled trace.
+    pub observed_args_mask: u8,
+    /// Bitmask of formal args `1..4` erased to `""` on recursive self-calls (dead error context).
+    pub erased_str_args_mask: u8,
+    pub _pad: u8,
     pub miss_failures: u16,
     /// Opaque pointer back to the owning `ApexEngine` for on-the-fly shape compilation.
     pub engine_ptr: *mut std::ffi::c_void,
@@ -73,6 +89,8 @@ pub struct ShapeDispatchTable {
     /// Fallback Baseline/Tier-2 `JitFn` pointer (if installed) for seamless zero-cost deopt.
     pub fallback_jit: Option<kodra_vm::JitFn>,
     pub entries: [DispatchEntry; DISPATCH_SLOTS],
+    /// Preconditions required for `PRIM_ID_SAFE_JSON` top-level primitive bypass soundness.
+    pub prim_guards: Vec<PrologueGuard>,
 }
 
 impl ShapeDispatchTable {
@@ -84,14 +102,79 @@ impl ShapeDispatchTable {
         Self {
             chunk_idx,
             len: 0,
-            is_prim_identity: 0,
+            is_prim_identity: PRIM_ID_NONE,
             blacklisted: 0,
+            uses_this: 0,
+            observed_args_mask: 0,
+            erased_str_args_mask: 0,
+            _pad: 0,
             miss_failures: 0,
             engine_ptr,
             compile_miss: Some(compile_miss),
             fallback_jit: None,
             entries: [DispatchEntry::EMPTY; DISPATCH_SLOTS],
+            prim_guards: Vec::new(),
         }
+    }
+
+    /// Verify all `prim_guards` hold against live `vm` state (used for sound `PRIM_ID_SAFE_JSON` bypass).
+    #[inline]
+    pub fn prim_guards_hold(&self, vm: &Vm) -> bool {
+        for g in &self.prim_guards {
+            match *g {
+                PrologueGuard::ProtoEpoch(exp) => {
+                    if vm.proto_epoch != exp {
+                        return false;
+                    }
+                }
+                PrologueGuard::GlobalEq {
+                    atom_id,
+                    expected_bits,
+                } => {
+                    let ok = vm
+                        .global_slots
+                        .get(atom_id as usize)
+                        .is_some_and(|v| v.bits() == expected_bits);
+                    if !ok {
+                        return false;
+                    }
+                }
+                PrologueGuard::UpvalueEq {
+                    uv_idx,
+                    expected_bits,
+                } => {
+                    if vm.jit_closure_uv_ptr.is_null() {
+                        return false;
+                    }
+                    let uv_id = unsafe { *vm.jit_closure_uv_ptr.add(uv_idx as usize) };
+                    let ok = matches!(
+                        vm.heap.upvalues.get(uv_id as usize),
+                        Some(&UpvalueState::Closed(v)) if v.bits() == expected_bits
+                    );
+                    if !ok {
+                        return false;
+                    }
+                }
+                PrologueGuard::ObjSlotEq {
+                    obj_oid,
+                    shape_id,
+                    slot,
+                    expected_bits,
+                } => {
+                    let Some(obj) = vm.heap.objects.get(obj_oid as usize) else {
+                        return false;
+                    };
+                    if obj.shape != shape_id || (obj.flags & FLAG_GC_FREE) != 0 {
+                        return false;
+                    }
+                    if vm.heap.get_slot(obj_oid, slot).bits() != expected_bits {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     #[inline(always)]
@@ -136,6 +219,20 @@ impl ShapeDispatchTable {
 #[inline(always)]
 pub fn is_json_prim_bits(bits: u64) -> bool {
     bits < TAG_OBJ && bits != Value::UNDEFINED.bits() && bits != Value::EMPTY.bits()
+}
+
+/// Returns `true` iff `bits` is a safe JSON primitive (`null | bool | int | finite non-`-0.0` f64 | string`).
+#[inline(always)]
+pub fn is_safe_json_prim_bits(bits: u64) -> bool {
+    if bits >= TAG_OBJ || bits == Value::UNDEFINED.bits() || bits == Value::EMPTY.bits() {
+        return false;
+    }
+    if bits < TAG_INT {
+        // Raw IEEE-754 f64: reject NaN/±Infinity (exponent 0x7ff) and -0.0 (0x8000_0000_0000_0000).
+        (bits & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000 && bits != 0x8000_0000_0000_0000
+    } else {
+        true
+    }
 }
 
 #[inline(always)]
@@ -195,113 +292,137 @@ pub unsafe extern "C" fn apex_materialize_array(
     Value::from_obj_id(oid).bits()
 }
 
-/// Polymorphic 1-argument Apex dispatch (`self(arg0)` or cross-chunk `target(arg0)`).
+/// Generic polymorphic N-argument (`argc: 1..=4`) Apex dispatch preserving real `this_bits`.
 ///
-/// 1. Fast-paths `JsonPrim` identity when `table.is_prim_identity != 0`.
-/// 2. Checks recursion depth (`vm.jit_depth < vm.effective_max_call_depth`).
-/// 3. Looks up `(shape_id | KEY_ARRAY_SENTINEL)` in `table.entries`.
+/// 1. Fast-paths `JsonPrim` / `SafeJsonPrim` identity when `uses_this == 0`.
+/// 2. Checks recursion depth (`vm.jit_depth < vm.effective_max_call_depth`) and heap pressure.
+/// 3. Computes `(key_lo, key_hi, EntryKey)` cleanly without key-space collisions across arities.
 /// 4. On miss, compiles a specialized trace on the fly via `table.compile_miss` and caches it!
 /// 5. Returns [`APEX_DEOPT_BITS`] if ineligible, under heap pressure, or depth exceeded.
-pub unsafe extern "C" fn apex_dispatch_1(
+pub unsafe extern "C" fn apex_dispatch_n(
     vm: *mut Vm,
     table_ptr: *mut ShapeDispatchTable,
-    arg0_bits: u64,
+    this_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
 ) -> u64 {
-    let table = unsafe { &mut *table_ptr };
-    if table.is_prim_identity != 0 && is_json_prim_bits(arg0_bits) {
-        return arg0_bits;
+    if argc == 0 || argc > 4 || args_ptr.is_null() {
+        return APEX_DEOPT_BITS;
     }
+    let table = unsafe { &mut *table_ptr };
     let vm_ref = unsafe { &mut *vm };
+    let arg0_bits = unsafe { *args_ptr };
+
+    if table.uses_this == 0 {
+        if table.is_prim_identity == PRIM_ID_JSON && is_json_prim_bits(arg0_bits) {
+            return arg0_bits;
+        }
+        if table.is_prim_identity == PRIM_ID_SAFE_JSON
+            && is_safe_json_prim_bits(arg0_bits)
+            && table.prim_guards_hold(vm_ref)
+        {
+            return arg0_bits;
+        }
+    }
+
     if vm_ref.jit_depth >= vm_ref.effective_max_call_depth.min(128) || under_heap_pressure(vm_ref) {
         return APEX_DEOPT_BITS;
     }
-    let Some(oid) = Value::from_bits(arg0_bits).as_obj_id() else {
+
+    let Some(oid0) = Value::from_bits(arg0_bits).as_obj_id() else {
         return APEX_DEOPT_BITS;
     };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
-    let (key_lo, entry_key) = match obj.kind {
-        ObjKind::Plain if (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0 => {
-            (obj.shape, EntryKey::Arg0PlainShape(obj.shape))
-        }
-        ObjKind::Array
-            if (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
-                && vm_ref.has_sparse_arrays == 0 =>
-        {
-            (KEY_ARRAY_SENTINEL, EntryKey::Arg0Array)
-        }
-        _ => return APEX_DEOPT_BITS,
-    };
+    let obj0 = unsafe { *vm_ref.heap.objects.get_unchecked(oid0 as usize) };
+    let obj0_clean_plain =
+        obj0.kind == ObjKind::Plain && (obj0.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0;
+    let obj0_clean_arr = obj0.kind == ObjKind::Array
+        && (obj0.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+        && vm_ref.has_sparse_arrays == 0;
 
-    let func = if let Some(f) = table.lookup(key_lo, u32::MAX) {
-        f
-    } else if table.blacklisted == 0 {
-        let Some(compile_fn) = table.compile_miss else {
+    let (key_lo, key_hi, entry_key) = if table.uses_this != 0 {
+        let Some(this_oid) = Value::from_bits(this_bits).as_obj_id() else {
             return APEX_DEOPT_BITS;
         };
-        let args = [arg0_bits];
-        match compile_fn(
-            table.engine_ptr,
-            vm_ref,
-            table.chunk_idx,
-            entry_key,
-            Value::UNDEFINED.bits(),
-            &args,
-        ) {
-            Some(f) => {
-                table.insert(key_lo, u32::MAX, f);
-                f
+        if this_oid >= PINNED_THIS_OID_LIMIT || !obj0_clean_plain {
+            return APEX_DEOPT_BITS;
+        }
+        (
+            obj0.shape,
+            this_oid | (argc << 28),
+            EntryKey::ThisExactObjArg0PlainShape {
+                this_oid,
+                arg0_shape: obj0.shape,
+                argc: argc as u8,
+            },
+        )
+    } else if argc == 1 {
+        if obj0_clean_plain {
+            (obj0.shape, u32::MAX, EntryKey::Arg0PlainShape(obj0.shape))
+        } else if obj0_clean_arr {
+            (KEY_ARRAY_SENTINEL, u32::MAX, EntryKey::Arg0Array)
+        } else {
+            return APEX_DEOPT_BITS;
+        }
+    } else if argc == 2 {
+        let arg1_bits = unsafe { *args_ptr.add(1) };
+        let arg1_clean_plain_shape = Value::from_bits(arg1_bits).as_obj_id().and_then(|o1| {
+            let obj1 = unsafe { *vm_ref.heap.objects.get_unchecked(o1 as usize) };
+            if obj1.kind == ObjKind::Plain
+                && (obj1.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+            {
+                Some(obj1.shape)
+            } else {
+                None
             }
-            None => {
-                table.miss_failures = table.miss_failures.saturating_add(1);
-                if table.miss_failures >= 8 {
-                    table.blacklisted = 1;
-                }
-                return APEX_DEOPT_BITS;
-            }
+        });
+        if obj0_clean_plain && arg1_clean_plain_shape.is_some() && oid0 < PINNED_THIS_OID_LIMIT {
+            let s1 = arg1_clean_plain_shape.unwrap();
+            (
+                s1,
+                oid0,
+                EntryKey::Arg0ExactObjArg1PlainShape {
+                    arg0_oid: oid0,
+                    arg1_shape: s1,
+                },
+            )
+        } else if obj0_clean_plain {
+            (
+                obj0.shape,
+                KEY_ARGC_N_BASE - 2,
+                EntryKey::Arg0PlainShapeN {
+                    shape: obj0.shape,
+                    argc: 2,
+                },
+            )
+        } else if obj0_clean_arr {
+            (
+                KEY_ARRAY_SENTINEL,
+                KEY_ARGC_N_BASE - 2,
+                EntryKey::Arg0ArrayN { argc: 2 },
+            )
+        } else {
+            return APEX_DEOPT_BITS;
         }
     } else {
-        return APEX_DEOPT_BITS;
-    };
-
-    let args = [arg0_bits];
-    vm_ref.jit_depth += 1;
-    let res = unsafe { func(vm, table_ptr, Value::UNDEFINED.bits(), args.as_ptr(), 1) };
-    vm_ref.jit_depth -= 1;
-    res
-}
-
-/// Polymorphic 2-argument Apex dispatch (`target(arg0, arg1)`).
-pub unsafe extern "C" fn apex_dispatch_2(
-    vm: *mut Vm,
-    table_ptr: *mut ShapeDispatchTable,
-    arg0_bits: u64,
-    arg1_bits: u64,
-) -> u64 {
-    let table = unsafe { &mut *table_ptr };
-    let vm_ref = unsafe { &mut *vm };
-    if vm_ref.jit_depth >= vm_ref.effective_max_call_depth.min(128) || under_heap_pressure(vm_ref) {
-        return APEX_DEOPT_BITS;
-    }
-    let (Some(o0), Some(o1)) = (
-        Value::from_bits(arg0_bits).as_obj_id(),
-        Value::from_bits(arg1_bits).as_obj_id(),
-    ) else {
-        return APEX_DEOPT_BITS;
-    };
-    let obj0 = unsafe { *vm_ref.heap.objects.get_unchecked(o0 as usize) };
-    let obj1 = unsafe { *vm_ref.heap.objects.get_unchecked(o1 as usize) };
-    if obj0.kind != ObjKind::Plain
-        || obj1.kind != ObjKind::Plain
-        || (obj0.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) != 0
-        || (obj1.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) != 0
-    {
-        return APEX_DEOPT_BITS;
-    }
-    let key_hi = o0;
-    let key_lo = obj1.shape;
-    let entry_key = EntryKey::Arg0ExactObjArg1PlainShape {
-        arg0_oid: o0,
-        arg1_shape: obj1.shape,
+        // argc == 3 || argc == 4
+        if obj0_clean_plain {
+            (
+                obj0.shape,
+                KEY_ARGC_N_BASE - argc,
+                EntryKey::Arg0PlainShapeN {
+                    shape: obj0.shape,
+                    argc: argc as u8,
+                },
+            )
+        } else if obj0_clean_arr {
+            (
+                KEY_ARRAY_SENTINEL,
+                KEY_ARGC_N_BASE - argc,
+                EntryKey::Arg0ArrayN { argc: argc as u8 },
+            )
+        } else {
+            return APEX_DEOPT_BITS;
+        }
     };
 
     let func = if let Some(f) = table.lookup(key_lo, key_hi) {
@@ -310,14 +431,14 @@ pub unsafe extern "C" fn apex_dispatch_2(
         let Some(compile_fn) = table.compile_miss else {
             return APEX_DEOPT_BITS;
         };
-        let args = [arg0_bits, arg1_bits];
+        let args_slice = unsafe { std::slice::from_raw_parts(args_ptr, argc as usize) };
         match compile_fn(
             table.engine_ptr,
             vm_ref,
             table.chunk_idx,
             entry_key,
-            Value::UNDEFINED.bits(),
-            &args,
+            this_bits,
+            args_slice,
         ) {
             Some(f) => {
                 table.insert(key_lo, key_hi, f);
@@ -335,28 +456,54 @@ pub unsafe extern "C" fn apex_dispatch_2(
         return APEX_DEOPT_BITS;
     };
 
-    let args = [arg0_bits, arg1_bits];
     vm_ref.jit_depth += 1;
-    let res = unsafe { func(vm, table_ptr, Value::UNDEFINED.bits(), args.as_ptr(), 2) };
+    let res = unsafe { func(vm, table_ptr, this_bits, args_ptr, argc) };
     vm_ref.jit_depth -= 1;
     res
 }
 
-/// Fast dense `arr.map(v => self(v))` helper invoked by [`crate::ir::IrOp::MapDenseArraySelf`].
-///
-/// - Zero closure allocation!
-/// - Zero `Array.prototype.map` call!
-/// - When `prim_identity != 0`, primitive elements (`null | bool | int | f64 | string`) copy
-///   directly in a tight loop without calling [`apex_dispatch_1`].
-/// - Non-primitive elements dispatch directly through [`apex_dispatch_1`] (which hits compiled
-///   shape-specialized traces for nested objects & arrays!).
-/// - Returns [`APEX_DEOPT_BITS`] on holes, sparse arrays, heap pressure, or inner deopt.
-pub unsafe extern "C" fn apex_map_dense_array_self(
+/// Polymorphic 1-argument Apex dispatch (`self(arg0)` or cross-chunk `target(arg0)`).
+pub unsafe extern "C" fn apex_dispatch_1(
     vm: *mut Vm,
     table_ptr: *mut ShapeDispatchTable,
-    arr_bits: u64,
-    prim_identity: u32,
+    arg0_bits: u64,
 ) -> u64 {
+    let args = [arg0_bits];
+    unsafe { apex_dispatch_n(vm, table_ptr, Value::UNDEFINED.bits(), args.as_ptr(), 1) }
+}
+
+/// Polymorphic 2-argument Apex dispatch (`target(arg0, arg1)`).
+pub unsafe extern "C" fn apex_dispatch_2(
+    vm: *mut Vm,
+    table_ptr: *mut ShapeDispatchTable,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let args = [arg0_bits, arg1_bits];
+    unsafe { apex_dispatch_n(vm, table_ptr, Value::UNDEFINED.bits(), args.as_ptr(), 2) }
+}
+
+/// Fast dense `arr.map((v, i) => self(v, extra_args...))` helper invoked by
+/// [`crate::ir::IrOp::MapDenseArraySelf`].
+///
+/// - `mode_and_argc`: low byte = `prim_mode` (`0` = none, `1` = `JsonPrim`, `2` = `SafeJsonPrim`),
+///   byte 1 = `extra_argc` (`0..=3`, passed via `extra_args_ptr`).
+/// - Zero closure allocation, zero `Array.prototype.map` call!
+/// - Copies primitives inline with ZERO calls when `prim_mode != 0`.
+/// - Dispatches non-primitives directly through [`apex_dispatch_n`] preserving `this_bits` & `extra_args`.
+pub unsafe extern "C" fn apex_map_dense_array_self_n(
+    vm: *mut Vm,
+    table_ptr: *mut ShapeDispatchTable,
+    this_bits: u64,
+    arr_bits: u64,
+    extra_args_ptr: *const u64,
+    mode_and_argc: u32,
+) -> u64 {
+    let prim_mode = (mode_and_argc & 0xFF) as u8;
+    let extra_argc = ((mode_and_argc >> 8) & 0xFF) as usize;
+    if extra_argc > 3 || (extra_argc > 0 && extra_args_ptr.is_null()) {
+        return APEX_DEOPT_BITS;
+    }
     let Some(oid) = Value::from_bits(arr_bits).as_obj_id() else {
         return APEX_DEOPT_BITS;
     };
@@ -381,6 +528,21 @@ pub unsafe extern "C" fn apex_map_dense_array_self(
         return Value::from_obj_id(out_oid).bits();
     }
 
+    let mut call_buf = [0u64; 4];
+    for k in 0..extra_argc {
+        call_buf[1 + k] = unsafe { *extra_args_ptr.add(k) };
+    }
+    let total_argc = (1 + extra_argc) as u32;
+
+    #[inline(always)]
+    fn is_fast_prim(prim_mode: u8, b: u64) -> bool {
+        match prim_mode {
+            PRIM_ID_JSON => is_json_prim_bits(b),
+            PRIM_ID_SAFE_JSON => is_safe_json_prim_bits(b),
+            _ => false,
+        }
+    }
+
     // Stack-buffered fast path for common small arrays (`<= 32` elements, e.g. tags, badges, pairs).
     if len <= 32 {
         let mut src_buf = [0u64; 32];
@@ -398,13 +560,15 @@ pub unsafe extern "C" fn apex_map_dense_array_self(
                 src_buf[i] = b;
             }
         }
-        let fast_prim = prim_identity != 0;
         for i in 0..len {
             let b = src_buf[i];
-            if fast_prim && is_json_prim_bits(b) {
+            if is_fast_prim(prim_mode, b) {
                 dst_buf[i] = Value::from_bits(b);
             } else {
-                let r = unsafe { apex_dispatch_1(vm, table_ptr, b) };
+                call_buf[0] = b;
+                let r = unsafe {
+                    apex_dispatch_n(vm, table_ptr, this_bits, call_buf.as_ptr(), total_argc)
+                };
                 if r == APEX_DEOPT_BITS || r == JIT_EXCEPTION_BITS {
                     return r;
                 }
@@ -437,12 +601,14 @@ pub unsafe extern "C" fn apex_map_dense_array_self(
         v
     };
     let mut dst_vals = Vec::with_capacity(len);
-    let fast_prim = prim_identity != 0;
     for b in src_vals {
-        if fast_prim && is_json_prim_bits(b) {
+        if is_fast_prim(prim_mode, b) {
             dst_vals.push(Value::from_bits(b));
         } else {
-            let r = unsafe { apex_dispatch_1(vm, table_ptr, b) };
+            call_buf[0] = b;
+            let r = unsafe {
+                apex_dispatch_n(vm, table_ptr, this_bits, call_buf.as_ptr(), total_argc)
+            };
             if r == APEX_DEOPT_BITS || r == JIT_EXCEPTION_BITS {
                 return r;
             }
@@ -456,6 +622,25 @@ pub unsafe extern "C" fn apex_map_dense_array_self(
     vm_mut.array_headers_ptr = vm_mut.heap.array_headers.as_ptr();
     vm_mut.poll_jit_gc_request();
     Value::from_obj_id(out_oid).bits()
+}
+
+/// 1-arg wrapper for [`apex_map_dense_array_self_n`].
+pub unsafe extern "C" fn apex_map_dense_array_self(
+    vm: *mut Vm,
+    table_ptr: *mut ShapeDispatchTable,
+    arr_bits: u64,
+    prim_mode: u32,
+) -> u64 {
+    unsafe {
+        apex_map_dense_array_self_n(
+            vm,
+            table_ptr,
+            Value::UNDEFINED.bits(),
+            arr_bits,
+            std::ptr::null(),
+            prim_mode & 0xFF,
+        )
+    }
 }
 
 /// Thin numeric helper for `f64` fallback in `GuardNumCmp` / `AddNum` / `SubNum` / `MulNum`.

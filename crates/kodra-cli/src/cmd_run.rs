@@ -41,8 +41,21 @@ pub fn make_vm(use_jit: bool, capture_output: bool) -> Vm {
         vm.max_output_bytes = DEFAULT_JSON_OUTPUT_BUDGET;
     }
     if use_jit {
-        // LazyCraneliftJit avoids Cranelift initialization cost on cold/short scripts!
-        vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
+        match env::var("KODRA_APEX").ok().as_deref() {
+            Some("pure") | Some("apex") | Some("1") => {
+                // 100% Zero-Cranelift: Baseline + Kodra Apex Shape-Supercompiler + Loop Compiler.
+                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
+            }
+            Some("hybrid") => {
+                vm.set_jit_backend(Box::new(kodra_apex::HybridApexBackend::new(
+                    LazyCraneliftJit::new(),
+                )));
+            }
+            _ => {
+                // LazyCraneliftJit avoids Cranelift initialization cost on cold/short scripts!
+                vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
+            }
+        }
     }
     vm
 }
