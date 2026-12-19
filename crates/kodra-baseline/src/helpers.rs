@@ -6,6 +6,12 @@
 
 use kodra_ast::{atoms, Atom};
 use kodra_vm::heap::{ObjKind, UpvalueState, NO_OVERFLOW};
+use kodra_vm::jit_fastpaths::{
+    jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast, jit_map_get_fast,
+    jit_object_keys_fast, jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast,
+    jit_set_has_fast, jit_str_char_code_at_method_fast, jit_str_index_of_from_fast,
+    jit_str_slice2_fast, jit_str_starts_with_pos_fast,
+};
 use kodra_vm::{
     jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
     FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS, PROP_STUB_MISSING,
@@ -23,6 +29,234 @@ pub const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 
 /// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `GetProp` IC.
 pub const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_HAS_OWN_META as u32) << 8) | 0x00FF;
 
+/// `CallIcCell.flags0` / `flags1` dispatch tags:
+/// - `0`: strict/arrow/safe-sloppy JS closure (any `this` ok -> falls straight through!)
+/// - `1`: sloppy JS closure requiring `TAG_OBJ` `this` (`SF == 0` after `test edx, edx`)
+/// - `0x8000_0000`: uniform direct native built-in fast path (`SF == 1` after `test edx, edx` -> branchless call!)
+pub const CALL_IC_FLAG_JS_SAFE_THIS: u32 = 0;
+pub const CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS: u32 = 1;
+pub const CALL_IC_FLAG_NATIVE: u32 = 0x8000_0000;
+
+/// 2-way GC-sound inline cache cell for `Op::Call` & `Op::CallThis` (exact 64-byte L1 cache line).
+///
+/// Caches `(callee_bits, target_ptr, chunk_idx, flags)` guarded by `vm.heap.total_gc_runs == gc_gen`.
+/// - For JS closures (`flags <= 1`): `target_ptr` holds `ClosureHeader.uv_ptr` and `chunk_idx` holds
+///   `ClosureHeader.chunk_idx`. The JIT ALWAYS reloads `vm.jit_entries_ptr[chunk_idx]` live on every
+///   hit so live Tier-1 -> Tier-2 upgrades are picked up on the very next call with zero stale pointers.
+/// - For direct native built-ins (`flags == CALL_IC_FLAG_NATIVE`): `target_ptr` holds the uniform
+///   C-ABI fast-path helper pointer and `chunk_idx == u32::MAX`.
+/// - Once `miss_count` reaches 6 in the same GC gen, the site latches megamorphic (`gc_gen = u64::MAX`,
+///   `mega = 1`): future calls take 1 perfectly predicted branch straight to direct closure dispatch
+///   with zero Way-0/Way-1 mispredictions and zero cell writes!
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CallIcCell {
+    pub gc_gen: u64,
+    pub callee0: u64,
+    pub target0: u64,
+    pub chunk0: u32,
+    pub flags0: u32,
+    pub callee1: u64,
+    pub target1: u64,
+    pub chunk1: u32,
+    pub flags1: u32,
+    pub fb_count: u8,
+    pub mega: u8,
+    pub _pad: [u8; 2],
+    pub miss_count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CallIcCell>() == 64);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, gc_gen) == 0);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, callee0) == 8);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, target0) == 16);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, chunk0) == 24);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, flags0) == 28);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, callee1) == 32);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, target1) == 40);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, chunk1) == 48);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, flags1) == 52);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, fb_count) == 56);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, mega) == 57);
+const _: () = assert!(std::mem::offset_of!(CallIcCell, miss_count) == 60);
+
+impl CallIcCell {
+    pub const EMPTY: Self = Self {
+        gc_gen: u64::MAX,
+        callee0: Value::EMPTY.bits(),
+        target0: 0,
+        chunk0: u32::MAX,
+        flags0: 0,
+        callee1: Value::EMPTY.bits(),
+        target1: 0,
+        chunk1: u32::MAX,
+        flags1: 0,
+        fb_count: 0,
+        mega: 0,
+        _pad: [0; 2],
+        miss_count: 0,
+    };
+
+    #[inline(always)]
+    fn insert_mru(&mut self, gc_gen: u64, callee: u64, target: u64, chunk: u32, flags: u32) {
+        if self.gc_gen != gc_gen {
+            self.gc_gen = gc_gen;
+            self.miss_count = 1;
+            self.callee1 = Value::EMPTY.bits();
+            self.target1 = 0;
+            self.chunk1 = u32::MAX;
+            self.flags1 = 0;
+        } else if self.callee0 != callee {
+            self.miss_count = self.miss_count.saturating_add(1);
+            self.callee1 = self.callee0;
+            self.target1 = self.target0;
+            self.chunk1 = self.chunk0;
+            self.flags1 = self.flags0;
+        }
+        self.callee0 = callee;
+        self.target0 = target;
+        self.chunk0 = chunk;
+        self.flags0 = flags;
+    }
+}
+
+/// Uniform `(vm, _this, arg0)` wrappers so `Array.isArray(x)`, `Object.keys(x)`, and
+/// `Reflect.ownKeys(x)` share the exact same branchless SysV calling convention as all other
+/// `CallThis` 1-arg native built-ins (`rdi=vm, rsi=this, rdx=arg0, rcx=EMPTY`).
+extern "C" fn baseline_array_is_array_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_array_is_array_fast(vm, arg0)
+}
+
+extern "C" fn baseline_object_keys_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_object_keys_fast(vm, arg0)
+}
+
+extern "C" fn baseline_reflect_own_keys_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_reflect_own_keys_fast(vm, arg0)
+}
+
+/// Cold-path resolver for direct native built-in calls (`ObjKind::NativeFn`) in `CallIcCell`.
+/// Runs ONCE per monomorphic built-in call site per GC (never allocates, never throws, never moves
+/// `objects_ptr`). JS closures NEVER call this helper — they resolve & fill `CallIcCell` 100% inline!
+///
+/// `packed_meta = (is_method << 8) | (argc & 0xFF)`.
+/// Returns `1` iff Way 0 of `*cell_ptr` was populated with a direct native built-in fast path.
+#[cold]
+pub extern "C" fn baseline_call_ic_resolve_native(
+    vm: *const Vm,
+    cell_ptr: *mut CallIcCell,
+    callee_bits: u64,
+    packed_meta: u32,
+) -> u32 {
+    let cell = unsafe { &mut *cell_ptr };
+    if cell.mega != 0 {
+        return 0;
+    }
+    let Some(oid) = Value::from_bits(callee_bits).as_obj_id() else {
+        return 0;
+    };
+    let vm_ref = unsafe { &*vm };
+    let hdr = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if hdr.kind != ObjKind::NativeFn {
+        return 0;
+    }
+    let is_method = (packed_meta >> 8) != 0;
+    let argc = (packed_meta & 0xFF) as u8;
+    let hit: Option<usize> = if is_method {
+        match argc {
+            0 => {
+                if oid == vm_ref.orig_array_pop_oid {
+                    Some(jit_array_pop_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_char_code_at_oid {
+                    Some(jit_str_char_code_at_method_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_slice_oid {
+                    Some(jit_str_slice2_fast as *const () as usize)
+                } else {
+                    None
+                }
+            }
+            1 => {
+                if oid == vm_ref.orig_array_push_oid {
+                    Some(jit_array_push1_fast as *const () as usize)
+                } else if oid == vm_ref.orig_regexp_test_oid {
+                    Some(jit_regexp_test_fast as *const () as usize)
+                } else if oid == vm_ref.orig_regexp_exec_oid {
+                    Some(jit_regexp_exec_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_char_code_at_oid {
+                    Some(jit_str_char_code_at_method_fast as *const () as usize)
+                } else if oid == vm_ref.orig_map_get_oid {
+                    Some(jit_map_get_fast as *const () as usize)
+                } else if oid == vm_ref.orig_set_has_oid {
+                    Some(jit_set_has_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_slice_oid {
+                    Some(jit_str_slice2_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_index_of_oid {
+                    Some(jit_str_index_of_from_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_starts_with_oid {
+                    Some(jit_str_starts_with_pos_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_is_array_oid {
+                    Some(baseline_array_is_array_method as *const () as usize)
+                } else if oid == vm_ref.orig_object_keys_oid {
+                    Some(baseline_object_keys_method as *const () as usize)
+                } else if oid == vm_ref.orig_reflect_own_keys_oid {
+                    Some(baseline_reflect_own_keys_method as *const () as usize)
+                } else {
+                    None
+                }
+            }
+            2 => {
+                if oid == vm_ref.orig_str_slice_oid {
+                    Some(jit_str_slice2_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_index_of_oid {
+                    Some(jit_str_index_of_from_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_starts_with_oid {
+                    Some(jit_str_starts_with_pos_fast as *const () as usize)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else if argc == 1 {
+        if oid == vm_ref.orig_array_is_array_oid {
+            Some(jit_array_is_array_fast as *const () as usize)
+        } else if oid == vm_ref.orig_object_keys_oid {
+            Some(jit_object_keys_fast as *const () as usize)
+        } else if oid == vm_ref.orig_reflect_own_keys_oid {
+            Some(jit_reflect_own_keys_fast as *const () as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(fn_addr) = hit {
+        cell.insert_mru(
+            vm_ref.heap.total_gc_runs as u64,
+            callee_bits,
+            fn_addr as u64,
+            u32::MAX,
+            CALL_IC_FLAG_NATIVE,
+        );
+        return 1;
+    }
+    0
+}
+
+/// Fast `Op::CreateClosure` for arrow/method closures with 0 upvalues and default `.length`:
+/// skips `init_closure_proto` (proven no-op at compile time) and updates only the 3 affected VM
+/// arena pointers (`objects_ptr`, `objects_len`, `closure_headers_ptr`).
+pub extern "C" fn baseline_create_closure_arrow_no_uv(vm: *mut Vm, target_chunk: u32) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let oid = vm_ref.heap.alloc_closure(target_chunk, Vec::new());
+    vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+    vm_ref.objects_len = vm_ref.heap.objects.len();
+    vm_ref.closure_headers_ptr = vm_ref.heap.closure_headers.as_ptr();
+    vm_ref.poll_jit_gc_request();
+    Value::from_obj_id(oid).bits()
+}
+
 /// 4-way runtime inline cache cell for `Op::GetProp` (supports inline own, overflow own, & prototype).
 /// Fits in a single 64-byte L1 cache line (56 bytes) with a shared `epoch` for prototype ways!
 ///
@@ -30,6 +264,7 @@ pub const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_HAS_OWN_META as u32) << 8) | 0x
 /// - `bit 31 == 0 && bit 30 == 0`: inline own slot byte offset (`16..=56`).
 /// - `bit 31 == 1`: overflow own slot byte offset = `off & 0x7FFF_FFFF`.
 /// - `bit 30 == 1`: prototype property lookup (`slot = off & 0x3FFF_FFFF`, guarded by `vm.proto_epoch == epoch`).
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct PropIcCell {
     pub shapes: [u32; 4],
@@ -93,6 +328,7 @@ impl PropIcCell {
 /// - `bit 31 == 1`: overflow own overwrite byte offset = `off & 0x7FFF_FFFF`.
 /// - `bit 30 == 1`: inline own shape transition (`byte_off = off & 0x3FFF_FFFF`,
 ///   `obj.shape = new_shape`, guarded by `vm.proto_epoch == epoch`).
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SetPropIcCell {
     pub shape0: u32,
@@ -624,15 +860,12 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
     let cell = unsafe { &mut *cell_ptr };
     if hdr.shape == old_shape {
         if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-            if (slot as usize) < INLINE_SLOTS {
-                cell.insert_mru(
-                    vm_ref.ic_valid_epoch,
-                    old_shape,
-                    sid,
-                    16u32 + (slot as u32) * 8,
-                    old_shape,
-                );
-            }
+            let enc = if (slot as usize) < INLINE_SLOTS {
+                16u32 + (slot as u32) * 8
+            } else {
+                0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+            };
+            cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, old_shape);
         }
     } else {
         let old_sh = vm_ref.heap.shapes.get(old_shape);
@@ -1055,10 +1288,14 @@ pub extern "C" fn baseline_create_closure_with_cells(
     max_regs: u32,
 ) -> u64 {
     let vm_ref = unsafe { &mut *vm };
-    let descs = vm_ref.program.chunks[target_chunk as usize].upvalues.clone();
+    let tch = &vm_ref.program.chunks[target_chunk as usize];
+    let no_proto_init = (tch.is_arrow || tch.is_method)
+        && !tch.is_generator
+        && !tch.is_async
+        && tch.fn_length == tch.param_count;
     let max_r = max_regs as usize;
-    let mut uvs = Vec::with_capacity(descs.len());
-    for d in descs {
+    let mut uvs = Vec::with_capacity(tch.upvalues.len());
+    for &d in &tch.upvalues {
         let uv_id = if d.is_local {
             let r = d.index as usize;
             debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
@@ -1080,8 +1317,16 @@ pub extern "C" fn baseline_create_closure_with_cells(
         uvs.push(uv_id);
     }
     let oid = vm_ref.heap.alloc_closure(target_chunk, uvs);
-    vm_ref.init_closure_proto(oid, target_chunk as usize);
-    vm_ref.sync_jit_ptrs();
+    if no_proto_init {
+        vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+        vm_ref.objects_len = vm_ref.heap.objects.len();
+        vm_ref.closure_headers_ptr = vm_ref.heap.closure_headers.as_ptr();
+        vm_ref.upvalues_ptr = vm_ref.heap.upvalues.as_mut_ptr();
+        vm_ref.poll_jit_gc_request();
+    } else {
+        vm_ref.init_closure_proto(oid, target_chunk as usize);
+        vm_ref.sync_jit_ptrs();
+    }
     Value::from_obj_id(oid).bits()
 }
 

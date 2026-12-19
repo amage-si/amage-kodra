@@ -5,7 +5,7 @@
 
 use std::ptr;
 
-const SLAB_SIZE: usize = 64 * 1024;
+const SLAB_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
 const FN_ALIGN: usize = 16;
 
