@@ -268,8 +268,9 @@ pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
             | Op::CallSpread
             | Op::ConstructSpread => return false,
             Op::LoadSuperCtor => {
-                // Only pure scalar TDZ / named-fn-expr sub-ops allowed; reject `super()`/`with`.
-                if !matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20) {
+                // Only pure scalar TDZ sub-ops allowed; reject `super()`/`with` AND flag 2
+                // (named-fn-expr self-ref reads `VM_JIT_CLOSURE_OBJ_OFF`, which holds the caller).
+                if !matches!(ins.flags, 5 | 6 | 9 | 13 | 20) {
                     return false;
                 }
             }
