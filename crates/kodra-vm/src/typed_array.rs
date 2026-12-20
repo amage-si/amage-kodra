@@ -48,6 +48,16 @@ const PROP_AB_IMMUTABLE: &str = "\x01ab:immutable";
 /// Returns `true` iff `ab_oid` is an immutable `ArrayBuffer`.
 #[inline]
 pub fn is_array_buffer_immutable(vm: &Vm, ab_oid: u32) -> bool {
+    let Some(obj) = vm.heap.objects.get(ab_oid as usize) else {
+        return false;
+    };
+    if obj.kind == ObjKind::ArrayBuffer {
+        if let Some(ab) = vm.heap.array_buffers.get(obj.extra as usize) {
+            if ab.immutable {
+                return true;
+            }
+        }
+    }
     let Some(atom) = vm.interner.lookup(PROP_AB_IMMUTABLE) else {
         return false;
     };
@@ -58,8 +68,13 @@ pub fn is_array_buffer_immutable(vm: &Vm, ab_oid: u32) -> bool {
 
 #[inline]
 pub(crate) fn set_array_buffer_immutable(vm: &mut Vm, ab_oid: u32) {
+    let obj = vm.heap.objects[ab_oid as usize];
+    if obj.kind == ObjKind::ArrayBuffer {
+        vm.heap.array_buffers[obj.extra as usize].immutable = true;
+    }
     let atom = vm.interner.intern(PROP_AB_IMMUTABLE);
     vm.heap.set_own_prop(ab_oid, atom, Value::TRUE);
+    vm.heap.sync_typed_arrays_for_buffer(ab_oid);
 }
 
 /// Returns `true` iff `ta_oid`'s backing `ArrayBuffer` is immutable.
@@ -86,6 +101,7 @@ pub fn detach_array_buffer(vm: &mut Vm, val: Value) -> Result<(), Value> {
         buf.data.shrink_to_fit();
         buf.detached = true;
         vm.heap.release_bytes(cap);
+        vm.heap.sync_typed_arrays_for_buffer(oid);
     }
     Ok(())
 }
@@ -567,20 +583,17 @@ fn alloc_or_adopt_array_buffer(vm: &mut Vm, this: Value, data: ArrayBufferData) 
 fn alloc_or_adopt_typed_array(vm: &mut Vm, this: Value, data: TypedArrayData) -> Value {
     let expected_proto = vm.heap.typed_array_protos[data.kind as usize];
     if let Some(oid) = can_adopt_subclass_this(vm, this, expected_proto) {
-        vm.heap.charge_bytes(std::mem::size_of::<TypedArrayData>());
-        let id = if let Some(fid) = vm.heap.free_typed_arrays.pop() {
-            vm.heap.typed_arrays[fid as usize] = data;
-            fid
-        } else {
-            let nid = vm.heap.typed_arrays.len() as u32;
-            vm.heap.typed_arrays.push(data);
-            nid
-        };
+        let id = vm.heap.alloc_typed_array_slot(data);
         vm.heap.objects[oid as usize].kind = ObjKind::TypedArray;
         vm.heap.objects[oid as usize].extra = id;
+        vm.typed_array_headers_ptr = vm.heap.typed_array_headers.as_ptr();
+        vm.typed_array_headers_len = vm.heap.typed_array_headers.len();
         return Value::from_obj_id(oid);
     }
-    Value::from_obj_id(vm.heap.alloc_typed_array(data))
+    let oid = vm.heap.alloc_typed_array(data);
+    vm.typed_array_headers_ptr = vm.heap.typed_array_headers.as_ptr();
+    vm.typed_array_headers_len = vm.heap.typed_array_headers.len();
+    Value::from_obj_id(oid)
 }
 
 fn alloc_or_adopt_data_view(vm: &mut Vm, this: Value, data: DataViewData) -> Value {
@@ -1505,6 +1518,7 @@ fn ab_ctor_common(
         max_byte_length,
         detached: false,
         shared,
+        immutable: false,
     };
     let res = alloc_or_adopt_array_buffer(vm, this, ab_data);
     if let (Some(oid), Some(p)) = (res.as_obj_id(), custom_proto) {
@@ -1640,6 +1654,7 @@ fn ab_slice_to_immutable(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: true,
     });
     set_array_buffer_immutable(vm, new_oid);
     Ok(Value::from_obj_id(new_oid))
@@ -1686,6 +1701,7 @@ fn ab_slice_common(
             max_byte_length: None,
             detached: false,
             shared,
+            immutable: false,
         }))
     } else {
         let constructed = vm.construct_value(ctor, &[Value::from_number(new_len as f64)])?;
@@ -1764,7 +1780,7 @@ fn sab_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 }
 
 fn ab_resize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (_, extra) = require_array_buffer(vm, this, false)?;
+    let (oid, extra) = require_array_buffer(vm, this, false)?;
     let Some(max_len) = vm.heap.array_buffers[extra].max_byte_length else {
         return Err(throw_error_kind(
             vm,
@@ -1823,6 +1839,7 @@ fn ab_resize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     } else if old_cap > new_cap {
         vm.heap.release_bytes(old_cap - new_cap);
     }
+    vm.heap.sync_typed_arrays_for_buffer(oid);
     Ok(Value::UNDEFINED)
 }
 
@@ -1887,12 +1904,14 @@ fn ab_transfer_common(
     old.data.shrink_to_fit();
     old.detached = true;
     vm.heap.release_bytes(old_cap);
+    vm.heap.sync_typed_arrays_for_buffer(oid);
 
     let new_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
         data: new_data,
         max_byte_length: new_max,
         detached: false,
         shared: false,
+        immutable: mode == AbTransferMode::Immutable,
     });
     if mode == AbTransferMode::Immutable {
         set_array_buffer_immutable(vm, new_oid);
@@ -1935,7 +1954,7 @@ fn sab_get_growable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, 
 }
 
 fn sab_grow(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (_, extra) = require_array_buffer(vm, this, true)?;
+    let (oid, extra) = require_array_buffer(vm, this, true)?;
     let Some(max_len) = vm.heap.array_buffers[extra].max_byte_length else {
         return Err(throw_error_kind(
             vm,
@@ -1982,6 +2001,7 @@ fn sab_grow(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if new_cap > old_cap {
         vm.heap.charge_bytes(new_cap - old_cap);
     }
+    vm.heap.sync_typed_arrays_for_buffer(oid);
     Ok(Value::UNDEFINED)
 }
 
@@ -2008,6 +2028,7 @@ fn alloc_fresh_ta_of_kind(vm: &mut Vm, kind: TypedArrayKind, len: usize) -> Resu
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     Ok(vm.heap.alloc_typed_array(TypedArrayData {
         kind,
@@ -2074,6 +2095,7 @@ fn ta_ctor_with_proto(
             max_byte_length: None,
             detached: false,
             shared: false,
+            immutable: false,
         });
         let res = alloc_or_adopt_typed_array(
             vm,
@@ -2108,6 +2130,7 @@ fn ta_ctor_with_proto(
             max_byte_length: None,
             detached: false,
             shared: false,
+            immutable: false,
         });
         let res = alloc_or_adopt_typed_array(
             vm,
@@ -2166,6 +2189,7 @@ fn ta_ctor_with_proto(
                 max_byte_length: None,
                 detached: false,
                 shared: false,
+                immutable: false,
             });
             let res = alloc_or_adopt_typed_array(
                 vm,
@@ -2185,6 +2209,7 @@ fn ta_ctor_with_proto(
             max_byte_length: None,
             detached: false,
             shared: false,
+            immutable: false,
         });
         let dst_val = alloc_or_adopt_typed_array(
             vm,
@@ -2345,6 +2370,7 @@ fn ta_ctor_with_proto(
             max_byte_length: None,
             detached: false,
             shared: false,
+            immutable: false,
         });
         let dst_val = alloc_or_adopt_typed_array(
             vm,
@@ -2376,6 +2402,7 @@ fn ta_ctor_with_proto(
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     let dst_val = alloc_or_adopt_typed_array(
         vm,
@@ -3837,6 +3864,7 @@ fn uint8_from_hex(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     let ta_oid = vm.heap.alloc_typed_array(TypedArrayData {
         kind: TypedArrayKind::Uint8,
@@ -4234,6 +4262,7 @@ fn uint8_from_base64(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     let ta_oid = vm.heap.alloc_typed_array(TypedArrayData {
         kind: TypedArrayKind::Uint8,
@@ -4816,6 +4845,7 @@ fn te_encode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     let ta_oid = vm.heap.alloc_typed_array(TypedArrayData {
         kind: TypedArrayKind::Uint8,

@@ -101,6 +101,13 @@ pub trait JitBackend {
         None
     }
 
+    /// Optional full-function (`pc = 0`) entry emitted alongside the last `compile_chunk_osr`.
+    /// When returned, `Vm::try_osr_loop` immediately installs it into `jit_entries[chunk_idx]`
+    /// (plus optional `jit_fn1_entries`/`jit_cmp2_entries`) so Call #2+ enters native x86-64 directly.
+    fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
+        None
+    }
+
     /// Optional Tier-1 Baseline JIT compilation for synchronous `function*` generators.
     /// Returns `(func, num_regs)` on success.
     fn compile_chunk_generator(&mut self, _vm: &Vm, _chunk_idx: usize) -> Option<(GenJitFn, u16)> {
@@ -830,6 +837,19 @@ pub struct Vm {
     pub(crate) dynamic_import_since_ckpt: bool,
     /// `true` iff any `ClosureData::home_proto` was mutated since last checkpoint restore.
     pub(crate) closures_home_proto_dirty: bool,
+    // Onda D Stage-1 flat TypedArrayHeader table, CoW empty-array shape, and DataView builtin OIDs
+    // (strictly at VERY END of Vm so fast-header offsets 0..=72 NEVER move!).
+    pub typed_array_headers_ptr: *const crate::heap::TypedArrayHeader,
+    pub typed_array_headers_len: usize,
+    pub array_shape_id: u32,
+    pub orig_dv_get_uint32_oid: u32,
+    pub orig_dv_set_uint32_oid: u32,
+    pub orig_dv_get_uint16_oid: u32,
+    pub orig_dv_set_uint16_oid: u32,
+    pub orig_dv_get_int32_oid: u32,
+    pub orig_dv_set_int32_oid: u32,
+    pub orig_dv_get_float64_oid: u32,
+    pub orig_dv_set_float64_oid: u32,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1020,6 +1040,12 @@ pub const VM_ORIG_REFLECT_OWN_KEYS_OID_OFF: usize =
     std::mem::offset_of!(Vm, orig_reflect_own_keys_oid);
 pub const VM_ORIG_MAP_GET_OID_OFF: usize = std::mem::offset_of!(Vm, orig_map_get_oid);
 pub const VM_ORIG_SET_HAS_OID_OFF: usize = std::mem::offset_of!(Vm, orig_set_has_oid);
+// Onda D JIT field offsets (strictly after fast header `0..=72`).
+pub const VM_TYPED_ARRAY_HEADERS_PTR_OFF: usize =
+    std::mem::offset_of!(Vm, typed_array_headers_ptr);
+pub const VM_TYPED_ARRAY_HEADERS_LEN_OFF: usize =
+    std::mem::offset_of!(Vm, typed_array_headers_len);
+pub const VM_ARRAY_SHAPE_ID_OFF: usize = std::mem::offset_of!(Vm, array_shape_id);
 
 impl Default for Vm {
     fn default() -> Self {
@@ -1231,6 +1257,17 @@ impl Vm {
             const_cache_post_ckpt_dirty: false,
             dynamic_import_since_ckpt: false,
             closures_home_proto_dirty: false,
+            typed_array_headers_ptr: std::ptr::null(),
+            typed_array_headers_len: 0,
+            array_shape_id: 0,
+            orig_dv_get_uint32_oid: INVALID_OBJ,
+            orig_dv_set_uint32_oid: INVALID_OBJ,
+            orig_dv_get_uint16_oid: INVALID_OBJ,
+            orig_dv_set_uint16_oid: INVALID_OBJ,
+            orig_dv_get_int32_oid: INVALID_OBJ,
+            orig_dv_set_int32_oid: INVALID_OBJ,
+            orig_dv_get_float64_oid: INVALID_OBJ,
+            orig_dv_set_float64_oid: INVALID_OBJ,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1333,6 +1370,25 @@ impl Vm {
                     .unwrap_or(INVALID_OBJ);
             }
         }
+        if vm.heap.data_view_proto != INVALID_OBJ {
+            let dvp = vm.heap.data_view_proto;
+            let dv_oid = |vm: &Vm, name: &str| -> u32 {
+                vm.interner
+                    .lookup(name)
+                    .and_then(|a| vm.heap.get_own_prop(dvp, a))
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ)
+            };
+            vm.orig_dv_get_uint32_oid = dv_oid(&vm, "getUint32");
+            vm.orig_dv_set_uint32_oid = dv_oid(&vm, "setUint32");
+            vm.orig_dv_get_uint16_oid = dv_oid(&vm, "getUint16");
+            vm.orig_dv_set_uint16_oid = dv_oid(&vm, "setUint16");
+            vm.orig_dv_get_int32_oid = dv_oid(&vm, "getInt32");
+            vm.orig_dv_set_int32_oid = dv_oid(&vm, "setInt32");
+            vm.orig_dv_get_float64_oid = dv_oid(&vm, "getFloat64");
+            vm.orig_dv_set_float64_oid = dv_oid(&vm, "setFloat64");
+        }
+        vm.array_shape_id = vm.heap.array_root_shape;
         if vm.heap.iterator_proto != INVALID_OBJ {
             vm.orig_iter_next = vm.heap.get_own_prop(vm.heap.iterator_proto, atoms::NEXT);
         }
@@ -1988,6 +2044,9 @@ impl Vm {
         self.jit_tier_counters_ptr = self.jit_tier_counters.as_mut_ptr();
         self.strings_ptr = self.heap.strings.as_ptr();
         self.has_sparse_arrays = (!self.heap.array_sparse_lengths.is_empty()) as u8;
+        self.typed_array_headers_ptr = self.heap.typed_array_headers.as_ptr();
+        self.typed_array_headers_len = self.heap.typed_array_headers.len();
+        self.array_shape_id = self.heap.array_root_shape;
         self.poll_jit_gc_request();
     }
 
@@ -2532,7 +2591,7 @@ impl Vm {
             return false;
         }
         let sh = self.heap.shapes.get(shape_id);
-        if sh.has_own_accessor {
+        if sh.has_own_accessor || sh.has_non_enumerable() {
             return false;
         }
         for &atom in &sh.prop_order {
@@ -5122,14 +5181,15 @@ impl Vm {
             }
         } else if new_len > old_len {
             let new_len_usize = new_len as usize;
+            let owned_aid = self.heap.ensure_owned_array_id(oid) as usize;
             if new_len_usize <= MAX_DENSE_ARRAY_LEN {
-                self.heap.arrays[aid].resize(new_len_usize, Value::EMPTY);
-                self.heap.sync_array_header(aid);
+                self.heap.arrays[owned_aid].resize(new_len_usize, Value::EMPTY);
+                self.heap.sync_array_header(owned_aid);
                 if !self.heap.array_sparse_lengths.is_empty() {
-                    self.heap.array_sparse_lengths.remove(&(aid as u32));
+                    self.heap.array_sparse_lengths.remove(&(owned_aid as u32));
                 }
             } else {
-                self.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+                self.heap.array_sparse_lengths.insert(owned_aid as u32, (new_len, oid));
                 self.has_sparse_arrays = 1;
             }
         }
@@ -5239,9 +5299,10 @@ impl Vm {
                     return Ok(());
                 }
             }
-            self.heap.arrays[aid].resize(u + 1, Value::EMPTY);
-            self.heap.arrays[aid][u] = val;
-            self.heap.sync_array_header(aid);
+            let owned_aid = self.heap.ensure_owned_array_id_with_cap(oid, u + 1) as usize;
+            self.heap.arrays[owned_aid].resize(u + 1, Value::EMPTY);
+            self.heap.arrays[owned_aid][u] = val;
+            self.heap.sync_array_header(owned_aid);
             return Ok(());
         }
         // Huge sparse index (>= MAX_DENSE_ARRAY_LEN and < u32::MAX): store as own property
@@ -5255,9 +5316,10 @@ impl Vm {
             }
         }
         self.heap.set_own_prop(oid, atom, val);
+        let owned_aid = self.heap.ensure_owned_array_id(oid) as usize;
         let new_len = idx + 1;
-        if new_len > self.heap.array_len_u32(aid) {
-            self.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
+        if new_len > self.heap.array_len_u32(owned_aid) {
+            self.heap.array_sparse_lengths.insert(owned_aid as u32, (new_len, oid));
             self.has_sparse_arrays = 1;
         }
         self.note_proto_mutation(oid);
@@ -7237,6 +7299,11 @@ impl Vm {
             let t0 = Instant::now();
             let compiled = backend.compile_chunk_osr(self, chunk_idx, target_pc);
             let elapsed_us = t0.elapsed().as_micros() as u64;
+            let osr_full_entry = if compiled.is_some() {
+                backend.take_last_osr_entry()
+            } else {
+                None
+            };
             self.jit = Some(backend);
             let f = match compiled {
                 Some(f) => f,
@@ -7251,11 +7318,35 @@ impl Vm {
             self.jit_stats.compile_time_us += elapsed_us;
             self.jit_osr_entries[chunk_idx] = Some((target_pc, f));
             self.jit_attempted[chunk_idx] = true;
+            let mut trace_tier = JitTier::BoxedFast;
+            if let Some((func, fn1, cmp2)) = osr_full_entry {
+                if chunk_idx < self.jit_entries.len() {
+                    self.jit_entries[chunk_idx] = Some(func);
+                }
+                if let Some(f1) = fn1 {
+                    if chunk_idx < self.jit_fn1_entries.len() {
+                        self.jit_fn1_entries[chunk_idx] = Some(f1);
+                    }
+                }
+                if let Some(c2) = cmp2 {
+                    if chunk_idx < self.jit_cmp2_entries.len() {
+                        self.jit_cmp2_entries[chunk_idx] = Some(c2);
+                    }
+                }
+                if chunk_idx < self.jit_tiers.len() {
+                    self.jit_tiers[chunk_idx] = JIT_TIER_OPT;
+                }
+                if chunk_idx < self.jit_entry_flags.len() {
+                    self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
+                }
+                self.jit_stats.boxed_opt_chunks += 1;
+                trace_tier = JitTier::BoxedOpt;
+            }
             if self.trace_jit || self.trace_jit_stderr {
                 let ev = self.make_jit_trace_event(
                     chunk_idx,
                     elapsed_us,
-                    JitTraceOutcome::Compiled(JitTier::BoxedFast),
+                    JitTraceOutcome::Compiled(trace_tier),
                 );
                 self.record_jit_trace(ev);
             }
@@ -8709,20 +8800,20 @@ impl Vm {
                 }
                 Op::NewArray => {
                     let len = ins.b as usize;
-                    let elems = if len == 0 {
-                        Vec::new()
+                    let id = if len == 0 {
+                        self.heap.alloc_empty_array()
                     } else {
                         let start = base + ins.a as usize;
-                        self.regs[start..start + len].to_vec()
+                        let elems = self.regs[start..start + len].to_vec();
+                        self.heap.alloc_array(elems)
                     };
-                    let id = self.heap.alloc_array(elems);
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(id);
                 }
                 Op::ArrayPush => {
                     let arr_val = self.regs[base + ins.dst as usize];
                     let val = self.regs[base + ins.a as usize];
                     if let Some(oid) = arr_val.as_obj_id() {
-                        let extra = self.heap.objects[oid as usize].extra as usize;
+                        let extra = self.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
                         let prev_cap = self.heap.arrays[extra].capacity();
                         self.heap.arrays[extra].push(val);
                         let new_cap = self.heap.arrays[extra].capacity();
@@ -8739,10 +8830,13 @@ impl Vm {
                     let arr_val = self.regs[base + ins.dst as usize];
                     let src = self.regs[base + ins.a as usize];
                     let items = try_or_throw!(self.collect_strict_iterable(src));
-                    if let Some(oid) = arr_val.as_obj_id() {
-                        let extra = self.heap.objects[oid as usize].extra as usize;
-                        self.heap.arrays[extra].extend(items);
-                        self.heap.sync_array_header(extra);
+                    if !items.is_empty() {
+                        if let Some(oid) = arr_val.as_obj_id() {
+                            let extra =
+                                self.heap.ensure_owned_array_id_with_cap(oid, items.len()) as usize;
+                            self.heap.arrays[extra].extend(items);
+                            self.heap.sync_array_header(extra);
+                        }
                     }
                 }
                 Op::ObjectSpread => {
@@ -9027,7 +9121,9 @@ impl Vm {
                                     && self.heap.array_sparse_lengths.is_empty()
                                     && !self.array_or_obj_proto_has_accessor
                                 {
-                                    let aid = arr_obj.extra as usize;
+                                    let aid =
+                                        self.heap.ensure_owned_array_id_with_cap(arr_oid, 4)
+                                            as usize;
                                     let val = self.regs[arg_start];
                                     let arr = &mut self.heap.arrays[aid];
                                     let prev_cap = arr.capacity();
@@ -12254,7 +12350,7 @@ impl Vm {
                     let arr_val = cg_get!(ins.dst);
                     let val = cg_get!(ins.a);
                     if let Some(oid) = arr_val.as_obj_id() {
-                        let extra = self.heap.objects[oid as usize].extra as usize;
+                        let extra = self.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
                         self.heap.arrays[extra].push(val);
                         self.heap.sync_array_header(extra);
                     }
@@ -12609,12 +12705,13 @@ impl Vm {
 
     #[inline(never)]
     fn gen_new_array_fast(&mut self, regs_ptr: *const Value, a: u16, len: usize) -> Value {
-        let elems = if len == 0 {
-            Vec::new()
+        let oid = if len == 0 {
+            self.heap.alloc_empty_array()
         } else {
-            unsafe { std::slice::from_raw_parts(regs_ptr.add(a as usize), len) }.to_vec()
+            let elems = unsafe { std::slice::from_raw_parts(regs_ptr.add(a as usize), len) }.to_vec();
+            self.heap.alloc_array(elems)
         };
-        Value::from_obj_id(self.heap.alloc_array(elems))
+        Value::from_obj_id(oid)
     }
 
     #[cold]
@@ -13979,7 +14076,10 @@ impl Vm {
                                     == 0
                                 && self.heap.array_sparse_lengths.is_empty()
                             {
-                                let aid = arr_obj.extra as usize;
+                                let aid = self
+                                    .heap
+                                    .ensure_owned_array_id_with_cap(arr_oid, 16)
+                                    as usize;
                                 let val = rget!(ins.b + 1);
                                 let arr = unsafe { self.heap.arrays.get_unchecked_mut(aid) };
                                 let len = arr.len();
@@ -14939,6 +15039,7 @@ impl Vm {
                 }
             }
             1 => {
+                builtins::record_key_order_for_accessor(self, oid, atom);
                 self.heap.delete_own_prop(oid, atom);
                 self.heap.set_accessor_getter(oid, atom, func);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
@@ -14947,6 +15048,7 @@ impl Vm {
                 builtins::set_prop_attrs(self, oid, atom, false, !non_enum, true);
             }
             2 => {
+                builtins::record_key_order_for_accessor(self, oid, atom);
                 self.heap.delete_own_prop(oid, atom);
                 self.heap.set_accessor_setter(oid, atom, func);
                 if oid == self.heap.array_proto || oid == self.heap.object_proto {
@@ -15757,6 +15859,11 @@ impl Vm {
         let idx = self.heap.iters[iter_id].index;
         match kind {
             IterKind::Array { aid, oid } => {
+                let aid = if aid == crate::heap::EMPTY_ARRAY_HEADER_ID && oid != INVALID_OBJ {
+                    self.heap.objects[oid as usize].extra
+                } else {
+                    aid
+                };
                 let dense_len = self.heap.arrays[aid as usize].len();
                 if idx < dense_len {
                     let v = self.heap.arrays[aid as usize][idx];
@@ -16610,9 +16717,9 @@ impl Vm {
         let Some(loid) = list_v.as_obj_id() else {
             return Ok(());
         };
-        let aid = self.heap.objects[loid as usize].extra as usize;
         if val.is_nullish() {
             if is_await {
+                let aid = self.heap.ensure_owned_array_id_with_cap(loid, 3) as usize;
                 self.heap.arrays[aid].push(Value::UNDEFINED);
                 self.heap.arrays[aid].push(Value::UNDEFINED);
                 self.heap.arrays[aid].push(Value::TRUE);
@@ -16647,6 +16754,7 @@ impl Vm {
             };
             (m, false)
         };
+        let aid = self.heap.ensure_owned_array_id_with_cap(loid, 3) as usize;
         self.heap.arrays[aid].push(val);
         self.heap.arrays[aid].push(method);
         self.heap.arrays[aid].push(Value::from_bool(entry_is_async));
@@ -16666,6 +16774,12 @@ impl Vm {
             return Ok(());
         };
         let aid = self.heap.objects[loid as usize].extra as usize;
+        if aid == crate::heap::EMPTY_ARRAY_HEADER_ID as usize {
+            if let Some(e) = cur_err {
+                return Err(e);
+            }
+            return Ok(());
+        }
         let items = std::mem::take(&mut self.heap.arrays[aid]);
         self.heap.sync_array_header(aid);
         let mut i = items.len();
@@ -17222,12 +17336,14 @@ pub mod jit_helpers {
 
     pub extern "C" fn jit_new_array(vm: *mut Vm, vals_ptr: *const u64, len: u32) -> u64 {
         let vm = unsafe { &mut *vm };
-        let elems = if len == 0 {
-            Vec::new()
+        let id = if len == 0 {
+            vm.heap.alloc_empty_array()
         } else {
-            unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) }.to_vec()
+            let elems =
+                unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) }
+                    .to_vec();
+            vm.heap.alloc_array(elems)
         };
-        let id = vm.heap.alloc_array(elems);
         vm.sync_jit_ptrs();
         Value::from_obj_id(id).bits()
     }
@@ -18534,6 +18650,14 @@ pub struct BaseRuntimeImage {
     orig_map_set_oid: u32,
     orig_set_has_oid: u32,
     orig_set_add_oid: u32,
+    orig_dv_get_uint32_oid: u32,
+    orig_dv_set_uint32_oid: u32,
+    orig_dv_get_uint16_oid: u32,
+    orig_dv_set_uint16_oid: u32,
+    orig_dv_get_int32_oid: u32,
+    orig_dv_set_int32_oid: u32,
+    orig_dv_get_float64_oid: u32,
+    orig_dv_set_float64_oid: u32,
     error_ctor_oid: u32,
     callsite_proto: u32,
     module_cache: FxHashMap<String, u32>,
@@ -19003,6 +19127,14 @@ impl Vm {
             orig_map_set_oid: self.orig_map_set_oid,
             orig_set_has_oid: self.orig_set_has_oid,
             orig_set_add_oid: self.orig_set_add_oid,
+            orig_dv_get_uint32_oid: self.orig_dv_get_uint32_oid,
+            orig_dv_set_uint32_oid: self.orig_dv_set_uint32_oid,
+            orig_dv_get_uint16_oid: self.orig_dv_get_uint16_oid,
+            orig_dv_set_uint16_oid: self.orig_dv_set_uint16_oid,
+            orig_dv_get_int32_oid: self.orig_dv_get_int32_oid,
+            orig_dv_set_int32_oid: self.orig_dv_set_int32_oid,
+            orig_dv_get_float64_oid: self.orig_dv_get_float64_oid,
+            orig_dv_set_float64_oid: self.orig_dv_set_float64_oid,
             error_ctor_oid: self.error_ctor_oid,
             callsite_proto: self.callsite_proto,
             module_cache: self.module_state.cache.clone(),
@@ -19047,6 +19179,7 @@ impl Vm {
             bigints: hi.bigints.clone(),
             array_buffers: hi.array_buffers.clone(),
             typed_arrays: hi.typed_arrays.clone(),
+            typed_array_headers: Vec::with_capacity(hi.typed_arrays.len()),
             data_views: hi.data_views.clone(),
             proxies: hi.proxies.clone(),
             weak_maps: hi.weak_maps.clone(),
@@ -19188,6 +19321,7 @@ impl Vm {
         heap.sync_all_array_headers();
         heap.sync_all_overflow_headers();
         heap.sync_all_closure_headers();
+        heap.sync_all_typed_array_headers();
 
         let program = img.program.clone();
         let n_chunks = program.chunks.len();
@@ -19406,6 +19540,17 @@ impl Vm {
             const_cache_post_ckpt_dirty: false,
             dynamic_import_since_ckpt: false,
             closures_home_proto_dirty: false,
+            typed_array_headers_ptr: std::ptr::null(),
+            typed_array_headers_len: 0,
+            array_shape_id: 0,
+            orig_dv_get_uint32_oid: img.orig_dv_get_uint32_oid,
+            orig_dv_set_uint32_oid: img.orig_dv_set_uint32_oid,
+            orig_dv_get_uint16_oid: img.orig_dv_get_uint16_oid,
+            orig_dv_set_uint16_oid: img.orig_dv_set_uint16_oid,
+            orig_dv_get_int32_oid: img.orig_dv_get_int32_oid,
+            orig_dv_set_int32_oid: img.orig_dv_set_int32_oid,
+            orig_dv_get_float64_oid: img.orig_dv_get_float64_oid,
+            orig_dv_set_float64_oid: img.orig_dv_set_float64_oid,
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -19836,11 +19981,17 @@ impl Vm {
         if self.heap.bigints.len() != ckpt.bigints.len() || gc_ran {
             self.heap.bigints.clone_from(&ckpt.bigints);
         }
+        let mut ta_headers_dirty = false;
         if !self.heap.array_buffers.is_empty() || !ckpt.array_buffers.is_empty() {
             self.heap.array_buffers.clone_from(&ckpt.array_buffers);
+            ta_headers_dirty = true;
         }
         if !self.heap.typed_arrays.is_empty() || !ckpt.typed_arrays.is_empty() {
             self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
+            ta_headers_dirty = true;
+        }
+        if ta_headers_dirty {
+            self.heap.sync_all_typed_array_headers();
         }
         if !self.heap.data_views.is_empty() || !ckpt.data_views.is_empty() {
             self.heap.data_views.clone_from(&ckpt.data_views);
@@ -20253,6 +20404,7 @@ impl Vm {
             max_byte_length: None,
             detached: false,
             shared: false,
+            immutable: false,
         });
         Value::from_obj_id(oid)
     }

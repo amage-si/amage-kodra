@@ -195,6 +195,7 @@ pub(crate) fn alloc_array_buffer_from_vec(vm: &mut Vm, bytes: Vec<u8>) -> Result
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     Ok(Value::from_obj_id(oid))
 }

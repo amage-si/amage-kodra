@@ -5285,6 +5285,7 @@ impl RealmSnapshot {
 
         h.plain_root_shape = self.plain_root_shape;
         h.array_root_shape = self.array_root_shape;
+        vm.array_shape_id = self.array_root_shape;
         h.fn_root_shape = self.fn_root_shape;
         h.map_root_shape = self.map_root_shape;
         h.set_root_shape = self.set_root_shape;
@@ -6085,7 +6086,7 @@ pub fn create_realm(vm: &mut Vm) -> Result<Value, Value> {
         .get_own_prop(vm.global_obj, a_roots)
         .and_then(Value::as_obj_id)
     {
-        let extra = vm.heap.objects[existing_oid as usize].extra as usize;
+        let extra = vm.heap.ensure_owned_array_id(existing_oid) as usize;
         vm.heap.arrays[extra].extend_from_slice(&new_roots);
     } else {
         let arr_oid = vm.heap.alloc_array(new_roots);

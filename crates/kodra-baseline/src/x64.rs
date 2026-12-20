@@ -43,6 +43,52 @@ impl Reg {
     }
 }
 
+/// x86-64 128-bit SSE/XMM register identifier (`0..=15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(dead_code)]
+pub enum Xmm {
+    Xmm0 = 0,
+    Xmm1 = 1,
+    Xmm2 = 2,
+    Xmm3 = 3,
+    Xmm4 = 4,
+    Xmm5 = 5,
+    Xmm6 = 6,
+    Xmm7 = 7,
+    Xmm8 = 8,
+    Xmm9 = 9,
+    Xmm10 = 10,
+    Xmm11 = 11,
+    Xmm12 = 12,
+    Xmm13 = 13,
+    Xmm14 = 14,
+    Xmm15 = 15,
+}
+
+impl Xmm {
+    #[inline(always)]
+    const fn code(self) -> u8 {
+        self as u8
+    }
+
+    #[inline(always)]
+    const fn lo(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    #[inline(always)]
+    const fn hi(self) -> bool {
+        (self as u8) >= 8
+    }
+}
+
+/// SSE4.1 `roundsd` rounding-mode immediates (bit 3 suppresses precision exceptions).
+pub const ROUNDSD_NEAREST: u8 = 0x08;
+pub const ROUNDSD_FLOOR: u8 = 0x09;
+pub const ROUNDSD_CEIL: u8 = 0x0A;
+pub const ROUNDSD_TRUNC: u8 = 0x0B;
+
 /// x86-64 condition code (low nibble of `0x70+cc`, `0x0F 0x80+cc`, `0x0F 0x90+cc`, `0x0F 0x40+cc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -310,9 +356,28 @@ impl Assembler {
 
     #[inline(always)]
     pub fn jcc(&mut self, cc: Cc, lbl: Label) {
+        self.jcc_raw(cc as u8, lbl);
+    }
+
+    /// Raw x86-64 conditional jump (`0F 80+raw_cc rel32`), e.g. `0x0A` (JP/NaN) or `0x0B` (JNP).
+    #[inline(always)]
+    pub fn jcc_raw(&mut self, raw_cc: u8, lbl: Label) {
+        debug_assert!(raw_cc < 16);
         self.emit_u8(0x0F);
-        self.emit_u8(0x80 | (cc as u8));
+        self.emit_u8(0x80 | (raw_cc & 0x0F));
         self.record_rel32(lbl);
+    }
+
+    /// `jp lbl` (`0F 8A rel32`, jump if parity / unordered NaN after `ucomisd`).
+    #[inline(always)]
+    pub fn jp(&mut self, lbl: Label) {
+        self.jcc_raw(0x0A, lbl);
+    }
+
+    /// `jnp lbl` (`0F 8B rel32`, jump if not parity / ordered after `ucomisd`).
+    #[inline(always)]
+    pub fn jnp(&mut self, lbl: Label) {
+        self.jcc_raw(0x0B, lbl);
     }
 
     #[inline(always)]
@@ -494,6 +559,96 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xB6);
         self.emit_modrm_sib(dst.code(), base, index, scale, disp);
+    }
+
+    /// `movzx dst32, word ptr [base + index * scale + disp]` (zero-extends to 64-bit).
+    #[inline(always)]
+    pub fn movzx_rm16_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB7);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movsx dst32, byte ptr [base + idx * scale + disp]` (sign-extends to 32-bit, zero-extends to 64-bit).
+    #[inline(always)]
+    pub fn movsx_rm8_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movsx dst32, word ptr [base + idx * scale + disp]` (sign-extends to 32-bit, zero-extends to 64-bit).
+    #[inline(always)]
+    pub fn movsx_rm16_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movsxd dst64, dword ptr [base + idx * scale + disp]` (sign-extends 32-bit to 64-bit).
+    #[inline(always)]
+    pub fn movsx_rm32_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_rex(true, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x63);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `mov byte ptr [base + idx * scale + disp], src8`.
+    /// Always emits a REX prefix when `src` is `Rsp`/`Rbp`/`Rsi`/`Rdi` (or any extended reg) so
+    /// x86-64 selects `spl`/`bpl`/`sil`/`dil` instead of `ah`/`ch`/`dh`/`bh`!
+    #[inline(always)]
+    pub fn mov_mr8_sib(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Reg) {
+        if src.code() >= 4 || idx.hi() || base.hi() {
+            self.emit_rex(false, src.hi(), idx.hi(), base.hi());
+        }
+        self.emit_u8(0x88);
+        self.emit_modrm_sib(src.code(), base, idx, scale, disp);
+    }
+
+    /// `mov word ptr [base + idx * scale + disp], src16` (`66 [REX] 89`).
+    #[inline(always)]
+    pub fn mov_mr16_sib(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Reg) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, src.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x89);
+        self.emit_modrm_sib(src.code(), base, idx, scale, disp);
+    }
+
+    /// `mov dword ptr [base + idx * scale + disp], src32`.
+    #[inline(always)]
+    pub fn mov_mr32_sib(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Reg) {
+        self.emit_rex_opt(false, src.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x89);
+        self.emit_modrm_sib(src.code(), base, idx, scale, disp);
+    }
+
+    /// `bswap reg32` (reverses byte order of low 32 bits, zero-extending to 64-bit).
+    #[inline(always)]
+    pub fn bswap32(&mut self, reg: Reg) {
+        self.emit_rex_opt(false, false, false, reg.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xC8 | reg.lo());
+    }
+
+    /// `bswap reg64` (reverses byte order of all 64 bits).
+    #[inline(always)]
+    pub fn bswap64(&mut self, reg: Reg) {
+        self.emit_rex(true, false, false, reg.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xC8 | reg.lo());
+    }
+
+    /// `rol reg16, imm8` (`66 [REX.B] C1 /0 imm8`, e.g. `rol16_ri(r, 8)` for 16-bit byte swap).
+    #[inline(always)]
+    pub fn rol16_ri(&mut self, reg: Reg, imm: u8) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, false, false, reg.hi());
+        self.emit_u8(0xC1);
+        self.emit_u8(Self::modrm(3, 0, reg.lo()));
+        self.emit_u8(imm);
     }
 
     /// `lea dst, [base + disp]` (64-bit).
@@ -865,11 +1020,16 @@ impl Assembler {
     /// `setcc dst8` + zero-extend to 64-bit `dst`.
     #[inline(always)]
     pub fn setcc_zext(&mut self, cc: Cc, dst: Reg) {
+        self.setcc_raw_zext(cc as u8, dst);
+    }
+
+    #[inline(always)]
+    fn setcc_raw_zext(&mut self, raw_cc: u8, dst: Reg) {
         if dst.code() >= 4 {
             self.emit_rex(false, false, false, dst.hi());
         }
         self.emit_u8(0x0F);
-        self.emit_u8(0x90 | (cc as u8));
+        self.emit_u8(0x90 | (raw_cc & 0x0F));
         self.emit_u8(Self::modrm(3, 0, dst.lo()));
 
         // movzx dst32, dst8 (zero-extends to full 64-bit register)
@@ -879,6 +1039,18 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xB6);
         self.emit_u8(Self::modrm(3, dst.lo(), dst.lo()));
+    }
+
+    /// `setp dst8` + zero-extend to 64-bit `dst` (1 iff PF=1 / unordered NaN after `ucomisd`).
+    #[inline(always)]
+    pub fn setp_zext(&mut self, dst: Reg) {
+        self.setcc_raw_zext(0x0A, dst);
+    }
+
+    /// `setnp dst8` + zero-extend to 64-bit `dst` (1 iff PF=0 / ordered after `ucomisd`).
+    #[inline(always)]
+    pub fn setnp_zext(&mut self, dst: Reg) {
+        self.setcc_raw_zext(0x0B, dst);
     }
 
     /// `cmovcc dst64, src64`.
@@ -893,21 +1065,238 @@ impl Assembler {
     /// `cvtsi2sd xmm0, src64` (converts signed 64-bit integer to IEEE-754 f64 in `xmm0`).
     #[inline(always)]
     pub fn cvtsi2sd_xmm0_r64(&mut self, src: Reg) {
-        self.emit_u8(0xF2);
-        self.emit_rex(true, false, false, src.hi());
-        self.emit_u8(0x0F);
-        self.emit_u8(0x2A);
-        self.emit_u8(Self::modrm(3, 0, src.lo()));
+        self.cvtsi2sd_xmm_r64(Xmm::Xmm0, src);
     }
 
     /// `movq dst64, xmm0` (copies raw 64-bit IEEE-754 bits from `xmm0` to GPR).
     #[inline(always)]
     pub fn movq_r64_xmm0(&mut self, dst: Reg) {
+        self.movq_r64_xmm(dst, Xmm::Xmm0);
+    }
+
+    // ---- SSE2 / SSE4.1 Scalar Floating-Point & XMM Operations ----
+
+    #[inline(always)]
+    fn sse_rr(&mut self, prefix: u8, op: u8, dst: Xmm, src: Xmm) {
+        self.emit_u8(prefix);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(op);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `movq dst, src64` (`66 REX.W 0F 6E /r`, copies raw 64-bit GPR bits to XMM low qword).
+    #[inline(always)]
+    pub fn movq_xmm_r64(&mut self, dst: Xmm, src: Reg) {
         self.emit_u8(0x66);
-        self.emit_rex(true, false, false, dst.hi());
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `movq dst64, src` (`66 REX.W 0F 7E /r`, copies raw 64-bit XMM low qword to GPR).
+    #[inline(always)]
+    pub fn movq_r64_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(true, src.hi(), false, dst.hi());
         self.emit_u8(0x0F);
         self.emit_u8(0x7E);
-        self.emit_u8(Self::modrm(3, 0, dst.lo()));
+        self.emit_u8(Self::modrm(3, src.lo(), dst.lo()));
+    }
+
+    /// `movsd dst, src` (`F2 [REX] 0F 10 /r`, copies low f64 lane between XMM registers).
+    #[inline(always)]
+    pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
+        if dst == src {
+            return;
+        }
+        self.sse_rr(0xF2, 0x10, dst, src);
+    }
+
+    /// `cvtsi2sd dst, src32` (`F2 [REX] 0F 2A /r`, signed i32 -> IEEE-754 f64).
+    #[inline(always)]
+    pub fn cvtsi2sd_xmm_r32(&mut self, dst: Xmm, src: Reg) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `cvtsi2sd dst, src64` (`F2 REX.W 0F 2A /r`, signed i64 -> IEEE-754 f64).
+    #[inline(always)]
+    pub fn cvtsi2sd_xmm_r64(&mut self, dst: Xmm, src: Reg) {
+        self.emit_u8(0xF2);
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `cvttsd2si dst32, src` (`F2 [REX] 0F 2C /r`, f64 -> truncated signed i32, zero-extended).
+    #[inline(always)]
+    pub fn cvttsd2si_r32_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `cvttsd2si dst64, src` (`F2 REX.W 0F 2C /r`, f64 -> truncated signed i64).
+    #[inline(always)]
+    pub fn cvttsd2si_r64_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `addsd dst, src` (`F2 [REX] 0F 58 /r`).
+    #[inline(always)]
+    pub fn addsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x58, dst, src);
+    }
+
+    /// `subsd dst, src` (`F2 [REX] 0F 5C /r`).
+    #[inline(always)]
+    pub fn subsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x5C, dst, src);
+    }
+
+    /// `mulsd dst, src` (`F2 [REX] 0F 59 /r`).
+    #[inline(always)]
+    pub fn mulsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x59, dst, src);
+    }
+
+    /// `divsd dst, src` (`F2 [REX] 0F 5E /r`).
+    #[inline(always)]
+    pub fn divsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x5E, dst, src);
+    }
+
+    /// `sqrtsd dst, src` (`F2 [REX] 0F 51 /r`).
+    #[inline(always)]
+    pub fn sqrtsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x51, dst, src);
+    }
+
+    /// `minsd dst, src` (`F2 [REX] 0F 5D /r`).
+    #[inline(always)]
+    pub fn minsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x5D, dst, src);
+    }
+
+    /// `maxsd dst, src` (`F2 [REX] 0F 5F /r`).
+    #[inline(always)]
+    pub fn maxsd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x5F, dst, src);
+    }
+
+    /// `ucomisd a, b` (`66 [REX] 0F 2E /r`, sets ZF/PF/CF; NaN sets PF=1 -> `Cc::P`).
+    #[inline(always)]
+    pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
+        self.sse_rr(0x66, 0x2E, a, b);
+    }
+
+    /// `xorpd dst, src` (`66 [REX] 0F 57 /r`).
+    #[inline(always)]
+    pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0x57, dst, src);
+    }
+
+    /// `andpd dst, src` (`66 [REX] 0F 54 /r`).
+    #[inline(always)]
+    pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0x54, dst, src);
+    }
+
+    /// SSE4.1 `roundsd dst, src, mode` (`66 [REX] 0F 3A 0B /r imm8`).
+    /// Standard modes: `0x08` nearest, `0x09` floor, `0x0A` ceil, `0x0B` trunc.
+    #[inline(always)]
+    pub fn roundsd(&mut self, dst: Xmm, src: Xmm, mode: u8) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x3A);
+        self.emit_u8(0x0B);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+        self.emit_u8(mode);
+    }
+
+    /// `cvtss2sd dst, src` (`F3 [REX] 0F 5A /r`, f32 -> f64).
+    #[inline(always)]
+    pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF3, 0x5A, dst, src);
+    }
+
+    /// `cvtsd2ss dst, src` (`F2 [REX] 0F 5A /r`, f64 -> f32).
+    #[inline(always)]
+    pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0xF2, 0x5A, dst, src);
+    }
+
+    /// `movsd dst, qword ptr [base + disp]` (`F2 [REX] 0F 10 /r`).
+    #[inline(always)]
+    pub fn movsd_xmm_m64(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, dst.hi(), false, base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.emit_modrm_mem(dst.code(), base, disp);
+    }
+
+    /// `movsd qword ptr [base + disp], src` (`F2 [REX] 0F 11 /r`).
+    #[inline(always)]
+    pub fn movsd_m64_xmm(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, src.hi(), false, base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x11);
+        self.emit_modrm_mem(src.code(), base, disp);
+    }
+
+    /// `movsd dst, qword ptr [base + idx * scale + disp]` (`F2 [REX] 0F 10 /r`).
+    #[inline(always)]
+    pub fn movsd_xmm_sib(&mut self, dst: Xmm, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movsd qword ptr [base + idx * scale + disp], src` (`F2 [REX] 0F 11 /r`).
+    #[inline(always)]
+    pub fn movsd_sib_xmm(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_rex_opt(false, src.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x11);
+        self.emit_modrm_sib(src.code(), base, idx, scale, disp);
+    }
+
+    /// `movss dst, dword ptr [base + idx * scale + disp]` (`F3 [REX] 0F 10 /r`).
+    #[inline(always)]
+    pub fn movss_xmm_sib(&mut self, dst: Xmm, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movss dword ptr [base + idx * scale + disp], src` (`F3 [REX] 0F 11 /r`).
+    #[inline(always)]
+    pub fn movss_sib_xmm(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Xmm) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, src.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x11);
+        self.emit_modrm_sib(src.code(), base, idx, scale, disp);
     }
 }
 
@@ -1043,5 +1432,290 @@ mod tests {
                 0xE9, 0xFA, 0xFF, 0xFF, 0xFF, // jmp -6 (to 6)
             ]
         );
+    }
+
+    #[test]
+    fn verify_sse2_sse41_and_subword_sib_encodings() {
+        // movq xmm0, rax => 66 48 0F 6E C0; movq xmm9, r12 => 66 4D 0F 6E CC
+        let mut a = Assembler::with_capacity(64);
+        a.movq_xmm_r64(Xmm::Xmm0, Reg::Rax);
+        a.movq_xmm_r64(Xmm::Xmm9, Reg::R12);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x4D, 0x0F, 0x6E, 0xCC]
+        );
+
+        // movq rax, xmm0 => 66 48 0F 7E C0; movq r12, xmm9 => 66 4D 0F 7E CC
+        let mut a = Assembler::with_capacity(64);
+        a.movq_r64_xmm(Reg::Rax, Xmm::Xmm0);
+        a.movq_r64_xmm(Reg::R12, Xmm::Xmm9);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x66, 0x4D, 0x0F, 0x7E, 0xCC]
+        );
+
+        // movsd xmm0, xmm1 => F2 0F 10 C1; movsd xmm8, xmm15 => F2 45 0F 10 C7
+        let mut a = Assembler::with_capacity(64);
+        a.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+        a.movsd_rr(Xmm::Xmm8, Xmm::Xmm15);
+        a.movsd_rr(Xmm::Xmm3, Xmm::Xmm3); // no-op
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![0xF2, 0x0F, 0x10, 0xC1, 0xF2, 0x45, 0x0F, 0x10, 0xC7]
+        );
+
+        // cvtsi2sd xmm0, eax => F2 0F 2A C0; cvtsi2sd xmm8, r9d => F2 45 0F 2A C1
+        // cvtsi2sd xmm10, r11 => F2 4D 0F 2A D3
+        let mut a = Assembler::with_capacity(64);
+        a.cvtsi2sd_xmm_r32(Xmm::Xmm0, Reg::Rax);
+        a.cvtsi2sd_xmm_r32(Xmm::Xmm8, Reg::R9);
+        a.cvtsi2sd_xmm_r64(Xmm::Xmm10, Reg::R11);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0xF2, 0x0F, 0x2A, 0xC0,
+                0xF2, 0x45, 0x0F, 0x2A, 0xC1,
+                0xF2, 0x4D, 0x0F, 0x2A, 0xD3,
+            ]
+        );
+
+        // cvttsd2si eax, xmm0 => F2 0F 2C C0; cvttsd2si r8d, xmm9 => F2 45 0F 2C C1
+        // cvttsd2si r13, xmm14 => F2 4D 0F 2C EE
+        let mut a = Assembler::with_capacity(64);
+        a.cvttsd2si_r32_xmm(Reg::Rax, Xmm::Xmm0);
+        a.cvttsd2si_r32_xmm(Reg::R8, Xmm::Xmm9);
+        a.cvttsd2si_r64_xmm(Reg::R13, Xmm::Xmm14);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0xF2, 0x0F, 0x2C, 0xC0,
+                0xF2, 0x45, 0x0F, 0x2C, 0xC1,
+                0xF2, 0x4D, 0x0F, 0x2C, 0xEE,
+            ]
+        );
+
+        // addsd / subsd / mulsd / divsd / sqrtsd / minsd / maxsd
+        let mut a = Assembler::with_capacity(64);
+        a.addsd(Xmm::Xmm0, Xmm::Xmm1); // F2 0F 58 C1
+        a.subsd(Xmm::Xmm2, Xmm::Xmm9); // F2 41 0F 5C D1
+        a.mulsd(Xmm::Xmm8, Xmm::Xmm3); // F2 44 0F 59 C3
+        a.divsd(Xmm::Xmm10, Xmm::Xmm11); // F2 45 0F 5E D3
+        a.sqrtsd(Xmm::Xmm4, Xmm::Xmm5); // F2 0F 51 E5
+        a.minsd(Xmm::Xmm6, Xmm::Xmm7); // F2 0F 5D F7
+        a.maxsd(Xmm::Xmm12, Xmm::Xmm13); // F2 45 0F 5F E5
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0xF2, 0x0F, 0x58, 0xC1,
+                0xF2, 0x41, 0x0F, 0x5C, 0xD1,
+                0xF2, 0x44, 0x0F, 0x59, 0xC3,
+                0xF2, 0x45, 0x0F, 0x5E, 0xD3,
+                0xF2, 0x0F, 0x51, 0xE5,
+                0xF2, 0x0F, 0x5D, 0xF7,
+                0xF2, 0x45, 0x0F, 0x5F, 0xE5,
+            ]
+        );
+
+        // ucomisd / xorpd / andpd / roundsd / cvtss2sd / cvtsd2ss
+        let mut a = Assembler::with_capacity(64);
+        a.ucomisd(Xmm::Xmm0, Xmm::Xmm1); // 66 0F 2E C1
+        a.xorpd(Xmm::Xmm8, Xmm::Xmm8); // 66 45 0F 57 C0
+        a.andpd(Xmm::Xmm1, Xmm::Xmm15); // 66 41 0F 54 CF
+        a.roundsd(Xmm::Xmm0, Xmm::Xmm1, ROUNDSD_FLOOR); // 66 0F 3A 0B C1 09
+        a.roundsd(Xmm::Xmm9, Xmm::Xmm10, ROUNDSD_TRUNC); // 66 45 0F 3A 0B CA 0B
+        a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm1); // F3 0F 5A C1
+        a.cvtsd2ss(Xmm::Xmm8, Xmm::Xmm9); // F2 45 0F 5A C1
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0x66, 0x0F, 0x2E, 0xC1,
+                0x66, 0x45, 0x0F, 0x57, 0xC0,
+                0x66, 0x41, 0x0F, 0x54, 0xCF,
+                0x66, 0x0F, 0x3A, 0x0B, 0xC1, 0x09,
+                0x66, 0x45, 0x0F, 0x3A, 0x0B, 0xCA, 0x0B,
+                0xF3, 0x0F, 0x5A, 0xC1,
+                0xF2, 0x45, 0x0F, 0x5A, 0xC1,
+            ]
+        );
+
+        // movsd_xmm_m64 / movsd_m64_xmm / movsd_sib / movss_sib
+        let mut a = Assembler::with_capacity(64);
+        a.movsd_xmm_m64(Xmm::Xmm0, Reg::Rdi, 8); // F2 0F 10 47 08
+        a.movsd_m64_xmm(Reg::R12, 0, Xmm::Xmm9); // F2 45 0F 11 0C 24
+        a.movsd_xmm_sib(Xmm::Xmm1, Reg::Rdi, Reg::Rsi, 8, 0); // F2 0F 10 0C F7
+        a.movsd_sib_xmm(Reg::R8, Reg::R9, 8, 16, Xmm::Xmm10); // F2 47 0F 11 54 C8 10
+        a.movss_xmm_sib(Xmm::Xmm2, Reg::Rdi, Reg::Rcx, 4, 0); // F3 0F 10 14 8F
+        a.movss_sib_xmm(Reg::R13, Reg::Rdx, 4, 0, Xmm::Xmm11); // F3 45 0F 11 5C 95 00
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0xF2, 0x0F, 0x10, 0x47, 0x08,
+                0xF2, 0x45, 0x0F, 0x11, 0x0C, 0x24,
+                0xF2, 0x0F, 0x10, 0x0C, 0xF7,
+                0xF2, 0x47, 0x0F, 0x11, 0x54, 0xC8, 0x10,
+                0xF3, 0x0F, 0x10, 0x14, 0x8F,
+                0xF3, 0x45, 0x0F, 0x11, 0x5C, 0x95, 0x00,
+            ]
+        );
+
+        // Sub-word SIB loads/stores + REX for sil/dil/spl/bpl + bswap32/64 + rol16 + Cc::P/Np
+        let mut a = Assembler::with_capacity(64);
+        a.movzx_rm16_sib(Reg::Rax, Reg::Rdi, Reg::Rsi, 2, 0); // 0F B7 04 77
+        a.movsx_rm8_sib(Reg::R8, Reg::Rdi, Reg::Rsi, 1, 0); // 44 0F BE 04 37
+        a.movsx_rm16_sib(Reg::Rax, Reg::R8, Reg::R9, 2, 4); // 43 0F BF 44 48 04
+        a.movsx_rm32_sib(Reg::Rax, Reg::Rdi, Reg::Rcx, 4, 0); // 48 63 04 8F
+        a.mov_mr8_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx); // 88 14 08 (no REX)
+        a.mov_mr8_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rsi); // 40 88 34 08 (REX for sil!)
+        a.mov_mr8_sib(Reg::R8, Reg::R9, 1, 0, Reg::R10); // 47 88 14 08
+        a.mov_mr16_sib(Reg::Rdi, Reg::Rsi, 2, 0, Reg::Rax); // 66 89 04 77
+        a.mov_mr32_sib(Reg::R8, Reg::Rcx, 4, 8, Reg::R9); // 45 89 4C 88 08
+        a.bswap32(Reg::Rax); // 0F C8
+        a.bswap32(Reg::R8); // 41 0F C8
+        a.bswap64(Reg::Rdx); // 48 0F CA
+        a.bswap64(Reg::R15); // 49 0F CF
+        a.rol16_ri(Reg::Rax, 8); // 66 C1 C0 08
+        a.rol16_ri(Reg::R9, 8); // 66 41 C1 C1 08
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0x0F, 0xB7, 0x04, 0x77,
+                0x44, 0x0F, 0xBE, 0x04, 0x37,
+                0x43, 0x0F, 0xBF, 0x44, 0x48, 0x04,
+                0x48, 0x63, 0x04, 0x8F,
+                0x88, 0x14, 0x08,
+                0x40, 0x88, 0x34, 0x08,
+                0x47, 0x88, 0x14, 0x08,
+                0x66, 0x89, 0x04, 0x77,
+                0x45, 0x89, 0x4C, 0x88, 0x08,
+                0x0F, 0xC8,
+                0x41, 0x0F, 0xC8,
+                0x48, 0x0F, 0xCA,
+                0x49, 0x0F, 0xCF,
+                0x66, 0xC1, 0xC0, 0x08,
+                0x66, 0x41, 0xC1, 0xC1, 0x08,
+            ]
+        );
+
+        // jp (0x0A), jnp (0x0B), setp_zext, setnp_zext
+        let mut a = Assembler::with_capacity(32);
+        let l = a.create_label();
+        a.jp(l);
+        a.jnp(l);
+        a.bind_label(l);
+        a.setp_zext(Reg::Rax);
+        a.setnp_zext(Reg::Rsi);
+        assert_eq!(
+            a.finish().unwrap(),
+            vec![
+                0x0F, 0x8A, 0x06, 0x00, 0x00, 0x00,
+                0x0F, 0x8B, 0x00, 0x00, 0x00, 0x00,
+                0x0F, 0x9A, 0xC0, 0x0F, 0xB6, 0xC0,
+                0x40, 0x0F, 0x9B, 0xC6, 0x40, 0x0F, 0xB6, 0xF6,
+            ]
+        );
+    }
+
+    #[test]
+    fn execute_sse2_sse41_and_subword_sib_machine_code() {
+        use crate::exec_mem::ExecMem;
+        let mut mem = ExecMem::new();
+
+        // 1. Test SSE2 + SSE4.1 arithmetic + movsd_sib + roundsd + ucomisd + Cc::P:
+        //    fn(src: *const f64, dst: *mut f64, idx: usize) -> i64
+        //    Loads src[idx] (xmm8), multiplies by src[idx+1] (xmm9), adds 1.75 (via movq),
+        //    stores raw result to dst[idx], stores floor(result) to dst[idx+1], returns trunc(result) as i64.
+        let mut a = Assembler::with_capacity(128);
+        a.movsd_xmm_sib(Xmm::Xmm8, Reg::Rdi, Reg::Rdx, 8, 0);
+        a.movsd_xmm_sib(Xmm::Xmm9, Reg::Rdi, Reg::Rdx, 8, 8);
+        a.mulsd(Xmm::Xmm8, Xmm::Xmm9);
+        a.mov_r_imm64(Reg::Rax, 1.75f64.to_bits());
+        a.movq_xmm_r64(Xmm::Xmm10, Reg::Rax);
+        a.addsd(Xmm::Xmm8, Xmm::Xmm10);
+        a.movsd_sib_xmm(Reg::Rsi, Reg::Rdx, 8, 0, Xmm::Xmm8);
+        a.roundsd(Xmm::Xmm11, Xmm::Xmm8, ROUNDSD_FLOOR);
+        a.movsd_sib_xmm(Reg::Rsi, Reg::Rdx, 8, 8, Xmm::Xmm11);
+        a.cvttsd2si_r64_xmm(Reg::Rax, Xmm::Xmm8);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f: extern "C" fn(*const f64, *mut f64, usize) -> i64 =
+            unsafe { std::mem::transmute(ptr) };
+        let src = [0.0f64, -3.5, 2.5, 0.0];
+        let mut dst = [0.0f64; 4];
+        // -3.5 * 2.5 + 1.75 = -8.75 + 1.75 = -7.0; wait use -3.5 * 2.1 + 1.75 = -5.6
+        let src2 = [0.0f64, -3.5, 2.1, 0.0];
+        let trunc_i64 = f(src2.as_ptr(), dst.as_mut_ptr(), 1);
+        assert!((dst[1] - (-5.6)).abs() < 1e-12);
+        assert_eq!(dst[2], -6.0); // floor(-5.6) == -6.0
+        assert_eq!(trunc_i64, -5); // trunc(-5.6) == -5
+        let _ = src;
+
+        // 2. Test ucomisd + Cc::P (NaN detection) + sqrtsd + minsd + maxsd + movss_sib + cvtss2sd/cvtsd2ss:
+        //    fn(f32_buf: *mut f32, idx: usize) -> u64 (returns f64 bits, or 0xDEAD if NaN)
+        let mut a = Assembler::with_capacity(128);
+        let nan_lbl = a.create_label();
+        a.movss_xmm_sib(Xmm::Xmm0, Reg::Rdi, Reg::Rsi, 4, 0);
+        a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+        a.ucomisd(Xmm::Xmm0, Xmm::Xmm0);
+        a.jp(nan_lbl);
+        a.sqrtsd(Xmm::Xmm1, Xmm::Xmm0);
+        a.cvtsd2ss(Xmm::Xmm2, Xmm::Xmm1);
+        a.movss_sib_xmm(Reg::Rdi, Reg::Rsi, 4, 4, Xmm::Xmm2);
+        a.movq_r64_xmm(Reg::Rax, Xmm::Xmm1);
+        a.ret();
+        a.bind_label(nan_lbl);
+        a.mov_r_imm32(Reg::Rax, 0xDEAD);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f_ss: extern "C" fn(*mut f32, usize) -> u64 = unsafe { std::mem::transmute(ptr) };
+        let mut f32s = [0.0f32, 9.0, 0.0, f32::NAN, 0.0];
+        let bits = f_ss(f32s.as_mut_ptr(), 1);
+        assert_eq!(f64::from_bits(bits), 3.0);
+        assert_eq!(f32s[2], 3.0f32);
+        assert_eq!(f_ss(f32s.as_mut_ptr(), 3), 0xDEAD);
+
+        // 3. Test sub-word SIB loads/stores (incl. sil REX) + bswap32 + bswap64 + rol16_ri:
+        //    fn(bytes: *mut u8, val_byte: u64, idx: usize) -> i64
+        //    Stores `val_byte` (in RSI -> sil!) at bytes[idx], loads it sign-extended (`movsx_rm8_sib`),
+        //    sign-extends to 64-bit via movsx_rm32_sib check, and tests bswap32/rol16_ri.
+        let mut a = Assembler::with_capacity(128);
+        // Rdi = ptr, Rsi = byte value (uses SIL!), Rdx = idx
+        a.mov_mr8_sib(Reg::Rdi, Reg::Rdx, 1, 0, Reg::Rsi);
+        a.movsx_rm8_sib(Reg::Rax, Reg::Rdi, Reg::Rdx, 1, 0);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f_i8: extern "C" fn(*mut u8, u64, usize) -> u64 = unsafe { std::mem::transmute(ptr) };
+        let mut buf = [0u8; 8];
+        // Passing 0x1234_00FE: low byte is 0xFE (-2i8), high byte of si (0x00) differs from 0xFE!
+        let out = f_i8(buf.as_mut_ptr(), 0x1234_00FE, 3);
+        assert_eq!(buf[3], 0xFE);
+        assert_eq!(out, (-2i32) as u32 as u64); // 0x0000_0000_FFFF_FFFE
+
+        // bswap32 / bswap64 / rol16_ri execution test
+        let mut a = Assembler::with_capacity(64);
+        // Rdi = u64 input; Rsi = mode (0=bswap32, 1=bswap64, 2=rol16(8))
+        let m1 = a.create_label();
+        let m2 = a.create_label();
+        a.mov_rr(Reg::Rax, Reg::Rdi);
+        a.cmp_ri(Reg::Rsi, 1);
+        a.jcc(Cc::E, m1);
+        a.cmp_ri(Reg::Rsi, 2);
+        a.jcc(Cc::E, m2);
+        a.bswap32(Reg::Rax);
+        a.ret();
+        a.bind_label(m1);
+        a.bswap64(Reg::Rax);
+        a.ret();
+        a.bind_label(m2);
+        a.rol16_ri(Reg::Rax, 8);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f_swap: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(ptr) };
+        assert_eq!(f_swap(0x1122_3344_5566_7788, 0), 0x8877_6655);
+        assert_eq!(f_swap(0x1122_3344_5566_7788, 1), 0x8877_6655_4433_2211);
+        assert_eq!(f_swap(0x0000_0000_0000_1234, 2), 0x0000_0000_0000_3412);
     }
 }

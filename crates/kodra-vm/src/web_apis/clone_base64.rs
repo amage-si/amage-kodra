@@ -287,6 +287,7 @@ fn web_structured_clone(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Val
         vm.heap.array_buffers[extra].data.shrink_to_fit();
         vm.heap.array_buffers[extra].detached = true;
         vm.heap.release_bytes(old_len);
+        vm.heap.sync_typed_arrays_for_buffer(ab_oid);
     }
 
     Ok(result)
@@ -398,6 +399,7 @@ fn clone_value(
                 max_byte_length,
                 detached: false,
                 shared,
+                immutable: false,
             });
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);

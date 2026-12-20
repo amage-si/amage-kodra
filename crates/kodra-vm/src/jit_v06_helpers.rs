@@ -122,7 +122,7 @@ pub extern "C" fn jit_array_push(vm: *mut Vm, arr_bits: u64, val_bits: u64) -> u
     let arr_val = Value::from_bits(arr_bits);
     let val = Value::from_bits(val_bits);
     if let Some(oid) = arr_val.as_obj_id() {
-        let extra = vm.heap.objects[oid as usize].extra as usize;
+        let extra = vm.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
         let prev_cap = vm.heap.arrays[extra].capacity();
         vm.heap.arrays[extra].push(val);
         let new_cap = vm.heap.arrays[extra].capacity();
@@ -145,10 +145,12 @@ pub extern "C" fn jit_array_spread(vm: *mut Vm, arr_bits: u64, src_bits: u64) ->
     let res = vm.collect_strict_iterable(src);
     match res {
         Ok(items) => {
-            if let Some(oid) = arr_val.as_obj_id() {
-                let extra = vm.heap.objects[oid as usize].extra as usize;
-                vm.heap.arrays[extra].extend(items);
-                vm.heap.sync_array_header(extra);
+            if !items.is_empty() {
+                if let Some(oid) = arr_val.as_obj_id() {
+                    let extra = vm.heap.ensure_owned_array_id_with_cap(oid, items.len()) as usize;
+                    vm.heap.arrays[extra].extend(items);
+                    vm.heap.sync_array_header(extra);
+                }
             }
             vm.sync_jit_ptrs();
             Value::UNDEFINED.bits()

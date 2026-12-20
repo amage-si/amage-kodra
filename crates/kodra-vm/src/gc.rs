@@ -542,6 +542,16 @@ impl GcScratch {
             if hp != INVALID_OBJ {
                 self.mark_obj(hp);
             }
+        } else if obj.kind == ObjKind::Array
+            && obj.extra != crate::heap::EMPTY_ARRAY_HEADER_ID
+            && obj.extra != NO_EXTRA
+        {
+            // An old CoW empty array (`extra == 0`) lazily materialized into a young `aid`
+            // dirties this card; trace the newly attached young backing array & its elements!
+            let aid = obj.extra as usize;
+            if !self.old_marked_arrays.get(aid) {
+                self.mark_array(heap, obj.extra);
+            }
         }
         let inline_n = (obj.slot_len as usize).min(crate::heap::INLINE_SLOTS);
         if inline_n > 0 {
@@ -1682,6 +1692,13 @@ impl Vm {
 
         // String 0 is always the pinned empty string `""` (referenced directly as str_id 0).
         ms.marked_strings.set(0);
+        // Array 0 is the permanently reserved immutable Copy-on-Write shared empty array header.
+        debug_assert!(
+            self.heap.arrays[crate::heap::EMPTY_ARRAY_HEADER_ID as usize].is_empty(),
+            "shared EMPTY_ARRAY_HEADER_ID=0 was mutated!"
+        );
+        ms.marked_arrays
+            .set(crate::heap::EMPTY_ARRAY_HEADER_ID as usize);
         // Permanently pinned single-byte ASCII table (0x00..=0x7F).
         for &sid in &self.heap.ascii_char_sids {
             ms.marked_strings.set(sid as usize);
@@ -1877,6 +1894,14 @@ impl Vm {
             self.orig_map_set_oid,
             self.orig_set_has_oid,
             self.orig_set_add_oid,
+            self.orig_dv_get_uint32_oid,
+            self.orig_dv_set_uint32_oid,
+            self.orig_dv_get_uint16_oid,
+            self.orig_dv_set_uint16_oid,
+            self.orig_dv_get_int32_oid,
+            self.orig_dv_set_int32_oid,
+            self.orig_dv_get_float64_oid,
+            self.orig_dv_set_float64_oid,
             self.error_ctor_oid,
             self.callsite_proto,
         ] {
@@ -3137,6 +3162,7 @@ impl Vm {
         let mut freed_arrays = 0usize;
         let has_sparse = !self.heap.array_sparse_lengths.is_empty();
         for_each_dead_slot!(self.heap.arrays.len(), ms.marked_arrays, self.heap.free_arrays, |i| {
+            debug_assert_ne!(i, crate::heap::EMPTY_ARRAY_HEADER_ID as usize);
             let arr = &mut self.heap.arrays[i];
             if !under_oom_pressure && arr.capacity() <= MAX_POOLED_VEC_CAP {
                 arr.clear();
@@ -3325,8 +3351,18 @@ impl Vm {
             }
         );
 
-        // 3s..3u. TypedArrays / DataViews / Proxies (pure POD -> zero-touch bitset rebuild!)
-        sweep_pod_arena!(self.heap.typed_arrays.len(), ms.marked_typed_arrays, self.heap.free_typed_arrays);
+        // 3s..3u. TypedArrays (keep `typed_array_headers` scrubbed) / DataViews / Proxies
+        for_each_dead_slot!(
+            self.heap.typed_arrays.len(),
+            ms.marked_typed_arrays,
+            self.heap.free_typed_arrays,
+            |i| {
+                if i < self.heap.typed_array_headers.len() {
+                    self.heap.typed_array_headers[i] = crate::heap::TypedArrayHeader::DETACHED;
+                }
+                self.heap.free_typed_arrays.push(i as u32);
+            }
+        );
         sweep_pod_arena!(self.heap.data_views.len(), ms.marked_data_views, self.heap.free_data_views);
         sweep_pod_arena!(self.heap.proxies.len(), ms.marked_proxies, self.heap.free_proxies);
 

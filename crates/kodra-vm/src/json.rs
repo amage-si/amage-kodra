@@ -782,7 +782,7 @@ impl<'a> JsonParser<'a> {
         }
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
-            let oid = self.heap.alloc_array(Vec::new());
+            let oid = self.heap.alloc_empty_array();
             if self.mem_limited && self.heap.oom_triggered {
                 self.check_mem_cold(0)?;
             }
@@ -1966,7 +1966,7 @@ impl<'a> FastCheckCtx<'a> {
     #[cold]
     fn verify_plain_shape_miss(&mut self, heap: &Heap, shape_id: ShapeId, slot: usize) -> bool {
         let shape = heap.shapes.get(shape_id);
-        if shape.proto != heap.object_proto {
+        if shape.proto != heap.object_proto || shape.has_non_enumerable() {
             return false;
         }
         if shape.lookup(self.to_json_atom).is_some() {
@@ -1999,7 +1999,9 @@ pub fn json_stringify_checked(
     }
     if let Some(oid) = val.as_obj_id() {
         let obj = heap.objects[oid as usize];
-        if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0 {
+        if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0
+            || heap.shapes.get(obj.shape).has_non_enumerable()
+        {
             return Err(JsonStringifyFastErr::Fallback);
         }
         match obj.kind {
@@ -2149,7 +2151,9 @@ fn write_json_obj_checked(
         )));
     }
     let obj = &heap.objects[oid as usize];
-    if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0 {
+    if (obj.flags & (FLAG_HAS_OWN_META | FLAG_IS_ITERATOR)) != 0
+        || heap.shapes.get(obj.shape).has_non_enumerable()
+    {
         return Err(JsonStringifyFastErr::Fallback);
     }
     match obj.kind {
@@ -2587,7 +2591,8 @@ fn write_json_obj(
             Ok(())
         }
         _ => {
-            let prop_order = &heap.shapes.get(obj.shape).prop_order;
+            let shape = heap.shapes.get(obj.shape);
+            let prop_order = &shape.prop_order;
             let n = prop_order.len();
             if n == 0 {
                 out.extend_from_slice(b"{}");
@@ -2597,6 +2602,9 @@ fn write_json_obj(
             let mut first = true;
             let inline_n = n.min(INLINE_SLOTS);
             for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+                if !shape.is_enumerable(slot_idx as u16) {
+                    continue;
+                }
                 let v = obj.inline_slots[slot_idx];
                 write_json_object_prop(
                     atom,
@@ -2614,6 +2622,9 @@ fn write_json_obj(
             if n > INLINE_SLOTS {
                 let ov = &heap.overflow_slots[obj.overflow as usize];
                 for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                    if !shape.is_enumerable((INLINE_SLOTS + ov_idx) as u16) {
+                        continue;
+                    }
                     if (ov_idx & 63) == 63 && out.len() > out_limit {
                         return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
                     }
