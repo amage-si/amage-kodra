@@ -156,6 +156,7 @@ fn is_value_op(op: &IrOp) -> bool {
             | IrOp::GuardStrLenCmp { .. }
             | IrOp::GuardFiniteNumber { .. }
             | IrOp::GuardSafeNumber { .. }
+            | IrOp::GuardRegExpTest { .. }
             | IrOp::Return(_)
     )
 }
@@ -720,6 +721,28 @@ impl<'a> TraceCompiler<'a> {
                     self.a.jcc(Cc::E, self.deopt_lbl);
                     self.a.bind_label(pass);
                 }
+                IrOp::GuardRegExpTest {
+                    re_oid,
+                    val,
+                    expect_match,
+                } => {
+                    self.load_val(Reg::Rdx, *val); // arg3 = str_bits
+                    self.invalidate_rax();
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1 = vm
+                    self.a
+                        .mov_r_imm64(Reg::Rsi, Value::from_obj_id(*re_oid).bits()); // arg2 = re_bits
+                    self.a.call_abs(
+                        kodra_vm::jit_fastpaths::jit_regexp_test_fast as *const () as usize,
+                    );
+                    let expected = if *expect_match {
+                        Value::TRUE.bits()
+                    } else {
+                        Value::FALSE.bits()
+                    };
+                    self.a.mov_r_imm64(Reg::Rcx, expected);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, self.deopt_lbl);
+                }
                 IrOp::LoadSlot { obj, slot } => {
                     self.load_val(Reg::Rcx, *obj);
                     self.a.mov32_rr(Reg::Rcx, Reg::Rcx); // oid (zero-ext u64)
@@ -983,6 +1006,41 @@ impl<'a> TraceCompiler<'a> {
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::E, self.deopt_lbl);
                     self.store_result(id);
+                }
+                IrOp::AllocEmptyArray => {
+                    let slow_arr = self.a.create_label();
+                    let done = self.a.create_label();
+
+                    self.invalidate_rax();
+                    self.a.cmp_m64_i(Reg::Rbx, VM_MAX_HEAP_BYTES_OFF, 0);
+                    self.a.jcc(Cc::Ne, slow_arr);
+
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, 0);
+                    self.a.mov_r_imm32(Reg::Rdx, 0);
+                    self.a.call_abs(
+                        kodra_vm::jit_fastpaths::jit_new_array_fast as *const () as usize,
+                    );
+                    self.reload_objects_ptr();
+
+                    self.a.bind_label(done);
+                    self.store_result(id);
+
+                    self.a.enter_cold();
+                    self.invalidate_rax();
+                    self.a.bind_label(slow_arr);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, 0);
+                    self.a.mov_r_imm32(Reg::Rdx, 0);
+                    self.a
+                        .call_abs(apex_materialize_array as *const () as usize);
+                    self.reload_objects_ptr();
+                    self.a.mov_r_imm64(Reg::Rcx, APEX_DEOPT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, self.deopt_lbl);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                    self.rax_holds = Some(id);
                 }
                 IrOp::Return(val) => {
                     self.load_val(Reg::Rax, *val);
@@ -1404,6 +1462,7 @@ pub fn emit_dispatch_trampoline_v2(
     let do_lookup = a.create_label();
     let scan_more = a.create_label();
     let hit = a.create_label();
+    let neg_fallback = a.create_label();
     let deopt_fallback = a.create_label();
     let ret_deopt = a.create_label();
     let slow = a.create_label();
@@ -1752,7 +1811,7 @@ pub fn emit_dispatch_trampoline_v2(
     a.jcc(Cc::Ae, slow);
     a.mov_rm64(Reg::Rax, Reg::R10, 8); // entry.func
     a.test_rr(Reg::Rax, Reg::Rax);
-    a.jcc(Cc::E, slow);
+    a.jcc(Cc::E, neg_fallback);
 
     // Save (rdi, rsi, rdx, rcx) with 16-byte stack alignment (entry Rsp % 16 == 8 -> -40 => % 16 == 0).
     a.sub_ri(Reg::Rsp, 40);
@@ -1785,6 +1844,14 @@ pub fn emit_dispatch_trampoline_v2(
     a.cmp_rm64(Reg::R8, Reg::R10, 0);
     a.jcc(Cc::E, hit);
     a.jmp(scan_more);
+
+    a.bind_label(neg_fallback);
+    // Negatively cached cold/rejected shape: Rsp % 16 == 8, rdi/rsi/rdx/rcx intact, R11 == table_ptr!
+    // Tail-call table.fallback_jit directly (0 C-ABI trampoline_slow overhead!).
+    a.mov_rm64(Reg::Rax, Reg::R11, TBL_FALLBACK_JIT_OFF);
+    a.test_rr(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, ret_deopt);
+    a.jmp_r(Reg::Rax);
 
     a.bind_label(deopt_fallback);
     a.mov_rm64(Reg::Rdi, Reg::Rsp, 0);
@@ -1891,8 +1958,8 @@ mod tests {
         _: EntryKey,
         _: u64,
         _: &[u64],
-    ) -> Option<ApexTraceFn> {
-        None
+    ) -> crate::helpers::CompileMissOutcome {
+        crate::helpers::CompileMissOutcome::TransientReject
     }
 
     #[test]
@@ -2351,7 +2418,7 @@ mod tests {
         key: EntryKey,
         _this: u64,
         _args: &[u64],
-    ) -> Option<ApexTraceFn> {
+    ) -> crate::helpers::CompileMissOutcome {
         MISS_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
         let ctx = unsafe { &mut *(engine_ptr as *mut MissCtx) };
         let mut dummy = |_: u32| -> *mut ShapeDispatchTable { std::ptr::null_mut() };
@@ -2369,9 +2436,10 @@ mod tests {
                 let c100 = tr.push(IrOp::Const(Value::from_int(100).bits()), ValueType::Int);
                 let sum = tr.push(IrOp::AddNum { lhs: v0, rhs: c100 }, ValueType::Number);
                 tr.push(IrOp::Return(sum), ValueType::Number);
-                compile_trace(&mut ctx.exec_mem, vm, &tr, &mut dummy)
-                    .ok()
-                    .map(|(f, _)| f)
+                match compile_trace(&mut ctx.exec_mem, vm, &tr, &mut dummy) {
+                    Ok((f, _)) => crate::helpers::CompileMissOutcome::Compiled(f),
+                    Err(_) => crate::helpers::CompileMissOutcome::TransientReject,
+                }
             }
             EntryKey::Arg0ExactObjArg1PlainShape {
                 arg0_oid,
@@ -2400,11 +2468,12 @@ mod tests {
                     ValueType::Number,
                 );
                 tr.push(IrOp::Return(prod), ValueType::Number);
-                compile_trace(&mut ctx.exec_mem, vm, &tr, &mut dummy)
-                    .ok()
-                    .map(|(f, _)| f)
+                match compile_trace(&mut ctx.exec_mem, vm, &tr, &mut dummy) {
+                    Ok((f, _)) => crate::helpers::CompileMissOutcome::Compiled(f),
+                    Err(_) => crate::helpers::CompileMissOutcome::TransientReject,
+                }
             }
-            _ => None,
+            _ => crate::helpers::CompileMissOutcome::TransientReject,
         }
     }
 

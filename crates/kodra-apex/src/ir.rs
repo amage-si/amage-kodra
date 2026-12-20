@@ -147,6 +147,13 @@ pub enum IrOp {
     GuardFiniteNumber { val: IrId },
     /// Guard that a number is finite AND not `-0.0` (e.g. Convex `!isSpecial(n)`).
     GuardSafeNumber { val: IrId },
+    /// Guard `RegExp.prototype.test(val) === expect_match` on a non-global, non-sticky built-in
+    /// `RegExp` (`re_oid`) via `jit_regexp_test_fast` (deopts on mismatch or slow-path `EMPTY`).
+    GuardRegExpTest {
+        re_oid: u32,
+        val: IrId,
+        expect_match: bool,
+    },
 
     /// Direct own slot load from a shape-guarded `Plain` object (inline `0..6` or overflow `>= 6`).
     LoadSlot { obj: IrId, slot: u16 },
@@ -199,6 +206,8 @@ pub enum IrOp {
     MaterializeObj { shape_id: u32, slots: Vec<IrId> },
     /// Bulk allocation of a `VirtualArray` (`alloc_array_from_slice`).
     MaterializeArray { elems: Vec<IrId> },
+    /// Fast empty-array allocation (`[]`, e.g. escaping `{ value, issues: [] }`) via `jit_new_array_fast`.
+    AllocEmptyArray,
 
     /// Trace completion returning `IrId`.
     Return(IrId),
@@ -283,6 +292,7 @@ impl ApexTrace {
                 | IrOp::GuardStrLenCmp { .. }
                 | IrOp::GuardFiniteNumber { .. }
                 | IrOp::GuardSafeNumber { .. }
+                | IrOp::GuardRegExpTest { .. }
                 | IrOp::LoadDenseElem { .. }
                 | IrOp::AddNum { .. }
                 | IrOp::SubNum { .. }
@@ -301,7 +311,7 @@ impl ApexTrace {
     #[inline]
     pub fn for_each_use(op: &IrOp, mut f: impl FnMut(IrId)) {
         match op {
-            IrOp::LoadArg(_) | IrOp::LoadThis | IrOp::Const(_) => {}
+            IrOp::LoadArg(_) | IrOp::LoadThis | IrOp::Const(_) | IrOp::AllocEmptyArray => {}
             IrOp::GuardPlainShape { val, .. }
             | IrOp::GuardDenseArray { val }
             | IrOp::GuardType { val, .. }
@@ -309,6 +319,7 @@ impl ApexTrace {
             | IrOp::GuardStrLenCmp { val, .. }
             | IrOp::GuardFiniteNumber { val }
             | IrOp::GuardSafeNumber { val }
+            | IrOp::GuardRegExpTest { val, .. }
             | IrOp::LoadSlot { obj: val, .. }
             | IrOp::LoadDenseElem { arr: val, .. }
             | IrOp::GetLength { val }
@@ -505,7 +516,7 @@ fn remap_op_uses(op: &mut IrOp, remap: &[IrId]) {
         *id = remap[id.0 as usize];
     };
     match op {
-        IrOp::LoadArg(_) | IrOp::LoadThis | IrOp::Const(_) => {}
+        IrOp::LoadArg(_) | IrOp::LoadThis | IrOp::Const(_) | IrOp::AllocEmptyArray => {}
         IrOp::GuardPlainShape { val, .. }
         | IrOp::GuardDenseArray { val }
         | IrOp::GuardType { val, .. }
@@ -513,6 +524,7 @@ fn remap_op_uses(op: &mut IrOp, remap: &[IrId]) {
         | IrOp::GuardStrLenCmp { val, .. }
         | IrOp::GuardFiniteNumber { val }
         | IrOp::GuardSafeNumber { val }
+        | IrOp::GuardRegExpTest { val, .. }
         | IrOp::LoadSlot { obj: val, .. }
         | IrOp::LoadDenseElem { arr: val, .. }
         | IrOp::GetLength { val }
