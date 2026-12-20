@@ -794,6 +794,8 @@ impl fmt::Display for JsStr {
 }
 pub const NO_EXTRA: u32 = u32::MAX;
 pub const NO_OVERFLOW: u32 = u32::MAX;
+/// Permanently reserved immutable Copy-on-Write empty array index in `Heap::arrays` & `Heap::array_headers`.
+pub const EMPTY_ARRAY_HEADER_ID: u32 = 0;
 /// `JsObject.flags` bit 0: object is used as a prototype (mutations bump `Vm::proto_epoch`).
 pub const FLAG_IS_PROTO: u8 = 1 << 0;
 /// `JsObject.flags` bit 1: mark bit used by the arena mark-sweep GC.
@@ -1629,6 +1631,37 @@ pub struct ArrayBufferData {
     pub max_byte_length: Option<usize>,
     pub detached: bool,
     pub shared: bool,
+    pub immutable: bool,
+}
+
+/// `TypedArrayHeader.kind_flags` bit 8: backing `ArrayBuffer` is ES2026 immutable (read-only).
+pub const TA_FLAG_IMMUTABLE: u32 = 1 << 8;
+/// `TypedArrayHeader.kind_flags` bit 9: backing `ArrayBuffer` is detached, resizable/growable, or view is OOB.
+/// Inline JIT TypedArray paths fall back to slow path whenever this bit is set.
+pub const TA_FLAG_DETACHED_OR_RESIZABLE: u32 = 1 << 9;
+
+/// `#[repr(C)]` flat 16-byte TypedArray header for single-load JIT bounds + pointer access.
+///
+/// - `ptr`: direct element data pointer (`buf.data + byte_offset`), or null when detached/empty/OOB.
+/// - `len`: element count (`0` when detached/empty/OOB).
+/// - `kind_flags`: low 8 bits = `TypedArrayKind as u8`, bit 8 = `TA_FLAG_IMMUTABLE`,
+///   bit 9 = `TA_FLAG_DETACHED_OR_RESIZABLE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TypedArrayHeader {
+    pub ptr: *mut u8,
+    pub len: u32,
+    pub kind_flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TypedArrayHeader>() == 16);
+
+impl TypedArrayHeader {
+    pub const DETACHED: Self = Self {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+        kind_flags: TA_FLAG_DETACHED_OR_RESIZABLE,
+    };
 }
 
 #[repr(u8)]
@@ -1827,6 +1860,7 @@ pub struct Heap {
     pub bigints: Vec<BigIntVal>,
     pub array_buffers: Vec<ArrayBufferData>,
     pub typed_arrays: Vec<TypedArrayData>,
+    pub typed_array_headers: Vec<TypedArrayHeader>,
     pub data_views: Vec<DataViewData>,
     pub proxies: Vec<ProxyData>,
     pub weak_maps: Vec<WeakMapData>,
@@ -2047,6 +2081,7 @@ impl Heap {
             bigints: Vec::with_capacity(4),
             array_buffers: Vec::new(),
             typed_arrays: Vec::new(),
+            typed_array_headers: Vec::new(),
             data_views: Vec::new(),
             proxies: Vec::new(),
             weak_maps: Vec::new(),
@@ -2188,6 +2223,12 @@ impl Heap {
         // String 0 is always empty string ""
         heap.strings.push(JsStr::EMPTY);
         heap.str_intern.insert(JsStr::EMPTY, 0);
+        // Array 0 is the permanently reserved immutable Copy-on-Write shared empty array header.
+        heap.arrays.push(Vec::new());
+        heap.array_headers.push(ArrayHeader {
+            ptr: std::ptr::NonNull::dangling().as_ptr(),
+            len: 0,
+        });
         // Strings 1..=128 are the permanently GC-rooted single-byte ASCII table (0x00..=0x7F).
         for b in 0u8..128u8 {
             let buf = [b];
@@ -3656,12 +3697,108 @@ impl Heap {
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
     }
 
+    /// Allocate an empty JS Array (`[]`) sharing the immutable Copy-on-Write `EMPTY_ARRAY_HEADER_ID = 0`.
+    /// Allocates ONLY a 64-byte `JsObject` — ZERO push to `heap.arrays`, ZERO push to `heap.array_headers`,
+    /// ZERO `Vec` until first mutation (`ensure_owned_array_id` / `ensure_owned_array_mut`).
+    #[inline(always)]
+    pub fn alloc_empty_array(&mut self) -> u32 {
+        self.alloc_obj(self.array_root_shape, ObjKind::Array, EMPTY_ARRAY_HEADER_ID)
+    }
+
+    /// Allocate a dedicated mutable array backing slot (`aid >= 1`), reusing `free_arrays` if available.
+    #[inline]
+    pub fn alloc_array_slot(&mut self, cap: usize) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
+        }
+        if let Some(id) = self.free_arrays.pop() {
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID);
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = &mut self.arrays[idx];
+            slot.clear();
+            if slot.capacity() < cap {
+                slot.reserve(cap);
+            }
+            self.array_headers[idx] = ArrayHeader {
+                ptr: slot.as_mut_ptr(),
+                len: 0,
+            };
+            id
+        } else {
+            let mut v = if cap == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            };
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: 0,
+            };
+            let id = self.arrays.len();
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID as usize);
+            if id == self.arrays.capacity() || id == self.array_headers.capacity() {
+                self.grow_arrays();
+            }
+            unsafe {
+                std::ptr::write(self.arrays.as_mut_ptr().add(id), v);
+                self.arrays.set_len(id + 1);
+                std::ptr::write(self.array_headers.as_mut_ptr().add(id), hdr);
+                self.array_headers.set_len(id + 1);
+            }
+            id as u32
+        }
+    }
+
+    /// Ensure array object `oid` owns a dedicated mutable `heap.arrays[aid]` (`aid >= 1`).
+    /// If `objects[oid].extra == EMPTY_ARRAY_HEADER_ID`, lazily allocates a real array slot,
+    /// updates `objects[oid].extra`, and dirties the GC card table if active.
+    #[inline(always)]
+    pub fn ensure_owned_array_id(&mut self, oid: u32) -> u32 {
+        let extra = self.objects[oid as usize].extra;
+        if extra != EMPTY_ARRAY_HEADER_ID {
+            return extra;
+        }
+        self.materialize_empty_array_cold(oid, 0)
+    }
+
+    /// Like [`Self::ensure_owned_array_id`], reserving at least `min_cap` elements on materialization.
+    #[inline(always)]
+    pub fn ensure_owned_array_id_with_cap(&mut self, oid: u32, min_cap: usize) -> u32 {
+        let extra = self.objects[oid as usize].extra;
+        if extra != EMPTY_ARRAY_HEADER_ID {
+            return extra;
+        }
+        self.materialize_empty_array_cold(oid, min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_empty_array_cold(&mut self, oid: u32, min_cap: usize) -> u32 {
+        let new_aid = self.alloc_array_slot(min_cap);
+        self.objects[oid as usize].extra = new_aid;
+        // Dirty card in case an old-gen empty array (`extra == 0`) is mutated for the first time
+        // so Minor GC traces the newly attached `new_aid`.
+        self.mark_card_dirty(oid);
+        new_aid
+    }
+
+    /// Ensure array object `oid` owns a dedicated mutable `Vec<Value>` (`aid >= 1`) and return it.
+    #[inline(always)]
+    pub fn ensure_owned_array_mut(&mut self, oid: u32) -> &mut Vec<Value> {
+        let aid = self.ensure_owned_array_id(oid) as usize;
+        &mut self.arrays[aid]
+    }
+
     #[inline]
     pub fn alloc_array(&mut self, mut elems: Vec<Value>) -> u32 {
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(40 + elems.capacity().saturating_mul(std::mem::size_of::<Value>()));
         }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID);
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
                 self.array_sparse_lengths.remove(&id);
@@ -3689,6 +3826,7 @@ impl Heap {
                 len: elems.len(),
             };
             let id = self.arrays.len() as u32;
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID);
             self.arrays.push(elems);
             self.array_headers.push(hdr);
             id
@@ -3704,13 +3842,18 @@ impl Heap {
 
     /// Allocate a dense array with a custom `ShapeId` (e.g. RegExp match array `[index, input, groups]`),
     /// reusing pooled `Vec` buffers in `free_arrays` with ZERO `malloc`!
+    /// Empty slices share the immutable Copy-on-Write `EMPTY_ARRAY_HEADER_ID = 0` header.
     #[inline]
     pub fn alloc_array_with_shape_from_slice(&mut self, shape: ShapeId, elems: &[Value]) -> u32 {
         let n = elems.len();
+        if n == 0 {
+            return self.alloc_obj(shape, ObjKind::Array, EMPTY_ARRAY_HEADER_ID);
+        }
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(40 + n.saturating_mul(std::mem::size_of::<Value>()));
         }
         let arr_id = if let Some(id) = self.free_arrays.pop() {
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID);
             let idx = id as usize;
             if !self.array_sparse_lengths.is_empty() {
                 self.array_sparse_lengths.remove(&id);
@@ -3718,9 +3861,7 @@ impl Heap {
             let slot = unsafe { self.arrays.get_unchecked_mut(idx) };
             if slot.capacity() >= n {
                 unsafe {
-                    if n > 0 {
-                        std::ptr::copy_nonoverlapping(elems.as_ptr(), slot.as_mut_ptr(), n);
-                    }
+                    std::ptr::copy_nonoverlapping(elems.as_ptr(), slot.as_mut_ptr(), n);
                     slot.set_len(n);
                 }
             } else {
@@ -3735,12 +3876,13 @@ impl Heap {
             }
             id
         } else {
-            let mut v = if n == 0 { Vec::new() } else { elems.to_vec() };
+            let mut v = elems.to_vec();
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
                 len: n,
             };
             let id = self.arrays.len();
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID as usize);
             if id == self.arrays.capacity() || id == self.array_headers.capacity() {
                 self.grow_arrays();
             }
@@ -3943,6 +4085,10 @@ impl Heap {
 
     #[inline]
     pub fn sync_array_header(&mut self, arr_id: usize) {
+        debug_assert!(
+            arr_id != EMPTY_ARRAY_HEADER_ID as usize || self.arrays[0].is_empty(),
+            "shared EMPTY_ARRAY_HEADER_ID=0 was mutated!"
+        );
         let old_len = self.array_headers[arr_id].len;
         let arr = &mut self.arrays[arr_id];
         let new_len = arr.len();
@@ -3960,13 +4106,21 @@ impl Heap {
     }
 
     pub fn sync_all_array_headers(&mut self) {
+        debug_assert!(self.arrays.is_empty() || self.arrays[0].is_empty());
         self.array_headers.clear();
         self.array_headers.reserve(self.arrays.len());
-        for arr in &mut self.arrays {
-            self.array_headers.push(ArrayHeader {
-                ptr: arr.as_mut_ptr(),
-                len: arr.len(),
-            });
+        for (idx, arr) in self.arrays.iter_mut().enumerate() {
+            if idx == EMPTY_ARRAY_HEADER_ID as usize {
+                self.array_headers.push(ArrayHeader {
+                    ptr: std::ptr::NonNull::dangling().as_ptr(),
+                    len: 0,
+                });
+            } else {
+                self.array_headers.push(ArrayHeader {
+                    ptr: arr.as_mut_ptr(),
+                    len: arr.len(),
+                });
+            }
         }
     }
 
@@ -4383,26 +4537,137 @@ impl Heap {
         self.alloc_obj(shape, ObjKind::ArrayBuffer, id)
     }
 
+    /// Compute the flat 16-byte [`TypedArrayHeader`] for `data` against its backing `ArrayBuffer`.
     #[inline]
-    pub fn alloc_typed_array(&mut self, data: TypedArrayData) -> u32 {
+    pub fn compute_typed_array_header(&mut self, data: TypedArrayData) -> TypedArrayHeader {
+        let kind_bits = data.kind as u32;
+        let buf_oid = data.buffer_oid;
+        if buf_oid == INVALID_OBJ || (buf_oid as usize) >= self.objects.len() {
+            return TypedArrayHeader {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                kind_flags: kind_bits | TA_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let buf_obj = self.objects[buf_oid as usize];
+        if buf_obj.kind != ObjKind::ArrayBuffer || (buf_obj.extra as usize) >= self.array_buffers.len() {
+            return TypedArrayHeader {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                kind_flags: kind_bits | TA_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let buf = &mut self.array_buffers[buf_obj.extra as usize];
+        let imm_flag = if buf.immutable { TA_FLAG_IMMUTABLE } else { 0 };
+        if buf.detached {
+            return TypedArrayHeader {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                kind_flags: kind_bits | imm_flag | TA_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let resiz_flag = if buf.max_byte_length.is_some() {
+            TA_FLAG_DETACHED_OR_RESIZABLE
+        } else {
+            0
+        };
+        let buf_len = buf.data.len();
+        let es = data.kind.element_size();
+        if data.byte_offset > buf_len {
+            return TypedArrayHeader {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                kind_flags: kind_bits | imm_flag | TA_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let eff_bytes = match data.byte_length {
+            Some(bl) => {
+                if data.byte_offset.checked_add(bl).is_none_or(|e| e > buf_len) {
+                    return TypedArrayHeader {
+                        ptr: std::ptr::null_mut(),
+                        len: 0,
+                        kind_flags: kind_bits | imm_flag | TA_FLAG_DETACHED_OR_RESIZABLE,
+                    };
+                }
+                bl
+            }
+            None => buf_len - data.byte_offset,
+        };
+        let elem_len = eff_bytes / es;
+        let Ok(len_u32) = u32::try_from(elem_len) else {
+            return TypedArrayHeader {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                kind_flags: kind_bits | imm_flag | TA_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        };
+        let ptr = if len_u32 == 0 {
+            std::ptr::null_mut()
+        } else {
+            unsafe { buf.data.as_mut_ptr().add(data.byte_offset) }
+        };
+        TypedArrayHeader {
+            ptr,
+            len: len_u32,
+            kind_flags: kind_bits | imm_flag | resiz_flag,
+        }
+    }
+
+    /// Allocate a `TypedArrayData` slot while keeping `typed_array_headers` in 1:1 lockstep.
+    #[inline]
+    pub fn alloc_typed_array_slot(&mut self, data: TypedArrayData) -> u32 {
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(std::mem::size_of::<TypedArrayData>());
         }
-        let kidx = data.kind as usize;
-        let id = if let Some(fid) = self.free_typed_arrays.pop() {
-            self.typed_arrays[fid as usize] = data;
+        let hdr = self.compute_typed_array_header(data);
+        if let Some(fid) = self.free_typed_arrays.pop() {
+            let idx = fid as usize;
+            self.typed_arrays[idx] = data;
+            self.typed_array_headers[idx] = hdr;
             fid
         } else {
             let nid = self.typed_arrays.len() as u32;
             self.typed_arrays.push(data);
+            self.typed_array_headers.push(hdr);
             nid
-        };
+        }
+    }
+
+    #[inline]
+    pub fn alloc_typed_array(&mut self, data: TypedArrayData) -> u32 {
+        let kidx = data.kind as usize;
+        let id = self.alloc_typed_array_slot(data);
         let shape = if self.typed_array_protos[kidx] != INVALID_OBJ {
             self.typed_array_root_shapes[kidx]
         } else {
             self.plain_root_shape
         };
         self.alloc_obj(shape, ObjKind::TypedArray, id)
+    }
+
+    /// Re-synchronize every `TypedArrayHeader` viewing `buf_oid` after detach, transfer, resize,
+    /// grow, or immutable transition.
+    #[inline]
+    pub fn sync_typed_arrays_for_buffer(&mut self, buf_oid: u32) {
+        let n = self.typed_arrays.len();
+        for i in 0..n {
+            let ta = self.typed_arrays[i];
+            if ta.buffer_oid == buf_oid {
+                self.typed_array_headers[i] = self.compute_typed_array_header(ta);
+            }
+        }
+    }
+
+    /// Rebuild `typed_array_headers` in 1:1 lockstep with `typed_arrays` (used on snapshot hydrate / restore / shrink).
+    pub fn sync_all_typed_array_headers(&mut self) {
+        let n = self.typed_arrays.len();
+        self.typed_array_headers.clear();
+        self.typed_array_headers.reserve(n);
+        for i in 0..n {
+            let ta = self.typed_arrays[i];
+            let hdr = self.compute_typed_array_header(ta);
+            self.typed_array_headers.push(hdr);
+        }
     }
 
     #[inline]
@@ -4682,6 +4947,24 @@ impl Heap {
         (old_shape, new_shape, slot)
     }
 
+    /// Set own property with explicit 3-bit data property attributes stored directly on `Shape`.
+    #[inline]
+    pub fn set_own_prop_with_attrs(
+        &mut self,
+        obj_id: u32,
+        key: Atom,
+        val: Value,
+        attrs: u8,
+    ) -> (ShapeId, ShapeId, u16) {
+        let old_shape = self.objects[obj_id as usize].shape;
+        let (new_shape, slot) = self.shapes.transition_add_with_attrs(old_shape, key, attrs);
+        if new_shape != old_shape {
+            self.objects[obj_id as usize].shape = new_shape;
+        }
+        self.set_slot(obj_id, slot, val);
+        (old_shape, new_shape, slot)
+    }
+
     pub fn delete_own_prop(&mut self, obj_id: u32, key: Atom) -> bool {
         let old_shape = self.objects[obj_id as usize].shape;
         if (self.objects[obj_id as usize].flags & (FLAG_SEALED | FLAG_FROZEN)) != 0 {
@@ -4816,8 +5099,9 @@ impl Heap {
         shrink_vec(&mut self.iters, 256);
         shrink_vec(&mut self.generators, 256);
         shrink_vec(&mut self.bigints, 128);
-        shrink_vec(&mut self.array_buffers, 64);
-        shrink_vec(&mut self.typed_arrays, 64);
+        let shrank_array_buffers = shrink_vec(&mut self.array_buffers, 64);
+        let shrank_typed_arrays = shrink_vec(&mut self.typed_arrays, 64);
+        shrink_vec(&mut self.typed_array_headers, 64);
         shrink_vec(&mut self.data_views, 64);
         shrink_vec(&mut self.proxies, 64);
         shrink_vec(&mut self.weak_maps, 32);
@@ -4861,6 +5145,9 @@ impl Heap {
         }
         if shrank_closures {
             self.sync_all_closure_headers();
+        }
+        if shrank_array_buffers || shrank_typed_arrays {
+            self.sync_all_typed_array_headers();
         }
         advised_bytes
     }

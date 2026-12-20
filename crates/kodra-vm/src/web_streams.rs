@@ -831,6 +831,7 @@ fn alloc_uint8_array_from_bytes(vm: &mut Vm, bytes: Vec<u8>) -> Value {
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     let ta_oid = vm.heap.alloc_typed_array(TypedArrayData {
         kind: TypedArrayKind::Uint8,
@@ -847,6 +848,7 @@ fn alloc_array_buffer_from_bytes(vm: &mut Vm, bytes: Vec<u8>) -> Value {
         max_byte_length: None,
         detached: false,
         shared: false,
+        immutable: false,
     });
     Value::from_obj_id(ab_oid)
 }

@@ -1881,11 +1881,14 @@ pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64
     {
         return Value::EMPTY.bits();
     }
-    let aid = obj.extra as usize;
-    let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(aid) };
-    if arr.len() >= crate::heap::MAX_DENSE_ARRAY_LEN {
-        return Value::EMPTY.bits();
+    if obj.extra != crate::heap::EMPTY_ARRAY_HEADER_ID {
+        let cur_len = unsafe { vm_ref.heap.arrays.get_unchecked(obj.extra as usize).len() };
+        if cur_len >= crate::heap::MAX_DENSE_ARRAY_LEN {
+            return Value::EMPTY.bits();
+        }
     }
+    let aid = vm_ref.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
+    let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(aid) };
     let old_cap = arr.capacity();
     arr.push(Value::from_bits(val_bits));
     let new_len = arr.len();
@@ -1896,6 +1899,7 @@ pub extern "C" fn jit_array_push1_fast(vm: *mut Vm, arr_bits: u64, val_bits: u64
         hdr.ptr = ptr;
         hdr.len = new_len;
     }
+    vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
     if vm_ref.heap.max_heap_bytes != 0 && new_cap > old_cap {
         vm_ref
             .heap
@@ -1928,19 +1932,21 @@ pub extern "C" fn jit_array_is_array_fast(vm: *mut Vm, val_bits: u64) -> u64 {
     }
 }
 
-/// Fast C-ABI `Op::NewArray` reusing pooled `free_arrays` buffers and updating only the 3 arena
-/// fields `alloc_array_from_slice` can affect (`objects_ptr`, `objects_len`, `array_headers_ptr`).
+/// Fast C-ABI `Op::NewArray`:
+/// - `len == 0`: allocates ONLY a 64B `JsObject` sharing CoW `EMPTY_ARRAY_HEADER_ID = 0` (ZERO `Vec`!).
+/// - `len > 0`: reuses pooled `free_arrays` buffers and updates only `objects_ptr`/`objects_len`/`array_headers_ptr`.
 pub extern "C" fn jit_new_array_fast(vm: *mut Vm, vals_ptr: *const u64, len: u32) -> u64 {
     let vm_ref = unsafe { &mut *vm };
-    let slice: &[Value] = if len == 0 {
-        &[]
+    let id = if len == 0 {
+        vm_ref.heap.alloc_empty_array()
     } else {
-        unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) }
+        let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) };
+        let id = vm_ref.heap.alloc_array_from_slice(slice);
+        vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+        id
     };
-    let id = vm_ref.heap.alloc_array_from_slice(slice);
     vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
     vm_ref.objects_len = vm_ref.heap.objects.len();
-    vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_obj_id(id).bits()
 }
@@ -1951,7 +1957,7 @@ fn is_clean_spread_shape(vm: &mut Vm, shape_id: crate::shape::ShapeId) -> bool {
         return true;
     }
     let shape = vm.heap.shapes.get(shape_id);
-    if shape.has_own_accessor || shape.proto != vm.heap.object_proto {
+    if shape.has_own_accessor || shape.has_non_default_attrs() || shape.proto != vm.heap.object_proto {
         return false;
     }
     for &atom in &shape.prop_order {
@@ -2734,6 +2740,9 @@ pub extern "C" fn jit_array_pop_fast(vm: *mut Vm, arr_bits: u64) -> u64 {
         return Value::EMPTY.bits();
     }
     let aid = obj.extra as usize;
+    if aid == crate::heap::EMPTY_ARRAY_HEADER_ID as usize {
+        return Value::UNDEFINED.bits();
+    }
     let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(aid) };
     let Some(&last) = arr.last() else {
         return Value::UNDEFINED.bits();
@@ -2887,4 +2896,319 @@ pub extern "C" fn jit_object_entries_fast(vm: *mut Vm, arg_bits: u64) -> u64 {
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_obj_id(res_oid).bits()
+}
+
+// ============================================================================
+// Onda D Direct `DataView` Fast Paths (uniform 5-arg SysV ABI)
+// ============================================================================
+
+#[inline(always)]
+fn dv_fast_byte_offset(arg0_bits: u64) -> Option<usize> {
+    let v = Value::from_bits(arg0_bits);
+    if v.is_int() {
+        let i = v.as_int_unchecked();
+        return if i >= 0 { Some(i as usize) } else { None };
+    }
+    if v.is_undefined() {
+        return Some(0);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_nan() || f == 0.0 {
+            return Some(0);
+        }
+        if f.is_finite() {
+            let t = f.trunc();
+            if t >= 0.0 && t <= 9_007_199_254_740_991.0 {
+                return Some(t as usize);
+            }
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn dv_fast_numeric_arg(arg1_bits: u64) -> Option<f64> {
+    let v = Value::from_bits(arg1_bits);
+    if v.is_int() {
+        return Some(v.as_int_unchecked() as f64);
+    }
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    if v.is_undefined() {
+        return Some(f64::NAN);
+    }
+    if v.is_null() {
+        return Some(0.0);
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(if b { 1.0 } else { 0.0 });
+    }
+    None
+}
+
+#[inline(always)]
+fn dv_resolve_read_slice<'a>(
+    vm: &'a Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    es: usize,
+) -> Option<&'a [u8]> {
+    let oid = Value::from_bits(this_bits).as_obj_id()?;
+    let obj = *vm.heap.objects.get(oid as usize)?;
+    if obj.kind != ObjKind::DataView {
+        return None;
+    }
+    let byte_off = dv_fast_byte_offset(arg0_bits)?;
+    let dv = *vm.heap.data_views.get(obj.extra as usize)?;
+    let buf_obj = *vm.heap.objects.get(dv.buffer_oid as usize)?;
+    if buf_obj.kind != ObjKind::ArrayBuffer {
+        return None;
+    }
+    let buf = vm.heap.array_buffers.get(buf_obj.extra as usize)?;
+    if buf.detached {
+        return None;
+    }
+    let buf_len = buf.data.len();
+    if dv.byte_offset > buf_len {
+        return None;
+    }
+    let view_size = match dv.byte_length {
+        Some(bl) => {
+            if dv.byte_offset.checked_add(bl).is_none_or(|e| e > buf_len) {
+                return None;
+            }
+            bl
+        }
+        None => buf_len - dv.byte_offset,
+    };
+    if byte_off.checked_add(es).is_none_or(|end| end > view_size) {
+        return None;
+    }
+    let off = dv.byte_offset + byte_off;
+    Some(unsafe { buf.data.get_unchecked(off..off + es) })
+}
+
+#[inline(always)]
+fn dv_resolve_write_slice<'a>(
+    vm: &'a mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    es: usize,
+) -> Option<&'a mut [u8]> {
+    let oid = Value::from_bits(this_bits).as_obj_id()?;
+    let obj = *vm.heap.objects.get(oid as usize)?;
+    if obj.kind != ObjKind::DataView {
+        return None;
+    }
+    let byte_off = dv_fast_byte_offset(arg0_bits)?;
+    let dv = *vm.heap.data_views.get(obj.extra as usize)?;
+    let buf_obj = *vm.heap.objects.get(dv.buffer_oid as usize)?;
+    if buf_obj.kind != ObjKind::ArrayBuffer {
+        return None;
+    }
+    let buf = vm.heap.array_buffers.get_mut(buf_obj.extra as usize)?;
+    if buf.detached || buf.immutable {
+        return None;
+    }
+    let buf_len = buf.data.len();
+    if dv.byte_offset > buf_len {
+        return None;
+    }
+    let view_size = match dv.byte_length {
+        Some(bl) => {
+            if dv.byte_offset.checked_add(bl).is_none_or(|e| e > buf_len) {
+                return None;
+            }
+            bl
+        }
+        None => buf_len - dv.byte_offset,
+    };
+    if byte_off.checked_add(es).is_none_or(|end| end > view_size) {
+        return None;
+    }
+    let off = dv.byte_offset + byte_off;
+    Some(unsafe { buf.data.get_unchecked_mut(off..off + es) })
+}
+
+/// Direct C-ABI `DataView.prototype.getUint32(byteOffset, littleEndian)`.
+/// Returns `Value::EMPTY.bits()` on non-DataView / detached / OOB / non-numeric offset fallback.
+pub extern "C" fn jit_dv_get_uint32_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    _arg2_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(b) = dv_resolve_read_slice(vm_ref, this_bits, arg0_bits, 4) else {
+        return Value::EMPTY.bits();
+    };
+    let le = vm_ref.is_truthy(Value::from_bits(arg1_bits));
+    let bytes = [b[0], b[1], b[2], b[3]];
+    let v = if le {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    };
+    if v <= i32::MAX as u32 {
+        Value::from_int(v as i32).bits()
+    } else {
+        Value::from_f64(v as f64).bits()
+    }
+}
+
+/// Direct C-ABI `DataView.prototype.setUint32(byteOffset, value, littleEndian)`.
+/// Returns `Value::EMPTY.bits()` on non-DataView / detached / immutable / OOB / object-coercion fallback.
+pub extern "C" fn jit_dv_set_uint32_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    arg2_bits: u64,
+) -> u64 {
+    let Some(f) = dv_fast_numeric_arg(arg1_bits) else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let le = vm_ref.is_truthy(Value::from_bits(arg2_bits));
+    let Some(dst) = dv_resolve_write_slice(vm_ref, this_bits, arg0_bits, 4) else {
+        return Value::EMPTY.bits();
+    };
+    let v = Value::to_i32_from_f64(f) as u32;
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    dst.copy_from_slice(&bytes);
+    Value::UNDEFINED.bits()
+}
+
+/// Direct C-ABI `DataView.prototype.getUint16(byteOffset, littleEndian)`.
+pub extern "C" fn jit_dv_get_uint16_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    _arg2_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(b) = dv_resolve_read_slice(vm_ref, this_bits, arg0_bits, 2) else {
+        return Value::EMPTY.bits();
+    };
+    let le = vm_ref.is_truthy(Value::from_bits(arg1_bits));
+    let bytes = [b[0], b[1]];
+    let v = if le {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    };
+    Value::from_int(v as i32).bits()
+}
+
+/// Direct C-ABI `DataView.prototype.setUint16(byteOffset, value, littleEndian)`.
+pub extern "C" fn jit_dv_set_uint16_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    arg2_bits: u64,
+) -> u64 {
+    let Some(f) = dv_fast_numeric_arg(arg1_bits) else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let le = vm_ref.is_truthy(Value::from_bits(arg2_bits));
+    let Some(dst) = dv_resolve_write_slice(vm_ref, this_bits, arg0_bits, 2) else {
+        return Value::EMPTY.bits();
+    };
+    let v = (Value::to_i32_from_f64(f) as u32) as u16;
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    dst.copy_from_slice(&bytes);
+    Value::UNDEFINED.bits()
+}
+
+/// Direct C-ABI `DataView.prototype.getInt32(byteOffset, littleEndian)`.
+pub extern "C" fn jit_dv_get_int32_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    _arg2_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(b) = dv_resolve_read_slice(vm_ref, this_bits, arg0_bits, 4) else {
+        return Value::EMPTY.bits();
+    };
+    let le = vm_ref.is_truthy(Value::from_bits(arg1_bits));
+    let bytes = [b[0], b[1], b[2], b[3]];
+    let v = if le {
+        i32::from_le_bytes(bytes)
+    } else {
+        i32::from_be_bytes(bytes)
+    };
+    Value::from_int(v).bits()
+}
+
+/// Direct C-ABI `DataView.prototype.setInt32(byteOffset, value, littleEndian)`.
+pub extern "C" fn jit_dv_set_int32_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    arg2_bits: u64,
+) -> u64 {
+    let Some(f) = dv_fast_numeric_arg(arg1_bits) else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let le = vm_ref.is_truthy(Value::from_bits(arg2_bits));
+    let Some(dst) = dv_resolve_write_slice(vm_ref, this_bits, arg0_bits, 4) else {
+        return Value::EMPTY.bits();
+    };
+    let v = Value::to_i32_from_f64(f);
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    dst.copy_from_slice(&bytes);
+    Value::UNDEFINED.bits()
+}
+
+/// Direct C-ABI `DataView.prototype.getFloat64(byteOffset, littleEndian)`.
+pub extern "C" fn jit_dv_get_float64_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    _arg2_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(b) = dv_resolve_read_slice(vm_ref, this_bits, arg0_bits, 8) else {
+        return Value::EMPTY.bits();
+    };
+    let le = vm_ref.is_truthy(Value::from_bits(arg1_bits));
+    let bytes = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    let v = if le {
+        f64::from_le_bytes(bytes)
+    } else {
+        f64::from_be_bytes(bytes)
+    };
+    Value::from_number(v).bits()
+}
+
+/// Direct C-ABI `DataView.prototype.setFloat64(byteOffset, value, littleEndian)`.
+pub extern "C" fn jit_dv_set_float64_fast(
+    vm: *mut Vm,
+    this_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    arg2_bits: u64,
+) -> u64 {
+    let Some(f) = dv_fast_numeric_arg(arg1_bits) else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &mut *vm };
+    let le = vm_ref.is_truthy(Value::from_bits(arg2_bits));
+    let Some(dst) = dv_resolve_write_slice(vm_ref, this_bits, arg0_bits, 8) else {
+        return Value::EMPTY.bits();
+    };
+    let v = if f.is_nan() { f64::NAN } else { f };
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    dst.copy_from_slice(&bytes);
+    Value::UNDEFINED.bits()
 }

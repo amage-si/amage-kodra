@@ -190,6 +190,48 @@ pub(crate) fn set_prop_attrs(
     enumerable: bool,
     configurable: bool,
 ) {
+    // Fast zero-allocation Shape-embedded 3-bit data attributes for plain objects!
+    // Eliminates `STORE_PMETA` object/map allocations for `Object.defineProperty(o, k, { value, ... })`,
+    // and keeps `FLAG_HAS_OWN_META` cleared for `{ writable: true, enumerable: false, configurable: true }`
+    // (Zod `_zod` / esbuild) while setting `FLAG_HAS_OWN_META` whenever `!writable || !configurable`
+    // so all existing JIT `SetProp`/`DeleteProp` ICs stay 100% sound.
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Plain
+        && (obj.flags & crate::heap::FLAG_ARGUMENTS) == 0
+        && oid != vm.global_obj
+        && !vm.heap.accessors.contains_key(&(oid, key))
+    {
+        if let Some(slot) = vm.heap.shapes.get(obj.shape).lookup(key) {
+            let shape_bits = (if writable {
+                crate::shape::SHAPE_ATTR_WRITABLE
+            } else {
+                0
+            }) | (if enumerable {
+                crate::shape::SHAPE_ATTR_ENUMERABLE
+            } else {
+                0
+            }) | (if configurable {
+                crate::shape::SHAPE_ATTR_CONFIGURABLE
+            } else {
+                0
+            });
+            let new_shape = vm.heap.shapes.transition_set_attr(obj.shape, slot, shape_bits);
+            vm.heap.objects[oid as usize].shape = new_shape;
+            if (obj.flags & FLAG_HAS_OWN_META) != 0 {
+                if let Some(meta_oid) =
+                    internal_map_get_u32(vm, STORE_PMETA, oid).and_then(Value::as_obj_id)
+                {
+                    let _ = vm.heap.delete_own_prop(meta_oid, key);
+                }
+            }
+            let new_sh = vm.heap.shapes.get(new_shape);
+            if new_sh.has_non_writable() || new_sh.has_non_configurable() {
+                vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
+            }
+            return;
+        }
+    }
+
     let bits = (if writable { ATTR_WRITABLE } else { 0 })
         | (if enumerable { ATTR_ENUMERABLE } else { 0 })
         | (if configurable { ATTR_CONFIGURABLE } else { 0 });
@@ -273,7 +315,21 @@ pub(crate) fn is_virtual_prop_deleted(vm: &Vm, oid: u32, key: Atom) -> bool {
 
 #[inline]
 pub(crate) fn get_prop_attrs(vm: &Vm, oid: u32, key: Atom) -> Option<(bool, bool, bool)> {
-    if (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) == 0 {
+    let obj = vm.heap.objects[oid as usize];
+    let shape = vm.heap.shapes.get(obj.shape);
+    if shape.has_non_default_attrs() {
+        if let Some(slot) = shape.lookup(key) {
+            let bits = shape.slot_attrs(slot);
+            if bits != crate::shape::SHAPE_ATTR_DEFAULT {
+                return Some((
+                    (bits & crate::shape::SHAPE_ATTR_WRITABLE) != 0,
+                    (bits & crate::shape::SHAPE_ATTR_ENUMERABLE) != 0,
+                    (bits & crate::shape::SHAPE_ATTR_CONFIGURABLE) != 0,
+                ));
+            }
+        }
+    }
+    if (obj.flags & FLAG_HAS_OWN_META) == 0 {
         return None;
     }
     let meta_oid = internal_map_get_u32(vm, STORE_PMETA, oid)?.as_obj_id()?;
@@ -2619,6 +2675,11 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
         let idx = vm.heap.iters[iter_id].index;
         let (val, done) = match kind {
             IterKind::Array { aid, oid } => {
+                let aid = if aid == crate::heap::EMPTY_ARRAY_HEADER_ID && oid != INVALID_OBJ {
+                    vm.heap.objects[oid as usize].extra
+                } else {
+                    aid
+                };
                 let dense_len = vm.heap.arrays[aid as usize].len();
                 if idx < dense_len {
                     let v = vm.heap.arrays[aid as usize][idx];
@@ -3188,7 +3249,9 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
                     let vals: Vec<Value> = sids.iter().map(|&sid| Value::from_str_id(sid)).collect();
                     return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&vals)));
                 }
-                let prop_order = &vm.heap.shapes.get(shape_id).prop_order;
+                let sh = vm.heap.shapes.get(shape_id);
+                let has_non_enum = sh.has_non_enumerable();
+                let prop_order = &sh.prop_order;
                 let mut cacheable = true;
                 for &atom in prop_order {
                     let s = vm.interner.resolve(atom);
@@ -3198,17 +3261,28 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
                     }
                 }
                 if cacheable {
-                    let n = prop_order.len();
-                    if n == 0 {
+                    let total = prop_order.len();
+                    if total == 0 {
                         if vm.heap.shape_keys_cache.len() < 4096 {
                             vm.heap.shape_keys_cache.insert(shape_id, Vec::new());
                         }
                         return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
                     }
-                    let mut sids = Vec::with_capacity(n);
-                    if n <= 64 {
+                    if total <= 64 {
                         let mut atoms_buf = [Atom(0); 64];
-                        atoms_buf[..n].copy_from_slice(prop_order);
+                        let mut n = 0usize;
+                        if !has_non_enum {
+                            atoms_buf[..total].copy_from_slice(prop_order);
+                            n = total;
+                        } else {
+                            for (slot_idx, &atom) in prop_order.iter().enumerate() {
+                                if sh.is_enumerable(slot_idx as u16) {
+                                    atoms_buf[n] = atom;
+                                    n += 1;
+                                }
+                            }
+                        }
+                        let mut sids = Vec::with_capacity(n);
                         let mut vals_buf = [Value::UNDEFINED; 64];
                         for i in 0..n {
                             let v = vm.atom_to_str_val(atoms_buf[i]);
@@ -3222,8 +3296,23 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
                             vm.heap.alloc_array_from_slice(&vals_buf[..n]),
                         ));
                     }
-                    let atoms_vec = prop_order.clone();
-                    let mut vals = Vec::with_capacity(n);
+                    let atoms_vec: Vec<Atom> = if !has_non_enum {
+                        prop_order.clone()
+                    } else {
+                        prop_order
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot_idx, &atom)| {
+                                if sh.is_enumerable(slot_idx as u16) {
+                                    Some(atom)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    let mut sids = Vec::with_capacity(atoms_vec.len());
+                    let mut vals = Vec::with_capacity(atoms_vec.len());
                     for atom in atoms_vec {
                         let v = vm.atom_to_str_val(atom);
                         sids.push(v.as_str_id().unwrap());
@@ -3680,11 +3769,20 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
 }
 
 /// Snapshot & maintain key insertion order for `oid` before moving an own key between shape slots and `accessors`.
-fn record_key_order_for_accessor(vm: &mut Vm, oid: u32, atom: Atom) {
-    let order_oid = if let Some(existing) =
-        internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id)
-    {
-        existing
+pub(crate) fn record_key_order_for_accessor(vm: &mut Vm, oid: u32, atom: Atom) {
+    let had_meta = (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
+    let order_oid = if had_meta {
+        if let Some(existing) =
+            internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id)
+        {
+            existing
+        } else {
+            let snap = own_property_keys_ordered(vm, oid, true);
+            let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
+            let arr_oid = vm.heap.alloc_array(vals);
+            internal_map_set_u32(vm, STORE_KEY_ORDER, oid, Value::from_obj_id(arr_oid));
+            arr_oid
+        }
     } else {
         let snap = own_property_keys_ordered(vm, oid, true);
         let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
@@ -4132,14 +4230,15 @@ fn array_set_length_spec(
     let new_writable = desc.writable.unwrap_or(len_writable);
     if new_len_u32 >= old_len {
         if new_len_u32 > vm.heap.arrays[aid].len() as u32 {
+            let owned_aid = vm.heap.ensure_owned_array_id(oid) as usize;
             if (new_len_u32 as usize) <= MAX_DENSE_ARRAY_LEN
                 && (flags & FLAG_HAS_OWN_META) == 0
-                && !vm.heap.array_sparse_lengths.contains_key(&(aid as u32))
+                && !vm.heap.array_sparse_lengths.contains_key(&(owned_aid as u32))
             {
-                vm.heap.arrays[aid].resize(new_len_u32 as usize, Value::EMPTY);
-                vm.heap.sync_array_header(aid);
+                vm.heap.arrays[owned_aid].resize(new_len_u32 as usize, Value::EMPTY);
+                vm.heap.sync_array_header(owned_aid);
             } else {
-                vm.heap.array_sparse_lengths.insert(aid as u32, (new_len_u32, oid));
+                vm.heap.array_sparse_lengths.insert(owned_aid as u32, (new_len_u32, oid));
                 vm.has_sparse_arrays = 1;
             }
         }
@@ -4279,7 +4378,7 @@ fn define_property_parsed(
 
     // Helper to update sparse array length when defining an index >= current array length
     let bump_arr_len = |vm: &mut Vm, idx: u32| {
-        let aid = vm.heap.objects[oid as usize].extra as usize;
+        let aid = vm.heap.ensure_owned_array_id(oid) as usize;
         let new_len = idx + 1;
         if new_len > vm.heap.array_len_u32(aid) {
             vm.heap.array_sparse_lengths.insert(aid as u32, (new_len, oid));
@@ -4467,8 +4566,9 @@ fn define_property_parsed(
                 vm.heap.arrays[aid][idx as usize] = val;
             } else if (idx as usize) == dense_len && dense_len < MAX_DENSE_ARRAY_LEN {
                 // Appending right at the dense boundary keeps `arr[idx]` fast and shadows prototype accessors
-                vm.heap.arrays[aid].push(val);
-                vm.heap.sync_array_header(aid);
+                let owned_aid = vm.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
+                vm.heap.arrays[owned_aid].push(val);
+                vm.heap.sync_array_header(owned_aid);
             } else {
                 // Sparse index beyond dense length:
                 // store as own prop + `array_sparse_lengths` (no fake UNDEFINED holes!)
@@ -4476,6 +4576,30 @@ fn define_property_parsed(
                 bump_arr_len(vm, idx);
             }
             set_prop_attrs(vm, oid, atom, new_w, new_e, new_c);
+            vm.note_proto_mutation(oid);
+            return Ok(());
+        }
+        if obj.kind == ObjKind::Plain
+            && (flags & crate::heap::FLAG_ARGUMENTS) == 0
+            && oid != vm.global_obj
+        {
+            let shape_bits = (if new_w {
+                crate::shape::SHAPE_ATTR_WRITABLE
+            } else {
+                0
+            }) | (if new_e {
+                crate::shape::SHAPE_ATTR_ENUMERABLE
+            } else {
+                0
+            }) | (if new_c {
+                crate::shape::SHAPE_ATTR_CONFIGURABLE
+            } else {
+                0
+            });
+            vm.heap.set_own_prop_with_attrs(oid, atom, val, shape_bits);
+            if !new_w || !new_c {
+                vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
+            }
             vm.note_proto_mutation(oid);
             return Ok(());
         }
@@ -5561,13 +5685,15 @@ fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result
                 vm.heap.arrays[aid][u] = val;
                 return Ok(());
             } else if u == dense_len && dense_len < MAX_DENSE_ARRAY_LEN {
-                vm.heap.arrays[aid].push(val);
-                vm.heap.sync_array_header(aid);
+                let owned_aid = vm.heap.ensure_owned_array_id_with_cap(oid, 4) as usize;
+                vm.heap.arrays[owned_aid].push(val);
+                vm.heap.sync_array_header(owned_aid);
                 return Ok(());
             } else {
                 vm.heap.set_own_prop(oid, atom, val);
                 if idx + 1 > old_len {
-                    vm.heap.array_sparse_lengths.insert(aid as u32, (idx + 1, oid));
+                    let owned_aid = vm.heap.ensure_owned_array_id(oid) as usize;
+                    vm.heap.array_sparse_lengths.insert(owned_aid as u32, (idx + 1, oid));
                     vm.has_sparse_arrays = 1;
                 }
                 vm.note_proto_mutation(oid);
@@ -6272,6 +6398,11 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
 
 fn arr_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(aid) = fast_dense_array_id(vm, this) {
+        if args.is_empty() {
+            return Ok(Value::from_int(vm.heap.arrays[aid].len() as i32));
+        }
+        let oid = this.as_obj_id().unwrap();
+        let aid = vm.heap.ensure_owned_array_id_with_cap(oid, args.len()) as usize;
         let arr = &mut vm.heap.arrays[aid];
         if args.len() == 1 {
             arr.push(args[0]);
@@ -6297,6 +6428,9 @@ fn arr_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 
 fn arr_pop(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     if let Some(aid) = fast_dense_array_id(vm, this) {
+        if aid == crate::heap::EMPTY_ARRAY_HEADER_ID as usize || vm.heap.arrays[aid].is_empty() {
+            return Ok(Value::UNDEFINED);
+        }
         let out = vm.heap.arrays[aid].pop().unwrap_or(Value::UNDEFINED);
         vm.heap.sync_array_header(aid);
         return Ok(if out == Value::EMPTY { Value::UNDEFINED } else { out });
@@ -6346,6 +6480,11 @@ fn arr_shift(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
 
 fn arr_unshift(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(aid) = fast_dense_array_id(vm, this) {
+        if args.is_empty() {
+            return Ok(Value::from_int(vm.heap.arrays[aid].len() as i32));
+        }
+        let oid = this.as_obj_id().unwrap();
+        let aid = vm.heap.ensure_owned_array_id_with_cap(oid, args.len()) as usize;
         let arr = &mut vm.heap.arrays[aid];
         arr.splice(0..0, args.iter().copied());
         let len = arr.len() as i32;
@@ -6507,7 +6646,7 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
         && idx < MAX_DENSE_ARRAY_LEN as u64
     {
         let u = idx as usize;
-        let aid = obj.extra as usize;
+        let aid = vm.heap.ensure_owned_array_id_with_cap(oid, u + 1) as usize;
         if u >= vm.heap.arrays[aid].len() {
             vm.heap.arrays[aid].resize(u + 1, Value::EMPTY);
             vm.heap.sync_array_header(aid);
@@ -6553,7 +6692,7 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
     }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 && idx < MAX_DENSE_ARRAY_LEN as u64 {
         let u = idx as usize;
-        let aid = obj.extra as usize;
+        let aid = vm.heap.ensure_owned_array_id_with_cap(oid, u + 1) as usize;
         if u >= vm.heap.arrays[aid].len() {
             vm.heap.arrays[aid].resize(u + 1, Value::EMPTY);
             vm.heap.sync_array_header(aid);
@@ -8909,11 +9048,21 @@ fn arr_splice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                 && start + delete_count <= vm.heap.arrays[aid].len()
             {
                 let insert = if args.len() > 2 { &args[2..] } else { &[] };
+                if delete_count == 0 && insert.is_empty() {
+                    return Ok(Value::from_obj_id(vm.heap.alloc_empty_array()));
+                }
+                let oid = this.as_obj_id().unwrap();
+                let aid = vm.heap.ensure_owned_array_id_with_cap(oid, insert.len()) as usize;
                 let removed: Vec<Value> = vm.heap.arrays[aid]
                     .splice(start..start + delete_count, insert.iter().copied())
                     .collect();
                 vm.heap.sync_array_header(aid);
-                return Ok(Value::from_obj_id(vm.heap.alloc_array(removed)));
+                let out_oid = if removed.is_empty() {
+                    vm.heap.alloc_empty_array()
+                } else {
+                    vm.heap.alloc_array(removed)
+                };
+                return Ok(Value::from_obj_id(out_oid));
             }
         }
     }
@@ -9469,7 +9618,9 @@ fn arr_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
 
 fn arr_reverse(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     if let Some(aid) = fast_dense_array_id(vm, this) {
-        vm.heap.arrays[aid].reverse();
+        if vm.heap.arrays[aid].len() > 1 {
+            vm.heap.arrays[aid].reverse();
+        }
         return Ok(this);
     }
     let o = box_primitive_obj(vm, this)?;
