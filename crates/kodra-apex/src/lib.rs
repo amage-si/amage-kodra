@@ -13,10 +13,12 @@
 //! 4. **Polymorphic `ShapeDispatchTable` + Trampoline (`helpers.rs`, `lib.rs`)**: drop-in
 //!    [`kodra_vm::JitBackend`] pairing Tier-1 Baseline with Apex Tier-2 (zero Cranelift!).
 
+pub mod bb_cse;
 pub mod codegen;
 pub mod helpers;
 pub mod ir;
 pub mod loop_compiler;
+pub mod micro_inline;
 pub mod specializer;
 
 use helpers::{
