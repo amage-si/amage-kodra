@@ -6755,14 +6755,19 @@ impl Vm {
         // Sync generators (`function*`) and non-generator `async` functions are compiled by
         // `compile_chunk_generator` (`BaselineGenFn` ABI); never attempt standard `JitFn`
         // compilation or inflate `jit_stats.rejected_chunks`.
+        let is_derived_ctor = ch.is_derived_ctor;
         if ch.skip_jit || ch.is_generator || ch.is_async {
             return None;
         }
         let mut backend = self.jit.take()?;
+        if is_derived_ctor && !backend.supports_baseline() {
+            self.jit = Some(backend);
+            return None;
+        }
         self.jit_stats.compile_attempts += 1;
         let t0 = Instant::now();
         let use_baseline_first = backend.supports_baseline()
-            && self.chunk_jit_profile(chunk_idx) != JIT_PROF_IMMEDIATE_LOOP;
+            && (is_derived_ctor || self.chunk_jit_profile(chunk_idx) != JIT_PROF_IMMEDIATE_LOOP);
         let outcome = if use_baseline_first {
             match backend.compile_chunk_baseline(self, chunk_idx) {
                 ok @ JitCompileOutcome::Compiled { .. } => ok,

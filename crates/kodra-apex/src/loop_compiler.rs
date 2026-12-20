@@ -118,6 +118,8 @@ pub struct LoopCompilerState {
     last_fn1: Option<JitFn1>,
     #[cfg(all(target_arch = "x86_64", unix))]
     last_cmp2: Option<JitCmp2Fn>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    last_osr_entry: Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)>,
 }
 
 impl LoopCompilerState {
@@ -166,6 +168,20 @@ impl LoopCompilerState {
         }
     }
 
+    /// Take the optional `(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)` entry from the most recent
+    /// `compile_chunk_osr` call so `Vm::try_osr_enter_cold` can install `jit_entries[chunk_idx]`
+    /// immediately for Call #2+ without ever falling back to `invoke_jit_osr_entry0`!
+    pub fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.last_osr_entry.take()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            None
+        }
+    }
+
     /// O(1) OSR compilation/lookup for `chunk_idx` at loop header `osr_pc`.
     /// Reuses an already-compiled `LoopCompiler` chunk's embedded `JitOsrFn` stub when present,
     /// or compiles the chunk once into `exec_mem` with all loop headers wired into the same stub.
@@ -183,7 +199,11 @@ impl LoopCompilerState {
         }
         #[cfg(all(target_arch = "x86_64", unix))]
         {
+            self.last_osr_entry = None;
             if let Some(&cached) = self.osr_entries.get(&(chunk_idx, osr_pc)) {
+                if let Some(entry) = self.compiled_chunks.get(&chunk_idx).copied() {
+                    self.last_osr_entry = Some((entry.func, entry.fn1, entry.cmp2));
+                }
                 return Some(cached);
             }
             if !self.compiled_chunks.contains_key(&chunk_idx) {
@@ -192,7 +212,9 @@ impl LoopCompilerState {
                     _ => return None,
                 }
             }
-            let osr_fn = self.compiled_chunks.get(&chunk_idx)?.osr_fn?;
+            let entry = self.compiled_chunks.get(&chunk_idx).copied()?;
+            let osr_fn = entry.osr_fn?;
+            self.last_osr_entry = Some((entry.func, entry.fn1, entry.cmp2));
             self.osr_entries.insert((chunk_idx, osr_pc), osr_fn);
             Some(osr_fn)
         }

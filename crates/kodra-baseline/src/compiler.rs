@@ -2481,9 +2481,8 @@ impl<'a> Emitter<'a> {
         self.a.cmp_ri(Reg::Rcx, self.max_direct_depth as i32);
         self.a.jcc(Cc::Ae, self.stack_ovf_lbl);
 
-        // Save & update jit_closure_obj, jit_closure_uv_ptr (skip save/restore when caller has 0 upvalues!),
+        // Save & update jit_closure_obj, jit_closure_uv_ptr (always preserved for outer callers!),
         // jit_depth, and current_new_target (clear to UNDEFINED when caller could have been `new`-ed!).
-        let save_uv = !self.chunk.upvalues.is_empty();
         let clear_nt = !self.chunk.is_arrow
             && !self.chunk.is_method
             && !self.chunk.is_generator
@@ -2491,11 +2490,9 @@ impl<'a> Emitter<'a> {
 
         self.a.mov_rm32(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
         self.a.mov_mr32(Reg::Rsp, SAVE_COBJ_OFF, Reg::Rdx);
-        if save_uv {
-            self.a
-                .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
-            self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::Rdx);
-        }
+        self.a
+            .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+        self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::Rdx);
         if clear_nt {
             self.a
                 .mov_rm64(Reg::Rdx, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
@@ -2535,11 +2532,9 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
         self.a.mov_rm32(Reg::Rdx, Reg::Rsp, SAVE_COBJ_OFF);
         self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
-        if save_uv {
-            self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
-            self.a
-                .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
-        }
+        self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
+        self.a
+            .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
         if clear_nt {
             self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_NT_OFF);
             self.a
@@ -5451,7 +5446,6 @@ impl<'a> Emitter<'a> {
                 // Direct derived class constructor call (`cell.direct_ok == 2`, zero upvalues):
                 // skips slab allocation, passes `Value::EMPTY`, returns derived ctor's validated `RAX` directly!
                 self.a.bind_label(direct_derived);
-                let save_uv = !self.chunk.upvalues.is_empty();
                 self.a.mov_mr64(Reg::Rsp, SAVE_DEPTH_OFF, Reg::Rcx);
                 self.a.add_ri(Reg::Rcx, 1);
                 self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
@@ -5460,11 +5454,9 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr32(Reg::Rsp, SAVE_COBJ_OFF, Reg::R11);
                 self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx); // ctor_oid
 
-                if save_uv {
-                    self.a
-                        .mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
-                    self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::R11);
-                }
+                self.a
+                    .mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+                self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::R11);
                 self.a.mov_mi64_sext(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, 0);
 
                 self.a
@@ -5488,11 +5480,9 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
                 self.a.mov_rm32(Reg::Rdx, Reg::Rsp, SAVE_COBJ_OFF);
                 self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
-                if save_uv {
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
-                    self.a
-                        .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
-                }
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
+                self.a
+                    .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_NT_OFF);
                 self.a
                     .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rcx);

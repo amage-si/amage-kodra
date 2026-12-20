@@ -131,6 +131,12 @@ impl ApexEngine {
         self.loop_compiler.take_last_fast_entries()
     }
 
+    /// Take the `(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)` entry from the most recent
+    /// `compile_loop_osr` call so `Vm` immediately promotes `jit_entries[chunk_idx]`.
+    pub fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
+        self.loop_compiler.take_last_osr_entry()
+    }
+
     /// Return (or create) the pinned [`ShapeDispatchTable`] pointer for `chunk_idx`.
     pub fn get_or_create_table_ptr(&mut self, chunk_idx: u32) -> *mut ShapeDispatchTable {
         let engine_ptr = self as *mut ApexEngine as *mut std::ffi::c_void;
@@ -659,6 +665,10 @@ impl JitBackend for ApexBackend {
 
     fn compile_chunk_osr(&mut self, vm: &Vm, chunk_idx: usize, osr_pc: usize) -> Option<JitOsrFn> {
         self.apex.compile_loop_osr(vm, chunk_idx, osr_pc)
+    }
+
+    fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
+        self.apex.take_last_osr_entry()
     }
 
     fn compile_chunk_generator(&mut self, vm: &Vm, chunk_idx: usize) -> Option<(GenJitFn, u16)> {

@@ -6386,6 +6386,7 @@ fn verify_clean_spreadable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'
         .get(shape_id as usize)
         .ok_or("invalid_shape_id")?;
     if shape.has_own_accessor
+        || shape.has_non_enumerable()
         || (shape.proto != vm.heap.object_proto && shape.proto != INVALID_OBJ)
         || shape.prop_order.len() > MAX_VIRTUAL_PROPS
     {
@@ -6408,6 +6409,7 @@ fn verify_clean_enumerable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'
         .get(shape_id as usize)
         .ok_or("invalid_shape_id")?;
     if shape.has_own_accessor
+        || shape.has_non_enumerable()
         || shape.proto != vm.heap.object_proto
         || shape.prop_order.len() > MAX_VIRTUAL_PROPS
     {
@@ -6432,29 +6434,33 @@ fn object_proto_has_no_enumerable_props(vm: &Vm) -> bool {
     if shape.proto != INVALID_OBJ {
         return false;
     }
-    // Check every own property on Object.prototype against the `\x01store:pmeta` map.
-    let Some(pmeta_atom) = vm.interner.lookup("\x01store:pmeta") else {
-        return shape.prop_order.is_empty();
-    };
-    let Some(map_oid) = vm.get_global(pmeta_atom).and_then(Value::as_obj_id) else {
-        return shape.prop_order.is_empty();
-    };
-    let map_obj = vm.heap.objects[map_oid as usize];
-    if map_obj.kind != ObjKind::Map {
-        return false;
-    }
-    let key_hash = kodra_vm::heap::map_key_hash(&vm.heap, Value::from_int(proto_oid as i32));
-    let meta_oid = vm.heap.maps[map_obj.extra as usize]
-        .index
-        .get(&key_hash)
-        .and_then(|&idx| vm.heap.maps[map_obj.extra as usize].entries.get(idx))
-        .and_then(|&(_, v)| v.as_obj_id());
-    let Some(meta_oid) = meta_oid else {
-        return shape.prop_order.is_empty();
-    };
+    // Check every own property on Object.prototype against Shape attributes and `\x01store:pmeta`.
+    let pmeta_oid = vm
+        .interner
+        .lookup("\x01store:pmeta")
+        .and_then(|a| vm.get_global(a))
+        .and_then(Value::as_obj_id)
+        .and_then(|map_oid| {
+            let map_obj = vm.heap.objects.get(map_oid as usize)?;
+            if map_obj.kind != ObjKind::Map {
+                return None;
+            }
+            let key_hash = kodra_vm::heap::map_key_hash(&vm.heap, Value::from_int(proto_oid as i32));
+            let m = &vm.heap.maps[map_obj.extra as usize];
+            m.index
+                .get(&key_hash)
+                .and_then(|&idx| m.entries.get(idx))
+                .and_then(|&(_, v)| v.as_obj_id())
+        });
     const ATTR_ENUMERABLE: i32 = 1 << 1;
     const ATTR_DELETED: i32 = 1 << 3;
-    for &atom in &shape.prop_order {
+    for (slot_idx, &atom) in shape.prop_order.iter().enumerate() {
+        if !shape.is_enumerable(slot_idx as u16) {
+            continue;
+        }
+        let Some(meta_oid) = pmeta_oid else {
+            return false;
+        };
         // Non-enumerable if pmeta records `enumerable == false` (bit 1 == 0, not deleted).
         let Some(bits) = vm.heap.get_own_prop(meta_oid, atom).and_then(Value::as_int) else {
             return false;

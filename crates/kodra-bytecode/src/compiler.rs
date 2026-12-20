@@ -642,7 +642,6 @@ impl<'a> Compiler<'a> {
         } else if self.cur().chunk.is_derived_ctor {
             if let Some(loc_idx) = self.cur().resolve_local(this_atom) {
                 let reg = self.cur().locals[loc_idx].reg;
-                self.cur_mut().chunk.skip_jit = true;
                 self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 3, dst, reg, 0));
                 return;
             }
@@ -1222,7 +1221,7 @@ impl<'a> Compiler<'a> {
         fc.chunk.is_class_ctor = opts.is_class_ctor;
         fc.chunk.is_derived_ctor = opts.is_derived_ctor;
         fc.enclosing_with = self.stack.last().is_some_and(|f| f.has_active_with());
-        if opts.is_derived_ctor || fc.enclosing_with {
+        if fc.enclosing_with {
             fc.chunk.skip_jit = true;
         }
 
@@ -3551,7 +3550,6 @@ impl<'a> Compiler<'a> {
                 if *optional || is_optional_chain(object) {
                     self.compile_optional_chain(expr, dst)?;
                 } else if matches!(object.kind, ExprKind::Super) {
-                    self.cur_mut().chunk.skip_jit = true;
                     let recv = self.cur_mut().alloc_reg();
                     self.emit_load_this(recv);
                     self.emit_load_super_proto(dst);
@@ -4773,7 +4771,9 @@ impl<'a> Compiler<'a> {
 
         // Special `super(args...)` (with or without spread, inside derived ctor or nested arrow!):
         if matches!(callee.kind, ExprKind::Super) {
-            self.cur_mut().chunk.skip_jit = true;
+            if self.cur().chunk.is_arrow {
+                self.cur_mut().chunk.skip_jit = true;
+            }
             let super_ctor = self.cur_mut().alloc_reg();
             if self.cur().chunk.is_arrow {
                 let sc_atom = self.interner.intern("\x01super_ctor");
