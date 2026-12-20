@@ -1827,6 +1827,19 @@ const _: () = assert!(std::mem::size_of::<ArrayHeader>() == 16);
 /// Data-oriented contiguous arena heap.
 ///
 /// Zero `Rc`, zero `RefCell`, zero per-object `malloc` for objects <= 6 properties.
+/// Cached enumerable own-key layout for shapes containing `enumerable: false` properties
+/// (e.g. Zod `_zod` descriptors), enabling O(1) `Object.keys`/`values`/`entries`, `for..in`,
+/// `ObjectSpread`, and `Object.assign` without falling back to the slow path.
+#[derive(Debug, Clone)]
+pub struct ShapeEnumKeys {
+    pub atoms: Vec<Atom>,
+    pub sids: Vec<u32>,
+    /// Physical property slot index in `JsObject` for each enumerable key (`slots.len() == sids.len()`).
+    pub slots: Vec<u16>,
+    /// Cached clean `Object.prototype` target `ShapeId` for `{ ...src }` / `Object.assign({}, src)` (`0` = unset).
+    pub clean_spread_shape: ShapeId,
+}
+
 pub struct Heap {
     pub objects: ObjectsArena,
     pub overflow_slots: Vec<Vec<Value>>,
@@ -2029,9 +2042,12 @@ pub struct Heap {
     /// plain objects (preserved across GC by marking cached `str_id`s; evicted above 4096 entries or OOM pressure).
     pub shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
     /// Shape-indexed cache of `(Vec<Atom>, Vec<u32>)` own property keys for clean `ObjKind::Plain`
-    /// objects (`Reflect.ownKeys`, `own_property_keys_ordered`, `Object.values`/`entries`, `for..in`).
+    /// objects (`Reflect.ownKeys`, `own_property_keys_ordered`, and all-enumerable `Object.values`/`entries`/`for..in`).
     /// Preserved across GC by marking cached `str_id`s; evicted above 4096 entries or OOM pressure.
     pub shape_own_keys_cache: FxHashMap<ShapeId, (Vec<Atom>, Vec<u32>)>,
+    /// Shape-indexed cache of filtered enumerable `(atoms, sids, slots, clean_spread_shape)` for
+    /// shapes where `shape.has_non_enumerable()` is `true` (e.g. Zod `_zod` non-enumerable slots).
+    pub shape_enum_keys_cache: FxHashMap<ShapeId, ShapeEnumKeys>,
     /// Permanently GC-rooted single-byte ASCII string IDs (`0..128`) for O(1) zero-alloc `str[i]`/`charAt`.
     pub ascii_char_sids: [u32; 128],
     /// Shapes verified safe for O(1) direct-copy `{ ...src }` spread (`proto == object_proto`,
@@ -2216,6 +2232,7 @@ impl Heap {
             checkpoint_strings_len: std::sync::atomic::AtomicUsize::new(0),
             shape_keys_cache: FxHashMap::default(),
             shape_own_keys_cache: FxHashMap::default(),
+            shape_enum_keys_cache: FxHashMap::default(),
             ascii_char_sids: [0u32; 128],
             clean_spread_shapes: FxHashSet::default(),
             gc_scratch: crate::gc::GcScratch::default(),
@@ -2878,6 +2895,16 @@ impl Heap {
         let exact_len = prefix_len + r_len + tail_len;
         if exact_len == 0 {
             return 0;
+        }
+        // Zero-copy slice fast path when stripping a prefix or suffix (`r_len == 0`):
+        // avoids allocating & copying multi-KB buffers for `s.replace(/^ +/, '')` / `s.replace(/\n+$/, '')`!
+        if r_len == 0 {
+            if prefix_len == 0 {
+                return self.alloc_str_slice(s_sid, tail_start, s_len);
+            }
+            if tail_len == 0 {
+                return self.alloc_str_slice(s_sid, 0, prefix_len);
+            }
         }
         if exact_len <= STR_INTERN_MAX_LEN {
             let mut stack = std::mem::MaybeUninit::<[u8; STR_INTERN_MAX_LEN]>::uninit();
@@ -3781,6 +3808,69 @@ impl Heap {
         self.objects[oid as usize].extra = new_aid;
         // Dirty card in case an old-gen empty array (`extra == 0`) is mutated for the first time
         // so Minor GC traces the newly attached `new_aid`.
+        self.mark_card_dirty(oid);
+        new_aid
+    }
+
+    /// Single-step materialization of a CoW empty array (`objects[oid].extra == EMPTY_ARRAY_HEADER_ID`)
+    /// directly storing `first_val` at index 0 with capacity >= `min_cap`, writing `ArrayHeader` ONCE.
+    #[inline]
+    pub fn materialize_empty_array_with_first(
+        &mut self,
+        oid: u32,
+        first_val: Value,
+        min_cap: usize,
+    ) -> u32 {
+        let cap = min_cap.max(1);
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
+        }
+        let new_aid = if let Some(id) = self.free_arrays.pop() {
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID);
+            let idx = id as usize;
+            if !self.array_sparse_lengths.is_empty() {
+                self.array_sparse_lengths.remove(&id);
+            }
+            let slot = unsafe { self.arrays.get_unchecked_mut(idx) };
+            slot.clear();
+            if slot.capacity() < cap {
+                slot.reserve(cap);
+            }
+            unsafe {
+                slot.as_mut_ptr().write(first_val);
+                slot.set_len(1);
+                *self.array_headers.get_unchecked_mut(idx) = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: 1,
+                };
+            }
+            id
+        } else {
+            let mut v: Vec<Value> = Vec::with_capacity(cap);
+            unsafe {
+                v.as_mut_ptr().write(first_val);
+                v.set_len(1);
+            }
+            let hdr = ArrayHeader {
+                ptr: v.as_mut_ptr(),
+                len: 1,
+            };
+            let id = self.arrays.len();
+            debug_assert_ne!(id, EMPTY_ARRAY_HEADER_ID as usize);
+            if id == self.arrays.capacity() || id == self.array_headers.capacity() {
+                self.grow_arrays();
+            }
+            unsafe {
+                std::ptr::write(self.arrays.as_mut_ptr().add(id), v);
+                self.arrays.set_len(id + 1);
+                std::ptr::write(self.array_headers.as_mut_ptr().add(id), hdr);
+                self.array_headers.set_len(id + 1);
+            }
+            id as u32
+        };
+        unsafe {
+            self.objects.get_unchecked_mut(oid as usize).extra = new_aid;
+        }
         self.mark_card_dirty(oid);
         new_aid
     }
@@ -5135,6 +5225,7 @@ impl Heap {
         shrink_map(&mut self.prepared_error_stacks, 64);
         shrink_map(&mut self.shape_keys_cache, 128);
         shrink_map(&mut self.shape_own_keys_cache, 128);
+        shrink_map(&mut self.shape_enum_keys_cache, 128);
 
         // Re-sync side header tables ONLY when the backing Vec actually shrank/reallocated
         if shrank_arrays {

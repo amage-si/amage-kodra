@@ -650,8 +650,8 @@ pub struct Vm {
     gen_chain_stack: Vec<GenChainFrame>,
     active_direct_gens: Vec<(u32, u32)>,
     pub orig_array_push_oid: u32,
-    orig_weak_map_get_oid: u32,
-    orig_weak_map_set_oid: u32,
+    pub orig_weak_map_get_oid: u32,
+    pub orig_weak_map_set_oid: u32,
     orig_reflect_get_oid: u32,
     orig_reflect_set_oid: u32,
     pub(crate) reflect_slot_cache: Box<[(u32, u32, u32, u16); REFLECT_SLOT_CACHE_LEN]>,
@@ -850,6 +850,22 @@ pub struct Vm {
     pub orig_dv_set_int32_oid: u32,
     pub orig_dv_get_float64_oid: u32,
     pub orig_dv_set_float64_oid: u32,
+    // Onda D Stage-2B real-world VM turbo fields (strictly at VERY END of Vm so offsets 0..=72 NEVER move!).
+    pub regexp_match_shape_id: u32,
+    pub orig_object_values_oid: u32,
+    pub orig_object_assign_oid: u32,
+    pub orig_str_replace_oid: u32,
+    pub orig_str_match_oid: u32,
+    pub orig_str_split_oid: u32,
+    pub orig_object_create_oid: u32,
+    pub orig_object_has_own_oid: u32,
+    pub orig_obj_has_own_prop_oid: u32,
+    pub orig_array_slice_oid: u32,
+    pub orig_array_includes_oid: u32,
+    pub orig_array_index_of_oid: u32,
+    /// O(1) direct-indexed tag table (`oid -> FAST_NATIVE_*`, 0 = none) for zero-frame Tier-2
+    /// `jit_call_at` native built-in intercepts (replaces 15-way branch chain with 1 byte load!).
+    pub(crate) fast_native_tags: Vec<u8>,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1268,6 +1284,19 @@ impl Vm {
             orig_dv_set_int32_oid: INVALID_OBJ,
             orig_dv_get_float64_oid: INVALID_OBJ,
             orig_dv_set_float64_oid: INVALID_OBJ,
+            regexp_match_shape_id: 0,
+            orig_object_values_oid: INVALID_OBJ,
+            orig_object_assign_oid: INVALID_OBJ,
+            orig_str_replace_oid: INVALID_OBJ,
+            orig_str_match_oid: INVALID_OBJ,
+            orig_str_split_oid: INVALID_OBJ,
+            orig_object_create_oid: INVALID_OBJ,
+            orig_object_has_own_oid: INVALID_OBJ,
+            orig_obj_has_own_prop_oid: INVALID_OBJ,
+            orig_array_slice_oid: INVALID_OBJ,
+            orig_array_includes_oid: INVALID_OBJ,
+            orig_array_index_of_oid: INVALID_OBJ,
+            fast_native_tags: Vec::new(),
         };
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
@@ -1322,6 +1351,27 @@ impl Vm {
                 .get_own_prop(sp, atoms::STARTS_WITH)
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
+            if let Some(a_rep) = vm.interner.lookup("replace") {
+                vm.orig_str_replace_oid = vm
+                    .heap
+                    .get_own_prop(sp, a_rep)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_match) = vm.interner.lookup("match") {
+                vm.orig_str_match_oid = vm
+                    .heap
+                    .get_own_prop(sp, a_match)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_split) = vm.interner.lookup("split") {
+                vm.orig_str_split_oid = vm
+                    .heap
+                    .get_own_prop(sp, a_split)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
         }
         if let Some(obj_ctor) = vm.get_global(atoms::OBJECT).and_then(Value::as_obj_id) {
             vm.orig_object_keys_oid = vm
@@ -1333,6 +1383,43 @@ impl Vm {
                 vm.orig_object_entries_oid = vm
                     .heap
                     .get_own_prop(obj_ctor, a_entries)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_values) = vm.interner.lookup("values") {
+                vm.orig_object_values_oid = vm
+                    .heap
+                    .get_own_prop(obj_ctor, a_values)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_assign) = vm.interner.lookup("assign") {
+                vm.orig_object_assign_oid = vm
+                    .heap
+                    .get_own_prop(obj_ctor, a_assign)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_create) = vm.interner.lookup("create") {
+                vm.orig_object_create_oid = vm
+                    .heap
+                    .get_own_prop(obj_ctor, a_create)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            if let Some(a_has_own) = vm.interner.lookup("hasOwn") {
+                vm.orig_object_has_own_oid = vm
+                    .heap
+                    .get_own_prop(obj_ctor, a_has_own)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+        }
+        if vm.heap.object_proto != INVALID_OBJ {
+            if let Some(a_hop) = vm.interner.lookup("hasOwnProperty") {
+                vm.orig_obj_has_own_prop_oid = vm
+                    .heap
+                    .get_own_prop(vm.heap.object_proto, a_hop)
                     .and_then(Value::as_obj_id)
                     .unwrap_or(INVALID_OBJ);
             }
@@ -1389,6 +1476,7 @@ impl Vm {
             vm.orig_dv_set_float64_oid = dv_oid(&vm, "setFloat64");
         }
         vm.array_shape_id = vm.heap.array_root_shape;
+        vm.regexp_match_shape_id = vm.heap.regexp_match_shape;
         if vm.heap.iterator_proto != INVALID_OBJ {
             vm.orig_iter_next = vm.heap.get_own_prop(vm.heap.iterator_proto, atoms::NEXT);
         }
@@ -1432,6 +1520,23 @@ impl Vm {
                 .get_own_prop(vm.heap.array_proto, atoms::POP)
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
+            vm.orig_array_slice_oid = vm
+                .heap
+                .get_own_prop(vm.heap.array_proto, atoms::SLICE)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
+            if let Some(a_inc) = vm.interner.lookup("includes") {
+                vm.orig_array_includes_oid = vm
+                    .heap
+                    .get_own_prop(vm.heap.array_proto, a_inc)
+                    .and_then(Value::as_obj_id)
+                    .unwrap_or(INVALID_OBJ);
+            }
+            vm.orig_array_index_of_oid = vm
+                .heap
+                .get_own_prop(vm.heap.array_proto, atoms::INDEX_OF)
+                .and_then(Value::as_obj_id)
+                .unwrap_or(INVALID_OBJ);
         }
         if vm.heap.weak_map_proto != INVALID_OBJ {
             if let Some(oid) = vm
@@ -1471,6 +1576,7 @@ impl Vm {
                 .and_then(Value::as_obj_id)
                 .unwrap_or(INVALID_OBJ);
         }
+        vm.rebuild_fast_native_tags();
         vm.hydrate_builtin_protos();
         vm.init_generator_protos();
         vm.install_array_oom_guards();
@@ -2026,6 +2132,41 @@ impl Vm {
         }
     }
 
+    fn rebuild_fast_native_tags(&mut self) {
+        let entries: [(u32, u8); 15] = [
+            (self.orig_str_replace_oid, 1),
+            (self.orig_array_slice_oid, 2),
+            (self.orig_object_assign_oid, 3),
+            (self.orig_str_split_oid, 4),
+            (self.orig_str_match_oid, 5),
+            (self.orig_object_values_oid, 6),
+            (self.orig_object_create_oid, 7),
+            (self.orig_object_has_own_oid, 8),
+            (self.orig_obj_has_own_prop_oid, 9),
+            (self.orig_array_includes_oid, 10),
+            (self.orig_array_index_of_oid, 11),
+            (self.orig_weak_map_get_oid, 12),
+            (self.orig_weak_map_set_oid, 13),
+            (self.orig_reflect_get_oid, 14),
+            (self.orig_reflect_set_oid, 15),
+        ];
+        let max_oid = entries
+            .iter()
+            .filter_map(|&(oid, _)| (oid != INVALID_OBJ).then_some(oid as usize))
+            .max();
+        let Some(max_oid) = max_oid else {
+            self.fast_native_tags.clear();
+            return;
+        };
+        let mut table = vec![0u8; max_oid + 1];
+        for (oid, tag) in entries {
+            if oid != INVALID_OBJ {
+                table[oid as usize] = tag;
+            }
+        }
+        self.fast_native_tags = table;
+    }
+
     #[inline(always)]
     pub fn sync_jit_ptrs(&mut self) {
         self.objects_ptr = self.heap.objects.as_ptr();
@@ -2047,6 +2188,7 @@ impl Vm {
         self.typed_array_headers_ptr = self.heap.typed_array_headers.as_ptr();
         self.typed_array_headers_len = self.heap.typed_array_headers.len();
         self.array_shape_id = self.heap.array_root_shape;
+        self.regexp_match_shape_id = self.heap.regexp_match_shape;
         self.poll_jit_gc_request();
     }
 
@@ -2575,7 +2717,9 @@ impl Vm {
 
     /// Ensure `shape_id` is cached in `heap.shape_own_keys_cache` (returns `true` iff clean:
     /// `!has_own_accessor`, zero internal/symbol keys, zero canonical array index keys, and fits
-    /// within the 4096-entry cache cap).
+    /// within the 4096-entry cache cap). Includes non-enumerable own string keys for `Reflect.ownKeys`
+    /// and `own_property_keys_ordered`; enumerable-only callers check `!sh.has_non_enumerable()` or
+    /// call [`Self::ensure_shape_enum_keys_cache`].
     #[inline]
     pub(crate) fn ensure_shape_own_keys_cache(&mut self, shape_id: crate::shape::ShapeId) -> bool {
         if self.heap.shape_own_keys_cache.contains_key(&shape_id) {
@@ -2591,7 +2735,7 @@ impl Vm {
             return false;
         }
         let sh = self.heap.shapes.get(shape_id);
-        if sh.has_own_accessor || sh.has_non_enumerable() {
+        if sh.has_own_accessor {
             return false;
         }
         for &atom in &sh.prop_order {
@@ -2610,6 +2754,97 @@ impl Vm {
             .shape_own_keys_cache
             .insert(shape_id, (atoms_vec, sids));
         true
+    }
+
+    /// Ensure `shape_id` (typically with `sh.has_non_enumerable() == true`, e.g. Zod `_zod` shapes)
+    /// is cached in `heap.shape_enum_keys_cache` (and `heap.shape_keys_cache`) with filtered
+    /// enumerable `(atoms, sids, physical_slots)`. Returns `true` iff clean (`!has_own_accessor`,
+    /// zero internal/symbol keys, zero canonical array index keys, within 4096 cap).
+    #[inline]
+    pub(crate) fn ensure_shape_enum_keys_cache(&mut self, shape_id: crate::shape::ShapeId) -> bool {
+        if self.heap.shape_enum_keys_cache.contains_key(&shape_id) {
+            return true;
+        }
+        self.populate_shape_enum_keys_cache_cold(shape_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn populate_shape_enum_keys_cache_cold(&mut self, shape_id: crate::shape::ShapeId) -> bool {
+        if self.heap.shape_enum_keys_cache.len() >= 4096 {
+            return false;
+        }
+        let sh = self.heap.shapes.get(shape_id);
+        if sh.has_own_accessor {
+            return false;
+        }
+        for &atom in &sh.prop_order {
+            let s = self.interner.resolve(atom);
+            if s.starts_with('\x01') || parse_canonical_array_index(s).is_some() {
+                return false;
+            }
+        }
+        let has_non_enum = sh.has_non_enumerable();
+        let mut atoms_vec = Vec::with_capacity(sh.prop_order.len());
+        let mut slots_vec = Vec::with_capacity(sh.prop_order.len());
+        if !has_non_enum {
+            atoms_vec.extend_from_slice(&sh.prop_order);
+            for i in 0..sh.prop_order.len() {
+                slots_vec.push(i as u16);
+            }
+        } else {
+            for (slot_idx, &atom) in sh.prop_order.iter().enumerate() {
+                if sh.is_enumerable(slot_idx as u16) {
+                    atoms_vec.push(atom);
+                    slots_vec.push(slot_idx as u16);
+                }
+            }
+        }
+        let mut sids = Vec::with_capacity(atoms_vec.len());
+        for &atom in &atoms_vec {
+            let v = self.atom_to_str_val(atom);
+            sids.push(v.as_str_id().unwrap());
+        }
+        if self.heap.shape_keys_cache.len() < 4096
+            && !self.heap.shape_keys_cache.contains_key(&shape_id)
+        {
+            self.heap.shape_keys_cache.insert(shape_id, sids.clone());
+        }
+        self.heap.shape_enum_keys_cache.insert(
+            shape_id,
+            crate::heap::ShapeEnumKeys {
+                atoms: atoms_vec,
+                sids,
+                slots: slots_vec,
+                clean_spread_shape: 0,
+            },
+        );
+        true
+    }
+
+    /// Return (or build & cache) the clean default-attribute `Object.prototype` target `ShapeId`
+    /// for spreading/assigning enumerable properties of `shape_id` onto an empty `{}` object.
+    #[inline]
+    pub(crate) fn get_or_build_enum_spread_shape(
+        &mut self,
+        shape_id: crate::shape::ShapeId,
+    ) -> Option<crate::shape::ShapeId> {
+        if !self.ensure_shape_enum_keys_cache(shape_id) {
+            return None;
+        }
+        let cached = self.heap.shape_enum_keys_cache[&shape_id].clean_spread_shape;
+        if cached != 0 {
+            return Some(cached);
+        }
+        let atoms = self.heap.shape_enum_keys_cache[&shape_id].atoms.clone();
+        let target_shape = self
+            .heap
+            .shapes
+            .shape_for_keys(self.heap.object_proto, &atoms);
+        if let Some(entry) = self.heap.shape_enum_keys_cache.get_mut(&shape_id) {
+            entry.clean_spread_shape = target_shape;
+        }
+        Some(target_shape)
     }
 
     /// Walk EVERY intermediate prototype from `self.heap.get_proto(oid)` up to and including
@@ -6604,7 +6839,7 @@ impl Vm {
         self.call_closure_with_flags(closure_obj, this_val, args, 0)
     }
 
-    fn call_closure_with_flags(
+    pub(crate) fn call_closure_with_flags(
         &mut self,
         closure_obj: u32,
         this_val: Value,
@@ -6817,7 +7052,11 @@ impl Vm {
                             .as_ref()
                             .is_some_and(|b| b.fast_tier2_promotion());
                         let init_counter = if fast_t2 && self.program.chunks[chunk_idx].type_hints.is_none() {
-                            (raw_counter / 16).clamp(64, 1536)
+                            // Apex `LoopCompiler` compiles in ~50–250 µs (vs ~20 ms Cranelift):
+                            // floor 64 collects full 4-way PropIC + CallSiteFeedback on polymorphic
+                            // helpers, while cap 256 promotes hot large functions during warmup
+                            // instead of double-compiling halfway through short bursts (`R1..R6`).
+                            (raw_counter / 32).clamp(64, 256)
                         } else {
                             raw_counter
                         };
@@ -10311,31 +10550,55 @@ impl Vm {
                 && (o.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
                 && o.shape != 0
             {
-                let proto = self.heap.shapes.get(o.shape).proto;
+                let sh = self.heap.shapes.get(o.shape);
+                let proto = sh.proto;
+                let has_non_enum = sh.has_non_enumerable();
                 let proto_clean = proto == INVALID_OBJ
                     || (proto == self.heap.object_proto
                         && self.heap.objects[proto as usize].shape
                             == self.clean_object_proto_shape);
-                if proto_clean && self.ensure_shape_own_keys_cache(o.shape) {
-                    let n = self.heap.shape_own_keys_cache[&o.shape].1.len();
-                    if n <= 64 {
-                        let mut stack = [Value::UNDEFINED; 64];
-                        {
-                            let sids = &self.heap.shape_own_keys_cache[&o.shape].1;
-                            for (i, &sid) in sids.iter().enumerate() {
-                                stack[i] = Value::from_str_id(sid);
+                if proto_clean {
+                    if !has_non_enum && self.ensure_shape_own_keys_cache(o.shape) {
+                        let n = self.heap.shape_own_keys_cache[&o.shape].1.len();
+                        if n <= 64 {
+                            let mut stack = [Value::UNDEFINED; 64];
+                            {
+                                let sids = &self.heap.shape_own_keys_cache[&o.shape].1;
+                                for (i, &sid) in sids.iter().enumerate() {
+                                    stack[i] = Value::from_str_id(sid);
+                                }
                             }
+                            return Ok(Value::from_obj_id(
+                                self.heap.alloc_array_from_slice(&stack[..n]),
+                            ));
                         }
-                        return Ok(Value::from_obj_id(
-                            self.heap.alloc_array_from_slice(&stack[..n]),
-                        ));
+                        let vals: Vec<Value> = self.heap.shape_own_keys_cache[&o.shape]
+                            .1
+                            .iter()
+                            .map(|&sid| Value::from_str_id(sid))
+                            .collect();
+                        return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
+                    } else if has_non_enum && self.ensure_shape_enum_keys_cache(o.shape) {
+                        let n = self.heap.shape_enum_keys_cache[&o.shape].sids.len();
+                        if n <= 64 {
+                            let mut stack = [Value::UNDEFINED; 64];
+                            {
+                                let sids = &self.heap.shape_enum_keys_cache[&o.shape].sids;
+                                for (i, &sid) in sids.iter().enumerate() {
+                                    stack[i] = Value::from_str_id(sid);
+                                }
+                            }
+                            return Ok(Value::from_obj_id(
+                                self.heap.alloc_array_from_slice(&stack[..n]),
+                            ));
+                        }
+                        let vals: Vec<Value> = self.heap.shape_enum_keys_cache[&o.shape]
+                            .sids
+                            .iter()
+                            .map(|&sid| Value::from_str_id(sid))
+                            .collect();
+                        return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
                     }
-                    let vals: Vec<Value> = self.heap.shape_own_keys_cache[&o.shape]
-                        .1
-                        .iter()
-                        .map(|&sid| Value::from_str_id(sid))
-                        .collect();
-                    return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
                 }
             }
         }
@@ -17493,75 +17756,208 @@ pub mod jit_helpers {
         } else {
             unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
         };
-        // Zero-frame-overhead inline fast paths for pure non-throwing Reflect/WeakMap hits
-        // (on any miss or error, falls straight through to `enter_jit_logical_site` for exact PC!)
+        // O(1) zero-frame-overhead inline dispatch for pure non-throwing built-in native hits:
+        // 1 bounds check skips user closures (`oid >= fast_native_tags.len()`), 1 byte load skips
+        // all other built-ins (`tag == 0`), and a compact jump table dispatches the 15 hottest
+        // Tier-2 natives without `enter_jit_logical_site` / `call_value` / 18-field `sync_jit_ptrs`!
         if let Some(oid) = callee_v.as_obj_id() {
-            if oid == vm.orig_weak_map_get_oid {
-                if let Some(wm_oid) = this_v.as_obj_id() {
-                    let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
-                    if wm_obj.kind == ObjKind::WeakMap {
-                        let k = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        if k.is_obj() {
-                            let wm = unsafe { vm.heap.weak_maps.get_unchecked(wm_obj.extra as usize) };
-                            if wm.inline_key == k.bits() {
-                                return wm.inline_val.bits();
-                            }
-                            if wm.entries.is_empty() {
-                                return Value::UNDEFINED.bits();
-                            }
-                        }
-                    }
-                }
-            } else if oid == vm.orig_weak_map_set_oid {
-                if let Some(wm_oid) = this_v.as_obj_id() {
-                    let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
-                    if wm_obj.kind == ObjKind::WeakMap {
-                        let k = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        if k.is_obj() {
-                            let kb = k.bits();
-                            let wm = unsafe {
-                                vm.heap.weak_maps.get_unchecked_mut(wm_obj.extra as usize)
-                            };
-                            if wm.entries.is_empty() && (wm.inline_key == 0 || wm.inline_key == kb) {
-                                wm.inline_key = kb;
-                                wm.inline_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                                return this_val;
+            let idx = oid as usize;
+            if idx < vm.fast_native_tags.len() {
+                let tag = unsafe { *vm.fast_native_tags.get_unchecked(idx) };
+                if tag != 0 {
+                    match tag {
+                        1 if argc == 2 => {
+                            let r = crate::jit_fastpaths::jit_str_replace_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                                args[1].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
                             }
                         }
-                    }
-                }
-            } else if oid == vm.orig_reflect_get_oid {
-                if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
-                    if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
-                        let obj = unsafe { vm.heap.objects.get_unchecked(t_oid as usize) };
-                        if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
-                            let shape = obj.shape;
-                            let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
-                            let gc_gen = vm.heap.total_gc_runs as u32;
-                            let e = vm.reflect_slot_cache[idx];
-                            if e.0 == shape && e.1 == sid && e.2 == gc_gen {
-                                let slot = e.3 as usize;
-                                if slot < INLINE_SLOTS {
-                                    return obj.inline_slots[slot].bits();
+                        2 if argc <= 2 => {
+                            let s_bits = if argc >= 1 { args[0].bits() } else { Value::EMPTY.bits() };
+                            let e_bits = if argc >= 2 { args[1].bits() } else { Value::EMPTY.bits() };
+                            let r = crate::jit_fastpaths::jit_array_slice_fast(
+                                vm, this_val, s_bits, e_bits,
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        3 if argc == 2 => {
+                            let r = crate::jit_fastpaths::jit_object_assign2_fast(
+                                vm,
+                                args[0].bits(),
+                                args[1].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        4 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_str_split1_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        5 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_str_match_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        6 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_object_values_fast(vm, args[0].bits());
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        7 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_object_create1_fast(vm, args[0].bits());
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        8 if argc == 2 => {
+                            let r = crate::jit_fastpaths::jit_object_has_own_fast(
+                                vm,
+                                args[0].bits(),
+                                args[1].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        9 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_object_has_own_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        10 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_array_includes1_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        11 if argc == 1 => {
+                            let r = crate::jit_fastpaths::jit_array_index_of1_fast(
+                                vm,
+                                this_val,
+                                args[0].bits(),
+                            );
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        12 => {
+                            if let Some(wm_oid) = this_v.as_obj_id() {
+                                let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
+                                if wm_obj.kind == ObjKind::WeakMap {
+                                    let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                                    if k.is_obj() {
+                                        let kb = k.bits();
+                                        let wm = unsafe {
+                                            vm.heap.weak_maps.get_unchecked_mut(wm_obj.extra as usize)
+                                        };
+                                        if wm.inline_key == kb {
+                                            return wm.inline_val.bits();
+                                        }
+                                        if wm.entries.is_empty() {
+                                            return Value::UNDEFINED.bits();
+                                        }
+                                        if let Some(&v) = wm.entries.get(&kb) {
+                                            wm.inline_key = kb;
+                                            wm.inline_val = v;
+                                            return v.bits();
+                                        }
+                                        return Value::UNDEFINED.bits();
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-            } else if oid == vm.orig_reflect_set_oid {
-                if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
-                    if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
-                        let val_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                        let recv = if args.len() < 4 {
-                            args[0]
-                        } else {
-                            args[3]
-                        };
-                        if let Some(r_bits) =
-                            crate::proxy_reflect::reflect_set_inline_hit(vm, t_oid, sid, val_v, recv)
-                        {
-                            return r_bits;
+                        13 => {
+                            if let Some(wm_oid) = this_v.as_obj_id() {
+                                let wm_obj = unsafe { vm.heap.objects.get_unchecked(wm_oid as usize) };
+                                if wm_obj.kind == ObjKind::WeakMap {
+                                    let k = args.first().copied().unwrap_or(Value::UNDEFINED);
+                                    if k.is_obj() {
+                                        let kb = k.bits();
+                                        let val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                                        let wm = unsafe {
+                                            vm.heap.weak_maps.get_unchecked_mut(wm_obj.extra as usize)
+                                        };
+                                        if wm.entries.is_empty() {
+                                            if wm.inline_key == 0 || wm.inline_key == kb {
+                                                wm.inline_key = kb;
+                                                wm.inline_val = val;
+                                                return this_val;
+                                            }
+                                            let prev_k = wm.inline_key;
+                                            let prev_v = wm.inline_val;
+                                            wm.entries.reserve(4);
+                                            wm.entries.insert(prev_k, prev_v);
+                                        }
+                                        wm.entries.insert(kb, val);
+                                        wm.inline_key = kb;
+                                        wm.inline_val = val;
+                                        return this_val;
+                                    }
+                                }
+                            }
                         }
+                        14 => {
+                            if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
+                                if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
+                                    let obj = unsafe { vm.heap.objects.get_unchecked(t_oid as usize) };
+                                    if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
+                                        let shape = obj.shape;
+                                        let cidx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
+                                        let gc_gen = vm.heap.total_gc_runs as u32;
+                                        let e = vm.reflect_slot_cache[cidx];
+                                        if e.0 == shape && e.1 == sid && e.2 == gc_gen {
+                                            let slot = e.3 as usize;
+                                            if slot < INLINE_SLOTS {
+                                                return obj.inline_slots[slot].bits();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        15 => {
+                            if let Some(t_oid) = args.first().copied().and_then(Value::as_obj_id) {
+                                if let Some(sid) = args.get(1).copied().and_then(Value::as_str_id) {
+                                    let val_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                                    let recv = if args.len() < 4 { args[0] } else { args[3] };
+                                    if let Some(r_bits) =
+                                        crate::proxy_reflect::reflect_set_inline_hit(vm, t_oid, sid, val_v, recv)
+                                    {
+                                        return r_bits;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -18585,6 +18981,7 @@ struct HeapImage {
     clean_spread_shapes: FxHashSet<ShapeId>,
     shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
     shape_own_keys_cache: FxHashMap<ShapeId, (Vec<Atom>, Vec<u32>)>,
+    shape_enum_keys_cache: FxHashMap<ShapeId, crate::heap::ShapeEnumKeys>,
 }
 
 /// Move-safe, `Send + Sync` immutable clone of a post-bootstrap `Vm` image (e.g. post-`setup.js`).
@@ -18663,6 +19060,17 @@ pub struct BaseRuntimeImage {
     orig_dv_set_int32_oid: u32,
     orig_dv_get_float64_oid: u32,
     orig_dv_set_float64_oid: u32,
+    orig_object_values_oid: u32,
+    orig_object_assign_oid: u32,
+    orig_str_replace_oid: u32,
+    orig_str_match_oid: u32,
+    orig_str_split_oid: u32,
+    orig_object_create_oid: u32,
+    orig_object_has_own_oid: u32,
+    orig_obj_has_own_prop_oid: u32,
+    orig_array_slice_oid: u32,
+    orig_array_includes_oid: u32,
+    orig_array_index_of_oid: u32,
     error_ctor_oid: u32,
     callsite_proto: u32,
     module_cache: FxHashMap<String, u32>,
@@ -19067,6 +19475,7 @@ impl Vm {
             clean_spread_shapes: self.heap.clean_spread_shapes.clone(),
             shape_keys_cache: self.heap.shape_keys_cache.clone(),
             shape_own_keys_cache: self.heap.shape_own_keys_cache.clone(),
+            shape_enum_keys_cache: self.heap.shape_enum_keys_cache.clone(),
         };
 
         BaseRuntimeImage {
@@ -19140,6 +19549,17 @@ impl Vm {
             orig_dv_set_int32_oid: self.orig_dv_set_int32_oid,
             orig_dv_get_float64_oid: self.orig_dv_get_float64_oid,
             orig_dv_set_float64_oid: self.orig_dv_set_float64_oid,
+            orig_object_values_oid: self.orig_object_values_oid,
+            orig_object_assign_oid: self.orig_object_assign_oid,
+            orig_str_replace_oid: self.orig_str_replace_oid,
+            orig_str_match_oid: self.orig_str_match_oid,
+            orig_str_split_oid: self.orig_str_split_oid,
+            orig_object_create_oid: self.orig_object_create_oid,
+            orig_object_has_own_oid: self.orig_object_has_own_oid,
+            orig_obj_has_own_prop_oid: self.orig_obj_has_own_prop_oid,
+            orig_array_slice_oid: self.orig_array_slice_oid,
+            orig_array_includes_oid: self.orig_array_includes_oid,
+            orig_array_index_of_oid: self.orig_array_index_of_oid,
             error_ctor_oid: self.error_ctor_oid,
             callsite_proto: self.callsite_proto,
             module_cache: self.module_state.cache.clone(),
@@ -19319,6 +19739,7 @@ impl Vm {
             checkpoint_strings_len: std::sync::atomic::AtomicUsize::new(0),
             shape_keys_cache: hi.shape_keys_cache.clone(),
             shape_own_keys_cache: hi.shape_own_keys_cache.clone(),
+            shape_enum_keys_cache: hi.shape_enum_keys_cache.clone(),
             ascii_char_sids: hi.ascii_char_sids,
             clean_spread_shapes: hi.clean_spread_shapes.clone(),
             gc_scratch: crate::gc::GcScratch::default(),
@@ -19556,7 +19977,21 @@ impl Vm {
             orig_dv_set_int32_oid: img.orig_dv_set_int32_oid,
             orig_dv_get_float64_oid: img.orig_dv_get_float64_oid,
             orig_dv_set_float64_oid: img.orig_dv_set_float64_oid,
+            regexp_match_shape_id: img.heap.regexp_match_shape,
+            orig_object_values_oid: img.orig_object_values_oid,
+            orig_object_assign_oid: img.orig_object_assign_oid,
+            orig_str_replace_oid: img.orig_str_replace_oid,
+            orig_str_match_oid: img.orig_str_match_oid,
+            orig_str_split_oid: img.orig_str_split_oid,
+            orig_object_create_oid: img.orig_object_create_oid,
+            orig_object_has_own_oid: img.orig_object_has_own_oid,
+            orig_obj_has_own_prop_oid: img.orig_obj_has_own_prop_oid,
+            orig_array_slice_oid: img.orig_array_slice_oid,
+            orig_array_includes_oid: img.orig_array_includes_oid,
+            orig_array_index_of_oid: img.orig_array_index_of_oid,
+            fast_native_tags: Vec::new(),
         };
+        vm.rebuild_fast_native_tags();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
         vm.ascii_char_sids_ptr = vm.ascii_char_sids_buf.as_ptr();
@@ -20156,6 +20591,7 @@ impl Vm {
         if gc_ran || !no_ckpt_free_strs {
             self.heap.shape_keys_cache.clear();
             self.heap.shape_own_keys_cache.clear();
+            self.heap.shape_enum_keys_cache.clear();
             self.utf16_cache.clear();
             self.atom_str_cache.clear();
             self.str_atom_cache.clear();
@@ -20172,6 +20608,11 @@ impl Vm {
                 self.heap
                     .shape_own_keys_cache
                     .retain(|_, (_, sids)| sids.iter().all(|&s| (s as usize) < str_wm));
+            }
+            if !self.heap.shape_enum_keys_cache.is_empty() {
+                self.heap
+                    .shape_enum_keys_cache
+                    .retain(|_, entry| entry.sids.iter().all(|&s| (s as usize) < str_wm));
             }
             self.utf16_cache
                 .retain_marked(|sid| (sid as usize) < str_wm);
@@ -20473,22 +20914,43 @@ impl Vm {
         let obj = self.heap.objects[oid as usize];
         if obj.kind == ObjKind::Plain
             && (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
-            && self.ensure_shape_own_keys_cache(obj.shape)
         {
-            let atoms = &self.heap.shape_own_keys_cache[&obj.shape].0;
-            let n = atoms.len();
-            out.reserve(n);
-            let inline_n = n.min(INLINE_SLOTS);
-            for i in 0..inline_n {
-                out.push((atoms[i], obj.inline_slots[i]));
-            }
-            if n > INLINE_SLOTS {
-                let ov = &self.heap.overflow_slots[obj.overflow as usize];
-                for i in INLINE_SLOTS..n {
-                    out.push((atoms[i], ov[i - INLINE_SLOTS]));
+            let has_non_enum = self.heap.shapes.get(obj.shape).has_non_enumerable();
+            if !has_non_enum && self.ensure_shape_own_keys_cache(obj.shape) {
+                let atoms = &self.heap.shape_own_keys_cache[&obj.shape].0;
+                let n = atoms.len();
+                out.reserve(n);
+                let inline_n = n.min(INLINE_SLOTS);
+                for i in 0..inline_n {
+                    out.push((atoms[i], obj.inline_slots[i]));
                 }
+                if n > INLINE_SLOTS {
+                    let ov = &self.heap.overflow_slots[obj.overflow as usize];
+                    for i in INLINE_SLOTS..n {
+                        out.push((atoms[i], ov[i - INLINE_SLOTS]));
+                    }
+                }
+                return Ok(());
+            } else if has_non_enum && self.ensure_shape_enum_keys_cache(obj.shape) {
+                let entry = &self.heap.shape_enum_keys_cache[&obj.shape];
+                let n = entry.atoms.len();
+                out.reserve(n);
+                let ov = if obj.overflow != NO_OVERFLOW {
+                    Some(self.heap.overflow_slots[obj.overflow as usize].as_slice())
+                } else {
+                    None
+                };
+                for i in 0..n {
+                    let slot = entry.slots[i] as usize;
+                    let v = if slot < INLINE_SLOTS {
+                        obj.inline_slots[slot]
+                    } else {
+                        ov.unwrap()[slot - INLINE_SLOTS]
+                    };
+                    out.push((entry.atoms[i], v));
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         if obj.kind == ObjKind::Proxy {
             let own = crate::proxy_reflect::proxy_own_keys(self, oid)?;
