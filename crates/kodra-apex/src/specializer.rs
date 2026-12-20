@@ -15,7 +15,7 @@ use crate::ir::{
 use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Constant, Instr, Op};
 use kodra_vm::heap::{
-    ObjKind, UpvalueState, FLAG_ARGUMENTS, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
+    ObjKind, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
 };
 use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{Value, Vm};
@@ -42,8 +42,53 @@ pub fn chunk_uses_this(vm: &Vm, chunk_idx: u32) -> bool {
         .is_some_and(|ch| ch.code.iter().any(|ins| ins.op == Op::LoadThis))
 }
 
-/// Quick static pre-filter deciding whether `chunk_idx` can benefit from Apex
-/// Shape-Driven Partial Evaluation / Virtual Objects.
+/// Returns `true` when a rejection reason from [`specialize_chunk`] represents a chunk-wide
+/// deterministic failure (unsupported opcode, external mutation, step/trace overflow, etc.) that
+/// should blacklist the chunk immediately when `table.len == 0` instead of retrying 16 times.
+#[inline]
+pub fn is_permanent_rejection(reason: &'static str) -> bool {
+    matches!(
+        reason,
+        "invalid_chunk"
+            | "chunk_ineligible"
+            | "unsupported_opcode"
+            | "unsupported_super_op"
+            | "unsupported_const"
+            | "async_iter_unsupported"
+            | "external_mutation"
+            | "external_array_push"
+            | "callee_mutates_upvalue"
+            | "max_specializer_steps"
+            | "max_trace_ops"
+            | "max_inline_depth"
+            | "unsupported_native_call"
+            | "dynamic_callee_unsupported"
+            | "unsupported_callee_kind"
+            | "missing_entry_upvalue"
+            | "open_entry_upvalue"
+            | "entry_closure_mismatch"
+            | "erased_str_arg_observed"
+            | "cannot_materialize_virtual"
+            | "unsupported_get_elem_key"
+            | "dyn_get_elem_key"
+            | "dyn_set_elem_key"
+            | "branch_dyn_no_sample"
+            | "array_map_unsupported_cb"
+            | "sort_cmp_emitted_ir"
+            | "sort_cmp_non_const"
+            | "dyn_num_binop"
+            | "dyn_bitop"
+            | "dyn_mod"
+            | "dyn_neg"
+            | "dyn_ushr"
+            | "dyn_bitnot"
+            | "const_length_non_str"
+    )
+}
+
+/// Quick `< 1 µs` single-pass static pre-filter deciding whether `chunk_idx` can benefit from Apex
+/// Shape-Driven Partial Evaluation / Virtual Objects without wasting compile time on chunks that
+/// contain unsupported opcodes or mutate external state (`this` / formal parameters / globals).
 pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx as usize) else {
         return false;
@@ -62,35 +107,205 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
         return false;
     }
 
+    let param_mask: u128 = (1u128 << (ch.param_count as u32)) - 1;
     let mut has_shape_iter = false;
+    let mut has_object_spread = false;
+    let mut has_new_obj = false;
+    let mut has_any_alloc_or_call = false;
+    let mut has_any_mutation = false;
+    let mut has_in = false;
+    let mut has_backedge = false;
+    let mut has_branch = false;
+    let mut has_throw = false;
+    let mut has_handler = false;
+    let mut has_iter_init = false;
+    let mut arg0_getprops: u32 = 0;
 
-    for &ins in &ch.code {
+    // Zero-allocation register tracking (regs 0..128) for sound definite-external-mutation rejection.
+    // `cur_is_external` tracks regs holding `this` or an unmodified formal parameter within the
+    // current basic block (including `Move tmp, arg0; SetProp tmp, ...` emitted by the compiler!).
+    let mut cur_is_external: u128 = param_mask;
+    let mut redefined_regs: u128 = 0;
+    let mut mutated_regs: u128 = 0;
+
+    for (pc, &ins) in ch.code.iter().enumerate() {
+        let dst_bit: u128 = if ins.dst < 128 {
+            1u128 << (ins.dst as u32)
+        } else {
+            0
+        };
         match ins.op {
-            // Never hijack super-constructors or chunks mutating globals/upvalues/deleting props.
-            // Note: `Op::LoadThis` IS allowed when paired with `has_shape_iter` (so pinned-`this`
-            // pure class methods like Zod schemas qualify while `QueryImpl.withIndex` stays excluded!).
-            Op::LoadSuperProto
+            // Unconditionally unsupported opcodes / external state mutations.
+            Op::LoadArguments
+            | Op::LoadSuperProto
             | Op::SetGlobal
             | Op::DefineGlobal
             | Op::SetUpvalue
             | Op::DeleteProp
-            | Op::DeleteElem => return false,
+            | Op::DeleteElem
+            | Op::EndFinally
+            | Op::CallSpread
+            | Op::ConstructSpread
+            | Op::Pow
+            | Op::CreateClass
+            | Op::DefineMethod
+            | Op::DefineComputedProp
+            | Op::Await
+            | Op::WrapPromise
+            | Op::Yield
+            | Op::YieldStar
+            | Op::DynamicImport
+            | Op::LoadImportMeta => return false,
             Op::LoadSuperCtor if !matches!(ins.flags, 2 | 5 | 9 | 13 | 20) => return false,
+            Op::IterInit => {
+                if ins.flags != 0 {
+                    return false;
+                }
+                has_iter_init = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::IterNext if ins.flags != 0 => return false,
+            Op::PushHandler | Op::PopHandler => {
+                has_handler = true;
+            }
+
+            Op::LoadThis => {
+                cur_is_external |= dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::Move => {
+                let src_is_ext = ins.a < 128
+                    && ((cur_is_external | (param_mask & !redefined_regs))
+                        & (1u128 << (ins.a as u32)))
+                        != 0;
+                if src_is_ext {
+                    cur_is_external |= dst_bit;
+                } else {
+                    cur_is_external &= !dst_bit;
+                }
+                redefined_regs |= dst_bit;
+            }
+
+            // Control-flow edges: detect backedges and reset temp `cur_is_external` (keeping
+            // unmodified formal parameters marked external across basic-block boundaries).
+            Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                has_branch = true;
+                if (ins.get_u32() as usize) <= pc {
+                    has_backedge = true;
+                }
+                cur_is_external = param_mask & !redefined_regs;
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                has_branch = true;
+                if (ins.b as usize) <= pc {
+                    has_backedge = true;
+                }
+                cur_is_external = param_mask & !redefined_regs;
+            }
+
+            Op::Throw => {
+                has_throw = true;
+                cur_is_external = param_mask & !redefined_regs;
+            }
+            Op::Return | Op::ReturnUndefined => {
+                cur_is_external = param_mask & !redefined_regs;
+            }
+
+            Op::NewObject | Op::NewObjectLiteral => {
+                has_new_obj = true;
+                has_any_alloc_or_call = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::NewArray => {
+                has_any_alloc_or_call = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::Call | Op::CallThis => {
+                has_any_alloc_or_call = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::ObjectSpread => {
+                has_object_spread = true;
+                has_any_mutation = true;
+                if (cur_is_external & dst_bit) != 0 {
+                    return false;
+                }
+                mutated_regs |= dst_bit;
+            }
+            Op::SetProp | Op::DefineProp | Op::SetElem | Op::ArrayPush => {
+                has_any_mutation = true;
+                if (cur_is_external & dst_bit) != 0 {
+                    return false;
+                }
+                mutated_regs |= dst_bit;
+            }
+
             Op::ForInKeys => {
                 has_shape_iter = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
             }
             Op::GetProp => {
+                if ins.a == 0 {
+                    arg0_getprops += 1;
+                }
                 if let Some(ic) = ch.prop_ics.get(ins.b as usize) {
                     if ic.atom == atoms::ENTRIES || ic.atom == atoms::KEYS {
                         has_shape_iter = true;
                     }
                 }
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
             }
-            _ => {}
+            Op::In => {
+                has_in = true;
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
+            Op::CloseUpvalues | Op::IterClose | Op::RequireObjectCoercible | Op::ArraySpread => {}
+            _ => {
+                cur_is_external &= !dst_bit;
+                redefined_regs |= dst_bit;
+            }
         }
     }
 
+    // Unconditional throw with no branches can never specialize a hot path.
+    if has_throw && !has_branch {
+        return false;
+    }
+    // `try/catch` blocks (`PushHandler`) without iterator/destructuring `IterInit` cannot safely
+    // catch exceptions inside Apex traces (whereas `for..of` / `[k, v] = ...` only use handlers
+    // for abrupt `IterClose`).
+    if has_handler && !has_iter_init {
+        return false;
+    }
+    // Mutating properties/elements without any local allocation or call is guaranteed external mutation.
+    if has_any_mutation && !has_any_alloc_or_call {
+        return false;
+    }
+    // Mutating an unmodified formal parameter register (e.g. `extend(dst, src)` or `payload.value = ...`)
+    // is guaranteed `external_mutation` in Apex!
+    if (mutated_regs & (param_mask & !redefined_regs)) != 0 {
+        return false;
+    }
+
     has_shape_iter
+        || (!has_backedge && has_object_spread && has_new_obj)
+        || (!has_backedge && arg0_getprops >= 4 && (has_in || has_new_obj))
 }
 
 // ============================================================================
@@ -958,6 +1173,11 @@ enum GuardPred {
         sample: Value,
         negate: bool,
     },
+    RegExpTest {
+        re_oid: u32,
+        val: IrId,
+        negate: bool,
+    },
 }
 
 impl GuardPred {
@@ -1012,6 +1232,15 @@ impl GuardPred {
                 sample,
                 negate: !negate,
             },
+            Self::RegExpTest {
+                re_oid,
+                val,
+                negate,
+            } => Self::RegExpTest {
+                re_oid,
+                val,
+                negate: !negate,
+            },
         }
     }
 }
@@ -1047,6 +1276,8 @@ enum AVal {
     VirtualArray(u32),
     VirtualIter(u32),
     VirtualClosure(u32),
+    /// Non-escaping inline non-global/non-sticky RegExp literal (`/pat/flags` -> `.test(str)` only).
+    VirtualRegExp(u32),
 }
 
 struct VirtualObjState {
@@ -1079,9 +1310,24 @@ pub fn specialize_chunk(
     this_bits: u64,
     args: &[u64],
 ) -> Result<ApexTrace, &'static str> {
-    let res = specialize_chunk_inner(vm, chunk_idx, key, this_bits, args);
-    // Keep `Vm::strings_ptr` synchronized in case any `heap.alloc_str` reallocated `heap.strings`.
+    specialize_chunk_with_prim(vm, chunk_idx, key, this_bits, args, None)
+}
+
+/// Variant of [`specialize_chunk`] accepting an optional cached `(prim_mode, prim_guards)` tuple
+/// from the chunk's `ShapeDispatchTable` to avoid re-running `probe_prim_identity_with_guards`.
+pub fn specialize_chunk_with_prim(
+    vm: &mut Vm,
+    chunk_idx: u32,
+    key: EntryKey,
+    this_bits: u64,
+    args: &[u64],
+    cached_prim: Option<(u8, &[PrologueGuard])>,
+) -> Result<ApexTrace, &'static str> {
+    let res = specialize_chunk_inner(vm, chunk_idx, key, this_bits, args, cached_prim);
+    // Keep `Vm` heap pointers synchronized in case `alloc_str` or `alloc_regexp` reallocated arenas.
     vm.strings_ptr = vm.heap.strings.as_ptr();
+    vm.objects_ptr = vm.heap.objects.as_ptr();
+    vm.objects_len = vm.heap.objects.len();
     res
 }
 
@@ -1091,6 +1337,7 @@ fn specialize_chunk_inner(
     key: EntryKey,
     this_bits: u64,
     args: &[u64],
+    cached_prim: Option<(u8, &[PrologueGuard])>,
 ) -> Result<ApexTrace, &'static str> {
     if under_heap_pressure(vm) {
         return Err("heap_pressure");
@@ -1112,7 +1359,10 @@ fn specialize_chunk_inner(
         return Err("chunk_ineligible");
     }
 
-    let (prim_identity_mode, prim_guards) = probe_prim_identity_with_guards(vm, chunk_idx);
+    let (prim_identity_mode, prim_guards) = match cached_prim {
+        Some((mode, gs)) => (mode, gs.to_vec()),
+        None => probe_prim_identity_with_guards(vm, chunk_idx),
+    };
     let expected_argc: u8 = match key {
         EntryKey::Arg0PlainShape(_) | EntryKey::Arg0Array => 1,
         EntryKey::Arg0ExactObjArg1PlainShape { .. }
@@ -1662,23 +1912,40 @@ impl<'a> Specializer<'a> {
                 }
                 Op::LoadConst => {
                     let ci = ins.get_u32() as usize;
-                    let val = match self.vm.program.chunks[chunk_idx as usize]
+                    let aval = match self.vm.program.chunks[chunk_idx as usize]
                         .consts
                         .get(ci)
                         .ok_or("bad_const_idx")?
                     {
-                        Constant::Float(f) => Value::from_f64(*f),
+                        Constant::Float(f) => AVal::Const(Value::from_f64(*f)),
                         Constant::Str(s) => {
                             let s_owned = s.clone();
                             let sid = self.alloc_str_rooted(&s_owned);
-                            Value::from_str_id(sid)
+                            AVal::Const(Value::from_str_id(sid))
                         }
-                        Constant::Func(cid) => Value::from_int(*cid as i32),
+                        Constant::Func(cid) => AVal::Const(Value::from_int(*cid as i32)),
+                        Constant::RegExp(pat, flags)
+                            if !flags.contains('g') && !flags.contains('y') =>
+                        {
+                            let pat_owned = pat.clone();
+                            let flags_owned = flags.clone();
+                            let re_oid = self.vm.heap.alloc_regexp(pat_owned, flags_owned);
+                            self.vm.objects_ptr = self.vm.heap.objects.as_ptr();
+                            self.vm.objects_len = self.vm.heap.objects.len();
+                            let ex = self.vm.heap.objects[re_oid as usize].extra as usize;
+                            if !self.vm.heap.has_regexp_compiled(ex)
+                                && self.vm.heap.populate_regexp_compiled(ex).is_err()
+                            {
+                                return Err("bad_regexp_const");
+                            }
+                            self.trace.add_root(Value::from_obj_id(re_oid));
+                            AVal::VirtualRegExp(re_oid)
+                        }
                         Constant::BigInt(_) | Constant::RegExp(_, _) => {
                             return Err("unsupported_const");
                         }
                     };
-                    regs[ins.dst as usize] = AVal::Const(val);
+                    regs[ins.dst as usize] = aval;
                 }
                 Op::LoadThis => {
                     regs[ins.dst as usize] = if let Some(t) = frame_this {
@@ -2064,9 +2331,13 @@ impl<'a> Specializer<'a> {
                             return Err("virtual_array_too_large");
                         }
                         arr.push(regs[ins.a as usize]);
+                        self.mat_varrs.remove(&aid);
                     } else {
                         return Err("external_array_push");
                     }
+                }
+                Op::ObjectSpread => {
+                    self.eval_object_spread(regs[ins.dst as usize], regs[ins.a as usize])?;
                 }
                 Op::GetProp => {
                     let atom = self.vm.program.chunks[chunk_idx as usize]
@@ -2229,6 +2500,7 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
             | AVal::VirtualClosure(_)
+            | AVal::VirtualRegExp(_)
             | AVal::VirtualConcat
             | AVal::TypeofOf { .. }
             | AVal::StrLenOf { .. }
@@ -2292,7 +2564,8 @@ impl<'a> Specializer<'a> {
             AVal::VirtualObj(_)
             | AVal::VirtualArray(_)
             | AVal::VirtualEntries(_)
-            | AVal::VirtualKeys(_) => Some("object"),
+            | AVal::VirtualKeys(_)
+            | AVal::VirtualRegExp(_) => Some("object"),
             AVal::VirtualClosure(_) => Some("function"),
             AVal::TypeofOf { .. } | AVal::VirtualConcat => Some("string"),
             AVal::StrLenOf { .. } => Some("number"),
@@ -2702,7 +2975,8 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualArray(_)
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
-            | AVal::VirtualClosure(_) => Ok(AVal::Const(Value::FALSE)),
+            | AVal::VirtualClosure(_)
+            | AVal::VirtualRegExp(_) => Ok(AVal::Const(Value::FALSE)),
             AVal::Dyn { id, ty, sample } => match self.refined_ty(id, ty) {
                 ValueType::Null | ValueType::Undefined => Ok(AVal::Const(Value::TRUE)),
                 ValueType::PlainObj(_)
@@ -3195,7 +3469,8 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualArray(_)
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
-            | AVal::VirtualClosure(_) => Ok(true),
+            | AVal::VirtualClosure(_)
+            | AVal::VirtualRegExp(_) => Ok(true),
             AVal::GuardCond { pred, sample_truth } => {
                 let effective = if sample_truth { pred } else { pred.negated() };
                 self.emit_guard_pred(effective)?;
@@ -3276,6 +3551,7 @@ impl<'a> Specializer<'a> {
             | AVal::VirtualEntries(_)
             | AVal::VirtualKeys(_)
             | AVal::VirtualClosure(_)
+            | AVal::VirtualRegExp(_)
             | AVal::VirtualConcat
             | AVal::TypeofOf { .. }
             | AVal::StrLenOf { .. }
@@ -3493,55 +3769,136 @@ impl<'a> Specializer<'a> {
                     }
                 }
             }
+            GuardPred::RegExpTest {
+                re_oid,
+                val,
+                negate,
+            } => {
+                self.trace.add_root(Value::from_obj_id(re_oid));
+                self.push_op(
+                    IrOp::GuardRegExpTest {
+                        re_oid,
+                        val,
+                        expect_match: !negate,
+                    },
+                    ValueType::Unknown,
+                )?;
+                Ok(())
+            }
         }
+    }
+
+    fn has_prop_on_proto_chain(
+        &self,
+        start_proto: u32,
+        atom_opt: Option<Atom>,
+    ) -> Result<bool, &'static str> {
+        let mut cur = start_proto;
+        let mut depth = 0usize;
+        while cur != INVALID_OBJ && depth < 64 {
+            let co = *self
+                .vm
+                .heap
+                .objects
+                .get(cur as usize)
+                .ok_or("in_bad_proto")?;
+            if co.kind == ObjKind::Proxy {
+                return Err("in_proxy_proto");
+            }
+            if (co.flags & FLAG_IS_PROTO) == 0 && cur != self.vm.heap.object_proto {
+                return Err("in_non_proto_in_chain");
+            }
+            let cs = self.vm.heap.shapes.get(co.shape);
+            if let Some(atom) = atom_opt {
+                if cs.lookup(atom).is_some() || self.vm.heap.accessors.contains_key(&(cur, atom)) {
+                    return Ok(true);
+                }
+            }
+            cur = cs.proto;
+            depth += 1;
+        }
+        if cur != INVALID_OBJ {
+            return Err("in_proto_chain_too_deep");
+        }
+        Ok(false)
     }
 
     fn eval_in(&mut self, key: AVal, obj: AVal) -> Result<AVal, &'static str> {
         let AVal::Const(kv) = key else {
             return Err("dyn_in_key");
         };
+        if let Some(i) = kv.as_int() {
+            if let AVal::VirtualArray(aid) = obj {
+                let has = i >= 0 && (i as usize) < self.varrs[aid as usize].len();
+                return Ok(AVal::Const(Value::from_bool(has)));
+            }
+            return Err("non_str_in_key");
+        }
         let Some(ksid) = kv.as_str_id() else {
             return Err("non_str_in_key");
         };
         let key_str = self.vm.heap.str_ref(ksid).to_owned();
-        verify_clean_virtual_key(&key_str)?;
-        let atom = self.vm.interner.intern(&key_str);
+        if key_str == "__proto__" || key_str.starts_with('\x01') {
+            return Err("special_property_key");
+        }
+        let atom_opt = self.vm.interner.lookup(&key_str);
 
         match obj {
             AVal::VirtualObj(vid) => {
                 let shape_id = self.vobjs[vid as usize].shape;
-                let has = self.vm.heap.shapes.get(shape_id).lookup(atom).is_some()
-                    || self
-                        .vm
-                        .heap
-                        .get_prop_chain(self.vm.heap.object_proto, atom)
-                        .is_some();
+                let shape = self.vm.heap.shapes.get(shape_id);
+                let own = atom_opt.is_some_and(|a| shape.lookup(a).is_some());
+                let has = if own {
+                    true
+                } else {
+                    self.has_prop_on_proto_chain(shape.proto, atom_opt)?
+                };
+                Ok(AVal::Const(Value::from_bool(has)))
+            }
+            AVal::VirtualArray(aid) => {
+                if key_str == "length" {
+                    return Ok(AVal::Const(Value::TRUE));
+                }
+                if let Some(idx) = parse_canonical_array_index(&key_str) {
+                    let has = (idx as usize) < self.varrs[aid as usize].len();
+                    return Ok(AVal::Const(Value::from_bool(has)));
+                }
+                let has = self.has_prop_on_proto_chain(self.vm.heap.array_proto, atom_opt)?;
                 Ok(AVal::Const(Value::from_bool(has)))
             }
             AVal::Dyn { id, ty, sample } => {
-                let rty = self.refined_ty(id, ty);
-                let shape_id = match rty {
-                    ValueType::PlainObj(s) => s,
-                    ValueType::Unknown => {
-                        let s = sample.ok_or("in_no_sample")?;
-                        match self.guard_by_sample_type(id, s)? {
-                            ValueType::PlainObj(sh) => sh,
-                            _ => return Err("in_non_plain"),
-                        }
-                    }
-                    _ => return Err("in_non_plain"),
-                };
-                let shape = self.vm.heap.shapes.get(shape_id);
-                if shape.proto != self.vm.heap.object_proto || shape.has_own_accessor {
-                    return Err("in_unclean_shape");
+                let mut rty = self.refined_ty(id, ty);
+                if matches!(rty, ValueType::Unknown | ValueType::AnyObj) {
+                    let s = sample.ok_or("in_no_sample")?;
+                    rty = self.guard_by_sample_type(id, s)?;
                 }
-                let has = shape.lookup(atom).is_some()
-                    || self
-                        .vm
-                        .heap
-                        .get_prop_chain(self.vm.heap.object_proto, atom)
-                        .is_some();
-                Ok(AVal::Const(Value::from_bool(has)))
+                match rty {
+                    ValueType::PlainObj(shape_id) => {
+                        let shape = self.vm.heap.shapes.get(shape_id);
+                        if shape.has_own_accessor {
+                            return Err("in_unclean_shape");
+                        }
+                        let own = atom_opt.is_some_and(|a| shape.lookup(a).is_some());
+                        let has = if own {
+                            true
+                        } else {
+                            self.has_prop_on_proto_chain(shape.proto, atom_opt)?
+                        };
+                        Ok(AVal::Const(Value::from_bool(has)))
+                    }
+                    ValueType::Array => {
+                        if key_str == "length" {
+                            return Ok(AVal::Const(Value::TRUE));
+                        }
+                        if parse_canonical_array_index(&key_str).is_some() {
+                            return Err("in_dyn_array_index");
+                        }
+                        let has =
+                            self.has_prop_on_proto_chain(self.vm.heap.array_proto, atom_opt)?;
+                        Ok(AVal::Const(Value::from_bool(has)))
+                    }
+                    _ => Err("in_non_plain"),
+                }
             }
             AVal::Const(ov) => {
                 let oid = ov.as_obj_id().ok_or("in_const_non_obj")?;
@@ -3552,16 +3909,17 @@ impl<'a> Specializer<'a> {
                     return Err("in_const_unclean");
                 }
                 let shape = self.vm.heap.shapes.get(o.shape);
-                if shape.proto != self.vm.heap.object_proto || shape.has_own_accessor {
+                if shape.has_own_accessor {
                     return Err("in_const_unclean_shape");
                 }
+                let proto = shape.proto;
+                let own = atom_opt.is_some_and(|a| shape.lookup(a).is_some());
                 self.guard_const_obj_shape(oid, o.shape)?;
-                let has = self.vm.heap.shapes.get(o.shape).lookup(atom).is_some()
-                    || self
-                        .vm
-                        .heap
-                        .get_prop_chain(self.vm.heap.object_proto, atom)
-                        .is_some();
+                let has = if own {
+                    true
+                } else {
+                    self.has_prop_on_proto_chain(proto, atom_opt)?
+                };
                 Ok(AVal::Const(Value::from_bool(has)))
             }
             _ => Err("unsupported_in"),
@@ -3728,6 +4086,10 @@ impl<'a> Specializer<'a> {
                 self.vm,
                 self.vm.heap.function_proto,
             )?))),
+            AVal::VirtualRegExp(_) => Ok(AVal::Const(Value::from_bool(check_proto_chain(
+                self.vm,
+                self.vm.heap.regexp_proto,
+            )?))),
             AVal::Dyn { id, ty, sample } => {
                 let mut rty = self.refined_ty(id, ty);
                 if matches!(rty, ValueType::Unknown | ValueType::AnyObj) {
@@ -3828,6 +4190,30 @@ impl<'a> Specializer<'a> {
                         }
                         self.trace.add_root(slot_val);
                         return Ok(AVal::Const(slot_val));
+                    }
+                    if obj.kind == ObjKind::RegExp
+                        && atom == atoms::TEST
+                        && obj.shape == self.vm.heap.regexp_root_shape
+                        && (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) == 0
+                        && self.vm.heap.regexp_proto != INVALID_OBJ
+                        && self.vm.orig_regexp_test_oid != INVALID_OBJ
+                        && !self
+                            .vm
+                            .heap
+                            .accessors
+                            .contains_key(&(self.vm.heap.regexp_proto, atoms::TEST))
+                    {
+                        let expected_test = Value::from_obj_id(self.vm.orig_regexp_test_oid);
+                        if self
+                            .vm
+                            .heap
+                            .get_own_prop(self.vm.heap.regexp_proto, atoms::TEST)
+                            == Some(expected_test)
+                        {
+                            self.guard_const_obj_shape(oid, obj.shape)?;
+                            self.trace.add_root(expected_test);
+                            return Ok(AVal::Const(expected_test));
+                        }
                     }
                     if obj.kind == ObjKind::Plain && !self.vm.array_or_obj_proto_has_accessor {
                         // Inherited property/method lookup on `FLAG_IS_PROTO` prototype chain
@@ -3994,6 +4380,29 @@ impl<'a> Specializer<'a> {
                     Err("patched_array_sort")
                 }
             }
+            AVal::VirtualRegExp(_)
+                if atom == atoms::TEST
+                    && self.vm.heap.regexp_proto != INVALID_OBJ
+                    && self.vm.orig_regexp_test_oid != INVALID_OBJ
+                    && !self
+                        .vm
+                        .heap
+                        .accessors
+                        .contains_key(&(self.vm.heap.regexp_proto, atoms::TEST)) =>
+            {
+                let expected_test = Value::from_obj_id(self.vm.orig_regexp_test_oid);
+                if self
+                    .vm
+                    .heap
+                    .get_own_prop(self.vm.heap.regexp_proto, atoms::TEST)
+                    == Some(expected_test)
+                {
+                    self.trace.add_root(expected_test);
+                    Ok(AVal::Const(expected_test))
+                } else {
+                    Err("patched_regexp_test")
+                }
+            }
             _ => Err("get_prop_unsupported"),
         }
     }
@@ -4009,6 +4418,7 @@ impl<'a> Specializer<'a> {
         let vobj = &mut self.vobjs[vid as usize];
         if let Some(slot) = self.vm.heap.shapes.get(vobj.shape).lookup(atom) {
             vobj.slots[slot as usize] = val;
+            self.mat_vobjs.remove(&vid);
             return Ok(());
         }
         if vobj.slots.len() >= MAX_VIRTUAL_PROPS {
@@ -4018,7 +4428,97 @@ impl<'a> Specializer<'a> {
         vobj.shape = next_shape;
         debug_assert_eq!(slot as usize, vobj.slots.len());
         vobj.slots.push(val);
+        self.mat_vobjs.remove(&vid);
         Ok(())
+    }
+
+    fn eval_object_spread(&mut self, dst: AVal, src: AVal) -> Result<(), &'static str> {
+        let AVal::VirtualObj(vid) = dst else {
+            return Err("external_mutation");
+        };
+        if self.vm.array_or_obj_proto_has_accessor {
+            return Err("proto_accessor_on_set");
+        }
+        match src {
+            AVal::Const(v) if v.is_nullish() || v.is_bool() || v.is_number() => Ok(()),
+            AVal::GuardCond { .. } | AVal::StrLenOf { .. } => Ok(()),
+            AVal::VirtualObj(src_vid) => {
+                let src_shape = self.vobjs[src_vid as usize].shape;
+                let prop_atoms = verify_clean_spreadable_shape(self.vm, src_shape)?;
+                let src_slots = self.vobjs[src_vid as usize].slots.clone();
+                for (slot_idx, atom) in prop_atoms.into_iter().enumerate() {
+                    self.eval_set_prop(AVal::VirtualObj(vid), atom, src_slots[slot_idx])?;
+                }
+                Ok(())
+            }
+            AVal::Dyn { id, ty, sample } => {
+                let mut rty = self.refined_ty(id, ty);
+                if matches!(rty, ValueType::Unknown | ValueType::AnyObj | ValueType::JsonPrim) {
+                    let s = sample.ok_or("spread_no_sample")?;
+                    rty = self.guard_by_sample_type(id, s)?;
+                }
+                match rty {
+                    ValueType::Null
+                    | ValueType::Undefined
+                    | ValueType::Bool
+                    | ValueType::Int
+                    | ValueType::Number => Ok(()),
+                    ValueType::PlainObj(src_shape) => {
+                        let prop_atoms = verify_clean_spreadable_shape(self.vm, src_shape)?;
+                        let sample_oid = sample.and_then(|s| s.as_obj_id());
+                        for (slot_idx, atom) in prop_atoms.into_iter().enumerate() {
+                            let slot = slot_idx as u16;
+                            let slot_id = self.push_op(
+                                IrOp::LoadSlot { obj: id, slot },
+                                ValueType::Unknown,
+                            )?;
+                            let slot_sample = sample_oid.map(|oid| self.vm.heap.get_slot(oid, slot));
+                            self.eval_set_prop(
+                                AVal::VirtualObj(vid),
+                                atom,
+                                AVal::Dyn {
+                                    id: slot_id,
+                                    ty: ValueType::Unknown,
+                                    sample: slot_sample,
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err("unsupported_object_spread_src"),
+                }
+            }
+            AVal::Const(v) => {
+                let oid = v.as_obj_id().ok_or("unsupported_object_spread_const")?;
+                let obj = *self.vm.heap.objects.get(oid as usize).ok_or("bad_oid")?;
+                if obj.kind != ObjKind::Plain
+                    || (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) != 0
+                {
+                    return Err("unclean_const_spread_src");
+                }
+                let prop_atoms = verify_clean_spreadable_shape(self.vm, obj.shape)?;
+                self.trace.add_root(v);
+                if prop_atoms.is_empty() {
+                    self.guard_const_obj_shape(oid, obj.shape)?;
+                }
+                for (slot_idx, atom) in prop_atoms.into_iter().enumerate() {
+                    let slot = slot_idx as u16;
+                    let slot_val = self.vm.heap.get_slot(oid, slot);
+                    if (obj.flags & FLAG_IS_PROTO) == 0 {
+                        self.trace.add_guard(PrologueGuard::ObjSlotEq {
+                            obj_oid: oid,
+                            shape_id: obj.shape,
+                            slot,
+                            expected_bits: slot_val.bits(),
+                        });
+                    }
+                    self.trace.add_root(slot_val);
+                    self.eval_set_prop(AVal::VirtualObj(vid), atom, AVal::Const(slot_val))?;
+                }
+                Ok(())
+            }
+            _ => Err("unsupported_object_spread_src"),
+        }
     }
 
     fn eval_get_elem(&mut self, obj_val: AVal, key_val: AVal) -> Result<AVal, &'static str> {
@@ -4186,6 +4686,7 @@ impl<'a> Specializer<'a> {
                     arr.resize(idx + 1, AVal::Const(Value::UNDEFINED));
                 }
                 arr[idx] = val;
+                self.mat_varrs.remove(&aid);
                 Ok(())
             }
             _ => Err("external_mutation"),
@@ -4480,6 +4981,7 @@ impl<'a> Specializer<'a> {
                 }
                 AVal::VirtualObj(_)
                 | AVal::VirtualClosure(_)
+                | AVal::VirtualRegExp(_)
                 | AVal::VirtualConcat
                 | AVal::TypeofOf { .. }
                 | AVal::StrLenOf { .. }
@@ -4614,6 +5116,7 @@ impl<'a> Specializer<'a> {
                 | AVal::VirtualEntries(_)
                 | AVal::VirtualKeys(_)
                 | AVal::VirtualClosure(_)
+                | AVal::VirtualRegExp(_)
                 | AVal::VirtualConcat
                 | AVal::TypeofOf { .. }
                 | AVal::GuardCond { .. } => Ok(AVal::Const(Value::FALSE)),
@@ -4734,6 +5237,7 @@ impl<'a> Specializer<'a> {
                 | AVal::VirtualEntries(_)
                 | AVal::VirtualKeys(_)
                 | AVal::VirtualClosure(_)
+                | AVal::VirtualRegExp(_)
                 | AVal::VirtualConcat
                 | AVal::TypeofOf { .. }
                 | AVal::GuardCond { .. } => Ok(AVal::Const(Value::FALSE)),
@@ -4886,6 +5390,102 @@ impl<'a> Specializer<'a> {
                 }
             }
             return Err("array_map_unsupported_cb");
+        }
+
+        // 13. RegExp.prototype.test(str) for pure (non-global, non-sticky) built-in RegExp!
+        if self.vm.orig_regexp_test_oid != INVALID_OBJ && fn_oid == self.vm.orig_regexp_test_oid {
+            if self.vm.heap.max_regexp_steps != 0 {
+                return Err("regexp_step_limit_active");
+            }
+            let re_oid = match this_arg {
+                AVal::Const(rv) => {
+                    let oid = rv.as_obj_id().ok_or("regexp_test_non_obj")?;
+                    let obj = *self.vm.heap.objects.get(oid as usize).ok_or("bad_re_oid")?;
+                    if obj.kind != ObjKind::RegExp
+                        || obj.shape != self.vm.heap.regexp_root_shape
+                        || (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) != 0
+                    {
+                        return Err("regexp_test_unclean_receiver");
+                    }
+                    self.guard_const_obj_shape(oid, obj.shape)?;
+                    oid
+                }
+                AVal::VirtualRegExp(oid) => oid,
+                _ => return Err("regexp_test_dyn_receiver"),
+            };
+            let re_ex = self.vm.heap.objects[re_oid as usize].extra as usize;
+            let flags_is_stateful = self
+                .vm
+                .heap
+                .regexps
+                .get(re_ex)
+                .map(|r| r.flags.contains('g') || r.flags.contains('y'))
+                .unwrap_or(true);
+            if flags_is_stateful {
+                return Err("regexp_test_stateful");
+            }
+            let re_val = Value::from_obj_id(re_oid);
+            self.trace.add_root(re_val);
+
+            let input = call_args
+                .first()
+                .copied()
+                .unwrap_or(AVal::Const(Value::UNDEFINED));
+            match input {
+                AVal::Const(sv) if sv.is_str() => {
+                    let r = kodra_vm::jit_fastpaths::jit_regexp_test_fast(
+                        self.vm as *mut Vm,
+                        re_val.bits(),
+                        sv.bits(),
+                    );
+                    if r == Value::TRUE.bits() {
+                        return Ok(AVal::Const(Value::TRUE));
+                    } else if r == Value::FALSE.bits() {
+                        return Ok(AVal::Const(Value::FALSE));
+                    } else {
+                        return Err("regexp_test_slow");
+                    }
+                }
+                AVal::Dyn { id, ty, sample } => {
+                    let mut rty = self.refined_ty(id, ty);
+                    if matches!(rty, ValueType::Unknown | ValueType::JsonPrim) {
+                        let s = sample.ok_or("regexp_test_no_sample")?;
+                        if !s.is_str() {
+                            return Err("regexp_test_non_str");
+                        }
+                        self.emit_guard_type(id, ValueType::Str)?;
+                        rty = ValueType::Str;
+                    }
+                    if rty != ValueType::Str {
+                        return Err("regexp_test_non_str");
+                    }
+                    let s = sample.ok_or("regexp_test_no_sample")?;
+                    if !s.is_str() {
+                        return Err("regexp_test_non_str");
+                    }
+                    let r = kodra_vm::jit_fastpaths::jit_regexp_test_fast(
+                        self.vm as *mut Vm,
+                        re_val.bits(),
+                        s.bits(),
+                    );
+                    let sample_truth = if r == Value::TRUE.bits() {
+                        true
+                    } else if r == Value::FALSE.bits() {
+                        false
+                    } else {
+                        return Err("regexp_test_slow");
+                    };
+                    return Ok(AVal::GuardCond {
+                        pred: GuardPred::RegExpTest {
+                            re_oid,
+                            val: id,
+                            negate: false,
+                        },
+                        sample_truth,
+                    });
+                }
+                _ => return Err("regexp_test_unsupported_arg"),
+            }
         }
 
         Err("unsupported_native_call")
@@ -5677,13 +6277,17 @@ impl<'a> Specializer<'a> {
                     return Err("cyclic_virtual_array");
                 }
                 let elems_aval = self.varrs[aid as usize].clone();
-                let mut elem_ids = Vec::with_capacity(elems_aval.len());
-                for e in elems_aval {
-                    elem_ids.push(self.materialize(e)?);
-                }
-                self.visiting_varrs.remove(&aid);
-                let id =
-                    self.push_op(IrOp::MaterializeArray { elems: elem_ids }, ValueType::Array)?;
+                let id = if elems_aval.is_empty() {
+                    self.visiting_varrs.remove(&aid);
+                    self.push_op(IrOp::AllocEmptyArray, ValueType::Array)?
+                } else {
+                    let mut elem_ids = Vec::with_capacity(elems_aval.len());
+                    for e in elems_aval {
+                        elem_ids.push(self.materialize(e)?);
+                    }
+                    self.visiting_varrs.remove(&aid);
+                    self.push_op(IrOp::MaterializeArray { elems: elem_ids }, ValueType::Array)?
+                };
                 self.refined_types.insert(id, ValueType::Array);
                 self.mat_varrs.insert(aid, id);
                 Ok(id)
@@ -5720,7 +6324,8 @@ impl<'a> Specializer<'a> {
             AVal::TypeofOf { .. }
             | AVal::VirtualConcat
             | AVal::VirtualIter(_)
-            | AVal::VirtualClosure(_) => Err("cannot_materialize_virtual"),
+            | AVal::VirtualClosure(_)
+            | AVal::VirtualRegExp(_) => Err("cannot_materialize_virtual"),
         }
     }
 }
@@ -5771,6 +6376,28 @@ fn verify_clean_virtual_key(s: &str) -> Result<(), &'static str> {
         return Err("special_property_key");
     }
     Ok(())
+}
+
+fn verify_clean_spreadable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'static str> {
+    let shape = vm
+        .heap
+        .shapes
+        .shapes
+        .get(shape_id as usize)
+        .ok_or("invalid_shape_id")?;
+    if shape.has_own_accessor
+        || (shape.proto != vm.heap.object_proto && shape.proto != INVALID_OBJ)
+        || shape.prop_order.len() > MAX_VIRTUAL_PROPS
+    {
+        return Err("unclean_shape_for_spread");
+    }
+    for &atom in &shape.prop_order {
+        let s = vm.interner.resolve(atom);
+        if s == "__proto__" || s.starts_with('\x01') || parse_canonical_array_index(s).is_some() {
+            return Err("shape_has_special_or_index_key");
+        }
+    }
+    Ok(shape.prop_order.clone())
 }
 
 fn verify_clean_enumerable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'static str> {

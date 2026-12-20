@@ -20,8 +20,9 @@ pub mod loop_compiler;
 pub mod specializer;
 
 use helpers::{
-    apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, ApexTraceFn, DispatchEntry,
-    ShapeDispatchTable, DISPATCH_SLOTS, KEY_ARGC_N_BASE, KEY_ARRAY_SENTINEL,
+    apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, ApexTraceFn, CompileMissOutcome,
+    DispatchEntry, ShapeDispatchTable, DISPATCH_SLOTS, KEY_ARGC_N_BASE, KEY_ARRAY_SENTINEL,
+    TBL_FLAG_LOOP_FALLBACK_TRIED, TBL_FLAG_PRIM_PROBED,
 };
 use ir::{
     ApexTrace, EntryKey, IrOp, PrologueGuard, APEX_DEOPT_BITS, PRIM_ID_JSON, PRIM_ID_NONE,
@@ -135,11 +136,13 @@ impl ApexEngine {
         let engine_ptr = self as *mut ApexEngine as *mut std::ffi::c_void;
         let entry = self.tables.entry(chunk_idx).or_insert_with(|| {
             self.stats.dispatch_tables += 1;
-            Box::new(ShapeDispatchTable::new(
+            let mut tbl = Box::new(ShapeDispatchTable::new(
                 chunk_idx,
                 engine_ptr,
                 Self::compile_miss_trampoline,
-            ))
+            ));
+            tbl.compile_loop_fallback = Some(Self::compile_loop_fallback_trampoline);
+            tbl
         });
         (&mut **entry) as *mut ShapeDispatchTable
     }
@@ -153,25 +156,66 @@ impl ApexEngine {
         this_bits: u64,
         args: &[u64],
     ) -> Option<ApexTraceFn> {
+        match self.compile_for_key_detailed(vm, chunk_idx, key, this_bits, args) {
+            CompileMissOutcome::Compiled(f) => Some(f),
+            CompileMissOutcome::TransientReject | CompileMissOutcome::PermanentReject => None,
+        }
+    }
+
+    /// Detailed variant returning [`CompileMissOutcome`] so [`apex_dispatch_n`] can blacklist
+    /// deterministic chunk-wide rejections on the very first miss.
+    pub fn compile_for_key_detailed(
+        &mut self,
+        vm: &mut Vm,
+        chunk_idx: u32,
+        key: EntryKey,
+        this_bits: u64,
+        args: &[u64],
+    ) -> CompileMissOutcome {
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
             let _ = (vm, chunk_idx, key, this_bits, args);
-            return None;
+            return CompileMissOutcome::PermanentReject;
         }
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             let t0 = Instant::now();
-            let mut trace: ApexTrace =
-                match specializer::specialize_chunk(vm, chunk_idx, key, this_bits, args) {
-                    Ok(t) => t,
-                    Err(why) => {
-                        if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
-                            eprintln!("[APEX] specialize_chunk({chunk_idx}, {key:?}) rejected: {why}");
-                        }
-                        self.stats.traces_rejected += 1;
-                        return None;
+            // Reuse cached `probe_prim_identity_with_guards` result stored on the chunk's table
+            // when valid so we never re-probe on every specialization attempt!
+            let cached_prim: Option<(u8, Vec<PrologueGuard>)> = self
+                .tables
+                .get(&chunk_idx)
+                .filter(|t| {
+                    (t.flags & TBL_FLAG_PRIM_PROBED) != 0
+                        && (t.is_prim_identity != PRIM_ID_SAFE_JSON || t.prim_guards_hold(vm))
+                })
+                .map(|t| (t.is_prim_identity, t.prim_guards.clone()));
+
+            let mut trace: ApexTrace = match specializer::specialize_chunk_with_prim(
+                vm,
+                chunk_idx,
+                key,
+                this_bits,
+                args,
+                cached_prim
+                    .as_ref()
+                    .map(|(mode, gs)| (*mode, gs.as_slice())),
+            ) {
+                Ok(t) => t,
+                Err(why) => {
+                    if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+                        eprintln!(
+                            "[APEX] specialize_chunk({chunk_idx}, {key:?}) rejected: {why}"
+                        );
                     }
-                };
+                    self.stats.traces_rejected += 1;
+                    return if specializer::is_permanent_rejection(why) {
+                        CompileMissOutcome::PermanentReject
+                    } else {
+                        CompileMissOutcome::TransientReject
+                    };
+                }
+            };
             trace.run_dce();
             trace.observed_args_mask = trace.compute_observed_args_mask();
             // Enforce table-wide dead error-arg elimination soundness: no arg erased to `""` on
@@ -181,11 +225,11 @@ impl ApexEngine {
                 let combined_observed = tbl.observed_args_mask | trace.observed_args_mask;
                 if (combined_erased & combined_observed) != 0 {
                     self.stats.traces_rejected += 1;
-                    return None;
+                    return CompileMissOutcome::PermanentReject;
                 }
             } else if (trace.erased_str_args_mask & trace.observed_args_mask) != 0 {
                 self.stats.traces_rejected += 1;
-                return None;
+                return CompileMissOutcome::PermanentReject;
             }
             // Compute ONLY the actually live heap constants remaining AFTER DCE (ignoring dead
             // compile-time `Object.entries` key strings that vanished during specialization!).
@@ -208,11 +252,13 @@ impl ApexEngine {
                 let mut resolve_table = |target_chunk: u32| -> *mut ShapeDispatchTable {
                     let entry = tables.entry(target_chunk).or_insert_with(|| {
                         stats.dispatch_tables += 1;
-                        Box::new(ShapeDispatchTable::new(
+                        let mut tbl = Box::new(ShapeDispatchTable::new(
                             target_chunk,
                             engine_void,
                             Self::compile_miss_trampoline,
-                        ))
+                        ));
+                        tbl.compile_loop_fallback = Some(Self::compile_loop_fallback_trampoline);
+                        tbl
                     });
                     (&mut **entry) as *mut ShapeDispatchTable
                 };
@@ -241,7 +287,9 @@ impl ApexEngine {
                     let (klo, khi) = entry_key_to_pair(key);
                     self.entry_watermarks
                         .insert((chunk_idx, klo, khi), (max_oid, max_sid));
-                    let safe_guards = if prim_mode == PRIM_ID_SAFE_JSON {
+                    let safe_guards = if prim_mode == PRIM_ID_SAFE_JSON
+                        && cached_prim.as_ref().is_none_or(|(m, _)| *m != PRIM_ID_SAFE_JSON)
+                    {
                         Some(specializer::probe_prim_identity_with_guards(vm, chunk_idx).1)
                     } else {
                         None
@@ -249,6 +297,7 @@ impl ApexEngine {
                     if let Some(tbl) = self.tables.get_mut(&chunk_idx) {
                         tbl.observed_args_mask |= obs_mask;
                         tbl.erased_str_args_mask |= erased_mask;
+                        tbl.flags |= TBL_FLAG_PRIM_PROBED;
                         if prim_mode == PRIM_ID_JSON {
                             tbl.is_prim_identity = PRIM_ID_JSON;
                             tbl.prim_guards.clear();
@@ -261,11 +310,11 @@ impl ApexEngine {
                             }
                         }
                     }
-                    Some(func)
+                    CompileMissOutcome::Compiled(func)
                 }
                 Err(_) => {
                     self.stats.traces_rejected += 1;
-                    None
+                    CompileMissOutcome::PermanentReject
                 }
             }
         }
@@ -278,14 +327,46 @@ impl ApexEngine {
         key: EntryKey,
         this_bits: u64,
         args: &[u64],
-    ) -> Option<ApexTraceFn> {
+    ) -> CompileMissOutcome {
         let engine = unsafe { &mut *(engine_ptr as *mut ApexEngine) };
-        engine.compile_for_key(vm, chunk_idx, key, this_bits, args)
+        engine.compile_for_key_detailed(vm, chunk_idx, key, this_bits, args)
+    }
+
+    fn compile_loop_fallback_trampoline(
+        engine_ptr: *mut std::ffi::c_void,
+        vm: &Vm,
+        chunk_idx: u32,
+    ) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
+        let engine = unsafe { &mut *(engine_ptr as *mut ApexEngine) };
+        match engine.compile_loop_chunk(vm, chunk_idx as usize) {
+            JitCompileOutcome::Compiled { func, .. } => {
+                let (f1, c2) = engine.take_last_loop_fast_entries();
+                Some((func, f1, c2))
+            }
+            _ => {
+                let _ = engine.take_last_loop_fast_entries();
+                None
+            }
+        }
     }
 
     /// Build (or fetch) the native `JitFn` + `JitFn1` entry trampoline for `chunk_idx`,
     /// backed by `fallback_jit` (Tier-1 Baseline) on any cold side-exit.
     pub fn build_chunk_trampoline(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: u32,
+        fallback_jit: Option<JitFn>,
+    ) -> Option<(JitFn, Option<JitFn1>)> {
+        if !self.trampolines.contains_key(&chunk_idx)
+            && !specializer::is_chunk_apex_candidate(vm, chunk_idx)
+        {
+            return None;
+        }
+        self.build_chunk_trampoline_unchecked(vm, chunk_idx, fallback_jit)
+    }
+
+    fn build_chunk_trampoline_unchecked(
         &mut self,
         vm: &Vm,
         chunk_idx: u32,
@@ -306,9 +387,6 @@ impl ApexEngine {
                 }
                 return Some(cached);
             }
-            if !specializer::is_chunk_apex_candidate(vm, chunk_idx) {
-                return None;
-            }
             let uses_this = specializer::chunk_uses_this(vm, chunk_idx);
             let (prim_mode, prim_guards) = if uses_this {
                 (PRIM_ID_NONE, Vec::new())
@@ -321,6 +399,7 @@ impl ApexEngine {
                 (*tbl_ptr).uses_this = uses_this as u8;
                 (*tbl_ptr).is_prim_identity = prim_mode;
                 (*tbl_ptr).prim_guards = prim_guards.clone();
+                (*tbl_ptr).flags |= TBL_FLAG_PRIM_PROBED;
             }
             let param_count = vm
                 .program
@@ -373,8 +452,24 @@ impl ApexEngine {
     pub fn table_entry_count(&self, chunk_idx: u32) -> usize {
         self.tables
             .get(&chunk_idx)
-            .map(|t| (t.len as usize).min(DISPATCH_SLOTS))
+            .map(|t| {
+                let n = (t.len as usize).min(DISPATCH_SLOTS);
+                t.entries[..n].iter().filter(|e| e.func.is_some()).count()
+            })
             .unwrap_or(0)
+    }
+
+    pub fn table_spec_attempts(&self, chunk_idx: u32) -> u32 {
+        self.tables
+            .get(&chunk_idx)
+            .map(|t| t.spec_attempts)
+            .unwrap_or(0)
+    }
+
+    pub fn table_is_blacklisted(&self, chunk_idx: u32) -> bool {
+        self.tables
+            .get(&chunk_idx)
+            .is_some_and(|t| t.blacklisted != 0)
     }
 
     /// Evict ONLY compiled dispatch entries that embed heap object IDs `>= obj_wm` or string IDs
@@ -475,6 +570,7 @@ fn collect_live_const_bounds(trace: &ApexTrace) -> (Option<u32>, Option<u32>, Ve
     for op in &trace.ops {
         match *op {
             IrOp::Const(bits) | IrOp::GuardEqBits { expected_bits: bits, .. } => record(bits),
+            IrOp::GuardRegExpTest { re_oid, .. } => record(Value::from_obj_id(re_oid).bits()),
             _ => {}
         }
     }
@@ -534,18 +630,13 @@ impl JitBackend for ApexBackend {
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
         if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
-            // Pre-compile Tier-2 `loop_compiler` as the trampoline's fallback so any chunk whose
-            // shape specialization misses or blacklists STILL runs at full Tier-2 speed (and
-            // self-heals `vm.jit_entries[chunk_idx]` to bypass the trampoline permanently!).
-            let loop_fallback = match self.apex.compile_loop_chunk(vm, chunk_idx) {
-                JitCompileOutcome::Compiled { func, .. } => Some(func),
-                _ => None,
-            };
-            let _ = self.apex.take_last_loop_fast_entries();
-            if let Some((func, fn1)) = self.apex.build_chunk_trampoline(
+            // Single static scan & zero double-compilation: install the lightweight Apex
+            // trampoline backed by Tier-1 Baseline on rare cold exits, and compile Tier-2
+            // `loop_compiler` LAZILY only if the chunk ever blacklists at runtime!
+            if let Some((func, fn1)) = self.apex.build_chunk_trampoline_unchecked(
                 vm,
                 chunk_idx as u32,
-                loop_fallback.or(baseline_fallback),
+                baseline_fallback,
             ) {
                 self.last_fn1 = fn1;
                 self.last_cmp2 = None;
@@ -678,6 +769,13 @@ pub unsafe extern "C" fn apex_trampoline_slow(
     } else if (1..=4).contains(&argc) && !args_ptr.is_null() {
         unsafe { apex_dispatch_n(vm, table_ptr, this_bits, args_ptr, argc) }
     } else {
+        let table = unsafe { &mut *table_ptr };
+        if table.len == 0 && table.blacklisted == 0 {
+            table.non_key_misses = table.non_key_misses.saturating_add(1);
+            if table.non_key_misses >= 4 {
+                table.blacklisted = 1;
+            }
+        }
         APEX_DEOPT_BITS
     };
     if res != APEX_DEOPT_BITS {
@@ -691,20 +789,49 @@ pub unsafe extern "C" fn apex_trampoline_slow(
             eprintln!("[APEX] trampoline_slow DEOPT #{c} chunk={} argc={argc} len={} blacklisted={}", table.chunk_idx, table.len, table.blacklisted);
         }
     }
-    let table = unsafe { &*table_ptr };
-    if let Some(fb) = table.fallback_jit {
-        // Self-heal permanently blacklisted tables with 0 specialized traces so all subsequent
-        // calls bypass the trampoline and dispatch directly to Tier-2 `loop_compiler`!
-        if table.blacklisted != 0 && table.len == 0 {
-            let vm_mut = unsafe { &mut *vm };
-            let cidx = table.chunk_idx as usize;
-            if cidx < vm_mut.jit_entries.len() {
-                vm_mut.jit_entries[cidx] = Some(fb);
-            }
-            if cidx < vm_mut.jit_fn1_entries.len() {
-                vm_mut.jit_fn1_entries[cidx] = None;
+    let table = unsafe { &mut *table_ptr };
+    // Lazily promote fallback to Tier-2 `loop_compiler` once on blacklist OR when a mixed chunk
+    // inserts its first negative-cached shape entry (so cold shapes tail-call Tier-2 directly!),
+    // and self-heal `vm.jit_entries[chunk_idx]` when `blacklisted != 0 && len == 0`.
+    let has_neg_entry = table.len > 0
+        && table.entries[..(table.len as usize).min(DISPATCH_SLOTS)]
+            .iter()
+            .any(|e| e.func.is_none());
+    if table.blacklisted != 0 || has_neg_entry {
+        let vm_mut = unsafe { &mut *vm };
+        let cidx = table.chunk_idx as usize;
+        let mut loop_fast: Option<(Option<JitFn1>, Option<JitCmp2Fn>)> = None;
+        if (table.flags & TBL_FLAG_LOOP_FALLBACK_TRIED) == 0 {
+            table.flags |= TBL_FLAG_LOOP_FALLBACK_TRIED;
+            if let Some(loop_cb) = table.compile_loop_fallback {
+                if !table.engine_ptr.is_null() {
+                    if let Some((loop_fn, f1, c2)) = loop_cb(table.engine_ptr, vm_mut, table.chunk_idx) {
+                        table.fallback_jit = Some(loop_fn);
+                        loop_fast = Some((f1, c2));
+                    }
+                }
             }
         }
+        if table.blacklisted != 0 && table.len == 0 {
+            if let Some(fb) = table.fallback_jit {
+                if cidx < vm_mut.jit_entries.len() {
+                    vm_mut.jit_entries[cidx] = Some(fb);
+                }
+                if let Some((f1, c2)) = loop_fast {
+                    if cidx < vm_mut.jit_fn1_entries.len() {
+                        vm_mut.jit_fn1_entries[cidx] = f1;
+                    }
+                    if cidx < vm_mut.jit_cmp2_entries.len() {
+                        vm_mut.jit_cmp2_entries[cidx] = c2;
+                    }
+                } else if cidx < vm_mut.jit_fn1_entries.len() {
+                    vm_mut.jit_fn1_entries[cidx] = None;
+                }
+                return fb(vm, this_bits, args_ptr, argc);
+            }
+        }
+    }
+    if let Some(fb) = table.fallback_jit {
         return fb(vm, this_bits, args_ptr, argc);
     }
     APEX_DEOPT_BITS

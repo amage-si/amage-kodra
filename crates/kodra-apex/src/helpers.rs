@@ -52,6 +52,20 @@ pub const KEY_ARGC_N_BASE: u32 = u32::MAX - 10;
 /// Exclusive upper bound on `this_oid` for bit-packed pinned-`this` keys (`this_oid | (argc << 28)`).
 pub const PINNED_THIS_OID_LIMIT: u32 = 1 << 28;
 
+/// Result of an on-the-fly Apex specialization attempt.
+#[derive(Clone, Copy)]
+pub enum CompileMissOutcome {
+    /// Specialization succeeded and produced native trace `func`.
+    Compiled(ApexTraceFn),
+    /// Input-specific or transient rejection (e.g. `unclean_shape_for_enum`, `dyn_plain_prop_miss`,
+    /// `throw_on_hot_path`, `heap_pressure`). May succeed on another shape/input.
+    TransientReject,
+    /// Permanent chunk-wide rejection (e.g. `unsupported_opcode`, `external_mutation`,
+    /// `chunk_ineligible`, `max_specializer_steps`). When `table.len == 0`, blacklists the chunk
+    /// immediately on the very first miss so `specialize_chunk` never wastes 16 retries!
+    PermanentReject,
+}
+
 /// Callback type invoked by [`apex_dispatch_1`] / [`apex_dispatch_2`] / [`apex_dispatch_n`] when
 /// an unseen shape arrives at runtime, compiling a fresh specialized trace on the fly in ~40–80 µs.
 pub type CompileMissFn = fn(
@@ -61,7 +75,19 @@ pub type CompileMissFn = fn(
     key: EntryKey,
     this_bits: u64,
     args: &[u64],
-) -> Option<ApexTraceFn>;
+) -> CompileMissOutcome;
+
+/// Lazy Tier-2 `loop_compiler` compilation callback triggered once when a chunk blacklists,
+/// avoiding double compilation (loop_compiler + Apex trampoline) upfront on every Apex candidate.
+pub type CompileLoopFallbackFn = fn(
+    engine_ptr: *mut std::ffi::c_void,
+    vm: &Vm,
+    chunk_idx: u32,
+) -> Option<(
+    kodra_vm::JitFn,
+    Option<kodra_vm::JitFn1>,
+    Option<kodra_vm::JitCmp2Fn>,
+)>;
 
 /// Pinned, `#[repr(C)]` polymorphic dispatch table owned per Apex-active JS chunk.
 ///
@@ -81,17 +107,33 @@ pub struct ShapeDispatchTable {
     pub observed_args_mask: u8,
     /// Bitmask of formal args `1..4` erased to `""` on recursive self-calls (dead error context).
     pub erased_str_args_mask: u8,
-    pub _pad: u8,
+    /// Bit 0 (`0x1`): `prim_identity` already probed & cached; Bit 1 (`0x2`): lazy `loop_compiler`
+    /// fallback already attempted.
+    pub flags: u8,
     pub miss_failures: u16,
+    /// Consecutive non-keyable slow-path calls while `len == 0` (prevents eternal trampoline
+    /// ping-pong on chunks always called with primitive/non-plain `arg0`).
+    pub non_key_misses: u16,
+    pub _pad2: u16,
+    /// Total number of `specialize_chunk` attempts executed for this chunk (telemetry / testing).
+    pub spec_attempts: u32,
+    /// Last rejected `(key_lo, key_hi)` while `len == 0` so identical failing shapes never trigger
+    /// repeated `specialize_chunk` calls.
+    pub last_rej_key_lo: u32,
+    pub last_rej_key_hi: u32,
     /// Opaque pointer back to the owning `ApexEngine` for on-the-fly shape compilation.
     pub engine_ptr: *mut std::ffi::c_void,
     pub compile_miss: Option<CompileMissFn>,
+    pub compile_loop_fallback: Option<CompileLoopFallbackFn>,
     /// Fallback Baseline/Tier-2 `JitFn` pointer (if installed) for seamless zero-cost deopt.
     pub fallback_jit: Option<kodra_vm::JitFn>,
     pub entries: [DispatchEntry; DISPATCH_SLOTS],
     /// Preconditions required for `PRIM_ID_SAFE_JSON` top-level primitive bypass soundness.
     pub prim_guards: Vec<PrologueGuard>,
 }
+
+pub const TBL_FLAG_PRIM_PROBED: u8 = 1 << 0;
+pub const TBL_FLAG_LOOP_FALLBACK_TRIED: u8 = 1 << 1;
 
 impl ShapeDispatchTable {
     pub fn new(
@@ -107,10 +149,16 @@ impl ShapeDispatchTable {
             uses_this: 0,
             observed_args_mask: 0,
             erased_str_args_mask: 0,
-            _pad: 0,
+            flags: 0,
             miss_failures: 0,
+            non_key_misses: 0,
+            _pad2: 0,
+            spec_attempts: 0,
+            last_rej_key_lo: u32::MAX,
+            last_rej_key_hi: u32::MAX,
             engine_ptr,
             compile_miss: Some(compile_miss),
+            compile_loop_fallback: None,
             fallback_jit: None,
             entries: [DispatchEntry::EMPTY; DISPATCH_SLOTS],
             prim_guards: Vec::new(),
@@ -179,14 +227,47 @@ impl ShapeDispatchTable {
 
     #[inline(always)]
     pub fn lookup(&self, key_lo: u32, key_hi: u32) -> Option<ApexTraceFn> {
+        self.lookup_entry(key_lo, key_hi).flatten()
+    }
+
+    /// Returns `None` if `(key_lo, key_hi)` is absent, `Some(Some(f))` for a compiled trace,
+    /// or `Some(None)` for a negatively cached cold/unspecializable shape.
+    #[inline(always)]
+    pub fn lookup_entry(&self, key_lo: u32, key_hi: u32) -> Option<Option<ApexTraceFn>> {
         let n = (self.len as usize).min(DISPATCH_SLOTS);
         for i in 0..n {
             let e = unsafe { *self.entries.get_unchecked(i) };
             if e.key_lo == key_lo && e.key_hi == key_hi {
-                return e.func;
+                return Some(e.func);
             }
         }
         None
+    }
+
+    #[inline(always)]
+    pub fn has_compiled_entries(&self) -> bool {
+        let n = (self.len as usize).min(DISPATCH_SLOTS);
+        self.entries[..n].iter().any(|e| e.func.is_some())
+    }
+
+    /// Record a negative entry (`func: None`) for a shape that failed specialization on a table
+    /// that already has live compiled traces, so future calls tail-call `fallback_jit` directly
+    /// without re-invoking `specialize_chunk` or blacklisting other shapes.
+    pub fn insert_negative(&mut self, key_lo: u32, key_hi: u32) {
+        let n = (self.len as usize).min(DISPATCH_SLOTS);
+        for i in 0..n {
+            if self.entries[i].key_lo == key_lo && self.entries[i].key_hi == key_hi {
+                return;
+            }
+        }
+        if n < DISPATCH_SLOTS {
+            self.entries[n] = DispatchEntry {
+                key_lo,
+                key_hi,
+                func: None,
+            };
+            self.len = (n + 1) as u32;
+        }
     }
 
     pub fn insert(&mut self, key_lo: u32, key_hi: u32, func: ApexTraceFn) {
@@ -329,8 +410,19 @@ pub unsafe extern "C" fn apex_dispatch_n(
         return APEX_DEOPT_BITS;
     }
 
+    #[inline(always)]
+    fn note_non_key_miss(table: &mut ShapeDispatchTable) -> u64 {
+        if table.len == 0 && table.blacklisted == 0 {
+            table.non_key_misses = table.non_key_misses.saturating_add(1);
+            if table.non_key_misses >= 4 {
+                table.blacklisted = 1;
+            }
+        }
+        APEX_DEOPT_BITS
+    }
+
     let Some(oid0) = Value::from_bits(arg0_bits).as_obj_id() else {
-        return APEX_DEOPT_BITS;
+        return note_non_key_miss(table);
     };
     let obj0 = unsafe { *vm_ref.heap.objects.get_unchecked(oid0 as usize) };
     let obj0_clean_plain =
@@ -341,10 +433,10 @@ pub unsafe extern "C" fn apex_dispatch_n(
 
     let (key_lo, key_hi, entry_key) = if table.uses_this != 0 {
         let Some(this_oid) = Value::from_bits(this_bits).as_obj_id() else {
-            return APEX_DEOPT_BITS;
+            return note_non_key_miss(table);
         };
         if this_oid >= PINNED_THIS_OID_LIMIT || !obj0_clean_plain {
-            return APEX_DEOPT_BITS;
+            return note_non_key_miss(table);
         }
         (
             obj0.shape,
@@ -361,7 +453,7 @@ pub unsafe extern "C" fn apex_dispatch_n(
         } else if obj0_clean_arr {
             (KEY_ARRAY_SENTINEL, u32::MAX, EntryKey::Arg0Array)
         } else {
-            return APEX_DEOPT_BITS;
+            return note_non_key_miss(table);
         }
     } else if argc == 2 {
         let arg1_bits = unsafe { *args_ptr.add(1) };
@@ -401,7 +493,7 @@ pub unsafe extern "C" fn apex_dispatch_n(
                 EntryKey::Arg0ArrayN { argc: 2 },
             )
         } else {
-            return APEX_DEOPT_BITS;
+            return note_non_key_miss(table);
         }
     } else {
         // argc == 3 || argc == 4
@@ -421,40 +513,75 @@ pub unsafe extern "C" fn apex_dispatch_n(
                 EntryKey::Arg0ArrayN { argc: argc as u8 },
             )
         } else {
-            return APEX_DEOPT_BITS;
+            return note_non_key_miss(table);
         }
     };
 
-    let func = if let Some(f) = table.lookup(key_lo, key_hi) {
-        f
-    } else if table.blacklisted == 0 {
-        let Some(compile_fn) = table.compile_miss else {
-            return APEX_DEOPT_BITS;
-        };
-        let args_slice = unsafe { std::slice::from_raw_parts(args_ptr, argc as usize) };
-        match compile_fn(
-            table.engine_ptr,
-            vm_ref,
-            table.chunk_idx,
-            entry_key,
-            this_bits,
-            args_slice,
-        ) {
-            Some(f) => {
-                table.miss_failures = 0;
-                table.insert(key_lo, key_hi, f);
-                f
-            }
-            None => {
-                table.miss_failures = table.miss_failures.saturating_add(1);
-                if table.miss_failures >= 16 {
-                    table.blacklisted = 1;
-                }
+    let func = match table.lookup_entry(key_lo, key_hi) {
+        Some(Some(f)) => f,
+        Some(None) => return APEX_DEOPT_BITS, // Negatively cached rejected shape -> fast fallback
+        None if table.blacklisted == 0 => {
+            // Avoid retrying the exact same failing key when the table still has 0 compiled traces!
+            if table.len == 0
+                && table.miss_failures > 0
+                && table.last_rej_key_lo == key_lo
+                && table.last_rej_key_hi == key_hi
+            {
+                table.blacklisted = 1;
                 return APEX_DEOPT_BITS;
             }
+            let Some(compile_fn) = table.compile_miss else {
+                return APEX_DEOPT_BITS;
+            };
+            table.spec_attempts = table.spec_attempts.saturating_add(1);
+            let args_slice = unsafe { std::slice::from_raw_parts(args_ptr, argc as usize) };
+            match compile_fn(
+                table.engine_ptr,
+                vm_ref,
+                table.chunk_idx,
+                entry_key,
+                this_bits,
+                args_slice,
+            ) {
+                CompileMissOutcome::Compiled(f) => {
+                    table.miss_failures = 0;
+                    table.non_key_misses = 0;
+                    table.last_rej_key_lo = u32::MAX;
+                    table.last_rej_key_hi = u32::MAX;
+                    table.insert(key_lo, key_hi, f);
+                    f
+                }
+                CompileMissOutcome::PermanentReject => {
+                    table.miss_failures = table.miss_failures.saturating_add(1);
+                    if table.len == 0 {
+                        table.blacklisted = 1;
+                    } else {
+                        table.insert_negative(key_lo, key_hi);
+                        if table.miss_failures >= 16 {
+                            table.blacklisted = 1;
+                        }
+                    }
+                    return APEX_DEOPT_BITS;
+                }
+                CompileMissOutcome::TransientReject => {
+                    table.miss_failures = table.miss_failures.saturating_add(1);
+                    if table.len == 0 {
+                        table.last_rej_key_lo = key_lo;
+                        table.last_rej_key_hi = key_hi;
+                        if table.miss_failures >= 3 {
+                            table.blacklisted = 1;
+                        }
+                    } else {
+                        table.insert_negative(key_lo, key_hi);
+                        if table.miss_failures >= 16 {
+                            table.blacklisted = 1;
+                        }
+                    }
+                    return APEX_DEOPT_BITS;
+                }
+            }
         }
-    } else {
-        return APEX_DEOPT_BITS;
+        None => return APEX_DEOPT_BITS,
     };
 
     vm_ref.jit_depth += 1;
