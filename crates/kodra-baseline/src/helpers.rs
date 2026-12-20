@@ -15,15 +15,18 @@ use kodra_vm::heap::{
 };
 use kodra_vm::jit_fastpaths::{
     jit_arr_join_fast, jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast,
-    jit_map_get_fast, jit_map_has_fast, jit_map_set_fast, jit_object_entries_fast,
-    jit_object_keys_fast, jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast,
-    jit_set_add_fast, jit_set_has_fast, jit_str_char_at_fast, jit_str_char_code_at_method_fast,
-    jit_str_ends_with_fast, jit_str_index_of_from_fast, jit_str_slice2_fast,
-    jit_str_starts_with_pos_fast, jit_str_substring_fast, jit_str_to_lower_fast, jit_str_trim_fast,
+    jit_construct_fill_ic, jit_map_get_fast, jit_map_has_fast, jit_map_set_fast,
+    jit_object_entries_fast, jit_object_keys_fast, jit_reflect_own_keys_fast,
+    jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast,
+    jit_str_char_at_fast, jit_str_char_code_at_method_fast, jit_str_code_point_at_fast,
+    jit_str_ends_with_fast, jit_str_index_of_from_fast, jit_str_replace_all_fast,
+    jit_str_slice2_fast, jit_str_starts_with_pos_fast, jit_str_substring_fast,
+    jit_str_to_lower_fast, jit_str_trim_fast,
 };
 use kodra_vm::{
-    jit_helpers, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
-    FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS, PROP_STUB_MISSING,
+    jit_helpers, ConstructIcCell, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META,
+    FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS,
+    MAX_DENSE_ARRAY_LEN, PROP_STUB_MISSING,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -409,6 +412,58 @@ extern "C" fn baseline_object_get_proto_method(vm: *const Vm, _this: u64, arg0: 
     baseline_object_get_proto_fast(vm, arg0)
 }
 
+extern "C" fn baseline_str_code_point_at_method(vm: *const Vm, str_bits: u64, idx_bits: u64) -> u64 {
+    let idx = if idx_bits == Value::EMPTY.bits() {
+        Value::UNDEFINED.bits()
+    } else {
+        idx_bits
+    };
+    jit_str_code_point_at_fast(vm, str_bits, idx)
+}
+
+extern "C" fn baseline_str_includes_method(
+    vm: *const Vm,
+    str_bits: u64,
+    needle_bits: u64,
+    from_bits: u64,
+) -> u64 {
+    let idx_bits = jit_str_index_of_from_fast(vm, str_bits, needle_bits, from_bits);
+    if idx_bits == Value::EMPTY.bits() {
+        return Value::EMPTY.bits();
+    }
+    Value::from_bool(Value::from_bits(idx_bits).as_int_unchecked() != -1).bits()
+}
+
+/// Atomic 2-arg `Array.prototype.push(a, b)` delegating through `jit_array_push1_fast` so
+/// sentinel `extra == 0` / lazy empty arrays remain 100% safe and never half-push.
+extern "C" fn baseline_array_push2_method(
+    vm: *mut Vm,
+    arr_bits: u64,
+    arg0: u64,
+    arg1: u64,
+) -> u64 {
+    let Some(oid) = Value::from_bits(arr_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let vm_ref = unsafe { &*vm };
+    if vm_ref.heap.max_heap_bytes != 0 {
+        return Value::EMPTY.bits();
+    }
+    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    if obj.kind != ObjKind::Array || obj.extra == NO_EXTRA {
+        return Value::EMPTY.bits();
+    }
+    let cur_len = unsafe { vm_ref.heap.arrays.get_unchecked(obj.extra as usize).len() };
+    if cur_len.saturating_add(2) > MAX_DENSE_ARRAY_LEN {
+        return Value::EMPTY.bits();
+    }
+    let r1 = jit_array_push1_fast(vm, arr_bits, arg0);
+    if r1 == Value::EMPTY.bits() {
+        return Value::EMPTY.bits();
+    }
+    jit_array_push1_fast(vm, arr_bits, arg1)
+}
+
 /// Cold-path resolver for direct native built-in calls (`ObjKind::NativeFn`) in `CallIcCell`.
 /// Runs ONCE per monomorphic built-in call site per GC (never allocates, never throws, never moves
 /// `objects_ptr`). JS closures NEVER call this helper — they resolve & fill `CallIcCell` 100% inline!
@@ -486,6 +541,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_to_lower_fast as *const () as usize)
                 } else if is_str_proto_fn("charAt") {
                     Some(baseline_str_char_at_method as *const () as usize)
+                } else if is_str_proto_fn("codePointAt") {
+                    Some(baseline_str_code_point_at_method as *const () as usize)
                 } else if is_arr_join() {
                     Some(baseline_arr_join_method as *const () as usize)
                 } else {
@@ -529,6 +586,10 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_str_substr_method as *const () as usize)
                 } else if is_str_proto_fn("charAt") {
                     Some(baseline_str_char_at_method as *const () as usize)
+                } else if is_str_proto_fn("codePointAt") {
+                    Some(baseline_str_code_point_at_method as *const () as usize)
+                } else if is_str_proto_fn("includes") {
+                    Some(baseline_str_includes_method as *const () as usize)
                 } else if is_str_proto_fn("endsWith") {
                     Some(jit_str_ends_with_fast as *const () as usize)
                 } else if is_wm_proto_fn(atoms::GET) {
@@ -546,6 +607,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
             2 => {
                 if oid == vm_ref.orig_map_set_oid {
                     Some(jit_map_set_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_push_oid {
+                    Some(baseline_array_push2_method as *const () as usize)
                 } else if oid == vm_ref.orig_str_slice_oid {
                     Some(jit_str_slice2_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_index_of_oid {
@@ -556,6 +619,10 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_str_substring_method as *const () as usize)
                 } else if is_str_proto_fn("substr") {
                     Some(baseline_str_substr_method as *const () as usize)
+                } else if is_str_proto_fn("includes") {
+                    Some(baseline_str_includes_method as *const () as usize)
+                } else if is_str_proto_fn("replaceAll") {
+                    Some(jit_str_replace_all_fast as *const () as usize)
                 } else if is_wm_proto_fn(atoms::SET_FN) {
                     Some(baseline_weak_map_set_method as *const () as usize)
                 } else {
@@ -3836,6 +3903,590 @@ pub extern "C" fn baseline_throw_tdz(vm: *mut Vm) -> u64 {
     let err = vm.throw_reference_error("Cannot access variable before initialization");
     vm.sync_jit_ptrs();
     fail(vm, err)
+}
+
+/// Throw `ReferenceError` when accessing `this` or returning `undefined` before `super()` in a derived ctor.
+#[cold]
+pub extern "C" fn baseline_throw_this_uninit(vm: *mut Vm) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let err = vm.throw_reference_error(
+        "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+    );
+    vm.sync_jit_ptrs();
+    fail(vm, err)
+}
+
+/// Throw `ReferenceError` when `super()` is called a second time in a derived ctor.
+#[cold]
+pub extern "C" fn baseline_throw_super_twice(vm: *mut Vm) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let err = vm.throw_reference_error("Super constructor may only be called once");
+    vm.sync_jit_ptrs();
+    fail(vm, err)
+}
+
+/// Throw `TypeError` when a derived constructor returns a non-object, non-undefined primitive.
+#[cold]
+pub extern "C" fn baseline_throw_derived_return_type(vm: *mut Vm) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let err = vm.throw_type_error("Derived constructors may only return object or undefined");
+    vm.sync_jit_ptrs();
+    fail(vm, err)
+}
+
+/// `Op::LoadSuperCtor` (`flags == 0`): ECMA-262 §13.3.7.2 `GetSuperConstructor()`.
+/// Reads the live `[[Prototype]]` of the active constructor (`vm.jit_closure_obj`).
+pub extern "C" fn baseline_load_super_ctor(vm: *mut Vm) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let coid = vm_ref.jit_closure_obj;
+    if coid == INVALID_OBJ {
+        return Value::UNDEFINED.bits();
+    }
+    let proto = vm_ref.heap.get_proto(coid);
+    if proto != INVALID_OBJ {
+        Value::from_obj_id(proto).bits()
+    } else {
+        Value::NULL.bits()
+    }
+}
+
+/// `Op::LoadSuperProto`: resolves `[[GetPrototypeOf]]([[HomeObject]])` for `super.prop` accesses.
+pub extern "C" fn baseline_load_super_proto(vm: *const Vm, this_bits: u64) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let coid = vm_ref.jit_closure_obj;
+    let home = if coid != INVALID_OBJ {
+        let obj = vm_ref.heap.objects[coid as usize];
+        if obj.kind == ObjKind::Closure && obj.extra != NO_EXTRA {
+            vm_ref.heap.closures[obj.extra as usize].home_proto
+        } else {
+            INVALID_OBJ
+        }
+    } else {
+        INVALID_OBJ
+    };
+    let super_proto = if home != INVALID_OBJ {
+        let p = vm_ref.heap.get_proto(home);
+        if p != INVALID_OBJ {
+            Value::from_obj_id(p)
+        } else {
+            Value::NULL
+        }
+    } else if let Some(oid) = Value::from_bits(this_bits).as_obj_id() {
+        let p1 = vm_ref.heap.get_proto(oid);
+        let p2 = if p1 != INVALID_OBJ {
+            vm_ref.heap.get_proto(p1)
+        } else {
+            INVALID_OBJ
+        };
+        if p2 != INVALID_OBJ {
+            Value::from_obj_id(p2)
+        } else {
+            Value::NULL
+        }
+    } else {
+        Value::NULL
+    };
+    super_proto.bits()
+}
+
+/// `Op::LoadSuperCtor` (`flags == 22`, `GetSuperProp`): reads `atom` starting from `super_proto`
+/// with `receiver` as `this` for any inherited getters (`super.prop` / `super.method()`).
+pub extern "C" fn baseline_get_super_prop(
+    vm: *mut Vm,
+    lookup_bits: u64,
+    recv_bits: u64,
+    chunk_idx: u32,
+    ic_idx: u32,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let lookup_val = Value::from_bits(lookup_bits);
+    let receiver = Value::from_bits(recv_bits);
+    let atom = vm_ref.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+    if lookup_val.is_nullish() {
+        let prop_name = vm_ref.interner.resolve(atom).to_owned();
+        let err = vm_ref.throw_type_error(format!(
+            "Cannot read properties of {} (reading '{prop_name}')",
+            if lookup_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
+        ));
+        vm_ref.sync_jit_ptrs();
+        return fail(vm_ref, err);
+    }
+    let Some(start_oid) = lookup_val.as_obj_id() else {
+        let res = vm_ref.get_prop_ic(lookup_val, chunk_idx as usize, ic_idx as usize);
+        vm_ref.sync_jit_ptrs();
+        return match res {
+            Ok(v) => v.bits(),
+            Err(e) => fail(vm_ref, e),
+        };
+    };
+    let mut cur = start_oid;
+    let mut depth = 0usize;
+    while cur != INVALID_OBJ && depth < 64 {
+        let obj = vm_ref.heap.objects[cur as usize];
+        if obj.kind == ObjKind::Proxy {
+            let prop_name = vm_ref.interner.resolve(atom).to_owned();
+            let key_val = Value::from_str_id(vm_ref.heap.alloc_str(&prop_name));
+            let res = if let Some(refl_get) = vm_ref
+                .get_global(atoms::REFLECT)
+                .and_then(Value::as_obj_id)
+                .and_then(|r| vm_ref.heap.get_own_prop(r, atoms::GET))
+            {
+                vm_ref.call_value(
+                    refl_get,
+                    Value::UNDEFINED,
+                    &[Value::from_obj_id(cur), key_val, receiver],
+                )
+            } else {
+                vm_ref.get_elem(Value::from_obj_id(cur), key_val)
+            };
+            vm_ref.sync_jit_ptrs();
+            return match res {
+                Ok(v) => v.bits(),
+                Err(e) => fail(vm_ref, e),
+            };
+        }
+        if !vm_ref.heap.accessors.is_empty() {
+            if let Some(acc) = vm_ref.heap.accessors.get(&(cur, atom)).cloned() {
+                if let Some(getter) = acc.getter {
+                    let res = vm_ref.call_value(getter, receiver, &[]);
+                    vm_ref.sync_jit_ptrs();
+                    return match res {
+                        Ok(v) => v.bits(),
+                        Err(e) => fail(vm_ref, e),
+                    };
+                }
+                return Value::UNDEFINED.bits();
+            }
+        }
+        if let Some(v) = vm_ref.heap.get_own_prop(cur, atom) {
+            return v.bits();
+        }
+        if obj.kind == ObjKind::Array && obj.extra != NO_EXTRA {
+            let s = vm_ref.interner.resolve(atom);
+            if let Ok(idx) = s.parse::<usize>() {
+                let arr = &vm_ref.heap.arrays[obj.extra as usize];
+                if idx < arr.len() && arr[idx] != Value::EMPTY {
+                    return arr[idx].bits();
+                }
+            }
+        }
+        cur = vm_ref.heap.get_proto(cur);
+        depth += 1;
+    }
+    Value::UNDEFINED.bits()
+}
+
+/// Resolves a clean static `.prototype` object on `nt_oid` (no `Proxy`, no accessors along chain)
+/// for caching in the 2-way `SuperConstruct` IC. Returns `Some(proto_oid)` if safe to cache.
+fn resolve_clean_new_target_proto(vm_ref: &Vm, nt_oid: u32) -> Option<u32> {
+    let nt_obj = *vm_ref.heap.objects.get(nt_oid as usize)?;
+    if nt_obj.kind == ObjKind::Proxy {
+        return None;
+    }
+    let check_accessors = !vm_ref.heap.accessors.is_empty();
+    let mut cur = nt_oid;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let co = *vm_ref.heap.objects.get(cur as usize)?;
+        if co.kind == ObjKind::Proxy {
+            return None;
+        }
+        if check_accessors && vm_ref.heap.accessors.contains_key(&(cur, atoms::PROTOTYPE)) {
+            return None;
+        }
+        if let Some(val) = vm_ref.heap.get_own_prop(cur, atoms::PROTOTYPE) {
+            return val.as_obj_id();
+        }
+        cur = vm_ref.heap.shapes.get(co.shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+/// Shared 2-way `CallIcCell`-backed fast path + 100% ECMA-262-exact fallback for `super(...)`.
+///
+/// Cell layout (guarded by `cell.gc_gen == vm.ic_valid_epoch`):
+/// - `callee0` / `callee1`: `((nt_oid as u64) << 32) | (key_lo as u64)` where `key_lo` is
+///   `ctor_oid` when `super_ctor_bits == Value::EMPTY.bits()` (fused `LoadSuperCtor(0)` +
+///   `super(...)`), or `super_oid` when `super_ctor_bits` was explicitly evaluated.
+/// - `target0` / `target1`: `((instance_shape as u64) << 32) | (super_oid as u64)`
+/// - `chunk0` / `chunk1`: `super_chunk_idx`
+/// - `flags0` / `flags1`: `1` = base JS closure (alloc `instance_shape`), `2` = derived JS closure.
+fn super_construct_with_ic(
+    vm: *mut Vm,
+    cell_ptr: *mut CallIcCell,
+    super_ctor_bits: u64,
+    new_target_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let cell = unsafe { &mut *cell_ptr };
+    let is_fused = super_ctor_bits == Value::EMPTY.bits();
+
+    // Fast 2-way IC hit path (supports polymorphic `new.target` across inheritance hierarchies!).
+    if vm_ref.jit_enabled
+        && vm_ref.heap.max_heap_bytes == 0
+        && vm_ref.jit_depth > 0
+        && vm_ref.jit_depth < 1024
+        && vm_ref.jit_depth < vm_ref.effective_max_call_depth
+        && unsafe { (*vm_ref.interrupt_word_ptr).load(Ordering::Relaxed) } == 0
+        && cell.gc_gen == vm_ref.ic_valid_epoch
+    {
+        if let Some(nt_oid) = Value::from_bits(new_target_bits).as_obj_id() {
+            let key_lo_opt = if is_fused {
+                let coid = vm_ref.jit_closure_obj;
+                (coid != INVALID_OBJ).then_some(coid)
+            } else {
+                Value::from_bits(super_ctor_bits).as_obj_id()
+            };
+            if let Some(key_lo) = key_lo_opt {
+                let key = ((nt_oid as u64) << 32) | (key_lo as u64);
+                let hit = if cell.callee0 == key {
+                    Some((cell.target0, cell.chunk0, cell.flags0))
+                } else if cell.callee1 == key {
+                    Some((cell.target1, cell.chunk1, cell.flags1))
+                } else {
+                    None
+                };
+                if let Some((target, super_chunk, mode_flags)) = hit {
+                    if let Some(jit_fn) = vm_ref
+                        .jit_entries
+                        .get(super_chunk as usize)
+                        .copied()
+                        .flatten()
+                    {
+                        let super_oid = target as u32;
+                        let cid = unsafe {
+                            vm_ref.heap.objects.get_unchecked(super_oid as usize).extra as usize
+                        };
+                        let prev_cobj = vm_ref.jit_closure_obj;
+                        let prev_uv = vm_ref.jit_closure_uv_ptr;
+                        let prev_nt = vm_ref.current_new_target;
+                        vm_ref.jit_closure_obj = super_oid;
+                        vm_ref.jit_closure_uv_ptr = unsafe {
+                            vm_ref.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+                        };
+                        vm_ref.current_new_target = Value::from_bits(new_target_bits);
+                        vm_ref.pending_exception_bits = 0;
+                        vm_ref.jit_depth += 1;
+                        vm_ref.jit_stats.jit_entry_calls += 1;
+
+                        let ret_bits = if mode_flags == 1 {
+                            let inst_shape = (target >> 32) as u32;
+                            let inst =
+                                vm_ref.heap.alloc_obj(inst_shape, ObjKind::Plain, NO_EXTRA);
+                            let inst_val = Value::from_obj_id(inst);
+                            vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+                            vm_ref.objects_len = vm_ref.heap.objects.len();
+
+                            let r = jit_fn(vm, inst_val.bits(), args_ptr, argc);
+                            vm_ref.jit_depth -= 1;
+                            vm_ref.current_new_target = prev_nt;
+                            vm_ref.jit_closure_obj = prev_cobj;
+                            vm_ref.jit_closure_uv_ptr = prev_uv;
+                            vm_ref.poll_jit_gc_request();
+                            if r == JIT_EXCEPTION_BITS {
+                                return JIT_EXCEPTION_BITS;
+                            }
+                            if Value::from_bits(r).is_obj() {
+                                r
+                            } else {
+                                inst_val.bits()
+                            }
+                        } else {
+                            let r = jit_fn(vm, Value::EMPTY.bits(), args_ptr, argc);
+                            vm_ref.jit_depth -= 1;
+                            vm_ref.current_new_target = prev_nt;
+                            vm_ref.jit_closure_obj = prev_cobj;
+                            vm_ref.jit_closure_uv_ptr = prev_uv;
+                            r
+                        };
+                        return ret_bits;
+                    }
+                }
+            }
+        }
+    }
+
+    // Slow path: full ECMA-262 `GetSuperConstructor()` + `construct_value_with_new_target`
+    // (handles native superclasses like Array/Error/Map/Set/RegExp, Proxy, BoundFn, non-ctors).
+    let ctor_oid = vm_ref.jit_closure_obj;
+    let super_ctor_val = if is_fused {
+        if ctor_oid == INVALID_OBJ {
+            Value::UNDEFINED
+        } else {
+            let p = vm_ref.heap.get_proto(ctor_oid);
+            if p != INVALID_OBJ {
+                Value::from_obj_id(p)
+            } else {
+                Value::NULL
+            }
+        }
+    } else {
+        Value::from_bits(super_ctor_bits)
+    };
+    let args: &[Value] = if argc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+    };
+    let nt_val = Value::from_bits(new_target_bits);
+    let res = vm_ref.construct_value_with_new_target(super_ctor_val, args, nt_val);
+    vm_ref.sync_jit_ptrs();
+    let out_val = match res {
+        Ok(v) => v,
+        Err(e) => return fail(vm_ref, e),
+    };
+
+    // Populate 2-way `SuperConstruct` IC if super constructor is a compiled JS closure.
+    if let (Some(super_oid), Some(nt_oid)) = (super_ctor_val.as_obj_id(), nt_val.as_obj_id()) {
+        let super_obj = vm_ref.heap.objects[super_oid as usize];
+        if super_obj.kind == ObjKind::Closure && super_obj.extra != NO_EXTRA {
+            let cidx = vm_ref.heap.closures[super_obj.extra as usize].chunk_idx as usize;
+            let (elig, is_derived_super) = {
+                let ch = &vm_ref.program.chunks[cidx];
+                (
+                    !ch.is_generator && !ch.is_arrow && !ch.is_async && !ch.is_method,
+                    ch.is_derived_ctor,
+                )
+            };
+            if elig && vm_ref.jit_entries.get(cidx).copied().flatten().is_some() {
+                let key_lo_ok = if is_fused {
+                    ctor_oid != INVALID_OBJ
+                        && vm_ref.heap.objects[ctor_oid as usize].kind == ObjKind::Closure
+                        && vm_ref.heap.get_proto(ctor_oid) == super_oid
+                } else {
+                    true
+                };
+                if key_lo_ok {
+                    let key_lo = if is_fused { ctor_oid } else { super_oid };
+                    let key = ((nt_oid as u64) << 32) | (key_lo as u64);
+                    if is_derived_super {
+                        if is_fused {
+                            vm_ref.heap.mark_as_proto(ctor_oid);
+                        }
+                        let target = ((u32::MAX as u64) << 32) | (super_oid as u64);
+                        cell.insert_mru(vm_ref.ic_valid_epoch, key, target, cidx as u32, 2);
+                    } else if let Some(proto_oid) = resolve_clean_new_target_proto(vm_ref, nt_oid) {
+                        if is_fused {
+                            vm_ref.heap.mark_as_proto(ctor_oid);
+                        }
+                        vm_ref.heap.mark_as_proto(nt_oid);
+                        vm_ref.heap.mark_as_proto(proto_oid);
+                        let inst_shape = vm_ref.heap.shapes.root_for_proto(proto_oid);
+                        let target = ((inst_shape as u64) << 32) | (super_oid as u64);
+                        cell.insert_mru(vm_ref.ic_valid_epoch, key, target, cidx as u32, 1);
+                    }
+                }
+            }
+        }
+    }
+    out_val.bits()
+}
+
+/// Cold fallback for fused `super(...arguments)` (`mode == 1`) or `super(...rest)` (`mode == 2`)
+/// when `Array.prototype[Symbol.iterator]` or `%ArrayIteratorPrototype%.next` was monkey-patched.
+#[cold]
+fn super_call_direct_dirty_iter(
+    vm_ref: &mut Vm,
+    new_target_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    mode: u32,
+) -> u64 {
+    let ctor_oid = vm_ref.jit_closure_obj;
+    let super_ctor_val = if ctor_oid == INVALID_OBJ {
+        Value::UNDEFINED
+    } else {
+        let p = vm_ref.heap.get_proto(ctor_oid);
+        if p != INVALID_OBJ {
+            Value::from_obj_id(p)
+        } else {
+            Value::NULL
+        }
+    };
+    let raw_args: &[Value] = if argc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+    };
+    let collected = if mode == 2 {
+        // `super(...rest)`: spreads a real Array, respecting overridden `Array.prototype[Symbol.iterator]`!
+        let arr_oid = vm_ref.heap.alloc_array_from_slice(raw_args);
+        match vm_ref.collect_strict_iterable(Value::from_obj_id(arr_oid)) {
+            Ok(v) => v,
+            Err(e) => {
+                vm_ref.sync_jit_ptrs();
+                return fail(vm_ref, e);
+            }
+        }
+    } else {
+        // `super(...arguments)`: `arguments[Symbol.iterator]` creates an `IterKind::Array` and steps `.next()`,
+        // respecting overridden `%ArrayIteratorPrototype%.next` without calling `Array.prototype[Symbol.iterator]`.
+        let tmp_arr = vm_ref.heap.alloc_array_from_slice(raw_args);
+        let aid = vm_ref.heap.objects[tmp_arr as usize].extra;
+        let iter_oid = vm_ref
+            .heap
+            .alloc_iter(IterKind::Array { aid, oid: tmp_arr });
+        let iter_val = Value::from_obj_id(iter_oid);
+        let mut out = Vec::with_capacity(raw_args.len());
+        loop {
+            match vm_ref.iter_next(iter_val) {
+                Ok((val, done)) => {
+                    if done {
+                        break;
+                    }
+                    out.push(val);
+                }
+                Err(e) => {
+                    vm_ref.sync_jit_ptrs();
+                    return fail(vm_ref, e);
+                }
+            }
+        }
+        out
+    };
+    let res = vm_ref.construct_value_with_new_target(
+        super_ctor_val,
+        &collected,
+        Value::from_bits(new_target_bits),
+    );
+    vm_ref.sync_jit_ptrs();
+    match res {
+        Ok(v) => v.bits(),
+        Err(e) => fail(vm_ref, e),
+    }
+}
+
+/// Zero-alloc fused `super(...)` helper for:
+/// - `mode == 0`: zero-arg `super()` (skips `NewArray(0)`!)
+/// - `mode == 1`: `super(...arguments)` (skips `Arguments` + `NewArray` + `ArraySpread`!)
+/// - `mode == 2`: `super(...rest)` / default derived ctor (skips `jit_pack_rest_args` + `NewArray` + `ArraySpread`!)
+pub extern "C" fn baseline_super_call_direct(
+    vm: *mut Vm,
+    cell_ptr: *mut CallIcCell,
+    new_target_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    mode: u32,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    if mode != 0 && vm_ref.proto_epoch != vm_ref.array_iter_clean_epoch {
+        return super_call_direct_dirty_iter(vm_ref, new_target_bits, args_ptr, argc, mode);
+    }
+    super_construct_with_ic(vm, cell_ptr, Value::EMPTY.bits(), new_target_bits, args_ptr, argc)
+}
+
+/// General `Op::ConstructSpread` (`flags == 1`, i.e. `super(a, b)` / `super(...expr)`):
+/// avoids `Vec<Value>` allocation for clean dense arrays (`<= 8` args) and uses the 2-way `SuperConstruct` IC.
+pub extern "C" fn baseline_super_call_spread(
+    vm: *mut Vm,
+    cell_ptr: *mut CallIcCell,
+    callee_bits: u64,
+    args_arr_bits: u64,
+    new_target_bits: u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.proto_epoch == vm_ref.array_iter_clean_epoch && vm_ref.has_sparse_arrays == 0 {
+        if let Some(arr_oid) = Value::from_bits(args_arr_bits).as_obj_id() {
+            let arr_obj = vm_ref.heap.objects[arr_oid as usize];
+            if arr_obj.kind == ObjKind::Array
+                && arr_obj.extra != NO_EXTRA
+                && (arr_obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META)) == 0
+                && vm_ref.heap.get_proto(arr_oid) == vm_ref.heap.array_proto
+            {
+                let arr = &vm_ref.heap.arrays[arr_obj.extra as usize];
+                let len = arr.len();
+                if len <= 8 && !arr.contains(&Value::EMPTY) {
+                    let mut stack_args = [0u64; 8];
+                    for (dst, &v) in stack_args.iter_mut().zip(arr.iter()) {
+                        *dst = v.bits();
+                    }
+                    return super_construct_with_ic(
+                        vm,
+                        cell_ptr,
+                        callee_bits,
+                        new_target_bits,
+                        stack_args.as_ptr(),
+                        len as u32,
+                    );
+                }
+            }
+        }
+    }
+    let collected = match vm_ref.collect_strict_iterable(Value::from_bits(args_arr_bits)) {
+        Ok(v) => v,
+        Err(e) => {
+            vm_ref.sync_jit_ptrs();
+            return fail(vm_ref, e);
+        }
+    };
+    super_construct_with_ic(
+        vm,
+        cell_ptr,
+        callee_bits,
+        new_target_bits,
+        collected.as_ptr() as *const u64,
+        collected.len() as u32,
+    )
+}
+
+/// Wrapper over `jit_construct_fill_ic` that also populates `ConstructIcCell` with `direct_ok = 2`
+/// for compiled derived class constructors with zero upvalues (e.g. `superjson`'s `new ze(r, n)`).
+pub extern "C" fn baseline_construct_fill_ic(
+    vm: *mut Vm,
+    cell: *mut ConstructIcCell,
+    callee_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    site: u64,
+) -> u64 {
+    let is_derived_closure = {
+        let vm_ref = unsafe { &*vm };
+        Value::from_bits(callee_bits)
+            .as_obj_id()
+            .and_then(|oid| {
+                let obj = vm_ref.heap.objects.get(oid as usize)?;
+                if obj.kind != ObjKind::Closure || obj.extra == NO_EXTRA {
+                    return None;
+                }
+                let cidx = vm_ref.heap.closures[obj.extra as usize].chunk_idx as usize;
+                let ch = vm_ref.program.chunks.get(cidx)?;
+                ch.is_derived_ctor.then_some((oid, cidx))
+            })
+    };
+    let Some((ctor_oid, cidx)) = is_derived_closure else {
+        return jit_construct_fill_ic(vm, cell, callee_bits, args_ptr, argc, site);
+    };
+    let res = jit_helpers::jit_construct_at(vm, callee_bits, args_ptr, argc, site);
+    if res == JIT_EXCEPTION_BITS {
+        return res;
+    }
+    let vm_ref = unsafe { &mut *vm };
+    let eligible_direct = {
+        let ch = &vm_ref.program.chunks[cidx];
+        ch.is_derived_ctor
+            && !ch.is_generator
+            && !ch.is_arrow
+            && !ch.is_async
+            && !ch.is_method
+            && ch.upvalues.is_empty()
+            && vm_ref.jit_entries.get(cidx).copied().flatten().is_some()
+    };
+    if eligible_direct {
+        let cell_ref = unsafe { &mut *cell };
+        cell_ref.ctor_oid = ctor_oid;
+        cell_ref.instance_shape = u32::MAX;
+        cell_ref.ctor_chunk_idx = cidx as u32;
+        cell_ref.direct_ok = 2;
+        cell_ref.epoch = vm_ref.ic_valid_epoch;
+    }
+    res
 }
 
 /// Slow-path `Op::Add` keeping `vm.strings_ptr` synced after string concatenation allocations.
