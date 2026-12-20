@@ -1728,6 +1728,15 @@ impl Vm {
                 }
             }
         }
+        if under_oom_pressure_phase1 || self.heap.shape_enum_keys_cache.len() > 4096 {
+            self.heap.shape_enum_keys_cache.clear();
+        } else if !self.heap.shape_enum_keys_cache.is_empty() {
+            for entry in self.heap.shape_enum_keys_cache.values() {
+                for &sid in &entry.sids {
+                    ms.marked_strings.set(sid as usize);
+                }
+            }
+        }
 
         // Built-in prototypes & global object
         for proto in [

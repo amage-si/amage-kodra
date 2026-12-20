@@ -1919,13 +1919,26 @@ fn construct_with_new_target_inner(
         ObjKind::Closure => {
             let cid = obj.extra as usize;
             let cidx = vm.heap.closures[cid].chunk_idx as usize;
-            let ch = &vm.program.chunks[cidx];
-            if ch.is_generator || ch.is_arrow || ch.is_async || ch.is_method {
+            let (is_bad, is_derived) = {
+                let ch = &vm.program.chunks[cidx];
+                (
+                    ch.is_generator || ch.is_arrow || ch.is_async || ch.is_method,
+                    ch.is_derived_ctor,
+                )
+            };
+            if is_bad {
                 return Err(throw_error_kind(
                     vm,
                     "TypeError",
                     "Value is not a constructor",
                 ));
+            }
+            if is_derived {
+                let prev_nt = vm.current_new_target;
+                vm.current_new_target = new_target;
+                let res = vm.call_closure_with_flags(toid, Value::EMPTY, args, FRAME_CONSTRUCT);
+                vm.current_new_target = prev_nt;
+                return res;
             }
             let proto =
                 get_prototype_from_constructor(vm, new_target, "Object", vm.heap.object_proto)?;
@@ -1935,7 +1948,10 @@ fn construct_with_new_target_inner(
             let inst_val = Value::from_obj_id(inst_oid);
             let root_mark = vm.temp_roots.len();
             vm.temp_roots.push(inst_val);
-            let ret = vm.call_closure(toid, inst_val, args);
+            let prev_nt = vm.current_new_target;
+            vm.current_new_target = new_target;
+            let ret = vm.call_closure_with_flags(toid, inst_val, args, FRAME_CONSTRUCT);
+            vm.current_new_target = prev_nt;
             vm.temp_roots.truncate(root_mark);
             let ret = ret?;
             if ret.is_obj() {

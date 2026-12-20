@@ -14,13 +14,16 @@ use kodra_vm::heap::{
     NO_OVERFLOW, STR_INTERN_MAX_LEN,
 };
 use kodra_vm::jit_fastpaths::{
-    jit_arr_join_fast, jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast,
+    jit_arr_join_fast, jit_array_includes1_fast, jit_array_index_of1_fast,
+    jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast, jit_array_slice_fast,
     jit_construct_fill_ic, jit_map_get_fast, jit_map_has_fast, jit_map_set_fast,
-    jit_object_entries_fast, jit_object_keys_fast, jit_reflect_own_keys_fast,
-    jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast,
-    jit_str_char_at_fast, jit_str_char_code_at_method_fast, jit_str_code_point_at_fast,
-    jit_str_ends_with_fast, jit_str_index_of_from_fast, jit_str_replace_all_fast,
-    jit_str_slice2_fast, jit_str_starts_with_pos_fast, jit_str_substring_fast,
+    jit_object_assign2_fast, jit_object_create1_fast, jit_object_entries_fast,
+    jit_object_has_own_fast, jit_object_keys_fast, jit_object_values_fast,
+    jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_test_fast, jit_set_add_fast,
+    jit_set_has_fast, jit_str_char_at_fast, jit_str_char_code_at_method_fast,
+    jit_str_code_point_at_fast, jit_str_ends_with_fast, jit_str_index_of_from_fast,
+    jit_str_match_fast, jit_str_replace_all_fast, jit_str_replace_fast, jit_str_slice2_fast,
+    jit_str_split1_fast, jit_str_starts_with_pos_fast, jit_str_substring_fast,
     jit_str_to_lower_fast, jit_str_trim_fast,
 };
 use kodra_vm::{
@@ -171,6 +174,32 @@ extern "C" fn baseline_object_entries_method(vm: *mut Vm, _this: u64, arg0: u64)
     jit_object_entries_fast(vm, arg0)
 }
 
+extern "C" fn baseline_object_values_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_object_values_fast(vm, arg0)
+}
+
+extern "C" fn baseline_object_create_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+    jit_object_create1_fast(vm, arg0)
+}
+
+extern "C" fn baseline_object_assign2_method(
+    vm: *mut Vm,
+    _this: u64,
+    arg0: u64,
+    arg1: u64,
+) -> u64 {
+    jit_object_assign2_fast(vm, arg0, arg1)
+}
+
+extern "C" fn baseline_object_has_own_method(
+    vm: *const Vm,
+    _this: u64,
+    arg0: u64,
+    arg1: u64,
+) -> u64 {
+    jit_object_has_own_fast(vm, arg0, arg1)
+}
+
 extern "C" fn baseline_reflect_own_keys_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
     jit_reflect_own_keys_fast(vm, arg0)
 }
@@ -181,11 +210,7 @@ extern "C" fn baseline_str_substring_method(
     start_bits: u64,
     end_bits: u64,
 ) -> u64 {
-    let empty = Value::EMPTY.bits();
-    let undef = Value::UNDEFINED.bits();
-    let s = if start_bits == empty { undef } else { start_bits };
-    let e = if end_bits == empty { undef } else { end_bits };
-    jit_str_substring_fast(vm, str_bits, s, e)
+    jit_str_substring_fast(vm, str_bits, start_bits, end_bits)
 }
 
 extern "C" fn baseline_str_substr_method(
@@ -531,6 +556,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_char_code_at_method_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_slice_oid {
                     Some(jit_str_slice2_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_slice_oid {
+                    Some(jit_array_slice_fast as *const () as usize)
                 } else if is_str_proto_fn("substring") {
                     Some(baseline_str_substring_method as *const () as usize)
                 } else if is_str_proto_fn("substr") {
@@ -578,8 +605,26 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_object_keys_method as *const () as usize)
                 } else if oid == vm_ref.orig_object_entries_oid {
                     Some(baseline_object_entries_method as *const () as usize)
+                } else if oid == vm_ref.orig_object_values_oid {
+                    Some(baseline_object_values_method as *const () as usize)
+                } else if oid == vm_ref.orig_object_create_oid {
+                    Some(baseline_object_create_method as *const () as usize)
+                } else if oid == vm_ref.orig_obj_has_own_prop_oid {
+                    Some(jit_object_has_own_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_slice_oid {
+                    Some(jit_array_slice_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_includes_oid {
+                    Some(jit_array_includes1_fast as *const () as usize)
+                } else if oid == vm_ref.orig_array_index_of_oid {
+                    Some(jit_array_index_of1_fast as *const () as usize)
                 } else if oid == vm_ref.orig_reflect_own_keys_oid {
                     Some(baseline_reflect_own_keys_method as *const () as usize)
+                } else if oid == vm_ref.orig_str_match_oid {
+                    Some(jit_str_match_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_split_oid {
+                    Some(jit_str_split1_fast as *const () as usize)
+                } else if oid == vm_ref.orig_weak_map_get_oid {
+                    Some(baseline_weak_map_get_method as *const () as usize)
                 } else if is_str_proto_fn("substring") {
                     Some(baseline_str_substring_method as *const () as usize)
                 } else if is_str_proto_fn("substr") {
@@ -615,6 +660,16 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_index_of_from_fast as *const () as usize)
                 } else if oid == vm_ref.orig_str_starts_with_oid {
                     Some(jit_str_starts_with_pos_fast as *const () as usize)
+                } else if oid == vm_ref.orig_str_replace_oid {
+                    Some(jit_str_replace_fast as *const () as usize)
+                } else if oid == vm_ref.orig_object_assign_oid {
+                    Some(baseline_object_assign2_method as *const () as usize)
+                } else if oid == vm_ref.orig_object_has_own_oid {
+                    Some(baseline_object_has_own_method as *const () as usize)
+                } else if oid == vm_ref.orig_array_slice_oid {
+                    Some(jit_array_slice_fast as *const () as usize)
+                } else if oid == vm_ref.orig_weak_map_set_oid {
+                    Some(baseline_weak_map_set_method as *const () as usize)
                 } else if is_str_proto_fn("substring") {
                     Some(baseline_str_substring_method as *const () as usize)
                 } else if is_str_proto_fn("substr") {
@@ -638,6 +693,8 @@ pub extern "C" fn baseline_call_ic_resolve_native(
             Some(jit_object_keys_fast as *const () as usize)
         } else if oid == vm_ref.orig_object_entries_oid {
             Some(jit_object_entries_fast as *const () as usize)
+        } else if oid == vm_ref.orig_object_values_oid {
+            Some(jit_object_values_fast as *const () as usize)
         } else if oid == vm_ref.orig_reflect_own_keys_oid {
             Some(jit_reflect_own_keys_fast as *const () as usize)
         } else if is_obj_get_proto() {

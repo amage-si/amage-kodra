@@ -3386,41 +3386,99 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
         if kind == ObjKind::Plain
             && (obj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
             && obj.shape != 0
-            && obj.slot_len as usize == vm.heap.shapes.get(obj.shape).prop_order.len()
-            && vm.ensure_shape_own_keys_cache(obj.shape)
         {
-            let n = obj.slot_len as usize;
-            if n == 0 {
-                return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
-            }
-            if n <= crate::heap::INLINE_SLOTS {
-                return Ok(Value::from_obj_id(
-                    vm.heap.alloc_array_from_slice(&obj.inline_slots[..n]),
-                ));
-            }
-            if obj.overflow != crate::heap::NO_OVERFLOW
-                && vm.heap.overflow_slots[obj.overflow as usize].len()
-                    >= n - crate::heap::INLINE_SLOTS
-            {
-                if n <= 64 {
-                    let mut stack = [Value::UNDEFINED; 64];
-                    stack[..crate::heap::INLINE_SLOTS].copy_from_slice(&obj.inline_slots);
-                    let ov = &vm.heap.overflow_slots[obj.overflow as usize];
-                    stack[crate::heap::INLINE_SLOTS..n]
-                        .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
-                    return Ok(Value::from_obj_id(
-                        vm.heap.alloc_array_from_slice(&stack[..n]),
-                    ));
+            let sh = vm.heap.shapes.get(obj.shape);
+            let prop_len = sh.prop_order.len();
+            let has_non_enum = sh.has_non_enumerable();
+            if obj.slot_len as usize == prop_len {
+                if !has_non_enum && vm.ensure_shape_own_keys_cache(obj.shape) {
+                    let n = obj.slot_len as usize;
+                    if n == 0 {
+                        return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
+                    }
+                    if n <= crate::heap::INLINE_SLOTS {
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&obj.inline_slots[..n]),
+                        ));
+                    }
+                    if obj.overflow != crate::heap::NO_OVERFLOW
+                        && vm.heap.overflow_slots[obj.overflow as usize].len()
+                            >= n - crate::heap::INLINE_SLOTS
+                    {
+                        if n <= 64 {
+                            let mut stack = [Value::UNDEFINED; 64];
+                            stack[..crate::heap::INLINE_SLOTS].copy_from_slice(&obj.inline_slots);
+                            let ov = &vm.heap.overflow_slots[obj.overflow as usize];
+                            stack[crate::heap::INLINE_SLOTS..n]
+                                .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
+                            return Ok(Value::from_obj_id(
+                                vm.heap.alloc_array_from_slice(&stack[..n]),
+                            ));
+                        }
+                        let mut fast_vals = Vec::with_capacity(n);
+                        fast_vals.extend_from_slice(&obj.inline_slots);
+                        fast_vals.extend_from_slice(
+                            &vm.heap.overflow_slots[obj.overflow as usize]
+                                [..n - crate::heap::INLINE_SLOTS],
+                        );
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&fast_vals),
+                        ));
+                    }
+                } else if has_non_enum && vm.ensure_shape_enum_keys_cache(obj.shape) {
+                    let has_valid_ov = prop_len <= crate::heap::INLINE_SLOTS
+                        || (obj.overflow != crate::heap::NO_OVERFLOW
+                            && vm.heap.overflow_slots[obj.overflow as usize].len()
+                                >= prop_len - crate::heap::INLINE_SLOTS);
+                    if has_valid_ov {
+                        let n = vm.heap.shape_enum_keys_cache[&obj.shape].slots.len();
+                        if n == 0 {
+                            return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
+                        }
+                        if n <= 64 {
+                            let mut stack = [Value::UNDEFINED; 64];
+                            {
+                                let slots = &vm.heap.shape_enum_keys_cache[&obj.shape].slots;
+                                let ov = if obj.overflow != crate::heap::NO_OVERFLOW {
+                                    Some(vm.heap.overflow_slots[obj.overflow as usize].as_slice())
+                                } else {
+                                    None
+                                };
+                                for (i, &s) in slots.iter().enumerate() {
+                                    let si = s as usize;
+                                    stack[i] = if si < crate::heap::INLINE_SLOTS {
+                                        obj.inline_slots[si]
+                                    } else {
+                                        ov.unwrap()[si - crate::heap::INLINE_SLOTS]
+                                    };
+                                }
+                            }
+                            return Ok(Value::from_obj_id(
+                                vm.heap.alloc_array_from_slice(&stack[..n]),
+                            ));
+                        }
+                        let mut fast_vals = Vec::with_capacity(n);
+                        {
+                            let slots = &vm.heap.shape_enum_keys_cache[&obj.shape].slots;
+                            let ov = if obj.overflow != crate::heap::NO_OVERFLOW {
+                                Some(vm.heap.overflow_slots[obj.overflow as usize].as_slice())
+                            } else {
+                                None
+                            };
+                            for &s in slots {
+                                let si = s as usize;
+                                fast_vals.push(if si < crate::heap::INLINE_SLOTS {
+                                    obj.inline_slots[si]
+                                } else {
+                                    ov.unwrap()[si - crate::heap::INLINE_SLOTS]
+                                });
+                            }
+                        }
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&fast_vals),
+                        ));
+                    }
                 }
-                let mut fast_vals = Vec::with_capacity(n);
-                fast_vals.extend_from_slice(&obj.inline_slots);
-                fast_vals.extend_from_slice(
-                    &vm.heap.overflow_slots[obj.overflow as usize]
-                        [..n - crate::heap::INLINE_SLOTS],
-                );
-                return Ok(Value::from_obj_id(
-                    vm.heap.alloc_array_from_slice(&fast_vals),
-                ));
             }
         }
         if kind == ObjKind::Proxy {
@@ -3488,60 +3546,137 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         if kind == ObjKind::Plain
             && (obj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
             && obj.shape != 0
-            && obj.slot_len as usize == vm.heap.shapes.get(obj.shape).prop_order.len()
-            && vm.ensure_shape_own_keys_cache(obj.shape)
         {
-            let n = obj.slot_len as usize;
-            if n == 0 {
-                return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
-            }
-            if n <= crate::heap::INLINE_SLOTS
-                || (obj.overflow != crate::heap::NO_OVERFLOW
-                    && vm.heap.overflow_slots[obj.overflow as usize].len()
-                        >= n - crate::heap::INLINE_SLOTS)
-            {
-                if n <= 64 {
-                    let mut kbuf = [0u32; 64];
-                    let mut vbuf = [Value::UNDEFINED; 64];
+            let sh = vm.heap.shapes.get(obj.shape);
+            let prop_len = sh.prop_order.len();
+            let has_non_enum = sh.has_non_enumerable();
+            if obj.slot_len as usize == prop_len {
+                if !has_non_enum && vm.ensure_shape_own_keys_cache(obj.shape) {
+                    let n = obj.slot_len as usize;
+                    if n == 0 {
+                        return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
+                    }
+                    if n <= crate::heap::INLINE_SLOTS
+                        || (obj.overflow != crate::heap::NO_OVERFLOW
+                            && vm.heap.overflow_slots[obj.overflow as usize].len()
+                                >= n - crate::heap::INLINE_SLOTS)
                     {
-                        let sids = &vm.heap.shape_own_keys_cache[&obj.shape].1;
-                        kbuf[..n].copy_from_slice(&sids[..n]);
+                        if n <= 64 {
+                            let mut kbuf = [0u32; 64];
+                            let mut vbuf = [Value::UNDEFINED; 64];
+                            {
+                                let sids = &vm.heap.shape_own_keys_cache[&obj.shape].1;
+                                kbuf[..n].copy_from_slice(&sids[..n]);
+                            }
+                            let in_n = n.min(crate::heap::INLINE_SLOTS);
+                            vbuf[..in_n].copy_from_slice(&obj.inline_slots[..in_n]);
+                            if n > crate::heap::INLINE_SLOTS {
+                                let ov = &vm.heap.overflow_slots[obj.overflow as usize];
+                                vbuf[crate::heap::INLINE_SLOTS..n]
+                                    .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
+                            }
+                            let mut pairs = [Value::UNDEFINED; 64];
+                            for i in 0..n {
+                                let pair_oid = vm
+                                    .heap
+                                    .alloc_array_from_slice(&[Value::from_str_id(kbuf[i]), vbuf[i]]);
+                                pairs[i] = Value::from_obj_id(pair_oid);
+                            }
+                            return Ok(Value::from_obj_id(
+                                vm.heap.alloc_array_from_slice(&pairs[..n]),
+                            ));
+                        }
+                        let sids = vm.heap.shape_own_keys_cache[&obj.shape].1.clone();
+                        let mut vals_vec = Vec::with_capacity(n);
+                        vals_vec.extend_from_slice(&obj.inline_slots);
+                        vals_vec.extend_from_slice(
+                            &vm.heap.overflow_slots[obj.overflow as usize]
+                                [..n - crate::heap::INLINE_SLOTS],
+                        );
+                        let mut pairs = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let pair_oid = vm
+                                .heap
+                                .alloc_array_from_slice(&[Value::from_str_id(sids[i]), vals_vec[i]]);
+                            pairs.push(Value::from_obj_id(pair_oid));
+                        }
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&pairs),
+                        ));
                     }
-                    let in_n = n.min(crate::heap::INLINE_SLOTS);
-                    vbuf[..in_n].copy_from_slice(&obj.inline_slots[..in_n]);
-                    if n > crate::heap::INLINE_SLOTS {
-                        let ov = &vm.heap.overflow_slots[obj.overflow as usize];
-                        vbuf[crate::heap::INLINE_SLOTS..n]
-                            .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
+                } else if has_non_enum && vm.ensure_shape_enum_keys_cache(obj.shape) {
+                    let has_valid_ov = prop_len <= crate::heap::INLINE_SLOTS
+                        || (obj.overflow != crate::heap::NO_OVERFLOW
+                            && vm.heap.overflow_slots[obj.overflow as usize].len()
+                                >= prop_len - crate::heap::INLINE_SLOTS);
+                    if has_valid_ov {
+                        let n = vm.heap.shape_enum_keys_cache[&obj.shape].sids.len();
+                        if n == 0 {
+                            return Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(&[])));
+                        }
+                        if n <= 64 {
+                            let mut kbuf = [0u32; 64];
+                            let mut vbuf = [Value::UNDEFINED; 64];
+                            {
+                                let entry = &vm.heap.shape_enum_keys_cache[&obj.shape];
+                                kbuf[..n].copy_from_slice(&entry.sids[..n]);
+                                let ov = if obj.overflow != crate::heap::NO_OVERFLOW {
+                                    Some(vm.heap.overflow_slots[obj.overflow as usize].as_slice())
+                                } else {
+                                    None
+                                };
+                                for (i, &s) in entry.slots.iter().enumerate() {
+                                    let si = s as usize;
+                                    vbuf[i] = if si < crate::heap::INLINE_SLOTS {
+                                        obj.inline_slots[si]
+                                    } else {
+                                        ov.unwrap()[si - crate::heap::INLINE_SLOTS]
+                                    };
+                                }
+                            }
+                            let mut pairs = [Value::UNDEFINED; 64];
+                            for i in 0..n {
+                                let pair_oid = vm
+                                    .heap
+                                    .alloc_array_from_slice(&[Value::from_str_id(kbuf[i]), vbuf[i]]);
+                                pairs[i] = Value::from_obj_id(pair_oid);
+                            }
+                            return Ok(Value::from_obj_id(
+                                vm.heap.alloc_array_from_slice(&pairs[..n]),
+                            ));
+                        }
+                        let (sids, slots) = {
+                            let entry = &vm.heap.shape_enum_keys_cache[&obj.shape];
+                            (entry.sids.clone(), entry.slots.clone())
+                        };
+                        let mut vals_vec = Vec::with_capacity(n);
+                        {
+                            let ov = if obj.overflow != crate::heap::NO_OVERFLOW {
+                                Some(vm.heap.overflow_slots[obj.overflow as usize].as_slice())
+                            } else {
+                                None
+                            };
+                            for &s in &slots {
+                                let si = s as usize;
+                                vals_vec.push(if si < crate::heap::INLINE_SLOTS {
+                                    obj.inline_slots[si]
+                                } else {
+                                    ov.unwrap()[si - crate::heap::INLINE_SLOTS]
+                                });
+                            }
+                        }
+                        let mut pairs = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let pair_oid = vm
+                                .heap
+                                .alloc_array_from_slice(&[Value::from_str_id(sids[i]), vals_vec[i]]);
+                            pairs.push(Value::from_obj_id(pair_oid));
+                        }
+                        return Ok(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&pairs),
+                        ));
                     }
-                    let mut pairs = [Value::UNDEFINED; 64];
-                    for i in 0..n {
-                        let pair_oid = vm
-                            .heap
-                            .alloc_array_from_slice(&[Value::from_str_id(kbuf[i]), vbuf[i]]);
-                        pairs[i] = Value::from_obj_id(pair_oid);
-                    }
-                    return Ok(Value::from_obj_id(
-                        vm.heap.alloc_array_from_slice(&pairs[..n]),
-                    ));
                 }
-                let sids = vm.heap.shape_own_keys_cache[&obj.shape].1.clone();
-                let mut vals_vec = Vec::with_capacity(n);
-                vals_vec.extend_from_slice(&obj.inline_slots);
-                vals_vec.extend_from_slice(
-                    &vm.heap.overflow_slots[obj.overflow as usize]
-                        [..n - crate::heap::INLINE_SLOTS],
-                );
-                let mut pairs = Vec::with_capacity(n);
-                for i in 0..n {
-                    let pair_oid = vm
-                        .heap
-                        .alloc_array_from_slice(&[Value::from_str_id(sids[i]), vals_vec[i]]);
-                    pairs.push(Value::from_obj_id(pair_oid));
-                }
-                return Ok(Value::from_obj_id(
-                    vm.heap.alloc_array_from_slice(&pairs),
-                ));
             }
         }
         if kind == ObjKind::Proxy {
@@ -3840,6 +3975,130 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             continue;
         }
         if let Some(soid) = src.as_obj_id() {
+            let dobj = vm.heap.objects[toid as usize];
+            let sobj = vm.heap.objects[soid as usize];
+            let dst_clean = dobj.kind == ObjKind::Plain
+                && (dobj.flags
+                    & (FLAG_HAS_OWN_META
+                        | FLAG_NON_EXTENSIBLE
+                        | FLAG_SEALED
+                        | FLAG_FROZEN
+                        | crate::heap::FLAG_IS_PROTO
+                        | crate::heap::FLAG_ARGUMENTS))
+                    == 0
+                && {
+                    let dsh = vm.heap.shapes.get(dobj.shape);
+                    !dsh.has_own_accessor
+                        && !dsh.has_non_writable()
+                        && (dsh.proto == INVALID_OBJ
+                            || (dsh.proto == vm.heap.object_proto
+                                && vm.heap.objects[dsh.proto as usize].shape
+                                    == vm.clean_object_proto_shape
+                                && !vm.array_or_obj_proto_has_accessor))
+                };
+            if dst_clean
+                && sobj.kind == ObjKind::Plain
+                && (sobj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
+                && sobj.shape != 0
+            {
+                let ssh = vm.heap.shapes.get(sobj.shape);
+                let prop_len = ssh.prop_order.len();
+                let has_non_enum = ssh.has_non_enumerable();
+                if sobj.slot_len as usize == prop_len {
+                    if !has_non_enum && vm.ensure_shape_own_keys_cache(sobj.shape) {
+                        let n = prop_len;
+                        if n == 0 {
+                            continue;
+                        }
+                        // Direct 64B clone when `dst` is empty plain object and `src` has default attrs + `Object.prototype`
+                        if dobj.slot_len == 0
+                            && dobj.shape == vm.heap.plain_root_shape
+                            && dobj.overflow == crate::heap::NO_OVERFLOW
+                            && sobj.shape != 0
+                            && {
+                                let s = vm.heap.shapes.get(sobj.shape);
+                                !s.has_non_default_attrs() && s.proto == vm.heap.object_proto
+                            }
+                        {
+                            let new_ov = if sobj.overflow != crate::heap::NO_OVERFLOW {
+                                vm.heap.clone_overflow_slot(sobj.overflow)
+                            } else {
+                                crate::heap::NO_OVERFLOW
+                            };
+                            let dst_mut = &mut vm.heap.objects[toid as usize];
+                            dst_mut.shape = sobj.shape;
+                            dst_mut.slot_len = sobj.slot_len;
+                            dst_mut.inline_slots = sobj.inline_slots;
+                            dst_mut.overflow = new_ov;
+                            vm.heap.mark_card_dirty(toid);
+                            continue;
+                        }
+                        if n <= 64
+                            && (n <= crate::heap::INLINE_SLOTS
+                                || (sobj.overflow != crate::heap::NO_OVERFLOW
+                                    && vm.heap.overflow_slots[sobj.overflow as usize].len()
+                                        >= n - crate::heap::INLINE_SLOTS))
+                        {
+                            let mut abuf = [Atom(0); 64];
+                            let mut vbuf = [Value::UNDEFINED; 64];
+                            {
+                                let atoms = &vm.heap.shape_own_keys_cache[&sobj.shape].0;
+                                abuf[..n].copy_from_slice(&atoms[..n]);
+                            }
+                            let in_n = n.min(crate::heap::INLINE_SLOTS);
+                            vbuf[..in_n].copy_from_slice(&sobj.inline_slots[..in_n]);
+                            if n > crate::heap::INLINE_SLOTS {
+                                let ov = &vm.heap.overflow_slots[sobj.overflow as usize];
+                                vbuf[crate::heap::INLINE_SLOTS..n]
+                                    .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
+                            }
+                            for i in 0..n {
+                                vm.heap.set_own_prop(toid, abuf[i], vbuf[i]);
+                            }
+                            continue;
+                        }
+                    } else if has_non_enum && vm.ensure_shape_enum_keys_cache(sobj.shape) {
+                        let has_valid_ov = prop_len <= crate::heap::INLINE_SLOTS
+                            || (sobj.overflow != crate::heap::NO_OVERFLOW
+                                && vm.heap.overflow_slots[sobj.overflow as usize].len()
+                                    >= prop_len - crate::heap::INLINE_SLOTS);
+                        if has_valid_ov {
+                            let n = vm.heap.shape_enum_keys_cache[&sobj.shape].atoms.len();
+                            if n == 0 {
+                                continue;
+                            }
+                            if n <= 64 {
+                                let mut abuf = [Atom(0); 64];
+                                let mut vbuf = [Value::UNDEFINED; 64];
+                                {
+                                    let entry = &vm.heap.shape_enum_keys_cache[&sobj.shape];
+                                    abuf[..n].copy_from_slice(&entry.atoms[..n]);
+                                    let ov = if sobj.overflow != crate::heap::NO_OVERFLOW {
+                                        Some(
+                                            vm.heap.overflow_slots[sobj.overflow as usize]
+                                                .as_slice(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    for (i, &s) in entry.slots.iter().enumerate() {
+                                        let si = s as usize;
+                                        vbuf[i] = if si < crate::heap::INLINE_SLOTS {
+                                            sobj.inline_slots[si]
+                                        } else {
+                                            ov.unwrap()[si - crate::heap::INLINE_SLOTS]
+                                        };
+                                    }
+                                }
+                                for i in 0..n {
+                                    vm.heap.set_own_prop(toid, abuf[i], vbuf[i]);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             let keys = own_property_keys_ordered(vm, soid, true);
             for atom in keys {
                 if !is_own_prop_present_and_enumerable(vm, soid, atom) {
@@ -8916,6 +9175,81 @@ fn arr_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::from_int(-1))
 }
 
+/// Shared non-throwing JIT fast path for `Array.prototype.slice(start[, end])` on clean
+/// dense default-species arrays (reuses `free_arrays` pool and CoW `alloc_empty_array()`).
+pub(crate) fn arr_slice_fast_jit(
+    vm: &mut Vm,
+    this: Value,
+    start_val: Value,
+    end_val: Value,
+) -> Option<Value> {
+    if !is_default_array_species(vm, this) {
+        return None;
+    }
+    let aid = fast_dense_array_ro(vm, this)?;
+    let len = vm.heap.arrays[aid].len();
+    let len_i = len as i64;
+    let start = if start_val.is_undefined() || start_val == Value::EMPTY {
+        0usize
+    } else if start_val.is_int() {
+        let n = start_val.as_int_unchecked() as i64;
+        if n < 0 {
+            (len_i + n).max(0) as usize
+        } else {
+            (n as usize).min(len)
+        }
+    } else {
+        return None;
+    };
+    let end = if end_val.is_undefined() || end_val == Value::EMPTY {
+        len
+    } else if end_val.is_int() {
+        let n = end_val.as_int_unchecked() as i64;
+        if n < 0 {
+            (len_i + n).max(0) as usize
+        } else {
+            (n as usize).min(len)
+        }
+    } else {
+        return None;
+    };
+    if start >= end {
+        return Some(Value::from_obj_id(vm.heap.alloc_empty_array()));
+    }
+    if vm.heap.arrays[aid][start..end].contains(&Value::EMPTY) {
+        return None;
+    }
+    if let Some(dst_aid) = vm.heap.free_arrays.pop() {
+        let dst_idx = dst_aid as usize;
+        if dst_idx != aid {
+            if !vm.heap.array_sparse_lengths.is_empty() {
+                vm.heap.array_sparse_lengths.remove(&dst_aid);
+            }
+            let (src_slice, dst_vec) = if aid < dst_idx {
+                let (lo, hi) = vm.heap.arrays.split_at_mut(dst_idx);
+                (&lo[aid][start..end], &mut hi[0])
+            } else {
+                let (lo, hi) = vm.heap.arrays.split_at_mut(aid);
+                (&hi[0][start..end], &mut lo[dst_idx])
+            };
+            dst_vec.clear();
+            dst_vec.extend_from_slice(src_slice);
+            vm.heap.array_headers[dst_idx] = crate::heap::ArrayHeader {
+                ptr: dst_vec.as_mut_ptr(),
+                len: dst_vec.len(),
+            };
+            return Some(Value::from_obj_id(vm.heap.alloc_obj(
+                vm.heap.array_root_shape,
+                ObjKind::Array,
+                dst_aid,
+            )));
+        }
+        vm.heap.free_arrays.push(dst_aid);
+    }
+    let slice = vm.heap.arrays[aid][start..end].to_vec();
+    Some(Value::from_obj_id(vm.heap.alloc_array(slice)))
+}
+
 fn arr_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if is_default_array_species(vm, this) {
         if let Some(aid) = fast_dense_array_ro(vm, this) {
@@ -8961,7 +9295,7 @@ fn arr_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 && !vm.heap.arrays[aid][start..end].contains(&Value::EMPTY)
             {
                 if start >= end {
-                    return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+                    return Ok(Value::from_obj_id(vm.heap.alloc_empty_array()));
                 }
                 // Reuse pooled `Vec` from `free_arrays` with a single `memcpy` (ZERO malloc)!
                 if let Some(dst_aid) = vm.heap.free_arrays.pop() {
@@ -22234,6 +22568,7 @@ fn get_regexp_match_array_shape(vm: &mut Vm) -> crate::shape::ShapeId {
         .shapes
         .shape_for_keys(vm.heap.array_proto, &[a_index, a_input, a_groups]);
     vm.heap.regexp_match_shape = sh;
+    vm.regexp_match_shape_id = sh;
     sh
 }
 
@@ -24287,29 +24622,175 @@ fn regexp_sym_replace_direct(
                 }
             }
 
-            // Fast Path 3: General no-match hoist for ASCII closure replacers (avoids §22.2.6.10 setup & String clone!)
-            // Kept ASCII-only so non-ASCII patterns without `single_bmp_class` never double-scan on matches.
+            // Fast Path 3: Direct ASCII callback replacement (zero `String` clone, zero `JsObject`
+            // match arrays, zero `get_prop_atom_checked` per match!) for clean built-in RegExps
+            // without named capture groups.
             if repl_is_fn && is_ascii {
+                let has_named = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                }
+                .has_named_groups();
                 let stored_li = vm.heap.regexps[ex].last_index;
                 let start_pos = if !global && sticky { stored_li } else { 0 };
-                let no_match = {
-                    let compiled = unsafe {
-                        vm.heap
-                            .regexp_compiled
-                            .get_unchecked(ex)
-                            .as_ref()
-                            .unwrap_unchecked()
+                let s_len = vm.heap.strings[s_sid as usize].len();
+                if has_named {
+                    let no_match = {
+                        let compiled = unsafe {
+                            vm.heap
+                                .regexp_compiled
+                                .get_unchecked(ex)
+                                .as_ref()
+                                .unwrap_unchecked()
+                        };
+                        let bytes = vm.heap.strings[s_sid as usize].as_bytes();
+                        start_pos > bytes.len()
+                            || compiled.find_ascii_bounds(bytes, start_pos, sticky).is_none()
                     };
-                    let bytes = vm.heap.strings[s_sid as usize].as_bytes();
-                    start_pos > bytes.len()
-                        || compiled.find_ascii_bounds(bytes, start_pos, sticky).is_none()
-                };
-                regexp_engine::check_regexp_step_limit(vm)?;
-                if no_match {
-                    if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
-                        vm.heap.regexps[ex].last_index = 0;
+                    regexp_engine::check_regexp_step_limit(vm)?;
+                    if no_match {
+                        if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                        return Ok(arg0);
                     }
-                    return Ok(arg0);
+                } else {
+                    // Collect all matches as compact byte spans `(start, end, cap_slice_range)`
+                    // before invoking any user callback (matches ECMA-262 §22.2.6.10 step 11-16!).
+                    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+                    let mut all_caps: Vec<Option<(usize, usize)>> = Vec::new();
+                    let mut last_end = 0usize;
+                    {
+                        let compiled = unsafe {
+                            vm.heap
+                                .regexp_compiled
+                                .get_unchecked(ex)
+                                .as_ref()
+                                .unwrap_unchecked()
+                        };
+                        let bytes = vm.heap.strings[s_sid as usize].as_bytes();
+                        let mut pos = start_pos;
+                        while pos <= s_len {
+                            let Some(m) = compiled.find_ascii(bytes, pos, sticky) else {
+                                break;
+                            };
+                            let c0 = all_caps.len();
+                            for ci in 0..m.num_caps {
+                                all_caps.push(m.get_capture(ci));
+                            }
+                            let c1 = all_caps.len();
+                            spans.push((m.start, m.end, c0, c1));
+                            last_end = m.end;
+                            if !global {
+                                break;
+                            }
+                            if m.end == m.start {
+                                if m.end >= s_len {
+                                    break;
+                                }
+                                pos = m.end + 1;
+                            } else {
+                                pos = m.end;
+                            }
+                        }
+                    }
+                    regexp_engine::check_regexp_step_limit(vm)?;
+                    if spans.is_empty() {
+                        if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                        return Ok(arg0);
+                    }
+                    // ECMA-262 §22.2.6.10: global resets `lastIndex = 0`; non-global sticky sets `lastIndex = last_end`.
+                    if global {
+                        if vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                    } else if sticky {
+                        vm.heap.regexps[ex].last_index = last_end;
+                    }
+                    let mut out = String::with_capacity(s_len);
+                    let mut cursor = 0usize;
+                    let roots_base = vm.temp_roots.len();
+                    vm.temp_roots.push(arg0);
+                    vm.temp_roots.push(repl_arg);
+                    let mut call_args: Vec<Value> = Vec::with_capacity(8);
+                    for (ms, me, c0, c1) in spans {
+                        call_args.clear();
+                        let m0 = alloc_str_slice_from_sid(vm, s_sid, s_len, ms, me);
+                        call_args.push(m0);
+                        for cap in &all_caps[c0..c1] {
+                            match *cap {
+                                Some((cs, ce)) => {
+                                    call_args.push(alloc_str_slice_from_sid(
+                                        vm, s_sid, s_len, cs, ce,
+                                    ));
+                                }
+                                None => call_args.push(Value::UNDEFINED),
+                            }
+                        }
+                        call_args.push(if ms <= i32::MAX as usize {
+                            Value::from_int(ms as i32)
+                        } else {
+                            Value::from_number(ms as f64)
+                        });
+                        call_args.push(arg0);
+                        let args_root_mark = vm.temp_roots.len();
+                        vm.temp_roots.extend_from_slice(&call_args);
+                        let rv = vm.call_value(repl_arg, Value::UNDEFINED, &call_args);
+                        vm.temp_roots.truncate(args_root_mark);
+                        let rv = match rv {
+                            Ok(v) => v,
+                            Err(e) => {
+                                vm.temp_roots.truncate(roots_base);
+                                return Err(e);
+                            }
+                        };
+                        let r_str_owned;
+                        let r_slice: &str = if let Some(rv_sid) = rv.as_str_id() {
+                            vm.heap.strings[rv_sid as usize].as_str()
+                        } else {
+                            r_str_owned = match to_string_checked(vm, rv) {
+                                Ok(rs) => rs,
+                                Err(e) => {
+                                    vm.temp_roots.truncate(roots_base);
+                                    return Err(e);
+                                }
+                            };
+                            &r_str_owned
+                        };
+                        if ms >= cursor {
+                            let s = vm.heap.strings[s_sid as usize].as_str();
+                            out.push_str(unsafe { s.get_unchecked(cursor..ms) });
+                            out.push_str(r_slice);
+                            cursor = me;
+                        }
+                        if vm.heap.max_heap_bytes != 0
+                            && vm.heap.would_exceed_memory_limit(out.len())
+                        {
+                            vm.temp_roots.truncate(roots_base);
+                            let used = vm.heap.allocated_bytes.saturating_add(out.len());
+                            return Err(vm.trigger_termination(
+                                crate::sandbox::TerminationReason::OutOfMemory {
+                                    used_bytes: used,
+                                    limit_bytes: vm.heap.max_heap_bytes,
+                                },
+                            ));
+                        }
+                    }
+                    vm.temp_roots.truncate(roots_base);
+                    let s = vm.heap.strings[s_sid as usize].as_str();
+                    if cursor < s.len() {
+                        out.push_str(unsafe { s.get_unchecked(cursor..s.len()) });
+                    }
+                    return if out.is_empty() {
+                        Ok(Value::from_str_id(0))
+                    } else {
+                        Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+                    };
                 }
             }
 
@@ -24640,6 +25121,432 @@ fn regexp_sym_replace_direct(
         accumulated.push_str(&slice_utf16_str(&s_str, next_source_pos, s_u16_len));
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(accumulated)))
+}
+
+/// Shared non-throwing JIT fast path for `String.prototype.replace(search, repl)`:
+/// handles clean string-in-string (no `$`) AND clean built-in ASCII RegExp + string/no-match-fn
+/// replacement directly without `jit_call_at` frame setup. Returns `None` to bail out cleanly.
+pub(crate) fn str_replace_fast_jit(
+    vm: &mut Vm,
+    s_sid: u32,
+    search_val: Value,
+    repl_val: Value,
+) -> Option<Value> {
+    let this = Value::from_str_id(s_sid);
+    // 1. Primitive string-in-string replacement (no `$`)
+    if let (Some(search_id), Some(repl_id)) = (search_val.as_str_id(), repl_val.as_str_id()) {
+        let rb = unsafe { vm.heap.strings.get_unchecked(repl_id as usize) }.as_bytes();
+        if find_byte_fast(rb, b'$').is_some() {
+            return None;
+        }
+        let sb = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_bytes();
+        let nb = unsafe { vm.heap.strings.get_unchecked(search_id as usize) }.as_bytes();
+        if nb.is_empty() {
+            let sid = vm.heap.alloc_replace_3part_pooled(s_sid, 0, repl_id, 0, false);
+            return Some(Value::from_str_id(sid));
+        }
+        let first = if nb.len() == 1 && nb[0] < 0x80 {
+            find_byte_fast(sb, nb[0])
+        } else {
+            find_bytes_fast(sb, nb)
+        };
+        let Some(pos) = first else {
+            return Some(this);
+        };
+        let end = pos + nb.len();
+        let known_ascii = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.is_ascii_fast()
+            && unsafe { vm.heap.strings.get_unchecked(repl_id as usize) }.is_ascii_fast();
+        let sid = vm
+            .heap
+            .alloc_replace_3part_pooled(s_sid, pos, repl_id, end, known_ascii);
+        return Some(Value::from_str_id(sid));
+    }
+    // 2. Clean built-in RegExp replacement on ASCII strings
+    let rx_oid = search_val.as_obj_id()?;
+    let mask = is_default_regexp_sym_mask(vm, rx_oid);
+    if (mask & (REGEXP_SYM_BIT_REPLACE | REGEXP_SYM_BIT_EXEC_CLEAN))
+        != (REGEXP_SYM_BIT_REPLACE | REGEXP_SYM_BIT_EXEC_CLEAN)
+    {
+        return None;
+    }
+    if !unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.is_ascii_fast() {
+        return None;
+    }
+    let ex = unsafe { vm.heap.objects.get_unchecked(rx_oid as usize) }.extra as usize;
+    if !vm.heap.has_regexp_compiled(ex) && vm.heap.populate_regexp_compiled(ex).is_err() {
+        return None;
+    }
+    let (requires_non_ascii, global, sticky) = {
+        let c = unsafe {
+            vm.heap
+                .regexp_compiled
+                .get_unchecked(ex)
+                .as_ref()
+                .unwrap_unchecked()
+        };
+        (c.requires_non_ascii, c.flags.global, c.flags.sticky)
+    };
+    if let Some(r_sid) = repl_val.as_str_id() {
+        if requires_non_ascii {
+            if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Some(this);
+        }
+        enum JitRepPlan {
+            NoMatch { update_li: bool },
+            Single3Part { update_li: bool, li: usize, ms: usize, me: usize },
+            Owned { update_li: bool, li: usize, out: String },
+        }
+        let plan = {
+            let compiled = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            let stored_li = vm.heap.regexps[ex].last_index;
+            let s = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_str();
+            let bytes = s.as_bytes();
+            let repl = unsafe { vm.heap.strings.get_unchecked(r_sid as usize) }.as_str();
+            let has_dollar = find_byte_fast(repl.as_bytes(), b'$').is_some();
+            let update_li = global || sticky;
+            let start_pos = if !global && sticky { stored_li } else { 0 };
+            if start_pos > bytes.len() {
+                JitRepPlan::NoMatch { update_li }
+            } else if !has_dollar {
+                if let Some((ms, me)) = compiled.find_ascii_bounds(bytes, start_pos, sticky) {
+                    let second = if global {
+                        let next_pos = if me == ms {
+                            if me >= bytes.len() { None } else { Some(me + 1) }
+                        } else {
+                            Some(me)
+                        };
+                        next_pos.and_then(|np| compiled.find_ascii_bounds(bytes, np, sticky))
+                    } else {
+                        None
+                    };
+                    if let Some((mut ms2, mut me2)) = second {
+                        let mut out =
+                            String::with_capacity(s.len().saturating_add(repl.len() * 2));
+                        out.push_str(&s[..ms]);
+                        out.push_str(repl);
+                        let mut cursor = me;
+                        loop {
+                            out.push_str(&s[cursor..ms2]);
+                            out.push_str(repl);
+                            cursor = me2;
+                            let next_pos = if me2 == ms2 {
+                                if me2 >= bytes.len() { break; }
+                                me2 + 1
+                            } else {
+                                me2
+                            };
+                            let Some((ns, ne)) =
+                                compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                            else {
+                                break;
+                            };
+                            ms2 = ns;
+                            me2 = ne;
+                        }
+                        out.push_str(&s[cursor..]);
+                        JitRepPlan::Owned { update_li, li: 0, out }
+                    } else {
+                        let li = if global { 0 } else if sticky { me } else { 0 };
+                        JitRepPlan::Single3Part { update_li, li, ms, me }
+                    }
+                } else {
+                    JitRepPlan::NoMatch { update_li }
+                }
+            } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
+                let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                let mut cursor = 0usize;
+                let mut last_end;
+                loop {
+                    out.push_str(&s[cursor..m.start]);
+                    regexp_engine::push_expanded_ascii(
+                        &mut out,
+                        repl,
+                        s,
+                        &m,
+                        &compiled.group_names,
+                    );
+                    cursor = m.end;
+                    last_end = m.end;
+                    if !global {
+                        break;
+                    }
+                    let next_pos = if m.end == m.start {
+                        if m.end >= bytes.len() { break; }
+                        m.end + 1
+                    } else {
+                        m.end
+                    };
+                    let Some(nm) = compiled.find_ascii(bytes, next_pos, sticky) else {
+                        break;
+                    };
+                    m = nm;
+                }
+                out.push_str(&s[cursor..]);
+                let li = if global { 0 } else if sticky { last_end } else { 0 };
+                JitRepPlan::Owned { update_li, li, out }
+            } else {
+                JitRepPlan::NoMatch { update_li }
+            }
+        };
+        return Some(match plan {
+            JitRepPlan::NoMatch { update_li } => {
+                if update_li && vm.heap.regexps[ex].last_index != 0 {
+                    vm.heap.regexps[ex].last_index = 0;
+                }
+                this
+            }
+            JitRepPlan::Single3Part { update_li, li, ms, me } => {
+                if update_li && vm.heap.regexps[ex].last_index != li {
+                    vm.heap.regexps[ex].last_index = li;
+                }
+                let repl_is_ascii =
+                    unsafe { vm.heap.strings.get_unchecked(r_sid as usize) }.is_ascii_fast();
+                let sid = vm
+                    .heap
+                    .alloc_replace_3part_pooled(s_sid, ms, r_sid, me, repl_is_ascii);
+                Value::from_str_id(sid)
+            }
+            JitRepPlan::Owned { update_li, li, out } => {
+                if update_li && vm.heap.regexps[ex].last_index != li {
+                    vm.heap.regexps[ex].last_index = li;
+                }
+                Value::from_str_id(vm.heap.alloc_string(out))
+            }
+        });
+    }
+    // Zero-alloc fast return when `repl_val` is a closure/callable and the RegExp does NOT match!
+    if is_callable(vm, repl_val) {
+        if requires_non_ascii {
+            if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Some(this);
+        }
+        let stored_li = vm.heap.regexps[ex].last_index;
+        let start_pos = if !global && sticky { stored_li } else { 0 };
+        let no_match = {
+            let compiled = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            let bytes = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_bytes();
+            start_pos > bytes.len()
+                || compiled.find_ascii_bounds(bytes, start_pos, sticky).is_none()
+        };
+        if no_match {
+            if (global || sticky) && vm.heap.regexps[ex].last_index != 0 {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Some(this);
+        }
+    }
+    None
+}
+
+/// Shared non-throwing JIT fast path for `String.prototype.match(rx)` on clean built-in RegExps
+/// with ASCII haystacks (handles both non-global & global matches without `jit_call_at` setup).
+pub(crate) fn str_match_fast_jit(vm: &mut Vm, s_sid: u32, rx_oid: u32) -> Option<Value> {
+    let mask = is_default_regexp_sym_mask(vm, rx_oid);
+    if (mask & (REGEXP_SYM_BIT_MATCH | REGEXP_SYM_BIT_EXEC_CLEAN))
+        != (REGEXP_SYM_BIT_MATCH | REGEXP_SYM_BIT_EXEC_CLEAN)
+    {
+        return None;
+    }
+    if !unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.is_ascii_fast() {
+        return None;
+    }
+    let ex = unsafe { vm.heap.objects.get_unchecked(rx_oid as usize) }.extra as usize;
+    if !vm.heap.has_regexp_compiled(ex) && vm.heap.populate_regexp_compiled(ex).is_err() {
+        return None;
+    }
+    let (has_indices, global, sticky, has_named) = {
+        let c = unsafe {
+            vm.heap
+                .regexp_compiled
+                .get_unchecked(ex)
+                .as_ref()
+                .unwrap_unchecked()
+        };
+        (
+            c.flags.has_indices,
+            c.flags.global,
+            c.flags.sticky,
+            c.has_named_groups(),
+        )
+    };
+    if has_indices {
+        return None;
+    }
+    if !global {
+        if has_named {
+            return None;
+        }
+        return regexp_exec_ascii_fast_no_meta(vm, ex, s_sid);
+    }
+    let s_len = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.len();
+    vm.heap.regexps[ex].last_index = 0;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    {
+        let compiled = unsafe {
+            vm.heap
+                .regexp_compiled
+                .get_unchecked(ex)
+                .as_ref()
+                .unwrap_unchecked()
+        };
+        let bytes = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_bytes();
+        let mut pos = 0usize;
+        loop {
+            let Some((ms, me)) = compiled.find_ascii_bounds(bytes, pos, sticky) else {
+                break;
+            };
+            spans.push((ms, me));
+            if me == ms {
+                if me >= s_len {
+                    break;
+                }
+                pos = me + 1;
+            } else {
+                pos = me;
+            }
+        }
+    }
+    vm.heap.regexps[ex].last_index = 0;
+    if spans.is_empty() {
+        return Some(Value::NULL);
+    }
+    let mut results = Vec::with_capacity(spans.len());
+    for (ms, me) in spans {
+        results.push(alloc_str_slice_from_sid(vm, s_sid, s_len, ms, me));
+    }
+    Some(Value::from_obj_id(vm.heap.alloc_array(results)))
+}
+
+/// Shared non-throwing JIT fast path for `String.prototype.split(sep)` with a 1-byte ASCII string
+/// separator (`str.split('\n')`, `str.split(' ')`, `str.split(',')`) and no limit argument.
+pub(crate) fn str_split_ascii_byte_fast_jit(vm: &mut Vm, s_sid: u32, sep_b: u8) -> Value {
+    let this = Value::from_str_id(s_sid);
+    let s_len = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.len();
+    let mut ranges = [(0usize, 0usize); 32];
+    if let Some(rcount) = split_ascii_ranges_32(
+        unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_bytes(),
+        sep_b,
+        usize::MAX,
+        &mut ranges,
+    ) {
+        let mut stack_parts = MaybeUninit::<[Value; 32]>::uninit();
+        let out_ptr = stack_parts.as_mut_ptr() as *mut Value;
+        let mut miss_slots = MaybeUninit::<[u16; 32]>::uninit();
+        let ms_ptr = miss_slots.as_mut_ptr() as *mut u16;
+        let mut miss_tags = MaybeUninit::<[u32; 32]>::uninit();
+        let mt_ptr = miss_tags.as_mut_ptr() as *mut u32;
+        let mut miss_mask = 0u32;
+        let vm_ptr = vm as *const Vm as usize;
+        STR_INTERN_L1.with(|cell| {
+            let mut l1 = cell.borrow_mut();
+            let strings = &vm.heap.strings;
+            let strings_len = strings.len();
+            l1.ensure_vm(vm_ptr, strings_len);
+            let src_bytes = unsafe { strings.get_unchecked(s_sid as usize) }.as_bytes();
+            for i in 0..rcount {
+                let (a, b) = unsafe { *ranges.get_unchecked(i) };
+                let seg_len = b - a;
+                if seg_len == 0 {
+                    unsafe { *out_ptr.add(i) = Value::from_str_id(0) };
+                } else if seg_len == s_len {
+                    unsafe { *out_ptr.add(i) = this };
+                } else if seg_len <= 32 {
+                    let sb = unsafe { src_bytes.get_unchecked(a..b) };
+                    let (slot, tag) = short_intern_slot_tag(sb);
+                    if let Some(id) = l1.lookup(strings, strings_len, slot, tag, sb) {
+                        unsafe { *out_ptr.add(i) = Value::from_str_id(id) };
+                    } else {
+                        unsafe {
+                            *ms_ptr.add(i) = slot as u16;
+                            *mt_ptr.add(i) = tag;
+                        }
+                        miss_mask |= 1u32 << i;
+                    }
+                } else {
+                    miss_mask |= 1u32 << i;
+                }
+            }
+        });
+        if miss_mask != 0 {
+            let mut rem = miss_mask;
+            STR_INTERN_L1.with(|cell| {
+                let mut l1 = cell.borrow_mut();
+                while rem != 0 {
+                    let i = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let (a, b) = unsafe { *ranges.get_unchecked(i) };
+                    let seg_len = b - a;
+                    if seg_len <= 32 {
+                        let mut tmp = MaybeUninit::<[u8; 32]>::uninit();
+                        let id = unsafe {
+                            let dst = tmp.as_mut_ptr() as *mut u8;
+                            let src = vm.heap.str_ref(s_sid).as_bytes().as_ptr().add(a);
+                            std::ptr::copy_nonoverlapping(src, dst, seg_len);
+                            let seg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                dst, seg_len,
+                            ));
+                            vm.heap.alloc_str(seg)
+                        };
+                        l1.insert(
+                            unsafe { *ms_ptr.add(i) as usize },
+                            unsafe { *mt_ptr.add(i) },
+                            id,
+                        );
+                        unsafe { *out_ptr.add(i) = Value::from_str_id(id) };
+                    } else {
+                        let id = vm.heap.alloc_str_slice_uninterned(s_sid, a, b);
+                        unsafe { *out_ptr.add(i) = Value::from_str_id(id) };
+                    }
+                }
+            });
+        }
+        let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const Value, rcount) };
+        return Value::from_obj_id(alloc_array_slice(vm, slice));
+    }
+    let mut all_ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+    {
+        let sb = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_bytes();
+        let mut start = 0usize;
+        loop {
+            if let Some(rel) = find_byte_fast(&sb[start..], sep_b) {
+                let end = start + rel;
+                all_ranges.push((start, end));
+                start = end + 1;
+            } else {
+                all_ranges.push((start, s_len));
+                break;
+            }
+        }
+    }
+    let mut parts = Vec::with_capacity(all_ranges.len());
+    for (a, b) in all_ranges {
+        let seg_len = b - a;
+        if seg_len == 0 {
+            parts.push(Value::from_str_id(0));
+        } else if seg_len <= 32 {
+            parts.push(Value::from_str_id(alloc_short_slice_l1(vm, s_sid, a, b)));
+        } else {
+            let id = vm.heap.alloc_str_slice_uninterned(s_sid, a, b);
+            parts.push(Value::from_str_id(id));
+        }
+    }
+    Value::from_obj_id(vm.heap.alloc_array(parts))
 }
 
 fn regexp_sym_replace(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
