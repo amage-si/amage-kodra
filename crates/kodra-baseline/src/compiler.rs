@@ -4678,9 +4678,9 @@ impl<'a> Emitter<'a> {
                 self.a
                     .mov_rm64(Reg::R11, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
                 self.a.mov_mr64(Reg::Rsp, SAVE_NT_OFF, Reg::R11);
-                // RAX still holds Value::UNDEFINED.bits()!
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT_OFF);
                 self.a
-                    .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rax);
+                    .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::R11);
 
                 // Direct native constructor call: fn_ptr(vm, inst_val, args_ptr, argc)
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);

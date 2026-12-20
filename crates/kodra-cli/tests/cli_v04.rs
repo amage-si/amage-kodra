@@ -60,7 +60,7 @@ fn version_help_explain_and_strict_json_cli_errors() {
     assert_eq!(ver.status.code(), Some(0));
     let s = stdout_str(&ver);
     assert!(s.contains("\"schema_version\":1"));
-    assert!(s.contains("\"version\":\"0.8.0\""));
+    assert!(s.contains("\"version\":\"0.9.0\""));
     assert!(s.contains("\"typescript\""));
 
     let help = run_kodra(&["--help", "--json"]);
@@ -571,7 +571,9 @@ fn p1_p2_integrated_jit_trace_chronological_streams_and_module_export_check() {
     assert!(s.contains("\"jit_trace\":{"), "expected jit_trace in:\n{s}");
     assert!(s.contains("\"event\":\"compiled\""), "expected compiled event in:\n{s}");
     assert!(
-        s.contains("\"tier\":\"spec_loop\"") || s.contains("\"tier\":\"pure_i32\""),
+        s.contains("\"tier\":\"spec_loop\"")
+            || s.contains("\"tier\":\"pure_i32\"")
+            || s.contains("\"tier\":\"boxed_opt\""),
         "expected compiled JIT tier in:\n{s}"
     );
 

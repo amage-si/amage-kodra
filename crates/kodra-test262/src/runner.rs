@@ -476,7 +476,15 @@ fn execute_inner(
     vm.capture_output = true;
     vm.jit_enabled = use_jit;
     if use_jit {
-        vm.set_jit_backend(Box::new(LazyJit::new()));
+        match std::env::var("KODRA_APEX").ok().as_deref() {
+            Some("cranelift") | Some("0") => {
+                vm.set_jit_backend(Box::new(LazyJit::new()));
+            }
+            _ => {
+                // Default in v0.9.0: 100% Zero-Cranelift Kodra Apex (Baseline + Sync Gen + Apex v2 + Loop Compiler + OSR).
+                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
+            }
+        }
     }
     let test_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
     vm.module_state.loader = Some(Box::new(kodra_vm::FileSystemModuleLoader::new(test_dir)));

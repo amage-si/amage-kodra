@@ -42,9 +42,9 @@ pub fn make_vm(use_jit: bool, capture_output: bool) -> Vm {
     }
     if use_jit {
         match env::var("KODRA_APEX").ok().as_deref() {
-            Some("pure") | Some("apex") | Some("1") => {
-                // 100% Zero-Cranelift: Baseline + Kodra Apex Shape-Supercompiler + Loop Compiler.
-                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
+            Some("cranelift") | Some("0") => {
+                // Opt-in Cranelift Tier-2 fallback for head-to-head comparisons.
+                vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
             }
             Some("hybrid") => {
                 vm.set_jit_backend(Box::new(kodra_apex::HybridApexBackend::new(
@@ -52,8 +52,9 @@ pub fn make_vm(use_jit: bool, capture_output: bool) -> Vm {
                 )));
             }
             _ => {
-                // LazyCraneliftJit avoids Cranelift initialization cost on cold/short scripts!
-                vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
+                // Default in v0.9.0: 100% Zero-Cranelift Kodra Apex
+                // (Baseline + Shape-Supercompiler v2 + O(N) Register-Pinned Loop Compiler + OSR).
+                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
             }
         }
     }

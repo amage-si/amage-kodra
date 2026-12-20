@@ -946,6 +946,7 @@ dependencies = [
 name = "kodra-cli"
 version = "0.1.0"
 dependencies = [
+ "kodra-apex",
  "kodra-ast",
  "kodra-bytecode",
  "kodra-diag",
@@ -1001,6 +1002,7 @@ dependencies = [
 name = "kodra-test262"
 version = "0.1.0"
 dependencies = [
+ "kodra-apex",
  "kodra-ast",
  "kodra-bytecode",
  "kodra-jit",

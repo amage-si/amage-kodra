@@ -13,6 +13,7 @@ kodra-ast.workspace = true
 kodra-parser.workspace = true
 kodra-bytecode.workspace = true
 kodra-vm.workspace = true
+kodra-apex.workspace = true
 kodra-jit.workspace = true
 rustc-hash.workspace = true
 rayon = "1.10"

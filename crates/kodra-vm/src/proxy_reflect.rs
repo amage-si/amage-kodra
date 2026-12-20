@@ -5485,12 +5485,18 @@ fn native_realm_invoke(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Valu
     };
 
     // Determine whether the enclosing JS wrapper closure was invoked via `new`.
-    let is_construct = vm
-        .active_frames
-        .iter()
-        .rev()
-        .find(|f| (f.flags & FRAME_NATIVE) == 0)
-        .is_some_and(|f| (f.flags & FRAME_CONSTRUCT) != 0);
+    // Prefer the explicit `new.target !== void 0` boolean passed by `wrapCtor`/`wrapMethod`
+    // (100% accurate even when Baseline/Apex inline `Op::Construct` elides `active_frames` push).
+    let is_construct = args
+        .get(5)
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            vm.active_frames
+                .iter()
+                .rev()
+                .find(|f| (f.flags & FRAME_NATIVE) == 0)
+                .is_some_and(|f| (f.flags & FRAME_CONSTRUCT) != 0)
+        });
 
     if is_proxy && !is_construct {
         return Err(throw_error_kind(
@@ -5557,11 +5563,11 @@ fn ensure_realm_wrap_factories(vm: &mut Vm) -> Result<(Value, Value, Value), Val
   function wrapCtor(rid, origFn, isProxy) {
     if (isProxy) {
       return function Proxy(...args) {
-        return invokeNative(rid, origFn, this, args, 1);
+        return invokeNative(rid, origFn, this, args, 1, new.target !== void 0);
       };
     }
     return function(...args) {
-      return invokeNative(rid, origFn, this, args, 0);
+      return invokeNative(rid, origFn, this, args, 0, new.target !== void 0);
     };
   }
   function wrapEval(rid, isScript) {
@@ -5571,7 +5577,7 @@ fn ensure_realm_wrap_factories(vm: &mut Vm) -> Result<(Value, Value, Value), Val
   }
   function wrapMethod(rid, origFn) {
     return function(...args) {
-      return invokeNative(rid, origFn, this, args, 2);
+      return invokeNative(rid, origFn, this, args, 2, new.target !== void 0);
     };
   }
   return [wrapCtor, wrapEval, wrapMethod];

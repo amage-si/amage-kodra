@@ -10251,8 +10251,9 @@ mod x64_impl {
             self.a
                 .mov_rm64(Reg::R11, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
             self.a.mov_mr64(Reg::Rsp, SAVE_NT_OFF, Reg::R11);
+            self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT_OFF);
             self.a
-                .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rax);
+                .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::R11);
 
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             if cargs_disp == 0 {

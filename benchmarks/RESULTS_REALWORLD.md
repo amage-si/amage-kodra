@@ -7,7 +7,9 @@ Honest evaluation of **`amage-kodra` v0.8.0 (`37ff8c5`)** against **Node.js `v26
 
 ---
 
-## Scorecard Evolution: v0.5.0 → v0.6.1 → v0.7.0 → v0.8.0
+## Scorecard Evolution: v0.5.0 → v0.6.1 → v0.7.0 → v0.8.0 → v0.9.0 (Apex Zero-Cranelift)
+
+> **v0.9.0 update (2026-12-20, Zero-Cranelift `ApexBackend` default on Desktop vs Node `v26.15.0` & Bun `1.4.5`):** **12 / 12 Parity OK**. Without Cranelift at all, `R1_zod` nearly doubled its ratio vs V8 (`0.19× → 0.36×` V8 / `0.43×` Bun), `R6_yaml` jumped to **`0.44×` V8 / `0.55×` Bun** (up from `0.26×`), `R2_marked` rose to `0.33×` V8 / `0.45×` Bun, `R3_acorn` rose to `0.20×` V8, `R4_superjson` rose to `0.22×` V8 / `0.34×` Bun, `L2_join` beat Bun (`1.01×`), `L3_acorn` hit `0.59×` V8 / `0.93×` Bun, and `L5_zod` rose to `0.20×` V8 (up from `0.15×`). See [`RESULTS_V09.md`](RESULTS_V09.md) for the complete `v0.9.0` Zero-Cranelift + Convex C15 6-Way Matrix (`33/33` sweep, `1,429 req/s`).
 
 | Metric | v0.5.0 | v0.6.1 | v0.7.0 | **v0.8.0** | v0.6.1 → v0.8.0 | v0.5.0 → v0.8.0 |
 |---|---:|---:|---:|---:|---:|---:|
