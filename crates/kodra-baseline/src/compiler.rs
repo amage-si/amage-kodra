@@ -18,17 +18,21 @@ use crate::gen_compiler::{
 };
 use crate::helpers::{
     baseline_add_slow, baseline_async_await, baseline_bit_op, baseline_call_ic_resolve_native,
-    baseline_concat_str, baseline_create_closure_arrow_no_uv, baseline_create_closure_with_cells,
-    baseline_define_global_hoist, baseline_define_prop, baseline_eq_checked,
-    baseline_gen_call_yield_star, baseline_gen_flush_cells, baseline_gen_load_cells,
-    baseline_gen_yield_star, baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic,
-    baseline_gt_checked, baseline_gte_checked, baseline_iter_close, baseline_iter_init,
-    baseline_iter_next, baseline_load_str_const_cached, baseline_lt_checked, baseline_lte_checked,
+    baseline_concat_str, baseline_construct_fill_ic, baseline_create_closure_arrow_no_uv,
+    baseline_create_closure_with_cells, baseline_define_global_hoist, baseline_define_prop,
+    baseline_eq_checked, baseline_gen_call_yield_star, baseline_gen_flush_cells,
+    baseline_gen_load_cells, baseline_gen_yield_star, baseline_get_prop_fill_ic,
+    baseline_get_str_elem_fill_ic, baseline_get_super_prop, baseline_gt_checked,
+    baseline_gte_checked, baseline_iter_close, baseline_iter_init, baseline_iter_next,
+    baseline_load_str_const_cached, baseline_load_super_ctor, baseline_load_super_proto,
+    baseline_lt_checked, baseline_lte_checked,
     baseline_record_call_feedback, baseline_resolve_obj_lit_shape, baseline_set_global,
-    baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic, baseline_throw_const_assign,
-    baseline_throw_stack_overflow, baseline_throw_tdz, baseline_to_number, baseline_wrap_promise,
-    register_gen_entry, CallIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell,
-    StrConstCell, StrElemIcCell, AWAIT_STATUS_SUSPEND, CALL_IC_FLAG_JS_SAFE_THIS,
+    baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic, baseline_super_call_direct,
+    baseline_super_call_spread, baseline_throw_const_assign, baseline_throw_derived_return_type,
+    baseline_throw_stack_overflow, baseline_throw_super_twice, baseline_throw_tdz,
+    baseline_throw_this_uninit, baseline_to_number, baseline_wrap_promise, register_gen_entry,
+    CallIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell, StrConstCell,
+    StrElemIcCell, AWAIT_STATUS_SUSPEND, CALL_IC_FLAG_JS_SAFE_THIS,
     CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS, CALL_IC_FLAG_NATIVE, FUSED_YS_BAILOUT_AT_YS,
     FUSED_YS_FALLBACK, FUSED_YS_YIELD, GET_PROP_KIND_FLAGS_MASK, SET_PROP_KIND_FLAGS_MASK,
     YS_STATUS_BAILOUT, YS_STATUS_YIELD,
@@ -39,8 +43,8 @@ use kodra_bytecode::{Chunk, Constant, Op};
 use kodra_diag::JitTier;
 use kodra_vm::heap::{ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, UpvalueState};
 use kodra_vm::jit_fastpaths::{
-    jit_construct_fill_ic, jit_gc_safepoint_prepare, jit_instanceof_fill_ic,
-    jit_materialize_array_iter, jit_new_array_fast, jit_object_spread_fast, JIT_GC_SAFEPOINT_BITS,
+    jit_gc_safepoint_prepare, jit_instanceof_fill_ic, jit_materialize_array_iter,
+    jit_new_array_fast, jit_object_spread_fast, JIT_GC_SAFEPOINT_BITS,
 };
 use kodra_vm::jit_v06_helpers;
 use kodra_vm::{
@@ -213,6 +217,154 @@ const MAX_FAST_ITERS: usize = 16;
 const JIT_STACK_BUDGET_BYTES: usize = 768 * 1024;
 const MAX_BASELINE_REGS: u16 = 512;
 
+/// Zero-alloc fused `super(...)` sequence detected in a derived class constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FusedSuperKind {
+    /// `LoadSuperCtor(0)` + `NewArray(0)` + `ArraySpread(args_reg)` + `ConstructSpread(flags=1)`
+    /// where `args_reg` is the single unescaped `Op::LoadArguments` local (`super(...arguments)`).
+    Arguments,
+    /// `LoadSuperCtor(0)` + `NewArray(0)` + `ArraySpread(rest_reg)` + `ConstructSpread(flags=1)`
+    /// where `rest_reg` is the unescaped `...rest` parameter (`class Child extends Parent {}`).
+    RestParam,
+    /// `LoadSuperCtor(0)` + `NewArray(0)` + `ConstructSpread(flags=1)` (zero-arg `super()`).
+    EmptyArgs,
+}
+
+/// Exhaustive check returning `true` iff instruction `ins` reads OR writes register `reg`.
+fn instr_touches_reg(ins: kodra_bytecode::Instr, reg: u16) -> bool {
+    match ins.op {
+        Op::LoadUndefined
+        | Op::LoadNull
+        | Op::LoadBool
+        | Op::LoadInt
+        | Op::LoadConst
+        | Op::LoadThis
+        | Op::LoadArguments
+        | Op::LoadSuperProto
+        | Op::GetGlobal
+        | Op::TypeofGlobal
+        | Op::GetUpvalue
+        | Op::NewObject
+        | Op::CreateClosure
+        | Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::Inc
+        | Op::Dec
+        | Op::JumpIfFalse
+        | Op::JumpIfTrue
+        | Op::JumpIfNullish
+        | Op::JumpIfNotNullish
+        | Op::LoadImportMeta => ins.dst == reg,
+        Op::LoadSuperCtor => match ins.flags {
+            0 | 1 | 2 | 5 | 12 | 14 | 17 | 18 | 24 => ins.dst == reg,
+            3 | 9 | 13 | 20 | 21 | 22 => ins.dst == reg || ins.a == reg,
+            4 | 8 | 10 => ins.a == reg,
+            6 | 11 | 19 => false,
+            7 | 15 | 16 | 23 | 25 | 26 | 28 => {
+                ins.dst == reg || ins.a == reg || ins.b == reg
+            }
+            27 => {
+                ins.a == reg
+                    || reg == ins.dst
+                    || reg == ins.dst.wrapping_add(1)
+                    || reg == ins.dst.wrapping_add(2)
+            }
+            _ => true,
+        },
+        Op::SetUpvalue | Op::Return | Op::Throw | Op::RequireObjectCoercible => ins.a == reg,
+        Op::Move
+        | Op::AddIntImm
+        | Op::Neg
+        | Op::ToNumber
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::GetProp
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::DeleteProp
+        | Op::GetLength
+        | Op::ForInKeys
+        | Op::IterInit
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::DefineMethod
+        | Op::LtJumpFalse
+        | Op::LteJumpFalse
+        | Op::GtJumpFalse
+        | Op::GteJumpFalse
+        | Op::StrictEqJumpFalse
+        | Op::StrictNeqJumpFalse
+        | Op::Await
+        | Op::WrapPromise
+        | Op::Yield
+        | Op::YieldStar
+        | Op::DynamicImport => ins.dst == reg || ins.a == reg,
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Ushr
+        | Op::Eq
+        | Op::Neq
+        | Op::StrictEq
+        | Op::StrictNeq
+        | Op::Lt
+        | Op::Lte
+        | Op::Gt
+        | Op::Gte
+        | Op::In
+        | Op::Instanceof
+        | Op::GetElem
+        | Op::SetElem
+        | Op::DeleteElem
+        | Op::DefineComputedProp
+        | Op::CallSpread
+        | Op::ConstructSpread
+        | Op::IterNext
+        | Op::IterClose => ins.dst == reg || ins.a == reg || ins.b == reg,
+        Op::CreateClass => ins.dst == reg || ins.a == reg || (ins.b != 0xFFFF && ins.b == reg),
+        Op::NewObjectLiteral => {
+            if ins.dst == reg {
+                return true;
+            }
+            let cnt = ins.flags as u16;
+            reg >= ins.b && reg < ins.b.wrapping_add(cnt)
+        }
+        Op::NewArray | Op::ConcatStr => {
+            if ins.dst == reg {
+                return true;
+            }
+            reg >= ins.a && reg < ins.a.wrapping_add(ins.b)
+        }
+        Op::Call | Op::Construct => {
+            if ins.dst == reg || ins.a == reg {
+                return true;
+            }
+            let argc = ins.flags as u16;
+            reg >= ins.b && reg < ins.b.wrapping_add(argc)
+        }
+        Op::CallThis => {
+            if ins.dst == reg || ins.a == reg || ins.b == reg {
+                return true;
+            }
+            let argc = ins.flags as u16;
+            reg > ins.b && reg <= ins.b.wrapping_add(argc)
+        }
+        Op::PushHandler => ins.a != 0xFFFF && ins.dst == reg,
+        Op::CloseUpvalues => reg >= ins.a,
+        Op::Jump | Op::ReturnUndefined | Op::PopHandler | Op::EndFinally => false,
+    }
+}
+
 /// Static analysis & eligibility check for a chunk.
 struct ChunkPlan {
     frame_regs: usize,
@@ -225,6 +377,16 @@ struct ChunkPlan {
     fast_iter_slot: Vec<i16>,
     /// Register index owning each compact stack-iterator slot `0..fast_iter_regs.len()`.
     fast_iter_regs: Vec<u16>,
+    /// `true` iff the frame needs an immutable copy of incoming `vm.current_new_target` on stack.
+    needs_entry_nt: bool,
+    /// `true` iff the frame needs incoming `(args_ptr, argc)` saved on stack for zero-alloc `super(...)`.
+    needs_entry_args: bool,
+    /// Single `Op::LoadArguments` register bypassed by zero-alloc `super(...arguments)` fusion.
+    fused_arguments_reg: Option<u16>,
+    /// `true` iff `...rest` parameter only feeds fused `super(...rest)` (skips `jit_pack_rest_args`!).
+    skip_pack_rest_param: bool,
+    /// Per-PC fused `super(...)` sequence marker (empty iff no fusions exist in this chunk).
+    fused_super_at: Vec<Option<FusedSuperKind>>,
 }
 
 fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str> {
@@ -233,12 +395,6 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
     }
     if chunk.is_generator {
         return Err("generator");
-    }
-    if chunk.uses_arguments {
-        return Err("uses_arguments");
-    }
-    if chunk.is_derived_ctor {
-        return Err("derived_ctor");
     }
     if chunk.code.is_empty() {
         return Err("empty_chunk");
@@ -261,11 +417,26 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
     let mut captured_locals: Vec<bool> = Vec::new();
     let mut push_handler_count: usize = 0;
     let mut has_sync_iter_init = false;
+    let mut needs_entry_nt = chunk.is_derived_ctor;
+    let mut load_args_count: usize = 0;
+    let mut load_args_pc: usize = 0;
+    let mut load_args_reg: u16 = 0;
 
-    for ins in &chunk.code {
+    for (pc, ins) in chunk.code.iter().enumerate() {
         match ins.op {
-            Op::LoadArguments => return Err("uses_arguments"),
-            Op::LoadSuperProto => return Err("super_proto"),
+            Op::LoadArguments => {
+                if !chunk.is_derived_ctor || (ins.dst as usize) >= frame_regs {
+                    return Err("uses_arguments");
+                }
+                load_args_count += 1;
+                load_args_pc = pc;
+                load_args_reg = ins.dst;
+            }
+            Op::LoadSuperProto => {
+                if (ins.dst as usize) >= frame_regs {
+                    return Err("bad_reg");
+                }
+            }
             Op::DynamicImport | Op::LoadImportMeta => return Err("module_op"),
             Op::Await | Op::WrapPromise => return Err("async_op"),
             Op::Yield | Op::YieldStar => return Err("generator_op"),
@@ -273,10 +444,52 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
                 has_finally = true;
             }
             Op::LoadSuperCtor => {
-                // Only pure scalar/closure-obj sub-ops are eligible (`LoadCallee`, `LoadEmpty`,
-                // `ThrowConstAssign`, `CheckTdz`, `IsNotEmpty`, `CoalesceEmptyToUndef`).
-                if !matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20) {
-                    return Err("super_or_with_op");
+                // Eligible sub-ops:
+                // 0=GetSuperConstructor, 1=LoadNewTarget, 2=LoadCallee, 3=CheckThisInit,
+                // 4=CheckSuperNotCalled, 5=LoadEmpty, 6=ThrowConstAssign, 7=CheckDerivedReturn,
+                // 9=CheckTdz, 13=IsNotEmpty, 20=CoalesceEmptyToUndef, 22=GetSuperProp.
+                match ins.flags {
+                    0 | 1 | 2 | 5 => {
+                        if (ins.dst as usize) >= frame_regs {
+                            return Err("bad_reg");
+                        }
+                        if ins.flags == 1 {
+                            needs_entry_nt = true;
+                        }
+                    }
+                    3 | 9 | 13 | 20 => {
+                        if (ins.dst as usize) >= frame_regs || (ins.a as usize) >= frame_regs {
+                            return Err("bad_reg");
+                        }
+                    }
+                    4 => {
+                        if (ins.a as usize) >= frame_regs {
+                            return Err("bad_reg");
+                        }
+                    }
+                    6 => {}
+                    7 => {
+                        if (ins.dst as usize) >= frame_regs
+                            || (ins.a as usize) >= frame_regs
+                            || (ins.b as usize) >= frame_regs
+                        {
+                            return Err("bad_reg");
+                        }
+                    }
+                    22 => {
+                        if (ins.dst as usize) >= frame_regs
+                            || (ins.a as usize) >= frame_regs
+                            || (ins.b as usize) >= chunk.prop_ics.len()
+                        {
+                            return Err("bad_reg");
+                        }
+                    }
+                    _ => return Err("super_or_with_op"),
+                }
+            }
+            Op::ConstructSpread => {
+                if ins.flags == 1 {
+                    needs_entry_nt = true;
                 }
             }
             Op::PushHandler => {
@@ -387,6 +600,195 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
         return Err("deep_try_catch");
     }
 
+    // Zero-alloc `super(...)` fusion analysis for derived class constructors:
+    // 1. `super(...arguments)` -> bypasses `LoadArguments`, `NewArray`, `ArraySpread`!
+    // 2. `super(...rest)` / default derived ctor -> bypasses `jit_pack_rest_args`, `NewArray`, `ArraySpread`!
+    // 3. `super()` (0 args) -> bypasses `NewArray(0)`!
+    let mut fused_arguments_reg: Option<u16> = None;
+    let mut skip_pack_rest_param = false;
+    let mut fused_super_at: Vec<Option<FusedSuperKind>> = Vec::new();
+    let mut needs_entry_args = false;
+
+    if chunk.is_derived_ctor {
+        let mut is_jump_target = vec![false; code_len];
+        for ins in &chunk.code {
+            match ins.op {
+                Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    is_jump_target[ins.get_u32() as usize] = true;
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    is_jump_target[ins.b as usize] = true;
+                }
+                Op::PushHandler => {
+                    if ins.a != 0xFFFF {
+                        is_jump_target[ins.a as usize] = true;
+                    }
+                    if ins.b != 0xFFFF {
+                        is_jump_target[ins.b as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_cap = |r: u16| -> bool {
+            has_captured_locals && captured_locals.get(r as usize).copied().unwrap_or(false)
+        };
+        let rest_reg_opt = chunk.has_rest_param.then_some(chunk.param_count);
+        let args_reg_opt = (load_args_count == 1
+            && (load_args_reg as usize)
+                >= (chunk.param_count as usize + usize::from(chunk.has_rest_param)))
+        .then_some(load_args_reg);
+
+        let mut arg_sites: Vec<usize> = Vec::new();
+        let mut rest_sites: Vec<usize> = Vec::new();
+        let mut empty_sites: Vec<usize> = Vec::new();
+
+        let mut pc = 0usize;
+        while pc < code_len {
+            let i0 = chunk.code[pc];
+            if i0.op == Op::LoadSuperCtor && i0.flags == 0 {
+                let sc_reg = i0.dst;
+                // 4-op spread candidate: LoadSuperCtor(0) + NewArray(0) + ArraySpread(src) + ConstructSpread(1)
+                if pc + 3 < code_len
+                    && !is_jump_target[pc + 1]
+                    && !is_jump_target[pc + 2]
+                    && !is_jump_target[pc + 3]
+                {
+                    let i1 = chunk.code[pc + 1];
+                    let i2 = chunk.code[pc + 2];
+                    let i3 = chunk.code[pc + 3];
+                    if i1.op == Op::NewArray
+                        && i1.b == 0
+                        && i2.op == Op::ArraySpread
+                        && i2.dst == i1.dst
+                        && i3.op == Op::ConstructSpread
+                        && i3.flags == 1
+                        && i3.a == sc_reg
+                        && i3.b == i1.dst
+                    {
+                        let arr_reg = i1.dst;
+                        let src_reg = i2.a;
+                        let res_reg = i3.dst;
+                        if sc_reg != arr_reg
+                            && sc_reg != src_reg
+                            && arr_reg != src_reg
+                            && !is_cap(sc_reg)
+                            && !is_cap(arr_reg)
+                            && (sc_reg == res_reg || is_reg_dead_from_gen(chunk, pc + 4, sc_reg))
+                            && (arr_reg == res_reg || is_reg_dead_from_gen(chunk, pc + 4, arr_reg))
+                        {
+                            if args_reg_opt == Some(src_reg) {
+                                arg_sites.push(pc);
+                                pc += 4;
+                                continue;
+                            } else if rest_reg_opt == Some(src_reg) {
+                                rest_sites.push(pc);
+                                pc += 4;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // 3-op zero-arg `super()` candidate: LoadSuperCtor(0) + NewArray(0) + ConstructSpread(1)
+                if pc + 2 < code_len && !is_jump_target[pc + 1] && !is_jump_target[pc + 2] {
+                    let i1 = chunk.code[pc + 1];
+                    let i2 = chunk.code[pc + 2];
+                    if i1.op == Op::NewArray
+                        && i1.b == 0
+                        && i2.op == Op::ConstructSpread
+                        && i2.flags == 1
+                        && i2.a == sc_reg
+                        && i2.b == i1.dst
+                    {
+                        let arr_reg = i1.dst;
+                        let res_reg = i2.dst;
+                        if sc_reg != arr_reg
+                            && !is_cap(sc_reg)
+                            && !is_cap(arr_reg)
+                            && (sc_reg == res_reg || is_reg_dead_from_gen(chunk, pc + 3, sc_reg))
+                            && (arr_reg == res_reg || is_reg_dead_from_gen(chunk, pc + 3, arr_reg))
+                        {
+                            empty_sites.push(pc);
+                            pc += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+            pc += 1;
+        }
+
+        // Verify `args_reg` NEVER escapes or mutates anywhere else in the chunk!
+        if let Some(areg) = args_reg_opt {
+            if !arg_sites.is_empty() && !is_cap(areg) {
+                let unescaped = chunk.code.iter().enumerate().all(|(p, &ins)| {
+                    if p == load_args_pc {
+                        return true;
+                    }
+                    if arg_sites.iter().any(|&s| p == s + 2) {
+                        return true;
+                    }
+                    !instr_touches_reg(ins, areg)
+                });
+                if unescaped {
+                    fused_arguments_reg = Some(areg);
+                    needs_entry_args = true;
+                    if fused_super_at.is_empty() {
+                        fused_super_at.resize(code_len, None);
+                    }
+                    for &s in &arg_sites {
+                        fused_super_at[s] = Some(FusedSuperKind::Arguments);
+                    }
+                }
+            }
+        }
+
+        // Verify `rest_reg` NEVER escapes or mutates anywhere else in the chunk!
+        if let Some(rreg) = rest_reg_opt {
+            if !rest_sites.is_empty() && !is_cap(rreg) {
+                let unescaped = chunk.code.iter().enumerate().all(|(p, &ins)| {
+                    if rest_sites.iter().any(|&s| p == s + 2) {
+                        return true;
+                    }
+                    !instr_touches_reg(ins, rreg)
+                });
+                if unescaped {
+                    skip_pack_rest_param = true;
+                    needs_entry_args = true;
+                    if fused_super_at.is_empty() {
+                        fused_super_at.resize(code_len, None);
+                    }
+                    for &s in &rest_sites {
+                        fused_super_at[s] = Some(FusedSuperKind::RestParam);
+                    }
+                }
+            }
+        }
+
+        if !empty_sites.is_empty() {
+            if fused_super_at.is_empty() {
+                fused_super_at.resize(code_len, None);
+            }
+            for &s in &empty_sites {
+                fused_super_at[s] = Some(FusedSuperKind::EmptyArgs);
+            }
+        }
+    }
+
+    // If `uses_arguments` or any `Op::LoadArguments` was present, it MUST have been proven 100% fusible!
+    if (chunk.uses_arguments || load_args_count > 0) && fused_arguments_reg.is_none() {
+        return Err("uses_arguments");
+    }
+
     // Identify registers eligible for zero-alloc stack array iteration (`for (let x of arr)`):
     // written ONLY by sync `Op::IterInit(flags==0)` and read ONLY as `ins.a` of sync
     // `Op::IterNext(flags==0)` / `Op::IterClose(flags & 2 == 0)`, never captured, never params.
@@ -457,11 +859,14 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
                     mark_bad(&mut bad, ins.dst);
                 }
                 Op::LoadSuperCtor => {
-                    if ins.flags != 6 {
+                    if !matches!(ins.flags, 4 | 6) {
                         mark_bad(&mut bad, ins.dst);
                     }
-                    if matches!(ins.flags, 9 | 13 | 20) {
+                    if matches!(ins.flags, 3 | 4 | 7 | 9 | 13 | 20 | 22) {
                         mark_bad(&mut bad, ins.a);
+                    }
+                    if ins.flags == 7 {
+                        mark_bad(&mut bad, ins.b);
                     }
                 }
                 Op::SetUpvalue | Op::Return | Op::Throw | Op::RequireObjectCoercible => {
@@ -569,9 +974,10 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
                 | Op::ReturnUndefined
                 | Op::PopHandler
                 | Op::EndFinally => {}
-                Op::LoadArguments
-                | Op::LoadSuperProto
-                | Op::Await
+                Op::LoadArguments | Op::LoadSuperProto => {
+                    mark_bad(&mut bad, ins.dst);
+                }
+                Op::Await
                 | Op::WrapPromise
                 | Op::Yield
                 | Op::YieldStar
@@ -599,6 +1005,11 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
         captured_locals,
         fast_iter_slot,
         fast_iter_regs,
+        needs_entry_nt,
+        needs_entry_args,
+        fused_arguments_reg,
+        skip_pack_rest_param,
+        fused_super_at,
     })
 }
 
@@ -624,9 +1035,17 @@ pub(crate) fn compile_chunk(
 
     // Compute 16-byte aligned stack frame layout.
     let mut off = FIXED_SPILL_BYTES;
-    let handlers_off = off;
+    let entry_nt_off = off;
+    if plan.needs_entry_nt {
+        off += 8;
+    }
+    let entry_args_off = off;
+    if plan.needs_entry_args {
+        off += 16;
+    }
+    let handlers_off = align_up(off, 8);
     if plan.has_handlers {
-        off += MAX_HANDLERS * 24;
+        off = handlers_off + MAX_HANDLERS * 24;
     }
     let finally_stack_off = align_up(off, 16);
     if plan.has_finally {
@@ -655,6 +1074,7 @@ pub(crate) fn compile_chunk(
             Op::GetProp => n_prop += 1,
             Op::SetProp => n_set += 1,
             Op::Call | Op::CallThis => n_call += 1,
+            Op::ConstructSpread if ins.flags == 1 => n_call += 1,
             _ => {}
         }
     }
@@ -671,6 +1091,8 @@ pub(crate) fn compile_chunk(
         chunk_idx,
         chunk,
         plan,
+        entry_nt_off: entry_nt_off as i32,
+        entry_args_off: entry_args_off as i32,
         handlers_off: handlers_off as i32,
         finally_stack_off: finally_stack_off as i32,
         iters_off: iters_off as i32,
@@ -967,6 +1389,79 @@ fn is_reg_dead_from_gen(chunk: &Chunk, start_pc: usize, reg: u16) -> bool {
                     stack.push(ins.b as usize);
                 }
             }
+            Op::LoadSuperCtor => match ins.flags {
+                0 | 1 | 2 | 5 => {
+                    if ins.dst == reg {
+                        continue;
+                    }
+                    stack.push(p + 1);
+                }
+                3 | 9 | 13 | 20 => {
+                    if ins.a == reg {
+                        return false;
+                    }
+                    if ins.dst == reg {
+                        continue;
+                    }
+                    stack.push(p + 1);
+                }
+                4 => {
+                    if ins.a == reg {
+                        return false;
+                    }
+                    stack.push(p + 1);
+                }
+                6 => continue,
+                7 => {
+                    if ins.a == reg || ins.b == reg {
+                        return false;
+                    }
+                    if ins.dst == reg {
+                        continue;
+                    }
+                    stack.push(p + 1);
+                }
+                22 => {
+                    if ins.dst == reg || ins.a == reg {
+                        return false;
+                    }
+                    stack.push(p + 1);
+                }
+                _ => return false,
+            },
+            Op::ConstructSpread => {
+                if ins.a == reg || ins.b == reg {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::CallSpread => {
+                if ins.a == reg || ins.b == reg || (ins.flags != 0 && ins.dst == reg) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
+            Op::DefineMethod => {
+                if ins.dst == reg || ins.a == reg {
+                    return false;
+                }
+                stack.push(p + 1);
+            }
+            Op::CreateClass => {
+                if ins.a == reg || (ins.b != 0xFFFF && ins.b == reg) {
+                    return false;
+                }
+                if ins.dst == reg {
+                    continue;
+                }
+                stack.push(p + 1);
+            }
             _ => return false,
         }
     }
@@ -1077,6 +1572,11 @@ pub(crate) fn compile_generator_chunk_inner(
         captured_locals: gplan.captured_locals,
         fast_iter_slot: gplan.fast_iter_slot,
         fast_iter_regs: gplan.fast_iter_regs,
+        needs_entry_nt: false,
+        needs_entry_args: false,
+        fused_arguments_reg: None,
+        skip_pack_rest_param: false,
+        fused_super_at: Vec::new(),
     };
 
     let mut n_prop = 0usize;
@@ -1103,6 +1603,8 @@ pub(crate) fn compile_generator_chunk_inner(
         chunk_idx,
         chunk,
         plan,
+        entry_nt_off: 0,
+        entry_args_off: 0,
         handlers_off: handlers_off as i32,
         finally_stack_off: 0,
         iters_off: iters_off as i32,
@@ -1205,6 +1707,8 @@ struct Emitter<'a> {
     chunk_idx: usize,
     chunk: &'a Chunk,
     plan: ChunkPlan,
+    entry_nt_off: i32,
+    entry_args_off: i32,
     handlers_off: i32,
     finally_stack_off: i32,
     iters_off: i32,
@@ -1376,10 +1880,28 @@ impl<'a> Emitter<'a> {
 
         // Pin callee-saved registers
         self.a.mov_rr(Reg::Rbx, Reg::Rdi); // vm_ptr
-        self.a.mov_rr(Reg::R14, Reg::Rsi); // this_val
+        if self.chunk.is_derived_ctor {
+            // ECMA-262 §10.2.1: derived constructors always begin with uninitialized `this` (TDZ sentinel).
+            self.a.mov_r_imm64(Reg::R14, Value::EMPTY.bits());
+        } else {
+            self.a.mov_rr(Reg::R14, Reg::Rsi); // this_val
+        }
         self.a.lea(Reg::R13, Reg::Rsp, self.regs_off); // regs_base
         self.a.lea(Reg::R15, Reg::Rsp, self.args_off); // scratch_args
         // Note: RDX = args_ptr, ECX = argc stay live through steps below.
+
+        // Save incoming `(args_ptr, argc)` for zero-alloc fused `super(...arguments)` / `super(...rest)`
+        if self.plan.needs_entry_args {
+            self.a.mov_mr64(Reg::Rsp, self.entry_args_off, Reg::Rdx);
+            self.a.mov32_rr(Reg::R8, Reg::Rcx); // zero-extend argc to u64
+            self.a.mov_mr64(Reg::Rsp, self.entry_args_off + 8, Reg::R8);
+        }
+        // Save immutable incoming `vm.current_new_target` for `new.target` and `super(...)`
+        if self.plan.needs_entry_nt {
+            self.a
+                .mov_rm64(Reg::Rax, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
+            self.a.mov_mr64(Reg::Rsp, self.entry_nt_off, Reg::Rax);
+        }
 
         // Initialize regs[0..frame_regs] = Value::UNDEFINED
         let n_regs = self.plan.frame_regs;
@@ -1419,8 +1941,8 @@ impl<'a> Emitter<'a> {
             self.a.bind_label(args_done);
         }
 
-        // Pack `...rest` parameter into regs[param_count] if present
-        if self.chunk.has_rest_param {
+        // Pack `...rest` parameter into regs[param_count] if present (skipped when 100% fused into `super(...rest)`!)
+        if self.chunk.has_rest_param && !self.plan.skip_pack_rest_param {
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             self.a.mov_rr(Reg::Rsi, Reg::Rdx); // args_ptr
             self.a.mov32_rr(Reg::Rdx, Reg::Rcx); // argc
@@ -1631,7 +2153,11 @@ impl<'a> Emitter<'a> {
         self.emit_tier_promote_check();
 
         // 3. Transient GC safepoint exit (cold stub out-of-line!)
-        if !self.plan.has_captured_locals && !self.chunk.has_rest_param {
+        if !self.plan.has_captured_locals
+            && !self.chunk.has_rest_param
+            && !self.chunk.is_derived_ctor
+            && !self.plan.needs_entry_args
+        {
             let do_gc = self.a.create_label();
             let no_gc = self.a.create_label();
             self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
@@ -1955,12 +2481,29 @@ impl<'a> Emitter<'a> {
         self.a.cmp_ri(Reg::Rcx, self.max_direct_depth as i32);
         self.a.jcc(Cc::Ae, self.stack_ovf_lbl);
 
-        // Save & update jit_closure_obj, jit_closure_uv_ptr, jit_depth
+        // Save & update jit_closure_obj, jit_closure_uv_ptr (skip save/restore when caller has 0 upvalues!),
+        // jit_depth, and current_new_target (clear to UNDEFINED when caller could have been `new`-ed!).
+        let save_uv = !self.chunk.upvalues.is_empty();
+        let clear_nt = !self.chunk.is_arrow
+            && !self.chunk.is_method
+            && !self.chunk.is_generator
+            && !self.chunk.is_async;
+
         self.a.mov_rm32(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
         self.a.mov_mr32(Reg::Rsp, SAVE_COBJ_OFF, Reg::Rdx);
-        self.a
-            .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
-        self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::Rdx);
+        if save_uv {
+            self.a
+                .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+            self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::Rdx);
+        }
+        if clear_nt {
+            self.a
+                .mov_rm64(Reg::Rdx, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
+            self.a.mov_mr64(Reg::Rsp, SAVE_NT_OFF, Reg::Rdx);
+            self.a.mov_r_imm64(Reg::Rdx, Value::UNDEFINED.bits());
+            self.a
+                .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rdx);
+        }
         self.a.mov_mr64(Reg::Rsp, SAVE_DEPTH_OFF, Reg::Rcx);
 
         self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rax); // low 32 bits of callee_bits = oid
@@ -1992,9 +2535,16 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
         self.a.mov_rm32(Reg::Rdx, Reg::Rsp, SAVE_COBJ_OFF);
         self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
-        self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
-        self.a
-            .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
+        if save_uv {
+            self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
+            self.a
+                .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
+        }
+        if clear_nt {
+            self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_NT_OFF);
+            self.a
+                .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rcx);
+        }
 
         self.a.bind_label(after_call);
         self.reload_objs_ptr();
@@ -2347,12 +2897,78 @@ impl<'a> Emitter<'a> {
         self.a.bind_label(fallback_call);
     }
 
+    /// Emit zero-alloc fused `super(...)` call (`super(...arguments)` / `super(...rest)` / `super()`).
+    /// Bypasses `Arguments`/`rest` heap array, `NewArray(0)`, and `ArraySpread`, forwarding the
+    /// raw prologue `(args_ptr, argc)` directly to `baseline_super_call_direct`.
+    fn emit_fused_super_call(&mut self, pc: usize, kind: FusedSuperKind) -> usize {
+        let (span, dst, mode) = match kind {
+            FusedSuperKind::Arguments => (4usize, self.chunk.code[pc + 3].dst, 1u32),
+            FusedSuperKind::RestParam => (4usize, self.chunk.code[pc + 3].dst, 2u32),
+            FusedSuperKind::EmptyArgs => (3usize, self.chunk.code[pc + 2].dst, 0u32),
+        };
+        debug_assert!(self.call_arena_idx < self.call_arena_len);
+        let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
+        self.call_arena_idx += 1;
+
+        self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+        self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64); // arg2: cell_ptr
+        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.entry_nt_off); // arg3: entry new.target
+
+        match kind {
+            FusedSuperKind::EmptyArgs => {
+                self.a.xor32_rr(Reg::Rcx, Reg::Rcx); // arg4: args_ptr = null
+                self.a.xor32_rr(Reg::R8, Reg::R8); // arg5: argc = 0
+            }
+            FusedSuperKind::Arguments => {
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, self.entry_args_off); // arg4: args_ptr
+                self.a.mov_rm64(Reg::R8, Reg::Rsp, self.entry_args_off + 8); // arg5: argc
+            }
+            FusedSuperKind::RestParam => {
+                let p = self.chunk.param_count as i32;
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, self.entry_args_off); // args_ptr
+                self.a.mov_rm64(Reg::R8, Reg::Rsp, self.entry_args_off + 8); // argc
+                if p > 0 {
+                    let empty_rest = self.a.create_label();
+                    let ready = self.a.create_label();
+                    self.a.cmp_ri(Reg::R8, p);
+                    self.a.jcc(Cc::Be, empty_rest);
+                    self.a.sub_ri(Reg::R8, p);
+                    self.a.add_ri(Reg::Rcx, p * 8);
+                    self.a.jmp(ready);
+                    self.a.bind_label(empty_rest);
+                    self.a.xor32_rr(Reg::Rcx, Reg::Rcx);
+                    self.a.xor32_rr(Reg::R8, Reg::R8);
+                    self.a.bind_label(ready);
+                }
+            }
+        }
+        self.a.mov_r_imm32(Reg::R9, mode); // arg6: mode
+        self.a
+            .call_abs(baseline_super_call_direct as *const () as usize);
+        self.reload_objs_ptr();
+        self.check_exc(Reg::Rax);
+        self.store_reg_val(dst, Reg::Rax);
+        span
+    }
+
     /// Emit all bytecode instructions in `chunk.code`.
     fn emit_body(&mut self) {
         let code_len = self.chunk.code.len();
-        for pc in 0..code_len {
+        let mut pc = 0usize;
+        while pc < code_len {
             let lbl = self.pc_labels[pc];
             self.a.bind_label(lbl);
+            if self.mode == CompileMode::Normal {
+                if let Some(Some(kind)) = self.plan.fused_super_at.get(pc).copied() {
+                    let span = self.emit_fused_super_call(pc, kind);
+                    for k in 1..span {
+                        let slbl = self.pc_labels[pc + k];
+                        self.a.bind_label(slbl);
+                    }
+                    pc += span;
+                    continue;
+                }
+            }
             let ins = self.chunk.code[pc];
             if self.mode == CompileMode::Generator
                 && self.fused_call_ys.get(pc).copied().unwrap_or(false)
@@ -2361,6 +2977,7 @@ impl<'a> Emitter<'a> {
                 self.emit_fused_call_yield_star_prefix(pc, ins, ys_ins);
             }
             self.emit_instr(pc, ins);
+            pc += 1;
         }
         // Implicit fallthrough return undefined
         self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
@@ -2445,6 +3062,22 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::R14);
             }
             Op::LoadSuperCtor => match ins.flags {
+                0 => {
+                    // ECMA-262 §13.3.7.2 GetSuperConstructor(): live [[GetPrototypeOf]] of active ctor
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(baseline_load_super_ctor as *const () as usize);
+                    self.store_reg_val(ins.dst, Reg::Rax);
+                }
+                1 => {
+                    // LoadNewTarget (`new.target`)
+                    if self.mode == CompileMode::Generator {
+                        self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                    } else {
+                        self.a.mov_rm64(Reg::Rax, Reg::Rsp, self.entry_nt_off);
+                    }
+                    self.store_reg_val(ins.dst, Reg::Rax);
+                }
                 2 => {
                     // LoadCallee (Named Function Expression)
                     let is_undef = self.a.create_label();
@@ -2460,6 +3093,41 @@ impl<'a> Emitter<'a> {
                     self.a.bind_label(done);
                     self.store_reg_val(ins.dst, Reg::Rax);
                 }
+                3 => {
+                    // CheckThisInit (derived class constructor `this` TDZ check)
+                    let uninit_slow = self.a.create_label();
+                    self.load_reg_val(Reg::Rax, ins.a);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, uninit_slow);
+                    self.store_reg_val(ins.dst, Reg::Rax);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(uninit_slow);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(baseline_throw_this_uninit as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.jmp(self.exc_lbl);
+                    self.a.leave_cold();
+                }
+                4 => {
+                    // CheckSuperNotCalled (`super()` may only be called once)
+                    let twice_slow = self.a.create_label();
+                    self.load_reg_val(Reg::Rax, ins.a);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, twice_slow);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(twice_slow);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(baseline_throw_super_twice as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.jmp(self.exc_lbl);
+                    self.a.leave_cold();
+                }
                 5 => {
                     // LoadEmpty
                     self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
@@ -2472,6 +3140,42 @@ impl<'a> Emitter<'a> {
                         .call_abs(baseline_throw_const_assign as *const () as usize);
                     self.reload_objs_ptr();
                     self.a.jmp(self.exc_lbl);
+                }
+                7 => {
+                    // CheckDerivedReturn (ECMA-262 §10.2.1: obj -> ret, undefined -> initialized this, else TypeError)
+                    let bad_type = self.a.create_label();
+                    let uninit_slow = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.load_reg_val(Reg::Rax, ins.a); // ret_v
+                    self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                    self.a.jcc(Cc::E, done);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::UNDEFINED.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, bad_type);
+                    self.load_reg_val(Reg::Rax, ins.b); // this_v
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, uninit_slow);
+                    self.a.bind_label(done);
+                    self.store_reg_val(ins.dst, Reg::Rax);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(bad_type);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(baseline_throw_derived_return_type as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.jmp(self.exc_lbl);
+
+                    self.a.bind_label(uninit_slow);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(baseline_throw_this_uninit as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.jmp(self.exc_lbl);
+                    self.a.leave_cold();
                 }
                 9 => {
                     // CheckTdz
@@ -2509,8 +3213,28 @@ impl<'a> Emitter<'a> {
                     self.a.cmovcc(Cc::E, Reg::Rax, Reg::Rdx);
                     self.store_reg_val(ins.dst, Reg::Rax);
                 }
+                22 => {
+                    // GetSuperProp (`super.prop` / `super.method()`)
+                    self.load_reg_val(Reg::Rsi, ins.dst); // arg2: super_proto
+                    self.load_reg_val(Reg::Rdx, ins.a); // arg3: receiver (`this`)
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+                    self.a.mov_r_imm32(Reg::Rcx, self.chunk_idx as u32); // arg4: chunk_idx
+                    self.a.mov_r_imm32(Reg::R8, ins.b as u32); // arg5: ic_idx
+                    self.a
+                        .call_abs(baseline_get_super_prop as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.store_reg_val(ins.dst, Reg::Rax);
+                }
                 _ => unreachable!("filtered in analyze_eligibility"),
             },
+            Op::LoadSuperProto => {
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_rr(Reg::Rsi, Reg::R14); // this_bits
+                self.a
+                    .call_abs(baseline_load_super_proto as *const () as usize);
+                self.store_reg_val(ins.dst, Reg::Rax);
+            }
 
             // ---- Globals & Upvalues ----
             Op::GetGlobal => {
@@ -4585,6 +5309,7 @@ impl<'a> Emitter<'a> {
 
                 let refill = self.a.create_label();
                 let have_free = self.a.create_label();
+                let direct_derived = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
@@ -4629,6 +5354,10 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ae, self.stack_ovf_lbl);
                 self.a.cmp_ri(Reg::Rcx, self.max_direct_depth as i32);
                 self.a.jcc(Cc::Ae, self.stack_ovf_lbl);
+
+                // Direct derived class constructor (`cell.direct_ok == 2`): skip slab alloc, pass `Value::EMPTY`!
+                self.a.cmp_m32_i(Reg::R8, 12, 2);
+                self.a.jcc(Cc::E, direct_derived);
 
                 // Step 6: Pop inst_oid from vm.jit_free_buf (straight-line when non-empty!)
                 self.a.mov_rm32(Reg::Rax, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
@@ -4719,6 +5448,58 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
 
                 self.a.enter_cold();
+                // Direct derived class constructor call (`cell.direct_ok == 2`, zero upvalues):
+                // skips slab allocation, passes `Value::EMPTY`, returns derived ctor's validated `RAX` directly!
+                self.a.bind_label(direct_derived);
+                let save_uv = !self.chunk.upvalues.is_empty();
+                self.a.mov_mr64(Reg::Rsp, SAVE_DEPTH_OFF, Reg::Rcx);
+                self.a.add_ri(Reg::Rcx, 1);
+                self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+
+                self.a.mov_rm32(Reg::R11, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+                self.a.mov_mr32(Reg::Rsp, SAVE_COBJ_OFF, Reg::R11);
+                self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx); // ctor_oid
+
+                if save_uv {
+                    self.a
+                        .mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+                    self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::R11);
+                }
+                self.a.mov_mi64_sext(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, 0);
+
+                self.a
+                    .mov_rm64(Reg::R11, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
+                self.a.mov_mr64(Reg::Rsp, SAVE_NT_OFF, Reg::R11);
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT_OFF);
+                self.a
+                    .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::R11);
+
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rsi, Value::EMPTY.bits());
+                if cargs_disp == 0 {
+                    self.a.mov_rr(Reg::Rdx, cargs_base);
+                } else {
+                    self.a.lea(Reg::Rdx, cargs_base, cargs_disp);
+                }
+                self.a.mov_r_imm32(Reg::Rcx, argc as u32);
+                self.a.call_r(Reg::R10);
+
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_DEPTH_OFF);
+                self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+                self.a.mov_rm32(Reg::Rdx, Reg::Rsp, SAVE_COBJ_OFF);
+                self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
+                if save_uv {
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_UVP_OFF);
+                    self.a
+                        .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
+                }
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_NT_OFF);
+                self.a
+                    .mov_mr64(Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF, Reg::Rcx);
+                self.reload_objs_ptr();
+                self.check_exc(Reg::Rax);
+                self.a.jmp(done);
+
                 self.a.bind_label(refill);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
@@ -4734,7 +5515,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_DEPTH_OFF);
                 self.a.jmp(have_free);
 
-                // Slow path: jit_construct_fill_ic(vm, cell_ptr, callee, args_ptr, argc, site)
+                // Slow path: baseline_construct_fill_ic(vm, cell_ptr, callee, args_ptr, argc, site)
                 self.a.bind_label(slow);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
@@ -4747,19 +5528,32 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm32(Reg::R8, argc as u32);
                 self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
                 self.a
-                    .call_abs(jit_construct_fill_ic as *const () as usize);
+                    .call_abs(baseline_construct_fill_ic as *const () as usize);
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
                 self.a.leave_cold();
             }
             Op::ConstructSpread => {
-                self.load_reg_val(Reg::Rsi, ins.a);
-                self.load_reg_val(Reg::Rdx, ins.b);
-                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
-                self.a
-                    .call_abs(jit_v06_helpers::jit_construct_spread as *const () as usize);
+                if self.mode == CompileMode::Normal && ins.flags == 1 {
+                    debug_assert!(self.call_arena_idx < self.call_arena_len);
+                    let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
+                    self.call_arena_idx += 1;
+                    self.load_reg_val(Reg::Rdx, ins.a); // arg3: callee (super ctor)
+                    self.load_reg_val(Reg::Rcx, ins.b); // arg4: args_arr
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+                    self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64); // arg2: cell_ptr
+                    self.a.mov_rm64(Reg::R8, Reg::Rsp, self.entry_nt_off); // arg5: entry new.target
+                    self.a
+                        .call_abs(baseline_super_call_spread as *const () as usize);
+                } else {
+                    self.load_reg_val(Reg::Rsi, ins.a);
+                    self.load_reg_val(Reg::Rdx, ins.b);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
+                    self.a
+                        .call_abs(jit_v06_helpers::jit_construct_spread as *const () as usize);
+                }
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.store_reg_val(ins.dst, Reg::Rax);
@@ -5309,11 +6103,13 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
 
+            // Bypassed `Op::LoadArguments` when 100% fused into zero-alloc `super(...arguments)`!
+            Op::LoadArguments => {
+                debug_assert_eq!(self.plan.fused_arguments_reg, Some(ins.dst));
+            }
+
             // Ineligible ops rejected by `analyze_eligibility` / `analyze_gen_eligibility`
-            Op::LoadArguments
-            | Op::LoadSuperProto
-            | Op::DynamicImport
-            | Op::LoadImportMeta => {
+            Op::DynamicImport | Op::LoadImportMeta => {
                 unreachable!("ineligible op {:?} reached baseline emitter", ins.op);
             }
         }

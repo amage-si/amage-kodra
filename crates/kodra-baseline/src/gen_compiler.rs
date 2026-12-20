@@ -209,7 +209,11 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
     for ins in &chunk.code {
         match ins.op {
             Op::LoadArguments => return Err("uses_arguments"),
-            Op::LoadSuperProto => return Err("super_proto"),
+            Op::LoadSuperProto => {
+                if (ins.dst as usize) >= frame_regs {
+                    return Err("bad_reg");
+                }
+            }
             Op::DynamicImport | Op::LoadImportMeta => return Err("module_op"),
             Op::Await | Op::WrapPromise => {
                 if !is_async_fn {
@@ -222,8 +226,15 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 }
             }
             Op::LoadSuperCtor => {
-                // Reject `eval`, `with`, `super`, `using` (only allow pure scalar/NFE sub-ops).
-                if !matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20) {
+                // Reject `eval`, `with`, `using` (allow pure scalar/NFE/`new.target`/`GetSuperProp` sub-ops).
+                if ins.flags == 22 {
+                    if (ins.dst as usize) >= frame_regs
+                        || (ins.a as usize) >= frame_regs
+                        || (ins.b as usize) >= chunk.prop_ics.len()
+                    {
+                        return Err("bad_reg");
+                    }
+                } else if !matches!(ins.flags, 1 | 2 | 5 | 6 | 9 | 13 | 20) {
                     return Err("super_eval_or_with_op");
                 }
             }
@@ -406,7 +417,7 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                     if ins.flags != 6 {
                         mark_bad(&mut bad, ins.dst);
                     }
-                    if matches!(ins.flags, 9 | 13 | 20) {
+                    if matches!(ins.flags, 9 | 13 | 20 | 22) {
                         mark_bad(&mut bad, ins.a);
                     }
                 }
@@ -517,8 +528,10 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 | Op::ReturnUndefined
                 | Op::PopHandler
                 | Op::EndFinally => {}
+                Op::LoadSuperProto => {
+                    mark_bad(&mut bad, ins.dst);
+                }
                 Op::LoadArguments
-                | Op::LoadSuperProto
                 | Op::Yield
                 | Op::YieldStar
                 | Op::DynamicImport
