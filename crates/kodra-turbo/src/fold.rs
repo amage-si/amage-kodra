@@ -436,6 +436,24 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                 // ---- Conversions & Speculative Guards ----
                 Op::GuardI32 { val, .. } => match def_op(func, val) {
                     Some(Op::BoxI32 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    Some(Op::BoxF64 { val: inner }) => match def_op(func, inner) {
+                        // `I32ToF64(x)` is ALWAYS a finite exact i32 and NEVER `-0.0`!
+                        Some(Op::I32ToF64 { val: raw_i }) => FoldAction::ReplaceWith(raw_i),
+                        Some(Op::ConstF64(bits)) => {
+                            let f = f64::from_bits(bits);
+                            if bits != (-0.0f64).to_bits()
+                                && f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= (i32::MIN as f64)
+                                && f <= (i32::MAX as f64)
+                            {
+                                FoldAction::RewriteOp(Op::ConstI32(f as i32))
+                            } else {
+                                FoldAction::None
+                            }
+                        }
+                        _ => FoldAction::None,
+                    },
                     Some(Op::ConstTagged(bits)) => match Value::from_bits(bits).as_int() {
                         Some(k) => FoldAction::RewriteOp(Op::ConstI32(k)),
                         None => FoldAction::None,
@@ -1503,5 +1521,57 @@ mod tests {
                 else_args: ValueRange::EMPTY,
             }
         );
+    }
+
+    #[test]
+    fn fold_v3_guard_i32_from_exact_f64_preserves_neg_zero_frac_and_overflow_deopts() {
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 0,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, i0) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt }, 1);
+        let (_, f_from_i) = f.push_inst(entry, Op::I32ToF64 { val: i0 }, 2);
+        let (_, bf_from_i) = f.push_inst(entry, Op::BoxF64 { val: f_from_i }, 3);
+        let (_, g_roundtrip) = f.push_inst(entry, Op::GuardI32 { val: bf_from_i, deopt }, 4);
+
+        let (_, c42f) = f.push_inst(entry, Op::ConstF64(42.0f64.to_bits()), 5);
+        let (_, b42f) = f.push_inst(entry, Op::BoxF64 { val: c42f }, 6);
+        let (_, _g42) = f.push_inst(entry, Op::GuardI32 { val: b42f, deopt }, 7);
+
+        // These 4 MUST NOT fold (`-0.0`, fractional `3.5`, out-of-range `1e12`, `NaN`)!
+        for (k, bits) in [
+            (-0.0f64).to_bits(),
+            3.5f64.to_bits(),
+            1e12f64.to_bits(),
+            f64::NAN.to_bits(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, cf) = f.push_inst(entry, Op::ConstF64(bits), 10 + (k as u32) * 3);
+            let (_, bf) = f.push_inst(entry, Op::BoxF64 { val: cf }, 11 + (k as u32) * 3);
+            let (_, _) = f.push_inst(entry, Op::GuardI32 { val: bf, deopt }, 12 + (k as u32) * 3);
+        }
+        let (_, out) = f.push_inst(entry, Op::BoxI32 { val: g_roundtrip }, 30);
+        f.push_inst(entry, Op::Return { val: out }, 31);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-fold GuardI32(BoxF64) IR must verify");
+
+        assert!(fold_constants(&mut f));
+        verify_func(&f).expect("post-fold GuardI32(BoxF64) IR must verify");
+
+        // `g_roundtrip` replaced with `i0`, `_g42` folded to `ConstI32(42)`,
+        // while `i0` + 4 non-i32 BoxF64 guards = 5 `GuardI32` survive!
+        assert_eq!(count_op(&f, |op| matches!(op, Op::GuardI32 { .. })), 5);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstI32(42))), 1);
+        assert!(f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .any(|&id| f.insts[id.idx()].op == Op::BoxI32 { val: i0 }));
     }
 }

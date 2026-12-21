@@ -1095,6 +1095,21 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     if has_poly_ic && (has_loop || (ch.code.len() <= 80 && call_count >= 1)) {
         return true;
     }
+    // Compact monomorphic compute loops (e.g. `resumoCobranca` in `04_resumo_cobranca`: 42 ops,
+    // 6 PropICs, 0 calls — unboxed XMM/GPR accumulators beat both Tier-2 and Bun!).
+    if has_loop && call_count == 0 && ch.code.len() <= 60 && ch.prop_ics.len() >= 4 {
+        return true;
+    }
+    // Compact higher-order closure composition callbacks (e.g. `(x) => calc(x)` + `calc` in
+    // `11_closures`: inlines the entire nested closure chain via `GuardClosureChunk` +
+    // `LoadCalleeUpvalue` into a single 0-call, 0-spill function!).
+    if !has_loop
+        && !ch.upvalues.is_empty()
+        && ((ch.code.len() <= 35 && call_count >= 2)
+            || (ch.code.len() <= 10 && call_count == 1 && ch.prop_ics.is_empty()))
+    {
+        return true;
+    }
     let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
         fbs.iter().any(|fb| {
             fb.entries[..(fb.len as usize).min(4)]
@@ -1104,6 +1119,8 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     });
     // Compact provably self-recursive AST/tree walkers (`evalAst`, `evalTree`, `cloneInvert`,
     // `transformTree`) that dispatch on node properties (2+ prop ICs) and recurse via `Call`.
+    // Note: keep `ch.prop_ics.len() >= 2` so pure-integer recursive math (`fib(n)`) stays on
+    // Tier-2's raw-register i32 direct-call fast path!
     ch.code.len() <= 60
         && ch.prop_ics.len() >= 2
         && call_count >= 1

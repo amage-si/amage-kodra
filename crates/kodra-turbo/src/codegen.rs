@@ -2006,17 +2006,47 @@ impl<'a> Emitter<'a> {
             }
             Op::GuardI32 { val, deopt } => {
                 let dlbl = self.deopt_label(deopt);
+                let check_f64 = self.a.create_label();
+                let done = self.a.create_label();
                 let vr = self.ensure_gpr(val, SCRATCH_GPR0);
                 self.a.mov_rr(SCRATCH_GPR1, vr);
                 self.a.shr_ri(SCRATCH_GPR1, 48);
                 self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
-                self.a.jcc(Cc::Ne, dlbl);
+                self.a.jcc(Cc::B, check_f64);
+                self.a.jcc(Cc::A, dlbl);
                 if let Loc::Gpr(d) = self.loc_of(res) {
                     self.a.mov32_rr(d, vr);
                 } else {
                     self.a.mov32_rr(SCRATCH_GPR0, vr);
                     self.store_gpr32(res, SCRATCH_GPR0);
                 }
+                self.a.bind_label(done);
+
+                // Cold exact-integer IEEE-754 f64 fallback (`3.0` -> `3`, rejects `-0.0`,
+                // fractions, `NaN`, `Inf`, and out-of-`i32`-range doubles without deopt storms!).
+                self.a.enter_cold();
+                self.a.bind_label(check_f64);
+                let ok_f64 = self.a.create_label();
+                self.a.movq_xmm_r64(SCRATCH_XMM0, vr);
+                self.a.cvttsd2si_r32_xmm(SCRATCH_GPR1, SCRATCH_XMM0);
+                self.a.cvtsi2sd_xmm_r32(SCRATCH_XMM1, SCRATCH_GPR1);
+                self.a.ucomisd(SCRATCH_XMM0, SCRATCH_XMM1);
+                self.a.jp(dlbl);
+                self.a.jcc(Cc::Ne, dlbl);
+                self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+                self.a.jcc(Cc::Ne, ok_f64);
+                // Reject `-0.0` (sign bit 63 set):
+                self.a.test_rr(vr, vr);
+                self.a.jcc(Cc::S, dlbl);
+                self.a.bind_label(ok_f64);
+                if let Loc::Gpr(d) = self.loc_of(res) {
+                    self.a.mov32_rr(d, SCRATCH_GPR1);
+                } else {
+                    self.a.mov32_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.store_gpr32(res, SCRATCH_GPR0);
+                }
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::GuardNumberAsF64 { val, deopt } => {
                 let dlbl = self.deopt_label(deopt);

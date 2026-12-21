@@ -3189,7 +3189,11 @@ impl<'a> SsaBuilder<'a> {
                     if let Some(cch) = self.vm.program.chunks.get(cidx) {
                         let plain_helper = !is_method && cch.upvalues.is_empty();
                         let pea_closure_target = has_local_alloc_arg && cch.code.len() <= 100;
-                        if plain_helper || pea_closure_target {
+                        // Compact non-method closure helpers (e.g. `applyDiscount`/`applyTax`/
+                        // `addFee` in higher-order middleware pipelines): inline directly via
+                        // `GuardClosureChunk` + `LoadCalleeUpvalue`!
+                        let tiny_closure_helper = !is_method && cch.code.len() <= 24;
+                        if plain_helper || pea_closure_target || tiny_closure_helper {
                             target_chunk = Some(cidx);
                             guard_callee_bits = Some(0); // sentinel: use GuardClosureChunk
                             if !cch.upvalues.is_empty() {

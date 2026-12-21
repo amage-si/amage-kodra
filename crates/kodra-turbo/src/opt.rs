@@ -980,12 +980,18 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
         }
     }
 
+    let mut i32_demanded: FxHashSet<ValueId> = FxHashSet::default();
     let mut numeric_demanded: FxHashSet<ValueId> = FxHashSet::default();
     let mut guarded_numeric_block: FxHashMap<ValueId, BlockId> = FxHashMap::default();
     for &bb in &rpo {
         for &iid in &func.blocks[bb.idx()].insts {
             match func.insts[iid.idx()].op {
-                Op::GuardNumberAsF64 { val, .. } | Op::GuardI32 { val, .. } => {
+                Op::GuardI32 { val, .. } => {
+                    i32_demanded.insert(val);
+                    numeric_demanded.insert(val);
+                    guarded_numeric_block.entry(val).or_insert(bb);
+                }
+                Op::GuardNumberAsF64 { val, .. } => {
                     numeric_demanded.insert(val);
                     guarded_numeric_block.entry(val).or_insert(bb);
                 }
@@ -998,6 +1004,19 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
             || guarded_numeric_block
                 .get(&v)
                 .is_some_and(|&gbb| dominates(&idom, gbb, bb))
+    };
+    let is_upvalue_load = |f: &TurboFunc, v: ValueId| -> bool {
+        matches!(
+            def_op(f, v),
+            Some(
+                Op::LoadUpvalue { .. }
+                    | Op::LoadClosedUpvalue { .. }
+                    | Op::LoadCalleeUpvalue { .. }
+            )
+        )
+    };
+    let is_box_f64 = |f: &TurboFunc, v: ValueId| -> bool {
+        matches!(def_op(f, v), Some(Op::BoxF64 { .. }))
     };
 
     let push_new = |f: &mut TurboFunc, bb: BlockId, pc: u32, op: Op, out: &mut Vec<InstId>| -> ValueId {
@@ -1041,16 +1060,40 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
             let inst = func.insts[iid.idx()];
             let pc = inst.bytecode_pc;
             match inst.op {
-                // 1. GenericAdd -> unboxed AddF64 when both sides are numeric, result is demanded
-                // numeric, or inside a hot numeric accumulation loop where at least one side is
-                // already proven/guarded numeric (never when a side is a string!).
+                // 1a. GenericAdd demanded as Int32 (e.g. `(depth + seed) % 3` in `buildAst`!) ->
+                //     keep in `Int32` (`AddI32Checked + BoxI32`) instead of widening to `BoxF64`!
+                Op::GenericAdd { a, b, deopt }
+                    if deopt.is_some()
+                        && !str_vals.contains(&a)
+                        && !str_vals.contains(&b)
+                        && i32_demanded.contains(&inst.result) =>
+                {
+                    let ai = push_new(func, bb, pc, Op::GuardI32 { val: a, deopt }, &mut new_insts);
+                    let bi = push_new(func, bb, pc, Op::GuardI32 { val: b, deopt }, &mut new_insts);
+                    let sum = push_new(
+                        func,
+                        bb,
+                        pc,
+                        Op::AddI32Checked { a: ai, b: bi, deopt },
+                        &mut new_insts,
+                    );
+                    func.insts[iid.idx()].op = Op::BoxI32 { val: sum };
+                    func.values[inst.result.idx()].ty = ValueType::Int32;
+                    new_insts.push(iid);
+                    changed = true;
+                    continue;
+                }
+                // 1b. GenericAdd -> unboxed AddF64 when both sides are numeric, result is demanded
+                // numeric, inside a hot numeric loop, or F64 + captured numeric upvalue (`amt + fee`)!
                 Op::GenericAdd { a, b, deopt }
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
                         && ((is_dom_numeric(a, bb) && is_dom_numeric(b, bb))
                             || numeric_demanded.contains(&inst.result)
-                            || (in_loop && (is_dom_numeric(a, bb) || is_dom_numeric(b, bb)))) =>
+                            || (in_loop && (is_dom_numeric(a, bb) || is_dom_numeric(b, bb)))
+                            || (is_box_f64(func, a) && is_upvalue_load(func, b))
+                            || (is_box_f64(func, b) && is_upvalue_load(func, a))) =>
                 {
                     let af = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: a, deopt }, &mut new_insts);
                     let bf = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: b, deopt }, &mut new_insts);
@@ -1061,8 +1104,8 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
                     changed = true;
                     continue;
                 }
-                // 2. GenericLt/Lte/Gt/Gte -> CmpI32 or CmpF64 when both sides are numeric (or inside
-                // a hot numeric loop against a non-string operand).
+                // 2. GenericLt/Lte/Gt/Gte -> CmpI32 or CmpF64 when both sides are numeric, inside
+                // a hot numeric loop, or numeric vs captured upvalue (`amt >= discountThreshold`)!
                 Op::GenericLt { a, b, deopt }
                 | Op::GenericLte { a, b, deopt }
                 | Op::GenericGt { a, b, deopt }
@@ -1070,8 +1113,10 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
-                        && ((numeric_vals.contains(&a) && numeric_vals.contains(&b))
-                            || (in_loop && (numeric_vals.contains(&a) || numeric_vals.contains(&b)))) =>
+                        && ((is_dom_numeric(a, bb) && is_dom_numeric(b, bb))
+                            || (in_loop && (is_dom_numeric(a, bb) || is_dom_numeric(b, bb)))
+                            || (is_dom_numeric(a, bb) && is_upvalue_load(func, b))
+                            || (is_dom_numeric(b, bb) && is_upvalue_load(func, a))) =>
                 {
                     let cmp_val = if i32_vals.contains(&a) && i32_vals.contains(&b) {
                         let ai = push_new(func, bb, pc, Op::GuardI32 { val: a, deopt }, &mut new_insts);

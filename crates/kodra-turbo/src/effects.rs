@@ -21,7 +21,7 @@
 //! that `GenericAdd`, `ConcatStr`, `TruncToI32`, and relational comparisons mutate ZERO JS heap
 //! regions (`writes & !ALLOC == 0`)!
 
-use crate::ir::{InstId, Op, TurboFunc, ValueId, ValueType};
+use crate::ir::{BlockId, InstId, Op, TurboFunc, ValueId, ValueType};
 use kodra_vm::{Value, TAG_OBJ};
 use rustc_hash::FxHashSet;
 
@@ -196,11 +196,20 @@ pub fn is_known_coercible_prim(
             Op::BoxI32 { .. }
             | Op::BoxF64 { .. }
             | Op::BoxBool { .. }
+            | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
+            | Op::GenericEq { .. }
+            | Op::GenericNeq { .. }
             | Op::GenericStrictEq { .. }
-            | Op::GenericStrictNeq { .. },
+            | Op::GenericStrictNeq { .. }
+            | Op::GenericLt { .. }
+            | Op::GenericLte { .. }
+            | Op::GenericGt { .. }
+            | Op::GenericGte { .. }
+            | Op::GenericIn { .. }
+            | Op::GenericInstanceof { .. },
         ) => true,
         Some(Op::ConstTagged(bits)) => is_const_coercible_prim(bits),
         _ => false,
@@ -368,10 +377,18 @@ pub fn op_effects(
         Op::LoadUpvalue { .. }
         | Op::LoadClosedUpvalue { .. }
         | Op::LoadCalleeUpvalue { .. } => EffectSummary::new(EffectMask::UPVALUE, EffectMask::NONE),
+        Op::LoadGlobal { deopt, .. } if deopt.is_some() => {
+            // Fast path reads `vm.global_slots_ptr[slot]` directly and deopts if uninitialized —
+            // never invokes a `globalThis` getter or mutates any JS heap/shape!
+            EffectSummary::new(EffectMask::GLOBAL, EffectMask::THROW_OR_DEOPT)
+        }
         Op::LoadGlobal { .. } => {
-            // Global reads could hit a getter on `globalThis`, so conservatively mark ARBITRARY
-            // unless proven otherwise.
-            EffectSummary::new(EffectMask::GLOBAL, EffectMask::ARBITRARY.union(EffectMask::THROW_OR_DEOPT))
+            // Fallback global reads without a guard could hit a getter on `globalThis`, so
+            // conservatively mark ARBITRARY.
+            EffectSummary::new(
+                EffectMask::GLOBAL,
+                EffectMask::ARBITRARY.union(EffectMask::THROW_OR_DEOPT),
+            )
         }
 
         // ---- Fine-Grained Heap Writes ----
@@ -441,6 +458,29 @@ pub fn op_effects(
         | Op::CallDirectChunk { .. }
         | Op::ConstructJs { .. } => EffectSummary::new(EffectMask::ALL_MUTABLE_HEAP, EffectMask::ALL),
     }
+}
+
+/// Union the write [`EffectMask`] of every instruction across `blocks` (e.g. a natural loop body).
+///
+/// Enables O(N) fine-grained LICM and loop Bounds-Check Elimination (`!writes.intersects(ARRAY_LEN)`
+/// or `writes.preserves_shapes_and_proto()`) without losing precision when a loop writes own
+/// properties (`StoreOwnInline`) or elements (`StoreArrayElem`) without altering array lengths or
+/// object shapes!
+pub fn region_write_mask(
+    func: &TurboFunc,
+    blocks: &[BlockId],
+    known_prims: &FxHashSet<ValueId>,
+    is_ro_native: impl Fn(Op) -> bool,
+) -> EffectMask {
+    let mut mask = EffectMask::NONE;
+    for &bb in blocks {
+        for &iid in &func.blocks[bb.idx()].insts {
+            let op = func.insts[iid.idx()].op;
+            let eff = op_effects(func, op, known_prims, is_ro_native(op), false);
+            mask = mask.union(eff.writes);
+        }
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -609,5 +649,39 @@ mod tests {
         assert!(load_len.invalidated_by(arr_push));
         assert!(!guard_shape.invalidated_by(arr_push));
         assert!(!load_own.invalidated_by(arr_push));
+
+        // Guarded `LoadGlobal { deopt.is_some() }` reads `GLOBAL` only (no getter call!), so it
+        // preserves shapes/proto/heap AND is NOT invalidated by `StoreOwnInline` or `ArrayPush`!
+        let load_global_fast = op_effects(
+            &f,
+            Op::LoadGlobal {
+                atom: kodra_ast::Atom(1),
+                deopt: DeoptId(0),
+            },
+            &prims,
+            false,
+            false,
+        );
+        assert_eq!(
+            load_global_fast,
+            EffectSummary::new(EffectMask::GLOBAL, EffectMask::THROW_OR_DEOPT)
+        );
+        assert!(load_global_fast.writes.preserves_shapes_and_proto());
+        assert!(load_global_fast.writes.preserves_all_existing_heap());
+        assert!(!load_global_fast.invalidated_by(store_own));
+        assert!(!load_global_fast.invalidated_by(arr_push));
+
+        // Unguarded `LoadGlobal { deopt: NONE }` remains conservative (`ARBITRARY`).
+        let load_global_slow = op_effects(
+            &f,
+            Op::LoadGlobal {
+                atom: kodra_ast::Atom(1),
+                deopt: DeoptId::NONE,
+            },
+            &prims,
+            false,
+            false,
+        );
+        assert!(!load_global_slow.writes.preserves_shapes_and_proto());
     }
 }

@@ -1639,3 +1639,274 @@ for (let i = 0; i < 20; i++) {
     let got_ref = call_global(&mut vm_ref, "runAllChecks", &[]).unwrap();
     assert_eq!(got_t3, got_ref);
 }
+
+#[test]
+fn e2e_guard_i32_from_f64_exact_int_zero_deopt_and_frac_neg_zero_overflow_deopt() {
+    // Locks in Wave-3 `GuardI32(BoxF64)` fix (eliminating the 100% deopt in `14_tree_ast`
+    // `buildAst` & `L3_acorn` `buildExprTree` while preserving exact JS semantics!):
+    //   1. Exact integer `f64` results (`3.0`, `0.0`, `-42.0`, `i32::MAX`, `i32::MIN`) feeding into
+    //      `% 3` / `% 97` MUST execute with exact parity (and 0 deopts on `f64` integers!).
+    //   2. Non-i32 `f64` edge cases (`3.5`, `-0.0`, `1e12`, `-1e12`, `NaN`, `Infinity`) MUST
+    //      deopt cleanly and match the pure interpreter bit-for-bit (including `-0.0` sign!).
+    let src = r#"
+function addMod(a, b) {
+  const s = (a + 0.0) + b;
+  const r = s % 3;
+  return r === 0 && 1 / r === -Infinity ? -999 : r;
+}
+function buildMini(depth, seed) {
+  if (depth === 0) {
+    return { kind: 0, value: ((seed * 31 + 7) % 97) - 48 };
+  }
+  const op = (depth + seed) % 3;
+  return {
+    kind: 1,
+    op,
+    left: buildMini(depth - 1, seed * 2 + 1),
+    right: buildMini(depth - 1, seed * 2 + 2),
+  };
+}
+function sumMini(n) {
+  if (n.kind === 0) return n.value;
+  return (sumMini(n.left) + sumMini(n.right) + n.op) | 0;
+}
+function runMini(d, s) {
+  return sumMini(buildMini(d, s));
+}
+for (let i = 0; i < 30; i++) addMod(i, 2);
+runMini(6, 1);
+runMini(6, 2);
+"#;
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["addMod", "buildMini"]);
+
+    // 1. Exact integer `f64` values (including i32::MAX/MIN boundary and `buildMini` recursion!):
+    //    MUST execute with **0 deopts** (guards against `GuardI32(BoxF64)` deopt regression!).
+    let deopts_exact_before = vm_t3.jit_stats.jit_deopts;
+    let exact_int_cases: &[(Value, Value)] = &[
+        (Value::from_f64(3.0), Value::from_f64(0.0)),
+        (Value::from_f64(0.0), Value::from_f64(0.0)),
+        (Value::from_f64(-42.0), Value::from_f64(1.0)),
+        (Value::from_f64(1000.0), Value::from_f64(23.0)),
+        (Value::from_f64(2147483640.0), Value::from_f64(7.0)),
+        (Value::from_f64(-2147483640.0), Value::from_f64(-8.0)),
+    ];
+    for &(a, b) in exact_int_cases {
+        assert_eq!(
+            call_global(&mut vm_t3, "addMod", &[a, b]),
+            call_global(&mut vm_ref, "addMod", &[a, b]),
+            "exact int f64 parity failed on ({a:?}, {b:?})"
+        );
+    }
+    assert_eq!(
+        call_global(&mut vm_t3, "runMini", &[Value::from_int(8), Value::from_int(3)]),
+        call_global(&mut vm_ref, "runMini", &[Value::from_int(8), Value::from_int(3)])
+    );
+    assert_eq!(
+        vm_t3.jit_stats.jit_deopts - deopts_exact_before,
+        0,
+        "exact integer f64 values feeding GuardI32/% must incur 0 deopts!"
+    );
+
+    // 2. Non-i32 `f64` edge cases (fractional, `-0.0`, `> i32::MAX`, `< i32::MIN`, `NaN`, `Inf`):
+    //    each tested on a fresh Turbo VM so every single edge case exercises the real x86-64 guard!
+    let edge_cases: &[(f64, f64)] = &[
+        (3.5, 0.0),
+        (-3.5, 0.0),
+        (-0.0, -0.0),
+        (-6.0, 0.0), // `-6 % 3` is `-0.0`!
+        (1e12, 0.0),
+        (-1e12, 0.0),
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+    ];
+    for &(af, bf) in edge_cases {
+        let mut vm_edge = build_turbo_vm(src, &["addMod"]);
+        let got_t3 = call_global(&mut vm_edge, "addMod", &[Value::from_f64(af), Value::from_f64(bf)]);
+        let got_ref = call_global(&mut vm_ref, "addMod", &[Value::from_f64(af), Value::from_f64(bf)]);
+        assert_eq!(
+            got_t3, got_ref,
+            "edge f64 parity failed on addMod({af}, {bf})"
+        );
+    }
+}
+
+#[test]
+fn e2e_upvalue_closure_chain_inlining_and_mutation_parity() {
+    // Locks in Wave-3 upvalue closure-chain inlining (`11_closures_higher_order` pattern):
+    //   1. `calc = makeTaxPipeline(rate, threshold, disc, fee)` calls 3 nested closures held in
+    //      closed upvalues (`applyDiscount`, `applyTax`, `addFee`), each reading its OWN upvalues!
+    //   2. Verifies TWO distinct pipeline instances (`calcA` vs `calcB`) NEVER cross-contaminate
+    //      their captured upvalues across both discount branches (`>= threshold` and `< threshold`).
+    //   3. Verifies TWO independent mutable open-upvalue counters (`c1` vs `c2`) keep isolated state
+    //      across 1,000 invocations with bit-exact parity!
+    let src = r#"
+function makeTaxPipeline(rate, discountThreshold, discountRate, fee) {
+  const applyDiscount = (amt) => (amt >= discountThreshold ? amt * (1 - discountRate) : amt);
+  const applyTax = (amt) => amt * (1 + rate);
+  const addFee = (amt) => amt + fee;
+  const calc = (item) => {
+    const base = item.qty * item.unit;
+    return addFee(applyTax(applyDiscount(base)));
+  };
+  return calc;
+}
+function makeCounterAdder(seed) {
+  let running = seed;
+  let calls = 0;
+  const step = (delta) => {
+    calls++;
+    running = (running + delta + (calls & 7)) | 0;
+    return running;
+  };
+  return step;
+}
+const calcA = makeTaxPipeline(0.08, 150, 0.1, 2.5);
+const calcB = makeTaxPipeline(0.15, 80, 0.25, 9.0);
+const step1 = makeCounterAdder(13);
+const step2 = makeCounterAdder(97);
+
+const ITEMS = [];
+for (let i = 0; i < 40; i++) {
+  ITEMS.push({ id: i, qty: (i % 7) + 1, unit: 12.5 + (i % 40) });
+}
+function runPipelines() {
+  let sumA = 0;
+  let sumB = 0;
+  for (let i = 0; i < ITEMS.length; i++) {
+    sumA += calcA(ITEMS[i]);
+    sumB += calcB(ITEMS[i]);
+  }
+  let s1 = 0;
+  let s2 = 0;
+  for (let i = 0; i < 200; i++) {
+    s1 = step1(i & 15);
+    s2 = step2((i * 3) & 15);
+  }
+  return Math.round(sumA * 100) + "|" + Math.round(sumB * 100) + "|" + s1 + "|" + s2;
+}
+// Warm up both branches & call feedback before compiling.
+for (let i = 0; i < 5; i++) runPipelines();
+"#;
+
+    let seed_closure_feedback = |vm: &mut Vm| {
+        let calc_idx = find_chunk_by_name(vm, "calc");
+        let disc_idx = find_chunk_by_name(vm, "applyDiscount");
+        let tax_idx = find_chunk_by_name(vm, "applyTax");
+        let fee_idx = find_chunk_by_name(vm, "addFee");
+        let call_pcs: Vec<u32> = vm.program.chunks[calc_idx]
+            .code
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, ins)| (ins.op == kodra_bytecode::Op::Call).then_some(pc as u32))
+            .collect();
+        assert_eq!(call_pcs.len(), 3, "calc must have 3 Call sites");
+        vm.record_call_feedback(calc_idx, call_pcs[0], disc_idx as u32, u32::MAX);
+        vm.record_call_feedback(calc_idx, call_pcs[1], tax_idx as u32, u32::MAX);
+        vm.record_call_feedback(calc_idx, call_pcs[2], fee_idx as u32, u32::MAX);
+    };
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm_with_setup(
+        src,
+        &["calc", "step", "runPipelines"],
+        seed_closure_feedback,
+    );
+
+    for _ in 0..5 {
+        assert_eq!(
+            call_global(&mut vm_t3, "runPipelines", &[]),
+            call_global(&mut vm_ref, "runPipelines", &[])
+        );
+    }
+}
+
+#[test]
+fn e2e_monomorphic_billing_loop_resumo_cobranca_zero_deopt_exact_parity() {
+    // Locks in Wave-3 `04_resumo_cobranca` monomorphic loop promotion + BCE/safepoint-stride:
+    //   - 5 loop accumulators (3 Float64 + 2 Int32), 6 monomorphic own inline loads, 0 calls!
+    //   - Proves 0 deopts on 2,000 monomorphic invoices + clean deopt & exact parity on
+    //     polymorphic 2nd shape and fractional `pago = 1.5`!
+    let src = r#"
+function makeFaturas(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    out.push({
+      id: i,
+      clienteId: i % 500,
+      valor: 100 + (i % 900) * 1.5,
+      pago: i % 3 === 0 ? 1 : 0,
+      vencido: i % 5 === 0 ? 1 : 0,
+      multa: i % 5 === 0 ? 12.5 : 0,
+    });
+  }
+  return out;
+}
+function resumoCobranca(faturas) {
+  let totalPago = 0;
+  let totalAberto = 0;
+  let totalVencido = 0;
+  let qtdPagas = 0;
+  let qtdVencidas = 0;
+  const len = faturas.length;
+  for (let i = 0; i < len; i++) {
+    const f = faturas[i];
+    if (f.pago === 1) {
+      totalPago += f.valor;
+      qtdPagas++;
+    } else {
+      totalAberto += f.valor;
+      if (f.vencido === 1) {
+        totalVencido += f.valor + f.multa;
+        qtdVencidas++;
+      }
+    }
+  }
+  return (
+    Math.round(totalPago * 10) +
+    "|" +
+    Math.round(totalAberto * 10) +
+    "|" +
+    Math.round(totalVencido * 10) +
+    "|" +
+    qtdPagas +
+    "|" +
+    qtdVencidas
+  );
+}
+const mono = makeFaturas(2000);
+resumoCobranca(mono);
+const poly = makeFaturas(50);
+poly.push({ extra: true, id: 99, clienteId: 1, valor: 250.5, pago: 0, vencido: 1, multa: 33.25 });
+poly.push({ id: 100, clienteId: 2, valor: 100, pago: 1.5, vencido: 1, multa: 5 });
+globalThis.__mono = mono;
+globalThis.__poly = poly;
+"#;
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["resumoCobranca"]);
+
+    let mono_t3 = global_val(&mut vm_t3, "__mono");
+    let mono_ref = global_val(&mut vm_ref, "__mono");
+    let deopts_before = vm_t3.jit_stats.jit_deopts;
+    for _ in 0..5 {
+        assert_eq!(
+            call_global(&mut vm_t3, "resumoCobranca", &[mono_t3]),
+            call_global(&mut vm_ref, "resumoCobranca", &[mono_ref])
+        );
+    }
+    assert_eq!(
+        vm_t3.jit_stats.jit_deopts - deopts_before,
+        0,
+        "monomorphic resumoCobranca loop must execute with 0 deopts!"
+    );
+
+    // Polymorphic 2nd shape + fractional `pago = 1.5` must deopt cleanly with exact parity!
+    let poly_t3 = global_val(&mut vm_t3, "__poly");
+    let poly_ref = global_val(&mut vm_ref, "__poly");
+    assert_eq!(
+        call_global(&mut vm_t3, "resumoCobranca", &[poly_t3]),
+        call_global(&mut vm_ref, "resumoCobranca", &[poly_ref])
+    );
+}
