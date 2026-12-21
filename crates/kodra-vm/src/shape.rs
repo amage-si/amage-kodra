@@ -1,8 +1,9 @@
 use kodra_ast::Atom;
 use rustc_hash::FxHashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
 pub type ShapeId = u32;
 pub const INVALID_OBJ: u32 = u32::MAX;
@@ -80,13 +81,32 @@ pub struct Shape {
     attr_flags: u8,
     pub prop_order: Vec<Atom>,
     fast_transitions: [(Atom, ShapeId); 4],
-    prop_index: OnceLock<Box<FxHashMap<Atom, u16>>>,
+    /// L2-TDM: Cache-friendly single-allocation flat open-addressing property lookup table
+    /// (`[header: (cap_mask | (count << 32)), entry_i: (atom.0 | ((slot + 1) << 32))]`).
+    /// Built lazily after `LAZY_INDEX_MIN_LOOKUPS` lookups on shapes with `> SMALL_SHAPE_THRESHOLD` keys.
+    prop_index: AtomicPtr<u64>,
     transitions: Option<Box<FxHashMap<Atom, ShapeId>>>,
     /// Rare side-data (`proto_transitions` & per-slot 3-bit `prop_attrs`), allocated ONLY when used.
     rare: Option<Box<ShapeRare>>,
 }
 
 const _: () = assert!(std::mem::size_of::<Shape>() <= 96);
+
+impl Drop for Shape {
+    #[inline]
+    fn drop(&mut self) {
+        let ptr = *self.prop_index.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated via `Layout::array::<u64>(1 + cap)` in `build_prop_index`,
+            // with `cap_mask = cap - 1` stored in low 32 bits of header word `*ptr`.
+            unsafe {
+                let cap = ((*ptr as u32) as usize) + 1;
+                let layout = std::alloc::Layout::array::<u64>(1 + cap).unwrap_unchecked();
+                std::alloc::dealloc(ptr as *mut u8, layout);
+            }
+        }
+    }
+}
 
 impl fmt::Debug for Shape {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -96,7 +116,7 @@ impl fmt::Debug for Shape {
             .field("fast_len", &self.fast_len)
             .field("has_own_accessor", &self.has_own_accessor)
             .field("attr_flags", &self.attr_flags)
-            .field("has_prop_index", &self.prop_index.get().is_some())
+            .field("has_prop_index", &self.has_prop_index())
             .finish()
     }
 }
@@ -111,7 +131,7 @@ impl Clone for Shape {
             attr_flags: self.attr_flags,
             prop_order: self.prop_order.clone(),
             fast_transitions: self.fast_transitions,
-            prop_index: OnceLock::new(),
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: self.transitions.clone(),
             rare: self.rare.clone(),
         }
@@ -129,7 +149,7 @@ impl Shape {
             attr_flags: 0,
             prop_order: Vec::new(),
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            prop_index: OnceLock::new(),
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
             rare: None,
         }
@@ -249,9 +269,130 @@ impl Shape {
     }
 
     #[inline(always)]
-    fn lookup_linear(&self, key: Atom) -> Option<u16> {
+    pub fn has_prop_index(&self) -> bool {
+        !self.prop_index.load(Ordering::Acquire).is_null()
+    }
+
+    #[inline(always)]
+    pub fn prop_index_len(&self) -> Option<usize> {
+        let ptr = self.prop_index.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: header word holds `(cap_mask | (count << 32))`.
+            Some(unsafe { (*ptr >> 32) as usize })
+        }
+    }
+
+    #[inline(always)]
+    fn hash_atom(raw: u32) -> usize {
+        let mut h = raw.wrapping_mul(0x9E37_79B1);
+        h ^= h >> 16;
+        h as usize
+    }
+
+    #[inline(always)]
+    unsafe fn probe_flat_table(ptr: *const u64, key: Atom) -> Option<u16> {
+        let hdr = unsafe { *ptr };
+        let mask = (hdr as u32) as usize;
+        let table = unsafe { ptr.add(1) };
         let raw = key.0;
-        for (i, &k) in self.prop_order.iter().enumerate() {
+        let mut idx = Self::hash_atom(raw) & mask;
+        loop {
+            let entry = unsafe { *table.add(idx) };
+            if entry == 0 {
+                return None;
+            }
+            if (entry as u32) == raw {
+                return Some(((entry >> 32) - 1) as u16);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_prop_index(&self) -> *const u64 {
+        let existing = self.prop_index.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return existing;
+        }
+        let len = self.prop_order.len();
+        let cap = len.saturating_mul(2).next_power_of_two().max(64);
+        let mask = cap - 1;
+        let layout = std::alloc::Layout::array::<u64>(1 + cap).expect("prop_index layout overflow");
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut u64 };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            *ptr = (mask as u64) | ((len as u64) << 32);
+            let table = ptr.add(1);
+            for (i, &k) in self.prop_order.iter().enumerate() {
+                let raw = k.0;
+                let mut idx = Self::hash_atom(raw) & mask;
+                while *table.add(idx) != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                *table.add(idx) = (raw as u64) | (((i as u64) + 1) << 32);
+            }
+        }
+        match self.prop_index.compare_exchange(
+            std::ptr::null_mut(),
+            ptr,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => ptr as *const u64,
+            Err(winner) => {
+                unsafe {
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                winner as *const u64
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn lookup_linear_sse2(&self, slice: &[Atom], raw: u32) -> Option<u16> {
+        use std::arch::x86_64::{
+            _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_set1_epi32,
+            __m128i,
+        };
+        let n = slice.len();
+        let ptr = slice.as_ptr() as *const u32;
+        let needle = unsafe { _mm_set1_epi32(raw as i32) };
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+            let cmp = unsafe { _mm_cmpeq_epi32(chunk, needle) };
+            let mask = unsafe { _mm_movemask_ps(_mm_castsi128_ps(cmp)) };
+            if mask != 0 {
+                return Some((i + (mask.trailing_zeros() as usize)) as u16);
+            }
+            i += 4;
+        }
+        while i < n {
+            if unsafe { *ptr.add(i) } == raw {
+                return Some(i as u16);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn lookup_linear(&self, key: Atom) -> Option<u16> {
+        let slice = self.prop_order.as_slice();
+        let raw = key.0;
+        let n = slice.len();
+        #[cfg(target_arch = "x86_64")]
+        if n >= 5 && n <= SMALL_SHAPE_THRESHOLD {
+            // SAFETY: `Atom` is `#[repr(transparent)]` around `u32`, and SSE2 is baseline on x86_64.
+            return unsafe { self.lookup_linear_sse2(slice, raw) };
+        }
+        for (i, &k) in slice.iter().enumerate() {
             if k.0 == raw {
                 return Some(i as u16);
             }
@@ -261,23 +402,17 @@ impl Shape {
 
     #[inline(never)]
     fn lookup_large(&self, key: Atom) -> Option<u16> {
-        if let Some(map) = self.prop_index.get() {
-            return map.get(&key).copied();
+        let ptr = self.prop_index.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return unsafe { Self::probe_flat_table(ptr, key) };
         }
         let hits = self.lookup_hits.load(Ordering::Relaxed);
         if hits < LAZY_INDEX_MIN_LOOKUPS {
             self.lookup_hits.store(hits + 1, Ordering::Relaxed);
             return self.lookup_linear(key);
         }
-        let map = self.prop_index.get_or_init(|| {
-            let mut m =
-                FxHashMap::with_capacity_and_hasher(self.prop_order.len(), Default::default());
-            for (i, &k) in self.prop_order.iter().enumerate() {
-                m.insert(k, i as u16);
-            }
-            Box::new(m)
-        });
-        map.get(&key).copied()
+        let table = self.build_prop_index();
+        unsafe { Self::probe_flat_table(table, key) }
     }
 
     #[inline(always)]
@@ -289,12 +424,13 @@ impl Shape {
         }
     }
 
-    /// Lookup without bumping `lookup_hits` or materializing a throwaway `prop_index` `FxHashMap`
+    /// Lookup without bumping `lookup_hits` or materializing a throwaway `prop_index` table
     /// (used inside `ShapeTable::transition_add` when leaving a transient intermediate shape).
     #[inline(always)]
     fn lookup_no_alloc(&self, key: Atom) -> Option<u16> {
-        if let Some(map) = self.prop_index.get() {
-            return map.get(&key).copied();
+        let ptr = self.prop_index.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return unsafe { Self::probe_flat_table(ptr, key) };
         }
         self.lookup_linear(key)
     }
@@ -412,7 +548,7 @@ impl ShapeTable {
             attr_flags,
             prop_order,
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            prop_index: OnceLock::new(),
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
             rare: Shape::rare_with_attrs_and_bloom(prop_attrs, own_acc_bloom),
         });
@@ -467,7 +603,7 @@ impl ShapeTable {
             attr_flags,
             prop_order,
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            prop_index: OnceLock::new(),
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
             rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
         });
@@ -520,7 +656,7 @@ impl ShapeTable {
                 attr_flags,
                 prop_order,
                 fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-                prop_index: OnceLock::new(),
+                prop_index: AtomicPtr::new(std::ptr::null_mut()),
                 transitions: None,
                 rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
             });
@@ -618,7 +754,7 @@ impl ShapeTable {
             attr_flags,
             prop_order,
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            prop_index: OnceLock::new(),
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
             rare: Shape::rare_with_attrs_and_bloom(prop_attrs, combined),
         });
@@ -759,17 +895,17 @@ mod tests {
             let sh = table.get(s);
             assert_eq!(sh.prop_count(), (i + 1) as usize);
             if sh.prop_count() <= SMALL_SHAPE_THRESHOLD {
-                assert!(sh.prop_index.get().is_none());
+                assert!(!sh.has_prop_index());
             } else {
                 // Lazy index is not eagerly built during `transition_add`!
-                assert!(sh.prop_index.get().is_none());
+                assert!(!sh.has_prop_index());
             }
             for j in 0..=i {
                 assert_eq!(sh.lookup(Atom(100 + j)), Some(j as u16));
             }
             if sh.prop_count() > SMALL_SHAPE_THRESHOLD {
                 // After > LAZY_INDEX_MIN_LOOKUPS lookups, lazy `prop_index` is materialized
-                assert_eq!(sh.prop_index.get().map(|m| m.len()), Some(sh.prop_count()));
+                assert_eq!(sh.prop_index_len(), Some(sh.prop_count()));
             }
             assert_eq!(sh.lookup(Atom(999)), None);
         }

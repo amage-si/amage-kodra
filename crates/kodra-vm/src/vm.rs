@@ -192,6 +192,7 @@ fn alloc_prop_stub_cache() -> Box<[PropStubEntry; PROP_STUB_CACHE_LEN]> {
 pub(crate) enum InternalStoreSlot {
     Pmeta = 0,
     Prim = 1,
+    #[allow(dead_code)]
     Iter = 2,
     RawJson = 3,
     SymReg = 4,
@@ -642,6 +643,10 @@ pub struct Vm {
     pub(crate) proxy_depth: u16,
     pub(crate) bigint_div_cache: crate::bigint::BigIntDivCache,
     pub(crate) const_cache: Vec<Vec<Value>>,
+    /// Slots written to `atom_str_cache` since last GC (`>= 1024` triggers full scan fallback).
+    pub(crate) recent_atom_str_slots: Vec<u32>,
+    /// Chunk indices written to `const_cache` since last GC (`>= 1024` triggers full scan fallback).
+    pub(crate) recent_const_cache_chunks: Vec<u32>,
     /// Per-chunk `Op::Mul`+`Op::Mod` dead-temp fusion map (1 iff `code[i]` Mul + `code[i+1]` Mod can fuse safely).
     mul_mod_fuse: Vec<Option<Vec<u8>>>,
 
@@ -1278,6 +1283,8 @@ impl Vm {
             proxy_depth: 0,
             bigint_div_cache: crate::bigint::BigIntDivCache::default(),
             const_cache: Vec::new(),
+            recent_atom_str_slots: Vec::new(),
+            recent_const_cache_chunks: Vec::new(),
             mul_mod_fuse: Vec::new(),
             module_state: crate::modules::ModuleState::default(),
             sources: SourceTable::new(),
@@ -2934,6 +2941,11 @@ impl Vm {
             self.atom_str_cache.resize(idx + 1, u32::MAX);
         }
         self.atom_str_cache[idx] = sid;
+        if self.recent_atom_str_slots.len() < 1024
+            && self.recent_atom_str_slots.last() != Some(&(idx as u32))
+        {
+            self.recent_atom_str_slots.push(idx as u32);
+        }
         let sidx = sid as usize;
         if sidx >= self.str_atom_cache.len() {
             self.str_atom_cache.resize(sidx + 1, Atom(u32::MAX));
@@ -3465,6 +3477,11 @@ impl Vm {
                 slot_vec.resize(self.program.chunks[chunk_idx].consts.len(), Value::EMPTY);
             }
             slot_vec[ci] = val;
+            if self.recent_const_cache_chunks.len() < 1024
+                && self.recent_const_cache_chunks.last() != Some(&(chunk_idx as u32))
+            {
+                self.recent_const_cache_chunks.push(chunk_idx as u32);
+            }
             if val.is_bigint()
                 || val.as_str_id().is_some_and(|sid| {
                     (sid as usize)
@@ -11313,6 +11330,33 @@ impl Vm {
 
     #[inline(never)]
     fn exec_create_closure(&mut self, target_chunk: usize, base: usize, cid: usize) -> u32 {
+        let len = self.program.chunks[target_chunk].upvalues.len();
+        if len == 0 {
+            let obj_id = self.heap.alloc_closure_from_slice(target_chunk as u32, &[]);
+            self.init_closure_proto(obj_id, target_chunk);
+            return obj_id;
+        }
+        if len <= 16 {
+            let mut desc_buf = [kodra_bytecode::op::UpvalueDesc {
+                is_local: false,
+                index: 0,
+            }; 16];
+            desc_buf[..len].copy_from_slice(&self.program.chunks[target_chunk].upvalues[..len]);
+            let mut uv_buf = [0u32; 16];
+            for i in 0..len {
+                let d = desc_buf[i];
+                uv_buf[i] = if d.is_local {
+                    self.capture_upvalue(base + d.index as usize)
+                } else {
+                    self.heap.closures[cid].upvalues[d.index as usize]
+                };
+            }
+            let obj_id = self
+                .heap
+                .alloc_closure_from_slice(target_chunk as u32, &uv_buf[..len]);
+            self.init_closure_proto(obj_id, target_chunk);
+            return obj_id;
+        }
         let descs = self.program.chunks[target_chunk].upvalues.clone();
         let mut uvs = Vec::with_capacity(descs.len());
         for d in descs {
@@ -17295,7 +17339,7 @@ impl Vm {
                     Ok((Value::UNDEFINED, true))
                 }
             }
-            IterKind::Empty => Ok((Value::UNDEFINED, true)),
+            IterKind::Empty | IterKind::Builtin { .. } => Ok((Value::UNDEFINED, true)),
         }
     }
 
@@ -21124,6 +21168,18 @@ impl Vm {
             free_module_namespaces: hi.free_module_namespaces.clone(),
             free_bound_fns: hi.free_bound_fns.clone(),
             free_native_fns: hi.free_native_fns.clone(),
+            proto_oids: hi
+                .objects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    if (o.flags & (FLAG_IS_PROTO | crate::heap::FLAG_GC_FREE)) == FLAG_IS_PROTO {
+                        Some(i as u32)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             alloc_since_gc: 0,
             max_heap_bytes: 0,
             max_string_bytes: 0,
@@ -21243,6 +21299,8 @@ impl Vm {
             proxy_depth: 0,
             bigint_div_cache: crate::bigint::BigIntDivCache::default(),
             const_cache: vec![Vec::new(); n_chunks],
+            recent_atom_str_slots: Vec::new(),
+            recent_const_cache_chunks: Vec::new(),
             mul_mod_fuse: vec![None; n_chunks],
             module_state,
             sources,
@@ -22105,6 +22163,8 @@ impl Vm {
             }
         }
         self.const_cache_post_ckpt_dirty = false;
+        self.recent_atom_str_slots.clear();
+        self.recent_const_cache_chunks.clear();
         self.cached_atoms.legacy_sym_checked_len = 0;
 
         // 4. Restore globals, module cells/state, web platform side tables, and reset transient stacks.

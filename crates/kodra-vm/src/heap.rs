@@ -1151,6 +1151,7 @@ pub struct JsObject {
 }
 
 const _: () = assert!(std::mem::size_of::<JsObject>() == 64);
+const _: () = assert!(std::mem::offset_of!(JsObject, flags) == 5);
 const _: () = assert!(!std::mem::needs_drop::<JsObject>());
 
 /// Default fixed virtual reservation for [`ObjectsArena`]: 4,194,304 `JsObject`s (`256 MiB` VA,
@@ -1817,6 +1818,7 @@ pub enum IterKind {
     String(u32),
     Map(u32),
     Set(u32),
+    Builtin { target: Value, mode: u8, done: bool },
     Empty,
 }
 
@@ -1825,6 +1827,8 @@ pub struct IterData {
     pub kind: IterKind,
     pub index: usize,
 }
+
+const _: () = assert!(std::mem::size_of::<IterData>() <= 24);
 
 /// Active pending abrupt completion (`throw` or generator `.return()`) saved while executing a `finally` block.
 #[derive(Debug, Clone, Copy)]
@@ -2326,6 +2330,9 @@ pub struct Heap {
     pub free_module_namespaces: Vec<u32>,
     pub free_bound_fns: Vec<u32>,
     pub free_native_fns: Vec<u32>,
+    /// Object IDs flagged with `FLAG_IS_PROTO` (kept in sync by `mark_as_proto` & rebuilt on
+    /// `!sticky_valid` so GC Step 3a tracks `freed_proto` in O(|protos|) without scanning dead objects).
+    pub proto_oids: Vec<u32>,
 
     // GC allocation & collection telemetry (hot cache line shared with `max_heap_bytes`!)
     pub alloc_since_gc: usize,
@@ -2535,6 +2542,7 @@ impl Heap {
             free_module_namespaces: Vec::new(),
             free_bound_fns: Vec::new(),
             free_native_fns: Vec::new(),
+            proto_oids: Vec::new(),
             alloc_since_gc: 0,
             max_heap_bytes: 0,
             max_string_bytes: 0,
@@ -4184,7 +4192,11 @@ impl Heap {
     #[inline]
     pub fn mark_as_proto(&mut self, obj_id: u32) {
         if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
-            self.objects[obj_id as usize].flags |= FLAG_IS_PROTO;
+            let obj = &mut self.objects[obj_id as usize];
+            if (obj.flags & FLAG_IS_PROTO) == 0 {
+                obj.flags |= FLAG_IS_PROTO;
+                self.proto_oids.push(obj_id);
+            }
         }
     }
 
@@ -4307,6 +4319,7 @@ impl Heap {
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
         self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+        self.gc_scratch.record_recent_accessor(oid, atom);
     }
 
     /// Set or update the getter on `(oid, atom)`, updating both bloom filters and `own_accessor_bloom`.
@@ -4326,6 +4339,7 @@ impl Heap {
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
         self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+        self.gc_scratch.record_recent_accessor(oid, atom);
     }
 
     /// Set or update the setter on `(oid, atom)`, updating both bloom filters and `own_accessor_bloom`.
@@ -4345,6 +4359,7 @@ impl Heap {
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
         self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+        self.gc_scratch.record_recent_accessor(oid, atom);
     }
 
     /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` & bloom state synced.
@@ -4936,7 +4951,68 @@ impl Heap {
     }
 
     #[inline]
+    pub fn alloc_closure_from_slice(&mut self, chunk_idx: u32, uvs: &[u32]) -> u32 {
+        let cid = if let Some(id) = self.free_closures.pop() {
+            let idx = id as usize;
+            let mut recycled_uv = std::mem::take(&mut self.closures[idx].upvalues);
+            recycled_uv.clear();
+            if !uvs.is_empty() {
+                recycled_uv.extend_from_slice(uvs);
+            }
+            if self.max_heap_bytes != 0 {
+                self.charge_bytes_cold(
+                    std::mem::size_of::<ClosureData>()
+                        + std::mem::size_of::<ClosureHeader>()
+                        + recycled_uv.capacity().saturating_mul(std::mem::size_of::<u32>()),
+                );
+            }
+            let uv_ptr = recycled_uv.as_ptr();
+            self.closures[idx] = ClosureData {
+                chunk_idx,
+                upvalues: recycled_uv,
+                home_proto: INVALID_OBJ,
+            };
+            self.closure_headers[idx] = ClosureHeader {
+                chunk_idx,
+                uv_len: uvs.len() as u32,
+                uv_ptr,
+            };
+            id
+        } else {
+            let mut upvalues = Vec::with_capacity(uvs.len());
+            if !uvs.is_empty() {
+                upvalues.extend_from_slice(uvs);
+            }
+            if self.max_heap_bytes != 0 {
+                self.charge_bytes_cold(
+                    std::mem::size_of::<ClosureData>()
+                        + std::mem::size_of::<ClosureHeader>()
+                        + upvalues.capacity().saturating_mul(std::mem::size_of::<u32>()),
+                );
+            }
+            let hdr = ClosureHeader {
+                chunk_idx,
+                uv_len: uvs.len() as u32,
+                uv_ptr: upvalues.as_ptr(),
+            };
+            let data = ClosureData {
+                chunk_idx,
+                upvalues,
+                home_proto: INVALID_OBJ,
+            };
+            let id = self.closures.len() as u32;
+            self.closures.push(data);
+            self.closure_headers.push(hdr);
+            id
+        };
+        self.alloc_obj(self.fn_root_shape, ObjKind::Closure, cid)
+    }
+
+    #[inline]
     pub fn alloc_closure(&mut self, chunk_idx: u32, upvalues: Vec<u32>) -> u32 {
+        if upvalues.capacity() == 0 {
+            return self.alloc_closure_from_slice(chunk_idx, &[]);
+        }
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(
                 std::mem::size_of::<ClosureData>()
@@ -5801,12 +5877,37 @@ impl Heap {
         }
     }
 
-    /// Mark the 512-object card containing `obj_id` dirty (for direct mutations such as `set_proto`
+    /// Mark the 64-object word containing `obj_id` dirty (for direct mutations such as `set_proto`
     /// or future JIT/VM write-barrier integration).
     #[inline(always)]
     pub fn mark_card_dirty(&mut self, obj_id: u32) {
         if self.gc_scratch.card_table_active {
             self.gc_scratch.mark_card_dirty(obj_id);
+        }
+    }
+
+    /// Record a Map remembered-set hit when `key` or `val` is a heap-tagged reference.
+    #[inline(always)]
+    pub fn write_barrier_map(&mut self, mid: u32, key: Value, val: Value) {
+        if self.gc_scratch.card_table_active
+            && (val.bits() >= crate::value::TAG_STR || key.bits() >= crate::value::TAG_STR)
+        {
+            self.gc_scratch.mark_map_dirty(mid);
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_map_dirty(&mut self, mid: u32) {
+        if self.gc_scratch.card_table_active {
+            self.gc_scratch.mark_map_dirty(mid);
+        }
+    }
+
+    /// Record a Set remembered-set hit when `val` is a heap-tagged reference.
+    #[inline(always)]
+    pub fn write_barrier_set(&mut self, sid: u32, val: Value) {
+        if self.gc_scratch.card_table_active && val.bits() >= crate::value::TAG_STR {
+            self.gc_scratch.mark_set_dirty(sid);
         }
     }
 

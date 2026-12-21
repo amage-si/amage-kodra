@@ -537,6 +537,7 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
     let key = canonicalize_zero_key(Value::from_bits(key_bits));
     let kbits = key.bits();
     let val = Value::from_bits(val_bits);
+    vm_ref.heap.write_barrier_map(mid, key, val);
     let vm_addr = vm_ref as *const Vm as usize;
     let elen = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }.entries.len();
     if elen > L1_HINT_MAX_LEN {
@@ -650,6 +651,9 @@ pub extern "C" fn jit_map_set_fast(
             let entry = unsafe { &mut *entries_ptr.add(idx0) };
             if entry.0.bits() == kbits {
                 entry.1 = Value::from_bits(val_bits);
+                vm_ref
+                    .heap
+                    .write_barrier_map(mid, Value::from_bits(kbits), Value::from_bits(val_bits));
                 return map_bits;
             }
         }
@@ -658,6 +662,9 @@ pub extern "C" fn jit_map_set_fast(
             let entry = unsafe { &mut *entries_ptr.add(idx1) };
             if entry.0.bits() == kbits {
                 entry.1 = Value::from_bits(val_bits);
+                vm_ref
+                    .heap
+                    .write_barrier_map(mid, Value::from_bits(kbits), Value::from_bits(val_bits));
                 return map_bits;
             }
         }
@@ -775,6 +782,7 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
     let sid_set = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra;
     let val = canonicalize_zero_key(Value::from_bits(val_bits));
     let vbits = val.bits();
+    vm_ref.heap.write_barrier_set(sid_set, val);
     let vm_addr = vm_ref as *const Vm as usize;
     let ilen = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }.items.len();
     if ilen > L1_HINT_MAX_LEN {

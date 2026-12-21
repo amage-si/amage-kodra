@@ -3491,6 +3491,7 @@ pub(crate) fn reflect_set_inline_hit(
         unsafe {
             vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
         }
+        vm.heap.write_barrier_obj(oid, val);
         if (flags & FLAG_IS_PROTO) != 0 {
             vm.bump_proto_epoch();
         }
@@ -3510,6 +3511,7 @@ pub(crate) fn reflect_set_inline_hit(
             unsafe {
                 vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] = val;
             }
+            vm.heap.write_barrier_obj(oid, val);
             if (flags & FLAG_IS_PROTO) != 0 {
                 vm.bump_proto_epoch();
             }
@@ -3552,6 +3554,7 @@ pub(crate) fn reflect_set_fast(
                                 vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots[slot] =
                                     val;
                             }
+                            vm.heap.write_barrier_obj(oid, val);
                             if (flags & FLAG_IS_PROTO) != 0 {
                                 vm.bump_proto_epoch();
                             }
@@ -3575,6 +3578,7 @@ pub(crate) fn reflect_set_fast(
                                     vm.heap.objects.get_unchecked_mut(oid as usize).inline_slots
                                         [slot] = val;
                                 }
+                                vm.heap.write_barrier_obj(oid, val);
                                 if (flags & FLAG_IS_PROTO) != 0 {
                                     vm.bump_proto_epoch();
                                 }
@@ -5090,6 +5094,7 @@ fn store_boxed_primitive_shared(vm: &mut Vm, oid: u32, prim: Value) {
         m.index.insert(kh, idx);
         m.live_count += 1;
     }
+    vm.heap.write_barrier_map(map_extra as u32, Value::EMPTY, prim);
 }
 
 fn capture_shared_vm_stores(vm: &Vm) -> [Option<(Atom, Value)>; 3] {
