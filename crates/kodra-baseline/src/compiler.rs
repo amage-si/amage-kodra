@@ -53,8 +53,15 @@ use kodra_vm::{
     JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL,
     JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT,
     PROP_STUB_MISSING, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, VM_ARRAY_ITER_CLEAN_EPOCH_OFF,
-    VM_ASCII_CHAR_SIDS_PTR_OFF,
+    VM_ASCII_CHAR_SIDS_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
 };
+
+/// Compile-time detection of `kodra_vm::prop_stub_index` layout:
+/// - `false` (1-way `h & 0xFFF` or 2-way `h & 0xFFE`): probing `idx` then `idx ^ 1` hits BOTH
+///   ways cleanly across 1-way and 2-way even/odd sets with zero mismatch!
+/// - `true` (2-way shifted `(h & 0x7FF) << 1`): probing `way0 = (h & 0x7FF) << 1` then `way0 | 1`
+///   hits BOTH ways cleanly!
+const PROP_STUB_SHIFTED_2WAY: bool = kodra_vm::prop_stub_index(0, 1) == 2;
 
 // ============================================================================
 // Compile-time ABI layout verification (never hardcode unverified offsets!)
@@ -106,6 +113,9 @@ const _: () = assert!(VM_OVERFLOW_HEADERS_PTR_OFF == 48);
 const _: () = assert!(VM_PROTO_EPOCH_OFF == 56);
 const _: () = assert!(VM_JIT_ENTRIES_PTR_OFF == 64);
 const _: () = assert!(VM_JIT_ENTRIES_LEN_OFF == 72);
+const _: () = assert!(VM_NURSERY_CUR_OFF == std::mem::offset_of!(Vm, nursery_cur));
+const _: () = assert!(VM_NURSERY_END_OFF == std::mem::offset_of!(Vm, nursery_end));
+const _: () = assert!(VM_DIRTY_CARDS_PTR_OFF == std::mem::offset_of!(Vm, dirty_cards_ptr));
 
 const _: () = assert!(std::mem::size_of::<JsObject>() == 64);
 const _: () = assert!(std::mem::offset_of!(JsObject, shape) == 0);
@@ -1676,14 +1686,8 @@ pub(crate) fn compile_generator_chunk_inner(
     let func: BaselineGenFn = unsafe { std::mem::transmute::<*const u8, BaselineGenFn>(entry_ptr) };
     let num_regs = gplan.frame_regs as u16;
     if !is_async_fn {
-        let needs_active_stack = gplan.has_yield_star || gplan.has_captured_locals;
-        ics.obj_lit_ics.push(register_gen_entry(
-            vm,
-            chunk_idx,
-            func,
-            num_regs,
-            needs_active_stack,
-        ));
+        ics.obj_lit_ics
+            .push(register_gen_entry(vm, chunk_idx, func, num_regs));
     }
     Ok(BaselineGenCode {
         func,
@@ -1865,6 +1869,75 @@ impl<'a> Emitter<'a> {
         debug_assert!(dst != src);
         self.a.mov_r_imm64(dst, TAG_INT);
         self.a.or_rr(dst, src);
+    }
+
+    /// Emit branchless L1 8 KiB generational card-table write barrier:
+    /// `vm.dirty_cards_ptr[(oid >> 9) & 8191] = 1`.
+    ///
+    /// `oid_reg` holds `oid` in its low 32 bits (preserved unless aliased with a scratch reg).
+    /// `ptr_tmp`, `idx_tmp`, `one_tmp` must be three distinct scratch registers (`idx_tmp != Rsp`).
+    #[inline]
+    fn emit_write_barrier(&mut self, oid_reg: Reg, ptr_tmp: Reg, idx_tmp: Reg, one_tmp: Reg) {
+        debug_assert!(ptr_tmp != idx_tmp && ptr_tmp != one_tmp && idx_tmp != one_tmp);
+        debug_assert!(idx_tmp != Reg::Rsp);
+        self.a.mov32_rr(idx_tmp, oid_reg);
+        self.a.shr_ri(idx_tmp, 9);
+        self.a.and32_ri(idx_tmp, 8191);
+        self.a
+            .mov_rm64(ptr_tmp, Reg::Rbx, VM_DIRTY_CARDS_PTR_OFF as i32);
+        self.a.mov_r_imm32(one_tmp, 1);
+        self.a.mov_mr8_sib(ptr_tmp, idx_tmp, 1, 0, one_tmp);
+    }
+
+    /// Emit 4-instruction bump-pointer nursery fast path (`vm.nursery_cur < vm.nursery_end`):
+    /// yields the allocated `oid` (zero-extended `u32`) in `dst_oid` and falls straight through
+    /// into `have_oid`. When `nursery_cur >= nursery_end` (e.g. nursery exhausted or not yet
+    /// active), branches to `try_free` (emitted via `emit_alloc_obj_free_fallback` in cold code).
+    ///
+    /// Returns `(retry_lbl, try_free_lbl, have_oid_lbl)`.
+    #[inline]
+    fn emit_alloc_obj_fast(&mut self, dst_oid: Reg, tmp1: Reg) -> (Label, Label, Label) {
+        debug_assert!(dst_oid != tmp1);
+        let retry_lbl = self.a.create_label();
+        let try_free_lbl = self.a.create_label();
+        let have_oid_lbl = self.a.create_label();
+
+        self.a.bind_label(retry_lbl);
+        self.a
+            .mov_rm32(dst_oid, Reg::Rbx, VM_NURSERY_CUR_OFF as i32);
+        self.a
+            .cmp_rm32(dst_oid, Reg::Rbx, VM_NURSERY_END_OFF as i32);
+        self.a.jcc(Cc::Ae, try_free_lbl);
+        self.a.lea(tmp1, dst_oid, 1);
+        self.a
+            .mov_mr32(Reg::Rbx, VM_NURSERY_CUR_OFF as i32, tmp1);
+
+        self.a.bind_label(have_oid_lbl);
+        (retry_lbl, try_free_lbl, have_oid_lbl)
+    }
+
+    /// Cold fallback for `emit_alloc_obj_fast`: pops an `oid` from `vm.jit_free_buf` into
+    /// `dst_oid` if non-empty (jumping to `have_oid_lbl`), or jumps to `refill_lbl` when empty.
+    #[inline]
+    fn emit_alloc_obj_free_fallback(
+        &mut self,
+        try_free_lbl: Label,
+        have_oid_lbl: Label,
+        refill_lbl: Label,
+        dst_oid: Reg,
+        tmp1: Reg,
+        tmp2: Reg,
+    ) {
+        debug_assert!(dst_oid != tmp1 && dst_oid != tmp2 && tmp1 != tmp2);
+        self.a.bind_label(try_free_lbl);
+        self.a.mov_rm32(tmp1, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
+        self.a.test32_rr(tmp1, tmp1);
+        self.a.jcc(Cc::E, refill_lbl);
+        self.a.sub32_ri(tmp1, 1);
+        self.a.mov_mr32(Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF, tmp1);
+        self.a.mov_rm64(tmp2, Reg::Rbx, VM_JIT_FREE_BUF_PTR_OFF);
+        self.a.mov_rm32_sib(dst_oid, tmp2, tmp1, 4, 0);
+        self.a.jmp(have_oid_lbl);
     }
 
     /// Emit `emit_prologue`: save callee-saved regs, align stack, init locals/args/rest/cells/handlers,
@@ -2824,9 +2897,12 @@ impl<'a> Emitter<'a> {
         } else {
             call_ins.b
         };
-        for i in 0..argc {
-            self.load_reg_val(Reg::Rax, first_arg + i as u16);
-            self.a.mov_mr64(Reg::R15, (i * 8) as i32, Reg::Rax);
+        let direct_args = argc > 0 && !self.any_captured_range(first_arg, argc);
+        if !direct_args {
+            for i in 0..argc {
+                self.load_reg_val(Reg::Rax, first_arg + i as u16);
+                self.a.mov_mr64(Reg::R15, (i * 8) as i32, Reg::Rax);
+            }
         }
         if self.plan.has_captured_locals {
             self.a.mov_rm32(Reg::Rax, Reg::Rsp, GEN_HAS_CELLS_OFF);
@@ -2849,7 +2925,11 @@ impl<'a> Emitter<'a> {
         }
         self.a.mov_rr(Reg::Rdi, Reg::Rbx); // vm
         self.a.mov_rr(Reg::Rsi, Reg::R13); // parent_regs_ptr
-        self.a.mov_rr(Reg::R8, Reg::R15); // args_ptr
+        if direct_args {
+            self.a.lea(Reg::R8, Reg::R13, (first_arg as i32) * 8); // zero-copy args_ptr!
+        } else {
+            self.a.mov_rr(Reg::R8, Reg::R15); // scratch args_ptr
+        }
         self.a.lea(Reg::R9, Reg::Rsp, TMP_SLOT_OFF); // status_and_argc
         self.a
             .call_abs(baseline_gen_call_yield_star as *const () as usize);
@@ -4140,19 +4220,11 @@ impl<'a> Emitter<'a> {
             // ---- Objects, Arrays & Runtime Inline Caches ----
             Op::NewObject => {
                 let refill = self.a.create_label();
-                let have_free = self.a.create_label();
                 let done = self.a.create_label();
 
-                // Inline slab pop from vm.jit_free_buf (straight-line fallthrough when non-empty!)
-                self.a.mov_rm32(Reg::Rax, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::E, refill);
-
-                self.a.bind_label(have_free);
-                self.a.sub32_ri(Reg::Rax, 1);
-                self.a.mov_mr32(Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF, Reg::Rax);
-                self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_FREE_BUF_PTR_OFF);
-                self.a.mov_rm32_sib(Reg::Rdx, Reg::Rcx, Reg::Rax, 4, 0); // oid (u32 zero-extended)
+                // 4-instruction bump-pointer nursery fast path -> `jit_free_buf` -> `jit_refill_obj_slab`
+                let (retry_alloc, try_free, have_oid) =
+                    self.emit_alloc_obj_fast(Reg::Rdx, Reg::Rax);
 
                 // R8 = objects_ptr + oid * 64
                 self.a.mov_rr(Reg::R8, Reg::Rdx);
@@ -4164,12 +4236,10 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::R8, 0, Reg::Rax);
                 // Offset 8..16: extra = NO_EXTRA (-1), overflow = NO_OVERFLOW (-1)
                 self.a.mov_mi64_sext(Reg::R8, 8, -1);
-                // Offset 16..64: inline_slots[0..6] = Value::UNDEFINED
+                // Initialize only inline_slots[0] = UNDEFINED (pins empty-obj slot0 guard; slots 1..6
+                // are beyond slot_len == 0 and never read by GC/ICs/builtins — saves 5 dead stores!).
                 self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                for slot_i in 0..INLINE_SLOTS {
-                    self.a
-                        .mov_mr64(Reg::R8, (16 + slot_i * 8) as i32, Reg::Rax);
-                }
+                self.a.mov_mr64(Reg::R8, 16, Reg::Rax);
                 self.a.mov_r_imm64(Reg::Rax, TAG_OBJ);
                 self.a.or_rr(Reg::Rax, Reg::Rdx);
 
@@ -4177,13 +4247,16 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
 
                 self.a.enter_cold();
+                self.emit_alloc_obj_free_fallback(
+                    try_free, have_oid, refill, Reg::Rdx, Reg::Rax, Reg::Rcx,
+                );
                 self.a.bind_label(refill);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
                     .call_abs(jit_helpers::jit_refill_obj_slab as *const () as usize);
                 self.reload_objs_ptr();
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ne, have_free);
+                self.a.jcc(Cc::Ne, retry_alloc);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
                     .call_abs(jit_helpers::jit_new_object as *const () as usize);
@@ -4233,7 +4306,6 @@ impl<'a> Emitter<'a> {
                     let resolve_shape = self.a.create_label();
                     let have_shape = self.a.create_label();
                     let refill = self.a.create_label();
-                    let have_free = self.a.create_label();
                     let slow = self.a.create_label();
                     let done = self.a.create_label();
 
@@ -4243,17 +4315,10 @@ impl<'a> Emitter<'a> {
                     self.a.cmp32_ri(Reg::R9, -1);
                     self.a.jcc(Cc::E, resolve_shape);
 
-                    // Step 2: Pop oid from vm.jit_free_buf (straight-line when non-empty!)
+                    // Step 2: 4-instruction bump-pointer nursery fast path -> `jit_free_buf` -> refill
                     self.a.bind_label(have_shape);
-                    self.a.mov_rm32(Reg::Rax, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
-                    self.a.test32_rr(Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::E, refill);
-
-                    self.a.bind_label(have_free);
-                    self.a.sub32_ri(Reg::Rax, 1);
-                    self.a.mov_mr32(Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF, Reg::Rax);
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_FREE_BUF_PTR_OFF);
-                    self.a.mov_rm32_sib(Reg::Rdx, Reg::Rcx, Reg::Rax, 4, 0); // oid
+                    let (retry_alloc, try_free, have_oid) =
+                        self.emit_alloc_obj_fast(Reg::Rdx, Reg::Rax);
 
                     // R8 = objects_ptr + oid * 64
                     self.a.mov_rr(Reg::R8, Reg::Rdx);
@@ -4268,16 +4333,16 @@ impl<'a> Emitter<'a> {
                     // Offset 8..16: extra = NO_EXTRA (-1), overflow = NO_OVERFLOW (-1)
                     self.a.mov_mi64_sext(Reg::R8, 8, -1);
 
-                    // Populate inline slots 0..count from registers (load_reg_val preserves R8 & RDX!)
+                    // Populate inline slots 0..count from registers (load_reg_val preserves R8 & RDX!).
+                    // Dead UNDEFINED stores into inline_slots[count..6] are eliminated (slot_len == count;
+                    // for count == 0 only inline_slots[0] is initialized for empty-object shape guards).
                     for i in 0..count {
                         self.load_reg_val(Reg::Rax, ins.b + i as u16);
                         self.a.mov_mr64(Reg::R8, (16 + i * 8) as i32, Reg::Rax);
                     }
-                    if count < INLINE_SLOTS {
+                    if count == 0 {
                         self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                        for i in count..INLINE_SLOTS {
-                            self.a.mov_mr64(Reg::R8, (16 + i * 8) as i32, Reg::Rax);
-                        }
+                        self.a.mov_mr64(Reg::R8, 16, Reg::Rax);
                     }
                     self.a.mov_r_imm64(Reg::Rax, TAG_OBJ);
                     self.a.or_rr(Reg::Rax, Reg::Rdx);
@@ -4286,6 +4351,9 @@ impl<'a> Emitter<'a> {
                     self.store_reg_val(ins.dst, Reg::Rax);
 
                     self.a.enter_cold();
+                    self.emit_alloc_obj_free_fallback(
+                        try_free, have_oid, refill, Reg::Rdx, Reg::Rax, Reg::Rcx,
+                    );
                     self.a.bind_label(resolve_shape);
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_r_imm32(Reg::Rsi, self.chunk_idx as u32);
@@ -4308,7 +4376,7 @@ impl<'a> Emitter<'a> {
                     self.a.test32_rr(Reg::Rax, Reg::Rax);
                     self.a.jcc(Cc::E, slow);
                     self.a.mov_rm64(Reg::R9, Reg::Rsp, TMP_SLOT_OFF);
-                    self.a.jmp(have_free);
+                    self.a.jmp(retry_alloc);
 
                     self.a.bind_label(slow);
                     for i in 0..count {
@@ -4406,6 +4474,7 @@ impl<'a> Emitter<'a> {
                 let try2 = self.a.create_label();
                 let try3 = self.a.create_label();
                 let stub_probe = self.a.create_label();
+                let stub_hit = self.a.create_label();
                 let stub_own = self.a.create_label();
                 let stub_ov = self.a.create_label();
                 let ov_hit = self.a.create_label();
@@ -4474,20 +4543,44 @@ impl<'a> Emitter<'a> {
                     self.a.jmp(done);
                 }
 
-                // Global 2048-entry megamorphic PropStubCache probe (`RDX` = obj_addr, `R9` = shape_id)
+                // Global 4096-entry 2-way-compatible megamorphic PropStubCache probe (`RDX` = obj_addr, `R9` = shape_id)
                 self.a.bind_label(stub_probe);
                 self.a.imul32_rri(Reg::Rax, Reg::R9, PROP_STUB_HASH_MULT);
                 self.a.xor32_ri(Reg::Rax, atom.0 as i32);
-                self.a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
-                self.a.shl_ri(Reg::Rax, 4); // idx * 16
-                self.a
-                    .mov_rm64(Reg::R8, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-                self.a.add_rr(Reg::R8, Reg::Rax); // entry_ptr
-                self.a.mov_r_imm64(Reg::Rcx, (atom.0 as u64) << 32);
-                self.a.or_rr(Reg::Rcx, Reg::R9); // (atom.0 << 32) | shape_id
-                self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
-                self.a.jcc(Cc::Ne, slow);
+                if PROP_STUB_SHIFTED_2WAY {
+                    self.a
+                        .and32_ri(Reg::Rax, (PROP_STUB_CACHE_MASK >> 1) as i32);
+                    self.a.shl_ri(Reg::Rax, 5); // ((h & 0x7FF) << 1) * 16
+                    self.a
+                        .mov_rm64(Reg::R8, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+                    self.a.add_rr(Reg::R8, Reg::Rax); // &cache[way0]
+                    self.a.mov_r_imm64(Reg::Rcx, (atom.0 as u64) << 32);
+                    self.a.or_rr(Reg::Rcx, Reg::R9); // (atom.0 << 32) | shape_id
+                    self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+                    self.a.jcc(Cc::E, stub_hit);
+                    self.a.add_ri(Reg::R8, 16); // &cache[way1]
+                    self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+                    self.a.jcc(Cc::Ne, slow);
+                } else {
+                    self.a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
+                    self.a
+                        .mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+                    self.a.mov_rr(Reg::R8, Reg::Rax);
+                    self.a.shl_ri(Reg::R8, 4); // idx * 16
+                    self.a.add_rr(Reg::R8, Reg::R10); // &cache[idx] (Way 0)
+                    self.a.mov_r_imm64(Reg::Rcx, (atom.0 as u64) << 32);
+                    self.a.or_rr(Reg::Rcx, Reg::R9); // (atom.0 << 32) | shape_id
+                    self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+                    self.a.jcc(Cc::E, stub_hit);
+                    // Probe partner way `idx ^ 1` (hits Way 1 on 2-way caches, 100% sound on 1-way!)
+                    self.a.xor32_ri(Reg::Rax, 1);
+                    self.a.shl_ri(Reg::Rax, 4);
+                    self.a.lea_sib(Reg::R8, Reg::R10, Reg::Rax, 1, 0);
+                    self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+                    self.a.jcc(Cc::Ne, slow);
+                }
 
+                self.a.bind_label(stub_hit);
                 self.a.mov_rm32(Reg::Rcx, Reg::R8, 8); // enc (slot index)
                 self.a.mov_rm32(Reg::Rax, Reg::R8, 12); // proto_oid
                 self.a.cmp32_ri(Reg::Rax, -1); // u32::MAX => own property
@@ -4612,10 +4705,11 @@ impl<'a> Emitter<'a> {
                 let trans0 = self.a.create_label();
                 let trans1 = self.a.create_label();
                 let do_trans = self.a.create_label();
+                let dirty_and_done = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
-                self.load_reg_val(Reg::Rsi, ins.dst); // obj (kept intact for slow)
+                self.load_reg_val(Reg::Rsi, ins.dst); // obj (kept intact for slow & write barrier)
                 self.load_reg_val(Reg::Rdx, ins.a); // val (kept intact for slow)
 
                 self.a.mov_rr(Reg::Rcx, Reg::Rsi);
@@ -4633,7 +4727,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm32(Reg::R9, Reg::Rax, 0); // obj.shape
                 self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
 
-                // Hot Way 0 (straight-line fallthrough into `done`, ZERO taken jumps!)
+                // Hot Way 0 (straight-line fallthrough into `dirty_and_done` -> `done`, ZERO taken jumps!)
                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                 self.a.jcc(Cc::Ne, try1);
                 self.a.mov_rm32(Reg::Rcx, Reg::R8, 8); // off0
@@ -4641,6 +4735,8 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, trans0);
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
 
+                self.a.bind_label(dirty_and_done);
+                self.emit_write_barrier(Reg::Rsi, Reg::R8, Reg::Rcx, Reg::Rax);
                 self.a.bind_label(done);
 
                 // ---- Cold section: Way 1, transitions, overflow, slow ----
@@ -4661,7 +4757,7 @@ impl<'a> Emitter<'a> {
                 self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
                 self.a.jcc(Cc::Ne, trans1);
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 self.a.bind_label(trans1);
                 self.a.jcc(Cc::S, ov_store); // SF preserved from `test ecx, 0xC000_0000`!
@@ -4680,7 +4776,7 @@ impl<'a> Emitter<'a> {
                 self.a.sub32_ri(Reg::Rcx, 8);
                 self.a.shr_ri(Reg::Rcx, 3);
                 self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 self.a.bind_label(ov_store);
                 self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
@@ -4697,7 +4793,7 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::Rax, Reg::Rax, 0); // ov.ptr
                 self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 self.a.bind_label(slow);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -4963,6 +5059,7 @@ impl<'a> Emitter<'a> {
                 let str_trans = self.a.create_label();
                 let str_ov_store = self.a.create_label();
                 let str_miss = self.a.create_label();
+                let dirty_and_done = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
                 self.load_reg_val(Reg::Rsi, ins.dst); // obj
@@ -5003,7 +5100,7 @@ impl<'a> Emitter<'a> {
 
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0); // hdr.ptr
                 self.a.mov_mr64_sib(Reg::R8, Reg::R9, 8, 0, Reg::Rcx);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 // Fast path 2 (HOT): TAG_OBJ (Plain, no SET_PROP_FORBIDDEN_FLAGS) + TAG_STR -> 3-way IC
                 self.a.bind_label(str_key);
@@ -5052,6 +5149,8 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, str_trans);
                 self.a.mov_mr64_sib(Reg::R8, Reg::Rax, 1, 0, Reg::Rcx);
 
+                self.a.bind_label(dirty_and_done);
+                self.emit_write_barrier(Reg::Rsi, Reg::R8, Reg::R9, Reg::Rax);
                 self.a.bind_label(done);
 
                 // ---- Cold section: transitions, overflow, str_miss, slow ----
@@ -5065,7 +5164,7 @@ impl<'a> Emitter<'a> {
                 self.a.sub32_ri(Reg::Rax, 8);
                 self.a.shr_ri(Reg::Rax, 3);
                 self.a.mov_mr16(Reg::R8, 6, Reg::Rax);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 // Overflow own slot store (`R8` = obj_addr, `EAX` = 0x8000_0000 | byte_off, `RCX` = val; RSI/RDX intact!)
                 self.a.bind_label(str_ov_store);
@@ -5083,7 +5182,7 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::R9, Reg::R9, 0); // ov.ptr
                 self.a.mov_mr64_sib(Reg::R9, Reg::Rax, 1, 0, Reg::Rcx);
-                self.a.jmp(done);
+                self.a.jmp(dirty_and_done);
 
                 self.a.bind_label(str_miss);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -5303,7 +5402,6 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
 
                 let refill = self.a.create_label();
-                let have_free = self.a.create_label();
                 let direct_derived = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -5354,16 +5452,9 @@ impl<'a> Emitter<'a> {
                 self.a.cmp_m32_i(Reg::R8, 12, 2);
                 self.a.jcc(Cc::E, direct_derived);
 
-                // Step 6: Pop inst_oid from vm.jit_free_buf (straight-line when non-empty!)
-                self.a.mov_rm32(Reg::Rax, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::E, refill);
-
-                self.a.bind_label(have_free);
-                self.a.sub32_ri(Reg::Rax, 1);
-                self.a.mov_mr32(Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF, Reg::Rax);
-                self.a.mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_FREE_BUF_PTR_OFF);
-                self.a.mov_rm32_sib(Reg::Rsi, Reg::R11, Reg::Rax, 4, 0); // inst_oid
+                // Step 6: 4-instruction bump-pointer nursery fast path -> `jit_free_buf` -> refill
+                let (retry_alloc, try_free, have_oid) =
+                    self.emit_alloc_obj_fast(Reg::Rsi, Reg::Rax);
 
                 // Initialize the 64-byte JsObject at R11 = objects_ptr + inst_oid * 64
                 self.a.mov_rr(Reg::R11, Reg::Rsi);
@@ -5374,11 +5465,9 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::R11, 0, Reg::Rax);
                 // Offset 8..16: extra = NO_EXTRA (-1), overflow = NO_OVERFLOW (-1)
                 self.a.mov_mi64_sext(Reg::R11, 8, -1);
-                // Offset 16..64: inline_slots[0..6] = Value::UNDEFINED
+                // Initialize only inline_slots[0] = UNDEFINED (pins empty-obj shape guard; saves 5 dead stores!)
                 self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                for slot_i in 0..INLINE_SLOTS {
-                    self.a.mov_mr64(Reg::R11, (16 + slot_i * 8) as i32, Reg::Rax);
-                }
+                self.a.mov_mr64(Reg::R11, 16, Reg::Rax);
 
                 // Box inst_val = TAG_OBJ | inst_oid into RSI (this_val) and save in TMP_SLOT3_OFF
                 self.a.mov_r_imm64(Reg::R11, TAG_OBJ);
@@ -5490,6 +5579,10 @@ impl<'a> Emitter<'a> {
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
 
+                self.emit_alloc_obj_free_fallback(
+                    try_free, have_oid, refill, Reg::Rsi, Reg::Rax, Reg::R11,
+                );
+
                 self.a.bind_label(refill);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
@@ -5503,7 +5596,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
                 self.a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
                 self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_DEPTH_OFF);
-                self.a.jmp(have_free);
+                self.a.jmp(retry_alloc);
 
                 // Slow path: baseline_construct_fill_ic(vm, cell_ptr, callee, args_ptr, argc, site)
                 self.a.bind_label(slow);
