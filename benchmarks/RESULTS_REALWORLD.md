@@ -7,9 +7,11 @@ Honest evaluation of **`amage-kodra` v0.8.0 (`37ff8c5`)** against **Node.js `v26
 
 ---
 
-## Scorecard Evolution: v0.5.0 → v0.6.1 → v0.7.0 → v0.8.0 → v0.9.0 (Apex Zero-Cranelift)
+## Scorecard Evolution: v0.5.0 → v0.6.1 → v0.7.0 → v0.8.0 → v0.9.0 → v0.10.0 (Onda D Zero-Cranelift)
 
-> **v0.9.0 update (2026-12-20, Zero-Cranelift `ApexBackend` default on Desktop vs Node `v26.15.0` & Bun `1.4.5`):** **12 / 12 Parity OK**. Without Cranelift at all, `R1_zod` nearly doubled its ratio vs V8 (`0.19× → 0.36×` V8 / `0.43×` Bun), `R6_yaml` jumped to **`0.44×` V8 / `0.55×` Bun** (up from `0.26×`), `R2_marked` rose to `0.33×` V8 / `0.45×` Bun, `R3_acorn` rose to `0.20×` V8, `R4_superjson` rose to `0.22×` V8 / `0.34×` Bun, `L2_join` beat Bun (`1.01×`), `L3_acorn` hit `0.59×` V8 / `0.93×` Bun, and `L5_zod` rose to `0.20×` V8 (up from `0.15×`). See [`RESULTS_V09.md`](RESULTS_V09.md) for the complete `v0.9.0` Zero-Cranelift + Convex C15 6-Way Matrix (`33/33` sweep, `1,429 req/s`).
+> **v0.10.0 Onda D update (2026-12-20, 100% Zero-Cranelift `ApexBackend` default on BOTH AMD EPYC VPS & Desktop vs Node `v26.15.0` LTS & Bun `1.4.5`):** **12 / 12 Parity OK**, shattering every previous Cranelift record!
+> - **Desktop combined `R1..R6 + L1..L6`:** jumped from `0.47×` V8 / `0.48×` Bun (v0.8.0 Cranelift) to **`0.56×` V8 / `0.56×` Bun** (`R1_zod` `30.19 ms` = `1.64×` vs CL, `R2_marked` `44.46 ms` = `0.37×` V8 / `0.49×` Bun, `R4_superjson` `36.06 ms` = `1.64×` vs CL, `R5_jose` **`3.06×` V8 / `2.25×` Bun**, `R6_yaml` `163.40 ms` = **`0.50×` Bun**, `L4_marked` `6,940 ms`, `L5_zod` `12,182 ms`, `L6_crypto` **`8.02×` V8 / `7.39×` Bun**).
+> - **Production VPS (`amage-ci`, AMD EPYC) combined:** jumped from `0.50×` V8 / `0.47×` Bun to **`0.52×` V8 / `0.52×` Bun** (`R1..R6` `0.41×` V8 / **`0.44×` Bun**: `R1_zod` `178.5 → 106.5 ms` `-40%`, `R2_marked` `197.2 → 131.2 ms` = **`0.43×` V8 / `0.59×` Bun**, `R4_superjson` `194.2 → 120.3 ms` `-38%`, `R6_yaml` `756.7 → 487.4 ms` = **`0.50×` Bun**, `L4_marked` `-10.0 s`, `L5_zod` `-9.1 s`). See [`RESULTS_V010.md`](RESULTS_V010.md) for all raw tables.
 
 | Metric | v0.5.0 | v0.6.1 | v0.7.0 | **v0.8.0** | v0.6.1 → v0.8.0 | v0.5.0 → v0.8.0 |
 |---|---:|---:|---:|---:|---:|---:|
