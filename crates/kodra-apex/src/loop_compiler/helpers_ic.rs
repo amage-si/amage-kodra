@@ -2,6 +2,38 @@
     // Self-Contained C-ABI Cold / IC-Fill Runtime Helpers
     // ========================================================================
 
+    const _: () = assert!(std::mem::size_of::<DataViewHeader>() == 16);
+    const _: () = assert!(std::mem::offset_of!(DataViewHeader, ptr) == 0);
+    const _: () = assert!(std::mem::offset_of!(DataViewHeader, byte_len) == 8);
+    const _: () = assert!(std::mem::offset_of!(DataViewHeader, flags) == 12);
+    const _: () = assert!(ObjKind::DataView as u8 == 15);
+    const _: () = assert!(std::mem::size_of::<UpvalueState>() == 16);
+
+    const CALL_IC_FLAG_NATIVE_VARARGS: u32 = 1 << 9;
+    const CALL_IC_V10_SPECIAL_MASK: u32 = CALL_IC_SPECIAL_MASK
+        | CALL_IC_FLAG_BOUND_FN
+        | CALL_IC_FLAG_GENERIC_NATIVE
+        | CALL_IC_FLAG_DV_INLINE;
+
+    const NUM_TAG_IS_INTEGER: u32 = 8;
+    const NUM_TAG_IS_SAFE_INTEGER: u32 = 9;
+    const NUM_TAG_IS_NAN: u32 = 10;
+    const NUM_TAG_IS_FINITE: u32 = 11;
+    const REGEXP_EXEC_TAG: u32 = 12;
+
+    const DV_TAG_GET_U16: u32 = 1;
+    const DV_TAG_GET_U32: u32 = 2;
+    const DV_TAG_GET_I32: u32 = 3;
+    const DV_TAG_GET_F64: u32 = 4;
+    const DV_TAG_SET_U16: u32 = 5;
+    const DV_TAG_SET_U32: u32 = 6;
+    const DV_TAG_SET_I32: u32 = 7;
+    const DV_TAG_SET_F64: u32 = 8;
+
+    #[cfg(test)]
+    static LOOP_CALL_IC_RESOLVE_NATIVE_COUNT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     #[inline(always)]
     fn fail(vm: &mut Vm, err: Value) -> u64 {
         vm.pending_exception_bits = err.bits();
@@ -145,56 +177,111 @@
         let chunk_idx = (site >> 32) as usize;
         let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
         let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
-        let cell = unsafe { &mut *cell_ptr };
+        let cell_opt = if cell_ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *cell_ptr })
+        };
 
         if val.is_str() {
-            if atom != atoms::LENGTH && resolve_str_proto_clean(vm_ref, atom) {
-                cell.str_val = res;
-                cell.str_epoch = vm_ref.ic_valid_epoch;
+            if let Some(cell) = cell_opt {
+                if atom != atoms::LENGTH && resolve_str_proto_clean(vm_ref, atom) {
+                    cell.str_val = res;
+                    cell.str_epoch = vm_ref.ic_valid_epoch;
+                }
             }
             return res;
         }
 
         if let Some(oid) = val.as_obj_id() {
             let hdr = vm_ref.heap.objects[oid as usize];
-            if (hdr.kind as u8) < (ObjKind::Proxy as u8)
-                && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-            {
+            if (hdr.kind as u8) < (ObjKind::Proxy as u8) {
                 if !vm_ref.heap.accessors.is_empty()
                     && vm_ref.heap.accessors.contains_key(&(oid, atom))
                 {
                     return res;
                 }
-                if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                    if !is_special || hdr.kind == ObjKind::Plain {
-                        let enc = if (slot as usize) < INLINE_SLOTS {
-                            16u32 + (slot as u32) * 8
-                        } else {
-                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-                        };
-                        cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
+                let (own_slot, has_own_acc, sh_proto, may_have_own_acc) = {
+                    let sh = vm_ref.heap.shapes.get(hdr.shape);
+                    (
+                        sh.lookup(atom),
+                        sh.has_own_accessor,
+                        sh.proto,
+                        sh.may_have_own_accessor(atom),
+                    )
+                };
+                if let Some(slot) = own_slot {
+                    // Own data slots are safe to cache even when `has_own_accessor == true`
+                    // (except null-proto ESM module environments where TDZ accessors can coexist
+                    // with `prop_order` — matching W1-C's `can_cache_own_data_slot` invariant).
+                    let own_data_ok = !has_own_acc || sh_proto != INVALID_OBJ;
+                    if own_data_ok && (!is_special || hdr.kind == ObjKind::Plain) {
+                        if let Some(cell) = cell_opt {
+                            let enc = if (slot as usize) < INLINE_SLOTS {
+                                16u32 + (slot as u32) * 8
+                            } else {
+                                0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                            };
+                            cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
+                        }
                         vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, oid, oid);
                     }
-                } else if !is_special {
+                } else if !is_special && !may_have_own_acc {
+                    // Probe the VM-wide 2-way `PropStubCache` BEFORE re-walking prototype chains!
+                    if vm_ref.prop_stub_epoch == vm_ref.proto_epoch {
+                        if let Some(stub) = vm_ref.lookup_prop_stub(hdr.shape, atom.0) {
+                            if stub.proto_oid == PROP_STUB_MISSING && res == Value::UNDEFINED.bits()
+                            {
+                                if let Some(cell) = cell_opt {
+                                    cell.insert_mru(
+                                        hdr.shape,
+                                        0x4000_0000,
+                                        PROP_STUB_MISSING,
+                                        vm_ref.ic_valid_epoch,
+                                    );
+                                }
+                                return res;
+                            }
+                            if stub.proto_oid != INVALID_OBJ
+                                && stub.proto_oid != PROP_STUB_MISSING
+                            {
+                                if let Some(cell) = cell_opt {
+                                    cell.insert_mru(
+                                        hdr.shape,
+                                        0x4000_0000 | stub.enc,
+                                        stub.proto_oid,
+                                        vm_ref.ic_valid_epoch,
+                                    );
+                                }
+                                return res;
+                            }
+                        }
+                    }
                     if let Some((proto_oid, slot)) =
                         resolve_proto_slot_clean(vm_ref, hdr.shape, atom)
                     {
-                        let enc = 0x4000_0000 | (slot as u32);
-                        let epoch = vm_ref.ic_valid_epoch;
-                        cell.insert_mru(hdr.shape, enc, proto_oid, epoch);
+                        if let Some(cell) = cell_opt {
+                            let enc = 0x4000_0000 | (slot as u32);
+                            let epoch = vm_ref.ic_valid_epoch;
+                            cell.insert_mru(hdr.shape, enc, proto_oid, epoch);
+                        }
                         vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, proto_oid, oid);
                     } else if let Some((getter_oid, getter_chunk)) =
                         resolve_proto_getter_clean(vm_ref, hdr.shape, atom)
                     {
-                        let enc = 0xC000_0000 | getter_chunk;
-                        let epoch = vm_ref.ic_valid_epoch;
-                        cell.insert_mru(hdr.shape, enc, getter_oid, epoch);
+                        if let Some(cell) = cell_opt {
+                            let enc = 0xC000_0000 | getter_chunk;
+                            let epoch = vm_ref.ic_valid_epoch;
+                            cell.insert_mru(hdr.shape, enc, getter_oid, epoch);
+                        }
                     } else if res == Value::UNDEFINED.bits()
                         && !vm_ref.interner.resolve(atom).starts_with("__kodra_priv_")
                         && vm_ref.proto_chain_is_clean_missing(oid, atom)
                     {
-                        let epoch = vm_ref.ic_valid_epoch;
-                        cell.insert_mru(hdr.shape, 0x4000_0000, PROP_STUB_MISSING, epoch);
+                        if let Some(cell) = cell_opt {
+                            let epoch = vm_ref.ic_valid_epoch;
+                            cell.insert_mru(hdr.shape, 0x4000_0000, PROP_STUB_MISSING, epoch);
+                        }
                         if vm_ref.missing_stub_enabled {
                             vm_ref.record_prop_stub_missing(hdr.kind, hdr.shape, atom);
                         }
@@ -283,8 +370,91 @@
         jit_object_entries_fast(vm, arg0)
     }
 
+    extern "C" fn loop_object_values_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_object_values_fast(vm, arg0)
+    }
+
+    extern "C" fn loop_object_create1_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_object_create1_fast(vm, arg0)
+    }
+
+    extern "C" fn loop_object_has_own_method(
+        vm: *const Vm,
+        _this: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> u64 {
+        kodra_vm::jit_fastpaths::jit_object_has_own_fast(vm, arg0, arg1)
+    }
+
+    extern "C" fn loop_object_assign2_method(
+        vm: *mut Vm,
+        _this: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> u64 {
+        kodra_vm::jit_fastpaths::jit_object_assign2_fast(vm, arg0, arg1)
+    }
+
     extern "C" fn loop_reflect_own_keys_method(vm: *mut Vm, _this: u64, arg0: u64) -> u64 {
         jit_reflect_own_keys_fast(vm, arg0)
+    }
+
+    extern "C" fn loop_num_is_integer_fn(_vm: *const Vm, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_integer_fast(arg0)
+    }
+    extern "C" fn loop_num_is_integer_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_integer_fast(arg0)
+    }
+
+    extern "C" fn loop_num_is_safe_integer_fn(_vm: *const Vm, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_safe_integer_fast(arg0)
+    }
+    extern "C" fn loop_num_is_safe_integer_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_safe_integer_fast(arg0)
+    }
+
+    extern "C" fn loop_num_is_nan_fn(_vm: *const Vm, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_nan_fast(arg0)
+    }
+    extern "C" fn loop_num_is_nan_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_nan_fast(arg0)
+    }
+
+    extern "C" fn loop_num_is_finite_fn(_vm: *const Vm, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_finite_fast(arg0)
+    }
+    extern "C" fn loop_num_is_finite_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_num_is_finite_fast(arg0)
+    }
+
+    extern "C" fn loop_date_utc_varargs(
+        _vm: *mut Vm,
+        _this: u64,
+        args_ptr: *const u64,
+        argc: u32,
+    ) -> u64 {
+        kodra_vm::jit_fastpaths::jit_date_utc_fast(args_ptr, argc)
+    }
+
+    /// Zero-alloc `RegExp.prototype.exec(str)` for call sites whose result is ONLY tested for
+    /// match/no-match (`if (re.exec(s))`, `re.exec(s) !== null`), bypassing match Array & slice allocs.
+    extern "C" fn loop_regexp_exec_spans_bool(vm: *mut Vm, re_bits: u64, str_bits: u64) -> u64 {
+        let mut caps = [0i32; 32];
+        let rc = kodra_vm::jit_fastpaths::jit_regexp_exec_spans_fast(
+            vm,
+            re_bits,
+            str_bits,
+            caps.as_mut_ptr(),
+            16,
+        );
+        if rc >= 0 {
+            Value::TRUE.bits()
+        } else if rc == -1 {
+            Value::NULL.bits()
+        } else {
+            Value::EMPTY.bits()
+        }
     }
 
     extern "C" fn loop_str_substring_method(
@@ -524,123 +694,62 @@
         loop_object_get_proto_fast(vm, arg0)
     }
 
-    #[inline(always)]
-    fn math_round_f64_ecma(x: f64) -> f64 {
-        if !x.is_finite() || x == 0.0 || x.abs() >= 4503599627370496.0 {
-            x
-        } else if x < 0.0 && x >= -0.5 {
-            -0.0
-        } else if x > 0.0 && x < 0.5 {
-            0.0
-        } else if x > 0.0 {
-            let f = x.floor();
-            if x - f >= 0.5 { f + 1.0 } else { f }
-        } else {
-            let c = x.ceil();
-            let res = if c - x > 0.5 { c - 1.0 } else { c };
-            if res == 0.0 { -0.0 } else { res }
-        }
-    }
-
     extern "C" fn loop_math_floor_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let v = Value::from_bits(arg0);
-        if v.is_int() {
-            return arg0;
-        }
-        let Some(f) = v.as_f64() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_number(f.floor()).bits()
+        kodra_vm::jit_fastpaths::jit_math_floor_fast(arg0)
     }
-    extern "C" fn loop_math_floor_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_floor_fn(vm, arg0)
+    extern "C" fn loop_math_floor_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_floor_fast(arg0)
     }
 
     extern "C" fn loop_math_ceil_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let v = Value::from_bits(arg0);
-        if v.is_int() {
-            return arg0;
-        }
-        let Some(f) = v.as_f64() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_number(f.ceil()).bits()
+        kodra_vm::jit_fastpaths::jit_math_ceil_fast(arg0)
     }
-    extern "C" fn loop_math_ceil_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_ceil_fn(vm, arg0)
+    extern "C" fn loop_math_ceil_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_ceil_fast(arg0)
     }
 
     extern "C" fn loop_math_trunc_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let v = Value::from_bits(arg0);
-        if v.is_int() {
-            return arg0;
-        }
-        let Some(f) = v.as_f64() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_number(f.trunc()).bits()
+        kodra_vm::jit_fastpaths::jit_math_trunc_fast(arg0)
     }
-    extern "C" fn loop_math_trunc_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_trunc_fn(vm, arg0)
+    extern "C" fn loop_math_trunc_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_trunc_fast(arg0)
     }
 
     extern "C" fn loop_math_round_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let v = Value::from_bits(arg0);
-        if v.is_int() {
-            return arg0;
-        }
-        let Some(f) = v.as_f64() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_number(math_round_f64_ecma(f)).bits()
+        kodra_vm::jit_fastpaths::jit_math_round_fast(arg0)
     }
-    extern "C" fn loop_math_round_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_round_fn(vm, arg0)
+    extern "C" fn loop_math_round_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_round_fast(arg0)
     }
 
     extern "C" fn loop_math_abs_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let v = Value::from_bits(arg0);
-        if let Some(i) = v.as_int() {
-            return if i == i32::MIN {
-                Value::from_f64(2147483648.0).bits()
-            } else {
-                Value::from_int(i.abs()).bits()
-            };
-        }
-        let Some(f) = v.as_f64() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_number(f.abs()).bits()
+        kodra_vm::jit_fastpaths::jit_math_abs_fast(arg0)
     }
-    extern "C" fn loop_math_abs_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_abs_fn(vm, arg0)
+    extern "C" fn loop_math_abs_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_abs_fast(arg0)
     }
 
     extern "C" fn loop_math_sqrt_fn(_vm: *const Vm, arg0: u64) -> u64 {
-        let Some(f) = Value::from_bits(arg0).as_number() else {
-            return Value::EMPTY.bits();
-        };
-        Value::from_f64(f.sqrt()).bits()
+        kodra_vm::jit_fastpaths::jit_math_sqrt_fast(arg0)
     }
-    extern "C" fn loop_math_sqrt_method(vm: *const Vm, _this: u64, arg0: u64) -> u64 {
-        loop_math_sqrt_fn(vm, arg0)
+    extern "C" fn loop_math_sqrt_method(_vm: *const Vm, _this: u64, arg0: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_sqrt_fast(arg0)
     }
 
     extern "C" fn loop_math_imul_fn(_vm: *const Vm, arg0: u64, arg1: u64) -> u64 {
-        let (Some(a), Some(b)) = (
-            Value::from_bits(arg0).as_number(),
-            Value::from_bits(arg1).as_number(),
-        ) else {
-            return Value::EMPTY.bits();
-        };
-        let ai = Value::to_i32_from_f64(a);
-        let bi = Value::to_i32_from_f64(b);
-        Value::from_int(ai.wrapping_mul(bi)).bits()
+        kodra_vm::jit_fastpaths::jit_math_imul_fast(arg0, arg1)
     }
-    extern "C" fn loop_math_imul_method(vm: *const Vm, _this: u64, arg0: u64, arg1: u64) -> u64 {
-        loop_math_imul_fn(vm, arg0, arg1)
+    extern "C" fn loop_math_imul_method(_vm: *const Vm, _this: u64, arg0: u64, arg1: u64) -> u64 {
+        kodra_vm::jit_fastpaths::jit_math_imul_fast(arg0, arg1)
     }
 
+    /// Cold O(1) OID-dispatched native / `BoundFn` IC resolver with negative caching:
+    /// - Return `1`: fast native installed (`CALL_IC_FLAG_NATIVE | ...`, dispatch via `native_dispatch`).
+    /// - Return `2`: `BoundFn` (`bound_args.is_empty()` + clean `Closure` target) installed
+    ///   (`CALL_IC_FLAG_BOUND_FN`, `target0 = bound_this`, `chunk0 = target_oid`, dispatch via `bound_dispatch`).
+    /// - Return `0`: fallback to `slow_call` — AND any non-fast `NativeFn` / unsupported `BoundFn`
+    ///   is negative-cached with `CALL_IC_FLAG_GENERIC_NATIVE` so this resolver NEVER runs twice
+    ///   at the same call site!
     #[cold]
     extern "C" fn loop_call_ic_resolve_native(
         vm: *const Vm,
@@ -648,6 +757,8 @@
         callee_bits: u64,
         packed_meta: u32,
     ) -> u32 {
+        #[cfg(test)]
+        LOOP_CALL_IC_RESOLVE_NATIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cell = unsafe { &mut *cell_ptr };
         if cell.mega != 0 {
             return 0;
@@ -656,52 +767,91 @@
             return 0;
         };
         let vm_ref = unsafe { &*vm };
+        let cur_gc = vm_ref.heap.total_gc_runs as u64;
+        if cell.gc_gen == cur_gc && cell.miss_count >= 12 {
+            cell.gc_gen = u64::MAX;
+            cell.mega = 1;
+            return 0;
+        }
         let hdr = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+
+        // ---- 1. Fast `ObjKind::BoundFn` IC (`fn.bind(thisObj)` with empty `bound_args`) ----
+        if hdr.kind == ObjKind::BoundFn {
+            if let Some(bf) = vm_ref.heap.bound_fns.get(hdr.extra as usize) {
+                if bf.bound_args.is_empty() {
+                    if let Some(tobj) = vm_ref.heap.objects.get(bf.target as usize) {
+                        if tobj.kind == ObjKind::Closure {
+                            if let Some(cd) = vm_ref.heap.closures.get(tobj.extra as usize) {
+                                let tchunk = cd.chunk_idx as usize;
+                                if let Some(&eflags) = vm_ref.jit_entry_flags.get(tchunk) {
+                                    let disallowed = (eflags
+                                        & (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN))
+                                        != 0;
+                                    let this_ok = (eflags
+                                        & (JIT_ENTRY_FLAG_STRICT_OR_ARROW
+                                            | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL))
+                                        != 0
+                                        || bf.bound_this.is_obj();
+                                    if !disallowed && this_ok {
+                                        cell.insert_mru(
+                                            cur_gc,
+                                            callee_bits,
+                                            bf.bound_this.bits(),
+                                            bf.target,
+                                            CALL_IC_FLAG_BOUND_FN,
+                                        );
+                                        return 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Unsupported BoundFn (bound_args, bound native, or sloppy primitive this):
+            // negative-cache straight to `slow_call` so this resolver never thrashes!
+            cell.insert_mru(
+                cur_gc,
+                callee_bits,
+                0,
+                u32::MAX,
+                CALL_IC_FLAG_GENERIC_NATIVE,
+            );
+            return 0;
+        }
+
         if hdr.kind != ObjKind::NativeFn {
             return 0;
         }
+
         let is_method = (packed_meta >> 8) != 0;
         let argc = (packed_meta & 0xFF) as u8;
-        let callee_val = Value::from_obj_id(oid);
-        let native_name = vm_ref
-            .heap
-            .native_fns
-            .get(hdr.extra as usize)
-            .map(|nf| nf.name);
-        let is_str_proto_fn = |name: &str| -> bool {
-            let Some(na) = native_name else { return false };
-            vm_ref.interner.resolve(na) == name
-                && vm_ref.heap.string_proto != INVALID_OBJ
-                && vm_ref.heap.get_own_prop(vm_ref.heap.string_proto, na) == Some(callee_val)
-        };
-        let is_wm_proto_fn = |atom: Atom| -> bool {
-            native_name == Some(atom)
-                && vm_ref.heap.weak_map_proto != INVALID_OBJ
-                && vm_ref.heap.get_own_prop(vm_ref.heap.weak_map_proto, atom) == Some(callee_val)
-        };
-        let is_obj_get_proto = || -> bool {
-            native_name == Some(atoms::GET_PROTOTYPE_OF)
-                && vm_ref
-                    .get_global(atoms::OBJECT)
-                    .and_then(Value::as_obj_id)
-                    .and_then(|o| vm_ref.heap.get_own_prop(o, atoms::GET_PROTOTYPE_OF))
-                    == Some(callee_val)
-        };
-        let is_arr_join = || -> bool {
-            let Some(na) = native_name else { return false };
-            vm_ref.interner.resolve(na) == "join"
-                && vm_ref.heap.array_proto != INVALID_OBJ
-                && vm_ref.heap.get_own_prop(vm_ref.heap.array_proto, na) == Some(callee_val)
-        };
-        let is_math_fn = |atom: Atom| -> bool {
-            native_name == Some(atom)
-                && vm_ref
-                    .get_global(atoms::MATH)
-                    .and_then(Value::as_obj_id)
-                    .and_then(|o| vm_ref.heap.get_own_prop(o, atom))
-                    == Some(callee_val)
-        };
         let mut extra_flag: u32 = 0;
+        let mut chunk_tag: u32 = u32::MAX;
+
+        // ---- 2. Varargs O(1) OID fast paths (any `argc` `0..=255`) ----
+        if oid == vm_ref.orig_date_utc_oid {
+            cell.insert_mru(
+                cur_gc,
+                callee_bits,
+                loop_date_utc_varargs as *const () as usize as u64,
+                u32::MAX,
+                CALL_IC_FLAG_NATIVE | CALL_IC_FLAG_NATIVE_VARARGS,
+            );
+            return 1;
+        }
+        if is_method && oid == vm_ref.orig_fn_call_oid {
+            cell.insert_mru(
+                cur_gc,
+                callee_bits,
+                kodra_vm::jit_fastpaths::jit_fn_call_fast as *const () as usize as u64,
+                u32::MAX,
+                CALL_IC_FLAG_NATIVE | CALL_IC_FLAG_NATIVE_VARARGS,
+            );
+            return 1;
+        }
+
+        // ---- 3. Fixed-arity O(1) OID fast paths ----
         let hit: Option<usize> = if is_method {
             match argc {
                 0 => {
@@ -711,20 +861,76 @@
                         Some(jit_str_char_code_at_method_fast as *const () as usize)
                     } else if oid == vm_ref.orig_str_slice_oid {
                         Some(jit_str_slice2_fast as *const () as usize)
-                    } else if is_str_proto_fn("substring") {
+                    } else if oid == vm_ref.orig_str_substring_oid {
                         Some(loop_str_substring_method as *const () as usize)
-                    } else if is_str_proto_fn("substr") {
+                    } else if oid == vm_ref.orig_str_substr_oid {
                         Some(loop_str_substr_method as *const () as usize)
-                    } else if is_str_proto_fn("trim") {
+                    } else if oid == vm_ref.orig_str_trim_oid {
                         Some(jit_str_trim_fast as *const () as usize)
-                    } else if is_str_proto_fn("toLowerCase") {
+                    } else if oid == vm_ref.orig_str_to_lower_oid {
                         Some(jit_str_to_lower_fast as *const () as usize)
-                    } else if is_str_proto_fn("charAt") {
-                        Some(loop_str_char_at_method as *const () as usize)
-                    } else if is_arr_join() {
+                    } else if oid == vm_ref.orig_str_repeat_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_repeat_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_arr_join_oid {
                         Some(loop_arr_join_method as *const () as usize)
+                    } else if oid == vm_ref.orig_arr_at_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_at_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_array_slice_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_slice_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_date_get_utc_full_year_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_full_year_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_month_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_month_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_date_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_date_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_hours_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_hours_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_minutes_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_minutes_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_seconds_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_seconds_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_date_get_utc_ms_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_date_get_utc_ms_fast
+                                as *const () as usize,
+                        )
                     } else {
-                        None
+                        let native_name = vm_ref
+                            .heap
+                            .native_fns
+                            .get(hdr.extra as usize)
+                            .map(|nf| nf.name);
+                        if let Some(na) = native_name {
+                            if vm_ref.interner.resolve(na) == "charAt"
+                                && vm_ref.heap.string_proto != INVALID_OBJ
+                                && vm_ref.heap.get_own_prop(vm_ref.heap.string_proto, na)
+                                    == Some(Value::from_obj_id(oid))
+                            {
+                                Some(loop_str_char_at_method as *const () as usize)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
                 }
                 1 => {
@@ -733,6 +939,7 @@
                     } else if oid == vm_ref.orig_regexp_test_oid {
                         Some(jit_regexp_test_fast as *const () as usize)
                     } else if oid == vm_ref.orig_regexp_exec_oid {
+                        extra_flag = REGEXP_EXEC_TAG;
                         Some(jit_regexp_exec_fast as *const () as usize)
                     } else if oid == vm_ref.orig_str_char_code_at_oid {
                         Some(jit_str_char_code_at_method_fast as *const () as usize)
@@ -750,80 +957,173 @@
                         Some(jit_str_index_of_from_fast as *const () as usize)
                     } else if oid == vm_ref.orig_str_starts_with_oid {
                         Some(jit_str_starts_with_pos_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_includes_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_includes_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_match_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_match_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_split_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_split1_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_search_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_search_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_repeat_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_repeat_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_substring_oid {
+                        Some(loop_str_substring_method as *const () as usize)
+                    } else if oid == vm_ref.orig_str_substr_oid {
+                        Some(loop_str_substr_method as *const () as usize)
+                    } else if oid == vm_ref.orig_str_ends_with_oid {
+                        Some(jit_str_ends_with_fast as *const () as usize)
                     } else if oid == vm_ref.orig_array_is_array_oid {
                         Some(loop_array_is_array_method as *const () as usize)
+                    } else if oid == vm_ref.orig_arr_at_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_at_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_arr_some_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_some_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_arr_join_oid {
+                        Some(loop_arr_join_method as *const () as usize)
+                    } else if oid == vm_ref.orig_array_slice_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_slice_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_array_includes_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_array_includes1_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_array_index_of_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_array_index_of1_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_num_is_integer_oid {
+                        extra_flag = NUM_TAG_IS_INTEGER;
+                        Some(loop_num_is_integer_method as *const () as usize)
+                    } else if oid == vm_ref.orig_num_is_safe_integer_oid {
+                        extra_flag = NUM_TAG_IS_SAFE_INTEGER;
+                        Some(loop_num_is_safe_integer_method as *const () as usize)
+                    } else if oid == vm_ref.orig_num_is_nan_oid {
+                        extra_flag = NUM_TAG_IS_NAN;
+                        Some(loop_num_is_nan_method as *const () as usize)
+                    } else if oid == vm_ref.orig_num_is_finite_oid {
+                        extra_flag = NUM_TAG_IS_FINITE;
+                        Some(loop_num_is_finite_method as *const () as usize)
                     } else if oid == vm_ref.orig_object_keys_oid {
                         Some(loop_object_keys_method as *const () as usize)
+                    } else if oid == vm_ref.orig_object_values_oid {
+                        Some(loop_object_values_method as *const () as usize)
                     } else if oid == vm_ref.orig_object_entries_oid {
                         Some(loop_object_entries_method as *const () as usize)
+                    } else if oid == vm_ref.orig_object_create_oid {
+                        Some(loop_object_create1_method as *const () as usize)
+                    } else if oid == vm_ref.orig_obj_has_own_prop_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_object_has_own_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_obj_get_proto_oid {
+                        Some(loop_object_get_proto_method as *const () as usize)
                     } else if oid == vm_ref.orig_reflect_own_keys_oid {
                         Some(loop_reflect_own_keys_method as *const () as usize)
+                    } else if oid == vm_ref.orig_weak_map_get_oid {
+                        Some(loop_weak_map_get_method as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_uint32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_U32;
                         Some(jit_dv_get_uint32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_uint16_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_U16;
                         Some(jit_dv_get_uint16_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_int32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_I32;
                         Some(jit_dv_get_int32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_float64_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_F64;
                         Some(jit_dv_get_float64_fast as *const () as usize)
-                    } else if is_math_fn(atoms::FLOOR) {
+                    } else if oid == vm_ref.orig_math_floor_oid {
                         extra_flag = MATH_TAG_FLOOR;
                         Some(loop_math_floor_method as *const () as usize)
-                    } else if is_math_fn(atoms::CEIL) {
+                    } else if oid == vm_ref.orig_math_ceil_oid {
                         extra_flag = MATH_TAG_CEIL;
                         Some(loop_math_ceil_method as *const () as usize)
-                    } else if is_math_fn(atoms::TRUNC) {
+                    } else if oid == vm_ref.orig_math_trunc_oid {
                         extra_flag = MATH_TAG_TRUNC;
                         Some(loop_math_trunc_method as *const () as usize)
-                    } else if is_math_fn(atoms::ROUND) {
+                    } else if oid == vm_ref.orig_math_round_oid {
                         extra_flag = MATH_TAG_ROUND;
                         Some(loop_math_round_method as *const () as usize)
-                    } else if is_math_fn(atoms::ABS) {
+                    } else if oid == vm_ref.orig_math_abs_oid {
                         extra_flag = MATH_TAG_ABS;
                         Some(loop_math_abs_method as *const () as usize)
-                    } else if is_math_fn(atoms::SQRT) {
+                    } else if oid == vm_ref.orig_math_sqrt_oid {
                         extra_flag = MATH_TAG_SQRT;
                         Some(loop_math_sqrt_method as *const () as usize)
-                    } else if is_str_proto_fn("substring") {
-                        Some(loop_str_substring_method as *const () as usize)
-                    } else if is_str_proto_fn("substr") {
-                        Some(loop_str_substr_method as *const () as usize)
-                    } else if is_str_proto_fn("charAt") {
-                        Some(loop_str_char_at_method as *const () as usize)
-                    } else if is_str_proto_fn("endsWith") {
-                        Some(jit_str_ends_with_fast as *const () as usize)
-                    } else if is_wm_proto_fn(atoms::GET) {
-                        Some(loop_weak_map_get_method as *const () as usize)
-                    } else if is_wm_proto_fn(atoms::HAS) {
-                        Some(loop_weak_map_has_method as *const () as usize)
-                    } else if is_obj_get_proto() {
-                        Some(loop_object_get_proto_method as *const () as usize)
-                    } else if is_arr_join() {
-                        Some(loop_arr_join_method as *const () as usize)
                     } else {
-                        None
+                        let native_name = vm_ref
+                            .heap
+                            .native_fns
+                            .get(hdr.extra as usize)
+                            .map(|nf| nf.name);
+                        let callee_val = Value::from_obj_id(oid);
+                        if native_name == Some(atoms::HAS)
+                            && vm_ref.heap.weak_map_proto != INVALID_OBJ
+                            && vm_ref
+                                .heap
+                                .get_own_prop(vm_ref.heap.weak_map_proto, atoms::HAS)
+                                == Some(callee_val)
+                        {
+                            Some(loop_weak_map_has_method as *const () as usize)
+                        } else if let Some(na) = native_name {
+                            if vm_ref.interner.resolve(na) == "charAt"
+                                && vm_ref.heap.string_proto != INVALID_OBJ
+                                && vm_ref.heap.get_own_prop(vm_ref.heap.string_proto, na)
+                                    == Some(callee_val)
+                            {
+                                Some(loop_str_char_at_method as *const () as usize)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
                 }
                 2 => {
                     if oid == vm_ref.orig_map_set_oid {
                         Some(jit_map_set_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_uint32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_U32;
                         Some(jit_dv_get_uint32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_uint16_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_U16;
                         Some(jit_dv_get_uint16_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_int32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_I32;
                         Some(jit_dv_get_int32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_float64_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_GET_F64;
                         Some(jit_dv_get_float64_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_uint32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_U32;
                         Some(jit_dv_set_uint32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_uint16_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_U16;
                         Some(jit_dv_set_uint16_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_int32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_I32;
                         Some(jit_dv_set_int32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_float64_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_F64;
                         Some(jit_dv_set_float64_fast as *const () as usize)
-                    } else if is_math_fn(atoms::IMUL) {
+                    } else if oid == vm_ref.orig_math_imul_oid {
                         extra_flag = MATH_TAG_IMUL;
                         Some(loop_math_imul_method as *const () as usize)
                     } else if oid == vm_ref.orig_str_slice_oid {
@@ -832,11 +1132,26 @@
                         Some(jit_str_index_of_from_fast as *const () as usize)
                     } else if oid == vm_ref.orig_str_starts_with_oid {
                         Some(jit_str_starts_with_pos_fast as *const () as usize)
-                    } else if is_str_proto_fn("substring") {
+                    } else if oid == vm_ref.orig_str_includes_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_includes_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_replace_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_str_replace_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_str_replace_all_oid {
+                        Some(
+                            kodra_vm::jit_fastpaths::jit_str_replace_all_fast
+                                as *const () as usize,
+                        )
+                    } else if oid == vm_ref.orig_str_substring_oid {
                         Some(loop_str_substring_method as *const () as usize)
-                    } else if is_str_proto_fn("substr") {
+                    } else if oid == vm_ref.orig_str_substr_oid {
                         Some(loop_str_substr_method as *const () as usize)
-                    } else if is_wm_proto_fn(atoms::SET_FN) {
+                    } else if oid == vm_ref.orig_array_slice_oid {
+                        Some(kodra_vm::jit_fastpaths::jit_array_slice_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_object_has_own_oid {
+                        Some(loop_object_has_own_method as *const () as usize)
+                    } else if oid == vm_ref.orig_object_assign_oid {
+                        Some(loop_object_assign2_method as *const () as usize)
+                    } else if oid == vm_ref.orig_weak_map_set_oid {
                         Some(loop_weak_map_set_method as *const () as usize)
                     } else {
                         None
@@ -844,12 +1159,20 @@
                 }
                 3 => {
                     if oid == vm_ref.orig_dv_set_uint32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_U32;
                         Some(jit_dv_set_uint32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_uint16_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_U16;
                         Some(jit_dv_set_uint16_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_int32_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_I32;
                         Some(jit_dv_set_int32_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_set_float64_oid {
+                        extra_flag = CALL_IC_FLAG_DV_INLINE;
+                        chunk_tag = DV_TAG_SET_F64;
                         Some(jit_dv_set_float64_fast as *const () as usize)
                     } else {
                         None
@@ -862,37 +1185,57 @@
                 Some(jit_array_is_array_fast as *const () as usize)
             } else if oid == vm_ref.orig_object_keys_oid {
                 Some(jit_object_keys_fast as *const () as usize)
+            } else if oid == vm_ref.orig_object_values_oid {
+                Some(kodra_vm::jit_fastpaths::jit_object_values_fast as *const () as usize)
             } else if oid == vm_ref.orig_object_entries_oid {
                 Some(jit_object_entries_fast as *const () as usize)
+            } else if oid == vm_ref.orig_object_create_oid {
+                Some(kodra_vm::jit_fastpaths::jit_object_create1_fast as *const () as usize)
+            } else if oid == vm_ref.orig_obj_get_proto_oid {
+                Some(loop_object_get_proto_fast as *const () as usize)
             } else if oid == vm_ref.orig_reflect_own_keys_oid {
                 Some(jit_reflect_own_keys_fast as *const () as usize)
-            } else if is_math_fn(atoms::FLOOR) {
+            } else if oid == vm_ref.orig_num_is_integer_oid {
+                extra_flag = NUM_TAG_IS_INTEGER;
+                Some(loop_num_is_integer_fn as *const () as usize)
+            } else if oid == vm_ref.orig_num_is_safe_integer_oid {
+                extra_flag = NUM_TAG_IS_SAFE_INTEGER;
+                Some(loop_num_is_safe_integer_fn as *const () as usize)
+            } else if oid == vm_ref.orig_num_is_nan_oid {
+                extra_flag = NUM_TAG_IS_NAN;
+                Some(loop_num_is_nan_fn as *const () as usize)
+            } else if oid == vm_ref.orig_num_is_finite_oid {
+                extra_flag = NUM_TAG_IS_FINITE;
+                Some(loop_num_is_finite_fn as *const () as usize)
+            } else if oid == vm_ref.orig_math_floor_oid {
                 extra_flag = MATH_TAG_FLOOR;
                 Some(loop_math_floor_fn as *const () as usize)
-            } else if is_math_fn(atoms::CEIL) {
+            } else if oid == vm_ref.orig_math_ceil_oid {
                 extra_flag = MATH_TAG_CEIL;
                 Some(loop_math_ceil_fn as *const () as usize)
-            } else if is_math_fn(atoms::TRUNC) {
+            } else if oid == vm_ref.orig_math_trunc_oid {
                 extra_flag = MATH_TAG_TRUNC;
                 Some(loop_math_trunc_fn as *const () as usize)
-            } else if is_math_fn(atoms::ROUND) {
+            } else if oid == vm_ref.orig_math_round_oid {
                 extra_flag = MATH_TAG_ROUND;
                 Some(loop_math_round_fn as *const () as usize)
-            } else if is_math_fn(atoms::ABS) {
+            } else if oid == vm_ref.orig_math_abs_oid {
                 extra_flag = MATH_TAG_ABS;
                 Some(loop_math_abs_fn as *const () as usize)
-            } else if is_math_fn(atoms::SQRT) {
+            } else if oid == vm_ref.orig_math_sqrt_oid {
                 extra_flag = MATH_TAG_SQRT;
                 Some(loop_math_sqrt_fn as *const () as usize)
-            } else if is_obj_get_proto() {
-                Some(loop_object_get_proto_fast as *const () as usize)
             } else {
                 None
             }
         } else if argc == 2 {
-            if is_math_fn(atoms::IMUL) {
+            if oid == vm_ref.orig_math_imul_oid {
                 extra_flag = MATH_TAG_IMUL;
                 Some(loop_math_imul_fn as *const () as usize)
+            } else if oid == vm_ref.orig_object_has_own_oid {
+                Some(kodra_vm::jit_fastpaths::jit_object_has_own_fast as *const () as usize)
+            } else if oid == vm_ref.orig_object_assign_oid {
+                Some(kodra_vm::jit_fastpaths::jit_object_assign2_fast as *const () as usize)
             } else {
                 None
             }
@@ -902,14 +1245,25 @@
 
         if let Some(fn_addr) = hit {
             cell.insert_mru(
-                vm_ref.heap.total_gc_runs as u64,
+                cur_gc,
                 callee_bits,
                 fn_addr as u64,
-                u32::MAX,
+                chunk_tag,
                 CALL_IC_FLAG_NATIVE | extra_flag,
             );
             return 1;
         }
+
+        // CRITICAL NEGATIVE CACHE: record non-fast `NativeFn` in `LoopCallIcCell` with
+        // `CALL_IC_FLAG_GENERIC_NATIVE` so Way 0..3 jumps straight to `slow_call` and NEVER
+        // invokes `loop_call_ic_resolve_native` a second time at this call site!
+        cell.insert_mru(
+            cur_gc,
+            callee_bits,
+            0,
+            u32::MAX,
+            CALL_IC_FLAG_GENERIC_NATIVE,
+        );
         0
     }
 
@@ -1228,7 +1582,27 @@
         unsafe {
             *done_out = Value::TRUE.bits();
         }
-        match vm.iter_next(Value::from_bits(iter_bits)) {
+        let iter_val = Value::from_bits(iter_bits);
+        if let Some(oid) = iter_val.as_obj_id() {
+            if let Some(hdr) = vm.heap.objects.get(oid as usize) {
+                if hdr.kind == ObjKind::Generator {
+                    if let Some(step) = vm.try_step_native_gen_iter(oid) {
+                        vm.sync_jit_ptrs();
+                        return match step {
+                            Ok(Some(v)) => {
+                                unsafe {
+                                    *done_out = Value::FALSE.bits();
+                                }
+                                v.bits()
+                            }
+                            Ok(None) => Value::UNDEFINED.bits(),
+                            Err(e) => fail(vm, e),
+                        };
+                    }
+                }
+            }
+        }
+        match vm.iter_next(iter_val) {
             Ok((val, done)) => {
                 vm.sync_jit_ptrs();
                 unsafe {
@@ -1979,6 +2353,50 @@
             .map(|o| o.shape)
             .unwrap_or(u32::MAX);
         vm_ref.record_call_feedback(caller_chunk as usize, pc, callee_chunk, recv_shape);
+    }
+
+    #[cfg(test)]
+    mod w2b_negative_cache_unit_tests {
+        use super::*;
+
+        #[test]
+        fn v10_w2b_unit_negative_cache_and_bound_fn_resolve_once() {
+            let mut vm = Vm::new();
+            vm.set_jit_backend(Box::new(crate::ApexBackend::new()));
+            vm.eval(
+                r#"
+                const frozen = Object.freeze({ x: 1 });
+                const obj = { k: 2 };
+                function f(a, b) { return this.k * a + b; }
+                const b0 = f.bind(obj);
+                const b1 = f.bind(obj, 10);
+                function hotMixed(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) {
+                        if (Object.isFrozen(frozen)) s++;
+                        s = (s + Math.sin(0) + b0(i & 7, 1) + b1(i & 3)) | 0;
+                    }
+                    return s;
+                }
+                hotMixed(50);
+            "#,
+            )
+            .unwrap();
+
+            let before = LOOP_CALL_IC_RESOLVE_NATIVE_COUNT
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let res = vm.eval("hotMixed(30000)").unwrap();
+            let after = LOOP_CALL_IC_RESOLVE_NATIVE_COUNT
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+            assert!(res.as_int().is_some());
+            let delta = after.saturating_sub(before);
+            assert!(
+                delta <= 4,
+                "Negative cache (`CALL_IC_FLAG_GENERIC_NATIVE`) + `BoundFn` IC MUST NOT thrash \
+                 `loop_call_ic_resolve_native`! 30,000 iterations caused {delta} calls (expected <= 4)"
+            );
+        }
     }
 
     // ========================================================================
