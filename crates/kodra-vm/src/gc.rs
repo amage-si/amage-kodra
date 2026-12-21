@@ -27,6 +27,10 @@ const MAJOR_GC_INTERVAL: u8 = 8;
 /// Log2 of the number of `JsObject`s covered by each byte in the generational card table (`1 << 9 = 512`).
 const CARD_SHIFT: u32 = 9;
 
+/// Minimum contiguous run of free object IDs coalesced into an Immix `free_spans` interval
+/// instead of pushing individual `u32` entries onto `heap.free_objects`.
+const FREE_SPAN_MIN_LEN: usize = 16;
+
 /// Leaf-only hidden internal `Map`s keyed by `Value::from_int(owner_oid as i32)`:
 /// their values are internal metadata objects/arrays or primitives (never user JS object graphs),
 /// so they are traced in a single post-fixpoint pass instead of repeating every ephemeron iteration!
@@ -85,6 +89,74 @@ impl BitSet {
         self.reset(len);
         let words = self.words.as_mut_ptr();
         for &id in free_list {
+            let idx = id as usize;
+            debug_assert!(idx < len);
+            unsafe {
+                *words.add(idx >> 6) |= 1u64 << (idx & 63);
+            }
+        }
+        true
+    }
+
+    /// Set all bits in half-open interval `start..end` word-at-a-time (`O((end - start) / 64)`).
+    #[inline]
+    fn set_range(&mut self, start: usize, end: usize) {
+        let end = end.min(self.len);
+        if start >= end {
+            return;
+        }
+        let w_start = start >> 6;
+        let w_end = (end - 1) >> 6;
+        let start_mask = !((1u64 << (start & 63)) - 1);
+        let end_rem = end & 63;
+        let end_mask = if end_rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << end_rem) - 1
+        };
+        let words = self.words.as_mut_ptr();
+        if w_start == w_end {
+            unsafe {
+                *words.add(w_start) |= start_mask & end_mask;
+            }
+        } else {
+            unsafe {
+                *words.add(w_start) |= start_mask;
+                for w in (w_start + 1)..w_end {
+                    *words.add(w) = u64::MAX;
+                }
+                *words.add(w_end) |= end_mask;
+            }
+        }
+    }
+
+    /// Populate bitmap from `free_list`, contiguous `free_spans` (1 word store per 64 objects!),
+    /// and any extra returned JIT IDs. Returns `true` iff at least one bit was set.
+    #[inline]
+    fn populate_from_free_list_and_spans(
+        &mut self,
+        free_list: &[u32],
+        free_spans: &[(u32, u32)],
+        extra_ids: &[u32],
+        len: usize,
+    ) -> bool {
+        if free_list.is_empty() && free_spans.is_empty() && extra_ids.is_empty() {
+            self.len = 0;
+            return false;
+        }
+        self.reset(len);
+        let words = self.words.as_mut_ptr();
+        for &id in free_list {
+            let idx = id as usize;
+            debug_assert!(idx < len);
+            unsafe {
+                *words.add(idx >> 6) |= 1u64 << (idx & 63);
+            }
+        }
+        for &(s, e) in free_spans {
+            self.set_range(s as usize, e as usize);
+        }
+        for &id in extra_ids {
             let idx = id as usize;
             debug_assert!(idx < len);
             unsafe {
@@ -160,27 +232,6 @@ impl BitSet {
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
-    }
-
-    /// Ensure `self.words` has at least `len.div_ceil(64)` zero-initialized words without zeroing
-    /// already-zeroed prefix words (caller must maintain all-zeros invariant outside active windows).
-    #[inline]
-    fn ensure_zeroed_len(&mut self, len: usize) {
-        self.len = len;
-        let words_needed = len.div_ceil(64);
-        if self.words.len() < words_needed {
-            self.words.resize(words_needed, 0);
-        }
-    }
-
-    #[inline(always)]
-    fn clear_word_for(&mut self, idx: usize) {
-        let w = idx >> 6;
-        if w < self.words.len() {
-            unsafe {
-                *self.words.get_unchecked_mut(w) = 0;
-            }
-        }
     }
 
     /// Bitwise OR `other` into `self` for all bits `0..min(self.len, other.len)`.
@@ -276,7 +327,6 @@ pub(crate) struct GcScratch {
     prev_obj_len: usize,
     prev_live_objects: usize,
     last_major_live_objects: usize,
-    prev_free_objects_len: usize,
     prev_free_objects_sorted: bool,
     /// Previous GC's live string bitmap (`old_marked_strings`, swapped zero-copy with `marked_strings`).
     old_marked_strings: BitSet,
@@ -308,14 +358,32 @@ pub(crate) struct GcScratch {
     old_marked_weak_sets: BitSet,
     old_marked_weak_refs: BitSet,
     old_marked_module_namespaces: BitSet,
-    /// Always-zero scratch bitmap transiently holding `<= 256` returned `jit_free_buf` IDs during object sweep.
-    jit_free_bits: BitSet,
     /// Consecutive automatic Minor GCs since last Major GC.
     minor_gc_streak: u8,
     /// Consecutive high-reclamation (`freed >= live`) cycles for smooth adaptive nursery sizing.
     churn_streak: u8,
     /// `heap.str_intern.len()` after the last Major GC (triggers Major upgrade if short-string intern table grows > 8k).
     last_major_intern_len: usize,
+
+    // --- v1.0 Immix Nursery Spans, L1 8 KiB Card Table, StringBumpArena 0xFD, MatchArrayPool & 2048-bit Bloom ---
+    /// Coalesced half-open `[start, end)` contiguous free object ID intervals (descending order so `pop()`
+    /// yields the lowest `oid` span first for sequential cache locality).
+    pub(crate) free_spans: Vec<(u32, u32)>,
+    /// `true` iff JIT backends emit write barriers into `Vm::dirty_cards_ptr` on every heap-ref store
+    /// (enables `cards_complete = true` during Minor GC even when `jit_ran_since_gc` is set).
+    pub(crate) jit_write_barriers_active: bool,
+    /// Bump-pointer string nursery (`0xFD` `JsStrArenaRepr`) closing the `25..=512B` `malloc`/`free` churn.
+    pub(crate) str_arena: crate::heap::StringBumpArena,
+    /// Reusable fixup buffer `(slice_sid, owner_sid, byte_off)` for live `0xFE` slices pointing into
+    /// surviving `0xFD` arena strings promoted to owned `0xFF` during GC.
+    arena_slice_fixups: Vec<(usize, usize, usize)>,
+    /// Lazily pre-warmed reusable pool of small `Vec<Value>` buffers (cap 10) for `alloc_regexp_match_array`.
+    pub(crate) match_array_pool: Vec<Vec<Value>>,
+    pub(crate) match_array_pool_warmed: bool,
+    /// 2048-bit (`[u64; 32]`, 256 B) L1-resident extended accessor-atom bloom filter synchronized with `accessors_gen`.
+    pub(crate) accessor_atoms_bloom_ext: [u64; 32],
+    /// `Heap::accessors_gen` matching `accessor_atoms_bloom_ext` (`u64::MAX` = unsynced / post-hydrate).
+    pub(crate) accessor_bloom_ext_gen: u64,
 }
 
 impl Default for GcScratch {
@@ -359,7 +427,6 @@ impl Default for GcScratch {
             prev_obj_len: 0,
             prev_live_objects: 0,
             last_major_live_objects: 0,
-            prev_free_objects_len: 0,
             prev_free_objects_sorted: false,
             old_marked_strings: BitSet::default(),
             prev_str_len: 0,
@@ -388,10 +455,17 @@ impl Default for GcScratch {
             old_marked_weak_sets: BitSet::default(),
             old_marked_weak_refs: BitSet::default(),
             old_marked_module_namespaces: BitSet::default(),
-            jit_free_bits: BitSet::default(),
             minor_gc_streak: 0,
             churn_streak: 0,
             last_major_intern_len: 0,
+            free_spans: Vec::new(),
+            jit_write_barriers_active: false,
+            str_arena: crate::heap::StringBumpArena::default(),
+            arena_slice_fixups: Vec::new(),
+            match_array_pool: Vec::new(),
+            match_array_pool_warmed: false,
+            accessor_atoms_bloom_ext: [0u64; 32],
+            accessor_bloom_ext_gen: u64::MAX,
         }
     }
 }
@@ -417,7 +491,6 @@ impl GcScratch {
         self.prev_obj_len = 0;
         self.prev_live_objects = 0;
         self.last_major_live_objects = 0;
-        self.prev_free_objects_len = 0;
         self.prev_free_objects_sorted = false;
         self.old_marked_strings.clear();
         self.prev_str_len = 0;
@@ -451,6 +524,7 @@ impl GcScratch {
         self.minor_gc_streak = 0;
         self.churn_streak = 0;
         self.last_major_intern_len = 0;
+        self.accessor_bloom_ext_gen = u64::MAX;
     }
 
     /// Pre-seed all `marked_*` bitsets from `old_marked_*` at the start of a Minor GC so tracing
@@ -524,18 +598,16 @@ impl GcScratch {
         );
     }
 
-    /// Scan an old object's own inline/overflow property slots, prototype, and closure `home_proto`
+    /// Scan an old object's own inline/overflow property slots and closure `home_proto`
     /// for newly stored young references (unconditionally visits `overflow` even when `ov_idx` is
     /// already marked in `old_marked_overflow`).
+    /// Note: every `Shape.proto` is already rooted by `root_protos()` in Step 1, so we skip the
+    /// redundant `heap.shapes.get(obj.shape).proto` lookup here!
     #[inline]
     fn trace_old_object_slots(&mut self, heap: &Heap, oid: u32) {
         let obj = unsafe { heap.objects.get_unchecked(oid as usize) };
         if (obj.flags & FLAG_GC_FREE) != 0 {
             return;
-        }
-        let proto = heap.shapes.get(obj.shape).proto;
-        if proto != INVALID_OBJ {
-            self.mark_obj(proto);
         }
         if obj.kind == ObjKind::Closure && obj.extra != NO_EXTRA {
             let hp = heap.closures[obj.extra as usize].home_proto;
@@ -614,6 +686,7 @@ impl GcScratch {
         &mut self,
         heap: &Heap,
         cards_complete: bool,
+        jit_dirty_cards: &[u8; 8192],
         weak_leaf_mids: &[u32],
         weak_iter_mid: Option<u32>,
         weak_flag_mid: Option<u32>,
@@ -624,10 +697,13 @@ impl GcScratch {
             let old_words = self.old_marked_objects.words.as_ptr();
             let total_words = old_obj_len.div_ceil(64);
             if cards_complete {
+                let total_cards = old_obj_len.div_ceil(1usize << CARD_SHIFT);
                 let n_cards = self.dirty_cards.len();
                 let cards_ptr = self.dirty_cards.as_ptr();
-                for card in 0..n_cards {
-                    if unsafe { *cards_ptr.add(card) } == 0 {
+                for card in 0..total_cards {
+                    let rust_dirty = card < n_cards && unsafe { *cards_ptr.add(card) } != 0;
+                    let jit_dirty = unsafe { *jit_dirty_cards.get_unchecked(card & 8191) } != 0;
+                    if !rust_dirty && !jit_dirty {
                         continue;
                     }
                     let w_start = card << 3; // 512 objs / 64 bits = 8 words per card
@@ -1259,6 +1335,85 @@ impl GcScratch {
 }
 
 impl Vm {
+    /// Flush any unused Immix bump-pointer nursery tail `[nursery_cur, nursery_end)` back to `Heap`:
+    /// - If the span sits at the tail of `heap.objects` (`nursery_is_tail != 0 && nursery_end == objects.len()`),
+    ///   truncates `heap.objects` to `nursery_cur` in O(1) without ever faulting untouched virgin `mmap` pages!
+    /// - Otherwise stamps `FLAG_GC_FREE` headers on the unused slots and returns `(nursery_cur, nursery_end)`
+    ///   to `heap.free_spans` so GC and snapshots observe 100% initialized, sound object slots.
+    pub fn flush_nursery_bump(&mut self) {
+        let cur = self.nursery_cur;
+        let end = self.nursery_end;
+        let is_tail = self.nursery_is_tail;
+        self.nursery_cur = 0;
+        self.nursery_end = 0;
+        self.nursery_is_tail = 0;
+        if cur >= end {
+            return;
+        }
+        let cur_u = cur as usize;
+        let end_u = end as usize;
+        if is_tail != 0 && end_u == self.heap.objects.len() {
+            self.heap.objects.truncate(cur_u);
+            let unused = end_u - cur_u;
+            self.heap.alloc_since_gc = self.heap.alloc_since_gc.saturating_sub(unused);
+            if self.heap.max_heap_bytes != 0 {
+                self.heap
+                    .release_bytes(unused.saturating_mul(std::mem::size_of::<JsObject>()));
+            }
+            self.objects_len = self.heap.objects.len();
+        } else {
+            let safe_end = end_u.min(self.heap.objects.len());
+            if cur_u < safe_end {
+                let ptr = self.heap.objects.as_mut_ptr();
+                for idx in cur_u..safe_end {
+                    unsafe {
+                        let slot = ptr.add(idx);
+                        std::ptr::addr_of_mut!((*slot).shape).write(0);
+                        std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
+                        std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
+                        std::ptr::addr_of_mut!((*slot).slot_len).write(0);
+                        std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
+                        std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
+                        std::ptr::addr_of_mut!((*slot).inline_slots)
+                            .write([Value::UNDEFINED; crate::heap::INLINE_SLOTS]);
+                    }
+                }
+                let unused = safe_end - cur_u;
+                self.heap.alloc_since_gc = self.heap.alloc_since_gc.saturating_sub(unused);
+                if self.heap.max_heap_bytes != 0 {
+                    self.heap
+                        .release_bytes(unused.saturating_mul(std::mem::size_of::<JsObject>()));
+                }
+                self.heap.push_free_span(cur, safe_end as u32);
+            }
+        }
+    }
+
+    /// Refill the Immix bump-pointer nursery `[nursery_cur, nursery_end)` from `free_spans` (warm L2 lines)
+    /// or a fresh zero-write tail span (up to 4096 objects), refresh JIT object pointers, and poll GC requests.
+    /// Returns the number of objects in the newly acquired span (`end - start`).
+    #[cold]
+    #[inline(never)]
+    pub extern "C" fn refill_nursery_span(&mut self) -> u32 {
+        if self.nursery_cur < self.nursery_end {
+            self.flush_nursery_bump();
+        }
+        let (start, end, is_tail) = self.heap.pop_nursery_span(4096);
+        let span_len = end.saturating_sub(start);
+        self.nursery_cur = start;
+        self.nursery_end = end;
+        self.nursery_is_tail = is_tail as u8;
+        self.objects_ptr = self.heap.objects.as_ptr();
+        self.objects_len = self.heap.objects.len();
+        self.heap.alloc_since_gc = self.heap.alloc_since_gc.saturating_add(span_len as usize);
+        if self.heap.max_heap_bytes != 0 {
+            self.heap
+                .charge_bytes_cold((span_len as usize).saturating_mul(std::mem::size_of::<JsObject>()));
+        }
+        self.poll_jit_gc_request();
+        span_len
+    }
+
     /// Trigger an automatic mark-sweep GC cycle when allocations exceed `gc_threshold`
     /// and it is safe to collect (`jit_depth == 0` and `native_depth == 0`).
     #[inline(always)]
@@ -1595,6 +1750,10 @@ impl Vm {
             return GcStats::default();
         }
         let gc_started = std::time::Instant::now();
+
+        // Flush any open Immix bump-pointer nursery tail BEFORE reading `objects.len()` or taking `gc_scratch`,
+        // truncating unused virgin tail pages in O(1) or returning partial spans to `free_spans`.
+        self.flush_nursery_bump();
 
         // Capture any unused pre-allocated JIT slab IDs WITHOUT pushing them onto `free_objects` yet,
         // preserving `free_objects[0..rem_free_len]` as a strictly descending prefix of the prior GC!
@@ -1989,16 +2148,18 @@ impl Vm {
             ms.mark_value(v)
         });
 
-        // --- 1b. Generational Minor GC remembered set (dirty_cards + mutable old containers) ---
+        // --- 1b. Generational Minor GC remembered set (dirty_cards + L1 8 KiB dirty_cards_buf + mutable old containers) ---
         if !is_major {
             let cur_gen = self.heap.total_gc_runs as u32;
             let reflect_fast_active = self.reflect_slot_cache[..16]
                 .iter()
                 .any(|e| e.2 == cur_gen);
-            let cards_complete = !self.jit_ran_since_gc && !reflect_fast_active;
+            let cards_complete =
+                (!self.jit_ran_since_gc || ms.jit_write_barriers_active) && !reflect_fast_active;
             ms.trace_minor_remembered_set(
                 &self.heap,
                 cards_complete,
+                &self.dirty_cards_buf,
                 &weak_leaf_mids[..weak_leaf_count],
                 weak_iter_mid,
                 weak_flag_mid,
@@ -2193,8 +2354,10 @@ impl Vm {
         }
 
         // 2b. Depth-1 zero-copy `0xFE` string slice owner pinning: ONE pass over `ms.marked_strings`
-        // marks the backing `0xFF` `owner_sid` for every live slice BEFORE sweeping and sandbox memory
-        // reconciliation. Zero cost when no slices exist (`!self.heap.has_str_slices`).
+        // marks the backing `0xFF`/`0xFD` `owner_sid` for every live slice BEFORE arena promotion,
+        // sweeping, and sandbox memory reconciliation. Zero cost when no slices exist.
+        ms.arena_slice_fixups.clear();
+        let has_arena_allocs = ms.str_arena.alloc_count > 0;
         if self.heap.has_str_slices {
             let words = str_n.div_ceil(64);
             let mut any_live_slice = false;
@@ -2207,16 +2370,61 @@ impl Vm {
                 while word != 0 {
                     let bit = word.trailing_zeros() as usize;
                     let idx = (w << 6) | bit;
-                    if let Some(owner_sid) =
-                        unsafe { self.heap.strings.get_unchecked(idx) }.slice_owner_sid()
-                    {
+                    let sl = unsafe { self.heap.strings.get_unchecked(idx) };
+                    if let Some(owner_sid) = sl.slice_owner_sid() {
                         any_live_slice = true;
-                        ms.marked_strings.set(owner_sid as usize);
+                        let oidx = owner_sid as usize;
+                        ms.marked_strings.set(oidx);
+                        if has_arena_allocs {
+                            let owner_js = unsafe { self.heap.strings.get_unchecked(oidx) };
+                            if owner_js.is_arena() {
+                                let byte_off = (sl.as_bytes().as_ptr() as usize)
+                                    - (owner_js.as_bytes().as_ptr() as usize);
+                                ms.arena_slice_fixups.push((idx, oidx, byte_off));
+                            }
+                        }
                     }
                     word &= word - 1;
                 }
             }
             self.heap.has_str_slices = any_live_slice;
+        }
+
+        // 2c. Promote surviving `0xFD` `StringBumpArena` strings in-place to owned `0xFF` `JsStr`s
+        // (and re-point any live `0xFE` slices borrowing from them) so all arena chunks reset in O(1)
+        // after Step 3b with ZERO per-string `libc::free()`!
+        if has_arena_allocs && ms.str_arena.min_sid < str_n {
+            let lo = ms.str_arena.min_sid;
+            let hi = ms.str_arena.max_sid.min(str_n - 1);
+            let w_lo = lo >> 6;
+            let w_hi = hi >> 6;
+            for w in w_lo..=w_hi {
+                let mut word = unsafe { *ms.marked_strings.words.get_unchecked(w) };
+                if (w + 1) * 64 > str_n {
+                    word &= (1u64 << (str_n - w * 64)) - 1;
+                }
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let idx = (w << 6) | bit;
+                    let slot = unsafe { self.heap.strings.get_unchecked_mut(idx) };
+                    if slot.is_arena() {
+                        slot.promote_arena_to_heap();
+                    }
+                    word &= word - 1;
+                }
+            }
+            for &(slice_sid, owner_sid, byte_off) in &ms.arena_slice_fixups {
+                let new_base = unsafe { self.heap.strings.get_unchecked(owner_sid) }
+                    .as_bytes()
+                    .as_ptr();
+                unsafe {
+                    self.heap
+                        .strings
+                        .get_unchecked_mut(slice_sid)
+                        .set_slice_ptr(new_base.add(byte_off));
+                }
+            }
+            ms.arena_slice_fixups.clear();
         }
 
         // Prune & compact dead `owner_oid` entries from hidden internal store maps using
@@ -2314,14 +2522,21 @@ impl Vm {
                 .retain(|&(oid, _), _| ms.marked_objects.get(oid as usize));
             if self.heap.accessors.len() != before
                 || self.heap.accessors.len() != self.heap.accessors_tracked_len
+                || ms.accessor_bloom_ext_gen != self.heap.accessors_gen
             {
                 let mut bloom = 0u64;
+                let mut ext = [0u64; 32];
                 for &(_, atom) in self.heap.accessors.keys() {
                     bloom |= 1u64 << (atom.0 & 63);
+                    let (w1, m1, w2, m2) = Heap::accessor_bloom_ext_bits(atom);
+                    ext[w1] |= m1;
+                    ext[w2] |= m2;
                 }
                 self.heap.accessor_atoms_bloom = bloom;
+                ms.accessor_atoms_bloom_ext = ext;
                 self.heap.accessors_tracked_len = self.heap.accessors.len();
                 self.heap.accessors_gen = self.heap.accessors_gen.wrapping_add(1);
+                ms.accessor_bloom_ext_gen = self.heap.accessors_gen;
             }
             if self.heap.accessors.capacity() > 512
                 && self.heap.accessors.len().saturating_mul(4) < self.heap.accessors.capacity()
@@ -2436,6 +2651,108 @@ impl Vm {
         }
 
         // --- 3. Sweep phase ---
+
+        // Helper: coalesce contiguous runs of `>= FREE_SPAN_MIN_LEN` (16) free object IDs directly
+        // into `free_spans` (descending order -> `pop()` returns lowest `oid` span first for sequential
+        // L2 cache locality!) and emit isolated `< 16` runs into `free_list` (strictly descending).
+        // Whole `free_w == valid_mask` 64-object words merge in O(1) without touching `free_list`!
+        #[inline]
+        fn rebuild_free_list_with_spans(
+            free_list: &mut Vec<u32>,
+            free_spans: &mut Vec<(u32, u32)>,
+            marked: &BitSet,
+            n: usize,
+        ) {
+            free_list.clear();
+            free_spans.clear();
+            if n == 0 {
+                return;
+            }
+            let words = n.div_ceil(64);
+            let m_ptr = marked.words.as_ptr();
+            let mut run_start = 0usize;
+            let mut run_end = 0usize;
+
+            #[inline(always)]
+            fn flush_run(
+                free_list: &mut Vec<u32>,
+                free_spans: &mut Vec<(u32, u32)>,
+                rs: usize,
+                re: usize,
+            ) {
+                let len = re - rs;
+                if len == 0 {
+                    return;
+                }
+                if len >= FREE_SPAN_MIN_LEN {
+                    free_spans.push((rs as u32, re as u32));
+                } else {
+                    for idx in (rs..re).rev() {
+                        free_list.push(idx as u32);
+                    }
+                }
+            }
+
+            for w in (0..words).rev() {
+                let marked_w = unsafe { *m_ptr.add(w) };
+                let base = w << 6;
+                let valid_bits = (n - base).min(64);
+                let valid_mask = if valid_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << valid_bits) - 1
+                };
+                let free_w = !marked_w & valid_mask;
+                if free_w == 0 {
+                    if run_end > run_start {
+                        flush_run(free_list, free_spans, run_start, run_end);
+                        run_start = 0;
+                        run_end = 0;
+                    }
+                    continue;
+                }
+                if free_w == valid_mask {
+                    let seg_end = base + valid_bits;
+                    if run_end > run_start && run_start == seg_end {
+                        run_start = base;
+                    } else {
+                        if run_end > run_start {
+                            flush_run(free_list, free_spans, run_start, run_end);
+                        }
+                        run_start = base;
+                        run_end = seg_end;
+                    }
+                    continue;
+                }
+                let mut rem = free_w;
+                while rem != 0 {
+                    let hi_bit = 63 - (rem.leading_zeros() as usize);
+                    let aligned = rem << (63 - hi_bit);
+                    let ones_len = (!aligned).leading_zeros() as usize;
+                    let lo_bit = hi_bit + 1 - ones_len;
+                    let seg_start = base + lo_bit;
+                    let seg_end = base + hi_bit + 1;
+                    if run_end > run_start && run_start == seg_end {
+                        run_start = seg_start;
+                    } else {
+                        if run_end > run_start {
+                            flush_run(free_list, free_spans, run_start, run_end);
+                        }
+                        run_start = seg_start;
+                        run_end = seg_end;
+                    }
+                    let run_mask = if ones_len == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << ones_len) - 1) << lo_bit
+                    };
+                    rem &= !run_mask;
+                }
+            }
+            if run_end > run_start {
+                flush_run(free_list, free_spans, run_start, run_end);
+            }
+        }
 
         // Helper: rebuild a `free_list` in strictly descending order directly from `!marked`
         // in a single L1-cache-linear word pass (`u64::MAX` fast path, zero random scatter!).
@@ -2567,18 +2884,20 @@ impl Vm {
         }
         if obj_n > 0 {
             let rem_free_len = self.heap.free_objects.len();
+            let old_free_spans_objs: usize =
+                ms.free_spans.iter().map(|&(s, e)| (e - s) as usize).sum();
             live_objects = ms.marked_objects.count_ones();
             let total_free_after = obj_n - live_objects;
-            let old_free_total = rem_free_len + jit_ret_n;
+            let old_free_total = rem_free_len + old_free_spans_objs + jit_ret_n;
             freed_objects = total_free_after.saturating_sub(old_free_total);
 
             if freed_objects == 0 {
                 if jit_ret_n > 0 {
-                    rebuild_free_list_descending(
+                    rebuild_free_list_with_spans(
                         &mut self.heap.free_objects,
+                        &mut ms.free_spans,
                         &ms.marked_objects,
                         obj_n,
-                        total_free_after,
                     );
                     ms.prev_free_objects_sorted = true;
                 }
@@ -2586,291 +2905,86 @@ impl Vm {
                 let words = obj_n.div_ceil(64);
                 let m_ptr = ms.marked_objects.words.as_ptr();
                 let objects = self.heap.objects.as_mut_ptr();
-                let use_monotonic_floor = sticky_valid
-                    && ms.prev_free_objects_sorted
-                    && rem_free_len <= ms.prev_free_objects_len
-                    && (rem_free_len == 0
-                        || (self.heap.free_objects[rem_free_len - 1] as usize) < ms.prev_obj_len);
-
-                if use_monotonic_floor {
-                    let prev_n = ms.prev_obj_len;
-                    let floor = if rem_free_len > 0 {
-                        self.heap.free_objects[rem_free_len - 1] as usize
+                // Fast O(free_spans + words) bitmap population: contiguous Immix spans fill 64 bits/store!
+                let has_free = ms.was_free_tmp.populate_from_free_list_and_spans(
+                    &self.heap.free_objects,
+                    &ms.free_spans,
+                    &jit_ret_buf[..jit_ret_n],
+                    obj_n,
+                );
+                let f_ptr = ms.was_free_tmp.words.as_ptr();
+                for w in (0..words).rev() {
+                    let marked_w = unsafe { *m_ptr.add(w) };
+                    let free_w = if has_free { unsafe { *f_ptr.add(w) } } else { 0 };
+                    let valid_mask = if (w + 1) * 64 > obj_n {
+                        (1u64 << (obj_n - w * 64)) - 1
                     } else {
-                        prev_n
+                        u64::MAX
                     };
-                    if jit_ret_n > 0 {
-                        ms.jit_free_bits.ensure_zeroed_len(obj_n);
-                        for &id in &jit_ret_buf[..jit_ret_n] {
-                            ms.jit_free_bits.set(id as usize);
-                        }
-                    }
-                    let prev_m_ptr = ms.old_marked_objects.words.as_ptr();
-                    let jit_f_ptr = ms.jit_free_bits.words.as_ptr();
-
-                    #[inline(always)]
-                    unsafe fn free_w_monotonic(
-                        w: usize,
-                        floor: usize,
-                        prev_n: usize,
-                        prev_m_ptr: *const u64,
-                        jit_ret_n: usize,
-                        jit_f_ptr: *const u64,
-                    ) -> u64 {
+                    let mut dead_w = !(marked_w | free_w) & valid_mask;
+                    if dead_w == u64::MAX {
                         let base = w << 6;
-                        let mut fw = if base + 64 <= floor || base >= prev_n {
-                            0u64
-                        } else {
-                            let mut v = unsafe { !*prev_m_ptr.add(w) };
-                            if base < floor {
-                                v &= !((1u64 << (floor - base)) - 1);
+                        for k in (0..64usize).rev() {
+                            unsafe {
+                                sweep_dead_obj(
+                                    objects,
+                                    base + k,
+                                    &mut freed_proto,
+                                    &mut freed_callable,
+                                );
                             }
-                            if base + 64 > prev_n {
-                                v &= (1u64 << (prev_n - base)) - 1;
-                            }
-                            v
-                        };
-                        if jit_ret_n > 0 {
-                            fw |= unsafe { *jit_f_ptr.add(w) };
-                        }
-                        fw
-                    }
-
-                    #[cfg(debug_assertions)]
-                    {
-                        let mut chk_free = 0usize;
-                        for w in 0..words {
-                            chk_free += unsafe {
-                                free_w_monotonic(w, floor, prev_n, prev_m_ptr, jit_ret_n, jit_f_ptr)
-                            }
-                            .count_ones() as usize;
-                        }
-                        debug_assert_eq!(
-                            chk_free,
-                            rem_free_len + jit_ret_n,
-                            "monotonic free-list bitmap count mismatch"
-                        );
-                    }
-
-                    // Sweep newly-dead slots >= floor (usually empty on young-gen churn!)
-                    let mut old_died = false;
-                    let floor_w = (floor >> 6).min(words);
-                    for w in (floor_w..words).rev() {
-                        let marked_w = unsafe { *m_ptr.add(w) };
-                        let free_w = unsafe {
-                            free_w_monotonic(w, floor, prev_n, prev_m_ptr, jit_ret_n, jit_f_ptr)
-                        };
-                        let valid_mask = if (w + 1) * 64 > obj_n {
-                            (1u64 << (obj_n - w * 64)) - 1
-                        } else {
-                            u64::MAX
-                        };
-                        let above_mask = if w == (floor >> 6) {
-                            !((1u64 << (floor & 63)) - 1)
-                        } else {
-                            u64::MAX
-                        };
-                        let mut dead_w = !(marked_w | free_w) & valid_mask & above_mask;
-                        if dead_w != 0 {
-                            old_died = true;
-                            while dead_w != 0 {
-                                let bit = 63 - (dead_w.leading_zeros() as usize);
-                                let idx = (w << 6) | bit;
-                                unsafe {
-                                    sweep_dead_obj(
-                                        objects,
-                                        idx,
-                                        &mut freed_proto,
-                                        &mut freed_callable,
-                                    );
-                                }
-                                dead_w ^= 1u64 << bit;
-                            }
-                        }
-                    }
-
-                    // Sweep newly-dead slots < floor: if `!old_died && jit_ret_n == 0`, append directly
-                    // onto `free_objects[rem_free_len..]` in ONE pass (never touching `[0..rem_free_len]`!).
-                    let below_end_w = floor.div_ceil(64).min(words);
-                    if !old_died && jit_ret_n == 0 {
-                        let free_objects = &mut self.heap.free_objects;
-                        free_objects.reserve(freed_objects);
-                        let mut dst = unsafe { free_objects.as_mut_ptr().add(rem_free_len) };
-                        for w in (0..below_end_w).rev() {
-                            let marked_w = unsafe { *m_ptr.add(w) };
-                            let valid_mask = if (w + 1) * 64 > obj_n {
-                                (1u64 << (obj_n - w * 64)) - 1
-                            } else {
-                                u64::MAX
-                            };
-                            let below_mask = if (w << 6) + 64 > floor {
-                                (1u64 << (floor - (w << 6))) - 1
-                            } else {
-                                u64::MAX
-                            };
-                            let mut dead_w = !marked_w & valid_mask & below_mask;
-                            if dead_w == u64::MAX {
-                                let base = w << 6;
-                                for k in (0..64usize).rev() {
-                                    unsafe {
-                                        sweep_dead_obj(
-                                            objects,
-                                            base + k,
-                                            &mut freed_proto,
-                                            &mut freed_callable,
-                                        );
-                                        *dst = (base + k) as u32;
-                                        dst = dst.add(1);
-                                    }
-                                }
-                            } else {
-                                while dead_w != 0 {
-                                    let bit = 63 - (dead_w.leading_zeros() as usize);
-                                    let idx = (w << 6) | bit;
-                                    unsafe {
-                                        sweep_dead_obj(
-                                            objects,
-                                            idx,
-                                            &mut freed_proto,
-                                            &mut freed_callable,
-                                        );
-                                        *dst = idx as u32;
-                                        dst = dst.add(1);
-                                    }
-                                    dead_w ^= 1u64 << bit;
-                                }
-                            }
-                        }
-                        unsafe {
-                            free_objects.set_len(rem_free_len + freed_objects);
                         }
                     } else {
-                        for w in (0..below_end_w).rev() {
-                            let marked_w = unsafe { *m_ptr.add(w) };
-                            let free_w = if jit_ret_n > 0 {
-                                unsafe { *jit_f_ptr.add(w) }
-                            } else {
-                                0
-                            };
-                            let valid_mask = if (w + 1) * 64 > obj_n {
-                                (1u64 << (obj_n - w * 64)) - 1
-                            } else {
-                                u64::MAX
-                            };
-                            let below_mask = if (w << 6) + 64 > floor {
-                                (1u64 << (floor - (w << 6))) - 1
-                            } else {
-                                u64::MAX
-                            };
-                            let mut dead_w = !(marked_w | free_w) & valid_mask & below_mask;
-                            if dead_w == u64::MAX {
-                                let base = w << 6;
-                                for k in (0..64usize).rev() {
-                                    unsafe {
-                                        sweep_dead_obj(
-                                            objects,
-                                            base + k,
-                                            &mut freed_proto,
-                                            &mut freed_callable,
-                                        );
-                                    }
-                                }
-                            } else {
-                                while dead_w != 0 {
-                                    let bit = 63 - (dead_w.leading_zeros() as usize);
-                                    let idx = (w << 6) | bit;
-                                    unsafe {
-                                        sweep_dead_obj(
-                                            objects,
-                                            idx,
-                                            &mut freed_proto,
-                                            &mut freed_callable,
-                                        );
-                                    }
-                                    dead_w ^= 1u64 << bit;
-                                }
+                        while dead_w != 0 {
+                            let bit = 63 - (dead_w.leading_zeros() as usize);
+                            let idx = (w << 6) | bit;
+                            unsafe {
+                                sweep_dead_obj(
+                                    objects,
+                                    idx,
+                                    &mut freed_proto,
+                                    &mut freed_callable,
+                                );
                             }
-                        }
-                        rebuild_free_list_descending(
-                            &mut self.heap.free_objects,
-                            &ms.marked_objects,
-                            obj_n,
-                            total_free_after,
-                        );
-                    }
-
-                    if jit_ret_n > 0 {
-                        for &id in &jit_ret_buf[..jit_ret_n] {
-                            ms.jit_free_bits.clear_word_for(id as usize);
+                            dead_w ^= 1u64 << bit;
                         }
                     }
-                    ms.prev_free_objects_sorted = true;
-                } else {
-                    // Cold path (GC #1 or post-checkpoint): populate once, mark newly-dead flags,
-                    // and rebuild `free_objects` strictly descending so GC #2+ hits O(N/64) monotonic path!
-                    if jit_ret_n > 0 {
-                        self.heap
-                            .free_objects
-                            .extend_from_slice(&jit_ret_buf[..jit_ret_n]);
-                    }
-                    let has_free = ms
-                        .was_free_tmp
-                        .populate_from_free_list(&self.heap.free_objects, obj_n);
-                    let f_ptr = ms.was_free_tmp.words.as_ptr();
-                    for w in (0..words).rev() {
-                        let marked_w = unsafe { *m_ptr.add(w) };
-                        let free_w = if has_free { unsafe { *f_ptr.add(w) } } else { 0 };
-                        let valid_mask = if (w + 1) * 64 > obj_n {
-                            (1u64 << (obj_n - w * 64)) - 1
-                        } else {
-                            u64::MAX
-                        };
-                        let mut dead_w = !(marked_w | free_w) & valid_mask;
-                        if dead_w == u64::MAX {
-                            let base = w << 6;
-                            for k in (0..64usize).rev() {
-                                unsafe {
-                                    sweep_dead_obj(
-                                        objects,
-                                        base + k,
-                                        &mut freed_proto,
-                                        &mut freed_callable,
-                                    );
-                                }
-                            }
-                        } else {
-                            while dead_w != 0 {
-                                let bit = 63 - (dead_w.leading_zeros() as usize);
-                                let idx = (w << 6) | bit;
-                                unsafe {
-                                    sweep_dead_obj(
-                                        objects,
-                                        idx,
-                                        &mut freed_proto,
-                                        &mut freed_callable,
-                                    );
-                                }
-                                dead_w ^= 1u64 << bit;
-                            }
-                        }
-                    }
-                    rebuild_free_list_descending(
-                        &mut self.heap.free_objects,
-                        &ms.marked_objects,
-                        obj_n,
-                        total_free_after,
-                    );
-                    ms.prev_free_objects_sorted = true;
                 }
+                rebuild_free_list_with_spans(
+                    &mut self.heap.free_objects,
+                    &mut ms.free_spans,
+                    &ms.marked_objects,
+                    obj_n,
+                );
+                ms.prev_free_objects_sorted = true;
             }
         }
-        debug_assert_eq!(live_objects + self.heap.free_objects.len(), obj_n);
+        debug_assert_eq!(
+            live_objects
+                + self.heap.free_objects.len()
+                + ms.free_spans
+                    .iter()
+                    .map(|&(s, e)| (e - s) as usize)
+                    .sum::<usize>(),
+            obj_n
+        );
         #[cfg(debug_assertions)]
         if ms.prev_free_objects_sorted && self.heap.free_objects.len() >= 2 {
             for win in self.heap.free_objects.windows(2) {
                 debug_assert!(
                     win[0] > win[1],
                     "free_objects not strictly descending: {} <= {}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+        #[cfg(debug_assertions)]
+        if ms.free_spans.len() >= 2 {
+            for win in ms.free_spans.windows(2) {
+                debug_assert!(
+                    win[0].0 >= win[1].1,
+                    "free_spans not strictly descending/disjoint: {:?} vs {:?}",
                     win[0],
                     win[1]
                 );
@@ -2956,6 +3070,7 @@ impl Vm {
                                 let slot = unsafe { strings.get_unchecked_mut(idx) };
                                 if direct_prune {
                                     if !slot.is_slice()
+                                        && !slot.is_arena()
                                         && slot.len() <= crate::heap::STR_INTERN_MAX_LEN
                                     {
                                         let s = slot.as_str();
@@ -3000,6 +3115,7 @@ impl Vm {
                                 let slot = unsafe { strings.get_unchecked_mut(idx) };
                                 if direct_prune {
                                     if !slot.is_slice()
+                                        && !slot.is_arena()
                                         && slot.len() <= crate::heap::STR_INTERN_MAX_LEN
                                     {
                                         let s = slot.as_str();
@@ -3044,6 +3160,7 @@ impl Vm {
                                 let slot = unsafe { strings.get_unchecked_mut(idx) };
                                 if direct_prune {
                                     if !slot.is_slice()
+                                        && !slot.is_arena()
                                         && slot.len() <= crate::heap::STR_INTERN_MAX_LEN
                                     {
                                         let s = slot.as_str();
@@ -3095,6 +3212,7 @@ impl Vm {
                                 // `as_str()` here because a dead `0xFF` owner at a higher index may already
                                 // have been swept in this reverse pass!
                                 if !slot.is_slice()
+                                    && !slot.is_arena()
                                     && slot.len() <= crate::heap::STR_INTERN_MAX_LEN
                                 {
                                     let s = slot.as_str();
@@ -3160,11 +3278,20 @@ impl Vm {
             }
         }
 
+        // O(1) bulk reset of `StringBumpArena` (`0xFD`) chunks (all live `0xFD` strings were promoted
+        // to `0xFF` in Step 2c; dead `0xFD` slots were cleared in Step 3b with zero `libc::free()`!).
+        if has_arena_allocs || under_oom_pressure {
+            ms.str_arena.reset_after_gc(under_oom_pressure);
+        }
+
         if under_oom_pressure {
             for bucket in &mut self.heap.str_buf_pool {
                 bucket.clear();
                 bucket.shrink_to_fit();
             }
+            ms.match_array_pool.clear();
+            ms.match_array_pool.shrink_to_fit();
+            ms.match_array_pool_warmed = false;
         }
 
         // 3c. Dense arrays & ArrayHeaders (pool small Vec<Value> buffers <= 64 cap -> ZERO malloc/free!)
@@ -3242,15 +3369,35 @@ impl Vm {
             self.heap.free_bound_fns.push(i as u32);
         });
 
-        // 3i. Maps
+        // 3i. Maps (recycle small buffers <= 64 cap -> ZERO malloc/free/rehash on SuperJSON cycles!)
         for_each_dead_slot!(self.heap.maps.len(), ms.marked_maps, self.heap.free_maps, |i| {
-            self.heap.maps[i] = MapData::default();
+            let m = &mut self.heap.maps[i];
+            if !under_oom_pressure
+                && m.entries.capacity() <= MAX_POOLED_VEC_CAP
+                && m.index.capacity() <= MAX_POOLED_VEC_CAP
+            {
+                m.entries.clear();
+                m.index.clear();
+                m.live_count = 0;
+            } else {
+                *m = MapData::default();
+            }
             self.heap.free_maps.push(i as u32);
         });
 
-        // 3j. Sets
+        // 3j. Sets (recycle small buffers <= 64 cap -> ZERO malloc/free/rehash!)
         for_each_dead_slot!(self.heap.sets.len(), ms.marked_sets, self.heap.free_sets, |i| {
-            self.heap.sets[i] = SetData::default();
+            let s = &mut self.heap.sets[i];
+            if !under_oom_pressure
+                && s.items.capacity() <= MAX_POOLED_VEC_CAP
+                && s.index.capacity() <= MAX_POOLED_VEC_CAP
+            {
+                s.items.clear();
+                s.index.clear();
+                s.live_count = 0;
+            } else {
+                *s = SetData::default();
+            }
             self.heap.free_sets.push(i as u32);
         });
 
@@ -3360,7 +3507,7 @@ impl Vm {
             }
         );
 
-        // 3s..3u. TypedArrays (keep `typed_array_headers` scrubbed) / DataViews / Proxies
+        // 3s..3u. TypedArrays & DataViews (keep headers scrubbed 1:1!) / Proxies
         for_each_dead_slot!(
             self.heap.typed_arrays.len(),
             ms.marked_typed_arrays,
@@ -3372,7 +3519,17 @@ impl Vm {
                 self.heap.free_typed_arrays.push(i as u32);
             }
         );
-        sweep_pod_arena!(self.heap.data_views.len(), ms.marked_data_views, self.heap.free_data_views);
+        for_each_dead_slot!(
+            self.heap.data_views.len(),
+            ms.marked_data_views,
+            self.heap.free_data_views,
+            |i| {
+                if i < self.heap.data_view_headers.len() {
+                    self.heap.data_view_headers[i] = crate::heap::DataViewHeader::DETACHED;
+                }
+                self.heap.free_data_views.push(i as u32);
+            }
+        );
         sweep_pod_arena!(self.heap.proxies.len(), ms.marked_proxies, self.heap.free_proxies);
 
         // 3v. WeakMaps / WeakSets / WeakRefs / ModuleNamespaces
@@ -3426,6 +3583,10 @@ impl Vm {
             ms.minor_gc_streak = ms.minor_gc_streak.saturating_add(1);
         }
         ms.reset_card_table(obj_n);
+        let clear_cards = obj_n.div_ceil(1usize << CARD_SHIFT).min(8192);
+        if clear_cards > 0 {
+            self.dirty_cards_buf[..clear_cards].fill(0);
+        }
         self.jit_ran_since_gc = false;
 
         let total_live = live_objects + live_strings;
@@ -3453,7 +3614,6 @@ impl Vm {
         ms.promote_marks_to_old();
         ms.prev_obj_len = obj_n;
         ms.prev_live_objects = live_objects;
-        ms.prev_free_objects_len = self.heap.free_objects.len();
         ms.prev_str_len = str_n;
         ms.prev_free_strings_len = self.heap.free_strings.len();
 
@@ -3479,7 +3639,7 @@ impl Vm {
         self.heap.total_freed_objects += freed_objects;
         self.heap.total_freed_strings += freed_strings;
         let growth_mult = if total_freed * 4 < total_live { 4 } else { 3 };
-        let free_reuse_budget = (self.heap.free_objects.len() * 7 / 8).min(262_144);
+        let free_reuse_budget = (self.heap.total_free_objects() * 7 / 8).min(262_144);
         self.gc_threshold = (total_live * growth_mult)
             .max(churn_nursery)
             .max(free_reuse_budget)

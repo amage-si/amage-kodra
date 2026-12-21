@@ -75,6 +75,7 @@ pub(crate) fn set_array_buffer_immutable(vm: &mut Vm, ab_oid: u32) {
     let atom = vm.interner.intern(PROP_AB_IMMUTABLE);
     vm.heap.set_own_prop(ab_oid, atom, Value::TRUE);
     vm.heap.sync_typed_arrays_for_buffer(ab_oid);
+    vm.heap.sync_data_views_for_buffer(ab_oid);
 }
 
 /// Returns `true` iff `ta_oid`'s backing `ArrayBuffer` is immutable.
@@ -102,6 +103,7 @@ pub fn detach_array_buffer(vm: &mut Vm, val: Value) -> Result<(), Value> {
         buf.detached = true;
         vm.heap.release_bytes(cap);
         vm.heap.sync_typed_arrays_for_buffer(oid);
+        vm.heap.sync_data_views_for_buffer(oid);
     }
     Ok(())
 }
@@ -599,20 +601,17 @@ fn alloc_or_adopt_typed_array(vm: &mut Vm, this: Value, data: TypedArrayData) ->
 fn alloc_or_adopt_data_view(vm: &mut Vm, this: Value, data: DataViewData) -> Value {
     let expected_proto = vm.heap.data_view_proto;
     if let Some(oid) = can_adopt_subclass_this(vm, this, expected_proto) {
-        vm.heap.charge_bytes(std::mem::size_of::<DataViewData>());
-        let id = if let Some(fid) = vm.heap.free_data_views.pop() {
-            vm.heap.data_views[fid as usize] = data;
-            fid
-        } else {
-            let nid = vm.heap.data_views.len() as u32;
-            vm.heap.data_views.push(data);
-            nid
-        };
+        let id = vm.heap.alloc_data_view_slot(data);
         vm.heap.objects[oid as usize].kind = ObjKind::DataView;
         vm.heap.objects[oid as usize].extra = id;
+        vm.data_view_headers_ptr = vm.heap.data_view_headers.as_ptr();
+        vm.data_view_headers_len = vm.heap.data_view_headers.len();
         return Value::from_obj_id(oid);
     }
-    Value::from_obj_id(vm.heap.alloc_data_view(data))
+    let oid = vm.heap.alloc_data_view(data);
+    vm.data_view_headers_ptr = vm.heap.data_view_headers.as_ptr();
+    vm.data_view_headers_len = vm.heap.data_view_headers.len();
+    Value::from_obj_id(oid)
 }
 
 fn get_hidden_global(vm: &Vm, key: &str) -> Option<Value> {
@@ -1840,6 +1839,7 @@ fn ab_resize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         vm.heap.release_bytes(old_cap - new_cap);
     }
     vm.heap.sync_typed_arrays_for_buffer(oid);
+    vm.heap.sync_data_views_for_buffer(oid);
     Ok(Value::UNDEFINED)
 }
 
@@ -1905,6 +1905,7 @@ fn ab_transfer_common(
     old.detached = true;
     vm.heap.release_bytes(old_cap);
     vm.heap.sync_typed_arrays_for_buffer(oid);
+    vm.heap.sync_data_views_for_buffer(oid);
 
     let new_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
         data: new_data,
@@ -2002,6 +2003,7 @@ fn sab_grow(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         vm.heap.charge_bytes(new_cap - old_cap);
     }
     vm.heap.sync_typed_arrays_for_buffer(oid);
+    vm.heap.sync_data_views_for_buffer(oid);
     Ok(Value::UNDEFINED)
 }
 

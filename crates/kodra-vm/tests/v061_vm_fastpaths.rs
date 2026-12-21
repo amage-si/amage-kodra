@@ -28,6 +28,7 @@ fn v061_js_str_slice_basic_nested_depth1_clone_eq_and_map_parity() {
             const t_both = padded.trim();
             const t_start = padded.trimStart();
             const t_end = padded.trimEnd();
+            const short20 = root.slice(7, 27);
             const short30 = root.slice(7, 37);
             const mid40 = root.slice(7, 47);
 
@@ -38,7 +39,7 @@ fn v061_js_str_slice_basic_nested_depth1_clone_eq_and_map_parity() {
             const set = new Set([s3]);
             const mapHit = m.get(mat) === 777 && m.has(mat) && set.has(mat);
 
-            // Interned <= 32B slices still deduplicate for Map/Set
+            // >= 25B zero-copy 0xFE slices match materialized literals in Map/Set via content hash!
             const mShort = new Map([[short30, 99]]);
             const shortHit = mShort.get("0123456789abcdef0123456789abcd") === 99;
 
@@ -50,6 +51,7 @@ fn v061_js_str_slice_basic_nested_depth1_clone_eq_and_map_parity() {
             globalThis.__t_both = t_both;
             globalThis.__t_start = t_start;
             globalThis.__t_end = t_end;
+            globalThis.__short20 = short20;
             globalThis.__short30 = short30;
             globalThis.__mid40 = mid40;
             [
@@ -85,6 +87,7 @@ fn v061_js_str_slice_basic_nested_depth1_clone_eq_and_map_parity() {
     let t_both_sid = get_sid(&mut vm, "__t_both");
     let t_start_sid = get_sid(&mut vm, "__t_start");
     let t_end_sid = get_sid(&mut vm, "__t_end");
+    let short20_sid = get_sid(&mut vm, "__short20");
     let short30_sid = get_sid(&mut vm, "__short30");
     let mid40_sid = get_sid(&mut vm, "__mid40");
 
@@ -113,10 +116,20 @@ fn v061_js_str_slice_basic_nested_depth1_clone_eq_and_map_parity() {
         assert_eq!(js.heap_bytes(), 0);
     }
 
-    // < 48B slices must NOT be 0xFE
-    assert!(!vm.heap.strings[short30_sid as usize].is_slice());
-    assert!(!vm.heap.strings[mid40_sid as usize].is_slice());
-    assert!(vm.heap.strings[mid40_sid as usize].len() < JS_STR_SLICE_MIN_LEN);
+    // < 25B slices stay inline (NOT 0xFE); 25..=47B slices (30B, 40B) are now zero-copy 0xFE slices!
+    assert!(!vm.heap.strings[short20_sid as usize].is_slice());
+    assert!(vm.heap.strings[short20_sid as usize].is_inline());
+    assert!(vm.heap.strings[short20_sid as usize].len() < JS_STR_SLICE_MIN_LEN);
+    assert!(vm.heap.strings[short30_sid as usize].is_slice());
+    assert_eq!(
+        vm.heap.strings[short30_sid as usize].slice_owner_sid(),
+        Some(root_sid)
+    );
+    assert!(vm.heap.strings[mid40_sid as usize].is_slice());
+    assert_eq!(
+        vm.heap.strings[mid40_sid as usize].slice_owner_sid(),
+        Some(root_sid)
+    );
 
     // Clone on 0xFE materializes an owned 0xFF JsStr; PartialEq + Hash match across 0xFE and 0xFF!
     let slice_ref = &vm.heap.strings[s3_sid as usize];
