@@ -1395,6 +1395,10 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub extern "C" fn refill_nursery_span(&mut self) -> u32 {
+        if self.heap.max_heap_bytes != 0 && self.heap.oom_triggered {
+            self.poll_jit_gc_request();
+            return 0;
+        }
         if self.nursery_cur < self.nursery_end {
             self.flush_nursery_bump();
         }
@@ -3629,9 +3633,14 @@ impl Vm {
         if pause_us > self.gc_max_pause_us {
             self.gc_max_pause_us = pause_us;
         }
-        // Only bump `ic_valid_epoch` on Major GC or when a callable/proto/string was actually freed,
-        // eliminating global Tier-1/Tier-2/Apex IC amnesia on pure object-churn Minor GCs!
-        if is_major || freed_callable || freed_strings > 0 {
+        // Only bump `ic_valid_epoch` on Major GC or when a prototype/callable was actually freed
+        // (plus `freed_strings > 0` for legacy Cranelift's `JitStrConstCell`), eliminating global
+        // Tier-1/Tier-2/Apex IC amnesia on pure object/string-churn Minor GCs!
+        if is_major
+            || freed_proto
+            || freed_callable
+            || (freed_strings > 0 && !self.heap.jit_write_barriers_active())
+        {
             self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
         }
         self.sync_jit_ptrs();

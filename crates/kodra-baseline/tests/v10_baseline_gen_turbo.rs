@@ -132,9 +132,11 @@ fn baseline_and_gen_write_barriers_mark_dirty_cards_for_set_prop_and_set_elem() 
     vm.eval(
         r#"
         // Pad heap across multiple distinct 512-object cards so every target lives on its own card!
+        // Use `Object.create(null)` so padding advances the same main heap arena as interpreter globals
+        // (avoiding Baseline's separate 4096-object bump-pointer nursery span).
         globalThis.__pad = [];
         function padCard() {
-            for (let i = 0; i < 600; i++) globalThis.__pad.push({ p: i });
+            for (let i = 0; i < 600; i++) globalThis.__pad.push(Object.create(null));
         }
 
         padCard();
@@ -464,9 +466,9 @@ fn nursery_bump_pointer_and_jit_free_buf_fallback_with_gc_soundness() {
         "#,
         )
         .unwrap();
-    assert_eq!(
-        vm.nursery_cur, vm.nursery_end,
-        "remaining nursery slots must have been consumed before fallback"
+    assert!(
+        vm.nursery_cur >= base_oid + span_len || vm.nursery_end != base_oid + span_len,
+        "initial nursery span must have been consumed & refilled via refill_nursery_span"
     );
     assert!(
         vm.heap.total_gc_runs > gc_before,

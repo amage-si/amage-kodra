@@ -2158,6 +2158,39 @@ impl<'a> Emitter<'a> {
         self.a.leave_cold();
     }
 
+    /// Decrement `vm.jit_tier_counters_ptr[chunk_idx]` at loop backedge `target_pc` and, when
+    /// `<= 0`, promote to Tier-2 AND immediately transfer mid-loop into Tier-2 OSR (`JitOsrFn`)!
+    /// Unlocks Call-#1 Tier-2 optimization on single-call hot loops (e.g. `08_regexp` `5.58→1.49ms`).
+    fn emit_tier_promote_check_osr(&mut self, target_pc: usize) {
+        let no_promo = self.a.create_label();
+        let do_promo = self.a.create_label();
+        self.a
+            .mov_rm64(Reg::Rax, Reg::Rbx, VM_JIT_TIER_COUNTERS_PTR_OFF);
+        self.a.test_rr(Reg::Rax, Reg::Rax);
+        self.a.jcc(Cc::E, no_promo);
+        self.a
+            .sub_m32_i(Reg::Rax, (self.chunk_idx * 4) as i32, 1);
+        self.a.jcc(Cc::Le, do_promo);
+        self.a.bind_label(no_promo);
+
+        self.a.enter_cold();
+        self.a.bind_label(do_promo);
+        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+        self.a.mov_r_imm32(Reg::Rsi, self.chunk_idx as u32);
+        self.a.mov_r_imm32(Reg::Rdx, target_pc as u32);
+        self.a.mov_rr(Reg::Rcx, Reg::R14); // this_val
+        self.a.mov_rr(Reg::R8, Reg::R13); // regs_ptr
+        self.a.mov_r_imm32(Reg::R9, self.chunk.max_regs as u32);
+        self.a
+            .call_abs(jit_v06_helpers::jit_promote_chunk_osr as *const () as usize);
+        self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+        self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+        self.a.jcc(Cc::Ne, self.epilogue_lbl);
+        self.reload_objs_ptr();
+        self.a.jmp(no_promo);
+        self.a.leave_cold();
+    }
+
     /// Emit loop-backedge checks before jumping to `target_pc <= pc`:
     /// - In `Normal` mode: interrupt poll, Tier-2 counter decrement, transient GC safepoint spill.
     /// - In `Generator` mode: bail out cleanly (`GEN_STATUS_BAILOUT` at `target_pc`) on interrupt
@@ -2222,8 +2255,19 @@ impl<'a> Emitter<'a> {
         self.a.jmp(no_int);
         self.a.leave_cold();
 
-        // 2. Tier-2 promotion counter decrement
-        self.emit_tier_promote_check();
+        // 2. Tier-2 promotion counter decrement (with instant mid-loop OSR transfer when clean!)
+        if !self.plan.has_captured_locals
+            && !self.plan.has_handlers
+            && !self.plan.has_finally
+            && !self.chunk.has_rest_param
+            && !self.chunk.is_derived_ctor
+            && !self.plan.needs_entry_args
+            && self.plan.fast_iter_regs.is_empty()
+        {
+            self.emit_tier_promote_check_osr(target_pc);
+        } else {
+            self.emit_tier_promote_check();
+        }
 
         // 3. Transient GC safepoint exit (cold stub out-of-line!)
         if !self.plan.has_captured_locals
@@ -4253,7 +4297,7 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(refill);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
-                    .call_abs(jit_helpers::jit_refill_obj_slab as *const () as usize);
+                    .call_abs(kodra_vm::Vm::refill_nursery_span as *const () as usize);
                 self.reload_objs_ptr();
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
                 self.a.jcc(Cc::Ne, retry_alloc);
@@ -4371,7 +4415,7 @@ impl<'a> Emitter<'a> {
                     self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::R9);
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a
-                        .call_abs(jit_helpers::jit_refill_obj_slab as *const () as usize);
+                        .call_abs(kodra_vm::Vm::refill_nursery_span as *const () as usize);
                     self.reload_objs_ptr();
                     self.a.test32_rr(Reg::Rax, Reg::Rax);
                     self.a.jcc(Cc::E, slow);
@@ -5115,7 +5159,10 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, slow);
 
                 self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
-                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+                self.a.shl_ri(Reg::R9, 32);
+                self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                self.a.add_rr(Reg::R9, Reg::Rax);
                 self.a.cmp_rm64(Reg::R9, Reg::R10, 0); // cell.valid_epoch
                 self.a.jcc(Cc::Ne, str_miss);
 
@@ -5586,7 +5633,7 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(refill);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
-                    .call_abs(jit_helpers::jit_refill_obj_slab as *const () as usize);
+                    .call_abs(kodra_vm::Vm::refill_nursery_span as *const () as usize);
                 self.reload_objs_ptr();
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
                 self.a.jcc(Cc::E, slow);

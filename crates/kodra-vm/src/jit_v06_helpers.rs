@@ -15,7 +15,7 @@ fn fail_v06(vm: &mut Vm, err: Value) -> u64 {
     JIT_EXCEPTION_BITS
 }
 
-/// Promote a hot Tier-1 baseline chunk to Tier-2 optimizing Cranelift JIT.
+/// Promote a hot Tier-1 baseline chunk to Tier-2 optimizing JIT.
 /// Updates `vm.jit_entries[chunk_idx]` in place and returns the new function pointer (or 0).
 #[cold]
 pub extern "C" fn jit_promote_chunk(vm: *mut Vm, chunk_idx: u32) -> usize {
@@ -23,6 +23,50 @@ pub extern "C" fn jit_promote_chunk(vm: *mut Vm, chunk_idx: u32) -> usize {
     match vm.promote_chunk_to_opt(chunk_idx as usize) {
         Some(f) => f as usize,
         None => 0,
+    }
+}
+
+/// Promote a hot Tier-1 baseline chunk at loop backedge `target_pc` AND immediately transfer
+/// execution mid-loop into the newly compiled Tier-2 OSR entry (`JitOsrFn`) when supported!
+///
+/// Returns `Value::EMPTY.bits()` if OSR transfer was not taken (caller resumes Tier-1 normally),
+/// or the completed function result / `JIT_EXCEPTION_BITS` / `JIT_GC_SAFEPOINT_BITS` to return
+/// directly out of the Tier-1 frame epilogue.
+#[cold]
+pub extern "C" fn jit_promote_chunk_osr(
+    vm: *mut Vm,
+    chunk_idx: u32,
+    target_pc: u32,
+    this_val: u64,
+    regs_ptr: *const u64,
+    max_regs: u32,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let cidx = chunk_idx as usize;
+    let _ = vm_ref.promote_chunk_to_opt(cidx);
+    if vm_ref.jit_tiers.get(cidx).copied() != Some(crate::vm::JIT_TIER_OPT) {
+        return Value::EMPTY.bits();
+    }
+    let Some((_, osr_fn)) = vm_ref.jit_osr_entries.get(cidx).copied().flatten() else {
+        return Value::EMPTY.bits();
+    };
+    let mr = max_regs as usize;
+    if mr <= 128 {
+        let mut buf = [Value::UNDEFINED.bits(); 129];
+        if mr > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(regs_ptr, buf.as_mut_ptr(), mr);
+            }
+        }
+        buf[mr] = this_val;
+        osr_fn(vm, buf.as_mut_ptr(), target_pc)
+    } else {
+        let mut buf = vec![Value::UNDEFINED.bits(); mr + 1];
+        unsafe {
+            std::ptr::copy_nonoverlapping(regs_ptr, buf.as_mut_ptr(), mr);
+        }
+        buf[mr] = this_val;
+        osr_fn(vm, buf.as_mut_ptr(), target_pc)
     }
 }
 

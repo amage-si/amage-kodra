@@ -1,6 +1,6 @@
-    /// Closed-upvalue ESM/closure micro-inlining gate: flipped to `true` once W2-B's
-    /// `emit_inlined_call` upvalue emission lands at Wave-2 merge.
-    const ENABLE_CLOSED_UV_INLINE: bool = false;
+    /// Closed-upvalue ESM/closure micro-inlining gate: enabled end-to-end with W2-B's
+    /// `emit_inlined_call` upvalue emission.
+    const ENABLE_CLOSED_UV_INLINE: bool = true;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum FastIntArrayStep {

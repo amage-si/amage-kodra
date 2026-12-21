@@ -40,8 +40,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub const VM_TOTAL_GC_RUNS_OFFSET: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, total_gc_runs)) as i32;
 
-/// Byte offset of `vm.ic_valid_epoch` inside `Vm` (bumps on BOTH proto mutations and GC cycles).
-pub const VM_IC_VALID_EPOCH_OFFSET: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
+/// Byte offset of `vm.proto_epoch` inside `Vm` (verified at compile time).
+pub const VM_PROTO_EPOCH_OFFSET: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
 
 /// Single way in a 3-way plain-object string-key `GetElem` inline cache.
 ///
@@ -420,7 +420,10 @@ pub extern "C" fn jit_set_str_elem_fill_ic(
     {
         let vm_ref = unsafe { &*vm };
         let cell = unsafe { &*cell_ptr };
-        if cell.valid_epoch == vm_ref.ic_valid_epoch && cell.entries[2].shape_id != u32::MAX {
+        let cur_ep = vm_ref
+            .proto_epoch
+            .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
+        if cell.valid_epoch == cur_ep && cell.entries[2].shape_id != u32::MAX {
             return jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
         }
     }
@@ -467,6 +470,9 @@ pub extern "C" fn jit_set_str_elem_fill_ic(
         return res;
     }
     let cell = unsafe { &mut *cell_ptr };
+    let cur_ep = vm_ref
+        .proto_epoch
+        .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
     if hdr.shape == old_shape {
         if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
             let enc = if (slot as usize) < INLINE_SLOTS {
@@ -479,7 +485,7 @@ pub extern "C" fn jit_set_str_elem_fill_ic(
                     return res;
                 }
             };
-            cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, old_shape);
+            cell.insert_mru(cur_ep, old_shape, sid, enc, old_shape);
         }
     } else {
         let old_sh = vm_ref.heap.shapes.get(old_shape);
@@ -497,7 +503,7 @@ pub extern "C" fn jit_set_str_elem_fill_ic(
                     && pic::proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
                     let enc = 0x4000_0000u32 | (16u32 + (slot as u32) * 8);
-                    cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, hdr.shape);
+                    cell.insert_mru(cur_ep, old_shape, sid, enc, hdr.shape);
                 }
             }
         }
@@ -552,9 +558,14 @@ pub fn emit_set_str_elem_ic_store(
 
     b.switch_to_block(chk_ep);
     let cptr = b.ins().iconst(ptr_ty, cell_ptr_u as i64);
-    let cur_ep = b
+    let gc_runs = b
         .ins()
-        .load(types::I64, mem_trusted, vm_ptr, VM_IC_VALID_EPOCH_OFFSET);
+        .load(types::I64, mem_trusted, vm_ptr, VM_TOTAL_GC_RUNS_OFFSET);
+    let gc_hi = b.ins().ishl_imm_u(gc_runs, 32);
+    let proto_ep = b
+        .ins()
+        .load(types::I64, mem_trusted, vm_ptr, VM_PROTO_EPOCH_OFFSET);
+    let cur_ep = b.ins().iadd(proto_ep, gc_hi);
     let cell_ep = b.ins().load(types::I64, mem_trusted, cptr, 0);
     let ep_ok = b.ins().icmp(IntCC::Equal, cur_ep, cell_ep);
     let chk0 = b.create_block();

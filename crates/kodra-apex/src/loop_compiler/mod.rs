@@ -141,6 +141,8 @@ pub struct LoopCompilerState {
     #[cfg(all(target_arch = "x86_64", unix))]
     last_cmp2: Option<JitCmp2Fn>,
     #[cfg(all(target_arch = "x86_64", unix))]
+    last_compiled_osr: Option<JitOsrFn>,
+    #[cfg(all(target_arch = "x86_64", unix))]
     last_osr_entry: Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)>,
     #[cfg(all(target_arch = "x86_64", unix))]
     cold_thunks: x64_impl::ColdThunkCache,
@@ -164,6 +166,18 @@ impl LoopCompilerState {
         }
     }
 
+    /// Take the optional `JitOsrFn` emitted alongside the most recent `compile_chunk` call.
+    pub fn take_last_compiled_osr(&mut self) -> Option<kodra_vm::JitOsrFn> {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.last_compiled_osr.take()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            None
+        }
+    }
+
     /// Compile `chunk_idx` using the 2-pass O(N) register-pinned direct x86-64 compiler.
     pub fn compile_chunk(
         &mut self,
@@ -180,9 +194,11 @@ impl LoopCompilerState {
         {
             self.last_fn1 = None;
             self.last_cmp2 = None;
+            self.last_compiled_osr = None;
             if let Some(entry) = self.compiled_chunks.get(&chunk_idx).copied() {
                 self.last_fn1 = entry.fn1;
                 self.last_cmp2 = entry.cmp2;
+                self.last_compiled_osr = entry.osr_fn;
                 return JitCompileOutcome::Compiled {
                     func: entry.func,
                     tier: JitTier::BoxedOpt,
@@ -1224,7 +1240,7 @@ mod x64_impl {
             };
             let inline_this_off = if !plan.inline_plan.is_empty() {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_INLINE_DEPTH * 16;
+                cursor = off + MAX_INLINE_DEPTH * 24;
                 off
             } else {
                 0
@@ -1597,6 +1613,7 @@ mod x64_impl {
             );
             self.last_fn1 = fn1;
             self.last_cmp2 = cmp2;
+            self.last_compiled_osr = osr_fn;
             JitCompileOutcome::Compiled {
                 func,
                 tier: JitTier::BoxedOpt,

@@ -308,12 +308,15 @@
                 OwnOverflow { shape: u32, ov_idx: u32, byte_off: i32 },
                 ProtoInline { shape: u32, proto_oid: u32, enc: u32, byte_off: i32 },
                 ProtoOverflow { shape: u32, proto_oid: u32, enc: u32, ov_idx: u32, byte_off: i32 },
+                Missing { shape: u32 },
                 PolyOwn { count: u8, entries: [PolyOwnEntry; 3] },
             }
             let mut mono_fast = MonoGetFast::None;
             if prop_ic.state == 1 && prop_ic.shape_id != u32::MAX {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
-                if !sh.has_own_accessor && sh.lookup(atom) == Some(prop_ic.slot) {
+                if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                    && sh.lookup(atom) == Some(prop_ic.slot)
+                {
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         mono_fast = MonoGetFast::OwnInline {
@@ -339,7 +342,7 @@
                 && prop_ic.proto_obj != u32::MAX
             {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
-                if !sh.has_own_accessor {
+                if !sh.may_have_own_accessor(atom) {
                     if let Some((poid, slot)) =
                         resolve_proto_slot_clean(self.vm, prop_ic.shape_id, atom)
                     {
@@ -371,6 +374,23 @@
                         }
                     }
                 }
+            } else if prop_ic.state == 5
+                && !is_special_prop
+                && prop_ic.shape_id != u32::MAX
+                && prop_ic.target_shape_id == (self.vm.proto_epoch as u32)
+            {
+                let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
+                if !sh.may_have_own_accessor(atom) && sh.lookup(atom).is_none() {
+                    cell_ref.insert_mru(
+                        prop_ic.shape_id,
+                        0x4000_0000,
+                        PROP_STUB_MISSING,
+                        self.vm.ic_valid_epoch,
+                    );
+                    mono_fast = MonoGetFast::Missing {
+                        shape: prop_ic.shape_id,
+                    };
+                }
             } else if prop_ic.state == 4 {
                 let n = (prop_ic.pic_len as usize).min(4);
                 let mut poly_entries = [PolyOwnEntry {
@@ -387,11 +407,10 @@
                         continue;
                     }
                     let sh = self.vm.heap.shapes.get(e.shape_id);
-                    if sh.has_own_accessor {
-                        poly_clean = false;
-                        continue;
-                    }
-                    if e.kind == 1 && sh.lookup(atom) == Some(e.slot) {
+                    if e.kind == 1
+                        && (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                        && sh.lookup(atom) == Some(e.slot)
+                    {
                         let (enc, is_ov, ov_idx, byte_off) = if (e.slot as usize) < INLINE_SLOTS {
                             let bo = 16 + (e.slot as i32) * 8;
                             (bo as u32, false, 0u32, bo)
@@ -410,7 +429,11 @@
                             };
                             poly_n += 1;
                         }
-                    } else if e.kind == 3 && !is_special_prop && e.proto_obj != u32::MAX {
+                    } else if e.kind == 3
+                        && !sh.may_have_own_accessor(atom)
+                        && !is_special_prop
+                        && e.proto_obj != u32::MAX
+                    {
                         poly_clean = false;
                         if let Some((poid, slot)) =
                             resolve_proto_slot_clean(self.vm, e.shape_id, atom)
@@ -424,6 +447,19 @@
                                 );
                             }
                         }
+                    } else if e.kind == 2
+                        && !sh.may_have_own_accessor(atom)
+                        && !is_special_prop
+                        && e.target_shape_id == (self.vm.proto_epoch as u32)
+                        && sh.lookup(atom).is_none()
+                    {
+                        poly_clean = false;
+                        cell_ref.insert_mru(
+                            e.shape_id,
+                            0x4000_0000,
+                            PROP_STUB_MISSING,
+                            self.vm.ic_valid_epoch,
+                        );
                     } else {
                         poly_clean = false;
                     }
@@ -819,6 +855,18 @@
                             self.a.bind_label(done);
                             self.store_reg_raw(dst, Reg::Rax);
                         }
+                        MonoGetFast::Missing { shape } => {
+                            // Ultra-fast straight-line monomorphic negative lookup (`undefined`, 0 thunk call!)
+                            self.a.cmp_m32_i(Reg::Rdx, 0, shape as i32);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                            self.a.mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
+                            self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                            self.a.bind_label(done);
+                            self.store_reg_raw(dst, Reg::Rax);
+                        }
                         MonoGetFast::PolyOwn { count, entries } => {
                             // Fast speculative direct-branch hot 2..3-way polymorphic own load
                             let n = count as usize;
@@ -958,7 +1006,9 @@
             let mut mono_set = MonoSetFast::None;
             if prop_ic.state == 1 && prop_ic.shape_id != u32::MAX {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
-                if !sh.has_own_accessor && sh.lookup(atom) == Some(prop_ic.slot) {
+                if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                    && sh.lookup(atom) == Some(prop_ic.slot)
+                {
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         mono_set = MonoSetFast::OwnInline {
@@ -990,7 +1040,9 @@
                         continue;
                     }
                     let sh = self.vm.heap.shapes.get(e.shape_id);
-                    if !sh.has_own_accessor && sh.lookup(atom) == Some(e.slot) {
+                    if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                        && sh.lookup(atom) == Some(e.slot)
+                    {
                         let enc = if (e.slot as usize) < INLINE_SLOTS {
                             16u32 + (e.slot as u32) * 8
                         } else {

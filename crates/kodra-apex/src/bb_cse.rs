@@ -817,14 +817,16 @@ fn inspect_mono_get_prop_ic(vm: &Vm, chunk: &Chunk, ic_idx: usize) -> Option<(u3
         return None;
     }
     let sh = vm.heap.shapes.shapes.get(ic.shape_id as usize)?;
-    if sh.has_own_accessor {
-        return None;
-    }
     if ic.state == 1 {
-        if sh.lookup(ic.atom) == Some(ic.slot) {
+        if (!sh.has_own_accessor || sh.proto != INVALID_OBJ) && sh.lookup(ic.atom) == Some(ic.slot)
+        {
             return Some((ic.shape_id, KnownSlotKind::from_own_slot(ic.slot)));
         }
-    } else if ic.state == 3 && !is_special_prop(ic.atom) && ic.proto_obj != u32::MAX {
+    } else if ic.state == 3
+        && !sh.may_have_own_accessor(ic.atom)
+        && !is_special_prop(ic.atom)
+        && ic.proto_obj != u32::MAX
+    {
         if let Some((poid, slot)) = resolve_proto_slot_clean(vm, ic.shape_id, ic.atom) {
             if poid == ic.proto_obj && slot == ic.slot {
                 return Some((ic.shape_id, KnownSlotKind::from_proto_slot(poid, slot)));

@@ -333,7 +333,7 @@ fn v10_w2c_emit_set_elem_write_barriers_all_paths_and_minor_gc() {
         // Space every test target onto its own distinct 512-object card!
         globalThis.__pad = [];
         function padCard() {
-            for (let i = 0; i < 600; i++) globalThis.__pad.push({ p: i });
+            for (let i = 0; i < 600; i++) globalThis.__pad.push(Object.create(null));
         }
 
         padCard();

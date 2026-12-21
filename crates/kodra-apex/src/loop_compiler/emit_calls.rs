@@ -1193,8 +1193,9 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(record_fb_uv);
             self.a.add_m8_i(Reg::R8, 104, 1);
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::R10);
+            // Always preserve `Rsi` (holds `this_val`, including `bound_this` from `BoundFn`!)
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rsi);
             if is_method {
-                self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rsi);
                 self.a.mov_rr(Reg::R8, Reg::Rsi);
             } else {
                 self.a.mov_r_imm64(Reg::R8, Value::UNDEFINED.bits());
@@ -1206,18 +1207,15 @@ impl<'a> LoopEmitter<'a> {
             self.a
                 .call_abs(loop_record_call_feedback as *const () as usize);
             self.a.mov_rm64(Reg::R10, Reg::Rsp, TMP_SLOT3_OFF);
-            if is_method {
-                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT2_OFF);
-            } else {
-                self.a.mov_r_imm64(Reg::Rsi, Value::UNDEFINED.bits());
-            }
+            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT2_OFF);
             self.a.jmp(do_js_call_uv);
 
             self.a.bind_label(record_fb);
             self.a.add_m8_i(Reg::R8, 104, 1);
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::R10);
+            // Always preserve `Rsi` (holds `this_val`, including `bound_this` from `BoundFn`!)
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rsi);
             if is_method {
-                self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rsi);
                 self.a.mov_rr(Reg::R8, Reg::Rsi);
             } else {
                 self.a.mov_r_imm64(Reg::R8, Value::UNDEFINED.bits());
@@ -1229,11 +1227,7 @@ impl<'a> LoopEmitter<'a> {
             self.a
                 .call_abs(loop_record_call_feedback as *const () as usize);
             self.a.mov_rm64(Reg::R10, Reg::Rsp, TMP_SLOT3_OFF);
-            if is_method {
-                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT2_OFF);
-            } else {
-                self.a.mov_r_imm64(Reg::Rsi, Value::UNDEFINED.bits());
-            }
+            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT2_OFF);
             self.a.jmp(do_js_call);
 
             // Way 1
@@ -1854,7 +1848,10 @@ impl<'a> LoopEmitter<'a> {
                 // Non-fused `CallThis` with known receiver shape (`CalleeChunkAndRecvShape`):
                 // 100% GC-IMMUNE & checkpoint-immune — verifies `callee.kind == Closure &&
                 // chunk_idx == br.callee_chunk_idx && exact closed_uv_ids` + `recv.shape == recv_shape`!
-                let any_closed_uv = site.branches.iter().any(|b| !b.closed_uv_ids.is_empty());
+                let any_closed_uv = site
+                    .branches
+                    .iter()
+                    .any(|b| b.dynamic_uv || !b.closed_uv_ids.is_empty());
                 self.load_reg_canon(Reg::R8, shifted_fn_reg, Reg::Rcx);
                 self.a.mov_rr(Reg::Rcx, Reg::R8);
                 self.a.shr_ri(Reg::Rcx, 48);
@@ -1898,7 +1895,11 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jcc(Cc::Ne, next_chk);
                     self.a.cmp32_ri(Reg::R8, br.callee_chunk_idx as i32);
                     self.a.jcc(Cc::Ne, next_chk);
-                    if any_closed_uv {
+                    if br.dynamic_uv {
+                        let req_uv = self.vm.program.chunks[br.callee_chunk_idx].upvalues.len() as i32;
+                        self.a.cmp_m32_i(Reg::R10, 4, req_uv);
+                        self.a.jcc(Cc::B, next_chk);
+                    } else if any_closed_uv {
                         self.emit_check_closure_uv_ids(Reg::R10, &br.closed_uv_ids, next_chk);
                     }
                     self.a.jmp(branch_lbls[i]);
@@ -1908,7 +1909,10 @@ impl<'a> LoopEmitter<'a> {
             } else if all_callee_exact {
                 // Monomorphic `Op::Call` or receiver-agnostic `Op::CallThis` (`CalleeExact`):
                 // 100% GC-IMMUNE & checkpoint-immune via `ClosureHeader.{chunk_idx, uv_len, uv_ptr}`!
-                let any_closed_uv = site.branches.iter().any(|b| !b.closed_uv_ids.is_empty());
+                let any_closed_uv = site
+                    .branches
+                    .iter()
+                    .any(|b| b.dynamic_uv || !b.closed_uv_ids.is_empty());
                 self.load_reg_canon(Reg::R8, shifted_fn_reg, Reg::Rcx);
                 if site.is_method && site.branches.iter().any(|b| b.uses_this) {
                     self.load_reg_canon(Reg::Rsi, shifted_arg_base, Reg::Rcx);
@@ -1937,12 +1941,26 @@ impl<'a> LoopEmitter<'a> {
                     let br0 = &site.branches[0];
                     self.a.cmp32_ri(Reg::R9, br0.callee_chunk_idx as i32);
                     self.a.jcc(Cc::Ne, miss_lbl);
-                    if any_closed_uv {
+                    if br0.dynamic_uv {
+                        let req_uv = self.vm.program.chunks[br0.callee_chunk_idx].upvalues.len() as i32;
+                        self.a.cmp_m32_i(Reg::R10, 4, req_uv);
+                        self.a.jcc(Cc::B, miss_lbl);
+                    } else if any_closed_uv {
                         self.emit_check_closure_uv_ids(Reg::R10, &br0.closed_uv_ids, miss_lbl);
                     }
                 } else {
                     for (i, br) in site.branches.iter().enumerate() {
-                        if any_closed_uv {
+                        if br.dynamic_uv {
+                            let next_chk = self.a.create_label();
+                            self.a.cmp32_ri(Reg::R9, br.callee_chunk_idx as i32);
+                            self.a.jcc(Cc::Ne, next_chk);
+                            let req_uv =
+                                self.vm.program.chunks[br.callee_chunk_idx].upvalues.len() as i32;
+                            self.a.cmp_m32_i(Reg::R10, 4, req_uv);
+                            self.a.jcc(Cc::B, next_chk);
+                            self.a.jmp(branch_lbls[i]);
+                            self.a.bind_label(next_chk);
+                        } else if any_closed_uv {
                             let next_chk = self.a.create_label();
                             self.a.cmp32_ri(Reg::R9, br.callee_chunk_idx as i32);
                             self.a.jcc(Cc::Ne, next_chk);
@@ -1982,7 +2000,19 @@ impl<'a> LoopEmitter<'a> {
                             self.a.add_rr(Reg::R10, Reg::Rcx);
                             self.a.cmp_m32_i(Reg::R10, 0, br.callee_chunk_idx as i32);
                             self.a.jcc(Cc::Ne, next_chk);
-                            self.emit_check_closure_uv_ids(Reg::R10, &br.closed_uv_ids, next_chk);
+                            if br.dynamic_uv {
+                                let req_uv = self.vm.program.chunks[br.callee_chunk_idx]
+                                    .upvalues
+                                    .len() as i32;
+                                self.a.cmp_m32_i(Reg::R10, 4, req_uv);
+                                self.a.jcc(Cc::B, next_chk);
+                            } else {
+                                self.emit_check_closure_uv_ids(
+                                    Reg::R10,
+                                    &br.closed_uv_ids,
+                                    next_chk,
+                                );
+                            }
                             self.a.jmp(branch_lbls[i]);
                         }
                         InlineGuard::CalleeChunkAndRecvShape { recv_shape, .. } => {
@@ -2002,7 +2032,19 @@ impl<'a> LoopEmitter<'a> {
                             self.a.add_rr(Reg::R10, Reg::Rcx);
                             self.a.cmp_m32_i(Reg::R10, 0, br.callee_chunk_idx as i32);
                             self.a.jcc(Cc::Ne, next_chk);
-                            self.emit_check_closure_uv_ids(Reg::R10, &br.closed_uv_ids, next_chk);
+                            if br.dynamic_uv {
+                                let req_uv = self.vm.program.chunks[br.callee_chunk_idx]
+                                    .upvalues
+                                    .len() as i32;
+                                self.a.cmp_m32_i(Reg::R10, 4, req_uv);
+                                self.a.jcc(Cc::B, next_chk);
+                            } else {
+                                self.emit_check_closure_uv_ids(
+                                    Reg::R10,
+                                    &br.closed_uv_ids,
+                                    next_chk,
+                                );
+                            }
                             self.a.mov_rr(Reg::Rcx, Reg::Rsi);
                             self.a.shr_ri(Reg::Rcx, 48);
                             self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
@@ -2055,18 +2097,25 @@ impl<'a> LoopEmitter<'a> {
             }
 
             // ---- 2. Emit Each Inline Branch Body ----
+            let uv_ptr_off = self.inline_this_off + (depth as i32) * 24 + 16;
             let (this_off, this_ptr_off, reuse_parent_this) =
                 if let Some((p_this_off, p_ptr_off, _, _, _)) = depth2_known_this_hit {
                     // Depth-2 `this.method()` shares the EXACT same `this` & `this_ptr` as depth-1!
                     (p_this_off, p_ptr_off, true)
                 } else {
-                    let off = self.inline_this_off + (depth as i32) * 16;
+                    let off = self.inline_this_off + (depth as i32) * 24;
                     (off, off + 8, false)
                 };
 
             for (bi, br) in site.branches.iter().enumerate() {
                 self.a.bind_label(branch_lbls[bi]);
                 let callee_ch = &self.vm.program.chunks[br.callee_chunk_idx];
+
+                // Capture dynamic `ClosureHeader.uv_ptr` from `R10` BEFORE any instruction clobbers `R10`!
+                if br.dynamic_uv {
+                    self.a.mov_rm64(Reg::Rcx, Reg::R10, 8);
+                    self.a.mov_mr64(Reg::Rsp, uv_ptr_off, Reg::Rcx);
+                }
 
                 // ECMA-262 §10.2.1.2 soundness for sloppy callees reading `this` under `CalleeExact`:
                 // - Method call: `this` MUST already be `TAG_OBJ` (primitives/null/undefined box or become globalThis on slow path).
@@ -2341,8 +2390,57 @@ impl<'a> LoopEmitter<'a> {
                         }
                     }
 
-                    // 3b. Closed-upvalue ESM/factory `Op::GetUpvalue` & `Op::SetUpvalue` in 2 instructions!
-                    //     (`UpvalueState::Closed(Value)` is `#[repr(C, u8)]` 16B with `Value` at `+8`.)
+                    // 3b. Dynamic-`uv_ptr` (multi-instance factories!) or static closed-upvalue `GetUpvalue`/`SetUpvalue`!
+                    //     (`UpvalueState` is `#[repr(C, u8)]` 16B: tag `0` = Open(slot), `1` = Closed(val) at `+8`.)
+                    if ins.op == Op::GetUpvalue && br.dynamic_uv {
+                        let shifted_dst = ins.dst.wrapping_add(br.reg_base);
+                        let uv_done = self.a.create_label();
+                        let uv_open = self.a.create_label();
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rsp, uv_ptr_off);
+                        self.a.mov_rm32(Reg::Rax, Reg::Rcx, (ins.a as i32) * 4);
+                        self.a.shl_ri(Reg::Rax, 4);
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_UPVALUES_PTR_OFF);
+                        self.a.add_rr(Reg::Rdx, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rax, Reg::Rdx, 8);
+                        self.a.cmp_m8_i(Reg::Rdx, 0, 0);
+                        self.a.jcc(Cc::E, uv_open);
+                        self.a.bind_label(uv_done);
+                        self.store_reg_raw(shifted_dst, Reg::Rax);
+                        self.a.enter_cold();
+                        self.a.bind_label(uv_open);
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_REGS_PTR_OFF);
+                        self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 8, 0);
+                        self.a.jmp(uv_done);
+                        self.a.leave_cold();
+                        if ins.dst < 64 {
+                            self.inline_stack.last_mut().unwrap().this_regs_mask &=
+                                !(1u64 << ins.dst);
+                        }
+                        continue;
+                    }
+                    if ins.op == Op::SetUpvalue && br.dynamic_uv {
+                        let shifted_src = ins.a.wrapping_add(br.reg_base);
+                        let uv_done = self.a.create_label();
+                        let uv_open = self.a.create_label();
+                        self.load_reg_canon(Reg::Rax, shifted_src, Reg::Rcx);
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rsp, uv_ptr_off);
+                        self.a.mov_rm32(Reg::Rdx, Reg::Rcx, (ins.dst as i32) * 4);
+                        self.a.shl_ri(Reg::Rdx, 4);
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_UPVALUES_PTR_OFF);
+                        self.a.add_rr(Reg::Rdx, Reg::Rcx);
+                        self.a.cmp_m8_i(Reg::Rdx, 0, 0);
+                        self.a.jcc(Cc::E, uv_open);
+                        self.a.mov_mr64(Reg::Rdx, 8, Reg::Rax);
+                        self.a.bind_label(uv_done);
+                        self.a.enter_cold();
+                        self.a.bind_label(uv_open);
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rdx, 8);
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_REGS_PTR_OFF);
+                        self.a.mov_mr64_sib(Reg::Rcx, Reg::Rdx, 8, 0, Reg::Rax);
+                        self.a.jmp(uv_done);
+                        self.a.leave_cold();
+                        continue;
+                    }
                     if ins.op == Op::GetUpvalue && !br.closed_uv_ids.is_empty() {
                         let uv_id = br.closed_uv_ids[ins.a as usize];
                         let shifted_dst = ins.dst.wrapping_add(br.reg_base);
@@ -3017,7 +3115,7 @@ impl<'a> LoopEmitter<'a> {
             };
             let inline_this_off = if !plan.inline_plan.is_empty() {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_INLINE_DEPTH * 16;
+                cursor = off + MAX_INLINE_DEPTH * 24;
                 off
             } else {
                 0
@@ -3063,6 +3161,8 @@ impl<'a> LoopEmitter<'a> {
                 ta_hoist_off: ta_hoist_off as i32,
                 cse_off: cse_off as i32,
                 inline_this_off: inline_this_off as i32,
+                split_recv_ptr_off: 0,
+                vmatch_off: 0,
                 regs_off: regs_off as i32,
                 frame_bytes: frame_bytes as i32,
                 max_direct_depth,
@@ -3076,6 +3176,9 @@ impl<'a> LoopEmitter<'a> {
                 pc_labels,
                 inline_stack: Vec::new(),
                 active_caller_cse_mask: 0,
+                active_split_recv: None,
+                split_arm_labels: None,
+                last_rax_vreg: None,
                 prop_arena_ptr: prop_arena.as_mut_ptr(),
                 prop_arena_idx: 0,
                 prop_arena_len: 64,

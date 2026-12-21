@@ -22706,7 +22706,7 @@ fn alloc_str_slice_from_sid_l1(
     if slen == input_len {
         return Value::from_str_id(input_sid);
     }
-    if slen <= 32 {
+    if slen <= crate::heap::STR_INTERN_MAX_LEN {
         let slice_bytes = &heap.str_ref(input_sid).as_bytes()[cs..ce];
         let (slot, tag) = fast_short_str_slot_tag(slice_bytes);
         if let Some(id) = lookup_str_l1_4way(
@@ -22734,6 +22734,22 @@ fn alloc_str_slice_from_sid(
     cs: usize,
     ce: usize,
 ) -> Value {
+    let slen = ce - cs;
+    if slen == 0 {
+        return Value::from_str_id(0);
+    }
+    if slen == 1 {
+        let b = unsafe { *vm.heap.str_ref(input_sid).as_bytes().get_unchecked(cs) };
+        if b < 128 {
+            return Value::from_str_id(vm.heap.ascii_char_sids[b as usize]);
+        }
+    }
+    if slen == input_len {
+        return Value::from_str_id(input_sid);
+    }
+    if slen > crate::heap::STR_INTERN_MAX_LEN {
+        return Value::from_str_id(vm.heap.alloc_str_slice_uninterned(input_sid, cs, ce));
+    }
     let vm_ptr = vm as *const Vm as usize;
     let strings_len = vm.heap.strings.len();
     REGEXP_VM_CACHE.with(|cell| {

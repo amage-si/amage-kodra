@@ -133,6 +133,11 @@ impl ApexEngine {
         self.loop_compiler.take_last_fast_entries()
     }
 
+    /// Take the optional `JitOsrFn` emitted alongside the most recent `compile_loop_chunk` call.
+    pub fn take_last_loop_compiled_osr(&mut self) -> Option<JitOsrFn> {
+        self.loop_compiler.take_last_compiled_osr()
+    }
+
     /// Take the `(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)` entry from the most recent
     /// `compile_loop_osr` call so `Vm` immediately promotes `jit_entries[chunk_idx]`.
     pub fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
@@ -594,6 +599,7 @@ pub struct ApexBackend {
     pub apex: Box<ApexEngine>,
     last_fn1: Option<JitFn1>,
     last_cmp2: Option<JitCmp2Fn>,
+    last_compiled_osr: Option<JitOsrFn>,
 }
 
 impl Default for ApexBackend {
@@ -609,6 +615,7 @@ impl ApexBackend {
             apex: Box::new(ApexEngine::new()),
             last_fn1: None,
             last_cmp2: None,
+            last_compiled_osr: None,
         }
     }
 }
@@ -628,6 +635,7 @@ impl JitBackend for ApexBackend {
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         self.last_fn1 = None;
         self.last_cmp2 = None;
+        self.last_compiled_osr = None;
         self.baseline.compile_chunk(vm, chunk_idx)
     }
 
@@ -636,6 +644,7 @@ impl JitBackend for ApexBackend {
     }
 
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.last_compiled_osr = None;
         let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
         if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
             // Single static scan & zero double-compilation: install the lightweight Apex
@@ -658,11 +667,16 @@ impl JitBackend for ApexBackend {
         let (f1, c2) = self.apex.take_last_loop_fast_entries();
         self.last_fn1 = f1;
         self.last_cmp2 = c2;
+        self.last_compiled_osr = self.apex.take_last_loop_compiled_osr();
         out
     }
 
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
         (self.last_fn1.take(), self.last_cmp2.take())
+    }
+
+    fn take_last_compiled_osr(&mut self) -> Option<JitOsrFn> {
+        self.last_compiled_osr.take()
     }
 
     fn compile_chunk_osr(&mut self, vm: &Vm, chunk_idx: usize, osr_pc: usize) -> Option<JitOsrFn> {

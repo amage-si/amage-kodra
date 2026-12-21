@@ -108,6 +108,12 @@ pub trait JitBackend {
         None
     }
 
+    /// Optional OSR entry emitted alongside the last `compile_chunk_opt`, enabling immediate
+    /// mid-loop OSR transfer from Tier-1 Baseline directly into newly promoted Tier-2 Opt.
+    fn take_last_compiled_osr(&mut self) -> Option<JitOsrFn> {
+        None
+    }
+
     /// Optional Tier-1 Baseline JIT compilation for synchronous `function*` generators.
     /// Returns `(func, num_regs)` on success.
     fn compile_chunk_generator(&mut self, _vm: &Vm, _chunk_idx: usize) -> Option<(GenJitFn, u16)> {
@@ -1872,8 +1878,10 @@ impl Vm {
     }
 
     pub fn set_jit_backend(&mut self, backend: Box<dyn JitBackend>) {
+        let apex_barriers = backend.fast_tier2_promotion();
         self.jit = Some(backend);
         self.chunk_jit_profile.fill(JIT_PROF_UNKNOWN);
+        self.heap.set_jit_write_barriers_active(apex_barriers);
     }
 
     fn lookup_global_ctor_proto(&self, ctor_name: &str) -> Option<u32> {
@@ -2688,6 +2696,7 @@ impl Vm {
         let t0 = Instant::now();
         let outcome = backend.compile_chunk_opt(self, chunk_idx);
         let (fast1, cmp2) = backend.take_last_fast_entries();
+        let opt_osr = backend.take_last_compiled_osr();
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
@@ -2724,6 +2733,11 @@ impl Vm {
                 }
                 if chunk_idx < self.jit_cmp2_entries.len() && cmp2.is_some() {
                     self.jit_cmp2_entries[chunk_idx] = cmp2;
+                }
+                if let Some(osr_fn) = opt_osr {
+                    if chunk_idx < self.jit_osr_entries.len() {
+                        self.jit_osr_entries[chunk_idx] = Some((0, osr_fn));
+                    }
                 }
                 Some(func)
             }
@@ -2852,6 +2866,11 @@ impl Vm {
         }
         self.str_atom_cache[sidx] = atom;
         Value::from_str_id(sid)
+    }
+
+    #[inline(always)]
+    pub fn active_frames(&self) -> &[CallFrame] {
+        &self.active_frames
     }
 
     #[inline(always)]
@@ -3059,10 +3078,10 @@ impl Vm {
         if self.heap.shapes.get(shape_id).may_have_own_accessor(atom) {
             return;
         }
-        if matches!(
-            atom,
-            atoms::LENGTH | atoms::NAME | atoms::SIZE | atoms::LAST_INDEX
-        ) {
+        if matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE) && obj_kind != ObjKind::Plain {
+            return;
+        }
+        if atom == atoms::LAST_INDEX {
             return;
         }
         let resolved = self.interner.resolve(atom);
@@ -18218,11 +18237,14 @@ pub mod jit_helpers {
                         | FLAG_HAS_OWN_META
                         | FLAG_IS_PROTO;
                     let t_idx = (o_shape.wrapping_mul(0x9E37_79B9) ^ sid) as usize & 1023;
+                    let trans_epoch = vm
+                        .proto_epoch
+                        .wrapping_add((vm.heap.total_gc_runs as u64).wrapping_shl(32));
                     if oid != vm.global_obj && (o_flags & TRANS_FORBIDDEN) == 0 {
                         let te = vm.set_elem_trans_cache[t_idx];
                         if te.0 == o_shape
                             && te.1 == sid
-                            && te.2 == vm.ic_valid_epoch
+                            && te.2 == trans_epoch
                             && vm.heap.objects[oid as usize].slot_len == te.4
                         {
                             vm.heap.objects[oid as usize].shape = te.3;
@@ -18311,10 +18333,15 @@ pub mod jit_helpers {
                                         let t_idx = (old_shape.wrapping_mul(0x9E37_79B9) ^ sid)
                                             as usize
                                             & 1023;
+                                        let trans_epoch = vm
+                                            .proto_epoch
+                                            .wrapping_add(
+                                                (vm.heap.total_gc_runs as u64).wrapping_shl(32),
+                                            );
                                         vm.set_elem_trans_cache[t_idx] = (
                                             old_shape,
                                             sid,
-                                            vm.ic_valid_epoch,
+                                            trans_epoch,
                                             hdr.shape,
                                             old_len as u16,
                                         );

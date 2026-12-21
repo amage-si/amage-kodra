@@ -23,7 +23,7 @@ use kodra_vm::heap::{
 };
 use kodra_vm::value::{TAG_INT, TAG_OBJ, TAG_PRIM};
 use kodra_vm::{
-    jit_helpers, JitFn, JitFn1, Value, Vm, INTERRUPT_TERMINATE_MASK, JIT_EXCEPTION_BITS,
+    JitFn, JitFn1, Value, Vm, INTERRUPT_TERMINATE_MASK, JIT_EXCEPTION_BITS,
 };
 
 // ============================================================================
@@ -40,8 +40,8 @@ const VM_PROTO_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
 const VM_JIT_CLOSURE_UV_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_closure_uv_ptr) as i32;
 const VM_UPVALUES_PTR_OFF: i32 = std::mem::offset_of!(Vm, upvalues_ptr) as i32;
 const VM_CLOSURE_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, closure_headers_ptr) as i32;
-const VM_JIT_FREE_BUF_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_free_buf_ptr) as i32;
-const VM_JIT_FREE_BUF_LEN_OFF: i32 = std::mem::offset_of!(Vm, jit_free_buf_len) as i32;
+const VM_NURSERY_CUR_OFF: i32 = std::mem::offset_of!(Vm, nursery_cur) as i32;
+const VM_NURSERY_END_OFF: i32 = std::mem::offset_of!(Vm, nursery_end) as i32;
 const VM_INTERRUPT_WORD_PTR_OFF: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
 const VM_GC_REQUESTED_OFF: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
 const VM_JIT_DEPTH_OFF: i32 = std::mem::offset_of!(Vm, jit_depth) as i32;
@@ -50,8 +50,6 @@ const VM_HAS_SPARSE_ARRAYS_OFF: i32 = std::mem::offset_of!(Vm, has_sparse_arrays
 const VM_DIRTY_CARDS_PTR_OFF: i32 = std::mem::offset_of!(Vm, dirty_cards_ptr) as i32;
 const VM_MAX_HEAP_BYTES_OFF: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, max_heap_bytes)) as i32;
-const VM_ALLOC_SINCE_GC_OFF: i32 =
-    (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, alloc_since_gc)) as i32;
 
 const TBL_LEN_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, len) as i32;
 const TBL_FALLBACK_JIT_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, fallback_jit) as i32;
@@ -1345,28 +1343,23 @@ impl<'a> TraceCompiler<'a> {
     fn emit_materialize_obj(&mut self, dst_id: IrId, shape_id: u32, slots: &[IrId]) {
         let n = slots.len();
         if n <= INLINE_SLOTS {
-            // ULTRA-FAST ZERO-FFI INLINE SLAB ALLOCATION PATH (<= 6 slots)!
+            // ULTRA-FAST ZERO-FFI 4-INSTRUCTION BUMP-POINTER NURSERY ALLOCATION (<= 6 slots)!
+            let retry_alloc = self.a.create_label();
             let refill_slab = self.a.create_label();
-            let have_free = self.a.create_label();
             let slow_mat = self.a.create_label();
             let done = self.a.create_label();
 
-            // Guard: max_heap_bytes == 0 (unrestricted fast slab) AND jit_free_buf_len > 0.
+            // Guard: max_heap_bytes == 0 (unrestricted fast nursery)
             self.a.cmp_m64_i(Reg::Rbx, VM_MAX_HEAP_BYTES_OFF, 0);
             self.a.jcc(Cc::Ne, slow_mat);
 
-            self.a.mov_rm32(Reg::Rcx, Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF);
-            self.a.test32_rr(Reg::Rcx, Reg::Rcx);
-            self.a.jcc(Cc::E, refill_slab);
-
-            self.a.bind_label(have_free);
             self.invalidate_rax();
-            self.a.sub32_ri(Reg::Rcx, 1);
-            self.a.mov_mr32(Reg::Rbx, VM_JIT_FREE_BUF_LEN_OFF, Reg::Rcx);
-            self.a
-                .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_FREE_BUF_PTR_OFF);
-            self.a.mov_rm32_sib(Reg::R8, Reg::Rdx, Reg::Rcx, 4, 0); // R8 = oid (zero-ext)
-            self.a.add_m64_i(Reg::Rbx, VM_ALLOC_SINCE_GC_OFF, 1);
+            self.a.bind_label(retry_alloc);
+            self.a.mov_rm32(Reg::R8, Reg::Rbx, VM_NURSERY_CUR_OFF);
+            self.a.cmp_rm32(Reg::R8, Reg::Rbx, VM_NURSERY_END_OFF);
+            self.a.jcc(Cc::Ae, refill_slab);
+            self.a.lea(Reg::Rdx, Reg::R8, 1);
+            self.a.mov_mr32(Reg::Rbx, VM_NURSERY_CUR_OFF, Reg::Rdx);
 
             // R9 = objects_ptr + oid * 64
             self.a.mov_rr(Reg::R9, Reg::R8);
@@ -1380,17 +1373,15 @@ impl<'a> TraceCompiler<'a> {
             // Header 8..16: extra = NO_EXTRA (-1), overflow = NO_OVERFLOW (-1)
             self.a.mov_mi64_sext(Reg::R9, 8, -1);
 
-            // Write inline slots 0..n (load_val ONLY writes RAX -> R8/R9 stay intact!).
-            for (i, &s) in slots.iter().enumerate() {
-                self.load_val(Reg::Rax, s);
-                self.a.mov_mr64(Reg::R9, (16 + i * 8) as i32, Reg::Rax);
-            }
-            if n < INLINE_SLOTS {
-                self.invalidate_rax();
-                self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                for i in n..INLINE_SLOTS {
+            // Write ONLY live inline slots 0..n (or slot 0 = UNDEFINED if n == 0; zero dead stores!)
+            if n > 0 {
+                for (i, &s) in slots.iter().enumerate() {
+                    self.load_val(Reg::Rax, s);
                     self.a.mov_mr64(Reg::R9, (16 + i * 8) as i32, Reg::Rax);
                 }
+            } else {
+                self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                self.a.mov_mr64(Reg::R9, 16, Reg::Rax);
             }
 
             // Box TAG_OBJ | oid into RAX.
@@ -1408,12 +1399,10 @@ impl<'a> TraceCompiler<'a> {
             self.a.bind_label(refill_slab);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             self.a
-                .call_abs(jit_helpers::jit_refill_obj_slab as *const () as usize);
+                .call_abs(Vm::refill_nursery_span as *const () as usize);
             self.reload_objects_ptr();
             self.a.test32_rr(Reg::Rax, Reg::Rax);
-            self.a.jcc(Cc::E, slow_mat);
-            self.a.mov32_rr(Reg::Rcx, Reg::Rax);
-            self.a.jmp(have_free);
+            self.a.jcc(Cc::Ne, retry_alloc);
 
             self.a.bind_label(slow_mat);
             self.invalidate_rax();
@@ -2078,7 +2067,7 @@ mod tests {
             compile_trace(&mut exec_mem, &vm, &tr3, &mut resolve_unused).expect("compile 3-slot");
         assert!(bytes3 > 0);
 
-        // Call 1: jit_free_buf starts empty -> cold refill -> populates 256 slab entries -> pops 1 (len=255).
+        // Call 1: nursery starts empty -> cold `refill_nursery_span` -> bumps `nursery_cur` by 1.
         let args3 = [Value::from_obj_id(src3_oid).bits()];
         let out3_bits = unsafe {
             fn3(
@@ -2099,13 +2088,10 @@ mod tests {
         for (i, &exp) in vals3.iter().enumerate() {
             assert_eq!(read_obj_slot(&vm, out3_oid, i), exp);
         }
-        for i in 3..INLINE_SLOTS {
-            assert_eq!(read_obj_slot(&vm, out3_oid, i), Value::UNDEFINED);
-        }
-        assert_eq!(vm.jit_free_buf_len, 255);
+        assert!(vm.nursery_cur < vm.nursery_end);
+        let cur_after_1 = vm.nursery_cur;
 
-        // Call 2: pure zero-FFI inline slab pop (jit_free_buf_len: 255 -> 254, alloc_since_gc +1).
-        let alloc_before = vm.heap.alloc_since_gc;
+        // Call 2: pure zero-FFI 4-instruction bump-pointer nursery allocation (`nursery_cur` +1).
         let out3b_bits = unsafe {
             fn3(
                 &mut vm as *mut Vm,
@@ -2117,15 +2103,15 @@ mod tests {
         };
         let out3b_oid = Value::from_bits(out3b_bits).as_obj_id().unwrap();
         assert_ne!(out3b_oid, out3_oid);
-        assert_eq!(vm.jit_free_buf_len, 254);
-        assert_eq!(vm.heap.alloc_since_gc, alloc_before + 1);
+        assert_eq!(out3b_oid, cur_after_1);
+        assert_eq!(vm.nursery_cur, cur_after_1 + 1);
         for (i, &exp) in vals3.iter().enumerate() {
             assert_eq!(read_obj_slot(&vm, out3b_oid, i), exp);
         }
 
-        // Sandbox max_heap_bytes != 0 forces slow_mat -> apex_materialize_obj (does NOT pop slab!).
+        // Sandbox max_heap_bytes != 0 forces slow_mat -> apex_materialize_obj (does NOT bump nursery!).
         vm.heap.max_heap_bytes = 64 * 1024 * 1024;
-        let slab_before = vm.jit_free_buf_len;
+        let nursery_before = vm.nursery_cur;
         let out3c_bits = unsafe {
             fn3(
                 &mut vm as *mut Vm,
@@ -2135,7 +2121,7 @@ mod tests {
                 1,
             )
         };
-        assert_eq!(vm.jit_free_buf_len, slab_before);
+        assert_eq!(vm.nursery_cur, nursery_before);
         let out3c_oid = Value::from_bits(out3c_bits).as_obj_id().unwrap();
         for (i, &exp) in vals3.iter().enumerate() {
             assert_eq!(read_obj_slot(&vm, out3c_oid, i), exp);

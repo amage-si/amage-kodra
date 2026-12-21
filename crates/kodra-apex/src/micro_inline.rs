@@ -144,9 +144,12 @@ pub struct InlineBranch {
     pub callee_regs: u16,
     pub uses_this: bool,
     /// Permanent heap `upvalues[uv_id]` indices for closed-upvalue ESM/closure callees
-    /// (empty when callee has zero upvalues). Wave 2 emits 2-instruction `GetUpvalue`/`SetUpvalue`
-    /// directly against `[vm.upvalues_ptr + uv_id * 16 + 8]`.
+    /// (empty when callee has zero upvalues or uses dynamic per-instance `uv_ptr`).
     pub closed_uv_ids: Vec<u32>,
+    /// When `true`, `emit_inlined_call` guards only `ClosureHeader.chunk_idx` (plus `uv_len`)
+    /// and reads `chdr.uv_ptr` dynamically at call time (supporting ALL factory closure instances
+    /// sharing `callee_chunk_idx` — e.g. `11_closures` & `L5_zod` — with 0 misses on instance #2+!).
+    pub dynamic_uv: bool,
     /// Depth-2 nested inlined call sites `(callee_pc, InlineSitePlan)` inside this branch.
     pub nested_inlines: Vec<(usize, InlineSitePlan)>,
 }
@@ -442,8 +445,8 @@ fn extract_inlineable_closure(
     Some((cidx, closed_uv_ids))
 }
 
-/// Resolve the live closure OID for `chunk_idx` (checking explicit override, active
-/// `vm.jit_closure_obj`, or a unique live `ObjKind::Closure` instance in `vm.heap.objects`).
+/// Resolve the live closure OID for `chunk_idx` in O(1) via explicit override, active
+/// `vm.jit_closure_obj`, or active call frames — NEVER scanning 100k+ heap objects!
 fn resolve_unique_live_closure_oid(
     vm: &Vm,
     chunk_idx: usize,
@@ -476,6 +479,27 @@ fn resolve_unique_live_closure_oid(
                 }
             }
         }
+    }
+    for frame in vm.active_frames().iter().rev() {
+        let oid = frame.closure_obj;
+        if oid != INVALID_OBJ {
+            if let Some(obj) = vm.heap.objects.get(oid as usize) {
+                if (obj.flags & FLAG_GC_FREE) == 0 && obj.kind == ObjKind::Closure {
+                    if vm
+                        .heap
+                        .closures
+                        .get(obj.extra as usize)
+                        .is_some_and(|cd| cd.chunk_idx as usize == chunk_idx)
+                    {
+                        return Some(oid);
+                    }
+                }
+            }
+        }
+    }
+    // Only scan heap objects on tiny heaps (offline unit tests before execution); never scan 100k+ objs!
+    if vm.heap.objects.len() > 2048 {
+        return None;
     }
     let mut found: Option<u32> = None;
     for (oid, obj) in vm.heap.objects.iter().enumerate() {
@@ -970,6 +994,24 @@ fn discover_call_candidates(
                                     );
                                 }
                             }
+                        } else if allow_closed_upvalues
+                            && vm.program.chunks[cidx].upvalues.len() <= MAX_INLINE_CLOSED_UPVALUES
+                        {
+                            // Multi-instance factory/callback closure (e.g. `11_closures` `makeTaxPipeline`,
+                            // `makeCounterAdder`, or Zod validator closures): inline via dynamic `chdr.uv_ptr`!
+                            push_candidate(
+                                &mut cands,
+                                CandidateBranch {
+                                    callee_chunk_idx: cidx,
+                                    recv_shape: None,
+                                    expected_callee_bits: Some(Value::UNDEFINED.bits()),
+                                    method_atom: None,
+                                    from_clean_proto: false,
+                                    closed_uv_ids: Vec::new(),
+                                    feedback_hits: e.hits,
+                                    mru_priority: 0,
+                                },
+                            );
                         }
                     }
                 }
@@ -1269,6 +1311,8 @@ fn plan_sites_recursive(
                 .map(|ns| (ns.call_pc, ns))
                 .collect();
 
+            let dynamic_uv = !callee_ch.upvalues.is_empty()
+                && !matches!(guard, InlineGuard::ReceiverShapeMethod { .. });
             branches.push(InlineBranch {
                 callee_chunk_idx: cand.callee_chunk_idx,
                 guard,
@@ -1278,6 +1322,7 @@ fn plan_sites_recursive(
                 callee_regs: callee_regs_usize as u16,
                 uses_this,
                 closed_uv_ids: cand.closed_uv_ids.clone(),
+                dynamic_uv,
                 nested_inlines,
             });
         }

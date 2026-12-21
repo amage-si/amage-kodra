@@ -417,7 +417,10 @@ impl<'a> LoopEmitter<'a> {
             self.a.jcc(Cc::Ne, slow);
 
             self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
-            self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+            self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+            self.a.shl_ri(Reg::R9, 32);
+            self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+            self.a.add_rr(Reg::R9, Reg::Rax);
             self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
             self.a.jcc(Cc::Ne, str_miss);
 

@@ -3431,7 +3431,10 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
     {
         let vm_ref = unsafe { &*vm };
         let cell = unsafe { &*cell_ptr };
-        if cell.valid_epoch == vm_ref.ic_valid_epoch && cell.entries[2].shape_id != u32::MAX {
+        let cur_ep = vm_ref
+            .proto_epoch
+            .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
+        if cell.valid_epoch == cur_ep && cell.entries[2].shape_id != u32::MAX {
             let res = jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
             let vm_mut = unsafe { &mut *vm };
             vm_mut.strings_ptr = vm_mut.heap.strings.as_ptr();
@@ -3492,6 +3495,9 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
         return res;
     }
     let cell = unsafe { &mut *cell_ptr };
+    let cur_ep = vm_ref
+        .proto_epoch
+        .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
     if hdr.shape == old_shape {
         if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
             let enc = if (slot as usize) < INLINE_SLOTS {
@@ -3499,7 +3505,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
             } else {
                 0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
             };
-            cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, old_shape);
+            cell.insert_mru(cur_ep, old_shape, sid, enc, old_shape);
         }
     } else {
         let old_sh = vm_ref.heap.shapes.get(old_shape);
@@ -3515,7 +3521,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
-                    cell.insert_mru(vm_ref.ic_valid_epoch, old_shape, sid, enc, hdr.shape);
+                    cell.insert_mru(cur_ep, old_shape, sid, enc, hdr.shape);
                 }
             }
         }
