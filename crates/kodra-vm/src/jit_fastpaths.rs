@@ -40,161 +40,209 @@ pub extern "C" fn jit_gc_safepoint_prepare(
 }
 
 // ============================================================================
-// Direct-Mapped L1 Index-Hint Bank for `Map` and `Set`
+// 2-Way Set-Associative L1 Index-Hint Cache for `Map` and `Set`
 // ============================================================================
 //
 // Soundness invariant (holds unconditionally across `set`, `delete`, `clear`,
-// non-JIT mutation, GC slot reuse, and multiple `Vm` instances on one thread):
+// non-JIT mutation, GC slot reuse, `RequestCheckpoint` restore, and multiple
+// `Vm` instances on one thread):
 //
-// Every hint hit returns a candidate `idx: usize` that is ALWAYS verified
-// directly against the live `MapData` / `SetData`:
+// Every hint hit returns a candidate `idx: usize` (encoded as `idx + 1` so `0`
+// means empty in `.tbss`) that is ALWAYS verified directly against the live
+// `MapData` / `SetData`:
 //   - Map: `idx < m.entries.len() && m.entries.get_unchecked(idx).0.bits() == key_bits`
 //   - Set: `idx < s.items.len() && s.items.get_unchecked(idx).bits() == val_bits`
 //
 // Because `Map.delete`/`Set.delete` overwrite removed slots with `Value::EMPTY`
 // (which never matches any valid JS `Value::bits()`), `clear()` empties the Vec,
-// and two values with identical `bits()` (for strings, ints, objects, symbols,
-// booleans, null, undefined, canonical NaN) are ALWAYS `SameValueZero`-equal,
-// a live match at `idx` is 100% mathematically exact!
+// `set()` updates `entries[idx].1` in-place, and two values with identical `bits()`
+// (strings, ints, objects, symbols, booleans, null, undefined, canonical NaN) are
+// ALWAYS `SameValueZero`-equal, a live match at `idx` is 100% mathematically exact!
+//
+// Architecture:
+// - Tier 1 (`len <= 1024`): fixed 1024-set × 2-way (2048 entries = 4 KiB `.tbss`)
+//   `UnsafeCell<[u32; 1024]>` per collection kind. Zero `RefCell`, zero `Drop`
+//   TLS guard, zero heap indirection, zero tag-clear thrashing, leaf-function hits!
+// - Tier 2 (`len > 1024`): lazy 4-slot bank of 8192-set × 2-way (16,384 entries =
+//   32 KiB L1d) tables for large joins (`12_map_set_index_join` 10k-key `Map`s).
 
+const L1_HINT_SETS: usize = 1024;
+const L1_HINT_MASK: usize = L1_HINT_SETS - 1;
+const L1_HINT_MAX_LEN: usize = 1024;
+
+const LARGE_HINT_SETS: usize = 8192;
+const LARGE_HINT_MASK: usize = LARGE_HINT_SETS - 1;
 const HINT_BANK_SLOTS: usize = 4;
-const HINT_EMPTY: u16 = u16::MAX;
+/// Maximum entry index storable as `(idx + 1) as u16` (`0` is reserved for empty).
 const HINT_MAX_IDX: usize = (u16::MAX as usize) - 1;
-const HINT_CAP_SMALL: usize = 64;
-const HINT_CAP_MED: usize = 2048;
-/// 16,384 × 2 bytes = 32 KiB: fits completely inside L1d cache on both AMD EPYC and Intel Core Ultra!
-const HINT_CAP_LARGE: usize = 16_384;
 
-struct MapHintSlot {
-    tag: usize,
-    last_key: u64,
-    last_idx: u32,
-    mask: usize,
-    table: Vec<u16>,
+thread_local! {
+    /// Zero-`Drop`, zero-`RefCell` 2-way set-associative 2048-entry (1024 sets × 2 ways) L1 hint
+    /// table for `Map`s (`len <= 1024`). Each `u32` packs `(way1_plus1 << 16) | way0_plus1`.
+    static MAP_L1_HINT: UnsafeCell<[u32; L1_HINT_SETS]> = const { UnsafeCell::new([0u32; L1_HINT_SETS]) };
+    /// Zero-`Drop`, zero-`RefCell` 2-way set-associative 2048-entry (1024 sets × 2 ways) L1 hint
+    /// table for `Set`s (`len <= 1024`). Each `u32` packs `(way1_plus1 << 16) | way0_plus1`.
+    static SET_L1_HINT: UnsafeCell<[u32; L1_HINT_SETS]> = const { UnsafeCell::new([0u32; L1_HINT_SETS]) };
+    static MAP_HINT_LARGE: UnsafeCell<LargeHintBank> = const { UnsafeCell::new(LargeHintBank::new()) };
+    static SET_HINT_LARGE: UnsafeCell<LargeHintBank> = const { UnsafeCell::new(LargeHintBank::new()) };
 }
 
-impl MapHintSlot {
-    const fn new() -> Self {
-        Self {
-            tag: 0,
-            last_key: 0,
-            last_idx: u32::MAX,
-            mask: 0,
-            table: Vec::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn init_for(&mut self, tag: usize, hint_len: usize) {
-        self.tag = tag;
-        self.last_key = 0;
-        self.last_idx = u32::MAX;
-        let want = target_hint_cap(hint_len);
-        self.table.clear();
-        self.table.resize(want, HINT_EMPTY);
-        self.mask = want - 1;
-    }
-
-    #[inline(always)]
-    fn maybe_grow_map(&mut self, entries: &[(Value, Value)]) {
-        let cur = self.table.len();
-        if cur < HINT_CAP_LARGE && entries.len() > (cur >> 1) {
-            self.grow_map_cold(entries);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow_map_cold(&mut self, entries: &[(Value, Value)]) {
-        let want = target_hint_cap(entries.len());
-        if want > self.table.len() {
-            self.table.clear();
-            self.table.resize(want, HINT_EMPTY);
-            self.mask = want - 1;
-            let cap = entries.len().min(HINT_MAX_IDX + 1);
-            for (idx, &(k, _)) in entries[..cap].iter().enumerate() {
-                if k != Value::EMPTY {
-                    let slot = hint_slot_idx(k.bits(), self.mask);
-                    unsafe { *self.table.get_unchecked_mut(slot) = idx as u16 };
-                }
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn maybe_grow_set(&mut self, items: &[Value]) {
-        let cur = self.table.len();
-        if cur < HINT_CAP_LARGE && items.len() > (cur >> 1) {
-            self.grow_set_cold(items);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow_set_cold(&mut self, items: &[Value]) {
-        let want = target_hint_cap(items.len());
-        if want > self.table.len() {
-            self.table.clear();
-            self.table.resize(want, HINT_EMPTY);
-            self.mask = want - 1;
-            let cap = items.len().min(HINT_MAX_IDX + 1);
-            for (idx, &v) in items[..cap].iter().enumerate() {
-                if v != Value::EMPTY {
-                    let slot = hint_slot_idx(v.bits(), self.mask);
-                    unsafe { *self.table.get_unchecked_mut(slot) = idx as u16 };
-                }
-            }
-        }
-    }
-}
-
+/// Bijection-friendly 2-way set index for Tier-1 (`1024` sets × `2` ways = `2048` entries):
+/// - Zero `imul` latency (pure shift + xor)!
+/// - Zero collisions for up to 2,048 consecutive interned string IDs, object IDs, or small ints!
+/// - `lo >> 10` folds stride-2 allocations cleanly across even/odd sets!
+/// - `id << 6` separates coexisting Maps/Sets by 64 sets without tag clearing!
 #[inline(always)]
-fn target_hint_cap(entries_len: usize) -> usize {
-    if entries_len <= (HINT_CAP_SMALL >> 1) {
-        HINT_CAP_SMALL
-    } else if entries_len <= (HINT_CAP_MED >> 1) {
-        HINT_CAP_MED
-    } else {
-        HINT_CAP_LARGE
-    }
+fn l1_hint_set(id: u32, key_bits: u64) -> usize {
+    let lo = key_bits as u32;
+    let hi = (key_bits >> 32) as u32;
+    ((lo ^ hi ^ (lo >> 10) ^ (id << 6)) as usize) & L1_HINT_MASK
+}
+
+/// Bijection-friendly 2-way set index for Tier-2 (`8192` sets × `2` ways = `16,384` entries).
+#[inline(always)]
+fn large_hint_set(key_bits: u64) -> usize {
+    let lo = key_bits as u32;
+    let hi = (key_bits >> 32) as u32;
+    ((lo ^ hi ^ (lo >> 10)) as usize) & LARGE_HINT_MASK
 }
 
 #[inline(always)]
 fn make_collection_tag(vm_addr: usize, id: u32) -> usize {
-    let t = vm_addr ^ ((id as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 1;
-    if t == 0 { 1 } else { t }
+    (vm_addr ^ ((id as usize).rotate_left(17))) | 1
 }
 
-/// Fast bijection-friendly slot hash for sequential interned string IDs (`TAG_STR | sid`),
-/// object IDs (`TAG_OBJ | oid`), and small ints (`TAG_INT | i32`) with zero multiply latency!
 #[inline(always)]
-fn hint_slot_idx(key_bits: u64, mask: usize) -> usize {
-    let lo = key_bits as u32;
-    let hi = (key_bits >> 32) as u32;
-    (lo ^ hi) as usize & mask
+fn pack_2way_update_map(packed: u32, idx: usize, entries: &[(Value, Value)]) -> u32 {
+    let new_slot = (idx + 1) as u32;
+    let old_w0 = packed & 0xFFFF;
+    if old_w0 == new_slot {
+        return packed;
+    }
+    let w0_idx = old_w0.wrapping_sub(1) as usize;
+    let w0_live = w0_idx < entries.len()
+        && unsafe { entries.get_unchecked(w0_idx).0 } != Value::EMPTY;
+    if w0_live {
+        (old_w0 << 16) | new_slot
+    } else {
+        (packed & 0xFFFF_0000) | new_slot
+    }
 }
 
-struct HintBank {
-    slots: [MapHintSlot; HINT_BANK_SLOTS],
+#[inline(always)]
+fn pack_2way_update_set(packed: u32, idx: usize, items: &[Value]) -> u32 {
+    let new_slot = (idx + 1) as u32;
+    let old_w0 = packed & 0xFFFF;
+    if old_w0 == new_slot {
+        return packed;
+    }
+    let w0_idx = old_w0.wrapping_sub(1) as usize;
+    let w0_live = w0_idx < items.len() && unsafe { *items.get_unchecked(w0_idx) } != Value::EMPTY;
+    if w0_live {
+        (old_w0 << 16) | new_slot
+    } else {
+        (packed & 0xFFFF_0000) | new_slot
+    }
+}
+
+#[inline(always)]
+fn l1_hint_insert_map(set: usize, packed: u32, idx: usize, entries: &[(Value, Value)]) {
+    if idx <= HINT_MAX_IDX {
+        let next = pack_2way_update_map(packed, idx, entries);
+        MAP_L1_HINT.with(|cell| unsafe {
+            *(*cell.get()).get_unchecked_mut(set) = next;
+        });
+    }
+}
+
+#[inline(always)]
+fn l1_hint_insert_set(set: usize, packed: u32, idx: usize, items: &[Value]) {
+    if idx <= HINT_MAX_IDX {
+        let next = pack_2way_update_set(packed, idx, items);
+        SET_L1_HINT.with(|cell| unsafe {
+            *(*cell.get()).get_unchecked_mut(set) = next;
+        });
+    }
+}
+
+struct LargeHintSlot {
+    tag: usize,
+    table: Vec<u32>,
+}
+
+impl LargeHintSlot {
+    const fn new() -> Self {
+        Self {
+            tag: 0,
+            table: Vec::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_map(&mut self, tag: usize, entries: &[(Value, Value)]) {
+        self.tag = tag;
+        self.table.clear();
+        self.table.resize(LARGE_HINT_SETS, 0);
+        let cap = entries.len().min(HINT_MAX_IDX + 1);
+        for (idx, &(k, _)) in entries[..cap].iter().enumerate() {
+            if k != Value::EMPTY {
+                let set = large_hint_set(k.bits());
+                let slot_ref = unsafe { self.table.get_unchecked_mut(set) };
+                let old_w0 = *slot_ref & 0xFFFF;
+                let new_s = (idx + 1) as u32;
+                *slot_ref = if old_w0 == 0 {
+                    new_s
+                } else {
+                    (old_w0 << 16) | new_s
+                };
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_set(&mut self, tag: usize, items: &[Value]) {
+        self.tag = tag;
+        self.table.clear();
+        self.table.resize(LARGE_HINT_SETS, 0);
+        let cap = items.len().min(HINT_MAX_IDX + 1);
+        for (idx, &v) in items[..cap].iter().enumerate() {
+            if v != Value::EMPTY {
+                let set = large_hint_set(v.bits());
+                let slot_ref = unsafe { self.table.get_unchecked_mut(set) };
+                let old_w0 = *slot_ref & 0xFFFF;
+                let new_s = (idx + 1) as u32;
+                *slot_ref = if old_w0 == 0 {
+                    new_s
+                } else {
+                    (old_w0 << 16) | new_s
+                };
+            }
+        }
+    }
+}
+
+struct LargeHintBank {
+    slots: [LargeHintSlot; HINT_BANK_SLOTS],
     rr: usize,
 }
 
-impl HintBank {
+impl LargeHintBank {
     const fn new() -> Self {
         Self {
             slots: [
-                MapHintSlot::new(),
-                MapHintSlot::new(),
-                MapHintSlot::new(),
-                MapHintSlot::new(),
+                LargeHintSlot::new(),
+                LargeHintSlot::new(),
+                LargeHintSlot::new(),
+                LargeHintSlot::new(),
             ],
             rr: 0,
         }
     }
 
     #[inline(always)]
-    fn get_or_alloc(&mut self, tag: usize, entries_len: usize) -> &mut MapHintSlot {
-        // Fast scan of 4 slots (fully unrolled by LLVM into 4 compares!)
+    fn get_or_alloc_map(&mut self, tag: usize, entries: &[(Value, Value)]) -> &mut LargeHintSlot {
         if self.slots[0].tag == tag {
             return &mut self.slots[0];
         }
@@ -210,14 +258,30 @@ impl HintBank {
         let idx = self.rr & (HINT_BANK_SLOTS - 1);
         self.rr = self.rr.wrapping_add(1);
         let slot = &mut self.slots[idx];
-        slot.init_for(tag, entries_len);
+        slot.init_map(tag, entries);
         slot
     }
-}
 
-thread_local! {
-    static MAP_HINT_BANK: UnsafeCell<HintBank> = const { UnsafeCell::new(HintBank::new()) };
-    static SET_HINT_BANK: UnsafeCell<HintBank> = const { UnsafeCell::new(HintBank::new()) };
+    #[inline(always)]
+    fn get_or_alloc_set(&mut self, tag: usize, items: &[Value]) -> &mut LargeHintSlot {
+        if self.slots[0].tag == tag {
+            return &mut self.slots[0];
+        }
+        if self.slots[1].tag == tag {
+            return &mut self.slots[1];
+        }
+        if self.slots[2].tag == tag {
+            return &mut self.slots[2];
+        }
+        if self.slots[3].tag == tag {
+            return &mut self.slots[3];
+        }
+        let idx = self.rr & (HINT_BANK_SLOTS - 1);
+        self.rr = self.rr.wrapping_add(1);
+        let slot = &mut self.slots[idx];
+        slot.init_set(tag, items);
+        slot
+    }
 }
 
 #[inline(always)]
@@ -230,9 +294,9 @@ fn canonicalize_zero_key(v: Value) -> Value {
 }
 
 /// Returns `true` iff `key_bits` is guaranteed to use `key_bits` itself as its `map_key_hash`
-/// key on hits (all non-zero `TAG_INT`, `TAG_PRIM`, `TAG_STR <= 32B`, `TAG_OBJ`, `TAG_SYM`).
+/// key on hits (all non-zero `TAG_INT`, `TAG_PRIM`, `TAG_STR <= 24B`, `TAG_OBJ`, `TAG_SYM`).
 ///
-/// Note: strings `> 32B` hash into `0xFFF8_...` (disjoint from `TAG_STR = 0xFFFB_...`), so
+/// Note: strings `> 24B` hash into `0xFFF8_...` (disjoint from `TAG_STR = 0xFFFB_...`), so
 /// probing `m.index.get(&key_bits)` directly for `TAG_STR` NEVER false-positives and NEVER
 /// touches `vm.heap.strings[sid]` on a hit!
 #[inline(always)]
@@ -262,93 +326,302 @@ fn fast_map_key_hash_insert(vm: &Vm, key_bits: u64) -> u64 {
     map_key_hash(&vm.heap, Value::from_bits(key_bits))
 }
 
-/// Fast zero-TLS `Map.prototype.get(key)` with direct probe + zero `strings[sid]` touch on hits.
-/// Returns `Value::EMPTY.bits()` iff `map_bits` is not an `ObjKind::Map` (caller falls back to slow path).
-pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
-    let vm_ref = unsafe { &*vm };
-    let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
-        return Value::EMPTY.bits();
-    };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
-    if obj.kind != ObjKind::Map {
-        return Value::EMPTY.bits();
-    }
-    let m = unsafe { vm_ref.heap.maps.get_unchecked(obj.extra as usize) };
-    let elen = m.entries.len();
-    if elen == 0 {
-        return Value::UNDEFINED.bits();
-    }
+#[inline(always)]
+fn probe_map_index(vm_ref: &Vm, m: &crate::heap::MapData, key_bits: u64) -> Option<usize> {
     if can_probe_raw_bits(key_bits) {
-        if elen <= 4 {
-            for i in 0..elen {
-                let (k, v) = unsafe { *m.entries.get_unchecked(i) };
-                if k.bits() == key_bits {
-                    return v.bits();
-                }
-            }
-        } else if let Some(&idx) = m.index.get(&key_bits) {
-            return unsafe { m.entries.get_unchecked(idx).1.bits() };
+        if let Some(&idx) = m.index.get(&key_bits) {
+            return Some(idx);
         }
-        // If `key` is a string > 32B, retry with content hash; otherwise definite miss!
         if (key_bits >> 48) != (TAG_STR >> 48) {
-            return Value::UNDEFINED.bits();
+            return None;
         }
         let sid = key_bits as u32;
         let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
         if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
-            return Value::UNDEFINED.bits();
+            return None;
         }
     }
     let kh = map_key_hash(&vm_ref.heap, Value::from_bits(key_bits));
-    if let Some(&idx) = m.index.get(&kh) {
-        unsafe { m.entries.get_unchecked(idx).1.bits() }
+    m.index.get(&kh).copied()
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn jit_map_get_l1_miss(
+    vm_ref: &Vm,
+    m: &crate::heap::MapData,
+    key_bits: u64,
+    set: usize,
+    packed: u32,
+) -> u64 {
+    if let Some(idx) = probe_map_index(vm_ref, m, key_bits) {
+        let (k, v) = unsafe { *m.entries.get_unchecked(idx) };
+        if k.bits() == key_bits {
+            l1_hint_insert_map(set, packed, idx, &m.entries);
+        }
+        v.bits()
     } else {
         Value::UNDEFINED.bits()
     }
 }
 
-/// Fast zero-TLS `Map.prototype.has(key)` with direct probe + zero `strings[sid]` touch on hits.
+#[inline(never)]
+extern "C" fn jit_map_get_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
+    let elen = m.entries.len();
+    let tag = make_collection_tag(vm_ref as *const Vm as usize, mid);
+    MAP_HINT_LARGE.with(|cell| {
+        let bank = unsafe { &mut *cell.get() };
+        let hint = bank.get_or_alloc_map(tag, &m.entries);
+        let set = large_hint_set(key_bits);
+        let packed = unsafe { *hint.table.get_unchecked(set) };
+        let entries_ptr = m.entries.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < elen {
+            let (k, v) = unsafe { *entries_ptr.add(idx0) };
+            if k.bits() == key_bits {
+                return v.bits();
+            }
+        }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < elen {
+            let (k, v) = unsafe { *entries_ptr.add(idx1) };
+            if k.bits() == key_bits {
+                return v.bits();
+            }
+        }
+        if let Some(idx) = probe_map_index(vm_ref, m, key_bits) {
+            let (k, v) = unsafe { *entries_ptr.add(idx) };
+            if idx <= HINT_MAX_IDX && k.bits() == key_bits {
+                unsafe {
+                    *hint.table.get_unchecked_mut(set) =
+                        pack_2way_update_map(packed, idx, &m.entries);
+                }
+            }
+            v.bits()
+        } else {
+            Value::UNDEFINED.bits()
+        }
+    })
+}
+
+/// Fast `Map.prototype.get(key)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
+/// (`len <= 1024`) and 2-way 16,384-entry Tier-2 hint cache (`len > 1024`), zero `RefCell` &
+/// zero `strings[sid]` touch on hits. Returns `Value::EMPTY.bits()` iff `map_bits` is not `Map`.
+pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
+    let vm_ref = unsafe { &*vm };
+    let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
+        return Value::EMPTY.bits();
+    };
+    let obj = unsafe { *vm_ref.objects_ptr.add(oid as usize) };
+    if obj.kind != ObjKind::Map {
+        return Value::EMPTY.bits();
+    }
+    let mid = obj.extra;
+    let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
+    let elen = m.entries.len();
+    if elen == 0 {
+        return Value::UNDEFINED.bits();
+    }
+    if elen <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(mid, key_bits);
+        let packed = MAP_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        let entries_ptr = m.entries.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < elen {
+            let (k, v) = unsafe { *entries_ptr.add(idx0) };
+            if k.bits() == key_bits {
+                return v.bits();
+            }
+        }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < elen {
+            let (k, v) = unsafe { *entries_ptr.add(idx1) };
+            if k.bits() == key_bits {
+                return v.bits();
+            }
+        }
+        return jit_map_get_l1_miss(vm_ref, m, key_bits, set, packed);
+    }
+    jit_map_get_large(vm_ref, mid, m, key_bits)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn jit_map_has_l1_miss(
+    vm_ref: &Vm,
+    m: &crate::heap::MapData,
+    key_bits: u64,
+    set: usize,
+    packed: u32,
+) -> u64 {
+    if let Some(idx) = probe_map_index(vm_ref, m, key_bits) {
+        if unsafe { m.entries.get_unchecked(idx).0.bits() } == key_bits {
+            l1_hint_insert_map(set, packed, idx, &m.entries);
+        }
+        Value::TRUE.bits()
+    } else {
+        Value::FALSE.bits()
+    }
+}
+
+#[inline(never)]
+extern "C" fn jit_map_has_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
+    let elen = m.entries.len();
+    let tag = make_collection_tag(vm_ref as *const Vm as usize, mid);
+    MAP_HINT_LARGE.with(|cell| {
+        let bank = unsafe { &mut *cell.get() };
+        let hint = bank.get_or_alloc_map(tag, &m.entries);
+        let set = large_hint_set(key_bits);
+        let packed = unsafe { *hint.table.get_unchecked(set) };
+        let entries_ptr = m.entries.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < elen && unsafe { (*entries_ptr.add(idx0)).0.bits() } == key_bits {
+            return Value::TRUE.bits();
+        }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < elen && unsafe { (*entries_ptr.add(idx1)).0.bits() } == key_bits {
+            return Value::TRUE.bits();
+        }
+        if let Some(idx) = probe_map_index(vm_ref, m, key_bits) {
+            if idx <= HINT_MAX_IDX && unsafe { (*entries_ptr.add(idx)).0.bits() } == key_bits {
+                unsafe {
+                    *hint.table.get_unchecked_mut(set) =
+                        pack_2way_update_map(packed, idx, &m.entries);
+                }
+            }
+            Value::TRUE.bits()
+        } else {
+            Value::FALSE.bits()
+        }
+    })
+}
+
+/// Fast `Map.prototype.has(key)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
+/// (`len <= 1024`) and 2-way 16,384-entry Tier-2 hint cache (`len > 1024`).
 pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
     let vm_ref = unsafe { &*vm };
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    let obj = unsafe { *vm_ref.objects_ptr.add(oid as usize) };
     if obj.kind != ObjKind::Map {
         return Value::EMPTY.bits();
     }
-    let m = unsafe { vm_ref.heap.maps.get_unchecked(obj.extra as usize) };
+    let mid = obj.extra;
+    let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
     let elen = m.entries.len();
     if elen == 0 {
         return Value::FALSE.bits();
     }
-    if can_probe_raw_bits(key_bits) {
-        if elen <= 4 {
-            for i in 0..elen {
-                let (k, _) = unsafe { *m.entries.get_unchecked(i) };
-                if k.bits() == key_bits {
-                    return Value::TRUE.bits();
-                }
-            }
-        } else if m.index.contains_key(&key_bits) {
+    if elen <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(mid, key_bits);
+        let packed = MAP_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        let entries_ptr = m.entries.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < elen && unsafe { (*entries_ptr.add(idx0)).0.bits() } == key_bits {
             return Value::TRUE.bits();
         }
-        if (key_bits >> 48) != (TAG_STR >> 48) {
-            return Value::FALSE.bits();
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < elen && unsafe { (*entries_ptr.add(idx1)).0.bits() } == key_bits {
+            return Value::TRUE.bits();
         }
-        let sid = key_bits as u32;
-        let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-        if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
-            return Value::FALSE.bits();
-        }
+        return jit_map_has_l1_miss(vm_ref, m, key_bits, set, packed);
     }
-    let kh = map_key_hash(&vm_ref.heap, Value::from_bits(key_bits));
-    Value::from_bool(m.index.contains_key(&kh)).bits()
+    jit_map_has_large(vm_ref, mid, m, key_bits)
 }
 
-/// Fast `Map.prototype.set(key, val)` — MRU + L1 hint in-place overwrite with zero `hashbrown` probe
-/// on updates (e.g. `regionTotals.get(k)` followed by `regionTotals.set(k, v)`), and populates
-/// the L1 hint on inserts so subsequent `get`s hit 100%!
+#[inline(never)]
+extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, val_bits: u64) -> u64 {
+    let oid = Value::from_bits(map_bits).as_obj_id().unwrap();
+    let mid = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra;
+    let key = canonicalize_zero_key(Value::from_bits(key_bits));
+    let kbits = key.bits();
+    let val = Value::from_bits(val_bits);
+    let vm_addr = vm_ref as *const Vm as usize;
+    let elen = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }.entries.len();
+    if elen > L1_HINT_MAX_LEN {
+        let tag = make_collection_tag(vm_addr, mid);
+        return MAP_HINT_LARGE.with(|cell| {
+            let bank = unsafe { &mut *cell.get() };
+            let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+            let hint = bank.get_or_alloc_map(tag, &m.entries);
+            let set = large_hint_set(kbits);
+            let packed = unsafe { *hint.table.get_unchecked(set) };
+            let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+            if idx0 < m.entries.len() {
+                let entry = unsafe { m.entries.get_unchecked_mut(idx0) };
+                if entry.0.bits() == kbits {
+                    entry.1 = val;
+                    return map_bits;
+                }
+            }
+            let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+            if idx1 < m.entries.len() {
+                let entry = unsafe { m.entries.get_unchecked_mut(idx1) };
+                if entry.0.bits() == kbits {
+                    entry.1 = val;
+                    return map_bits;
+                }
+            }
+            let kh = fast_map_key_hash_insert(vm_ref, kbits);
+            let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+            let idx = match m.index.entry(kh) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let idx = *e.get();
+                    unsafe { m.entries.get_unchecked_mut(idx).1 = val };
+                    idx
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let idx = m.entries.len();
+                    m.entries.push((key, val));
+                    e.insert(idx);
+                    m.live_count += 1;
+                    idx
+                }
+            };
+            if idx <= HINT_MAX_IDX {
+                unsafe {
+                    *hint.table.get_unchecked_mut(set) =
+                        pack_2way_update_map(packed, idx, &m.entries);
+                }
+            }
+            map_bits
+        });
+    }
+
+    let kh = fast_map_key_hash_insert(vm_ref, kbits);
+    let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+    let idx = match m.index.entry(kh) {
+        std::collections::hash_map::Entry::Occupied(e) => {
+            let idx = *e.get();
+            unsafe { m.entries.get_unchecked_mut(idx).1 = val };
+            idx
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let idx = m.entries.len();
+            m.entries.push((key, val));
+            e.insert(idx);
+            m.live_count += 1;
+            idx
+        }
+    };
+    if m.entries.len() <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(mid, kbits);
+        let packed = MAP_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        l1_hint_insert_map(set, packed, idx, &m.entries);
+    } else if idx <= HINT_MAX_IDX {
+        // Crossed 1024 -> 1025: seed Tier-2 large bank with all live entries!
+        let tag = make_collection_tag(vm_addr, mid);
+        MAP_HINT_LARGE.with(|cell| {
+            let bank = unsafe { &mut *cell.get() };
+            let _ = bank.get_or_alloc_map(tag, &m.entries);
+        });
+    }
+    map_bits
+}
+
+/// Fast `Map.prototype.set(key, val)` — zero-spill leaf 2-way L1 hint in-place overwrite with
+/// zero `hashbrown` probe on updates, and populates the 2-way L1/L2 hint on inserts!
 /// Mutates ONLY `vm.heap.maps[mid]` (zero JIT cache invalidation needed).
 pub extern "C" fn jit_map_set_fast(
     vm: *mut Vm,
@@ -360,84 +633,116 @@ pub extern "C" fn jit_map_set_fast(
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    let obj = unsafe { *vm_ref.objects_ptr.add(oid as usize) };
     if obj.kind != ObjKind::Map {
         return Value::EMPTY.bits();
     }
     let mid = obj.extra;
-    let key = canonicalize_zero_key(Value::from_bits(key_bits));
-    let kbits = key.bits();
-    let val = Value::from_bits(val_bits);
-    let tag = make_collection_tag(vm as usize, mid);
+    let kbits = canonicalize_zero_key(Value::from_bits(key_bits)).bits();
+    let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+    let elen = m.entries.len();
+    if elen > 0 && elen <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(mid, kbits);
+        let packed = MAP_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        let entries_ptr = m.entries.as_mut_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < elen {
+            let entry = unsafe { &mut *entries_ptr.add(idx0) };
+            if entry.0.bits() == kbits {
+                entry.1 = Value::from_bits(val_bits);
+                return map_bits;
+            }
+        }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < elen {
+            let entry = unsafe { &mut *entries_ptr.add(idx1) };
+            if entry.0.bits() == kbits {
+                entry.1 = Value::from_bits(val_bits);
+                return map_bits;
+            }
+        }
+    }
+    jit_map_set_slow(vm_ref, map_bits, key_bits, val_bits)
+}
 
-    MAP_HINT_BANK.with(|cell| {
+#[inline(always)]
+fn probe_set_index(vm_ref: &Vm, s: &crate::heap::SetData, val_bits: u64) -> Option<usize> {
+    if can_probe_raw_bits(val_bits) {
+        if let Some(&idx) = s.index.get(&val_bits) {
+            return Some(idx);
+        }
+        if (val_bits >> 48) != (TAG_STR >> 48) {
+            return None;
+        }
+        let str_id = val_bits as u32;
+        let js = unsafe { vm_ref.heap.strings.get_unchecked(str_id as usize) };
+        if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
+            return None;
+        }
+    }
+    let kh = map_key_hash(&vm_ref.heap, Value::from_bits(val_bits));
+    s.index.get(&kh).copied()
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn jit_set_has_l1_miss(
+    vm_ref: &Vm,
+    s: &crate::heap::SetData,
+    val_bits: u64,
+    set: usize,
+    packed: u32,
+) -> u64 {
+    if let Some(idx) = probe_set_index(vm_ref, s, val_bits) {
+        if unsafe { s.items.get_unchecked(idx).bits() } == val_bits {
+            l1_hint_insert_set(set, packed, idx, &s.items);
+        }
+        Value::TRUE.bits()
+    } else {
+        Value::FALSE.bits()
+    }
+}
+
+#[inline(never)]
+extern "C" fn jit_set_has_large(vm_ref: &Vm, sid_set: u32, s: &crate::heap::SetData, val_bits: u64) -> u64 {
+    let ilen = s.items.len();
+    let tag = make_collection_tag(vm_ref as *const Vm as usize, sid_set);
+    SET_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
-        let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
-        let elen = m.entries.len();
-        let hint = bank.get_or_alloc(tag, elen);
-
-        // 1. Instant 1-entry MRU check (hits 99.99% of `get(k)` -> `set(k, v)` update pairs!)
-        if hint.last_key == kbits {
-            let lidx = hint.last_idx as usize;
-            if lidx < elen {
-                let entry = unsafe { m.entries.get_unchecked_mut(lidx) };
-                if entry.0.bits() == kbits {
-                    entry.1 = val;
-                    return map_bits;
+        let hint = bank.get_or_alloc_set(tag, &s.items);
+        let set = large_hint_set(val_bits);
+        let packed = unsafe { *hint.table.get_unchecked(set) };
+        let items_ptr = s.items.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < ilen && unsafe { (*items_ptr.add(idx0)).bits() } == val_bits {
+            return Value::TRUE.bits();
+        }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < ilen && unsafe { (*items_ptr.add(idx1)).bits() } == val_bits {
+            return Value::TRUE.bits();
+        }
+        if let Some(idx) = probe_set_index(vm_ref, s, val_bits) {
+            if idx <= HINT_MAX_IDX && unsafe { (*items_ptr.add(idx)).bits() } == val_bits {
+                unsafe {
+                    *hint.table.get_unchecked_mut(set) =
+                        pack_2way_update_set(packed, idx, &s.items);
                 }
             }
+            Value::TRUE.bits()
+        } else {
+            Value::FALSE.bits()
         }
-
-        // 2. Direct-mapped L1 hint table check (in-place update with ZERO hashbrown probe!)
-        if elen > 0 {
-            let slot = hint_slot_idx(kbits, hint.mask);
-            let hidx = unsafe { *hint.table.get_unchecked(slot) } as usize;
-            if hidx < elen {
-                let entry = unsafe { m.entries.get_unchecked_mut(hidx) };
-                if entry.0.bits() == kbits {
-                    entry.1 = val;
-                    hint.last_key = kbits;
-                    hint.last_idx = hidx as u32;
-                    return map_bits;
-                }
-            }
-        }
-
-        // 3. Slow path: probe/insert into `m.index` and populate L1 hint for future `get`/`set`!
-        let kh = fast_map_key_hash_insert(vm_ref, kbits);
-        let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
-        let idx = match m.index.entry(kh) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let idx = *e.get();
-                unsafe { m.entries.get_unchecked_mut(idx).1 = val };
-                idx
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let idx = m.entries.len();
-                m.entries.push((key, val));
-                e.insert(idx);
-                m.live_count += 1;
-                idx
-            }
-        };
-        if idx <= HINT_MAX_IDX {
-            hint.maybe_grow_map(&m.entries);
-            let slot = hint_slot_idx(kbits, hint.mask);
-            unsafe { *hint.table.get_unchecked_mut(slot) = idx as u16 };
-            hint.last_key = kbits;
-            hint.last_idx = idx as u32;
-        }
-        map_bits
     })
 }
 
-/// Fast `Set.prototype.has(val)` with L1 direct-mapped index hint + zero `strings[sid]` touch on hits.
+/// Fast `Set.prototype.has(val)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
+/// (`len <= 1024`, accelerating Zod `$ZodEnum` `Set.has`!) and 2-way 16,384-entry Tier-2 cache.
 pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) -> u64 {
     let vm_ref = unsafe { &*vm };
     let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    let obj = unsafe { *vm_ref.objects_ptr.add(oid as usize) };
     if obj.kind != ObjKind::Set {
         return Value::EMPTY.bits();
     }
@@ -447,88 +752,124 @@ pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) 
     if ilen == 0 {
         return Value::FALSE.bits();
     }
-
-    let tag = make_collection_tag(vm as usize, sid_set);
-    SET_HINT_BANK.with(|cell| {
-        let bank = unsafe { &mut *cell.get() };
-        let hint = bank.get_or_alloc(tag, ilen);
-        let slot = hint_slot_idx(val_bits, hint.mask);
-        let hidx = unsafe { *hint.table.get_unchecked(slot) } as usize;
-        if hidx < ilen && unsafe { s.items.get_unchecked(hidx).bits() } == val_bits {
+    if ilen <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(sid_set, val_bits);
+        let packed = SET_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        let items_ptr = s.items.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < ilen && unsafe { (*items_ptr.add(idx0)).bits() } == val_bits {
             return Value::TRUE.bits();
         }
-        if can_probe_raw_bits(val_bits) {
-            if let Some(&idx) = s.index.get(&val_bits) {
-                if idx <= HINT_MAX_IDX {
-                    hint.maybe_grow_set(&s.items);
-                    let nslot = hint_slot_idx(val_bits, hint.mask);
-                    unsafe { *hint.table.get_unchecked_mut(nslot) = idx as u16 };
-                }
-                return Value::TRUE.bits();
-            }
-            if (val_bits >> 48) != (TAG_STR >> 48) {
-                return Value::FALSE.bits();
-            }
-            let str_id = val_bits as u32;
-            let js = unsafe { vm_ref.heap.strings.get_unchecked(str_id as usize) };
-            if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
-                return Value::FALSE.bits();
-            }
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < ilen && unsafe { (*items_ptr.add(idx1)).bits() } == val_bits {
+            return Value::TRUE.bits();
         }
-        let kh = map_key_hash(&vm_ref.heap, Value::from_bits(val_bits));
-        Value::from_bool(s.index.contains_key(&kh)).bits()
-    })
+        return jit_set_has_l1_miss(vm_ref, s, val_bits, set, packed);
+    }
+    jit_set_has_large(vm_ref, sid_set, s, val_bits)
 }
 
-/// Fast `Set.prototype.add(val)` — instant L1 hint hit skips `hashbrown` & `strings[sid]` on duplicates!
-/// Mutates ONLY `vm.heap.sets[sid]`.
+#[inline(never)]
+extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) -> u64 {
+    let oid = Value::from_bits(set_bits).as_obj_id().unwrap();
+    let sid_set = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra;
+    let val = canonicalize_zero_key(Value::from_bits(val_bits));
+    let vbits = val.bits();
+    let vm_addr = vm_ref as *const Vm as usize;
+    let ilen = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }.items.len();
+    if ilen > L1_HINT_MAX_LEN {
+        let tag = make_collection_tag(vm_addr, sid_set);
+        return SET_HINT_LARGE.with(|cell| {
+            let bank = unsafe { &mut *cell.get() };
+            let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
+            let hint = bank.get_or_alloc_set(tag, &s.items);
+            let set = large_hint_set(vbits);
+            let packed = unsafe { *hint.table.get_unchecked(set) };
+            let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+            if idx0 < s.items.len() && unsafe { s.items.get_unchecked(idx0).bits() } == vbits {
+                return set_bits;
+            }
+            let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+            if idx1 < s.items.len() && unsafe { s.items.get_unchecked(idx1).bits() } == vbits {
+                return set_bits;
+            }
+            let kh = fast_map_key_hash_insert(vm_ref, vbits);
+            let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
+            let idx = match s.index.entry(kh) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let idx = s.items.len();
+                    s.items.push(val);
+                    e.insert(idx);
+                    s.live_count += 1;
+                    idx
+                }
+            };
+            if idx <= HINT_MAX_IDX {
+                unsafe {
+                    *hint.table.get_unchecked_mut(set) =
+                        pack_2way_update_set(packed, idx, &s.items);
+                }
+            }
+            set_bits
+        });
+    }
+
+    let kh = fast_map_key_hash_insert(vm_ref, vbits);
+    let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
+    let idx = match s.index.entry(kh) {
+        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let idx = s.items.len();
+            s.items.push(val);
+            e.insert(idx);
+            s.live_count += 1;
+            idx
+        }
+    };
+    if s.items.len() <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(sid_set, vbits);
+        let packed = SET_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        l1_hint_insert_set(set, packed, idx, &s.items);
+    } else if idx <= HINT_MAX_IDX {
+        let tag = make_collection_tag(vm_addr, sid_set);
+        SET_HINT_LARGE.with(|cell| {
+            let bank = unsafe { &mut *cell.get() };
+            let _ = bank.get_or_alloc_set(tag, &s.items);
+        });
+    }
+    set_bits
+}
+
+/// Fast `Set.prototype.add(val)` — zero-spill leaf 2-way L1 hint hit skips `hashbrown` &
+/// `strings[sid]` on duplicates! Mutates ONLY `vm.heap.sets[sid]`.
 pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) -> u64 {
     let vm_ref = unsafe { &mut *vm };
     let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
         return Value::EMPTY.bits();
     };
-    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+    let obj = unsafe { *vm_ref.objects_ptr.add(oid as usize) };
     if obj.kind != ObjKind::Set {
         return Value::EMPTY.bits();
     }
     let sid_set = obj.extra;
-    let val = canonicalize_zero_key(Value::from_bits(val_bits));
-    let vbits = val.bits();
-    let tag = make_collection_tag(vm as usize, sid_set);
-
-    SET_HINT_BANK.with(|cell| {
-        let bank = unsafe { &mut *cell.get() };
-        let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
-        let ilen = s.items.len();
-        let hint = bank.get_or_alloc(tag, ilen);
-
-        if ilen > 0 {
-            let slot = hint_slot_idx(vbits, hint.mask);
-            let hidx = unsafe { *hint.table.get_unchecked(slot) } as usize;
-            if hidx < ilen && unsafe { s.items.get_unchecked(hidx).bits() } == vbits {
-                return set_bits;
-            }
+    let vbits = canonicalize_zero_key(Value::from_bits(val_bits)).bits();
+    let s = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) };
+    let ilen = s.items.len();
+    if ilen > 0 && ilen <= L1_HINT_MAX_LEN {
+        let set = l1_hint_set(sid_set, vbits);
+        let packed = SET_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
+        let items_ptr = s.items.as_ptr();
+        let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
+        if idx0 < ilen && unsafe { (*items_ptr.add(idx0)).bits() } == vbits {
+            return set_bits;
         }
-
-        let kh = fast_map_key_hash_insert(vm_ref, vbits);
-        let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
-        let idx = match s.index.entry(kh) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let idx = s.items.len();
-                s.items.push(val);
-                e.insert(idx);
-                s.live_count += 1;
-                idx
-            }
-        };
-        if idx <= HINT_MAX_IDX {
-            hint.maybe_grow_set(&s.items);
-            let slot = hint_slot_idx(vbits, hint.mask);
-            unsafe { *hint.table.get_unchecked_mut(slot) = idx as u16 };
+        let idx1 = (packed >> 16).wrapping_sub(1) as usize;
+        if idx1 < ilen && unsafe { (*items_ptr.add(idx1)).bits() } == vbits {
+            return set_bits;
         }
-        set_bits
-    })
+    }
+    jit_set_add_slow(vm_ref, set_bits, val_bits)
 }
 
 
