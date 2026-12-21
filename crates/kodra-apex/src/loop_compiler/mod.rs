@@ -27,10 +27,13 @@
 //!      every loop backedge with complete pinned-register flush & `TAG_U48` canonicalization.
 
 #[cfg(all(target_arch = "x86_64", unix))]
-use crate::bb_cse::{self, CseSlotOp, CseSlotPlan, KnownSlotKind};
+use crate::bb_cse::{
+    self, CallPurity, CseSlotOp, CseSlotPlan, KnownSlotKind, ShapeSplitRegion, StackIterPlan,
+};
 #[cfg(all(target_arch = "x86_64", unix))]
 use crate::micro_inline::{
-    self, CallerInlinePlan, InlineBranch, InlineGuard, InlineSitePlan, MAX_INLINE_DEPTH,
+    self, CallerInlinePlan, InlineBranch, InlineGuard, InlinePlanConfig, InlineSitePlan,
+    SroaAllocKind, MAX_INLINE_DEPTH,
 };
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_ast::{atoms, Atom};
@@ -38,14 +41,14 @@ use kodra_baseline::exec_mem::ExecMem;
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_baseline::x64::{Assembler, Cc, Label, Reg, Xmm, ROUNDSD_CEIL, ROUNDSD_FLOOR, ROUNDSD_TRUNC};
 #[cfg(all(target_arch = "x86_64", unix))]
-use kodra_bytecode::{Chunk, Constant, Instr, Op};
+use kodra_bytecode::{Chunk, Constant, Instr, Op, TsTypeHint};
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_diag::JitTier;
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_vm::heap::{
-    ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, TypedArrayHeader, TypedArrayKind,
-    UpvalueState, EMPTY_ARRAY_HEADER_ID, NO_OVERFLOW, OBJECTS_ARENA_FIXED_CAP, STR_INTERN_MAX_LEN,
-    TA_FLAG_DETACHED_OR_RESIZABLE, TA_FLAG_IMMUTABLE,
+    ArrayHeader, ClosureHeader, Heap, IterKind, JsObject, JsStr, NativeFnPtr, ObjKind,
+    TypedArrayHeader, TypedArrayKind, UpvalueState, EMPTY_ARRAY_HEADER_ID, NO_OVERFLOW,
+    OBJECTS_ARENA_FIXED_CAP, STR_INTERN_MAX_LEN, TA_FLAG_DETACHED_OR_RESIZABLE, TA_FLAG_IMMUTABLE,
 };
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_vm::jit_fastpaths::{
@@ -54,7 +57,8 @@ use kodra_vm::jit_fastpaths::{
     jit_dv_get_uint32_fast, jit_dv_set_float64_fast, jit_dv_set_int32_fast, jit_dv_set_uint16_fast,
     jit_dv_set_uint32_fast, jit_gc_safepoint_prepare, jit_map_get_fast, jit_map_has_fast,
     jit_map_set_fast, jit_materialize_array_iter, jit_new_array_fast, jit_object_entries_fast,
-    jit_object_keys_fast, jit_object_spread_fast, jit_reflect_own_keys_fast, jit_regexp_exec_fast,
+    jit_object_keys_fast, jit_object_spread_fast, jit_parse_ascii_span_number,
+    jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_exec_spans_fast,
     jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast, jit_str_char_at_fast,
     jit_str_char_code_at_method_fast, jit_str_ends_with_fast, jit_str_index_of_from_fast,
     jit_str_slice2_fast, jit_str_starts_with_pos_fast, jit_str_substring_fast,
@@ -541,7 +545,6 @@ mod x64_impl {
     const FIXED_SPILL_BYTES: usize = 88;
 
     const MAX_HANDLERS: usize = 24;
-    const MAX_FAST_ITERS: usize = 16;
     const MAX_TA_HOIST_SLOTS: usize = 8;
     const MAX_CODE_LEN: usize = 3072;
     const MAX_LOOP_REGS: usize = 384;
@@ -1096,6 +1099,8 @@ mod x64_impl {
         ta_hoist_off: i32,
         cse_off: i32,
         inline_this_off: i32,
+        split_recv_ptr_off: i32,
+        vmatch_off: i32,
         regs_off: i32,
         frame_bytes: i32,
         max_direct_depth: usize,
@@ -1110,6 +1115,12 @@ mod x64_impl {
         inline_stack: Vec<InlineFrameState<'a>>,
         /// Live caller CSE slot mask when currently emitting inside a pure inlined callee.
         active_caller_cse_mask: u8,
+        /// Active specialized receiver shape inside a `ShapeSplitRegion` arm.
+        active_split_recv: Option<SplitRecvState>,
+        /// Local PC labels while emitting a `ShapeSplitRegion` arm or fallback.
+        split_arm_labels: Option<SplitArmLabels>,
+        /// Single-basic-block `LastDef` register forwarding tracker (`Rax` holds exact raw value of vreg).
+        last_rax_vreg: Option<u16>,
         prop_arena_ptr: *mut LoopPropIcCell,
         prop_arena_idx: usize,
         prop_arena_len: usize,
@@ -1218,6 +1229,20 @@ mod x64_impl {
             } else {
                 0
             };
+            let split_recv_ptr_off = if !plan.shape_split_regions.is_empty() {
+                let off = align_up(cursor, 8);
+                cursor = off + 8;
+                off
+            } else {
+                0
+            };
+            let vmatch_off = if plan.virtual_match.is_some() {
+                let off = align_up(cursor, 16);
+                cursor = off + 160;
+                off
+            } else {
+                0
+            };
             let regs_off = align_up(cursor, 16);
             let min_bytes = regs_off + plan.total_frame_regs.max(1) * 8;
             let frame_bytes = align_frame_8mod16(min_bytes);
@@ -1314,16 +1339,37 @@ mod x64_impl {
                 if plan.skip_pc[pc] || plan.fused_add_bitor[pc].is_some() {
                     continue;
                 }
-                if plan.inline_plan.is_fused_get_prop(pc) {
+                if plan.fused_math_floor[pc].is_some() {
                     continue;
                 }
-                if let Some(site) = plan.inline_plan.site_at_pc(pc) {
-                    for br in &site.branches {
-                        count_inline_branch_ic(vm, br, &mut counts);
+                if !matches!(plan.sroa_pc_actions[pc], SroaPcAction::None) {
+                    continue;
+                }
+                if let Some(ref vm_plan) = plan.virtual_match {
+                    if vm_plan.exec_pc == pc
+                        || vm_plan.skip_pcs[pc]
+                        || vm_plan.uses_at_pc[pc].is_some()
+                    {
+                        continue;
                     }
-                    continue;
                 }
-                count_instr_ic(chunk, ins, Some(&plan.pin_map), &mut counts);
+                let mult = plan
+                    .shape_split_regions
+                    .iter()
+                    .find(|r| pc >= r.start_pc && pc < r.end_pc)
+                    .map_or(1usize, |r| (r.shape_count as usize) + 1);
+                for _ in 0..mult {
+                    if plan.inline_plan.is_fused_get_prop(pc) {
+                        continue;
+                    }
+                    if let Some(site) = plan.inline_plan.site_at_pc(pc) {
+                        for br in &site.branches {
+                            count_inline_branch_ic(vm, br, &mut counts);
+                        }
+                        continue;
+                    }
+                    count_instr_ic(chunk, ins, Some(&plan.pin_map), &mut counts);
+                }
             }
             let IcCounts {
                 n_prop,
@@ -1355,7 +1401,15 @@ mod x64_impl {
             let objects_ptr_fixed = vm.heap.objects.is_fixed_mmap()
                 && vm.heap.objects.capacity() >= OBJECTS_ARENA_FIXED_CAP;
 
-            let mut a = Assembler::with_capacity(256 + chunk.code.len() * 48);
+            let split_extra_ops: usize = plan
+                .shape_split_regions
+                .iter()
+                .map(|r| (r.end_pc - r.start_pc) * (r.shape_count as usize + 1))
+                .sum();
+            let mut a = Assembler::with_capacity(
+                256 + (chunk.code.len() + plan.inline_plan.total_inlined_ops + split_extra_ops)
+                    * 64,
+            );
             let self_kernel_lbl = plan.self_int_kernel.as_ref().map(|_| a.create_label());
             let epilogue_lbl = a.create_label();
             let return_unwind_lbl = a.create_label();
@@ -1380,6 +1434,8 @@ mod x64_impl {
                 ta_hoist_off: ta_hoist_off as i32,
                 cse_off: cse_off as i32,
                 inline_this_off: inline_this_off as i32,
+                split_recv_ptr_off: split_recv_ptr_off as i32,
+                vmatch_off: vmatch_off as i32,
                 regs_off: regs_off as i32,
                 frame_bytes: frame_bytes as i32,
                 max_direct_depth,
@@ -1393,6 +1449,9 @@ mod x64_impl {
                 pc_labels,
                 inline_stack: Vec::new(),
                 active_caller_cse_mask: 0,
+                active_split_recv: None,
+                split_arm_labels: None,
+                last_rax_vreg: None,
                 prop_arena_ptr: prop_arena.as_mut_ptr(),
                 prop_arena_idx: 0,
                 prop_arena_len: n_prop,
@@ -1435,16 +1494,16 @@ mod x64_impl {
             emitter.emit_tails();
 
             debug_assert!(emitter.prop_arena_idx <= n_prop);
-            debug_assert_eq!(emitter.set_arena_idx, n_set);
-            debug_assert_eq!(emitter.call_arena_idx, n_call);
-            debug_assert_eq!(emitter.str_const_arena_idx, n_str_const);
-            debug_assert_eq!(emitter.str_elem_arena_idx, n_str_elem);
-            debug_assert_eq!(emitter.set_str_elem_arena_idx, n_set_str_elem);
-            debug_assert_eq!(emitter.sym_elem_arena_idx, n_sym_elem);
-            debug_assert_eq!(emitter.obj_lit_arena_idx, n_obj_lit);
-            debug_assert_eq!(emitter.in_arena_idx, n_in);
-            debug_assert_eq!(emitter.instanceof_arena_idx, n_instanceof);
-            debug_assert_eq!(emitter.construct_arena_idx, n_construct);
+            debug_assert!(emitter.set_arena_idx <= n_set);
+            debug_assert!(emitter.call_arena_idx <= n_call);
+            debug_assert!(emitter.str_const_arena_idx <= n_str_const);
+            debug_assert!(emitter.str_elem_arena_idx <= n_str_elem);
+            debug_assert!(emitter.set_str_elem_arena_idx <= n_set_str_elem);
+            debug_assert!(emitter.sym_elem_arena_idx <= n_sym_elem);
+            debug_assert!(emitter.obj_lit_arena_idx <= n_obj_lit);
+            debug_assert!(emitter.in_arena_idx <= n_in);
+            debug_assert!(emitter.instanceof_arena_idx <= n_instanceof);
+            debug_assert!(emitter.construct_arena_idx <= n_construct);
 
             // Emit compact shared-code entry stubs (`JitOsrFn`, `JitFn1`, `JitCmp2Fn`) inside the
             // SAME `ExecMem` allocation!
@@ -2025,11 +2084,13 @@ mod tests {
                     r#"
                     function churnGarbage(n) {
                         let acc = 0;
+                        let sink = null;
                         for (let i = 0; i < n; i++) {
-                            const tmp = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+                            const tmp = { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4 };
+                            sink = tmp;
                             acc = acc + tmp.a;
                         }
-                        return acc;
+                        return sink ? acc : -1;
                     }
                     churnGarbage(200000);
                     "#,
@@ -2126,11 +2187,13 @@ mod tests {
                     r#"
                     function churnSingleCall(n) {
                         let s = 0;
+                        let sink = null;
                         for (let i = 0; i < n; i++) {
-                            const o = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+                            const o = { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4 };
+                            sink = o;
                             s = (s + o.a) | 0;
                         }
-                        return s;
+                        return sink ? s : -1;
                     }
                     churnSingleCall(200000);
                     "#,

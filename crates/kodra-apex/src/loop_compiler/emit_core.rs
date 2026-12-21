@@ -1,3 +1,339 @@
+    // ========================================================================
+    // Wave-2 Runtime Helpers (3-Kind Stack Iterators, Bulk Sieve Fill, VirtualMatch)
+    // ========================================================================
+
+    const STACK_ITER_TAG_SET: u64 = 1u64 << 62;
+    const STACK_ITER_TAG_GEN: u64 = 2u64 << 62;
+    const STACK_ITER_INDEX_MASK: u64 = (1u64 << 62) - 1;
+
+    struct OrigIterNativePtrs {
+        set_iter_fn: NativeFnPtr,
+        iter_proto_iter_fn: NativeFnPtr,
+        iter_proto_next_fn: NativeFnPtr,
+        gen_proto_next_fn: NativeFnPtr,
+    }
+
+    fn orig_iter_native_ptrs() -> &'static OrigIterNativePtrs {
+        static PTRS: std::sync::OnceLock<OrigIterNativePtrs> = std::sync::OnceLock::new();
+        PTRS.get_or_init(|| {
+            let mut fresh = Vm::new();
+            let sym_id = fresh
+                .well_known_symbol_id("iterator")
+                .expect("fresh Vm has Symbol.iterator");
+            let sym_atom = fresh.symbol_key_atom(sym_id);
+            let fn_ptr = |vm: &Vm, proto: u32, atom: Atom| -> NativeFnPtr {
+                let oid = vm
+                    .heap
+                    .get_own_prop(proto, atom)
+                    .and_then(Value::as_obj_id)
+                    .expect("fresh Vm native iterator method");
+                let extra = vm.heap.objects[oid as usize].extra as usize;
+                vm.heap.native_fns[extra].func
+            };
+            OrigIterNativePtrs {
+                set_iter_fn: fn_ptr(&fresh, fresh.heap.set_proto, sym_atom),
+                iter_proto_iter_fn: fn_ptr(&fresh, fresh.heap.iterator_proto, sym_atom),
+                iter_proto_next_fn: fn_ptr(&fresh, fresh.heap.iterator_proto, atoms::NEXT),
+                gen_proto_next_fn: fn_ptr(&fresh, fresh.heap.generator_proto, atoms::NEXT),
+            }
+        })
+    }
+
+    #[inline]
+    fn check_proto_native_fn(vm: &Vm, proto: u32, atom: Atom, expected: NativeFnPtr) -> bool {
+        if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(proto, atom)) {
+            return false;
+        }
+        let Some(oid) = vm.heap.get_own_prop(proto, atom).and_then(Value::as_obj_id) else {
+            return false;
+        };
+        let Some(obj) = vm.heap.objects.get(oid as usize) else {
+            return false;
+        };
+        if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::NativeFn {
+            return false;
+        }
+        vm.heap
+            .native_fns
+            .get(obj.extra as usize)
+            .is_some_and(|nf| nf.func as usize == expected as usize)
+    }
+
+    fn check_set_and_gen_iter_clean(vm: &mut Vm) -> (bool, bool) {
+        thread_local! {
+            static CACHE: std::cell::Cell<(usize, u64, bool, bool)> =
+                const { std::cell::Cell::new((0, u64::MAX, false, false)) };
+        }
+        let addr = (vm as *const Vm) as usize;
+        let epoch = vm.proto_epoch;
+        let cached = CACHE.with(|c| c.get());
+        if cached.0 == addr && cached.1 == epoch {
+            return (cached.2, cached.3);
+        }
+
+        let ptrs = orig_iter_native_ptrs();
+        let sym_atom = match vm.well_known_symbol_id("iterator") {
+            Some(id) => vm.symbol_key_atom(id),
+            None => {
+                CACHE.with(|c| c.set((addr, epoch, false, false)));
+                return (false, false);
+            }
+        };
+        let sp = vm.heap.set_proto;
+        let ip = vm.heap.iterator_proto;
+        let gp = vm.heap.generator_proto;
+        let op = vm.heap.object_proto;
+        let ret_atom = vm.interner.lookup("return");
+
+        let ip_op_clean = ip != INVALID_OBJ
+            && op != INVALID_OBJ
+            && vm.heap.is_proto(ip)
+            && vm.heap.is_proto(op)
+            && vm.heap.get_proto(ip) == op
+            && vm.heap.get_proto(op) == INVALID_OBJ
+            && check_proto_native_fn(vm, ip, atoms::NEXT, ptrs.iter_proto_next_fn)
+            && check_proto_native_fn(vm, ip, sym_atom, ptrs.iter_proto_iter_fn)
+            && ret_atom.is_none_or(|ra| {
+                vm.heap.get_own_prop(ip, ra).is_none()
+                    && vm.heap.get_own_prop(op, ra).is_none()
+                    && (vm.heap.accessors.is_empty()
+                        || (!vm.heap.accessors.contains_key(&(ip, ra))
+                            && !vm.heap.accessors.contains_key(&(op, ra))))
+            });
+
+        let set_clean = ip_op_clean
+            && sp != INVALID_OBJ
+            && vm.heap.is_proto(sp)
+            && vm.heap.get_proto(sp) == op
+            && check_proto_native_fn(vm, sp, sym_atom, ptrs.set_iter_fn);
+
+        let gen_clean = ip_op_clean
+            && gp != INVALID_OBJ
+            && vm.heap.is_proto(gp)
+            && vm.heap.get_proto(gp) == ip
+            && vm.heap.get_own_prop(gp, sym_atom).is_none()
+            && (vm.heap.accessors.is_empty() || !vm.heap.accessors.contains_key(&(gp, sym_atom)))
+            && check_proto_native_fn(vm, gp, atoms::NEXT, ptrs.gen_proto_next_fn);
+
+        CACHE.with(|c| c.set((addr, epoch, set_clean, gen_clean)));
+        (set_clean, gen_clean)
+    }
+
+    extern "C" fn loop_set_iter_init_check(vm: *mut Vm, set_bits: u64) -> u32 {
+        let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
+            return 0;
+        };
+        let vm = unsafe { &mut *vm };
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Set
+            || obj.shape != vm.heap.set_root_shape
+            || (obj.flags & FLAG_HAS_OWN_META) != 0
+            || vm.heap.get_proto(oid) != vm.heap.set_proto
+        {
+            return 0;
+        }
+        let (set_clean, _) = check_set_and_gen_iter_clean(vm);
+        u32::from(set_clean)
+    }
+
+    extern "C" fn loop_set_iter_next_fast(
+        vm: *mut Vm,
+        set_bits: u64,
+        word1_ptr: *mut u64,
+        done_out: *mut u64,
+    ) -> u64 {
+        let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm = unsafe { &mut *vm };
+        let (set_clean, _) = check_set_and_gen_iter_clean(vm);
+        if !set_clean {
+            return Value::EMPTY.bits();
+        }
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Set {
+            return Value::EMPTY.bits();
+        }
+        let sid = obj.extra as usize;
+        let items = &vm.heap.sets[sid].items;
+        let mut idx = (unsafe { *word1_ptr } & STACK_ITER_INDEX_MASK) as usize;
+        while idx < items.len() {
+            let v = items[idx];
+            idx += 1;
+            if v.bits() != Value::EMPTY.bits() {
+                unsafe {
+                    *word1_ptr = STACK_ITER_TAG_SET | (idx as u64);
+                    *done_out = Value::FALSE.bits();
+                }
+                return v.bits();
+            }
+        }
+        unsafe {
+            *word1_ptr = STACK_ITER_TAG_SET | (idx as u64);
+            *done_out = Value::TRUE.bits();
+        }
+        Value::UNDEFINED.bits()
+    }
+
+    extern "C" fn loop_materialize_set_iter(vm: *mut Vm, set_bits: u64, word1: u64) -> u64 {
+        let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm = unsafe { &mut *vm };
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Set {
+            return Value::EMPTY.bits();
+        }
+        let iter_oid = vm.heap.alloc_iter(IterKind::Set(obj.extra));
+        let iid = unsafe { vm.heap.objects.get_unchecked(iter_oid as usize).extra as usize };
+        unsafe {
+            vm.heap.iters.get_unchecked_mut(iid).index = (word1 & STACK_ITER_INDEX_MASK) as usize;
+        }
+        vm.objects_ptr = vm.heap.objects.as_ptr();
+        vm.objects_len = vm.heap.objects.len();
+        vm.poll_jit_gc_request();
+        Value::from_obj_id(iter_oid).bits()
+    }
+
+    extern "C" fn loop_gen_iter_init_check(vm: *mut Vm, gen_bits: u64) -> u32 {
+        let Some(oid) = Value::from_bits(gen_bits).as_obj_id() else {
+            return 0;
+        };
+        let vm = unsafe { &mut *vm };
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Generator
+            || obj.extra == u32::MAX
+            || obj.slot_len != 0
+            || (obj.flags & FLAG_HAS_OWN_META) != 0
+            || vm.heap.generators[obj.extra as usize].is_async
+        {
+            return 0;
+        }
+        let gp = vm.heap.generator_proto;
+        if gp == INVALID_OBJ {
+            return 0;
+        }
+        let proto = vm.heap.get_proto(oid);
+        let chain_ok = proto == gp
+            || (proto != INVALID_OBJ
+                && vm.heap.objects[proto as usize].slot_len == 0
+                && (vm.heap.objects[proto as usize].flags & FLAG_HAS_OWN_META) == 0
+                && vm.heap.get_proto(proto) == gp);
+        if !chain_ok {
+            return 0;
+        }
+        let (_, gen_clean) = check_set_and_gen_iter_clean(vm);
+        u32::from(gen_clean)
+    }
+
+    extern "C" fn loop_gen_iter_next_fast(
+        vm: *mut Vm,
+        gen_bits: u64,
+        done_out: *mut u64,
+    ) -> u64 {
+        let Some(oid) = Value::from_bits(gen_bits).as_obj_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm = unsafe { &mut *vm };
+        let (_, gen_clean) = check_set_and_gen_iter_clean(vm);
+        if !gen_clean {
+            return Value::EMPTY.bits();
+        }
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Generator
+            || obj.slot_len != 0
+            || (obj.flags & FLAG_HAS_OWN_META) != 0
+        {
+            return Value::EMPTY.bits();
+        }
+        match vm.try_step_native_gen_iter(oid) {
+            Some(Ok(Some(v))) => {
+                vm.sync_jit_ptrs();
+                unsafe {
+                    *done_out = Value::FALSE.bits();
+                }
+                v.bits()
+            }
+            Some(Ok(None)) => {
+                vm.sync_jit_ptrs();
+                unsafe {
+                    *done_out = Value::TRUE.bits();
+                }
+                Value::UNDEFINED.bits()
+            }
+            Some(Err(e)) => {
+                vm.sync_jit_ptrs();
+                fail(vm, e)
+            }
+            None => Value::EMPTY.bits(),
+        }
+    }
+
+    extern "C" fn loop_dense_array_grow_fill(
+        vm: *mut Vm,
+        arr_bits: u64,
+        new_len: u32,
+        val_bits: u64,
+    ) -> u32 {
+        let new_len_u = new_len as usize;
+        if new_len_u == 0 || new_len_u > 4_194_304 {
+            return 0;
+        }
+        let Some(oid) = Value::from_bits(arr_bits).as_obj_id() else {
+            return 0;
+        };
+        let vm = unsafe { &mut *vm };
+        if vm.has_sparse_arrays != 0
+            || vm.array_or_obj_proto_has_accessor
+            || vm.heap.max_heap_bytes != 0
+        {
+            return 0;
+        }
+        let obj = unsafe { *vm.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Array
+            || obj.flags != 0
+            || obj.shape != vm.heap.array_root_shape
+        {
+            return 0;
+        }
+        let fill_val = Value::from_bits(val_bits);
+        let aid = if obj.extra == EMPTY_ARRAY_HEADER_ID {
+            vm.heap
+                .materialize_empty_array_with_first(oid, fill_val, new_len_u) as usize
+        } else {
+            let aid_u32 = obj.extra;
+            if !vm.heap.array_sparse_lengths.is_empty()
+                && vm.heap.array_sparse_lengths.contains_key(&aid_u32)
+            {
+                return 0;
+            }
+            aid_u32 as usize
+        };
+        let arr = &mut vm.heap.arrays[aid];
+        if arr.len() < new_len_u {
+            arr.resize(new_len_u, fill_val);
+        }
+        for slot in &mut arr[..new_len_u] {
+            *slot = fill_val;
+        }
+        vm.heap.sync_array_header(aid);
+        vm.sync_jit_ptrs();
+        1
+    }
+
+    extern "C" fn loop_vmatch_slice(vm: *mut Vm, str_bits: u64, start: i32, end: i32) -> u64 {
+        if start < 0 || end < start {
+            return Value::UNDEFINED.bits();
+        }
+        let Some(src_sid) = Value::from_bits(str_bits).as_str_id() else {
+            return Value::UNDEFINED.bits();
+        };
+        let vm = unsafe { &mut *vm };
+        let sid = vm.heap.alloc_str_slice(src_sid, start as usize, end as usize);
+        vm.sync_jit_ptrs();
+        Value::from_str_id(sid).bits()
+    }
+
 impl<'a> LoopEmitter<'a> {
         #[inline(always)]
         fn is_captured(&self, reg: u16) -> bool {
@@ -17,6 +353,15 @@ impl<'a> LoopEmitter<'a> {
                 .get(reg as usize)
                 .copied()
                 .unwrap_or(-1)
+        }
+
+        #[inline(always)]
+        fn active_stack_iter_slot(&self, pc: usize) -> Option<u8> {
+            if self.inline_stack.is_empty() {
+                self.plan.stack_iter_plan.slot_at_pc(pc)
+            } else {
+                None
+            }
         }
 
         #[inline(always)]
@@ -49,9 +394,18 @@ impl<'a> LoopEmitter<'a> {
 
         #[inline(always)]
         fn active_pc_label(&self, target: usize) -> Label {
-            self.inline_stack
-                .last()
-                .map_or_else(|| self.pc_labels[target], |f| f.pc_labels[target])
+            if let Some(f) = self.inline_stack.last() {
+                return f.pc_labels[target];
+            }
+            if let Some(ref sal) = self.split_arm_labels {
+                if target >= sal.start_pc && target < sal.end_pc {
+                    return sal.labels[target - sal.start_pc];
+                }
+                if target == sal.end_pc {
+                    return sal.after_lbl;
+                }
+            }
+            self.pc_labels[target]
         }
 
         #[inline(always)]
@@ -173,6 +527,10 @@ impl<'a> LoopEmitter<'a> {
                     let ptr_off = self.inline_stack[depth].this_ptr_off;
                     self.a.mov_mi64_sext(Reg::Rsp, ptr_off, 0);
                 }
+            }
+            if let Some(ref mut split) = self.active_split_recv {
+                self.a.mov_mi64_sext(Reg::Rsp, self.split_recv_ptr_off, 0);
+                split.maybe_invalidated = true;
             }
         }
 
@@ -377,9 +735,19 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(ok);
         }
 
+        #[inline(always)]
+        fn set_last_rax_if_unpinned(&mut self, vreg: u16) {
+            if !self.is_captured(vreg) && self.pin_of(vreg).is_none() {
+                self.last_rax_vreg = Some(vreg);
+            } else {
+                self.last_rax_vreg = None;
+            }
+        }
+
         /// Load virtual register `reg` into scratch `dst` (boxed `Value`, possibly `TAG_U48`).
         /// Clobbers `R10`/`R11` ONLY when `self.is_captured(reg)`.
         fn load_reg_raw(&mut self, dst: Reg, reg: u16) {
+            let cached = self.last_rax_vreg.take();
             if self.is_captured(reg) {
                 debug_assert!(dst != Reg::R10 && dst != Reg::R11);
                 let from_stack = self.a.create_label();
@@ -404,7 +772,15 @@ impl<'a> LoopEmitter<'a> {
                     self.a.mov_r_imm64(dst, TAG_INT);
                     self.a.or_rr(dst, hw);
                 }
-                None => self.a.mov_rm64(dst, Reg::R13, (reg as i32) * 8),
+                None => {
+                    if cached == Some(reg) {
+                        if dst != Reg::Rax {
+                            self.a.mov_rr(dst, Reg::Rax);
+                        }
+                    } else {
+                        self.a.mov_rm64(dst, Reg::R13, (reg as i32) * 8);
+                    }
+                }
             }
         }
 
@@ -446,6 +822,7 @@ impl<'a> LoopEmitter<'a> {
         /// `[R13 + base*8 ..]` so it can be passed zero-copy as `*const u64` to calls/arrays/objects!
         /// Clobbers `RAX`, `RCX` (and `R10`/`R11` if any reg in range is captured).
         fn prepare_contiguous_range(&mut self, base: u16, count: usize) {
+            self.last_rax_vreg = None;
             for i in 0..count {
                 let r = base + i as u16;
                 if self.is_captured(r) {
@@ -551,6 +928,9 @@ impl<'a> LoopEmitter<'a> {
             for i in 0..self.plan.ta_hoist_slots.len() {
                 self.a
                     .mov_mi64_sext(Reg::Rsp, self.ta_hoist_off + (i as i32) * 16, 0);
+            }
+            if self.plan.virtual_match.is_some() {
+                self.a.mov_mi32(Reg::Rsp, self.vmatch_off + 136, -2);
             }
             // Note: CSE slots (`self.cse_off`) do NOT need prologue zeroing — every `UseGroup`,
             // `UsePolyGroup`, `UseCachedProp`, and `CallRecvCse` is strictly dominated by its
@@ -1779,6 +2159,10 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jcc(Cc::Ne, mid_entry);
                 for slot_opt in self.plan.pinned.iter().take(self.plan.pinned_len) {
                     if let Some(slot) = *slot_opt {
+                        if (slot.vreg as usize) >= self.plan.frame_regs {
+                            self.a.mov_r_imm64(slot.hw, Value::UNDEFINED.bits());
+                            continue;
+                        }
                         match slot.repr {
                             PinRepr::Boxed => {
                                 self.a
@@ -1797,6 +2181,10 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(mid_entry);
             for slot_opt in self.plan.pinned.iter().take(self.plan.pinned_len) {
                 if let Some(slot) = *slot_opt {
+                    if (slot.vreg as usize) >= self.plan.frame_regs {
+                        self.a.mov_r_imm64(slot.hw, Value::UNDEFINED.bits());
+                        continue;
+                    }
                     match slot.repr {
                         PinRepr::Boxed => {
                             self.a
@@ -2168,22 +2556,41 @@ impl<'a> LoopEmitter<'a> {
             self.a.test_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::E, no_gc);
 
-            // Materialize any active zero-alloc stack iterators BEFORE spilling regs!
+            // Materialize any active zero-alloc 3-kind stack iterators (`Array` / `Set` / `Generator`) BEFORE spilling regs!
             if !self.plan.fast_iter_regs.is_empty() {
                 self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
                 let iter_regs = self.plan.fast_iter_regs.clone();
                 for (slot_idx, iter_reg) in iter_regs.into_iter().enumerate() {
                     let skip_it = self.a.create_label();
+                    let is_set_or_gen = self.a.create_label();
+                    let is_gen_only = self.a.create_label();
+                    let store_mat = self.a.create_label();
                     let it_off = self.iters_off + (slot_idx as i32) * 16;
                     self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
                     self.a.test_rr(Reg::Rsi, Reg::Rsi);
                     self.a.jcc(Cc::E, skip_it);
-                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.shr_ri(Reg::Rcx, 62);
+                    self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, is_set_or_gen);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a
                         .call_abs(jit_materialize_array_iter as *const () as usize);
+                    self.a.jmp(store_mat);
+
+                    self.a.bind_label(is_set_or_gen);
+                    self.a.cmp32_ri(Reg::Rcx, 1);
+                    self.a.jcc(Cc::Ne, is_gen_only);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(loop_materialize_set_iter as *const () as usize);
+
+                    self.a.bind_label(store_mat);
                     self.reload_objs_ptr();
                     self.a.mov_mr64(Reg::R13, (iter_reg as i32) * 8, Reg::Rax);
+                    // Generator (`tag == 2`) already has `gen_bits` in `[R13 + iter_reg*8]`!
+                    self.a.bind_label(is_gen_only);
                     self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
                     self.a.bind_label(skip_it);
                 }
@@ -2342,9 +2749,11 @@ impl<'a> LoopEmitter<'a> {
             self.a.jcc(Cc::A, neq_lbl);
             self.a.jmp(cmp_f64);
 
-            // Same tag == TAG_STR_HI, different sids: branchless 3-word inline JsStr compare!
+            // Same tag == TAG_STR_HI, different sids: word-2-first short-string `!==` compare!
+            // Loading word 2 (+16) FIRST checks BOTH the tag/length byte (offset 23, `<= 0x97` inline)
+            // AND bytes 16..23 in 1 load — rejecting length mismatches without touching words 0 & 1!
             self.a.bind_label(check_str);
-            let a_non_inline = self.a.create_label();
+            let w2_diff = self.a.create_label();
             self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_STRINGS_PTR_OFF);
             self.a.mov32_rr(Reg::R10, Reg::Rax);
             self.a.lea_sib(Reg::R10, Reg::R10, Reg::R10, 2, 0);
@@ -2355,26 +2764,31 @@ impl<'a> LoopEmitter<'a> {
             self.a.shl_ri(Reg::R11, 3);
             self.a.add_rr(Reg::R11, Reg::Rcx);
 
-            self.a.movzx_rm8(Reg::R8, Reg::R10, 23);
-            self.a.movzx_rm8(Reg::R9, Reg::R11, 23);
+            self.a.mov_rm64(Reg::R8, Reg::R10, 16);
+            self.a.mov_rm64(Reg::R9, Reg::R11, 16);
+            self.a.cmp_rr(Reg::R8, Reg::R9);
+            self.a.jcc(Cc::Ne, w2_diff);
+            // Word 2 equal: verify inline (`tag <= 0x97`); if both heap/arena/slice (`> 0x97`), go `slow`!
+            self.a.shr_ri(Reg::R8, 56);
             self.a.cmp32_ri(Reg::R8, 0x97);
-            self.a.jcc(Cc::A, a_non_inline);
-            self.a.cmp32_ri(Reg::R9, 0x97);
-            self.a.jcc(Cc::A, neq_lbl);
-
+            self.a.jcc(Cc::A, slow);
             self.a.mov_rm64(Reg::Rcx, Reg::R10, 0);
-            self.a.mov_rm64(Reg::R8, Reg::R11, 0);
-            self.a.xor_rr(Reg::Rcx, Reg::R8);
-            self.a.mov_rm64(Reg::Rax, Reg::R10, 8);
-            self.a.mov_rm64(Reg::R8, Reg::R11, 8);
-            self.a.xor_rr(Reg::Rax, Reg::R8);
-            self.a.or_rr(Reg::Rcx, Reg::Rax);
-            self.a.mov_rm64(Reg::Rdx, Reg::R10, 16);
-            self.a.mov_rm64(Reg::R8, Reg::R11, 16);
-            self.a.xor_rr(Reg::Rdx, Reg::R8);
-            self.a.or_rr(Reg::Rcx, Reg::Rdx);
+            self.a.cmp_rm64(Reg::Rcx, Reg::R11, 0);
+            self.a.jcc(Cc::Ne, neq_lbl);
+            self.a.mov_rm64(Reg::Rcx, Reg::R10, 8);
+            self.a.cmp_rm64(Reg::Rcx, Reg::R11, 8);
             self.a.jcc(Cc::E, eq_lbl);
             self.a.jmp(neq_lbl);
+
+            // Word 2 differed: if EITHER string is inline (`tag <= 0x97`), guaranteed `!==`!
+            self.a.bind_label(w2_diff);
+            self.a.shr_ri(Reg::R8, 56);
+            self.a.cmp32_ri(Reg::R8, 0x97);
+            self.a.jcc(Cc::Be, neq_lbl);
+            self.a.shr_ri(Reg::R9, 56);
+            self.a.cmp32_ri(Reg::R9, 0x97);
+            self.a.jcc(Cc::Be, neq_lbl);
+            self.a.jmp(slow);
 
             self.a.enter_cold();
             self.a.bind_label(same_f64);
@@ -2391,10 +2805,6 @@ impl<'a> LoopEmitter<'a> {
             self.a.jcc(Cc::E, eq_lbl);
             self.a.jmp(neq_lbl);
 
-            self.a.bind_label(a_non_inline);
-            self.a.cmp32_ri(Reg::R9, 0x97);
-            self.a.jcc(Cc::Be, neq_lbl);
-
             self.a.bind_label(slow);
             if self.plan.any_u48 {
                 self.emit_canon_u48_inline(Reg::Rax, Reg::Rcx);
@@ -2410,10 +2820,159 @@ impl<'a> LoopEmitter<'a> {
             self.a.leave_cold();
         }
 
+        /// Returns `Some(vreg)` ONLY if `ins` is an `emit_core.rs`-owned instruction whose VERY FIRST
+        /// hot-path memory load is guaranteed to be `self.load_reg_raw(..., vreg)` before clobbering `Rax`.
+        #[inline]
+        fn last_def_first_consumer_vreg(&self, pc: usize, ins: Instr) -> Option<u16> {
+            match ins.op {
+                Op::Move => {
+                    if self.is_unboxed_i32(ins.dst).is_some()
+                        && self.is_unboxed_i32(ins.a).is_some()
+                    {
+                        None
+                    } else {
+                        Some(ins.a)
+                    }
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::Eq
+                | Op::Neq
+                | Op::StrictEq
+                | Op::StrictNeq
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::AddIntImm
+                | Op::Neg
+                | Op::ToNumber
+                | Op::Not
+                | Op::BitNot
+                | Op::Typeof
+                | Op::Return => {
+                    if self.is_unboxed_i32(ins.a).is_some() {
+                        None
+                    } else {
+                        Some(ins.a)
+                    }
+                }
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish
+                | Op::Inc
+                | Op::Dec => {
+                    if self.pin_of(ins.dst).is_some() {
+                        None
+                    } else {
+                        Some(ins.dst)
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    if self.pin_of(ins.dst).is_some() {
+                        None
+                    } else if matches!(ins.op, Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse)
+                        && self.active_rhs_const_i32(pc).is_some()
+                    {
+                        Some(ins.dst)
+                    } else {
+                        Some(ins.dst)
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        /// Returns `Some(dst)` iff `ins` is an `emit_core.rs`-owned producer guaranteed to leave
+        /// `Rax` holding the exact raw bits stored into unpinned, uncaptured `dst` along ALL paths.
+        #[inline]
+        fn last_def_producer_vreg(&self, ins: Instr) -> Option<u16> {
+            match ins.op {
+                Op::Move
+                | Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadConst
+                | Op::LoadThis
+                | Op::GetGlobal
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::AddIntImm
+                | Op::Inc
+                | Op::Dec
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::BitNot
+                | Op::Neg
+                | Op::ToNumber
+                | Op::Not
+                | Op::Typeof
+                | Op::Eq
+                | Op::Neq
+                | Op::StrictEq
+                | Op::StrictNeq
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte => {
+                    let d = ins.dst;
+                    (!self.is_captured(d) && self.pin_of(d).is_none()).then_some(d)
+                }
+                _ => None,
+            }
+        }
+
+        /// If `ins` at `pc` overwrites a reused register that also owns a CFG stack-iterator slot
+        /// outside of that `for..of` loop, clear `word0` so a later GC safepoint never mistakes
+        /// the overwritten register for a live unmaterialized iterator.
+        #[inline]
+        fn maybe_clear_reused_stack_iter_on_write(&mut self, pc: usize, ins: Instr) {
+            if !self.inline_stack.is_empty()
+                || self.plan.fast_iter_regs.is_empty()
+                || self.plan.stack_iter_plan.slot_at_pc(pc).is_some()
+            {
+                return;
+            }
+            let (w0, w1) = bb_cse::instr_written_regs(ins);
+            for w in [w0, w1].into_iter().flatten() {
+                let slot = self.fast_iter_slot_for(w);
+                if slot >= 0 {
+                    self.a
+                        .mov_mi64_sext(Reg::Rsp, self.iters_off + (slot as i32) * 16, 0);
+                }
+            }
+        }
+
         fn emit_body(&mut self) {
             let code_len = self.chunk.code.len();
-            for pc in 0..code_len {
+            let mut pc = 0usize;
+            while pc < code_len {
                 if self.plan.skip_pc[pc] {
+                    self.last_rax_vreg = None;
+                    pc += 1;
                     continue;
                 }
                 let clear_mask = self.plan.ta_hoist_hdr_mask[pc];
@@ -2430,32 +2989,1189 @@ impl<'a> LoopEmitter<'a> {
                 }
                 let lbl = self.pc_labels[pc];
                 self.a.bind_label(lbl);
+                if self.plan.is_jump_target[pc] {
+                    self.last_rax_vreg = None;
+                }
+
+                // 2..3-way Receiver Shape-Splitting Monomorphic Diamond (`06_shapes`, `marked`, `acorn`!)
+                if let Some(region) = self
+                    .plan
+                    .shape_split_regions
+                    .iter()
+                    .find(|r| r.start_pc == pc)
+                    .copied()
+                {
+                    self.last_rax_vreg = None;
+                    self.emit_shape_split_region(region);
+                    self.last_rax_vreg = None;
+                    pc = region.end_pc;
+                    continue;
+                }
+
+                // Local SROA (`{ value, issues }` in `L5_zod`)
+                let sroa_act = self.plan.sroa_pc_actions[pc];
+                if !matches!(sroa_act, SroaPcAction::None) {
+                    self.last_rax_vreg = None;
+                    self.emit_sroa_action(sroa_act);
+                    pc += 1;
+                    continue;
+                }
+
+                // Non-escaping `VirtualMatch` (`re.exec(s)` spans fusion — `08_regexp_log_parser`!)
+                if let Some(vm_plan) = self.plan.virtual_match.clone() {
+                    if vm_plan.skip_pcs[pc] {
+                        self.last_rax_vreg = None;
+                        pc += 1;
+                        continue;
+                    }
+                    if vm_plan.exec_pc == pc {
+                        self.last_rax_vreg = None;
+                        self.emit_vmatch_exec(&vm_plan);
+                        pc += 1;
+                        continue;
+                    }
+                    if let Some(use_kind) = vm_plan.uses_at_pc[pc] {
+                        self.last_rax_vreg = None;
+                        self.emit_vmatch_use(pc, &vm_plan, use_kind);
+                        pc += 1;
+                        continue;
+                    }
+                }
+
+                // Unboxed `Math.floor(x / C)` & `Math.floor(x * C)` Fusion (`20_typescript_real_service`)
+                if let Some(fused_mf) = self.plan.fused_math_floor[pc] {
+                    self.last_rax_vreg = None;
+                    self.emit_fused_math_floor(fused_mf);
+                    pc += 1;
+                    continue;
+                }
+
                 if self.plan.inline_plan.is_fused_get_prop(pc) {
+                    self.last_rax_vreg = None;
+                    pc += 1;
                     continue;
                 }
                 if let Some(fast) = self.plan.fast_i32_add_loops[pc] {
+                    self.last_rax_vreg = None;
                     self.emit_fast_i32_add_loop(fast);
                 }
+                if let Some(fast_arr) = self.plan.fast_int_array_loops[pc] {
+                    self.last_rax_vreg = None;
+                    self.emit_fast_int_array_loop(fast_arr);
+                }
                 if let Some(fast_ta) = self.plan.fast_ta_bit_loops[pc].clone() {
+                    self.last_rax_vreg = None;
                     self.emit_fast_ta_bit_loop(&fast_ta);
                 }
                 if let Some(fast_f64) = self.plan.fast_ta_f64_loops[pc].clone() {
+                    self.last_rax_vreg = None;
                     self.emit_fast_ta_f64_loop(&fast_f64);
                 }
                 if let Some(fused) = self.plan.fused_add_bitor[pc] {
+                    self.last_rax_vreg = None;
                     self.emit_fused_add_bitor(fused);
+                    pc += 1;
                     continue;
                 }
                 if let Some(site) = self.plan.inline_plan.site_at_pc(pc).cloned() {
+                    self.last_rax_vreg = None;
                     self.emit_inlined_call(pc, &site);
+                    pc += 1;
                     continue;
                 }
                 let ins = self.chunk.code[pc];
-                self.emit_instr(pc, ins);
+                self.emit_top_level_instr_with_last_def(pc, ins);
+                pc += 1;
             }
+            self.last_rax_vreg = None;
             self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
             let ret_lbl = self.return_lbl();
             self.a.jmp(ret_lbl);
+        }
+
+        /// Emit a top-level instruction with strict single-BB `LastDef` register forwarding.
+        fn emit_top_level_instr_with_last_def(&mut self, pc: usize, ins: Instr) {
+            // Only keep `last_rax_vreg` if `ins` is guaranteed to consume it as its VERY FIRST hot load!
+            if let Some(prev_vreg) = self.last_rax_vreg {
+                if self.last_def_first_consumer_vreg(pc, ins) != Some(prev_vreg) {
+                    self.last_rax_vreg = None;
+                }
+            }
+            self.maybe_clear_reused_stack_iter_on_write(pc, ins);
+            self.emit_instr(pc, ins);
+            self.last_rax_vreg = self.last_def_producer_vreg(ins);
+        }
+
+        /// Emit a 2..3-way monomorphic receiver shape-splitting diamond (`06_shapes`, `marked`, `acorn`).
+        fn emit_shape_split_region(&mut self, region: ShapeSplitRegion) {
+            let k = region.shape_count as usize;
+            let mut arm_lbls = Vec::with_capacity(k);
+            for _ in 0..k {
+                arm_lbls.push(self.a.create_label());
+            }
+            let fallback_lbl = self.a.create_label();
+            let after_lbl = self.a.create_label();
+
+            // Determine whether any `GetProp` on `region.recv_reg` inside the region reads a
+            // special dynamic property (`length`, `name`, `size`, `__proto__`).
+            let mut require_plain = false;
+            for p in region.start_pc..region.end_pc {
+                let ins = self.chunk.code[p];
+                if ins.op == Op::GetProp && ins.a == region.recv_reg {
+                    if let Some(ic) = self.chunk.prop_ics.get(ins.b as usize) {
+                        if bb_cse::is_special_prop(ic.atom) {
+                            require_plain = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Single shape dispatch header at `region.start_pc`!
+            self.load_reg_raw(Reg::Rax, region.recv_reg);
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shl_ri(Reg::Rdx, 6);
+            self.a.add_rr(Reg::Rdx, Reg::R12);
+            if require_plain {
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, 4);
+                self.a.test32_ri(Reg::Rcx, GET_PROP_KIND_FLAGS_MASK as i32);
+                self.a.jcc(Cc::Ne, fallback_lbl);
+            } else {
+                self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Proxy as u8);
+                self.a.jcc(Cc::Ae, fallback_lbl);
+                self.a.test_m8_i(Reg::Rdx, 5, FLAG_HAS_OWN_META);
+                self.a.jcc(Cc::Ne, fallback_lbl);
+            }
+            self.a.mov_mr64(Reg::Rsp, self.split_recv_ptr_off, Reg::Rdx);
+            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, 0); // obj.shape
+
+            for idx in 0..k {
+                self.a.cmp32_ri(Reg::Rcx, region.shapes[idx] as i32);
+                self.a.jcc(Cc::E, arm_lbls[idx]);
+            }
+            self.a.jmp(fallback_lbl);
+
+            let region_len = region.end_pc - region.start_pc;
+
+            // Emit specialized monomorphic arms `0..k`!
+            for idx in 0..k {
+                let shape_id = region.shapes[idx];
+                self.a.bind_label(arm_lbls[idx]);
+                self.last_rax_vreg = None;
+                let mut local_lbls = Vec::with_capacity(region_len);
+                for _ in 0..region_len {
+                    local_lbls.push(self.a.create_label());
+                }
+                self.split_arm_labels = Some(SplitArmLabels {
+                    start_pc: region.start_pc,
+                    end_pc: region.end_pc,
+                    labels: local_lbls,
+                    after_lbl,
+                });
+                self.active_split_recv = Some(SplitRecvState {
+                    maybe_invalidated: false,
+                });
+                self.emit_shape_split_arm_body(region, Some(shape_id));
+                self.a.jmp(after_lbl);
+            }
+
+            // Emit generic fallback arm (4th shape, non-object, Proxy, accessor, own meta)!
+            self.a.bind_label(fallback_lbl);
+            self.last_rax_vreg = None;
+            let mut fb_lbls = Vec::with_capacity(region_len);
+            for _ in 0..region_len {
+                fb_lbls.push(self.a.create_label());
+            }
+            self.split_arm_labels = Some(SplitArmLabels {
+                start_pc: region.start_pc,
+                end_pc: region.end_pc,
+                labels: fb_lbls,
+                after_lbl,
+            });
+            self.active_split_recv = None;
+            self.emit_shape_split_arm_body(region, None);
+
+            self.split_arm_labels = None;
+            self.active_split_recv = None;
+            self.last_rax_vreg = None;
+            self.a.bind_label(after_lbl);
+        }
+
+        fn emit_shape_split_arm_body(&mut self, region: ShapeSplitRegion, known_shape: Option<u32>) {
+            for p in region.start_pc..region.end_pc {
+                if self.plan.skip_pc[p] {
+                    self.last_rax_vreg = None;
+                    continue;
+                }
+                if p > region.start_pc {
+                    let lbl = self.active_pc_label(p);
+                    self.a.bind_label(lbl);
+                    if self.plan.is_jump_target[p] {
+                        self.last_rax_vreg = None;
+                    }
+                }
+                if self.plan.inline_plan.is_fused_get_prop(p) {
+                    self.last_rax_vreg = None;
+                    continue;
+                }
+                if let Some(fused) = self.plan.fused_add_bitor[p] {
+                    self.last_rax_vreg = None;
+                    self.emit_fused_add_bitor(fused);
+                    continue;
+                }
+                if let Some(site) = self.plan.inline_plan.site_at_pc(p).cloned() {
+                    self.last_rax_vreg = None;
+                    if let Some(sh) = known_shape {
+                        if site.is_method && site.arg_base == region.recv_reg {
+                            if let Some(mono_br) = site.branches.iter().find(|br| {
+                                br.known_this_shape == Some(sh)
+                                    || matches!(
+                                        br.guard,
+                                        InlineGuard::ReceiverShapeMethod { recv_shape, .. }
+                                        | InlineGuard::CalleeChunkAndRecvShape { recv_shape, .. }
+                                        if recv_shape == sh
+                                    )
+                            }) {
+                                let mut mono_site = site.clone();
+                                mono_site.branches = vec![mono_br.clone()];
+                                let is_pure = is_inline_branch_pure_for_cse(self.vm, mono_br);
+                                if !is_pure {
+                                    self.a.mov_mi64_sext(Reg::Rsp, self.split_recv_ptr_off, 0);
+                                    if let Some(ref mut s) = self.active_split_recv {
+                                        s.maybe_invalidated = true;
+                                    }
+                                }
+                                self.emit_inlined_call(p, &mono_site);
+                                continue;
+                            }
+                        }
+                    }
+                    let all_pure = site
+                        .branches
+                        .iter()
+                        .all(|b| is_inline_branch_pure_for_cse(self.vm, b));
+                    if !all_pure && self.active_split_recv.is_some() {
+                        self.a.mov_mi64_sext(Reg::Rsp, self.split_recv_ptr_off, 0);
+                        if let Some(ref mut s) = self.active_split_recv {
+                            s.maybe_invalidated = true;
+                        }
+                    }
+                    self.emit_inlined_call(p, &site);
+                    continue;
+                }
+
+                let ins = self.chunk.code[p];
+                if let (Some(sh), Some(split_state)) = (known_shape, self.active_split_recv) {
+                    if ins.op == Op::GetProp && ins.a == region.recv_reg {
+                        if let Some(ic) = self.chunk.prop_ics.get(ins.b as usize) {
+                            if let Some(kind) =
+                                bb_cse::resolve_unconditional_shape_prop(self.vm, sh, ic.atom)
+                            {
+                                self.last_rax_vreg = None;
+                                self.emit_split_known_get_prop(
+                                    p,
+                                    ins.dst,
+                                    region.recv_reg,
+                                    ins.b,
+                                    kind,
+                                    split_state.maybe_invalidated,
+                                );
+                                self.set_last_rax_if_unpinned(ins.dst);
+                                continue;
+                            }
+                        }
+                    }
+                    // Conservative invalidation if an interior op could mutate `recv_reg`'s shape!
+                    let may_mutate_shape = matches!(
+                        ins.op,
+                        Op::SetProp
+                            | Op::DefineProp
+                            | Op::DefineComputedProp
+                            | Op::SetElem
+                            | Op::Call
+                            | Op::CallThis
+                            | Op::CallSpread
+                            | Op::Construct
+                            | Op::SetGlobal
+                            | Op::SetUpvalue
+                    );
+                    if may_mutate_shape {
+                        self.a.mov_mi64_sext(Reg::Rsp, self.split_recv_ptr_off, 0);
+                        if let Some(ref mut s) = self.active_split_recv {
+                            s.maybe_invalidated = true;
+                        }
+                    }
+                }
+                self.emit_top_level_instr_with_last_def(p, ins);
+            }
+        }
+
+        /// Direct 1..3-instruction `GetProp` inside a specialized `ShapeSplitRegion` arm:
+        /// ZERO tag check, ZERO kind check, ZERO shape check, ZERO `LoopPropIcCell`!
+        fn emit_split_known_get_prop(
+            &mut self,
+            pc: usize,
+            dst: u16,
+            recv_reg: u16,
+            ic_idx: u16,
+            kind: KnownSlotKind,
+            maybe_invalidated: bool,
+        ) {
+            let needs_fallback = maybe_invalidated
+                || matches!(
+                    kind,
+                    KnownSlotKind::OwnOverflow { .. } | KnownSlotKind::ProtoOverflow { .. }
+                )
+                || kind.needs_proto_epoch();
+            let fallback = needs_fallback.then(|| self.a.create_label());
+            let done = self.a.create_label();
+
+            match kind {
+                KnownSlotKind::OwnInline { byte_off } => {
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.split_recv_ptr_off);
+                    if let Some(fb) = fallback {
+                        self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, fb);
+                    }
+                    self.a.mov_rm64(Reg::Rax, Reg::Rdx, byte_off);
+                }
+                KnownSlotKind::OwnOverflow { ov_idx, byte_off } => {
+                    let fb = fallback.unwrap();
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.split_recv_ptr_off);
+                    if maybe_invalidated {
+                        self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, fb);
+                    }
+                    self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
+                    self.a.cmp32_ri(Reg::Rax, -1);
+                    self.a.jcc(Cc::E, fb);
+                    self.a.shl_ri(Reg::Rax, 4);
+                    self.a
+                        .mov_rm64(Reg::Rcx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                    self.a.add_rr(Reg::Rax, Reg::Rcx);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rax, 8);
+                    self.a.cmp_ri(Reg::Rcx, ov_idx as i32);
+                    self.a.jcc(Cc::Be, fb);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, byte_off);
+                }
+                KnownSlotKind::ProtoInline {
+                    proto_oid,
+                    byte_off,
+                } => {
+                    let fb = fallback.unwrap();
+                    if maybe_invalidated {
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.split_recv_ptr_off);
+                        self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, fb);
+                    }
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                    self.a.mov_r_imm64(Reg::R8, self.plan.snapshot_ic_valid_epoch);
+                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.a.jcc(Cc::Ne, fb);
+                    self.a.mov_r_imm32(Reg::Rax, proto_oid);
+                    self.a.shl_ri(Reg::Rax, 6);
+                    self.a.add_rr(Reg::Rax, Reg::R12);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, byte_off);
+                }
+                KnownSlotKind::ProtoOverflow {
+                    proto_oid,
+                    ov_idx,
+                    byte_off,
+                } => {
+                    let fb = fallback.unwrap();
+                    if maybe_invalidated {
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.split_recv_ptr_off);
+                        self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, fb);
+                    }
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                    self.a.mov_r_imm64(Reg::R8, self.plan.snapshot_ic_valid_epoch);
+                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.a.jcc(Cc::Ne, fb);
+                    self.a.mov_r_imm32(Reg::Rax, proto_oid);
+                    self.a.shl_ri(Reg::Rax, 6);
+                    self.a.add_rr(Reg::Rax, Reg::R12);
+                    self.a.mov_rm32(Reg::Rax, Reg::Rax, 12);
+                    self.a.cmp32_ri(Reg::Rax, -1);
+                    self.a.jcc(Cc::E, fb);
+                    self.a.shl_ri(Reg::Rax, 4);
+                    self.a
+                        .mov_rm64(Reg::Rcx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                    self.a.add_rr(Reg::Rax, Reg::Rcx);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rax, 8);
+                    self.a.cmp_ri(Reg::Rcx, ov_idx as i32);
+                    self.a.jcc(Cc::Be, fb);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, byte_off);
+                }
+            }
+
+            self.a.bind_label(done);
+            self.store_reg_raw(dst, Reg::Rax);
+
+            if let Some(fb) = fallback {
+                self.a.enter_cold();
+                self.a.bind_label(fb);
+                self.emit_clear_cse_and_inline_on_slow(pc);
+                self.load_reg_raw(Reg::Rsi, recv_reg);
+                if self.may_be_u48(recv_reg) {
+                    self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                }
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rdx, ic_idx as u32);
+                self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
+                self.a
+                    .call_abs(jit_helpers::jit_get_prop_at as *const () as usize);
+                self.reload_objs_ptr();
+                self.check_exc(Reg::Rax);
+                self.a.jmp(done);
+                self.a.leave_cold();
+            }
+        }
+
+        /// Guarded strip-mined dense integer `Array` loop (`03_sieve_primes.js`!):
+        /// - `StoreConst`: 4-instruction inner loop (`mov [r8 + r11*8], r9; add r11d, r10d; cmp r11d, eax; jle`)
+        ///   + zero-overhead bulk grow-fill for `flags = []; for (let i = 0; i <= limit; i++) flags[i] = 1;`!
+        /// - `SumInt`: strip-mined `acc += flags[i]` with exact non-int / hole / i32-overflow bailout!
+        fn emit_fast_int_array_loop(&mut self, fast: FastIntArrayLoop) {
+            let fallback_lbl = self.a.create_label();
+            let finish_lbl = self.a.create_label();
+            let outer_lbl = self.a.create_label();
+            let inner_lbl = self.a.create_label();
+            let int_bail_lbl = self.a.create_label();
+
+            // 1. Entry interrupt / GC check
+            self.a
+                .mov_rm64(Reg::R10, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+            self.a.cmp_m32_i(Reg::R10, 0, 0);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+            self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+            self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+
+            // 2. Guard `arr_reg` is clean dense `ObjKind::Array`
+            self.load_reg_raw(Reg::Rax, fast.arr_reg);
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax); // save arr_bits
+
+            self.a.mov32_rr(Reg::R8, Reg::Rax);
+            self.a.shl_ri(Reg::R8, 6);
+            self.a.add_rr(Reg::R8, Reg::R12);
+            self.a.cmp_m8_i(Reg::R8, 4, ObjKind::Array as u8);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+            match fast.kind {
+                FastIntArrayKind::StoreConst { .. } => {
+                    self.a.cmp_m8_i(Reg::R8, 5, 0); // flags == 0 (not frozen/sealed/non-ext/own-meta)
+                    self.a.jcc(Cc::Ne, fallback_lbl);
+                }
+                FastIntArrayKind::SumInt { .. } => {
+                    self.a.test_m8_i(Reg::R8, 5, FLAG_HAS_OWN_META);
+                    self.a.jcc(Cc::Ne, fallback_lbl);
+                }
+            }
+            self.a.mov_rm32(Reg::Rcx, Reg::R8, 0);
+            self.a.cmp_rm32(Reg::Rcx, Reg::Rbx, VM_ARRAY_ROOT_SHAPE_OFF);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+
+            // Load ArrayHeader -> R8 = data ptr, Rsi = array len
+            self.a.mov_rm32(Reg::Rcx, Reg::R8, 8);
+            self.a.shl_ri(Reg::Rcx, 4);
+            self.a
+                .mov_rm64(Reg::Rdx, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+            self.a.add_rr(Reg::Rdx, Reg::Rcx);
+            self.a.mov_rm64(Reg::R8, Reg::Rdx, 0);
+            self.a.mov_rm64(Reg::Rsi, Reg::Rdx, 8);
+
+            // 3. Unbox `idx` -> R11d (`>= 0`) and `bound` -> Eax (`end_limit`, inclusive!)
+            if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                self.a.mov32_rr(Reg::R11, ri);
+            } else {
+                self.load_reg_raw(Reg::Rax, fast.idx_reg);
+                self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, fallback_lbl);
+                self.a.mov32_rr(Reg::R11, Reg::Rax);
+            }
+            self.a.test32_rr(Reg::R11, Reg::R11);
+            self.a.jcc(Cc::S, fallback_lbl);
+
+            if let Some(rb) = self.is_unboxed_i32(fast.bound_reg) {
+                self.a.mov32_rr(Reg::Rax, rb);
+            } else {
+                self.load_reg_raw(Reg::Rax, fast.bound_reg);
+                self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, fallback_lbl);
+                self.a.mov32_rr(Reg::Rax, Reg::Rax);
+            }
+            if !fast.inclusive {
+                self.a.cmp32_ri(Reg::Rax, i32::MIN);
+                self.a.jcc(Cc::E, self.pc_labels[fast.exit_pc]);
+                self.a.sub32_ri(Reg::Rax, 1);
+            }
+            // 0-iteration fast exit: if `idx > end_limit`, jump straight to `exit_pc`!
+            self.a.cmp32_rr(Reg::R11, Reg::Rax);
+            self.a.jcc(Cc::G, self.pc_labels[fast.exit_pc]);
+
+            // 4. Unbox `step` -> R10d (`> 0`), guard `end_limit <= i32::MAX - step`
+            match fast.step {
+                FastIntArrayStep::Const(k) => {
+                    self.a.mov_r_imm32(Reg::R10, k as u32);
+                }
+                FastIntArrayStep::Reg(sr) => {
+                    if let Some(rs) = self.is_unboxed_i32(sr) {
+                        self.a.mov32_rr(Reg::R10, rs);
+                    } else {
+                        self.load_reg_raw(Reg::Rdx, sr);
+                        self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                        self.a.shr_ri(Reg::Rcx, 48);
+                        self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                        self.a.jcc(Cc::Ne, fallback_lbl);
+                        self.a.mov32_rr(Reg::R10, Reg::Rdx);
+                    }
+                    self.a.test32_rr(Reg::R10, Reg::R10);
+                    self.a.jcc(Cc::Le, fallback_lbl);
+                }
+            }
+            self.a.mov_r_imm32(Reg::Rdx, i32::MAX as u32);
+            self.a.sub32_rr(Reg::Rdx, Reg::R10);
+            self.a.cmp32_rr(Reg::Rax, Reg::Rdx);
+            self.a.jcc(Cc::G, fallback_lbl);
+
+            // `Rdi` = zero-extended `end_limit` (`0 <= R11 <= Rdi <= i32::MAX - R10`)
+            self.a.mov32_rr(Reg::Rdi, Reg::Rax);
+
+            match fast.kind {
+                FastIntArrayKind::StoreConst { val_int } => {
+                    let try_grow = if fast.step == FastIntArrayStep::Const(1) {
+                        Some(self.a.create_label())
+                    } else {
+                        None
+                    };
+                    // Check `end_limit < arr_len`
+                    self.a.cmp_rr(Reg::Rdi, Reg::Rsi);
+                    self.a.jcc(Cc::Ae, try_grow.unwrap_or(fallback_lbl));
+
+                    // R8 = arr_ptr, R9 = val_bits, R10 = step, R11 = m, Rdi = end_limit, Rsi = int_ptr
+                    self.a.mov_r_imm64(Reg::R9, Value::from_int(val_int).bits());
+                    self.a
+                        .mov_rm64(Reg::Rsi, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+
+                    self.a.bind_label(outer_lbl);
+                    // chunk_end = min(end_limit, m + 4096 * step) in Rax (64-bit math avoids overflow!)
+                    self.a.mov_rr(Reg::Rcx, Reg::R10);
+                    self.a.shl_ri(Reg::Rcx, 12);
+                    self.a.add_rr(Reg::Rcx, Reg::R11);
+                    self.a.mov_rr(Reg::Rax, Reg::Rdi);
+                    self.a.cmp_rr(Reg::Rcx, Reg::Rax);
+                    self.a.cmovcc(Cc::B, Reg::Rax, Reg::Rcx);
+
+                    // 4-INSTRUCTION INNER LOOP!
+                    self.a.bind_label(inner_lbl);
+                    self.a.mov_mr64_sib(Reg::R8, Reg::R11, 8, 0, Reg::R9);
+                    self.a.add32_rr(Reg::R11, Reg::R10);
+                    self.a.cmp32_rr(Reg::R11, Reg::Rax);
+                    self.a.jcc(Cc::Le, inner_lbl);
+
+                    self.a.cmp32_rr(Reg::R11, Reg::Rdi);
+                    self.a.jcc(Cc::G, finish_lbl);
+                    self.a.cmp_m32_i(Reg::Rsi, 0, 0);
+                    self.a.jcc(Cc::Ne, int_bail_lbl);
+                    self.a.jmp(outer_lbl);
+
+                    self.a.bind_label(finish_lbl);
+                    if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                        self.a.mov32_rr(ri, Reg::R11);
+                    } else {
+                        self.box_int_zext(Reg::Rax, Reg::R11);
+                        self.store_reg_raw(fast.idx_reg, Reg::Rax);
+                    }
+                    self.a.jmp(self.pc_labels[fast.exit_pc]);
+
+                    self.a.enter_cold();
+                    if let Some(grow_lbl) = try_grow {
+                        self.a.bind_label(grow_lbl);
+                        // Bulk dense grow-fill ONLY when starting cleanly at index `0`!
+                        self.a.test32_rr(Reg::R11, Reg::R11);
+                        self.a.jcc(Cc::Ne, fallback_lbl);
+                        self.a.lea(Reg::Rdx, Reg::Rdi, 1); // new_len = end_limit + 1
+                        self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rdx);
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT_OFF);
+                        self.a
+                            .mov_r_imm64(Reg::Rcx, Value::from_int(val_int).bits());
+                        self.a
+                            .call_abs(loop_dense_array_grow_fill as *const () as usize);
+                        self.reload_objs_ptr();
+                        self.a.test32_rr(Reg::Rax, Reg::Rax);
+                        self.a.jcc(Cc::E, fallback_lbl);
+                        self.a.mov_rm32(Reg::R11, Reg::Rsp, TMP_SLOT2_OFF);
+                        self.a.jmp(finish_lbl);
+                    }
+                    self.a.bind_label(int_bail_lbl);
+                    if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                        self.a.mov32_rr(ri, Reg::R11);
+                    } else {
+                        self.box_int_zext(Reg::Rax, Reg::R11);
+                        self.store_reg_raw(fast.idx_reg, Reg::Rax);
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, 4096);
+                    self.a
+                        .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, self.exc_lbl);
+                    self.a.jmp(self.pc_labels[fast.hdr_pc]);
+                    self.a.leave_cold();
+                }
+                FastIntArrayKind::SumInt { acc_reg } => {
+                    let bail_sum_ovf = self.a.create_label();
+                    let bail_sum = self.a.create_label();
+
+                    // Check `end_limit < arr_len`
+                    self.a.cmp_rr(Reg::Rdi, Reg::Rsi);
+                    self.a.jcc(Cc::Ae, fallback_lbl);
+
+                    // Guard `acc_reg` is `TAG_INT` -> unbox into `R9d`
+                    self.load_reg_raw(Reg::Rax, acc_reg);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, fallback_lbl);
+                    self.a.mov32_rr(Reg::R9, Reg::Rax);
+
+                    self.a
+                        .mov_rm64(Reg::Rsi, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+
+                    self.a.bind_label(outer_lbl);
+                    self.a.mov_rr(Reg::Rcx, Reg::R10);
+                    self.a.shl_ri(Reg::Rcx, 12);
+                    self.a.add_rr(Reg::Rcx, Reg::R11);
+                    self.a.mov_rr(Reg::Rdx, Reg::Rdi);
+                    self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.cmovcc(Cc::B, Reg::Rdx, Reg::Rcx);
+
+                    self.a.bind_label(inner_lbl);
+                    self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::R11, 8, 0);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, bail_sum);
+                    self.a.add32_rr(Reg::R9, Reg::Rax);
+                    self.a.jcc(Cc::O, bail_sum_ovf);
+                    self.a.add32_rr(Reg::R11, Reg::R10);
+                    self.a.cmp32_rr(Reg::R11, Reg::Rdx);
+                    self.a.jcc(Cc::Le, inner_lbl);
+
+                    self.a.cmp32_rr(Reg::R11, Reg::Rdi);
+                    self.a.jcc(Cc::G, finish_lbl);
+                    self.a.cmp_m32_i(Reg::Rsi, 0, 0);
+                    self.a.jcc(Cc::Ne, int_bail_lbl);
+                    self.a.jmp(outer_lbl);
+
+                    self.a.bind_label(finish_lbl);
+                    self.a.mov32_rr(Reg::R9, Reg::R9);
+                    self.box_int_zext(Reg::Rax, Reg::R9);
+                    self.store_reg_raw(acc_reg, Reg::Rax);
+                    if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                        self.a.mov32_rr(ri, Reg::R11);
+                    } else {
+                        self.box_int_zext(Reg::Rax, Reg::R11);
+                        self.store_reg_raw(fast.idx_reg, Reg::Rax);
+                    }
+                    self.a.jmp(self.pc_labels[fast.exit_pc]);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(bail_sum_ovf);
+                    self.a.sub32_rr(Reg::R9, Reg::Rax);
+                    self.a.bind_label(bail_sum);
+                    self.a.mov32_rr(Reg::R9, Reg::R9);
+                    self.box_int_zext(Reg::Rax, Reg::R9);
+                    self.store_reg_raw(acc_reg, Reg::Rax);
+                    if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                        self.a.mov32_rr(ri, Reg::R11);
+                    } else {
+                        self.box_int_zext(Reg::Rax, Reg::R11);
+                        self.store_reg_raw(fast.idx_reg, Reg::Rax);
+                    }
+                    self.a.jmp(fallback_lbl);
+
+                    self.a.bind_label(int_bail_lbl);
+                    self.a.mov32_rr(Reg::R9, Reg::R9);
+                    self.box_int_zext(Reg::Rax, Reg::R9);
+                    self.store_reg_raw(acc_reg, Reg::Rax);
+                    if let Some(ri) = self.is_unboxed_i32(fast.idx_reg) {
+                        self.a.mov32_rr(ri, Reg::R11);
+                    } else {
+                        self.box_int_zext(Reg::Rax, Reg::R11);
+                        self.store_reg_raw(fast.idx_reg, Reg::Rax);
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, 4096);
+                    self.a
+                        .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ne, self.exc_lbl);
+                    self.a.jmp(self.pc_labels[fast.hdr_pc]);
+                    self.a.leave_cold();
+                }
+            }
+
+            self.a.bind_label(fallback_lbl);
+        }
+
+        /// Unboxed `Math.floor(a / b)` & `Math.floor(a * b)` fusion (`20_typescript_real_service`):
+        /// skips intermediate `emit_box_xmm_maybe_int`, stack store/reload, and `LoopCallIcCell`!
+        fn emit_fused_math_floor(&mut self, fused: FusedMathFloor) {
+            let slow = self.a.create_label();
+            let done = self.a.create_label();
+
+            // 1. Guard `fn_reg == TAG_OBJ | vm.orig_math_floor_oid`
+            self.load_reg_raw(Reg::Rax, fused.fn_reg);
+            self.a
+                .mov_r_imm64(Reg::Rcx, TAG_OBJ | (self.vm.orig_math_floor_oid as u64));
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::Ne, slow);
+
+            // 2. Unbox `a` -> Xmm0, `b` -> Xmm1
+            self.load_reg_raw(Reg::Rsi, fused.a);
+            self.load_reg_raw(Reg::Rdx, fused.b);
+            self.emit_unbox_num_to_xmm(
+                Xmm::Xmm0,
+                Reg::Rsi,
+                Reg::Rcx,
+                self.may_be_u48(fused.a),
+                slow,
+            );
+            self.emit_unbox_num_to_xmm(
+                Xmm::Xmm1,
+                Reg::Rdx,
+                Reg::Rcx,
+                self.may_be_u48(fused.b),
+                slow,
+            );
+
+            // 3. `divsd`/`mulsd` -> `roundsd(FLOOR)` -> `emit_box_xmm_maybe_int` directly!
+            match fused.arith_op {
+                Op::Div => self.a.divsd(Xmm::Xmm0, Xmm::Xmm1),
+                Op::Mul => self.a.mulsd(Xmm::Xmm0, Xmm::Xmm1),
+                _ => unreachable!(),
+            }
+            self.a.roundsd(Xmm::Xmm0, Xmm::Xmm0, ROUNDSD_FLOOR);
+            self.emit_box_xmm_maybe_int(Reg::Rax, Xmm::Xmm0, Xmm::Xmm1, Reg::Rcx);
+
+            self.a.bind_label(done);
+            self.store_reg_raw(fused.dst, Reg::Rax);
+            self.set_last_rax_if_unpinned(fused.dst);
+
+            // Cold exact fallback (monkey-patched `Math.floor`, `valueOf()`, `BigInt`, etc.)
+            self.a.enter_cold();
+            self.a.bind_label(slow);
+            self.emit_clear_cse_and_inline_on_slow(fused.call_pc);
+            self.load_reg_raw(Reg::Rsi, fused.a);
+            self.load_reg_raw(Reg::Rdx, fused.b);
+            if self.may_be_u48(fused.a) {
+                self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+            }
+            if self.may_be_u48(fused.b) {
+                self.emit_canon_u48_inline(Reg::Rdx, Reg::Rcx);
+            }
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            let arith_helper = match fused.arith_op {
+                Op::Div => jit_helpers::jit_div as *const () as usize,
+                Op::Mul => jit_helpers::jit_mul as *const () as usize,
+                _ => unreachable!(),
+            };
+            self.a.call_abs(arith_helper);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.mov_mr64(Reg::R13, (fused.tmp_reg as i32) * 8, Reg::Rax);
+
+            self.load_reg_raw(Reg::Rsi, fused.fn_reg);
+            if self.may_be_u48(fused.fn_reg) {
+                self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+            }
+            self.load_reg_raw(Reg::Rdx, fused.recv_reg);
+            if self.may_be_u48(fused.recv_reg) {
+                self.emit_canon_u48_inline(Reg::Rdx, Reg::Rcx);
+            }
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rcx, Reg::R13, (fused.tmp_reg as i32) * 8);
+            self.a.mov_r_imm32(Reg::R8, 1);
+            self.a.mov_r_imm64(Reg::R9, self.site_val(fused.call_pc));
+            self.a
+                .call_abs(jit_helpers::jit_call_at as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.jmp(done);
+            self.a.leave_cold();
+        }
+
+        /// Local Scalar Replacement of Aggregates (`{ value, issues }` in `L5_zod`):
+        /// 0 heap allocations on valid hot path; lazy materialization only on cold error escape!
+        fn emit_sroa_action(&mut self, action: SroaPcAction) {
+            match action {
+                SroaPcAction::None | SroaPcAction::AliasMove => {}
+                SroaPcAction::Alloc {
+                    sroa_idx,
+                    base_reg,
+                    field_count,
+                    obj_reg,
+                } => {
+                    let info = self.plan.sroa_slots[sroa_idx as usize];
+                    for k in 0..(field_count as u16) {
+                        self.load_reg_canon(Reg::Rax, base_reg + k, Reg::Rcx);
+                        self.a.mov_mr64(
+                            Reg::R13,
+                            ((info.scalar_base + k) as i32) * 8,
+                            Reg::Rax,
+                        );
+                    }
+                    self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                    self.store_reg_raw(obj_reg, Reg::Rax);
+                }
+                SroaPcAction::GetField {
+                    sroa_idx,
+                    field_slot,
+                    dst,
+                } => {
+                    let info = self.plan.sroa_slots[sroa_idx as usize];
+                    self.a.mov_rm64(
+                        Reg::Rax,
+                        Reg::R13,
+                        ((info.scalar_base + field_slot as u16) as i32) * 8,
+                    );
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+                }
+                SroaPcAction::SetField {
+                    sroa_idx,
+                    field_slot,
+                    val_reg,
+                } => {
+                    let info = self.plan.sroa_slots[sroa_idx as usize];
+                    self.load_reg_canon(Reg::Rax, val_reg, Reg::Rcx);
+                    self.a.mov_mr64(
+                        Reg::R13,
+                        ((info.scalar_base + field_slot as u16) as i32) * 8,
+                        Reg::Rax,
+                    );
+                }
+                SroaPcAction::ColdMaterializeAndExit { sroa_idx, is_throw } => {
+                    let info = self.plan.sroa_slots[sroa_idx as usize];
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, self.active_chunk_idx() as u32);
+                    self.a.mov_r_imm32(Reg::Rdx, info.site_idx as u32);
+                    self.a
+                        .lea(Reg::Rcx, Reg::R13, (info.scalar_base as i32) * 8);
+                    self.a.mov_r_imm32(Reg::R8, info.field_count as u32);
+                    self.a
+                        .call_abs(jit_helpers::jit_new_object_literal as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    if is_throw {
+                        self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a
+                            .call_abs(jit_v06_helpers::jit_throw as *const () as usize);
+                        self.a.jmp(self.exc_lbl);
+                    } else {
+                        let ret_lbl = self.active_return_lbl();
+                        self.a.jmp(ret_lbl);
+                    }
+                }
+            }
+        }
+
+        /// Non-escaping `m = re.exec(str)` stack-span fast path (`08_regexp_log_parser`!):
+        /// calls W1-C's `jit_regexp_exec_spans_fast` directly into a 128 B stack buffer (0 allocs!).
+        fn emit_vmatch_exec(&mut self, vm_plan: &VirtualMatchPlan) {
+            let slow_exec = self.a.create_label();
+            let no_match = self.a.create_label();
+            let done = self.a.create_label();
+
+            // 1. Guard `fn_reg == TAG_OBJ | vm.orig_regexp_exec_oid`
+            self.load_reg_raw(Reg::Rax, vm_plan.fn_reg);
+            self.a
+                .mov_r_imm64(Reg::Rcx, TAG_OBJ | (self.vm.orig_regexp_exec_oid as u64));
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::Ne, slow_exec);
+
+            // 2. Load `re_bits` (Rsi) & `str_bits` (Rdx), stash for downstream capture uses
+            self.load_reg_canon(Reg::Rsi, vm_plan.re_reg, Reg::Rcx);
+            self.load_reg_canon(Reg::Rdx, vm_plan.str_reg, Reg::Rcx);
+            self.a.mov_mr64(Reg::Rsp, self.vmatch_off + 144, Reg::Rsi);
+            self.a.mov_mr64(Reg::Rsp, self.vmatch_off + 128, Reg::Rdx);
+
+            // 3. Call `jit_regexp_exec_spans_fast(vm, re_bits, str_bits, &mut caps[0], 16)`
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rcx, Reg::Rsp, self.vmatch_off);
+            self.a.mov_r_imm32(Reg::R8, 16);
+            self.a
+                .call_abs(jit_regexp_exec_spans_fast as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.mov_mr32(Reg::Rsp, self.vmatch_off + 136, Reg::Rax);
+
+            self.a.cmp32_ri(Reg::Rax, -2);
+            self.a.jcc(Cc::E, slow_exec);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::S, no_match);
+
+            // Virtual match hit: store `Value::TRUE` placeholder (behaves identically to match Array
+            // on `!== null`, `=== null`, `if (m)`, `if (!m)`, `??`)!
+            self.a.mov_r_imm64(Reg::Rax, Value::TRUE.bits());
+            self.a.bind_label(done);
+            self.store_reg_raw(vm_plan.m_reg, Reg::Rax);
+            self.set_last_rax_if_unpinned(vm_plan.m_reg);
+
+            self.a.enter_cold();
+            self.a.bind_label(no_match);
+            self.a.mov_r_imm64(Reg::Rax, Value::NULL.bits());
+            self.a.jmp(done);
+
+            self.a.bind_label(slow_exec);
+            self.emit_clear_cse_and_inline_on_slow(vm_plan.exec_pc);
+            self.a.mov_mi32(Reg::Rsp, self.vmatch_off + 136, -2);
+            self.load_reg_raw(Reg::Rax, vm_plan.str_reg);
+            if self.may_be_u48(vm_plan.str_reg) {
+                self.emit_canon_u48_inline(Reg::Rax, Reg::Rcx);
+            }
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+            self.load_reg_raw(Reg::Rsi, vm_plan.fn_reg);
+            if self.may_be_u48(vm_plan.fn_reg) {
+                self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+            }
+            self.load_reg_raw(Reg::Rdx, vm_plan.re_reg);
+            if self.may_be_u48(vm_plan.re_reg) {
+                self.emit_canon_u48_inline(Reg::Rdx, Reg::Rcx);
+            }
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+            self.a.mov_r_imm32(Reg::R8, 1);
+            self.a
+                .mov_r_imm64(Reg::R9, self.site_val(vm_plan.exec_pc));
+            self.a
+                .call_abs(jit_helpers::jit_call_at as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.jmp(done);
+            self.a.leave_cold();
+        }
+
+        /// Zero-allocation consumer of `VirtualMatch` (`Number(m[k])`, `m[k].length`, or `m[k]` slice).
+        fn emit_vmatch_use(
+            &mut self,
+            pc: usize,
+            vm_plan: &VirtualMatchPlan,
+            use_kind: VMatchUseKind,
+        ) {
+            match use_kind {
+                VMatchUseKind::ParseNumber {
+                    cap_idx,
+                    num_fn_reg,
+                    dst,
+                } => {
+                    let slow_mat = self.a.create_label();
+                    let slow_num = self.a.create_label();
+                    let ret_nan = self.a.create_label();
+                    let done = self.a.create_label();
+
+                    // 1. Guard `num_fn_reg == TAG_OBJ | number_ctor_oid`
+                    self.load_reg_raw(Reg::Rax, num_fn_reg);
+                    self.a
+                        .mov_r_imm64(Reg::Rcx, TAG_OBJ | (vm_plan.number_ctor_oid as u64));
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, slow_num);
+
+                    // 2. Check `cap_count`: `<= 0` -> materialized/null fallback; `<= cap_idx` -> NaN!
+                    self.a.mov_rm32(Reg::Rax, Reg::Rsp, self.vmatch_off + 136);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Le, slow_mat);
+                    self.a.cmp32_ri(Reg::Rax, cap_idx as i32);
+                    self.a.jcc(Cc::Le, ret_nan);
+
+                    // 3. Call `jit_parse_ascii_span_number(vm, str_bits, caps[2k], caps[2k+1])`!
+                    let cap_off = self.vmatch_off + (cap_idx as i32) * 8;
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, self.vmatch_off + 128);
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rsp, cap_off);
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rsp, cap_off + 4);
+                    self.a
+                        .call_abs(jit_parse_ascii_span_number as *const () as usize);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, slow_num);
+
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(ret_nan);
+                    self.a.mov_r_imm64(Reg::Rax, Value::NAN.bits());
+                    self.a.jmp(done);
+
+                    // Monkey-patched `Number` or non-ASCII span while virtual match is active:
+                    self.a.bind_label(slow_num);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.a.mov_rm32(Reg::Rax, Reg::Rsp, self.vmatch_off + 136);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Le, slow_mat);
+                    let num_have_elem = self.a.create_label();
+                    self.a.cmp32_ri(Reg::Rax, cap_idx as i32);
+                    let num_undef = self.a.create_label();
+                    self.a.jcc(Cc::Le, num_undef);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, self.vmatch_off + 128);
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rsp, cap_off);
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rsp, cap_off + 4);
+                    self.a.call_abs(loop_vmatch_slice as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.jmp(num_have_elem);
+
+                    self.a.bind_label(num_undef);
+                    self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+
+                    self.a.bind_label(num_have_elem);
+                    self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+                    self.load_reg_raw(Reg::Rsi, num_fn_reg);
+                    if self.may_be_u48(num_fn_reg) {
+                        self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm64(Reg::Rdx, Value::UNDEFINED.bits());
+                    self.a.lea(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+                    self.a.mov_r_imm32(Reg::R8, 1);
+                    self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
+                    self.a
+                        .call_abs(jit_helpers::jit_call_at as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+
+                    // Materialized fallback (`cap_count == -2` or `-1` null):
+                    self.a.bind_label(slow_mat);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_raw(Reg::Rsi, vm_plan.m_reg);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .mov_r_imm64(Reg::Rdx, Value::from_int(cap_idx as i32).bits());
+                    self.a
+                        .call_abs(jit_helpers::jit_get_elem as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(num_have_elem);
+                    self.a.leave_cold();
+                }
+                VMatchUseKind::CapLength { cap_idx, dst } => {
+                    let slow_mat = self.a.create_label();
+                    let throw_undef = self.a.create_label();
+                    let done = self.a.create_label();
+
+                    self.a.mov_rm32(Reg::Rax, Reg::Rsp, self.vmatch_off + 136);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Le, slow_mat);
+                    self.a.cmp32_ri(Reg::Rax, cap_idx as i32);
+                    self.a.jcc(Cc::Le, throw_undef);
+
+                    let cap_off = self.vmatch_off + (cap_idx as i32) * 8;
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rsp, cap_off);
+                    self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                    self.a.jcc(Cc::S, throw_undef);
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rsp, cap_off + 4);
+                    self.a.sub32_rr(Reg::Rdx, Reg::Rcx);
+                    self.box_int_zext(Reg::Rax, Reg::Rdx);
+
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(throw_undef);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm64(Reg::Rsi, Value::UNDEFINED.bits());
+                    self.a
+                        .call_abs(jit_helpers::jit_get_length as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+
+                    self.a.bind_label(slow_mat);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_raw(Reg::Rsi, vm_plan.m_reg);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .mov_r_imm64(Reg::Rdx, Value::from_int(cap_idx as i32).bits());
+                    self.a
+                        .call_abs(jit_helpers::jit_get_elem as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_helpers::jit_get_length as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                }
+                VMatchUseKind::ReadCapStr { cap_idx, dst } => {
+                    let slow_mat = self.a.create_label();
+                    let ret_undef = self.a.create_label();
+                    let done = self.a.create_label();
+
+                    self.a.mov_rm32(Reg::Rax, Reg::Rsp, self.vmatch_off + 136);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Le, slow_mat);
+                    self.a.cmp32_ri(Reg::Rax, cap_idx as i32);
+                    self.a.jcc(Cc::Le, ret_undef);
+
+                    let cap_off = self.vmatch_off + (cap_idx as i32) * 8;
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, self.vmatch_off + 128);
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rsp, cap_off);
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rsp, cap_off + 4);
+                    self.a.call_abs(loop_vmatch_slice as *const () as usize);
+                    self.reload_objs_ptr();
+
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(ret_undef);
+                    self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                    self.a.jmp(done);
+
+                    self.a.bind_label(slow_mat);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_raw(Reg::Rsi, vm_plan.m_reg);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .mov_r_imm64(Reg::Rdx, Value::from_int(cap_idx as i32).bits());
+                    self.a
+                        .call_abs(jit_helpers::jit_get_elem as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                }
+            }
         }
 
         /// Guarded 4× unrolled unboxed-i32 super-loop for `for (; i < bound; i++) acc = (acc + i) | 0`.
@@ -4169,8 +5885,30 @@ impl<'a> LoopEmitter<'a> {
                     self.reload_objs_ptr();
                     self.store_reg_raw(ins.dst, Reg::Rax);
                 }
-                Op::Call => self.emit_call(pc, false, ins.dst, ins.a, ins.b, ins.flags),
-                Op::CallThis => self.emit_call(pc, true, ins.dst, ins.a, ins.b, ins.flags),
+                Op::Call | Op::CallThis => {
+                    // Soundness guard for `PureNative` CSE preservation: if `fn_reg` was
+                    // monkey-patched (no longer the expected built-in `NativeFn`), clear live CSE
+                    // slots right before calling (3 insns on hot path, 0 bytes if no CSE live!).
+                    if self.inline_stack.is_empty() {
+                        let exp_oid = self
+                            .plan
+                            .pure_native_expected_oid
+                            .get(pc)
+                            .copied()
+                            .unwrap_or(u32::MAX);
+                        let slow_mask = self.active_slow_clear_mask(pc);
+                        if exp_oid != u32::MAX && slow_mask != 0 {
+                            let ok = self.a.create_label();
+                            self.load_reg_raw(Reg::Rax, ins.a);
+                            self.a.mov_r_imm64(Reg::Rcx, TAG_OBJ | (exp_oid as u64));
+                            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                            self.a.jcc(Cc::E, ok);
+                            self.emit_clear_cse_and_inline_on_slow(pc);
+                            self.a.bind_label(ok);
+                        }
+                    }
+                    self.emit_call(pc, ins.op == Op::CallThis, ins.dst, ins.a, ins.b, ins.flags);
+                }
                 Op::CallSpread => {
                     let is_method = u32::from(ins.flags != 0);
                     self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx); // callee
@@ -4324,53 +6062,96 @@ impl<'a> LoopEmitter<'a> {
                     self.store_reg_raw(ins.dst, Reg::Rax);
                 }
                 Op::IterInit => {
-                    let slot = self.fast_iter_slot_for(ins.dst);
-                    if ins.flags == 0 && slot >= 0 {
-                        let it_off = self.iters_off + (slot as i32) * 16;
-                        let slow_init = self.a.create_label();
-                        let done = self.a.create_label();
-                        self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                    if ins.flags == 0 {
+                        if let Some(slot) = self.active_stack_iter_slot(pc) {
+                            let it_off = self.iters_off + (slot as i32) * 16;
+                            let try_set_or_gen = self.a.create_label();
+                            let try_gen = self.a.create_label();
+                            let slow_init = self.a.create_label();
+                            let done = self.a.create_label();
+                            self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
 
-                        self.a.mov_rr(Reg::Rcx, Reg::Rsi);
-                        self.a.shr_ri(Reg::Rcx, 48);
-                        self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
-                        self.a.jcc(Cc::Ne, slow_init);
+                            self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+                            self.a.shr_ri(Reg::Rcx, 48);
+                            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                            self.a.jcc(Cc::Ne, slow_init);
 
-                        self.a.mov32_rr(Reg::Rdx, Reg::Rsi);
-                        self.a.shl_ri(Reg::Rdx, 6);
-                        self.a.add_rr(Reg::Rdx, Reg::R12);
-                        self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Array as u8);
-                        self.a.jcc(Cc::Ne, slow_init);
-                        self.a.test_m8_i(Reg::Rdx, 5, FLAG_IS_ITERATOR);
-                        self.a.jcc(Cc::Ne, slow_init);
-                        self.a.mov_rm32(Reg::Rcx, Reg::Rdx, 0);
-                        self.a.cmp_rm32(Reg::Rcx, Reg::Rbx, VM_ARRAY_ROOT_SHAPE_OFF);
-                        self.a.jcc(Cc::Ne, slow_init);
+                            self.a.mov32_rr(Reg::Rdx, Reg::Rsi);
+                            self.a.shl_ri(Reg::Rdx, 6);
+                            self.a.add_rr(Reg::Rdx, Reg::R12);
+                            self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Array as u8);
+                            self.a.jcc(Cc::Ne, try_set_or_gen);
+                            self.a.test_m8_i(Reg::Rdx, 5, FLAG_IS_ITERATOR);
+                            self.a.jcc(Cc::Ne, slow_init);
+                            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, 0);
+                            self.a.cmp_rm32(Reg::Rcx, Reg::Rbx, VM_ARRAY_ROOT_SHAPE_OFF);
+                            self.a.jcc(Cc::Ne, slow_init);
 
-                        self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
-                        self.a.jcc(Cc::Ne, slow_init);
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a
-                            .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
-                        self.a.jcc(Cc::Ne, slow_init);
+                            self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+                            self.a.jcc(Cc::Ne, slow_init);
+                            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                            self.a
+                                .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
+                            self.a.jcc(Cc::Ne, slow_init);
 
-                        // Zero-alloc dense array stack iterator!
-                        self.a.mov_mr64(Reg::Rsp, it_off, Reg::Rsi);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off + 8, 0);
-                        self.store_reg_raw(ins.dst, Reg::Rsi);
+                            // Zero-alloc dense array stack iterator!
+                            self.a.mov_mr64(Reg::Rsp, it_off, Reg::Rsi);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off + 8, 0);
+                            self.store_reg_raw(ins.dst, Reg::Rsi);
 
-                        self.a.bind_label(done);
+                            self.a.bind_label(done);
 
-                        self.a.enter_cold();
-                        self.a.bind_label(slow_init);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.a.call_abs(loop_iter_init as *const () as usize);
-                        self.reload_objs_ptr();
-                        self.check_exc(Reg::Rax);
-                        self.store_reg_raw(ins.dst, Reg::Rax);
-                        self.a.jmp(done);
-                        self.a.leave_cold();
+                            self.a.enter_cold();
+                            // Clean `ObjKind::Set` & 1-deep `ObjKind::Generator` zero-alloc stack iterators!
+                            self.a.bind_label(try_set_or_gen);
+                            self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Set as u8);
+                            self.a.jcc(Cc::Ne, try_gen);
+                            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rsi);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a
+                                .call_abs(loop_set_iter_init_check as *const () as usize);
+                            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a.test32_rr(Reg::Rax, Reg::Rax);
+                            self.a.jcc(Cc::E, slow_init);
+                            self.a.mov_mr64(Reg::Rsp, it_off, Reg::Rsi);
+                            self.a.mov_r_imm64(Reg::Rcx, STACK_ITER_TAG_SET);
+                            self.a.mov_mr64(Reg::Rsp, it_off + 8, Reg::Rcx);
+                            self.store_reg_raw(ins.dst, Reg::Rsi);
+                            self.a.jmp(done);
+
+                            self.a.bind_label(try_gen);
+                            self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Generator as u8);
+                            self.a.jcc(Cc::Ne, slow_init);
+                            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rsi);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a
+                                .call_abs(loop_gen_iter_init_check as *const () as usize);
+                            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a.test32_rr(Reg::Rax, Reg::Rax);
+                            self.a.jcc(Cc::E, slow_init);
+                            self.a.mov_mr64(Reg::Rsp, it_off, Reg::Rsi);
+                            self.a.mov_r_imm64(Reg::Rcx, STACK_ITER_TAG_GEN);
+                            self.a.mov_mr64(Reg::Rsp, it_off + 8, Reg::Rcx);
+                            self.store_reg_raw(ins.dst, Reg::Rsi);
+                            self.a.jmp(done);
+
+                            self.a.bind_label(slow_init);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.call_abs(loop_iter_init as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.check_exc(Reg::Rax);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.jmp(done);
+                            self.a.leave_cold();
+                        } else {
+                            self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.call_abs(loop_iter_init as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.check_exc(Reg::Rax);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                        }
                     } else {
                         self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
                         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -4381,89 +6162,172 @@ impl<'a> LoopEmitter<'a> {
                     }
                 }
                 Op::IterNext => {
-                    let slot = self.fast_iter_slot_for(ins.a);
-                    if ins.flags == 0 && slot >= 0 {
-                        let it_off = self.iters_off + (slot as i32) * 16;
-                        let exhausted = self.a.create_label();
-                        let materialize_slow = self.a.create_label();
-                        let slow_next = self.a.create_label();
-                        let call_slow_next = self.a.create_label();
-                        let done = self.a.create_label();
+                    if ins.flags == 0 {
+                        if let Some(slot) = self.active_stack_iter_slot(pc) {
+                            let it_off = self.iters_off + (slot as i32) * 16;
+                            let exhausted = self.a.create_label();
+                            let set_or_gen_next = self.a.create_label();
+                            let gen_next = self.a.create_label();
+                            let materialize_slow = self.a.create_label();
+                            let materialize_set_slow = self.a.create_label();
+                            let slow_next = self.a.create_label();
+                            let call_slow_next = self.a.create_label();
+                            let done = self.a.create_label();
 
-                        self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
-                        self.a.test_rr(Reg::R8, Reg::R8);
-                        self.a.jcc(Cc::E, slow_next);
+                            self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
+                            self.a.test_rr(Reg::R8, Reg::R8);
+                            self.a.jcc(Cc::E, slow_next);
 
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a
-                            .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
-                        self.a.jcc(Cc::Ne, materialize_slow);
-                        self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
-                        self.a.jcc(Cc::Ne, materialize_slow);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                            self.a.shr_ri(Reg::Rcx, 62);
+                            self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                            self.a.jcc(Cc::Ne, set_or_gen_next);
 
-                        self.a.mov32_rr(Reg::Rcx, Reg::R8);
-                        self.a.shl_ri(Reg::Rcx, 6);
-                        self.a.mov_rm32_sib(Reg::Rcx, Reg::R12, Reg::Rcx, 1, 8);
-                        self.a.shl_ri(Reg::Rcx, 4);
-                        self.a
-                            .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
-                        self.a.add_rr(Reg::R9, Reg::Rcx);
-                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
-                        self.a.cmp_rm64(Reg::Rdx, Reg::R9, 8);
-                        self.a.jcc(Cc::Ae, exhausted);
+                            // Tag 0: Dense Array fast path
+                            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                            self.a
+                                .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
+                            self.a.jcc(Cc::Ne, materialize_slow);
+                            self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+                            self.a.jcc(Cc::Ne, materialize_slow);
 
-                        self.a.mov_rm64(Reg::R9, Reg::R9, 0);
-                        self.a.mov_rm64_sib(Reg::Rax, Reg::R9, Reg::Rdx, 8, 0);
-                        self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-                        self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-                        self.a.jcc(Cc::E, materialize_slow);
+                            self.a.mov32_rr(Reg::Rcx, Reg::R8);
+                            self.a.shl_ri(Reg::Rcx, 6);
+                            self.a.mov_rm32_sib(Reg::Rcx, Reg::R12, Reg::Rcx, 1, 8);
+                            self.a.shl_ri(Reg::Rcx, 4);
+                            self.a
+                                .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                            self.a.add_rr(Reg::R9, Reg::Rcx);
+                            self.a.cmp_rm64(Reg::Rdx, Reg::R9, 8);
+                            self.a.jcc(Cc::Ae, exhausted);
 
-                        self.a.add_ri(Reg::Rdx, 1);
-                        self.a.mov_mr64(Reg::Rsp, it_off + 8, Reg::Rdx);
-                        self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
-                        self.store_reg_raw(ins.b, Reg::Rdx);
-                        self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.mov_rm64(Reg::R9, Reg::R9, 0);
+                            self.a.mov_rm64_sib(Reg::Rax, Reg::R9, Reg::Rdx, 8, 0);
+                            self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                            self.a.jcc(Cc::E, materialize_slow);
 
-                        self.a.bind_label(done);
+                            self.a.add_ri(Reg::Rdx, 1);
+                            self.a.mov_mr64(Reg::Rsp, it_off + 8, Reg::Rdx);
+                            self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
 
-                        self.a.enter_cold();
-                        self.a.bind_label(exhausted);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
-                        self.store_reg_raw(ins.b, Reg::Rdx);
-                        self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                        self.store_reg_raw(ins.dst, Reg::Rax);
-                        self.a.jmp(done);
+                            self.a.bind_label(done);
 
-                        self.a.bind_label(materialize_slow);
-                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
-                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
-                        self.a
-                            .call_abs(jit_materialize_array_iter as *const () as usize);
-                        self.reload_objs_ptr();
-                        self.store_reg_raw(ins.a, Reg::Rax);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.mov_rr(Reg::Rsi, Reg::Rax);
-                        self.a.jmp(call_slow_next);
+                            self.a.enter_cold();
+                            // Tag 1 (`Set`) & Tag 2 (`Generator`) zero-alloc stack steppers!
+                            self.a.bind_label(set_or_gen_next);
+                            self.a.cmp32_ri(Reg::Rcx, 1);
+                            self.a.jcc(Cc::Ne, gen_next);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rr(Reg::Rsi, Reg::R8);
+                            self.a.lea(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a.lea(Reg::Rcx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a
+                                .call_abs(loop_set_iter_next_fast as *const () as usize);
+                            self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                            self.a.jcc(Cc::E, materialize_set_slow);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            let set_not_done = self.a.create_label();
+                            self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
+                            self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+                            self.a.jcc(Cc::Ne, set_not_done);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.bind_label(set_not_done);
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.jmp(done);
 
-                        self.a.bind_label(slow_next);
-                        self.load_reg_raw(Reg::Rsi, ins.a);
-                        if self.may_be_u48(ins.a) {
-                            self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                            self.a.bind_label(gen_next);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rr(Reg::Rsi, Reg::R8);
+                            self.a.lea(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a
+                                .call_abs(loop_gen_iter_next_fast as *const () as usize);
+                            self.reload_objs_ptr();
+                            let gen_fallback = self.a.create_label();
+                            self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                            self.a.jcc(Cc::E, gen_fallback);
+                            self.check_exc(Reg::Rax);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            let gen_not_done = self.a.create_label();
+                            self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
+                            self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+                            self.a.jcc(Cc::Ne, gen_not_done);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.bind_label(gen_not_done);
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.jmp(done);
+
+                            self.a.bind_label(gen_fallback);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.jmp(slow_next);
+
+                            self.a.bind_label(exhausted);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.jmp(done);
+
+                            self.a.bind_label(materialize_set_slow);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a
+                                .call_abs(loop_materialize_set_iter as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.store_reg_raw(ins.a, Reg::Rax);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                            self.a.jmp(call_slow_next);
+
+                            self.a.bind_label(materialize_slow);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a
+                                .call_abs(jit_materialize_array_iter as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.store_reg_raw(ins.a, Reg::Rax);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                            self.a.jmp(call_slow_next);
+
+                            self.a.bind_label(slow_next);
+                            self.load_reg_raw(Reg::Rsi, ins.a);
+                            if self.may_be_u48(ins.a) {
+                                self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                            }
+
+                            self.a.bind_label(call_slow_next);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.lea(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a.call_abs(loop_iter_next as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.check_exc(Reg::Rax);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
+                            self.a.jmp(done);
+                            self.a.leave_cold();
+                        } else {
+                            self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.lea(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.a.call_abs(loop_iter_next as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.check_exc(Reg::Rax);
+                            self.store_reg_raw(ins.dst, Reg::Rax);
                         }
-
-                        self.a.bind_label(call_slow_next);
-                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.a.lea(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
-                        self.a.call_abs(loop_iter_next as *const () as usize);
-                        self.reload_objs_ptr();
-                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
-                        self.store_reg_raw(ins.b, Reg::Rdx);
-                        self.check_exc(Reg::Rax);
-                        self.store_reg_raw(ins.dst, Reg::Rax);
-                        self.a.jmp(done);
-                        self.a.leave_cold();
                     } else {
                         self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
                         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -4477,72 +6341,108 @@ impl<'a> LoopEmitter<'a> {
                     }
                 }
                 Op::IterClose => {
-                    let slot = self.fast_iter_slot_for(ins.a);
-                    if (ins.flags & 2) == 0 && slot >= 0 {
-                        let it_off = self.iters_off + (slot as i32) * 16;
-                        let already_done = self.a.create_label();
-                        let materialize_close = self.a.create_label();
-                        let slow_close = self.a.create_label();
-                        let call_slow_close = self.a.create_label();
-                        let done = self.a.create_label();
+                    if (ins.flags & 2) == 0 {
+                        if let Some(slot) = self.active_stack_iter_slot(pc) {
+                            let it_off = self.iters_off + (slot as i32) * 16;
+                            let already_done = self.a.create_label();
+                            let gen_close = self.a.create_label();
+                            let materialize_close = self.a.create_label();
+                            let materialize_set_close = self.a.create_label();
+                            let slow_close = self.a.create_label();
+                            let call_slow_close = self.a.create_label();
+                            let done = self.a.create_label();
 
-                        self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
-                        self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
-                        self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
-                        self.a.jcc(Cc::E, already_done);
+                            self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
+                            self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
+                            self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+                            self.a.jcc(Cc::E, already_done);
 
-                        self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
-                        self.a.test_rr(Reg::R8, Reg::R8);
-                        self.a.jcc(Cc::E, slow_close);
+                            self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
+                            self.a.test_rr(Reg::R8, Reg::R8);
+                            self.a.jcc(Cc::E, slow_close);
 
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a
-                            .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
-                        self.a.jcc(Cc::Ne, materialize_close);
+                            // Generator (`tag == 2`) ALWAYS invokes `.return()` when closed early!
+                            self.a.mov_rm64(Reg::R9, Reg::Rsp, it_off + 8);
+                            self.a.shr_ri(Reg::R9, 62);
+                            self.a.cmp32_ri(Reg::R9, 2);
+                            self.a.jcc(Cc::E, gen_close);
 
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
-                        self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                            self.a
+                                .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
+                            self.a.jcc(Cc::Ne, materialize_close);
 
-                        self.a.bind_label(done);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
+                            self.store_reg_raw(ins.b, Reg::Rdx);
 
-                        self.a.enter_cold();
-                        self.a.bind_label(materialize_close);
-                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.a.mov_rr(Reg::Rsi, Reg::R8);
-                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
-                        self.a
-                            .call_abs(jit_materialize_array_iter as *const () as usize);
-                        self.reload_objs_ptr();
-                        self.store_reg_raw(ins.a, Reg::Rax);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.mov_rr(Reg::Rsi, Reg::Rax);
-                        self.load_reg_raw(Reg::Rdx, ins.b);
-                        if self.may_be_u48(ins.b) {
-                            self.emit_canon_u48_inline(Reg::Rdx, Reg::Rcx);
+                            self.a.bind_label(done);
+
+                            self.a.enter_cold();
+                            self.a.bind_label(gen_close);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.jmp(slow_close);
+
+                            self.a.bind_label(materialize_close);
+                            self.a.cmp32_ri(Reg::R9, 1);
+                            self.a.jcc(Cc::E, materialize_set_close);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rr(Reg::Rsi, Reg::R8);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a
+                                .call_abs(jit_materialize_array_iter as *const () as usize);
+                            let after_mat_close = self.a.create_label();
+                            self.a.jmp(after_mat_close);
+
+                            self.a.bind_label(materialize_set_close);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_rr(Reg::Rsi, Reg::R8);
+                            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                            self.a
+                                .call_abs(loop_materialize_set_iter as *const () as usize);
+
+                            self.a.bind_label(after_mat_close);
+                            self.reload_objs_ptr();
+                            self.store_reg_raw(ins.a, Reg::Rax);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                            self.load_reg_raw(Reg::Rdx, ins.b);
+                            if self.may_be_u48(ins.b) {
+                                self.emit_canon_u48_inline(Reg::Rdx, Reg::Rcx);
+                            }
+                            self.a.jmp(call_slow_close);
+
+                            self.a.bind_label(slow_close);
+                            self.load_reg_raw(Reg::Rsi, ins.a);
+                            if self.may_be_u48(ins.a) {
+                                self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                            }
+
+                            self.a.bind_label(call_slow_close);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
+                            self.a.call_abs(loop_iter_close as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.check_exc(Reg::Rax);
+                            self.a.jmp(done);
+
+                            self.a.bind_label(already_done);
+                            self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                            self.a.jmp(done);
+                            self.a.leave_cold();
+                        } else {
+                            self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                            self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
+                            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
+                            self.a.call_abs(loop_iter_close as *const () as usize);
+                            self.reload_objs_ptr();
+                            self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
+                            self.store_reg_raw(ins.b, Reg::Rdx);
+                            self.check_exc(Reg::Rax);
                         }
-                        self.a.jmp(call_slow_close);
-
-                        self.a.bind_label(slow_close);
-                        self.load_reg_raw(Reg::Rsi, ins.a);
-                        if self.may_be_u48(ins.a) {
-                            self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
-                        }
-
-                        self.a.bind_label(call_slow_close);
-                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
-                        self.a.call_abs(loop_iter_close as *const () as usize);
-                        self.reload_objs_ptr();
-                        self.a.mov_r_imm64(Reg::Rdx, Value::TRUE.bits());
-                        self.store_reg_raw(ins.b, Reg::Rdx);
-                        self.check_exc(Reg::Rax);
-                        self.a.jmp(done);
-
-                        self.a.bind_label(already_done);
-                        self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                        self.a.jmp(done);
-                        self.a.leave_cold();
                     } else {
                         self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
                         self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
@@ -5184,6 +7084,14 @@ impl<'a> LoopEmitter<'a> {
         }
 
         fn emit_add_int_imm(&mut self, pc: usize, dst: u16, a: u16, imm: i32) {
+            // Fast Case 0: Proven non-overflowing `UnboxedI32` induction var (`i += 2`) -> 1 instruction!
+            if let (Some(pdst), Some(pa)) = (self.is_unboxed_i32(dst), self.is_unboxed_i32(a)) {
+                if pdst != pa {
+                    self.a.mov32_rr(pdst, pa);
+                }
+                self.a.add32_ri(pdst, imm);
+                return;
+            }
             let can_u48 = self.may_be_u48(dst);
             let pa = self.is_unboxed_i32(a);
             let a_is_f64 = self.a.create_label();
@@ -5280,12 +7188,14 @@ impl<'a> LoopEmitter<'a> {
         }
 
         fn emit_inc_dec(&mut self, pc: usize, is_inc: bool, dst: u16) {
-            // Fast Case 1: Proven non-overflowing `UnboxedI32` counter -> 1 instruction!
-            if is_inc {
-                if let Some(pdst) = self.is_unboxed_i32(dst) {
+            // Fast Case 1: Proven non-overflowing `UnboxedI32` counter (`i++` / `i--`) -> 1 instruction!
+            if let Some(pdst) = self.is_unboxed_i32(dst) {
+                if is_inc {
                     self.a.add32_ri(pdst, 1);
-                    return;
+                } else {
+                    self.a.sub32_ri(pdst, 1);
                 }
+                return;
             }
 
             // Fast Case 2: Pinned `Boxed` register -> zero memory traffic, in-place `add preg, 1`!
