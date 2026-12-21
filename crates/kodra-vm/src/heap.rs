@@ -19,9 +19,13 @@ pub const JS_STR_INLINE_CAP: usize = 23;
 /// e.g. ISO-8601 timestamps (`"2026-01-15T10:30:00.000Z"`), 24-hex ObjectIds, Convex/DB IDs.
 pub const JS_STR_INLINE_ASCII_CAP: usize = 24;
 /// Maximum UTF-8 byte length canonically interned in `Heap::str_intern`.
-/// Strings `0..=23B` (and `24B` ASCII-ending) are inline (zero `malloc` in both `strings` and `str_intern`);
-/// strings `24B` UTF-8-tail and `25..=32B` are still deduplicated in `str_intern` (e.g. URL/template prefixes).
-pub const STR_INTERN_MAX_LEN: usize = 32;
+/// Aligned to `24B` (`JS_STR_INLINE_ASCII_CAP`): all `0..=23B` and `24B` ASCII-ending strings
+/// stay 100% inline (ZERO `malloc`/`free` in `str_intern`); strings `>= 25B` use zero-copy
+/// `0xFE` slices, `0xFD` `StringBumpArena`, or `0xFF` heap strings with content-hashed `Map`/`Set` keys.
+pub const STR_INTERN_MAX_LEN: usize = 24;
+/// Maximum byte length automatically routed into `StringBumpArena` (`0xFD`) on transient
+/// `alloc_str` / `concat_str_*` / `alloc_replace_3part_pooled` paths (zero `malloc`, zero per-string `free`).
+const STRING_ARENA_AUTO_MAX_LEN: usize = 512;
 /// Number of size-classed recycled heap `String` buffer buckets on `Heap`.
 /// Buckets hold buffers with capacity floor `[32, 64, 128, 256, 512]` (max cap `768B`)
 /// so recycled strings `25..=512B` avoid `malloc`/`free` churn during GC & steady-state execution.
@@ -95,15 +99,17 @@ pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
 
 /// Tag byte at offset 23:
 /// - `0xFF`: HEAP-allocated `(ptr, len, cap)` (`JsStrHeapRepr`).
-/// - `0xFE`: ZERO-COPY SLICE `(ptr, len, owner_sid)` borrowing from a `0xFF` root (`JsStrSliceRepr`).
+/// - `0xFE`: ZERO-COPY SLICE `(ptr, len, owner_sid)` borrowing from a `0xFF` or `0xFD` root (`JsStrSliceRepr`).
+/// - `0xFD`: BUMP-ARENA string `(ptr, len, chunk_idx)` allocated in `StringBumpArena` (`JsStrArenaRepr`).
 /// - `0x80..=0x97`: INLINE `0..=23` bytes (`len = tag & 0x7F`, unused bytes zeroed).
 /// - `0x00..=0x7F`: INLINE exact `24` bytes ending in ASCII (`len = 24`, `&bytes[0..24]`).
 const JS_STR_HEAP_TAG: u8 = 0xFF;
 const JS_STR_SLICE_TAG: u8 = 0xFE;
+const JS_STR_ARENA_TAG: u8 = 0xFD;
 const JS_STR_INLINE_LEN_BASE: u8 = 0x80;
-/// Minimum UTF-8 byte length eligible for zero-copy `JsStrSliceRepr` (`0xFE`).
-pub const JS_STR_SLICE_MIN_LEN: usize = 48;
-/// Root strings `<= 64 KiB` may be pinned unconditionally by `>= 48B` slices; larger roots require
+/// Minimum UTF-8 byte length eligible for zero-copy `JsStrSliceRepr` (`0xFE`), closing the `25..=47B` dead zone.
+pub const JS_STR_SLICE_MIN_LEN: usize = 25;
+/// Root strings `<= 64 KiB` may be pinned unconditionally by `>= 25B` slices; larger roots require
 /// `slice_len * 4 >= root_len` so a tiny slice never pins a multi-megabyte buffer in memory.
 const JS_STR_SLICE_MAX_UNCOND_ROOT: usize = 65_536;
 
@@ -147,16 +153,31 @@ struct JsStrSliceRepr {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct JsStrArenaRepr {
+    ptr: *const u8,
+    len: u32,
+    /// Arena chunk index inside `StringBumpArena`.
+    chunk_idx: u32,
+    /// Cached ASCII status (`1` = pure ASCII, `2` = contains non-ASCII).
+    /// Must reside at the exact same offset (`16`) as `JsStrHeapRepr` and `JsStrSliceRepr`.
+    ascii_flag: u8,
+    _pad: [u8; 6],
+    tag: u8, // == JS_STR_ARENA_TAG (0xFD)
+}
+
+#[repr(C)]
 union JsStrInner {
     inline: JsStrInlineRepr,
     bytes: [u8; 24],
     heap: JsStrHeapRepr,
     slice: JsStrSliceRepr,
+    arena: JsStrArenaRepr,
     words: [u64; 3],
 }
 
-/// Compact 24-byte JavaScript string with 23-byte general + 24-byte ASCII-ending Small String Optimization (SSO)
-/// and depth-1 GC-tracked zero-copy slicing (`0xFE`).
+/// Compact 24-byte JavaScript string with 23-byte general + 24-byte ASCII-ending Small String Optimization (SSO),
+/// bump-pointer nursery allocation (`0xFD`), and depth-1 GC-tracked zero-copy slicing (`0xFE`).
 ///
 /// - `0..=23` UTF-8 bytes (`b[23] = 0x80 | len`): stored inline with zero `malloc`, zero `free`,
 ///   zero pointer chase, zero-padded tail bytes for 3-word register equality and 24-byte bitwise `Clone`.
@@ -164,7 +185,10 @@ union JsStrInner {
 ///   stored inline across all 24 bytes with zero `malloc` and exact 3-word register equality!
 /// - `24` UTF-8 bytes ending in multi-byte (`>= 0x80`) or `>= 25` bytes (`b[23] == 0xFF`):
 ///   steals `(ptr, len, cap)` directly from `String` with zero `realloc`.
-/// - `>= 48` UTF-8 byte subslice of a `0xFF` root (`b[23] == 0xFE`):
+/// - `>= 25` UTF-8 byte bump-arena string (`b[23] == 0xFD`):
+///   allocated via 3-instruction bump pointer inside `StringBumpArena` (zero `malloc`, zero per-string `free`;
+///   surviving strings promote to owned `0xFF` on GC so arena chunks reset in O(1)).
+/// - `>= 25` UTF-8 byte subslice of a `0xFF`/`0xFD` root (`b[23] == 0xFE`):
 ///   borrows `(ptr, len)` directly with `owner_sid` pinned by GC and zero backing `malloc`/`memcpy`.
 /// - 100% drop-in compatible with `&str` / `Box<str>` via `Deref<Target = str>`, `AsRef<str>`,
 ///   `Borrow<str>`, `From<&str>`, `From<String>`, and `From<Box<str>>`.
@@ -174,16 +198,21 @@ pub struct JsStr(JsStrInner);
 const _: () = assert!(std::mem::size_of::<JsStr>() == 24);
 const _: () = assert!(std::mem::align_of::<JsStr>() == 8);
 const _: () = assert!(std::mem::size_of::<JsStrSliceRepr>() == 24);
+const _: () = assert!(std::mem::size_of::<JsStrArenaRepr>() == 24);
 const _: () = assert!(std::mem::offset_of!(JsStrInlineRepr, tag) == 23);
 const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, tag) == 23);
 const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, tag) == 23);
+const _: () = assert!(std::mem::offset_of!(JsStrArenaRepr, tag) == 23);
 const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, ptr) == 0);
 const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, ptr) == 0);
+const _: () = assert!(std::mem::offset_of!(JsStrArenaRepr, ptr) == 0);
 const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, len) == 8);
 const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, len) == 8);
+const _: () = assert!(std::mem::offset_of!(JsStrArenaRepr, len) == 8);
 const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, owner_sid) == 12);
 const _: () = assert!(std::mem::offset_of!(JsStrHeapRepr, ascii_flag) == 16);
 const _: () = assert!(std::mem::offset_of!(JsStrSliceRepr, ascii_flag) == 16);
+const _: () = assert!(std::mem::offset_of!(JsStrArenaRepr, ascii_flag) == 16);
 
 // SAFETY: `JsStr` exclusively owns its heap buffer (identical ownership semantics to `String`).
 unsafe impl Send for JsStr {}
@@ -219,10 +248,16 @@ impl JsStr {
     }
 
     #[inline(always)]
+    pub fn is_arena(&self) -> bool {
+        // SAFETY: `tag` resides at byte offset 23 in all union variants (`0xFD` iff bump-arena string).
+        unsafe { self.0.bytes[23] == JS_STR_ARENA_TAG }
+    }
+
+    #[inline(always)]
     pub fn is_inline(&self) -> bool {
         // SAFETY: inline tags are `0x00..=0x7F` (24B ASCII) and `0x80..=0x97` (0..=23B);
-        // non-inline tags are `0xFE` (slice) and `0xFF` (heap).
-        unsafe { self.0.bytes[23] < JS_STR_SLICE_TAG }
+        // non-inline tags are `0xFD` (arena), `0xFE` (slice), and `0xFF` (heap).
+        unsafe { self.0.bytes[23] < JS_STR_ARENA_TAG }
     }
 
     /// Returns `Some(owner_sid)` iff this string is a depth-1 zero-copy `0xFE` slice.
@@ -237,17 +272,51 @@ impl JsStr {
         }
     }
 
-    /// Returns cached ASCII flag (`0` = unknown, `1` = pure ASCII, `2` = non-ASCII) for `0xFF`/`0xFE`,
+    /// Update the raw pointer of a `0xFE` slice after its `0xFD` arena owner promotes to `0xFF` on GC.
+    #[inline(always)]
+    pub(crate) unsafe fn set_slice_ptr(&mut self, new_ptr: *const u8) {
+        debug_assert!(self.is_slice());
+        self.0.slice.ptr = new_ptr;
+    }
+
+    /// Returns cached ASCII flag (`0` = unknown, `1` = pure ASCII, `2` = non-ASCII) for `0xFF`/`0xFE`/`0xFD`,
     /// or `0` for inline strings.
     #[inline(always)]
     pub(crate) fn ascii_flag_raw(&self) -> u8 {
         unsafe {
-            if self.0.bytes[23] >= JS_STR_SLICE_TAG {
+            if self.0.bytes[23] >= JS_STR_ARENA_TAG {
                 self.0.bytes[16]
             } else {
                 0
             }
         }
+    }
+
+    #[inline(always)]
+    unsafe fn from_arena_raw(ptr: *const u8, len: u32, chunk_idx: u32, ascii_flag: u8) -> Self {
+        debug_assert!(ascii_flag == 1 || ascii_flag == 2);
+        Self(JsStrInner {
+            arena: JsStrArenaRepr {
+                ptr,
+                len,
+                chunk_idx,
+                ascii_flag,
+                _pad: [0; 6],
+                tag: JS_STR_ARENA_TAG,
+            },
+        })
+    }
+
+    /// Promote a surviving `0xFD` arena string in-place to an owned `0xFF` heap `JsStr`
+    /// so its backing arena chunk can be reset in O(1) without dangling pointers.
+    #[inline]
+    pub(crate) fn promote_arena_to_heap(&mut self) {
+        debug_assert!(self.is_arena());
+        let ascii_flag = unsafe { self.0.arena.ascii_flag };
+        let owned = String::from(self.as_str());
+        let promoted = Self::steal_heap_string_with_ascii(owned, ascii_flag);
+        // SAFETY: `self` is `0xFD` (Drop is a no-op for non-heap tags); replace directly with `0xFF`.
+        *self = promoted;
     }
 
     #[inline(always)]
@@ -326,15 +395,20 @@ impl JsStr {
         })
     }
 
-    /// Heap backing buffer size in bytes (`0` for 0..=24B inline strings AND `0xFE` zero-copy slices,
-    /// whose backing memory is accounted on `owner_sid` to avoid double-counting under `max_heap_bytes`).
+    /// Heap backing buffer size in bytes (`cap` for `0xFF`, `len` for `0xFD` bump-arena strings,
+    /// `0` for 0..=24B inline strings AND `0xFE` zero-copy slices whose backing memory is accounted
+    /// on `owner_sid` to avoid double-counting under `max_heap_bytes`).
     #[inline(always)]
     pub fn heap_bytes(&self) -> usize {
-        if self.is_heap() {
-            // SAFETY: `is_heap()` guarantees the `heap` (`0xFF`) union variant is active.
-            unsafe { self.0.heap.cap as usize }
-        } else {
-            0
+        unsafe {
+            let tag = self.0.bytes[23];
+            if tag == JS_STR_HEAP_TAG {
+                self.0.heap.cap as usize
+            } else if tag == JS_STR_ARENA_TAG {
+                self.0.arena.len as usize
+            } else {
+                0
+            }
         }
     }
 
@@ -342,14 +416,14 @@ impl JsStr {
     pub fn len(&self) -> usize {
         unsafe {
             let tag = self.0.bytes[23];
-            if tag < JS_STR_SLICE_TAG {
+            if tag < JS_STR_ARENA_TAG {
                 if (tag as i8) >= 0 {
                     24
                 } else {
                     (tag & 0x7F) as usize
                 }
             } else {
-                // Both `0xFF` (`heap`) and `0xFE` (`slice`) store `len: u32` at byte offset 8.
+                // `0xFF` (`heap`), `0xFE` (`slice`), and `0xFD` (`arena`) all store `len: u32` at byte offset 8.
                 self.0.slice.len as usize
             }
         }
@@ -358,7 +432,7 @@ impl JsStr {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         // Only `len == 0` has byte 23 == `0x80` (`JS_STR_INLINE_LEN_BASE | 0`).
-        // 24B inline strings have `b[23] <= 0x7F`, 1..=23B have `0x81..=0x97`, slice has `0xFE`, heap has `0xFF`.
+        // 24B inline strings have `b[23] <= 0x7F`, 1..=23B have `0x81..=0x97`, arena `0xFD`, slice `0xFE`, heap `0xFF`.
         unsafe { self.0.bytes[23] == JS_STR_INLINE_LEN_BASE }
     }
 
@@ -366,7 +440,7 @@ impl JsStr {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe {
             let tag = self.0.bytes[23];
-            if tag < JS_STR_SLICE_TAG {
+            if tag < JS_STR_ARENA_TAG {
                 let len = if (tag as i8) >= 0 {
                     24
                 } else {
@@ -374,7 +448,7 @@ impl JsStr {
                 };
                 std::slice::from_raw_parts(self.0.bytes.as_ptr(), len)
             } else {
-                // Both `0xFF` (`heap`) and `0xFE` (`slice`) store `(ptr, len)` at byte offsets 0 and 8.
+                // `0xFF` (`heap`), `0xFE` (`slice`), and `0xFD` (`arena`) all store `(ptr, len)` at byte offsets 0 and 8.
                 std::slice::from_raw_parts(self.0.slice.ptr, self.0.slice.len as usize)
             }
         }
@@ -388,12 +462,12 @@ impl JsStr {
 
     /// Zero-TLS O(1) pure-ASCII check (`&self`, zero `&mut` needed!):
     /// - Inline strings (`0..=24B`): branchless 3-word SWAR mask (4 cycles).
-    /// - Heap (`0xFF`) and slice (`0xFE`) strings: single byte load (`bytes[16] == 1`, always
-    ///   populated on construction so `ascii_flag` is strictly `1` or `2`).
+    /// - Heap (`0xFF`), slice (`0xFE`), and arena (`0xFD`) strings: single byte load (`bytes[16] == 1`,
+    ///   always populated on construction so `ascii_flag` is strictly `1` or `2`).
     #[inline(always)]
     pub fn is_ascii_fast(&self) -> bool {
         unsafe {
-            if self.0.bytes[23] < JS_STR_SLICE_TAG {
+            if self.0.bytes[23] < JS_STR_ARENA_TAG {
                 #[cfg(target_endian = "little")]
                 {
                     let w = self.0.words;
@@ -511,14 +585,14 @@ impl JsStr {
         demand_mask: u8,
     ) -> bool {
         let tag = unsafe { self.0.bytes[23] };
-        if tag < JS_STR_SLICE_TAG {
+        if tag < JS_STR_ARENA_TAG {
             // Every inline string (`0..=24B`) is <= `STR_INTERN_MAX_LEN` and incurs ZERO `free()`.
             self.0.inline = EMPTY_INLINE_REPR;
             return true;
         }
-        if tag == JS_STR_SLICE_TAG {
-            // Zero-copy slice (`len >= 48 > STR_INTERN_MAX_LEN`): NEVER frees backing memory, NEVER interned,
-            // and NEVER dereferences `slice.ptr` (which may refer to a dead owner already swept in this cycle!).
+        if tag == JS_STR_SLICE_TAG || tag == JS_STR_ARENA_TAG {
+            // Zero-copy slice (`0xFE`) or bump-arena string (`0xFD`): NEVER individually freed,
+            // NEVER interned (`len >= 25 > STR_INTERN_MAX_LEN`), and NEVER dereferenced on sweep!
             self.0.inline = EMPTY_INLINE_REPR;
             return false;
         }
@@ -688,15 +762,15 @@ impl PartialEq for JsStr {
         unsafe {
             let t1 = self.0.bytes[23];
             let t2 = other.0.bytes[23];
-            if ((t1 & t2) & JS_STR_SLICE_TAG) != JS_STR_SLICE_TAG {
+            if t1.min(t2) < JS_STR_ARENA_TAG {
                 // At least one side is inline (`0x00..=0x7F` for 24B ASCII-ending or `0x80..=0x97` for 0..=23B).
-                // Because `fits_inline` is deterministic and `0xFE`/`0xFF` are disjoint from inline tags,
+                // Because `fits_inline` is deterministic and `0xFD`/`0xFE`/`0xFF` are disjoint from inline tags,
                 // 3-word register equality is exact whenever either side is inline.
                 let a = self.0.words;
                 let b = other.0.words;
                 ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0
             } else {
-                // Both sides are non-inline (`0xFF` heap or `0xFE` slice): `(ptr, len)` live at offsets 0 and 8.
+                // Both sides are non-inline (`0xFF` heap, `0xFE` slice, or `0xFD` arena): `(ptr, len)` live at offsets 0 and 8.
                 let s1 = self.0.slice;
                 let s2 = other.0.slice;
                 s1.len == s2.len
@@ -790,6 +864,220 @@ impl fmt::Debug for JsStr {
 impl fmt::Display for JsStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+/// Move-stable raw backing chunk for [`StringBumpArena`] (`0xFD` `JsStrArenaRepr`).
+/// Uninitialized capacity avoids zero-filling 2 MiB upfront; moving this struct inside
+/// `Vec<StringArenaChunk>` never invalidates pointers handed out from `self.ptr`.
+pub(crate) struct StringArenaChunk {
+    ptr: *mut u8,
+    cap: usize,
+    used: usize,
+}
+
+// SAFETY: `StringArenaChunk` exclusively owns its heap buffer; `JsStr` references never outlive `Heap`.
+unsafe impl Send for StringArenaChunk {}
+unsafe impl Sync for StringArenaChunk {}
+
+impl StringArenaChunk {
+    fn try_new(cap: usize) -> Option<Self> {
+        let mut v: Vec<u8> = Vec::new();
+        if v.try_reserve_exact(cap).is_err() {
+            return None;
+        }
+        let actual_cap = v.capacity();
+        let mut v = ManuallyDrop::new(v);
+        Some(Self {
+            ptr: v.as_mut_ptr(),
+            cap: actual_cap,
+            used: 0,
+        })
+    }
+}
+
+impl Drop for StringArenaChunk {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, 0, self.cap));
+            }
+        }
+    }
+}
+
+/// Bump-pointer string nursery (`0xFD` `JsStrArenaRepr`) closing the `25..=512B` `malloc`/`free` churn.
+///
+/// - Zero startup bytes (`chunks` starts empty on `Heap::new()` / `BaseRuntimeImage`).
+/// - Geometric chunk sizing: `64 KiB -> 256 KiB -> 1 MiB -> 2 MiB` (capped under tight `max_heap_bytes`).
+/// - On every GC (Minor or Major), surviving `0xFD` strings promote in-place to owned `0xFF` `JsStr`s
+///   (and any live `0xFE` slices pointing into them are re-pointed), then all chunks reset in O(1)
+///   with ZERO per-string `free()`!
+pub(crate) struct StringBumpArena {
+    chunks: Vec<StringArenaChunk>,
+    active_idx: usize,
+    pub(crate) alloc_count: usize,
+    pub(crate) total_bytes_used: usize,
+    pub(crate) min_sid: usize,
+    pub(crate) max_sid: usize,
+}
+
+impl Default for StringBumpArena {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            active_idx: 0,
+            alloc_count: 0,
+            total_bytes_used: 0,
+            min_sid: usize::MAX,
+            max_sid: 0,
+        }
+    }
+}
+
+impl StringBumpArena {
+    #[inline(always)]
+    fn chunk_cap_limit(max_heap_bytes: usize) -> usize {
+        if max_heap_bytes != 0 {
+            (max_heap_bytes / 8).clamp(4096, 256 * 1024)
+        } else {
+            2 * 1024 * 1024
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_sid(&mut self, sid: usize) {
+        if sid < self.min_sid {
+            self.min_sid = sid;
+        }
+        if sid > self.max_sid {
+            self.max_sid = sid;
+        }
+    }
+
+    #[inline(always)]
+    fn reserve_raw(&mut self, len: usize, max_heap_bytes: usize) -> Option<(*mut u8, u32)> {
+        let cap_limit = Self::chunk_cap_limit(max_heap_bytes);
+        if len == 0 || len > cap_limit {
+            return None;
+        }
+        // Fast path: bump inside active chunk (3 instructions!)
+        if self.active_idx < self.chunks.len() {
+            let c = unsafe { self.chunks.get_unchecked_mut(self.active_idx) };
+            if c.cap - c.used >= len {
+                let dst = unsafe { c.ptr.add(c.used) };
+                c.used += len;
+                self.alloc_count += 1;
+                self.total_bytes_used += len;
+                return Some((dst, self.active_idx as u32));
+            }
+        }
+        self.reserve_raw_cold(len, cap_limit)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_raw_cold(&mut self, len: usize, cap_limit: usize) -> Option<(*mut u8, u32)> {
+        // Check if a subsequent pre-allocated chunk already has space
+        while self.active_idx + 1 < self.chunks.len() {
+            self.active_idx += 1;
+            let c = &mut self.chunks[self.active_idx];
+            if c.cap - c.used >= len {
+                let dst = unsafe { c.ptr.add(c.used) };
+                c.used += len;
+                self.alloc_count += 1;
+                self.total_bytes_used += len;
+                return Some((dst, self.active_idx as u32));
+            }
+        }
+        let geom = match self.chunks.len() {
+            0 => 65_536,
+            1 => 262_144,
+            2 => 1_048_576,
+            _ => 2 * 1024 * 1024,
+        };
+        let chunk_cap = geom.min(cap_limit).max(len.next_power_of_two().min(cap_limit)).max(len);
+        let mut chunk = StringArenaChunk::try_new(chunk_cap)?;
+        let dst = chunk.ptr;
+        chunk.used = len;
+        let idx = self.chunks.len();
+        self.chunks.push(chunk);
+        self.active_idx = idx;
+        self.alloc_count += 1;
+        self.total_bytes_used += len;
+        Some((dst, idx as u32))
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_bytes(&mut self, bytes: &[u8], max_heap_bytes: usize) -> Option<(*const u8, u32)> {
+        let (dst, idx) = self.reserve_raw(bytes.len(), max_heap_bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        Some((dst as *const u8, idx))
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_2part_bytes(
+        &mut self,
+        a: &[u8],
+        b: &[u8],
+        max_heap_bytes: usize,
+    ) -> Option<(*const u8, u32)> {
+        let total = a.len().checked_add(b.len())?;
+        let (dst, idx) = self.reserve_raw(total, max_heap_bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+        }
+        Some((dst as *const u8, idx))
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_3part_bytes(
+        &mut self,
+        a: &[u8],
+        b: &[u8],
+        c: &[u8],
+        max_heap_bytes: usize,
+    ) -> Option<(*const u8, u32)> {
+        let total = a.len().checked_add(b.len())?.checked_add(c.len())?;
+        let (dst, idx) = self.reserve_raw(total, max_heap_bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+            std::ptr::copy_nonoverlapping(c.as_ptr(), dst.add(a.len() + b.len()), c.len());
+        }
+        Some((dst as *const u8, idx))
+    }
+
+    /// Reset all arena chunks in O(1) after GC promoted surviving `0xFD` strings to `0xFF`.
+    /// Drops all chunks under OOM pressure, or retains 1 warm chunk for zero-`malloc` reuse.
+    #[inline]
+    pub(crate) fn reset_after_gc(&mut self, drop_all: bool) {
+        if drop_all {
+            self.chunks.clear();
+        } else if self.chunks.len() > 1 {
+            // Keep the largest (most recently grown) chunk warm and release smaller/spike chunks.
+            let last = self.chunks.pop().unwrap();
+            self.chunks.clear();
+            self.chunks.push(last);
+        }
+        for c in &mut self.chunks {
+            c.used = 0;
+        }
+        self.active_idx = 0;
+        self.alloc_count = 0;
+        self.total_bytes_used = 0;
+        self.min_sid = usize::MAX;
+        self.max_sid = 0;
+    }
+
+    /// Total backing capacity currently held by arena chunks (for diagnostics/tests).
+    #[inline]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.cap).sum()
     }
 }
 pub const NO_EXTRA: u32 = u32::MAX;
@@ -1127,11 +1415,21 @@ impl ObjectsArena {
         self.cap
     }
 
+    /// Highest `len` ever reached since the last `release_unused_pages` / reset.
+    /// Pages at indices `>= high_water_len()` in a fixed `mmap` arena are guaranteed OS-zeroed.
+    #[inline(always)]
+    pub fn high_water_len(&self) -> usize {
+        self.high_water_len.max(self.len)
+    }
+
     /// # Safety
     /// Caller must ensure `new_len <= self.capacity()` and all elements `0..new_len` are initialized.
     #[inline(always)]
     pub unsafe fn set_len(&mut self, new_len: usize) {
         debug_assert!(new_len <= self.cap);
+        if new_len > self.high_water_len {
+            self.high_water_len = new_len;
+        }
         self.len = new_len;
     }
 
@@ -2285,6 +2583,7 @@ impl Heap {
         // BigInt 0 is always `0n` and BigInt 1 is always `1n` (pinned GC roots)
         heap.bigint_zero_id = heap.alloc_bigint(BigIntVal::zero());
         heap.bigint_one_id = heap.alloc_bigint(BigIntVal::from_u64(1));
+        heap.gc_scratch.accessor_bloom_ext_gen = 0;
         heap.alloc_since_gc = 0;
         heap
     }
@@ -2567,9 +2866,9 @@ impl Heap {
         id
     }
 
-    /// Direct canonical interning for a known-ASCII `1..=32B` subslice of `self.strings[input_sid]`,
-    /// called after a caller-side L1 cache miss (skips redundant `heap.str_l1` hash/probe and uses
-    /// single-probe `str_intern.entry` with zero intermediate stack copy for `<= 24B` inline strings).
+    /// Direct canonical interning for a known-ASCII `1..=24B` subslice of `self.strings[input_sid]`
+    /// (and safe zero-copy `0xFE` / `0xFD` fallback for `25..=32B` legacy callers),
+    /// called after a caller-side L1 cache miss.
     #[inline(never)]
     pub fn alloc_short_ascii_slice_interned(
         &mut self,
@@ -2578,7 +2877,7 @@ impl Heap {
         end: usize,
     ) -> u32 {
         let slen = end - start;
-        debug_assert!(slen > 0 && slen <= STR_INTERN_MAX_LEN);
+        debug_assert!(slen > 0);
         if slen <= JS_STR_INLINE_ASCII_CAP {
             // SAFETY: caller guarantees `input_sid` is ASCII (`<= 24B` ASCII ALWAYS fits inline!).
             let key_js = unsafe {
@@ -2621,39 +2920,8 @@ impl Heap {
                 }
             };
         }
-        let mut stack = std::mem::MaybeUninit::<[u8; STR_INTERN_MAX_LEN]>::uninit();
-        let seg = unsafe {
-            let dst = stack.as_mut_ptr() as *mut u8;
-            let src = self
-                .strings
-                .get_unchecked(input_sid as usize)
-                .as_bytes()
-                .as_ptr()
-                .add(start);
-            std::ptr::copy_nonoverlapping(src, dst, slen);
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, slen))
-        };
-        if let Some(&id) = self.str_intern.get(seg) {
-            return id;
-        }
-        let slot_js = JsStr::from_str_heap_pooled_with_ascii(
-            &mut self.str_buf_pool,
-            &mut self.str_pool_demand_mask,
-            seg,
-            1,
-        );
-        let key_js = JsStr::from_str_heap_pooled_with_ascii(
-            &mut self.str_buf_pool,
-            &mut self.str_pool_demand_mask,
-            seg,
-            1,
-        );
-        let id = self.alloc_string_slot(slot_js);
-        if self.max_heap_bytes != 0 {
-            self.charge_bytes_cold(40 + key_js.heap_bytes());
-        }
-        self.str_intern.insert(key_js, id);
-        id
+        // `slen > 24` (`25..=32B` from legacy `<= 32` L1 callers): zero-copy `0xFE` slice or `0xFD` arena!
+        self.alloc_str_slice_from_parent(input_sid, start, end)
     }
 
     #[inline(never)]
@@ -2683,6 +2951,55 @@ impl Heap {
         self.str_intern.insert(key_js, id);
         self.insert_str_l1(l1_slot, l1_tag, id);
         id
+    }
+
+    /// Allocate a `> 24B` UTF-8 string directly inside `StringBumpArena` (`0xFD` `JsStrArenaRepr`)
+    /// via a 3-instruction bump pointer (ZERO `libc::malloc`, ZERO per-string `free()`).
+    /// Strings `<= 24B` delegate to canonical inline interning (`alloc_str`) to preserve `Map`/`Set`
+    /// raw-`sid` fast-path invariants; oversized strings exceeding the arena chunk cap fall back to `0xFF`.
+    #[inline]
+    pub fn alloc_str_arena(&mut self, bytes: &[u8], is_ascii: bool) -> u32 {
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        let len = bytes.len();
+        if len == 0 {
+            return 0;
+        }
+        if len == 1 && bytes[0] < 128 {
+            return self.ascii_char_sids[bytes[0] as usize];
+        }
+        if len <= STR_INTERN_MAX_LEN {
+            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+            return self.alloc_str(s);
+        }
+        let ascii_flag = if is_ascii || is_ascii_simd(bytes) { 1 } else { 2 };
+        if let Some((ptr, chunk_idx)) = self
+            .gc_scratch
+            .str_arena
+            .alloc_bytes(bytes, self.max_heap_bytes)
+        {
+            let js = unsafe { JsStr::from_arena_raw(ptr, len as u32, chunk_idx, ascii_flag) };
+            let sid = self.alloc_string_slot(js);
+            self.gc_scratch.str_arena.record_sid(sid as usize);
+            return sid;
+        }
+        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        let js = JsStr::from_str_heap_pooled_with_ascii(
+            &mut self.str_buf_pool,
+            &mut self.str_pool_demand_mask,
+            s,
+            ascii_flag,
+        );
+        self.alloc_string_slot(js)
+    }
+
+    /// Current `StringBumpArena` telemetry: `(alloc_count, total_bytes_used, capacity_bytes)`.
+    #[inline]
+    pub fn string_arena_stats(&self) -> (usize, usize, usize) {
+        (
+            self.gc_scratch.str_arena.alloc_count,
+            self.gc_scratch.str_arena.total_bytes_used,
+            self.gc_scratch.str_arena.capacity_bytes(),
+        )
     }
 
     #[inline]
@@ -2717,6 +3034,9 @@ impl Heap {
                 }
             }
             return self.alloc_str_intern_miss(s, slot, tag);
+        }
+        if len <= STRING_ARENA_AUTO_MAX_LEN {
+            return self.alloc_str_arena(s.as_bytes(), false);
         }
         let js = JsStr::from_str_heap_pooled(
             &mut self.str_buf_pool,
@@ -2763,13 +3083,21 @@ impl Heap {
     }
 
     /// Allocate a string directly into `heap.strings` without probing or inserting into `str_intern`.
-    /// Strings `<= 23` UTF-8 bytes (and `24` bytes ending in ASCII) are stored inline with ZERO `malloc`.
+    /// Strings `<= 23` UTF-8 bytes (and `24` bytes ending in ASCII) are stored inline with ZERO `malloc`;
+    /// `25..=512B` strings use `StringBumpArena` (`0xFD`) with ZERO `malloc`.
     #[inline]
     pub fn alloc_str_uninterned(&mut self, s: &str) -> u32 {
         if s.is_empty() {
             return 0;
         }
-        let js = JsStr::from_str_val_pooled(
+        let bytes = s.as_bytes();
+        if JsStr::fits_inline(bytes) {
+            return self.alloc_string_slot(JsStr::from_str_inline(s));
+        }
+        if bytes.len() > STR_INTERN_MAX_LEN && bytes.len() <= STRING_ARENA_AUTO_MAX_LEN {
+            return self.alloc_str_arena(bytes, false);
+        }
+        let js = JsStr::from_str_heap_pooled(
             &mut self.str_buf_pool,
             &mut self.str_pool_demand_mask,
             s,
@@ -2845,8 +3173,12 @@ impl Heap {
         if slice_len >= JS_STR_SLICE_MIN_LEN && !parent.is_inline() {
             let root_sid = parent.slice_owner_sid().unwrap_or(parent_sid);
             let root = &self.strings[root_sid as usize];
-            if root.is_heap() {
-                let root_len = root.heap_filled_len().max(root.len());
+            if root.is_heap() || root.is_arena() {
+                let root_len = if root.is_heap() {
+                    root.heap_filled_len().max(root.len())
+                } else {
+                    root.len()
+                };
                 if root_len <= JS_STR_SLICE_MAX_UNCOND_ROOT
                     || slice_len.saturating_mul(4) >= root_len
                 {
@@ -2948,6 +3280,31 @@ impl Heap {
                 let out_s =
                     std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, exact_len));
                 return self.alloc_str(out_s);
+            }
+        }
+        if exact_len <= STRING_ARENA_AUTO_MAX_LEN {
+            let arena_alloc = {
+                let s_bytes = unsafe { self.strings.get_unchecked(s_sid as usize).as_bytes() };
+                let r_bytes = unsafe { self.strings.get_unchecked(r_sid as usize).as_bytes() };
+                self.gc_scratch.str_arena.alloc_3part_bytes(
+                    &s_bytes[..prefix_len],
+                    r_bytes,
+                    &s_bytes[tail_start..],
+                    self.max_heap_bytes,
+                )
+            };
+            if let Some((ptr, chunk_idx)) = arena_alloc {
+                let ascii_flag = if known_ascii
+                    || is_ascii_simd(unsafe { std::slice::from_raw_parts(ptr, exact_len) })
+                {
+                    1
+                } else {
+                    2
+                };
+                let js = unsafe { JsStr::from_arena_raw(ptr, exact_len as u32, chunk_idx, ascii_flag) };
+                let sid = self.alloc_string_slot(js);
+                self.gc_scratch.str_arena.record_sid(sid as usize);
+                return sid;
             }
         }
         let mut buf = if let Some(b) = str_pool_bucket_for_len(exact_len) {
@@ -3097,22 +3454,40 @@ impl Heap {
                 }
             }
         }
-        // First concat reaching >= 48B or branching off an earlier snapshot / pre-checkpoint string:
-        // use pooled buffer for <= 512B (zero malloc) and exact cap for > 512B with `appendable=false`
-        // (avoids 2x RAM waste on one-shot large concats; next tail append promotes to 2x geometric!).
-        let mut out = if let Some(b) = str_pool_bucket_for_len(total) {
-            self.str_pool_demand_mask |= 1u8 << b;
-            match self.str_buf_pool[b].pop() {
-                Some(mut recycled) => {
-                    debug_assert!(recycled.capacity() >= total);
-                    recycled.clear();
-                    recycled
-                }
-                None => String::with_capacity(STR_POOL_CAPS[b]),
+        // Second step on a `0xFD` arena string (e.g. `out += chunk` loop): promote immediately to a
+        // 2x geometric `0xFF` prefix-sharing append buffer so loop concatenation stays O(N)!
+        if lhs_tag == JS_STR_ARENA_TAG {
+            let new_cap = self.append_grow_cap(total);
+            let mut out = String::with_capacity(new_cap);
+            unsafe {
+                let v = out.as_mut_vec();
+                let dst = v.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+                std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+                v.set_len(total);
             }
-        } else {
-            String::with_capacity(total)
-        };
+            return self.alloc_string_slot(JsStr::from_append_buf(out, new_ascii_flag, true));
+        }
+        // First concat reaching 25..=512B (transient dates, keys, HTML tags, paths):
+        // allocate directly into `StringBumpArena` (`0xFD`) with ZERO `malloc` and ZERO `str_intern` pollution!
+        if total <= STRING_ARENA_AUTO_MAX_LEN {
+            let arena_alloc = unsafe {
+                self.gc_scratch.str_arena.alloc_2part_bytes(
+                    std::slice::from_raw_parts(lhs_ptr, lhs_len),
+                    std::slice::from_raw_parts(rhs_ptr, rhs_len),
+                    self.max_heap_bytes,
+                )
+            };
+            if let Some((ptr, chunk_idx)) = arena_alloc {
+                let js = unsafe { JsStr::from_arena_raw(ptr, total as u32, chunk_idx, new_ascii_flag) };
+                let sid = self.alloc_string_slot(js);
+                self.gc_scratch.str_arena.record_sid(sid as usize);
+                return sid;
+            }
+        }
+        // Larger one-shot concat (`> 512B`): exact-capacity `0xFF` buffer with `appendable=false`
+        // (next tail append promotes to 2x geometric!).
+        let mut out = String::with_capacity(total);
         unsafe {
             let v = out.as_mut_vec();
             let dst = v.as_mut_ptr();
@@ -3212,19 +3587,34 @@ impl Heap {
                 }
             }
         }
-        let mut out = if let Some(b) = str_pool_bucket_for_len(total) {
-            self.str_pool_demand_mask |= 1u8 << b;
-            match self.str_buf_pool[b].pop() {
-                Some(mut recycled) => {
-                    debug_assert!(recycled.capacity() >= total);
-                    recycled.clear();
-                    recycled
-                }
-                None => String::with_capacity(STR_POOL_CAPS[b]),
+        if lhs_tag == JS_STR_ARENA_TAG {
+            let new_cap = self.append_grow_cap(total);
+            let mut out = String::with_capacity(new_cap);
+            unsafe {
+                let v = out.as_mut_vec();
+                let dst = v.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(lhs_ptr, dst, lhs_len);
+                std::ptr::copy_nonoverlapping(rhs_ptr, dst.add(lhs_len), rhs_len);
+                v.set_len(total);
             }
-        } else {
-            String::with_capacity(total)
-        };
+            return self.alloc_string_slot(JsStr::from_append_buf(out, new_ascii_flag, true));
+        }
+        if total <= STRING_ARENA_AUTO_MAX_LEN {
+            let arena_alloc = unsafe {
+                self.gc_scratch.str_arena.alloc_2part_bytes(
+                    std::slice::from_raw_parts(lhs_ptr, lhs_len),
+                    std::slice::from_raw_parts(rhs_ptr, rhs_len),
+                    self.max_heap_bytes,
+                )
+            };
+            if let Some((ptr, chunk_idx)) = arena_alloc {
+                let js = unsafe { JsStr::from_arena_raw(ptr, total as u32, chunk_idx, new_ascii_flag) };
+                let sid = self.alloc_string_slot(js);
+                self.gc_scratch.str_arena.record_sid(sid as usize);
+                return sid;
+            }
+        }
+        let mut out = String::with_capacity(total);
         unsafe {
             let v = out.as_mut_vec();
             let dst = v.as_mut_ptr();
@@ -3240,6 +3630,162 @@ impl Heap {
         self.strings[id as usize].as_str()
     }
 
+    /// Contiguous half-open `[start, end)` free object intervals coalesced by Immix GC sweep.
+    #[inline(always)]
+    pub fn free_spans(&self) -> &[(u32, u32)] {
+        &self.gc_scratch.free_spans
+    }
+
+    /// Mutable access to contiguous Immix free object intervals.
+    #[inline(always)]
+    pub fn free_spans_mut(&mut self) -> &mut Vec<(u32, u32)> {
+        &mut self.gc_scratch.free_spans
+    }
+
+    /// Total number of free object slots currently stored inside `free_spans`.
+    #[inline]
+    pub fn free_spans_total_objs(&self) -> usize {
+        self.gc_scratch
+            .free_spans
+            .iter()
+            .map(|&(s, e)| (e - s) as usize)
+            .sum()
+    }
+
+    /// Total number of free object slots across both `free_objects` and `free_spans`.
+    #[inline]
+    pub fn total_free_objects(&self) -> usize {
+        self.free_objects.len() + self.free_spans_total_objs()
+    }
+
+    /// Return a contiguous `[start, end)` range of `FLAG_GC_FREE` object IDs to the Immix free pool.
+    #[inline]
+    pub fn push_free_span(&mut self, start: u32, end: u32) {
+        if start >= end {
+            return;
+        }
+        let len = end - start;
+        if len < 16 {
+            for id in (start..end).rev() {
+                self.free_objects.push(id);
+            }
+            return;
+        }
+        if let Some(last) = self.gc_scratch.free_spans.last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                return;
+            }
+            if end == last.0 {
+                last.0 = start;
+                return;
+            }
+        }
+        self.gc_scratch.free_spans.push((start, end));
+    }
+
+    /// Enable or disable JIT L1 card-table write-barrier completeness (called by Wave 2 JIT backends
+    /// once every JIT heap-reference store emits a barrier into `Vm::dirty_cards_ptr`).
+    #[inline(always)]
+    pub fn set_jit_write_barriers_active(&mut self, active: bool) {
+        self.gc_scratch.jit_write_barriers_active = active;
+    }
+
+    /// Returns `true` iff JIT write barriers into `Vm::dirty_cards_ptr` are active and complete.
+    #[inline(always)]
+    pub fn jit_write_barriers_active(&self) -> bool {
+        self.gc_scratch.jit_write_barriers_active
+    }
+
+    /// Pop a contiguous nursery bump-pointer span `(start, end, is_tail)` of length `1..=max_len`.
+    ///
+    /// 1. Prefers already-mapped warm L2 cache-line spans from `free_spans` (`is_tail = false`).
+    /// 2. Otherwise opens a fresh tail span `[old_len, old_len + span_len)` on `self.objects`
+    ///    (`is_tail = true`), capped at `4096` objects (and sandbox `max_heap_bytes` headroom /
+    ///    fixed `mmap` capacity), with ZERO double-touch writes on untouched OS-zeroed `mmap` pages!
+    #[inline]
+    pub fn pop_nursery_span(&mut self, max_len: u32) -> (u32, u32, bool) {
+        let req = max_len.clamp(1, 4096);
+        // 1. Prefer warm recycled contiguous span from `free_spans` (lowest `oid` first -> L2 locality)
+        if let Some(last) = self.gc_scratch.free_spans.last_mut() {
+            let s = last.0;
+            let e = last.1;
+            debug_assert!(s < e);
+            if e - s <= req {
+                self.gc_scratch.free_spans.pop();
+                return (s, e, false);
+            } else {
+                let end = s + req;
+                last.0 = end;
+                return (s, end, false);
+            }
+        }
+        // 2. Open fresh tail span on `self.objects`
+        let old_len = self.objects.len();
+        let mut span_len = req as usize;
+        if self.max_heap_bytes != 0 {
+            let rem_bytes = self.max_heap_bytes.saturating_sub(self.allocated_bytes);
+            let rem_objs = rem_bytes / std::mem::size_of::<JsObject>();
+            // Cap tail reservation to available sandbox headroom (at least 16 so caller still triggers OOM cleanly)
+            span_len = span_len.min(rem_objs.max(16));
+        }
+        let cap = self.objects.capacity();
+        if self.objects.is_fixed_mmap() && old_len < cap {
+            // Stay inside fixed mmap reservation without triggering Vec migration until truly exhausted
+            span_len = span_len.min(cap - old_len);
+        }
+        let new_end = old_len.checked_add(span_len).expect("ObjectsArena overflow");
+        if new_end > self.objects.capacity() {
+            self.objects.reserve(new_end - old_len);
+        }
+        let is_mmap = self.objects.is_fixed_mmap();
+        let hw = self.objects.high_water_len();
+        // SAFETY:
+        // - For untouched virgin mmap pages (`idx >= hw`), Linux/macOS `MAP_ANONYMOUS` guarantees
+        //   all-zero bytes (valid `JsObject` with `ObjKind::Plain == 0`) with ZERO page faults until
+        //   the bump allocator actually writes object `idx`, and `flush_nursery_bump()` truncates
+        //   unused tail slots BEFORE GC or snapshots ever read them!
+        // - For non-mmap `Vec` fallback or previously-used-and-truncated slots (`old_len..hw`),
+        //   initialize a clean `FLAG_GC_FREE` header so Rust never observes uninitialized memory.
+        let init_end = if is_mmap { new_end.min(hw) } else { new_end };
+        if old_len < init_end {
+            let ptr = self.objects.as_mut_ptr();
+            for idx in old_len..init_end {
+                unsafe {
+                    let slot = ptr.add(idx);
+                    std::ptr::addr_of_mut!((*slot).shape).write(0);
+                    std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
+                    std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
+                    std::ptr::addr_of_mut!((*slot).slot_len).write(0);
+                    std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
+                    std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
+                    std::ptr::addr_of_mut!((*slot).inline_slots)
+                        .write([Value::UNDEFINED; INLINE_SLOTS]);
+                }
+            }
+        }
+        unsafe {
+            self.objects.set_len(new_end);
+        }
+        (old_len as u32, new_end as u32, true)
+    }
+
+    #[inline(always)]
+    fn pop_free_object_id(&mut self) -> Option<u32> {
+        if let Some(id) = self.free_objects.pop() {
+            return Some(id);
+        }
+        if let Some(last) = self.gc_scratch.free_spans.last_mut() {
+            let id = last.0;
+            last.0 += 1;
+            if last.0 >= last.1 {
+                self.gc_scratch.free_spans.pop();
+            }
+            return Some(id);
+        }
+        None
+    }
+
     #[inline(always)]
     pub fn alloc_obj(&mut self, shape: ShapeId, kind: ObjKind, extra: u32) -> u32 {
         self.alloc_since_gc += 1;
@@ -3247,11 +3793,11 @@ impl Heap {
             self.charge_bytes_cold(std::mem::size_of::<JsObject>());
         }
         let obj = JsObject::new(shape, kind, extra);
-        if let Some(id) = self.free_objects.pop() {
+        if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
-            // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
+            // SAFETY: every id in `free_objects`/`free_spans` came from `0..self.objects.len()`.
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -3473,11 +4019,11 @@ impl Heap {
             overflow: NO_OVERFLOW,
             inline_slots,
         };
-        if let Some(id) = self.free_objects.pop() {
+        if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
-            // SAFETY: every id in `free_objects` was pushed from `0..self.objects.len()`.
+            // SAFETY: every id in `free_objects`/`free_spans` came from `0..self.objects.len()`.
             unsafe {
                 *self.objects.get_unchecked_mut(id as usize) = obj;
             }
@@ -3508,7 +4054,7 @@ impl Heap {
             overflow,
             inline_slots,
         };
-        if let Some(id) = self.free_objects.pop() {
+        if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
@@ -3552,7 +4098,7 @@ impl Heap {
                 Value::UNDEFINED,
             ],
         };
-        if let Some(id) = self.free_objects.pop() {
+        if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
@@ -3596,7 +4142,7 @@ impl Heap {
             overflow: NO_OVERFLOW,
             inline_slots: [v0, v1, v2, v3, Value::UNDEFINED, Value::UNDEFINED],
         };
-        if let Some(id) = self.free_objects.pop() {
+        if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
@@ -3648,14 +4194,87 @@ impl Heap {
             && (self.objects[obj_id as usize].flags & FLAG_IS_PROTO) != 0
     }
 
-    /// Transition `obj_id`'s shape to its `has_own_accessor = true` variant so `GetProp` ICs
-    /// targeting the clean shape automatically miss without requiring `FLAG_HAS_OWN_META == 0`.
+    /// Compute the two `(word_idx, bit_mask)` probes into the 2048-bit (`[u64; 32]`) accessor bloom filter.
+    #[inline(always)]
+    pub(crate) fn accessor_bloom_ext_bits(atom: Atom) -> (usize, u64, usize, u64) {
+        let b1 = (atom.0 & 2047) as usize;
+        let b2 = ((atom.0.wrapping_mul(0x9E37_79B1) >> 21) & 2047) as usize;
+        (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+    }
+
+    #[inline(always)]
+    fn set_accessor_bloom_ext_atom(&mut self, atom: Atom) {
+        let (w1, m1, w2, m2) = Self::accessor_bloom_ext_bits(atom);
+        self.gc_scratch.accessor_atoms_bloom_ext[w1] |= m1;
+        self.gc_scratch.accessor_atoms_bloom_ext[w2] |= m2;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_accessor_bloom_ext(&mut self) {
+        let mut ext = [0u64; 32];
+        for &(_, atom) in self.accessors.keys() {
+            let (w1, m1, w2, m2) = Self::accessor_bloom_ext_bits(atom);
+            ext[w1] |= m1;
+            ext[w2] |= m2;
+        }
+        self.gc_scratch.accessor_atoms_bloom_ext = ext;
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+    }
+
+    /// 2048-bit (`[u64; 32]`) extended accessor-atom bloom filter synchronized in lockstep with
+    /// `accessor_atoms_bloom` (eliminating false positives when > 40 distinct accessor atoms exist).
+    #[inline(always)]
+    pub fn accessor_atoms_bloom_ext(&self) -> &[u64; 32] {
+        &self.gc_scratch.accessor_atoms_bloom_ext
+    }
+
+    /// Fast 2-level bloom rejection (`64-bit` L0 + `2048-bit` 2-hash L1): returns `false` iff
+    /// NO object in `self.accessors` defines an accessor for `atom`.
+    /// 100% sound across `BaseRuntimeImage`, `RequestCheckpoint`, and external direct inserts.
+    #[inline(always)]
+    pub fn may_have_accessor_atom(&self, atom: Atom) -> bool {
+        if self.accessors.is_empty() {
+            return false;
+        }
+        if self.accessors.len() != self.accessors_tracked_len {
+            return true;
+        }
+        if (self.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) == 0 {
+            return false;
+        }
+        if self.gc_scratch.accessor_bloom_ext_gen == self.accessors_gen {
+            let (w1, m1, w2, m2) = Self::accessor_bloom_ext_bits(atom);
+            let ext = &self.gc_scratch.accessor_atoms_bloom_ext;
+            return (ext[w1] & m1) != 0 && (ext[w2] & m2) != 0;
+        }
+        true
+    }
+
+    /// Transition `obj_id`'s shape to its `has_own_accessor = true` variant with conservative
+    /// `own_accessor_bloom = u64::MAX` (for atom-less callers).
     #[inline]
     pub fn mark_obj_accessor(&mut self, obj_id: u32) {
         if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
             let cur = self.objects[obj_id as usize].shape;
-            if !self.shapes.get(cur).has_own_accessor {
+            if !self.shapes.get(cur).has_own_accessor
+                || self.shapes.get(cur).own_accessor_bloom() != u64::MAX
+            {
                 self.objects[obj_id as usize].shape = self.shapes.mark_accessor_shape(cur);
+            }
+        }
+    }
+
+    /// Transition `obj_id`'s shape to record own accessor `atom` in `ShapeRare::own_accessor_bloom`
+    /// without mutating shared shapes in place.
+    #[inline]
+    pub fn mark_obj_accessor_atom(&mut self, obj_id: u32, atom: Atom) {
+        if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
+            let cur = self.objects[obj_id as usize].shape;
+            let sh = self.shapes.get(cur);
+            if !sh.has_own_accessor || !sh.may_have_own_accessor(atom) {
+                self.objects[obj_id as usize].shape =
+                    self.shapes.transition_add_own_accessor(cur, atom);
             }
         }
     }
@@ -3674,80 +4293,106 @@ impl Heap {
         }
     }
 
-    /// Record an accessor on `(oid, atom)`, updating `accessor_atoms_bloom`, `has_own_accessor`,
-    /// and `accessors_tracked_len` in one atomic operation.
+    /// Record an accessor on `(oid, atom)`, updating `accessor_atoms_bloom`, 2048-bit
+    /// `accessor_atoms_bloom_ext`, `ShapeRare::own_accessor_bloom`, and `accessors_tracked_len`.
     #[inline]
     pub fn insert_accessor(&mut self, oid: u32, atom: Atom, acc: Accessor) {
+        if self.gc_scratch.accessor_bloom_ext_gen != self.accessors_gen {
+            self.rebuild_accessor_bloom_ext();
+        }
         self.accessors.insert((oid, atom), acc);
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
-        self.mark_obj_accessor(oid);
+        self.set_accessor_bloom_ext_atom(atom);
+        self.mark_obj_accessor_atom(oid, atom);
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
     }
 
-    /// Set or update the getter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
+    /// Set or update the getter on `(oid, atom)`, updating both bloom filters and `own_accessor_bloom`.
     #[inline]
     pub fn set_accessor_getter(&mut self, oid: u32, atom: Atom, getter: Value) {
+        if self.gc_scratch.accessor_bloom_ext_gen != self.accessors_gen {
+            self.rebuild_accessor_bloom_ext();
+        }
         let entry = self.accessors.entry((oid, atom)).or_insert(Accessor {
             getter: None,
             setter: None,
         });
         entry.getter = Some(getter);
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
-        self.mark_obj_accessor(oid);
+        self.set_accessor_bloom_ext_atom(atom);
+        self.mark_obj_accessor_atom(oid, atom);
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
     }
 
-    /// Set or update the setter on `(oid, atom)`, updating `accessor_atoms_bloom` and `has_own_accessor`.
+    /// Set or update the setter on `(oid, atom)`, updating both bloom filters and `own_accessor_bloom`.
     #[inline]
     pub fn set_accessor_setter(&mut self, oid: u32, atom: Atom, setter: Value) {
+        if self.gc_scratch.accessor_bloom_ext_gen != self.accessors_gen {
+            self.rebuild_accessor_bloom_ext();
+        }
         let entry = self.accessors.entry((oid, atom)).or_insert(Accessor {
             getter: None,
             setter: None,
         });
         entry.setter = Some(setter);
         self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
-        self.mark_obj_accessor(oid);
+        self.set_accessor_bloom_ext_atom(atom);
+        self.mark_obj_accessor_atom(oid, atom);
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
     }
 
-    /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` synchronized.
+    /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` & bloom state synced.
     #[inline]
     pub fn remove_accessor(&mut self, oid: u32, atom: Atom) -> Option<Accessor> {
+        let ext_was_synced = self.gc_scratch.accessor_bloom_ext_gen == self.accessors_gen;
         let prev = self.accessors.remove(&(oid, atom));
         if prev.is_some() {
-            if self.accessors.is_empty() {
-                self.accessor_atoms_bloom = 0;
-            }
             self.accessors_tracked_len = self.accessors.len();
             self.accessors_gen = self.accessors_gen.wrapping_add(1);
+            if self.accessors.is_empty() {
+                self.accessor_atoms_bloom = 0;
+                self.gc_scratch.accessor_atoms_bloom_ext = [0u64; 32];
+                self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+            } else if ext_was_synced {
+                // Superset bloom remains 100% sound until next GC / `sync_accessor_tracking` rebuild.
+                self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+            }
         }
         prev
     }
 
-    /// Rebuild `accessor_atoms_bloom`, ensure every owner in `self.accessors` has `has_own_accessor`,
-    /// and synchronize `accessors_tracked_len`. Called once after startup builtins, after GC pruning,
-    /// and defensively if an external crate inserts directly into `self.accessors`.
+    /// Rebuild `accessor_atoms_bloom` + 2048-bit `accessor_atoms_bloom_ext`, ensure every owner in
+    /// `self.accessors` carries its exact `own_accessor_bloom` bit, and synchronize `accessors_tracked_len`.
     pub fn sync_accessor_tracking(&mut self) {
         let mut bloom = 0u64;
-        let mut unmarked: Vec<u32> = Vec::new();
+        let mut ext = [0u64; 32];
+        let mut unmarked: Vec<(u32, Atom)> = Vec::new();
         for &(oid, atom) in self.accessors.keys() {
             bloom |= 1u64 << (atom.0 & 63);
+            let (w1, m1, w2, m2) = Self::accessor_bloom_ext_bits(atom);
+            ext[w1] |= m1;
+            ext[w2] |= m2;
             if oid != INVALID_OBJ && (oid as usize) < self.objects.len() {
                 let sh = self.objects[oid as usize].shape;
-                if !self.shapes.get(sh).has_own_accessor {
-                    unmarked.push(oid);
+                if !self.shapes.get(sh).may_have_own_accessor(atom) {
+                    unmarked.push((oid, atom));
                 }
             }
         }
-        for oid in unmarked {
-            self.mark_obj_accessor(oid);
+        for (oid, atom) in unmarked {
+            self.mark_obj_accessor_atom(oid, atom);
         }
         self.accessor_atoms_bloom = bloom;
+        self.gc_scratch.accessor_atoms_bloom_ext = ext;
         self.accessors_tracked_len = self.accessors.len();
         self.accessors_gen = self.accessors_gen.wrapping_add(1);
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
     }
 
     /// Allocate an empty JS Array (`[]`) sharing the immutable Copy-on-Write `EMPTY_ARRAY_HEADER_ID = 0`.
@@ -4014,7 +4659,7 @@ impl Heap {
     }
 
     /// Allocate a RegExp match array `[elems...]` with cached `shape` and inline properties
-    /// `(index, input, groups)` in a single 64-byte `JsObject` write using `free_arrays` pool!
+    /// `(index, input, groups)` in a single 64-byte `JsObject` write using `free_arrays` + pre-warmed `MatchArrayPool`!
     #[inline(always)]
     pub fn alloc_regexp_match_array(
         &mut self,
@@ -4051,7 +4696,34 @@ impl Heap {
             }
             id
         } else {
-            let mut v = elems.to_vec();
+            let mut v = if n <= 10 && !(self.max_heap_bytes != 0 && self.oom_triggered) {
+                if self.gc_scratch.match_array_pool.is_empty()
+                    && !self.gc_scratch.match_array_pool_warmed
+                {
+                    self.gc_scratch.match_array_pool_warmed = true;
+                    self.gc_scratch.match_array_pool.reserve(64);
+                    for _ in 0..64 {
+                        self.gc_scratch.match_array_pool.push(Vec::with_capacity(10));
+                    }
+                }
+                if let Some(mut pooled) = self.gc_scratch.match_array_pool.pop() {
+                    debug_assert!(pooled.capacity() >= n);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(elems.as_ptr(), pooled.as_mut_ptr(), n);
+                        pooled.set_len(n);
+                    }
+                    pooled
+                } else {
+                    let mut fresh = Vec::with_capacity(10);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(elems.as_ptr(), fresh.as_mut_ptr(), n);
+                        fresh.set_len(n);
+                    }
+                    fresh
+                }
+            } else {
+                elems.to_vec()
+            };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
                 len: n,
@@ -4088,7 +4760,7 @@ impl Heap {
                 Value::UNDEFINED,
             ],
         };
-        let oid = if let Some(id) = self.free_objects.pop() {
+        let oid = if let Some(id) = self.pop_free_object_id() {
             if self.gc_scratch.card_table_active {
                 self.gc_scratch.clear_old_object(id);
             }
@@ -4362,7 +5034,20 @@ impl Heap {
             self.charge_bytes_cold(std::mem::size_of::<MapData>().saturating_add(dyn_b));
         }
         let mid = if let Some(id) = self.free_maps.pop() {
-            self.maps[id as usize] = data;
+            let idx = id as usize;
+            if data.entries.is_empty()
+                && data.entries.capacity() == 0
+                && data.index.is_empty()
+                && data.index.capacity() == 0
+            {
+                // Preserve recycled small capacity (<= 64) saved by GC sweep -> ZERO malloc/rehash!
+                let slot = &mut self.maps[idx];
+                slot.entries.clear();
+                slot.index.clear();
+                slot.live_count = 0;
+            } else {
+                self.maps[idx] = data;
+            }
             id
         } else {
             let id = self.maps.len() as u32;
@@ -4384,7 +5069,20 @@ impl Heap {
             self.charge_bytes_cold(std::mem::size_of::<SetData>().saturating_add(dyn_b));
         }
         let sid = if let Some(id) = self.free_sets.pop() {
-            self.sets[id as usize] = data;
+            let idx = id as usize;
+            if data.items.is_empty()
+                && data.items.capacity() == 0
+                && data.index.is_empty()
+                && data.index.capacity() == 0
+            {
+                // Preserve recycled small capacity (<= 64) saved by GC sweep -> ZERO malloc/rehash!
+                let slot = &mut self.sets[idx];
+                slot.items.clear();
+                slot.index.clear();
+                slot.live_count = 0;
+            } else {
+                self.sets[idx] = data;
+            }
             id
         } else {
             let id = self.sets.len() as u32;
@@ -4775,6 +5473,7 @@ impl Heap {
     }
 
     /// Rebuild `typed_array_headers` in 1:1 lockstep with `typed_arrays` (used on snapshot hydrate / restore / shrink).
+    /// Also keeps `data_view_headers` in 1:1 lockstep when `data_views` is populated (e.g. `BaseRuntimeImage` hydration).
     pub fn sync_all_typed_array_headers(&mut self) {
         let n = self.typed_arrays.len();
         self.typed_array_headers.clear();
@@ -4784,27 +5483,139 @@ impl Heap {
             let hdr = self.compute_typed_array_header(ta);
             self.typed_array_headers.push(hdr);
         }
+        if !self.data_views.is_empty() || !self.data_view_headers.is_empty() {
+            self.sync_all_data_view_headers();
+        }
     }
 
+    /// Compute the flat 16-byte [`DataViewHeader`] for `data` against its backing `ArrayBuffer`.
     #[inline]
-    pub fn alloc_data_view(&mut self, data: DataViewData) -> u32 {
+    pub fn compute_data_view_header(&mut self, data: DataViewData) -> DataViewHeader {
+        let buf_oid = data.buffer_oid;
+        if buf_oid == INVALID_OBJ || (buf_oid as usize) >= self.objects.len() {
+            return DataViewHeader::DETACHED;
+        }
+        let buf_obj = self.objects[buf_oid as usize];
+        if buf_obj.kind != ObjKind::ArrayBuffer
+            || (buf_obj.extra as usize) >= self.array_buffers.len()
+        {
+            return DataViewHeader::DETACHED;
+        }
+        let buf = &mut self.array_buffers[buf_obj.extra as usize];
+        let imm_flag = if buf.immutable { DV_FLAG_IMMUTABLE } else { 0 };
+        if buf.detached {
+            return DataViewHeader {
+                ptr: std::ptr::null_mut(),
+                byte_len: 0,
+                flags: imm_flag | DV_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let resiz_flag = if buf.max_byte_length.is_some() {
+            DV_FLAG_DETACHED_OR_RESIZABLE
+        } else {
+            0
+        };
+        let buf_len = buf.data.len();
+        if data.byte_offset > buf_len {
+            return DataViewHeader {
+                ptr: std::ptr::null_mut(),
+                byte_len: 0,
+                flags: imm_flag | DV_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        }
+        let eff_bytes = match data.byte_length {
+            Some(bl) => {
+                if data.byte_offset.checked_add(bl).is_none_or(|e| e > buf_len) {
+                    return DataViewHeader {
+                        ptr: std::ptr::null_mut(),
+                        byte_len: 0,
+                        flags: imm_flag | DV_FLAG_DETACHED_OR_RESIZABLE,
+                    };
+                }
+                bl
+            }
+            None => buf_len - data.byte_offset,
+        };
+        let Ok(byte_len_u32) = u32::try_from(eff_bytes) else {
+            return DataViewHeader {
+                ptr: std::ptr::null_mut(),
+                byte_len: 0,
+                flags: imm_flag | DV_FLAG_DETACHED_OR_RESIZABLE,
+            };
+        };
+        let ptr = if byte_len_u32 == 0 {
+            std::ptr::null_mut()
+        } else {
+            unsafe { buf.data.as_mut_ptr().add(data.byte_offset) }
+        };
+        DataViewHeader {
+            ptr,
+            byte_len: byte_len_u32,
+            flags: imm_flag | resiz_flag,
+        }
+    }
+
+    /// Allocate a `DataViewData` slot while keeping `data_view_headers` in 1:1 lockstep.
+    #[inline]
+    pub fn alloc_data_view_slot(&mut self, data: DataViewData) -> u32 {
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(std::mem::size_of::<DataViewData>());
         }
-        let id = if let Some(fid) = self.free_data_views.pop() {
-            self.data_views[fid as usize] = data;
+        if self.data_view_headers.len() != self.data_views.len() {
+            self.sync_all_data_view_headers();
+        }
+        let hdr = self.compute_data_view_header(data);
+        if let Some(fid) = self.free_data_views.pop() {
+            let idx = fid as usize;
+            self.data_views[idx] = data;
+            self.data_view_headers[idx] = hdr;
             fid
         } else {
             let nid = self.data_views.len() as u32;
             self.data_views.push(data);
+            self.data_view_headers.push(hdr);
             nid
-        };
+        }
+    }
+
+    #[inline]
+    pub fn alloc_data_view(&mut self, data: DataViewData) -> u32 {
+        let id = self.alloc_data_view_slot(data);
         let shape = if self.data_view_proto != INVALID_OBJ {
             self.data_view_root_shape
         } else {
             self.plain_root_shape
         };
         self.alloc_obj(shape, ObjKind::DataView, id)
+    }
+
+    /// Re-synchronize every `DataViewHeader` viewing `buf_oid` after detach, transfer, resize,
+    /// grow, or immutable transition.
+    #[inline]
+    pub fn sync_data_views_for_buffer(&mut self, buf_oid: u32) {
+        if self.data_view_headers.len() != self.data_views.len() {
+            self.sync_all_data_view_headers();
+            return;
+        }
+        let n = self.data_views.len();
+        for i in 0..n {
+            let dv = self.data_views[i];
+            if dv.buffer_oid == buf_oid {
+                self.data_view_headers[i] = self.compute_data_view_header(dv);
+            }
+        }
+    }
+
+    /// Rebuild `data_view_headers` in 1:1 lockstep with `data_views` (used on snapshot hydrate / restore / shrink).
+    pub fn sync_all_data_view_headers(&mut self) {
+        let n = self.data_views.len();
+        self.data_view_headers.clear();
+        self.data_view_headers.reserve(n);
+        for i in 0..n {
+            let dv = self.data_views[i];
+            let hdr = self.compute_data_view_header(dv);
+            self.data_view_headers.push(hdr);
+        }
     }
 
     #[inline]
@@ -5185,6 +5996,41 @@ impl Heap {
 
         let advised_bytes = self.objects.release_unused_pages();
 
+        // Safely promote any pre-checkpoint `0xFD` arena strings still surviving in `0..strings.len()`
+        // (and re-point any `0xFE` slices referencing them) before resetting arena chunks in O(1)!
+        if self.gc_scratch.str_arena.alloc_count > 0 {
+            let str_len = self.strings.len();
+            if self.gc_scratch.str_arena.min_sid < str_len {
+                let mut fixups: Vec<(usize, usize, usize)> = Vec::new();
+                if self.has_str_slices {
+                    for sid in 0..str_len {
+                        if let Some(owner_sid) = self.strings[sid].slice_owner_sid() {
+                            let oidx = owner_sid as usize;
+                            if oidx < str_len && self.strings[oidx].is_arena() {
+                                let off = (self.strings[sid].as_bytes().as_ptr() as usize)
+                                    - (self.strings[oidx].as_bytes().as_ptr() as usize);
+                                fixups.push((sid, oidx, off));
+                            }
+                        }
+                    }
+                }
+                let lo = self.gc_scratch.str_arena.min_sid;
+                let hi = self.gc_scratch.str_arena.max_sid.min(str_len - 1);
+                for sid in lo..=hi {
+                    if self.strings[sid].is_arena() {
+                        self.strings[sid].promote_arena_to_heap();
+                    }
+                }
+                for (sid, oidx, off) in fixups {
+                    let base = self.strings[oidx].as_bytes().as_ptr();
+                    unsafe {
+                        self.strings[sid].set_slice_ptr(base.add(off));
+                    }
+                }
+            }
+            self.gc_scratch.str_arena.reset_after_gc(false);
+        }
+
         // Cap idle recycled heap String buffer pool (~3.5 MiB/VM worst case -> ~40 KiB warm cache)
         const CHECKPOINT_POOL_CAPS: [usize; STR_POOL_BUCKETS] = [64, 64, 32, 16, 8];
         for (bucket, &cap_lim) in self.str_buf_pool.iter_mut().zip(CHECKPOINT_POOL_CAPS.iter()) {
@@ -5193,6 +6039,12 @@ impl Heap {
             }
             shrink_vec(bucket, cap_lim);
         }
+        if self.gc_scratch.match_array_pool.len() > 64 {
+            self.gc_scratch.match_array_pool.truncate(64);
+        }
+        shrink_vec(&mut self.gc_scratch.match_array_pool, 64);
+        self.gc_scratch.free_spans.clear();
+        shrink_vec(&mut self.gc_scratch.free_spans, 64);
 
         shrink_vec(&mut self.strings, 2048);
         shrink_map(&mut self.str_intern, 2048);
@@ -5218,7 +6070,8 @@ impl Heap {
         let shrank_array_buffers = shrink_vec(&mut self.array_buffers, 64);
         let shrank_typed_arrays = shrink_vec(&mut self.typed_arrays, 64);
         shrink_vec(&mut self.typed_array_headers, 64);
-        shrink_vec(&mut self.data_views, 64);
+        let shrank_data_views = shrink_vec(&mut self.data_views, 64);
+        shrink_vec(&mut self.data_view_headers, 64);
         shrink_vec(&mut self.proxies, 64);
         shrink_vec(&mut self.weak_maps, 32);
         shrink_vec(&mut self.weak_sets, 32);
@@ -5265,6 +6118,8 @@ impl Heap {
         }
         if shrank_array_buffers || shrank_typed_arrays {
             self.sync_all_typed_array_headers();
+        } else if shrank_data_views || self.data_view_headers.len() != self.data_views.len() {
+            self.sync_all_data_view_headers();
         }
         advised_bytes
     }
@@ -5291,16 +6146,12 @@ pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
     }
     if let Some(sid) = v.as_str_id() {
         let js = &heap.strings[sid as usize];
-        // Fast path: 0..=24B inline strings are canonically interned -> single tag compare!
-        // (`0xFE` slices have `len >= 48` and `is_inline() == false`, so they fall through to content hash.)
-        if js.is_inline() {
+        // Fast path: 0..=24B inline strings (and rare 24B UTF-8-tail interned strings) use raw tag bits!
+        // All >= 25B strings (0xFD arena, 0xFE slice, 0xFF heap) use content hash `0xFFF8_...` (0 mismatches!).
+        if js.is_inline() || js.len() <= STR_INTERN_MAX_LEN {
             return v.bits();
         }
-        // 24..=32B heap strings allocated via `alloc_str` / `alloc_string` are also interned.
-        if js.len() <= STR_INTERN_MAX_LEN {
-            return v.bits();
-        }
-        // Hash non-interned strings (>32 bytes) into the reserved `0xFFF8_...` tag space
+        // Hash non-interned strings (>24 bytes) into the reserved `0xFFF8_...` tag space
         // (strictly disjoint from all finite/Inf `f64`, canonical `NaN`, and `TAG_INT..=TAG_BIGINT`).
         let mut h = rustc_hash::FxHasher::default();
         0x517cc1b727220a95u64.hash(&mut h);
@@ -5500,10 +6351,15 @@ mod tests {
         assert_eq!(u24_a, u24_b);
         assert!(heap.strings[u24_a as usize].is_heap());
 
-        // 25..=32 byte strings are deduplicated by `str_intern` (e.g. URL/template prefixes)
+        // 25..=32 byte strings are NOT pushed into `str_intern` (zero malloc/intern pollution;
+        // `alloc_str` routes 25..=512B to `0xFD` StringBumpArena, `alloc_string` steals `0xFF`)
+        // while `map_key_hash` matches identically by content hash (`0xFFF8_...`)!
         let mid1 = heap.alloc_str("/api/v1/orders/checkout?tenant=");
         let mid2 = heap.alloc_string("/api/v1/orders/checkout?tenant=".to_string());
-        assert_eq!(mid1, mid2);
+        assert_ne!(mid1, mid2);
+        assert!(heap.strings[mid1 as usize].is_arena());
+        assert!(heap.strings[mid2 as usize].is_heap());
+        assert_eq!(heap.strings[mid1 as usize], heap.strings[mid2 as usize]);
         assert_eq!(
             map_key_hash(&heap, Value::from_str_id(mid1)),
             map_key_hash(&heap, Value::from_str_id(mid2))

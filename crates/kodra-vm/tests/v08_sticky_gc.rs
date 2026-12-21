@@ -346,7 +346,7 @@ fn rapid_minor_and_major_gc_cycles_preserve_all_values_and_0xfe_slices() {
     let stats = vm.collect_garbage();
     assert!(stats.live_objects > 0);
     assert_eq!(
-        stats.live_objects + vm.heap.free_objects.len(),
+        stats.live_objects + vm.heap.free_objects.len() + vm.heap.free_spans_total_objs(),
         vm.heap.objects.len()
     );
     assert_eq!(
@@ -354,20 +354,32 @@ fn rapid_minor_and_major_gc_cycles_preserve_all_values_and_0xfe_slices() {
         vm.heap.strings.len()
     );
 
-    // Verify free_objects and free_strings are strictly descending (monotonic floor invariant!)
+    // Verify free_objects, free_spans, and free_strings are strictly descending (monotonic floor invariant!)
     for win in vm.heap.free_objects.windows(2) {
         assert!(win[0] > win[1], "free_objects must be strictly descending");
+    }
+    for win in vm.heap.free_spans().windows(2) {
+        assert!(win[0].0 >= win[1].1, "free_spans must be strictly descending and disjoint");
     }
     for win in vm.heap.free_strings.windows(2) {
         assert!(win[0] > win[1], "free_strings must be strictly descending");
     }
-    // Every free object slot must carry FLAG_GC_FREE
+    // Every free object slot (both isolated free_objects and contiguous free_spans) must carry FLAG_GC_FREE
     for &fid in &vm.heap.free_objects {
         assert_ne!(
             vm.heap.objects[fid as usize].flags & FLAG_GC_FREE,
             0,
             "free object {fid} missing FLAG_GC_FREE"
         );
+    }
+    for &(s, e) in vm.heap.free_spans() {
+        for fid in s..e {
+            assert_ne!(
+                vm.heap.objects[fid as usize].flags & FLAG_GC_FREE,
+                0,
+                "free_spans object {fid} in [{s}, {e}) missing FLAG_GC_FREE"
+            );
+        }
     }
 }
 
@@ -494,7 +506,9 @@ fn base_runtime_image_and_request_checkpoint_invalidate_sticky_gc_soundly() {
         let post_restore = vm_a.collect_garbage();
         assert!(post_restore.live_objects > 0);
         assert_eq!(
-            post_restore.live_objects + vm_a.heap.free_objects.len(),
+            post_restore.live_objects
+                + vm_a.heap.free_objects.len()
+                + vm_a.heap.free_spans_total_objs(),
             vm_a.heap.objects.len()
         );
     }

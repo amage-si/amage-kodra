@@ -48,12 +48,15 @@ const SMALL_SHAPE_THRESHOLD: usize = 16;
 /// For large shapes (`> 16` properties), materialize `prop_index` lazily only after this many
 /// `lookup()` calls on that shape. Intermediate shapes created linearly while building built-in
 /// prototypes or large array-like plain objects are looked up a few times and incur ZERO `FxHashMap` allocations!
-const LAZY_INDEX_MIN_LOOKUPS: u8 = 4;
+const LAZY_INDEX_MIN_LOOKUPS: u8 = 2;
 
 #[derive(Debug, Clone, Default)]
 struct ShapeRare {
     proto_transitions: Option<FxHashMap<u32, ShapeId>>,
     prop_attrs: Option<Vec<u8>>,
+    /// 64-bit bloom filter of own accessor `Atom`s present on objects carrying this shape
+    /// (`0` when `!has_own_accessor`, `u64::MAX` when marked via legacy atom-less `mark_accessor_shape`).
+    own_accessor_bloom: u64,
 }
 
 /// Hidden class (V8 `Map` / SpiderMonkey `Shape`) describing object layout and prototype.
@@ -138,13 +141,44 @@ impl Shape {
     }
 
     #[inline(always)]
-    fn rare_with_attrs(attrs: Option<Vec<u8>>) -> Option<Box<ShapeRare>> {
-        attrs.map(|pa| {
-            Box::new(ShapeRare {
-                proto_transitions: None,
-                prop_attrs: Some(pa),
-            })
-        })
+    fn rare_with_attrs_and_bloom(
+        attrs: Option<Vec<u8>>,
+        own_accessor_bloom: u64,
+    ) -> Option<Box<ShapeRare>> {
+        if attrs.is_none() && own_accessor_bloom == 0 {
+            return None;
+        }
+        Some(Box::new(ShapeRare {
+            proto_transitions: None,
+            prop_attrs: attrs,
+            own_accessor_bloom,
+        }))
+    }
+
+    /// 64-bit bloom filter of own accessor `Atom`s on this shape (`0` when `!has_own_accessor`,
+    /// `u64::MAX` when marked without specific atoms).
+    #[inline(always)]
+    pub fn own_accessor_bloom(&self) -> u64 {
+        if !self.has_own_accessor {
+            return 0;
+        }
+        self.rare
+            .as_deref()
+            .map_or(u64::MAX, |r| r.own_accessor_bloom)
+    }
+
+    /// Fast 1-cycle negative filter for own accessors on this shape: returns `false` iff objects
+    /// with this shape DEFINITELY do not carry an own accessor for `atom`.
+    #[inline(always)]
+    pub fn may_have_own_accessor(&self, atom: Atom) -> bool {
+        if !self.has_own_accessor {
+            return false;
+        }
+        let bloom = self
+            .rare
+            .as_deref()
+            .map_or(u64::MAX, |r| r.own_accessor_bloom);
+        (bloom & (1u64 << (atom.0 & 63))) != 0
     }
 
     /// Returns `true` iff at least one property in this shape has non-default `{w, e, c}` attributes.
@@ -276,6 +310,7 @@ pub struct ShapeTable {
     pub shapes: Vec<Shape>,
     root_by_proto: FxHashMap<u32, ShapeId>,
     accessor_variants: FxHashMap<ShapeId, ShapeId>,
+    accessor_bloom_variants: FxHashMap<(ShapeId, u64), ShapeId>,
     clean_variants: FxHashMap<ShapeId, ShapeId>,
     attr_add_transitions: FxHashMap<(ShapeId, Atom, u8), ShapeId>,
     attr_mod_transitions: FxHashMap<(ShapeId, u16, u8), ShapeId>,
@@ -294,6 +329,7 @@ impl ShapeTable {
             shapes: Vec::with_capacity(1280),
             root_by_proto: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             accessor_variants: FxHashMap::default(),
+            accessor_bloom_variants: FxHashMap::default(),
             clean_variants: FxHashMap::default(),
             attr_add_transitions: FxHashMap::default(),
             attr_mod_transitions: FxHashMap::default(),
@@ -359,6 +395,7 @@ impl ShapeTable {
         prop_order.push(key);
         let proto = parent.proto;
         let has_own_accessor = parent.has_own_accessor;
+        let own_acc_bloom = parent.own_accessor_bloom();
         let attr_flags = parent.attr_flags;
         let prop_attrs = parent.prop_attrs_slice().map(|pa| {
             let mut v = Vec::with_capacity(new_len);
@@ -377,7 +414,7 @@ impl ShapeTable {
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: OnceLock::new(),
             transitions: None,
-            rare: Shape::rare_with_attrs(prop_attrs),
+            rare: Shape::rare_with_attrs_and_bloom(prop_attrs, own_acc_bloom),
         });
         self.shapes[from as usize].record_transition(key, next_id);
         (next_id, slot)
@@ -420,6 +457,7 @@ impl ShapeTable {
         let attr_flags = compute_attr_flags(&pa);
         let proto = parent.proto;
         let has_own_accessor = parent.has_own_accessor;
+        let own_acc_bloom = parent.own_accessor_bloom();
         let next_id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape {
             proto,
@@ -431,7 +469,7 @@ impl ShapeTable {
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: OnceLock::new(),
             transitions: None,
-            rare: Shape::rare_with_attrs(Some(pa)),
+            rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
         });
         self.attr_add_transitions.insert((from, key, attrs), next_id);
         (next_id, slot)
@@ -462,11 +500,12 @@ impl ShapeTable {
         let attr_flags = compute_attr_flags(&pa);
         let proto = parent.proto;
         let has_own_accessor = parent.has_own_accessor;
+        let own_acc_bloom = parent.own_accessor_bloom();
         let next_id = if attr_flags == 0 {
             let keys = parent.prop_order.clone();
             let base = self.shape_for_keys(proto, &keys);
             if has_own_accessor {
-                self.mark_accessor_shape(base)
+                self.mark_accessor_shape_with_bloom(base, own_acc_bloom)
             } else {
                 base
             }
@@ -483,7 +522,7 @@ impl ShapeTable {
                 fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
                 prop_index: OnceLock::new(),
                 transitions: None,
-                rare: Shape::rare_with_attrs(Some(pa)),
+                rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
             });
             id
         };
@@ -517,13 +556,51 @@ impl ShapeTable {
         shape
     }
 
-    /// Transition to an identical layout with `has_own_accessor = true`.
+    /// Transition to an identical layout with `has_own_accessor = true` and conservative
+    /// `own_accessor_bloom = u64::MAX` (for callers without a specific `Atom`).
     /// Never mutates clean shapes in place so existing `GetProp` ICs on `from` automatically miss!
     pub fn mark_accessor_shape(&mut self, from: ShapeId) -> ShapeId {
-        if self.shapes[from as usize].has_own_accessor {
+        if self.shapes[from as usize].has_own_accessor
+            && self.shapes[from as usize].own_accessor_bloom() == u64::MAX
+        {
             return from;
         }
         if let Some(&cached) = self.accessor_variants.get(&from) {
+            return cached;
+        }
+        let acc_id = self.mark_accessor_shape_with_bloom(from, u64::MAX);
+        self.accessor_variants.insert(from, acc_id);
+        acc_id
+    }
+
+    /// Transition `from` by adding own accessor `atom` into `ShapeRare::own_accessor_bloom`
+    /// without mutating shared shapes in place.
+    #[inline]
+    pub fn transition_add_own_accessor(&mut self, from: ShapeId, atom: Atom) -> ShapeId {
+        let bit = 1u64 << (atom.0 & 63);
+        let cur_bloom = self.shapes[from as usize].own_accessor_bloom();
+        let new_bloom = cur_bloom | bit;
+        if self.shapes[from as usize].has_own_accessor && cur_bloom == new_bloom {
+            return from;
+        }
+        self.mark_accessor_shape_with_bloom(from, new_bloom)
+    }
+
+    /// Transition `from` to an identical layout with `has_own_accessor = true` and exact
+    /// `own_accessor_bloom = bloom` (OR-ed with any existing bloom on `from`).
+    pub fn mark_accessor_shape_with_bloom(&mut self, from: ShapeId, bloom: u64) -> ShapeId {
+        let cur_sh = &self.shapes[from as usize];
+        let cur_bloom = cur_sh.own_accessor_bloom();
+        let combined = cur_bloom | bloom;
+        if cur_sh.has_own_accessor && cur_bloom == combined {
+            return from;
+        }
+        let clean_base = if cur_sh.has_own_accessor {
+            self.clean_variants.get(&from).copied().unwrap_or(from)
+        } else {
+            from
+        };
+        if let Some(&cached) = self.accessor_bloom_variants.get(&(clean_base, combined)) {
             return cached;
         }
         let proto = self.shapes[from as usize].proto;
@@ -543,10 +620,13 @@ impl ShapeTable {
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: OnceLock::new(),
             transitions: None,
-            rare: Shape::rare_with_attrs(prop_attrs),
+            rare: Shape::rare_with_attrs_and_bloom(prop_attrs, combined),
         });
-        self.accessor_variants.insert(from, acc_id);
-        self.clean_variants.insert(acc_id, from);
+        self.accessor_bloom_variants
+            .insert((clean_base, combined), acc_id);
+        if !self.shapes[clean_base as usize].has_own_accessor {
+            self.clean_variants.insert(acc_id, clean_base);
+        }
         acc_id
     }
 
@@ -590,6 +670,7 @@ impl ShapeTable {
             }
         }
         let had_acc = self.shapes[from as usize].has_own_accessor;
+        let own_acc_bloom = self.shapes[from as usize].own_accessor_bloom();
         let base_next = if self.shapes[from as usize].prop_order.is_empty() {
             self.root_for_proto(new_proto)
         } else if let Some(pa) = self.shapes[from as usize]
@@ -603,7 +684,7 @@ impl ShapeTable {
             self.shape_for_keys(new_proto, &keys)
         };
         let next = if had_acc {
-            self.mark_accessor_shape(base_next)
+            self.mark_accessor_shape_with_bloom(base_next, own_acc_bloom)
         } else {
             base_next
         };
@@ -623,6 +704,7 @@ impl ShapeTable {
         };
         let proto = self.shapes[from as usize].proto;
         let had_acc = self.shapes[from as usize].has_own_accessor;
+        let own_acc_bloom = self.shapes[from as usize].own_accessor_bloom();
         let rem_idx = removed_slot as usize;
         let base_next = if let Some(pa) = self.shapes[from as usize]
             .prop_attrs_slice()
@@ -651,7 +733,7 @@ impl ShapeTable {
             self.shape_for_keys(proto, &remaining)
         };
         let next = if had_acc {
-            self.mark_accessor_shape(base_next)
+            self.mark_accessor_shape_with_bloom(base_next, own_acc_bloom)
         } else {
             base_next
         };
