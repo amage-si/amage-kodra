@@ -16,6 +16,7 @@ use kodra_ast::{atoms, Atom};
 use kodra_bytecode::{Constant, Instr, Op};
 use kodra_vm::heap::{
     ObjKind, UpvalueState, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_IS_PROTO,
+    INLINE_SLOTS,
 };
 use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{Value, Vm};
@@ -108,6 +109,8 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
     }
 
     let param_mask: u128 = (1u128 << (ch.param_count as u32)) - 1;
+    let arg0_bit: u128 = 1u128;
+    let other_param_mask: u128 = param_mask & !arg0_bit;
     let mut has_shape_iter = false;
     let mut has_object_spread = false;
     let mut has_new_obj = false;
@@ -116,17 +119,23 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
     let mut has_in = false;
     let mut has_backedge = false;
     let mut has_branch = false;
+    let mut seen_cond_branch = false;
+    let mut has_post_guard_arg0_setprop = false;
     let mut has_throw = false;
     let mut has_handler = false;
     let mut has_iter_init = false;
     let mut arg0_getprops: u32 = 0;
 
     // Zero-allocation register tracking (regs 0..128) for sound definite-external-mutation rejection.
-    // `cur_is_external` tracks regs holding `this` or an unmodified formal parameter within the
-    // current basic block (including `Move tmp, arg0; SetProp tmp, ...` emitted by the compiler!).
-    let mut cur_is_external: u128 = param_mask;
+    // `cur_is_arg0` tracks `arg0` and its `Move` aliases within the current basic block;
+    // `cur_is_other_ext` tracks `this` and `arg1..3` and their `Move` aliases.
+    // Post-guard `arg0.prop = val` (`Op::SetProp` after a conditional branch on non-looping chunks)
+    // is permitted for transactional `IrOp::StoreSlot` specialization; all other external mutations
+    // are rejected statically in `< 1 µs`.
+    let mut cur_is_arg0: u128 = arg0_bit;
+    let mut cur_is_other_ext: u128 = other_param_mask;
     let mut redefined_regs: u128 = 0;
-    let mut mutated_regs: u128 = 0;
+    let mut mutated_other_regs: u128 = 0;
 
     for (pc, &ins) in ch.code.iter().enumerate() {
         let dst_bit: u128 = if ins.dst < 128 {
@@ -162,7 +171,8 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
                     return false;
                 }
                 has_iter_init = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::IterNext if ins.flags != 0 => return false,
@@ -171,34 +181,54 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
             }
 
             Op::LoadThis => {
-                cur_is_external |= dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext |= dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::Move => {
-                let src_is_ext = ins.a < 128
-                    && ((cur_is_external | (param_mask & !redefined_regs))
-                        & (1u128 << (ins.a as u32)))
-                        != 0;
-                if src_is_ext {
-                    cur_is_external |= dst_bit;
+                let src_bit = if ins.a < 128 {
+                    1u128 << (ins.a as u32)
                 } else {
-                    cur_is_external &= !dst_bit;
+                    0
+                };
+                let src_is_arg0 =
+                    ((cur_is_arg0 | (arg0_bit & !redefined_regs)) & src_bit) != 0;
+                let src_is_other =
+                    ((cur_is_other_ext | (other_param_mask & !redefined_regs)) & src_bit) != 0;
+                if src_is_arg0 {
+                    cur_is_arg0 |= dst_bit;
+                    cur_is_other_ext &= !dst_bit;
+                } else if src_is_other {
+                    cur_is_other_ext |= dst_bit;
+                    cur_is_arg0 &= !dst_bit;
+                } else {
+                    cur_is_arg0 &= !dst_bit;
+                    cur_is_other_ext &= !dst_bit;
                 }
                 redefined_regs |= dst_bit;
             }
 
-            // Control-flow edges: detect backedges and reset temp `cur_is_external` (keeping
-            // unmodified formal parameters marked external across basic-block boundaries).
-            Op::Jump
-            | Op::JumpIfFalse
-            | Op::JumpIfTrue
-            | Op::JumpIfNullish
-            | Op::JumpIfNotNullish => {
+            // Control-flow edges: detect backedges, guard branches, and reset temp alias masks
+            // (keeping unmodified formal parameters marked external across basic-block boundaries).
+            Op::Jump => {
                 has_branch = true;
                 if (ins.get_u32() as usize) <= pc {
                     has_backedge = true;
                 }
-                cur_is_external = param_mask & !redefined_regs;
+                cur_is_arg0 = arg0_bit & !redefined_regs;
+                cur_is_other_ext = other_param_mask & !redefined_regs;
+            }
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                has_branch = true;
+                seen_cond_branch = true;
+                if (ins.get_u32() as usize) <= pc {
+                    has_backedge = true;
+                }
+                cur_is_arg0 = arg0_bit & !redefined_regs;
+                cur_is_other_ext = other_param_mask & !redefined_regs;
             }
             Op::LtJumpFalse
             | Op::LteJumpFalse
@@ -207,55 +237,77 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
             | Op::StrictEqJumpFalse
             | Op::StrictNeqJumpFalse => {
                 has_branch = true;
+                seen_cond_branch = true;
                 if (ins.b as usize) <= pc {
                     has_backedge = true;
                 }
-                cur_is_external = param_mask & !redefined_regs;
+                cur_is_arg0 = arg0_bit & !redefined_regs;
+                cur_is_other_ext = other_param_mask & !redefined_regs;
             }
 
             Op::Throw => {
                 has_throw = true;
-                cur_is_external = param_mask & !redefined_regs;
+                cur_is_arg0 = arg0_bit & !redefined_regs;
+                cur_is_other_ext = other_param_mask & !redefined_regs;
             }
             Op::Return | Op::ReturnUndefined => {
-                cur_is_external = param_mask & !redefined_regs;
+                cur_is_arg0 = arg0_bit & !redefined_regs;
+                cur_is_other_ext = other_param_mask & !redefined_regs;
             }
 
             Op::NewObject | Op::NewObjectLiteral => {
                 has_new_obj = true;
                 has_any_alloc_or_call = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::NewArray => {
                 has_any_alloc_or_call = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::Call | Op::CallThis => {
                 has_any_alloc_or_call = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::ObjectSpread => {
                 has_object_spread = true;
                 has_any_mutation = true;
-                if (cur_is_external & dst_bit) != 0 {
+                if ((cur_is_arg0 | cur_is_other_ext) & dst_bit) != 0 {
                     return false;
                 }
-                mutated_regs |= dst_bit;
+                mutated_other_regs |= dst_bit;
             }
-            Op::SetProp | Op::DefineProp | Op::SetElem | Op::ArrayPush => {
+            Op::SetProp => {
                 has_any_mutation = true;
-                if (cur_is_external & dst_bit) != 0 {
+                if (cur_is_other_ext & dst_bit) != 0 {
                     return false;
                 }
-                mutated_regs |= dst_bit;
+                if (cur_is_arg0 & dst_bit) != 0 {
+                    if !seen_cond_branch {
+                        return false;
+                    }
+                    has_post_guard_arg0_setprop = true;
+                } else {
+                    mutated_other_regs |= dst_bit;
+                }
+            }
+            Op::DefineProp | Op::SetElem | Op::ArrayPush => {
+                has_any_mutation = true;
+                if ((cur_is_arg0 | cur_is_other_ext) & dst_bit) != 0 {
+                    return false;
+                }
+                mutated_other_regs |= dst_bit;
             }
 
             Op::ForInKeys => {
                 has_shape_iter = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::GetProp => {
@@ -267,17 +319,20 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
                         has_shape_iter = true;
                     }
                 }
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::In => {
                 has_in = true;
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
             Op::CloseUpvalues | Op::IterClose | Op::RequireObjectCoercible | Op::ArraySpread => {}
             _ => {
-                cur_is_external &= !dst_bit;
+                cur_is_arg0 &= !dst_bit;
+                cur_is_other_ext &= !dst_bit;
                 redefined_regs |= dst_bit;
             }
         }
@@ -293,19 +348,25 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
     if has_handler && !has_iter_init {
         return false;
     }
-    // Mutating properties/elements without any local allocation or call is guaranteed external mutation.
-    if has_any_mutation && !has_any_alloc_or_call {
+    // Transactional post-guard `arg0.prop = val` is ONLY permitted on non-looping functions.
+    if has_post_guard_arg0_setprop && has_backedge {
         return false;
     }
-    // Mutating an unmodified formal parameter register (e.g. `extend(dst, src)` or `payload.value = ...`)
+    // Mutating properties/elements without any local allocation, call, or post-guard `arg0` store
+    // is guaranteed external mutation.
+    if has_any_mutation && !has_any_alloc_or_call && !has_post_guard_arg0_setprop {
+        return false;
+    }
+    // Mutating any non-`arg0` unmodified formal parameter (or `arg0` via SetElem/DefineProp/etc.)
     // is guaranteed `external_mutation` in Apex!
-    if (mutated_regs & (param_mask & !redefined_regs)) != 0 {
+    if (mutated_other_regs & (param_mask & !redefined_regs)) != 0 {
         return false;
     }
 
     has_shape_iter
         || (!has_backedge && has_object_spread && has_new_obj)
         || (!has_backedge && arg0_getprops >= 4 && (has_in || has_new_obj))
+        || (!has_backedge && has_post_guard_arg0_setprop)
 }
 
 // ============================================================================
@@ -1599,6 +1660,34 @@ fn specialize_chunk_inner(
         }
     }
 
+    let root_has_backedge = vm.program.chunks[chunk_idx as usize]
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &ins)| crate::bb_cse::jump_target(ins).is_some_and(|tgt| tgt <= pc));
+    let arg0_mutable_ir = if !root_has_backedge {
+        match entry_args.first().copied() {
+            Some(AVal::Dyn {
+                id,
+                ty: ValueType::PlainObj(shape_id),
+                sample,
+            }) => {
+                let sample_not_frozen = sample
+                    .and_then(|s| s.as_obj_id())
+                    .and_then(|oid| vm.heap.objects.get(oid as usize))
+                    .is_none_or(|o| (o.flags & FLAG_FROZEN) == 0);
+                if sample_not_frozen {
+                    Some((id, shape_id))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let mut spec = Specializer {
         vm,
         root_chunk_idx: chunk_idx,
@@ -1617,6 +1706,8 @@ fn specialize_chunk_inner(
         mat_varrs: FxHashMap::default(),
         visiting_vobjs: FxHashSet::default(),
         visiting_varrs: FxHashSet::default(),
+        arg0_mutable_ir,
+        pending_stores: Vec::new(),
     };
 
     // Seed refined_types for entry Dyn arguments.
@@ -1658,6 +1749,28 @@ fn specialize_chunk_inner(
     )?;
 
     let ret_id = spec.materialize(ret_val)?;
+    // Materialize every pending transactional store value BEFORE emitting any `StoreSlot`,
+    // guaranteeing that any allocation or guard failure deopts with ZERO heap mutations applied!
+    if !spec.pending_stores.is_empty() {
+        let stores = std::mem::take(&mut spec.pending_stores);
+        let mut materialized_stores: Vec<(IrId, u16, IrId, bool)> =
+            Vec::with_capacity(stores.len());
+        for (obj_reg, slot_idx, val_aval, is_overflow) in stores {
+            let val_reg = spec.materialize(val_aval)?;
+            materialized_stores.push((obj_reg, slot_idx, val_reg, is_overflow));
+        }
+        for (obj_reg, slot_idx, val_reg, is_overflow) in materialized_stores {
+            spec.push_op(
+                IrOp::StoreSlot {
+                    obj_reg,
+                    slot_idx,
+                    val_reg,
+                    is_overflow,
+                },
+                ValueType::Unknown,
+            )?;
+        }
+    }
     spec.push_op(IrOp::Return(ret_id), ValueType::Unknown)?;
     spec.trace.run_dce();
     spec.trace.observed_args_mask = spec.trace.compute_observed_args_mask();
@@ -1685,6 +1798,12 @@ struct Specializer<'a> {
     mat_varrs: FxHashMap<u32, IrId>,
     visiting_vobjs: FxHashSet<u32>,
     visiting_varrs: FxHashSet<u32>,
+    /// Root `arg0` `(IrId, PlainShapeId)` when eligible for transactional `IrOp::StoreSlot`
+    /// (non-looping functions only).
+    arg0_mutable_ir: Option<(IrId, u32)>,
+    /// Deferred transactional `arg0.prop = val` writes applied ONLY after all guards & allocations
+    /// succeed, right before `IrOp::Return`.
+    pending_stores: Vec<(IrId, u16, AVal, bool)>,
 }
 
 impl<'a> Specializer<'a> {
@@ -2347,13 +2466,21 @@ impl<'a> Specializer<'a> {
                         .atom;
                     regs[ins.dst as usize] = self.eval_get_prop(regs[ins.a as usize], atom)?;
                 }
-                Op::SetProp | Op::DefineProp => {
+                Op::SetProp => {
                     let atom = self.vm.program.chunks[chunk_idx as usize]
                         .prop_ics
                         .get(ins.b as usize)
                         .ok_or("bad_prop_ic")?
                         .atom;
-                    self.eval_set_prop(regs[ins.dst as usize], atom, regs[ins.a as usize])?;
+                    self.eval_set_prop(regs[ins.dst as usize], atom, regs[ins.a as usize], true)?;
+                }
+                Op::DefineProp => {
+                    let atom = self.vm.program.chunks[chunk_idx as usize]
+                        .prop_ics
+                        .get(ins.b as usize)
+                        .ok_or("bad_prop_ic")?
+                        .atom;
+                    self.eval_set_prop(regs[ins.dst as usize], atom, regs[ins.a as usize], false)?;
                 }
                 Op::GetElem => {
                     regs[ins.dst as usize] =
@@ -4288,6 +4415,9 @@ impl<'a> Specializer<'a> {
                             return Err("dyn_prop_accessor");
                         }
                         if let Some(slot) = shape.lookup(atom) {
+                            if let Some(pending) = self.lookup_pending_store(id, slot) {
+                                return Ok(pending);
+                            }
                             let res_id = self.push_op(
                                 IrOp::LoadSlot { obj: id, slot },
                                 ValueType::Unknown,
@@ -4407,29 +4537,79 @@ impl<'a> Specializer<'a> {
         }
     }
 
-    fn eval_set_prop(&mut self, target: AVal, atom: Atom, val: AVal) -> Result<(), &'static str> {
-        let AVal::VirtualObj(vid) = target else {
-            return Err("external_mutation");
-        };
-        if self.vm.array_or_obj_proto_has_accessor {
-            return Err("proto_accessor_on_set");
-        }
-        verify_clean_virtual_key(self.vm.interner.resolve(atom))?;
-        let vobj = &mut self.vobjs[vid as usize];
-        if let Some(slot) = self.vm.heap.shapes.get(vobj.shape).lookup(atom) {
-            vobj.slots[slot as usize] = val;
+    #[inline]
+    fn lookup_pending_store(&self, obj_id: IrId, slot: u16) -> Option<AVal> {
+        self.pending_stores
+            .iter()
+            .rev()
+            .find(|&&(o, s, _, _)| o == obj_id && s == slot)
+            .map(|&(_, _, v, _)| v)
+    }
+
+    fn eval_set_prop(
+        &mut self,
+        target: AVal,
+        atom: Atom,
+        val: AVal,
+        allow_arg0_store: bool,
+    ) -> Result<(), &'static str> {
+        if let AVal::VirtualObj(vid) = target {
+            if self.vm.array_or_obj_proto_has_accessor {
+                return Err("proto_accessor_on_set");
+            }
+            verify_clean_virtual_key(self.vm.interner.resolve(atom))?;
+            let vobj = &mut self.vobjs[vid as usize];
+            if let Some(slot) = self.vm.heap.shapes.get(vobj.shape).lookup(atom) {
+                vobj.slots[slot as usize] = val;
+                self.mat_vobjs.remove(&vid);
+                return Ok(());
+            }
+            if vobj.slots.len() >= MAX_VIRTUAL_PROPS {
+                return Err("too_many_virtual_props");
+            }
+            let (next_shape, slot) = self.vm.heap.shapes.transition_add(vobj.shape, atom);
+            vobj.shape = next_shape;
+            debug_assert_eq!(slot as usize, vobj.slots.len());
+            vobj.slots.push(val);
             self.mat_vobjs.remove(&vid);
             return Ok(());
         }
-        if vobj.slots.len() >= MAX_VIRTUAL_PROPS {
-            return Err("too_many_virtual_props");
+
+        // Transactional in-place own writable slot write on shape-guarded `arg0`
+        // (non-looping functions only; emitted right before `Return` after all read guards pass).
+        if allow_arg0_store {
+            if let (AVal::Dyn { id, .. }, Some((arg0_id, shape_id))) = (target, self.arg0_mutable_ir)
+            {
+                if id == arg0_id {
+                    if self.vm.array_or_obj_proto_has_accessor {
+                        return Err("proto_accessor_on_set");
+                    }
+                    let shape = self.vm.heap.shapes.get(shape_id);
+                    if shape.has_own_accessor {
+                        return Err("external_mutation");
+                    }
+                    let Some(slot) = shape.lookup(atom) else {
+                        return Err("external_mutation");
+                    };
+                    if !shape.is_writable(slot) {
+                        return Err("external_mutation");
+                    }
+                    let is_overflow = (slot as usize) >= INLINE_SLOTS;
+                    if let Some(existing) = self
+                        .pending_stores
+                        .iter_mut()
+                        .find(|(o, s, _, _)| *o == id && *s == slot)
+                    {
+                        existing.2 = val;
+                    } else {
+                        self.pending_stores.push((id, slot, val, is_overflow));
+                    }
+                    return Ok(());
+                }
+            }
         }
-        let (next_shape, slot) = self.vm.heap.shapes.transition_add(vobj.shape, atom);
-        vobj.shape = next_shape;
-        debug_assert_eq!(slot as usize, vobj.slots.len());
-        vobj.slots.push(val);
-        self.mat_vobjs.remove(&vid);
-        Ok(())
+
+        Err("external_mutation")
     }
 
     fn eval_object_spread(&mut self, dst: AVal, src: AVal) -> Result<(), &'static str> {
@@ -4447,7 +4627,7 @@ impl<'a> Specializer<'a> {
                 let prop_atoms = verify_clean_spreadable_shape(self.vm, src_shape)?;
                 let src_slots = self.vobjs[src_vid as usize].slots.clone();
                 for (slot_idx, atom) in prop_atoms.into_iter().enumerate() {
-                    self.eval_set_prop(AVal::VirtualObj(vid), atom, src_slots[slot_idx])?;
+                    self.eval_set_prop(AVal::VirtualObj(vid), atom, src_slots[slot_idx], false)?;
                 }
                 Ok(())
             }
@@ -4468,20 +4648,24 @@ impl<'a> Specializer<'a> {
                         let sample_oid = sample.and_then(|s| s.as_obj_id());
                         for (slot_idx, atom) in prop_atoms.into_iter().enumerate() {
                             let slot = slot_idx as u16;
-                            let slot_id = self.push_op(
-                                IrOp::LoadSlot { obj: id, slot },
-                                ValueType::Unknown,
-                            )?;
-                            let slot_sample = sample_oid.map(|oid| self.vm.heap.get_slot(oid, slot));
-                            self.eval_set_prop(
-                                AVal::VirtualObj(vid),
-                                atom,
+                            let slot_aval = if let Some(pending) =
+                                self.lookup_pending_store(id, slot)
+                            {
+                                pending
+                            } else {
+                                let slot_id = self.push_op(
+                                    IrOp::LoadSlot { obj: id, slot },
+                                    ValueType::Unknown,
+                                )?;
+                                let slot_sample =
+                                    sample_oid.map(|oid| self.vm.heap.get_slot(oid, slot));
                                 AVal::Dyn {
                                     id: slot_id,
                                     ty: ValueType::Unknown,
                                     sample: slot_sample,
-                                },
-                            )?;
+                                }
+                            };
+                            self.eval_set_prop(AVal::VirtualObj(vid), atom, slot_aval, false)?;
                         }
                         Ok(())
                     }
@@ -4513,7 +4697,7 @@ impl<'a> Specializer<'a> {
                         });
                     }
                     self.trace.add_root(slot_val);
-                    self.eval_set_prop(AVal::VirtualObj(vid), atom, AVal::Const(slot_val))?;
+                    self.eval_set_prop(AVal::VirtualObj(vid), atom, AVal::Const(slot_val), false)?;
                 }
                 Ok(())
             }
@@ -4673,7 +4857,7 @@ impl<'a> Specializer<'a> {
                 let key_str = self.vm.heap.str_ref(ksid).to_owned();
                 verify_clean_virtual_key(&key_str)?;
                 let atom = self.vm.interner.intern(&key_str);
-                self.eval_set_prop(target, atom, val)
+                self.eval_set_prop(target, atom, val, false)
             }
             AVal::VirtualArray(aid) => {
                 let i = kv.as_int().ok_or("non_int_virtual_arr_key")?;
@@ -4784,17 +4968,19 @@ impl<'a> Specializer<'a> {
                     let ks = self.vm.interner.resolve(atom).to_owned();
                     let key_sid = self.alloc_str_rooted(&ks);
                     let slot = slot_idx as u16;
-                    let slot_id =
-                        self.push_op(IrOp::LoadSlot { obj: id, slot }, ValueType::Unknown)?;
-                    let slot_sample = sample_oid.map(|oid| self.vm.heap.get_slot(oid, slot));
-                    pairs.push((
-                        key_sid,
+                    let slot_aval = if let Some(pending) = self.lookup_pending_store(id, slot) {
+                        pending
+                    } else {
+                        let slot_id =
+                            self.push_op(IrOp::LoadSlot { obj: id, slot }, ValueType::Unknown)?;
+                        let slot_sample = sample_oid.map(|oid| self.vm.heap.get_slot(oid, slot));
                         AVal::Dyn {
                             id: slot_id,
                             ty: ValueType::Unknown,
                             sample: slot_sample,
-                        },
-                    ));
+                        }
+                    };
+                    pairs.push((key_sid, slot_aval));
                 }
                 let eid = self.ventries.len() as u32;
                 self.ventries.push(pairs);
@@ -5359,6 +5545,9 @@ impl<'a> Specializer<'a> {
             }
             let cb = call_args[0];
             if let Some(extra_args) = self.match_self_map_callback(cb)? {
+                if !self.pending_stores.is_empty() {
+                    return Err("external_mutation");
+                }
                 let prim_mode = self.trace.prim_identity_mode;
                 let res_id = self.push_op(
                     IrOp::MapDenseArraySelf {
@@ -6143,6 +6332,9 @@ impl<'a> Specializer<'a> {
                 } else {
                     extra_ids.push(self.materialize(arg)?);
                 }
+            }
+            if !self.pending_stores.is_empty() {
+                return Err("external_mutation");
             }
             let res_id = if self.trace.prim_identity_mode == PRIM_ID_SAFE_JSON {
                 self.push_op(

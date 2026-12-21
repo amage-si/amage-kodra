@@ -650,7 +650,7 @@ impl JitBackend for ApexBackend {
                 self.last_cmp2 = None;
                 return JitCompileOutcome::Compiled {
                     func,
-                    tier: JitTier::BoxedOpt,
+                    tier: JitTier::SpecLoop,
                 };
             }
         }
@@ -737,7 +737,7 @@ impl<B: JitBackend> JitBackend for HybridApexBackend<B> {
             self.last_cmp2 = None;
             return JitCompileOutcome::Compiled {
                 func,
-                tier: JitTier::BoxedOpt,
+                tier: JitTier::SpecLoop,
             };
         }
         let out = self.inner.compile_chunk_opt(vm, chunk_idx);
@@ -826,6 +826,13 @@ pub unsafe extern "C" fn apex_trampoline_slow(
         }
         if table.blacklisted != 0 && table.len == 0 {
             if let Some(fb) = table.fallback_jit {
+                if loop_fast.is_some() {
+                    // Chunk permanently blacklisted with 0 specialized traces and promoted to
+                    // `loop_compiler`: reclassify telemetry from `spec_loop_chunks` -> `boxed_opt_chunks`.
+                    vm_mut.jit_stats.spec_loop_chunks =
+                        vm_mut.jit_stats.spec_loop_chunks.saturating_sub(1);
+                    vm_mut.jit_stats.boxed_opt_chunks += 1;
+                }
                 if cidx < vm_mut.jit_entries.len() {
                     vm_mut.jit_entries[cidx] = Some(fb);
                 }

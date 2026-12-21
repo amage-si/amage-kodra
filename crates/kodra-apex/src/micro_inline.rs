@@ -20,11 +20,13 @@
 //!   for slim register-arg calling conventions.
 
 use crate::bb_cse::{
-    compute_jump_targets, instr_written_regs, jump_target, resolve_proto_slot_clean,
-    resolve_unconditional_shape_prop_with_proto_val,
+    compute_jump_targets, instr_reads_reg, instr_written_regs, instr_writes_reg, jump_target,
+    resolve_proto_slot_clean, resolve_unconditional_shape_prop_with_proto_val,
 };
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Constant, Instr, Op};
+use kodra_vm::heap::UpvalueState;
+use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{ObjKind, Value, Vm, FLAG_GC_FREE};
 
 /// Maximum bytecode instruction count of a single inlineable callee.
@@ -36,8 +38,63 @@ pub const MAX_INLINE_DEPTH: usize = 2;
 /// Maximum polymorphic dispatch branches at a single call site (1-, 2-, or 3-way).
 pub const MAX_INLINE_WAYS: usize = 3;
 
-/// Maximum total inlined bytecode instructions per caller (keeps compile time `< 40 µs` & I-cache tight).
+/// Maximum total inlined bytecode instructions per caller (legacy v0.10 budget).
 pub const MAX_CALLER_INLINE_BUDGET: usize = 240;
+
+/// v1.0 caller bytecode length cap enabling `$ZodObjectJIT`'s ~712-op generated validators to
+/// inline their hot leaf helpers without exploding compile time.
+pub const MAX_CALLER_OPS_V10: usize = 800;
+
+/// v1.0 expanded inlined-op budget per caller (caps total inlined leaf ops).
+pub const MAX_CALLER_INLINE_EXPANDED_OPS: usize = 320;
+
+/// Maximum closed upvalues allowed per inlined ESM/closure callee.
+const MAX_INLINE_CLOSED_UPVALUES: usize = 16;
+
+/// Alias for [`CallerInlinePlan`] used by the v1.0 SROA & Wave-2 planner APIs.
+pub type MicroInlinePlan = CallerInlinePlan;
+
+/// Configuration knobs for [`plan_caller_inlines_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlinePlanConfig {
+    /// Maximum caller bytecode length eligible for micro-inlining.
+    pub max_caller_ops: usize,
+    /// Maximum total expanded callee bytecode ops inlined into the caller.
+    pub max_expanded_ops: usize,
+    /// When `true`, unlocks ESM & factory closures whose referenced upvalues are ALL
+    /// already in `UpvalueState::Closed(_)` (populating [`InlineBranch::closed_uv_ids`]).
+    pub allow_closed_upvalues: bool,
+    /// Optional explicit live closure OID of the caller (used to resolve `Op::GetUpvalue`
+    /// module-level callees when multiple closures share `caller_chunk_idx`).
+    pub caller_closure_oid: Option<u32>,
+}
+
+impl InlinePlanConfig {
+    /// Legacy v0.10 config (upvalue-free callees, 240-op budget) preserving 100% compatibility
+    /// with unmodified `loop_compiler.rs`.
+    #[inline]
+    pub const fn legacy() -> Self {
+        Self {
+            max_caller_ops: usize::MAX,
+            max_expanded_ops: MAX_CALLER_INLINE_BUDGET,
+            allow_closed_upvalues: false,
+            caller_closure_oid: None,
+        }
+    }
+
+    /// v1.0 config unlocking closed-upvalue ESM helpers (`superjson`, `zod`, `acorn`, `marked`,
+    /// `yaml`, `11_closures`) and `$ZodObjectJIT`'s 712-op generated callers (`<= 800` ops,
+    /// expanded budget `320` ops).
+    #[inline]
+    pub const fn v10() -> Self {
+        Self {
+            max_caller_ops: MAX_CALLER_OPS_V10,
+            max_expanded_ops: MAX_CALLER_INLINE_EXPANDED_OPS,
+            allow_closed_upvalues: true,
+            caller_closure_oid: None,
+        }
+    }
+}
 
 /// Maximum single callee register count allowed for inlining.
 const MAX_INLINE_CALLEE_REGS: usize = 64;
@@ -86,6 +143,10 @@ pub struct InlineBranch {
     pub param_count: u16,
     pub callee_regs: u16,
     pub uses_this: bool,
+    /// Permanent heap `upvalues[uv_id]` indices for closed-upvalue ESM/closure callees
+    /// (empty when callee has zero upvalues). Wave 2 emits 2-instruction `GetUpvalue`/`SetUpvalue`
+    /// directly against `[vm.upvalues_ptr + uv_id * 16 + 8]`.
+    pub closed_uv_ids: Vec<u32>,
     /// Depth-2 nested inlined call sites `(callee_pc, InlineSitePlan)` inside this branch.
     pub nested_inlines: Vec<(usize, InlineSitePlan)>,
 }
@@ -214,6 +275,17 @@ pub fn chunk_uses_this(chunk: &Chunk) -> bool {
 /// Permits `Op::Call` / `Op::CallThis` inside depth-1 callees (which may themselves inline at
 /// depth 2 or fall back cleanly to normal `emit_call`).
 pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
+    is_callee_inlineable_inner(vm, chunk_idx, false)
+}
+
+/// v1.0 callee eligibility check permitting closed-upvalue ESM & closure helpers
+/// (`Op::GetUpvalue` / `Op::SetUpvalue` on `<= 16` upvalues whose runtime cells are verified
+/// `UpvalueState::Closed(_)` by [`extract_closed_upvalue_ids`]).
+pub fn is_callee_inlineable_with_closed_upvalues(vm: &Vm, chunk_idx: usize) -> bool {
+    is_callee_inlineable_inner(vm, chunk_idx, true)
+}
+
+fn is_callee_inlineable_inner(vm: &Vm, chunk_idx: usize, allow_closed_upvalues: bool) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
@@ -224,8 +296,13 @@ pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
         || ch.has_rest_param
         || ch.uses_arguments
         || ch.skip_jit
-        || !ch.upvalues.is_empty()
     {
+        return false;
+    }
+    if !allow_closed_upvalues && !ch.upvalues.is_empty() {
+        return false;
+    }
+    if ch.upvalues.len() > MAX_INLINE_CLOSED_UPVALUES {
         return false;
     }
     let code_len = ch.code.len();
@@ -250,6 +327,7 @@ pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
             | Op::EndFinally
             | Op::Throw
             | Op::CreateClosure
+            | Op::CloseUpvalues
             | Op::LoadArguments
             | Op::LoadSuperProto
             | Op::CreateClass
@@ -263,10 +341,18 @@ pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
             | Op::YieldStar
             | Op::DynamicImport
             | Op::LoadImportMeta
-            | Op::GetUpvalue
-            | Op::SetUpvalue
             | Op::CallSpread
             | Op::ConstructSpread => return false,
+            Op::GetUpvalue => {
+                if !allow_closed_upvalues || (ins.a as usize) >= ch.upvalues.len() {
+                    return false;
+                }
+            }
+            Op::SetUpvalue => {
+                if !allow_closed_upvalues || (ins.dst as usize) >= ch.upvalues.len() {
+                    return false;
+                }
+            }
             Op::LoadSuperCtor => {
                 // Only pure scalar TDZ sub-ops allowed; reject `super()`/`with` AND flag 2
                 // (named-fn-expr self-ref reads `VM_JIT_CLOSURE_OBJ_OFF`, which holds the caller).
@@ -295,155 +381,125 @@ pub fn is_callee_inlineable(vm: &Vm, chunk_idx: usize) -> bool {
     true
 }
 
-/// Extract an upvalue-free inlineable closure chunk index from a live `Value`.
+/// Inspect live closure `val` and return its closed heap upvalue IDs (`Vec<u32>`) iff `val` is a
+/// live `ObjKind::Closure` whose EVERY upvalue is ALREADY in `UpvalueState::Closed(_)`.
+///
+/// Returns `None` if `val` is not a live closure or if ANY upvalue is still `UpvalueState::Open(_)`.
 #[inline]
-fn extract_inlineable_closure(vm: &Vm, val: Value, active_chunks: &[usize]) -> Option<usize> {
+pub fn extract_closed_upvalue_ids(vm: &Vm, val: Value) -> Option<Vec<u32>> {
     let oid = val.as_obj_id()?;
     let obj = vm.heap.objects.get(oid as usize)?;
     if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::Closure {
         return None;
     }
     let cd = vm.heap.closures.get(obj.extra as usize)?;
-    if !cd.upvalues.is_empty() {
+    if cd.upvalues.is_empty() {
+        return Some(Vec::new());
+    }
+    if cd.upvalues.len() > MAX_INLINE_CLOSED_UPVALUES {
+        return None;
+    }
+    for &uv_id in &cd.upvalues {
+        if !matches!(
+            vm.heap.upvalues.get(uv_id as usize),
+            Some(UpvalueState::Closed(_))
+        ) {
+            return None;
+        }
+    }
+    Some(cd.upvalues.clone())
+}
+
+/// Extract an inlineable closure `(chunk_idx, closed_uv_ids)` from a live `Value`.
+#[inline]
+fn extract_inlineable_closure(
+    vm: &Vm,
+    val: Value,
+    active_chunks: &[usize],
+    allow_closed_upvalues: bool,
+) -> Option<(usize, Vec<u32>)> {
+    let oid = val.as_obj_id()?;
+    let obj = vm.heap.objects.get(oid as usize)?;
+    if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::Closure {
+        return None;
+    }
+    let cd = vm.heap.closures.get(obj.extra as usize)?;
+    if !allow_closed_upvalues && !cd.upvalues.is_empty() {
         return None;
     }
     let cidx = cd.chunk_idx as usize;
     if active_chunks.contains(&cidx) {
         return None;
     }
-    if !is_callee_inlineable(vm, cidx) {
+    if !is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
         return None;
     }
-    Some(cidx)
+    let closed_uv_ids = if cd.upvalues.is_empty() {
+        Vec::new()
+    } else {
+        extract_closed_upvalue_ids(vm, val)?
+    };
+    Some((cidx, closed_uv_ids))
+}
+
+/// Resolve the live closure OID for `chunk_idx` (checking explicit override, active
+/// `vm.jit_closure_obj`, or a unique live `ObjKind::Closure` instance in `vm.heap.objects`).
+fn resolve_unique_live_closure_oid(
+    vm: &Vm,
+    chunk_idx: usize,
+    explicit_oid: Option<u32>,
+) -> Option<u32> {
+    if let Some(oid) = explicit_oid {
+        if let Some(obj) = vm.heap.objects.get(oid as usize) {
+            if (obj.flags & FLAG_GC_FREE) == 0 && obj.kind == ObjKind::Closure {
+                if vm
+                    .heap
+                    .closures
+                    .get(obj.extra as usize)
+                    .is_some_and(|cd| cd.chunk_idx as usize == chunk_idx)
+                {
+                    return Some(oid);
+                }
+            }
+        }
+    }
+    if vm.jit_closure_obj != INVALID_OBJ {
+        if let Some(obj) = vm.heap.objects.get(vm.jit_closure_obj as usize) {
+            if (obj.flags & FLAG_GC_FREE) == 0 && obj.kind == ObjKind::Closure {
+                if vm
+                    .heap
+                    .closures
+                    .get(obj.extra as usize)
+                    .is_some_and(|cd| cd.chunk_idx as usize == chunk_idx)
+                {
+                    return Some(vm.jit_closure_obj);
+                }
+            }
+        }
+    }
+    let mut found: Option<u32> = None;
+    for (oid, obj) in vm.heap.objects.iter().enumerate() {
+        if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::Closure {
+            continue;
+        }
+        if vm
+            .heap
+            .closures
+            .get(obj.extra as usize)
+            .is_some_and(|cd| cd.chunk_idx as usize == chunk_idx)
+        {
+            if found.is_some() {
+                return None; // Ambiguous (> 1 live closure instance)
+            }
+            found = Some(oid as u32);
+        }
+    }
+    found
 }
 
 // ============================================================================
 // Register Read/Liveness & `GetProp` <-> `CallThis` Pairing Helpers
 // ============================================================================
-
-/// Returns `true` iff `ins` reads register `reg`.
-fn instr_reads_reg(ins: Instr, reg: u16) -> bool {
-    match ins.op {
-        Op::LoadUndefined
-        | Op::LoadNull
-        | Op::LoadBool
-        | Op::LoadInt
-        | Op::LoadConst
-        | Op::LoadThis
-        | Op::LoadArguments
-        | Op::LoadSuperProto
-        | Op::GetGlobal
-        | Op::TypeofGlobal
-        | Op::GetUpvalue
-        | Op::NewObject
-        | Op::CreateClosure
-        | Op::Jump
-        | Op::ReturnUndefined
-        | Op::CloseUpvalues
-        | Op::PushHandler
-        | Op::PopHandler
-        | Op::EndFinally
-        | Op::LoadImportMeta => false,
-
-        Op::LoadSuperCtor => matches!(ins.flags, 9 | 13 | 20) && ins.a == reg,
-
-        Op::Move
-        | Op::AddIntImm
-        | Op::Neg
-        | Op::ToNumber
-        | Op::Not
-        | Op::BitNot
-        | Op::Typeof
-        | Op::GetProp
-        | Op::DeleteProp
-        | Op::GetLength
-        | Op::SetUpvalue
-        | Op::RequireObjectCoercible
-        | Op::Return
-        | Op::Throw
-        | Op::ForInKeys
-        | Op::IterInit
-        | Op::IterNext
-        | Op::Await
-        | Op::WrapPromise
-        | Op::Yield
-        | Op::YieldStar
-        | Op::DynamicImport => ins.a == reg,
-
-        Op::IterClose => ins.a == reg || ins.b == reg,
-
-        Op::SetGlobal
-        | Op::DefineGlobal
-        | Op::JumpIfFalse
-        | Op::JumpIfTrue
-        | Op::JumpIfNullish
-        | Op::JumpIfNotNullish
-        | Op::Inc
-        | Op::Dec => ins.dst == reg,
-
-        Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Div
-        | Op::Mod
-        | Op::Pow
-        | Op::BitAnd
-        | Op::BitOr
-        | Op::BitXor
-        | Op::Shl
-        | Op::Shr
-        | Op::Ushr
-        | Op::Eq
-        | Op::Neq
-        | Op::StrictEq
-        | Op::StrictNeq
-        | Op::Lt
-        | Op::Lte
-        | Op::Gt
-        | Op::Gte
-        | Op::In
-        | Op::Instanceof
-        | Op::GetElem
-        | Op::DeleteElem => ins.a == reg || ins.b == reg,
-
-        Op::CreateClass => ins.a == reg || (ins.b != 0xFFFF && ins.b == reg),
-
-        Op::LtJumpFalse
-        | Op::LteJumpFalse
-        | Op::GtJumpFalse
-        | Op::GteJumpFalse
-        | Op::StrictEqJumpFalse
-        | Op::StrictNeqJumpFalse
-        | Op::SetProp
-        | Op::DefineProp
-        | Op::DefineMethod
-        | Op::ArrayPush
-        | Op::ArraySpread
-        | Op::ObjectSpread => ins.dst == reg || ins.a == reg,
-
-        Op::SetElem | Op::DefineComputedProp => {
-            ins.dst == reg || ins.a == reg || ins.b == reg
-        }
-
-        Op::CallSpread => ins.a == reg || ins.b == reg || (ins.flags != 0 && ins.dst == reg),
-        Op::ConstructSpread => ins.a == reg || ins.b == reg,
-
-        Op::NewObjectLiteral => {
-            reg >= ins.b && reg < ins.b.saturating_add(ins.flags as u16)
-        }
-        Op::NewArray | Op::ConcatStr => {
-            reg >= ins.a && reg < ins.a.saturating_add(ins.b)
-        }
-        Op::Call | Op::Construct => {
-            ins.a == reg || (reg >= ins.b && reg < ins.b.saturating_add(ins.flags as u16))
-        }
-        Op::CallThis => {
-            ins.a == reg
-                || ins.b == reg
-                || (reg > ins.b && reg <= ins.b.saturating_add(ins.flags as u16))
-        }
-    }
-}
 
 /// Conservative exact liveness check: returns `true` iff `reg` is NEVER read after `call_pc`
 /// along any control-flow path before being overwritten.
@@ -624,6 +680,54 @@ fn find_linked_global_callee(
     None
 }
 
+/// Find the preceding `GetUpvalue(fn_reg, uv_idx)` in the same basic block for an ESM `Op::Call`.
+fn find_linked_upvalue_callee(
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    call_pc: usize,
+    fn_reg: u16,
+) -> Option<u16> {
+    let start = call_pc.saturating_sub(MAX_GET_TO_CALL_WINDOW);
+    let mut pc = call_pc;
+    while pc > start {
+        if is_jump_target.get(pc).copied().unwrap_or(false) {
+            return None;
+        }
+        pc -= 1;
+        let ins = chunk.code[pc];
+        if ins.op == Op::GetUpvalue && ins.dst == fn_reg {
+            return Some(ins.a);
+        }
+        if jump_target(ins).is_some() {
+            return None;
+        }
+        let (w0, w1) = instr_written_regs(ins);
+        if w0 == Some(fn_reg) || w1 == Some(fn_reg) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Resolve a caller's closed upvalue index `uv_idx` to its current `Value` (when closed).
+fn resolve_caller_closed_upvalue(
+    vm: &Vm,
+    caller_closure_oid: Option<u32>,
+    uv_idx: u16,
+) -> Option<Value> {
+    let coid = caller_closure_oid?;
+    let obj = vm.heap.objects.get(coid as usize)?;
+    if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::Closure {
+        return None;
+    }
+    let cd = vm.heap.closures.get(obj.extra as usize)?;
+    let &uv_id = cd.upvalues.get(uv_idx as usize)?;
+    match vm.heap.upvalues.get(uv_id as usize) {
+        Some(&UpvalueState::Closed(v)) => Some(v),
+        _ => None,
+    }
+}
+
 /// Track which registers provably hold `this` at each PC inside a chunk (seeded at `Op::LoadThis`,
 /// propagated through `Op::Move`, cleared at jump targets and register writes).
 /// Enables direct compile-time resolution of depth-2 `this.method()` calls!
@@ -673,28 +777,36 @@ fn compute_is_this_reg_at_pc(chunk: &Chunk, is_jump_target: &[bool]) -> Vec<Vec<
 // Smart Target Discovery & Recursive Depth-2 Planner (`plan_caller_inlines`)
 // ============================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CandidateBranch {
     callee_chunk_idx: usize,
     recv_shape: Option<u32>,
     expected_callee_bits: Option<u64>,
     method_atom: Option<Atom>,
     from_clean_proto: bool,
+    closed_uv_ids: Vec<u32>,
     /// Real runtime hit count from `vm.call_feedback` (0 when discovered only from `PropIc`).
     feedback_hits: u32,
     /// MRU tie-breaker priority from `PropIc` order when `feedback_hits == 0`.
     mru_priority: u8,
 }
 
-/// Push candidate `(callee_chunk, recv_shape)` into `cands` without duplicates.
+/// Push candidate `(callee_chunk, recv_shape, expected_callee_bits)` into `cands` without duplicates.
 fn push_candidate(cands: &mut Vec<CandidateBranch>, cand: CandidateBranch) {
     if let Some(existing) = cands.iter_mut().find(|c| {
-        c.callee_chunk_idx == cand.callee_chunk_idx && c.recv_shape == cand.recv_shape
+        c.callee_chunk_idx == cand.callee_chunk_idx
+            && c.recv_shape == cand.recv_shape
+            && (c.closed_uv_ids.is_empty()
+                && cand.closed_uv_ids.is_empty()
+                || c.expected_callee_bits == cand.expected_callee_bits)
     }) {
         existing.feedback_hits = existing.feedback_hits.max(cand.feedback_hits);
         existing.mru_priority = existing.mru_priority.max(cand.mru_priority);
         if existing.expected_callee_bits.is_none() {
             existing.expected_callee_bits = cand.expected_callee_bits;
+        }
+        if existing.closed_uv_ids.is_empty() && !cand.closed_uv_ids.is_empty() {
+            existing.closed_uv_ids = cand.closed_uv_ids;
         }
         if !existing.from_clean_proto && cand.from_clean_proto {
             existing.from_clean_proto = true;
@@ -710,22 +822,33 @@ fn push_candidate(cands: &mut Vec<CandidateBranch>, cand: CandidateBranch) {
 /// - Known-`this`-shape compile-time resolution (depth-2 `this.method()`!),
 /// - `vm.call_feedback` polymorphic samples,
 /// - Linked `GetProp` `chunk.prop_ics[ic_idx]` monomorphic/polymorphic prototype methods,
-/// - Linked `GetGlobal` closure lookups.
+/// - Linked `GetGlobal` & ESM `GetUpvalue` closure lookups (supporting verified closed upvalues!).
+#[allow(clippy::too_many_arguments)]
 fn discover_call_candidates(
     vm: &Vm,
     caller_chunk_idx: usize,
     caller_chunk: &Chunk,
+    caller_closure_oid: Option<u32>,
     call_pc: usize,
     is_method: bool,
     linked_get: Option<LinkedMethodGet>,
     linked_global: Option<Atom>,
+    linked_upvalue: Option<u16>,
     known_recv_shape: Option<u32>,
     active_chunks: &[usize],
+    allow_closed_upvalues: bool,
 ) -> Vec<CandidateBranch> {
     let mut cands: Vec<CandidateBranch> = Vec::new();
     let linked_atom = linked_get
         .and_then(|lg| caller_chunk.prop_ics.get(lg.ic_idx as usize))
         .map(|ic| ic.atom);
+
+    let linked_uv_val = if !is_method && allow_closed_upvalues {
+        linked_upvalue
+            .and_then(|uv_idx| resolve_caller_closed_upvalue(vm, caller_closure_oid, uv_idx))
+    } else {
+        None
+    };
 
     // ---- Source 3 (Highest priority for depth-2!): Known receiver shape from enclosing guard ----
     if is_method {
@@ -734,7 +857,12 @@ fn discover_call_candidates(
                 resolve_unconditional_shape_prop_with_proto_val(vm, shape_id, atom)
             {
                 if kind.needs_proto_epoch() {
-                    if let Some(cidx) = extract_inlineable_closure(vm, proto_val, active_chunks) {
+                    if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
+                        vm,
+                        proto_val,
+                        active_chunks,
+                        allow_closed_upvalues,
+                    ) {
                         push_candidate(
                             &mut cands,
                             CandidateBranch {
@@ -743,6 +871,7 @@ fn discover_call_candidates(
                                 expected_callee_bits: Some(proto_val.bits()),
                                 method_atom: Some(atom),
                                 from_clean_proto: true,
+                                closed_uv_ids,
                                 feedback_hits: u32::MAX,
                                 mru_priority: u8::MAX,
                             },
@@ -765,7 +894,9 @@ fn discover_call_candidates(
                         continue;
                     }
                     let cidx = e.callee_chunk as usize;
-                    if active_chunks.contains(&cidx) || !is_callee_inlineable(vm, cidx) {
+                    if active_chunks.contains(&cidx)
+                        || !is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues)
+                    {
                         continue;
                     }
                     if is_method {
@@ -775,40 +906,69 @@ fn discover_call_candidates(
                                     resolve_proto_slot_clean(vm, e.recv_shape, atom)
                                 {
                                     let val = vm.heap.get_slot(poid, slot);
-                                    if extract_inlineable_closure(vm, val, active_chunks)
-                                        == Some(cidx)
+                                    if let Some((found_cidx, closed_uv_ids)) =
+                                        extract_inlineable_closure(
+                                            vm,
+                                            val,
+                                            active_chunks,
+                                            allow_closed_upvalues,
+                                        )
                                     {
-                                        push_candidate(
-                                            &mut cands,
-                                            CandidateBranch {
-                                                callee_chunk_idx: cidx,
-                                                recv_shape: Some(e.recv_shape),
-                                                expected_callee_bits: Some(val.bits()),
-                                                method_atom: Some(atom),
-                                                from_clean_proto: true,
-                                                feedback_hits: e.hits,
-                                                mru_priority: 0,
-                                            },
-                                        );
+                                        if found_cidx == cidx {
+                                            push_candidate(
+                                                &mut cands,
+                                                CandidateBranch {
+                                                    callee_chunk_idx: cidx,
+                                                    recv_shape: Some(e.recv_shape),
+                                                    expected_callee_bits: Some(val.bits()),
+                                                    method_atom: Some(atom),
+                                                    from_clean_proto: true,
+                                                    closed_uv_ids,
+                                                    feedback_hits: e.hits,
+                                                    mru_priority: 0,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                    } else if let Some(atom) = linked_global {
-                        if let Some(val) = vm.get_global(atom) {
-                            if extract_inlineable_closure(vm, val, active_chunks) == Some(cidx) {
-                                push_candidate(
-                                    &mut cands,
-                                    CandidateBranch {
-                                        callee_chunk_idx: cidx,
-                                        recv_shape: None,
-                                        expected_callee_bits: Some(val.bits()),
-                                        method_atom: None,
-                                        from_clean_proto: false,
-                                        feedback_hits: e.hits,
-                                        mru_priority: 0,
-                                    },
-                                );
+                    } else {
+                        // Resolve concrete live closure value via GetGlobal, ESM GetUpvalue,
+                        // or unique live closure instance (guarded by exact `CalleeExact` OID!).
+                        let resolved_val = linked_global
+                            .and_then(|atom| vm.get_global(atom))
+                            .or(linked_uv_val)
+                            .or_else(|| {
+                                if allow_closed_upvalues {
+                                    resolve_unique_live_closure_oid(vm, cidx, None)
+                                        .map(Value::from_obj_id)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(val) = resolved_val {
+                            if let Some((found_cidx, closed_uv_ids)) = extract_inlineable_closure(
+                                vm,
+                                val,
+                                active_chunks,
+                                allow_closed_upvalues,
+                            ) {
+                                if found_cidx == cidx {
+                                    push_candidate(
+                                        &mut cands,
+                                        CandidateBranch {
+                                            callee_chunk_idx: cidx,
+                                            recv_shape: None,
+                                            expected_callee_bits: Some(val.bits()),
+                                            method_atom: None,
+                                            from_clean_proto: false,
+                                            closed_uv_ids,
+                                            feedback_hits: e.hits,
+                                            mru_priority: 0,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -825,7 +985,12 @@ fn discover_call_candidates(
                     if let Some((poid, slot)) = resolve_proto_slot_clean(vm, ic.shape_id, ic.atom) {
                         if poid == ic.proto_obj && slot == ic.slot {
                             let val = vm.heap.get_slot(poid, slot);
-                            if let Some(cidx) = extract_inlineable_closure(vm, val, active_chunks) {
+                            if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
+                                vm,
+                                val,
+                                active_chunks,
+                                allow_closed_upvalues,
+                            ) {
                                 push_candidate(
                                     &mut cands,
                                     CandidateBranch {
@@ -834,6 +999,7 @@ fn discover_call_candidates(
                                         expected_callee_bits: Some(val.bits()),
                                         method_atom: Some(ic.atom),
                                         from_clean_proto: true,
+                                        closed_uv_ids,
                                         feedback_hits: 0,
                                         mru_priority: 4,
                                     },
@@ -854,9 +1020,12 @@ fn discover_call_candidates(
                         {
                             if poid == e.proto_obj && slot == e.slot {
                                 let val = vm.heap.get_slot(poid, slot);
-                                if let Some(cidx) =
-                                    extract_inlineable_closure(vm, val, active_chunks)
-                                {
+                                if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
+                                    vm,
+                                    val,
+                                    active_chunks,
+                                    allow_closed_upvalues,
+                                ) {
                                     push_candidate(
                                         &mut cands,
                                         CandidateBranch {
@@ -865,6 +1034,7 @@ fn discover_call_candidates(
                                             expected_callee_bits: Some(val.bits()),
                                             method_atom: Some(ic.atom),
                                             from_clean_proto: true,
+                                            closed_uv_ids,
                                             feedback_hits: 0,
                                             mru_priority: (n - rank) as u8,
                                         },
@@ -877,23 +1047,27 @@ fn discover_call_candidates(
             }
         }
     } else if cands.is_empty() {
-        // Cold `Op::Call` via `GetGlobal`: guard exact live closure bits at runtime!
-        if let Some(atom) = linked_global {
-            if let Some(val) = vm.get_global(atom) {
-                if let Some(cidx) = extract_inlineable_closure(vm, val, active_chunks) {
-                    push_candidate(
-                        &mut cands,
-                        CandidateBranch {
-                            callee_chunk_idx: cidx,
-                            recv_shape: None,
-                            expected_callee_bits: Some(val.bits()),
-                            method_atom: None,
-                            from_clean_proto: false,
-                            feedback_hits: 0,
-                            mru_priority: 1,
-                        },
-                    );
-                }
+        // Cold `Op::Call` via `GetGlobal` or ESM `GetUpvalue`: guard exact live closure bits!
+        let direct_val = linked_global
+            .and_then(|atom| vm.get_global(atom))
+            .or(linked_uv_val);
+        if let Some(val) = direct_val {
+            if let Some((cidx, closed_uv_ids)) =
+                extract_inlineable_closure(vm, val, active_chunks, allow_closed_upvalues)
+            {
+                push_candidate(
+                    &mut cands,
+                    CandidateBranch {
+                        callee_chunk_idx: cidx,
+                        recv_shape: None,
+                        expected_callee_bits: Some(val.bits()),
+                        method_atom: None,
+                        from_clean_proto: false,
+                        closed_uv_ids,
+                        feedback_hits: 0,
+                        mru_priority: 1,
+                    },
+                );
             }
         }
     }
@@ -910,13 +1084,16 @@ fn discover_call_candidates(
 }
 
 /// Plan inlined sites inside `chunk_idx` at recursion `depth` (`0` = caller, `1` = depth-1 callee).
+#[allow(clippy::too_many_arguments)]
 fn plan_sites_recursive(
     vm: &Vm,
     chunk_idx: usize,
+    caller_closure_oid: Option<u32>,
     known_this_shape: Option<u32>,
     reg_window_base: usize,
     depth: usize,
     active_chunks: &[usize],
+    allow_closed_upvalues: bool,
     remaining_budget: &mut usize,
 ) -> Vec<InlineSitePlan> {
     if depth >= MAX_INLINE_DEPTH || *remaining_budget == 0 {
@@ -958,6 +1135,11 @@ fn plan_sites_recursive(
         } else {
             None
         };
+        let linked_upvalue = if !is_method && allow_closed_upvalues {
+            find_linked_upvalue_callee(chunk, &is_jump_target, pc, fn_reg)
+        } else {
+            None
+        };
 
         let known_recv_shape = if is_method {
             match (&is_this_at_pc, known_this_shape) {
@@ -976,12 +1158,15 @@ fn plan_sites_recursive(
             vm,
             chunk_idx,
             chunk,
+            caller_closure_oid,
             pc,
             is_method,
             linked_get,
             linked_global,
+            linked_upvalue,
             known_recv_shape,
             active_chunks,
+            allow_closed_upvalues,
         );
         if cands.is_empty() {
             continue;
@@ -1054,19 +1239,25 @@ fn plan_sites_recursive(
             trial_budget -= callee_ops;
 
             // Recursively plan depth-2 nested inlines inside this branch, propagating
-            // `branch_known_this_shape` AND starting nested registers right after `branch_end_reg`!
+            // `branch_known_this_shape` AND the pinned callee closure OID (for nested ESM upvalues!).
             next_active.clear();
             next_active.extend_from_slice(active_chunks);
             next_active.push(cand.callee_chunk_idx);
+
+            let callee_closure_oid = cand
+                .expected_callee_bits
+                .and_then(|b| Value::from_bits(b).as_obj_id());
 
             let nested_sites = if depth + 1 < MAX_INLINE_DEPTH && trial_budget > 0 {
                 plan_sites_recursive(
                     vm,
                     cand.callee_chunk_idx,
+                    callee_closure_oid,
                     branch_known_this_shape,
                     branch_end_reg,
                     depth + 1,
                     &next_active,
+                    allow_closed_upvalues,
                     &mut trial_budget,
                 )
             } else {
@@ -1086,6 +1277,7 @@ fn plan_sites_recursive(
                 param_count: callee_ch.param_count,
                 callee_regs: callee_regs_usize as u16,
                 uses_this,
+                closed_uv_ids: cand.closed_uv_ids.clone(),
                 nested_inlines,
             });
         }
@@ -1124,15 +1316,45 @@ fn plan_sites_recursive(
     sites
 }
 
-/// Top-level `O(N)` caller micro-inlining planner ready for drop-in use in `loop_compiler.rs`.
-///
-/// Plans 1-way, 2-way, and 3-way polymorphic inlining up to depth 2 (`MAX_INLINE_DEPTH = 2`)
-/// within [`MAX_CALLER_INLINE_BUDGET`] (`240` ops), automatically reusing `base_frame_regs`
-/// across sequential call sites and sibling branches to minimize stack frame growth.
+/// Top-level `O(N)` caller micro-inlining planner (legacy v0.10 defaults: upvalue-free callees,
+/// [`MAX_CALLER_INLINE_BUDGET`] = `240` ops). Preserves 100% compatibility with unmodified
+/// `loop_compiler.rs`.
 pub fn plan_caller_inlines(
     vm: &Vm,
     caller_chunk_idx: usize,
     base_frame_regs: usize,
+) -> CallerInlinePlan {
+    plan_caller_inlines_with_config(
+        vm,
+        caller_chunk_idx,
+        base_frame_regs,
+        InlinePlanConfig::legacy(),
+    )
+}
+
+/// v1.0 caller micro-inlining planner unlocking closed-upvalue ESM/closure helpers (`superjson`,
+/// `zod`, `acorn`, `marked`, `yaml`, `11_closures`) and `$ZodObjectJIT`'s ~712-op generated
+/// callers ([`MAX_CALLER_OPS_V10`] = `800`, [`MAX_CALLER_INLINE_EXPANDED_OPS`] = `320`).
+pub fn plan_caller_inlines_v10(
+    vm: &Vm,
+    caller_chunk_idx: usize,
+    base_frame_regs: usize,
+) -> CallerInlinePlan {
+    plan_caller_inlines_with_config(
+        vm,
+        caller_chunk_idx,
+        base_frame_regs,
+        InlinePlanConfig::v10(),
+    )
+}
+
+/// Configurable caller micro-inlining planner supporting custom caller/expanded op caps and
+/// closed-upvalue ESM inlining.
+pub fn plan_caller_inlines_with_config(
+    vm: &Vm,
+    caller_chunk_idx: usize,
+    base_frame_regs: usize,
+    cfg: InlinePlanConfig,
 ) -> CallerInlinePlan {
     let mut plan = CallerInlinePlan {
         sites: Vec::new(),
@@ -1142,19 +1364,30 @@ pub fn plan_caller_inlines(
         snapshot_proto_epoch: vm.proto_epoch,
         snapshot_ic_valid_epoch: vm.ic_valid_epoch,
     };
-    if caller_chunk_idx >= vm.program.chunks.len() || base_frame_regs >= MAX_TOTAL_FRAME_REGS {
+    let Some(caller_chunk) = vm.program.chunks.get(caller_chunk_idx) else {
+        return plan;
+    };
+    if caller_chunk.code.len() > cfg.max_caller_ops || base_frame_regs >= MAX_TOTAL_FRAME_REGS {
         return plan;
     }
 
-    let mut remaining_budget = MAX_CALLER_INLINE_BUDGET;
+    let caller_closure_oid = if cfg.allow_closed_upvalues {
+        resolve_unique_live_closure_oid(vm, caller_chunk_idx, cfg.caller_closure_oid)
+    } else {
+        None
+    };
+
+    let mut remaining_budget = cfg.max_expanded_ops;
     let active = [caller_chunk_idx];
     let sites = plan_sites_recursive(
         vm,
         caller_chunk_idx,
+        caller_closure_oid,
         None,
         base_frame_regs,
         0,
         &active,
+        cfg.allow_closed_upvalues,
         &mut remaining_budget,
     );
 
@@ -1169,7 +1402,7 @@ pub fn plan_caller_inlines(
     }
     plan.fused_get_prop_pcs.sort_unstable();
     plan.fused_get_prop_pcs.dedup();
-    plan.total_inlined_ops = MAX_CALLER_INLINE_BUDGET - remaining_budget;
+    plan.total_inlined_ops = cfg.max_expanded_ops - remaining_budget;
     plan.extra_frame_regs = peak_reg.saturating_sub(base_frame_regs);
     plan.sites = sites;
     plan
@@ -1315,5 +1548,664 @@ pub fn analyze_direct_reg_call(chunk: &Chunk) -> Option<DirectRegCallInfo> {
         has_loops,
         min_callee_saved_regs,
         safe_sloppy_this: !uses_this || chunk.is_strict || chunk.is_arrow,
+    })
+}
+
+// ============================================================================
+// Block / Inline SROA Planner (`plan_local_sroa`)
+// ============================================================================
+
+/// Maximum object-literal property count eligible for local/inline scalar replacement.
+pub const MAX_SROA_FIELDS: u8 = 4;
+
+/// Maximum forward CFG span analyzed for one short-lived SROA allocation.
+const MAX_SROA_WINDOW_OPS: usize = 96;
+
+/// Origin of a scalar-replaceable short-lived object allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SroaAllocKind {
+    /// Direct `Op::NewObjectLiteral` at `alloc_pc` inside the caller chunk.
+    LocalLiteral {
+        site_idx: u16,
+        base_reg: u16,
+        field_count: u8,
+    },
+    /// Monomorphic inlined callee at `alloc_pc` returning a fresh `NewObjectLiteral`.
+    InlinedReturnLiteral {
+        callee_chunk_idx: usize,
+        callee_alloc_pc: usize,
+        site_idx: u16,
+        field_count: u8,
+    },
+}
+
+/// A known `GetProp` or `SetProp` on a scalar-replaced virtual object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SroaPropOp {
+    pub pc: usize,
+    pub is_set: bool,
+    /// `PropIc` index in the caller chunk.
+    pub ic_idx: u16,
+    /// Destination reg (for `GetProp`) or source value reg (for `SetProp`).
+    pub val_reg: u16,
+    /// Exact field slot (`0..field_count`) inside `obj_sites[site_idx].keys` when chunk metadata
+    /// is supplied via [`plan_local_sroa_for_chunk`].
+    pub field_slot: Option<u8>,
+}
+
+/// Cold error-branch escape point where Wave 2 lazily materializes the scalar-replaced object
+/// before returning/escaping (e.g. `if (issues.length) return payload;` in Zod).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SroaColdEscape {
+    pub pc: usize,
+    pub obj_reg: u16,
+}
+
+/// One scalar-replaceable short-lived `NewObjectLiteral` (<= 4 fields) candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SroaCandidate {
+    /// Bytecode PC of `Op::NewObjectLiteral` (or monomorphic inlined call returning one).
+    pub alloc_pc: usize,
+    /// Exclusive end PC of the last use/escape of this object.
+    pub end_pc: usize,
+    /// Destination virtual register receiving the virtual object at `alloc_pc`.
+    pub obj_reg: u16,
+    pub kind: SroaAllocKind,
+    /// Ordered `GetProp`/`SetProp` accesses replaced by direct scalar register moves.
+    pub prop_ops: Vec<SroaPropOp>,
+    /// Cold branch escape points requiring lazy materialization (empty => 0 heap allocs!).
+    pub cold_escapes: Vec<SroaColdEscape>,
+}
+
+/// Complete block/inline scalar-replacement plan produced by [`plan_local_sroa`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SroaPlan {
+    pub candidates: Vec<SroaCandidate>,
+}
+
+impl SroaPlan {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    #[inline]
+    pub fn candidate_at_pc(&self, alloc_pc: usize) -> Option<&SroaCandidate> {
+        self.candidates.iter().find(|c| c.alloc_pc == alloc_pc)
+    }
+}
+
+/// Detect whether `callee_ch` unconditionally returns a fresh `NewObjectLiteral` (`<= 4` fields)
+/// along every reachable return instruction, returning `(callee_alloc_pc, site_idx, field_count)`.
+fn detect_callee_return_literal(callee_ch: &Chunk) -> Option<(usize, u16, u8)> {
+    let code_len = callee_ch.code.len();
+    if code_len == 0 {
+        return None;
+    }
+    // Compute reachable PCs from `pc = 0` so trailing unreachable `Op::ReturnUndefined` emitted by
+    // the bytecode compiler never causes false rejections.
+    let mut reachable = vec![false; code_len];
+    let mut work = vec![0usize];
+    reachable[0] = true;
+    while let Some(pc) = work.pop() {
+        let ins = callee_ch.code[pc];
+        let mut push = |t: usize| {
+            if t < code_len && !reachable[t] {
+                reachable[t] = true;
+                work.push(t);
+            }
+        };
+        match ins.op {
+            Op::Jump => push(ins.get_u32() as usize),
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                push(ins.get_u32() as usize);
+                push(pc + 1);
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                push(ins.b as usize);
+                push(pc + 1);
+            }
+            Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+            _ => push(pc + 1),
+        }
+    }
+
+    let mut found: Option<(usize, u16, u8)> = None;
+    for (pc, &ins) in callee_ch.code.iter().enumerate() {
+        if !reachable[pc] {
+            continue;
+        }
+        if ins.op == Op::Return {
+            let ret_reg = ins.a;
+            // Walk back within the basic block to locate `NewObjectLiteral` supplying `ret_reg`.
+            let mut cur_reg = ret_reg;
+            let mut q = pc;
+            let mut matched = None;
+            while q > 0 {
+                q -= 1;
+                let prev = callee_ch.code[q];
+                if prev.op == Op::NewObjectLiteral
+                    && prev.dst == cur_reg
+                    && prev.flags >= 1
+                    && prev.flags <= MAX_SROA_FIELDS
+                {
+                    matched = Some((q, prev.a, prev.flags));
+                    break;
+                }
+                if prev.op == Op::Move && prev.dst == cur_reg {
+                    cur_reg = prev.a;
+                    continue;
+                }
+                if jump_target(prev).is_some() || instr_writes_reg(prev, cur_reg) {
+                    break;
+                }
+            }
+            let m = matched?;
+            if let Some(existing) = found {
+                if existing.1 != m.1 || existing.2 != m.2 {
+                    return None;
+                }
+            } else {
+                found = Some(m);
+            }
+        } else if ins.op == Op::ReturnUndefined {
+            return None;
+        }
+    }
+    found
+}
+
+/// Check if an instruction is a conditional jump (opening a cold/hot branch split).
+#[inline]
+fn is_cond_jump(op: Op) -> bool {
+    matches!(
+        op,
+        Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish
+            | Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse
+    )
+}
+
+/// Block/Inline Scalar Replacement of Aggregates (SROA) planner.
+///
+/// Detects short-lived `NewObjectLiteral(shape, <= 4 fields)` objects (`{ value, issues }` in
+/// Zod!) whose uses within a forward CFG region are purely known `GetProp`/`SetProp` and only
+/// escape (if at all) on a cold conditional error branch (`if (issues.length) return payload;`),
+/// marking them for Wave 2 scalar replacement + cold lazy materialization.
+pub fn plan_local_sroa(code: &[Instr], inline_plan: &MicroInlinePlan) -> SroaPlan {
+    plan_local_sroa_inner(code, None, None, inline_plan)
+}
+
+/// Chunk-aware variant of [`plan_local_sroa`] that additionally:
+/// 1. resolves every `GetProp`/`SetProp` `ic_idx` to its exact `field_slot` (`0..field_count`)
+///    inside `obj_sites[site_idx].keys` (rejecting any access to absent/prototype properties!);
+/// 2. detects monomorphic inlined callees in `inline_plan` returning a fresh `NewObjectLiteral`
+///    (e.g., `const r = checkStr(v); if (r.issues.length) return r; out.x = r.value;`).
+pub fn plan_local_sroa_for_chunk(
+    vm: &Vm,
+    chunk: &Chunk,
+    inline_plan: &MicroInlinePlan,
+) -> SroaPlan {
+    plan_local_sroa_inner(&chunk.code, Some(vm), Some(chunk), inline_plan)
+}
+
+fn plan_local_sroa_inner(
+    code: &[Instr],
+    vm_opt: Option<&Vm>,
+    chunk_opt: Option<&Chunk>,
+    inline_plan: &MicroInlinePlan,
+) -> SroaPlan {
+    let code_len = code.len();
+    let mut candidates = Vec::new();
+    if code_len < 2 {
+        return SroaPlan { candidates };
+    }
+
+    // Collect potential allocation sites:
+    // (alloc_pc, obj_reg, SroaAllocKind, optional literal key atoms).
+    let mut allocs: Vec<(usize, u16, SroaAllocKind, Option<&[Atom]>)> = Vec::new();
+    for (pc, &ins) in code.iter().enumerate() {
+        if ins.op == Op::NewObjectLiteral
+            && ins.flags >= 1
+            && ins.flags <= MAX_SROA_FIELDS
+        {
+            let keys = chunk_opt
+                .and_then(|ch| ch.obj_sites.get(ins.a as usize))
+                .map(|s| s.keys.as_slice());
+            allocs.push((
+                pc,
+                ins.dst,
+                SroaAllocKind::LocalLiteral {
+                    site_idx: ins.a,
+                    base_reg: ins.b,
+                    field_count: ins.flags,
+                },
+                keys,
+            ));
+        } else if matches!(ins.op, Op::Call | Op::CallThis) {
+            if let (Some(vm), Some(site)) = (vm_opt, inline_plan.site_at_pc(pc)) {
+                if site.branches.len() == 1 {
+                    let br = &site.branches[0];
+                    if let Some(callee_ch) = vm.program.chunks.get(br.callee_chunk_idx) {
+                        if let Some((callee_alloc_pc, site_idx, field_count)) =
+                            detect_callee_return_literal(callee_ch)
+                        {
+                            let keys = callee_ch
+                                .obj_sites
+                                .get(site_idx as usize)
+                                .map(|s| s.keys.as_slice());
+                            allocs.push((
+                                pc,
+                                site.dst,
+                                SroaAllocKind::InlinedReturnLiteral {
+                                    callee_chunk_idx: br.callee_chunk_idx,
+                                    callee_alloc_pc,
+                                    site_idx,
+                                    field_count,
+                                },
+                                keys,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if allocs.is_empty() {
+        return SroaPlan { candidates };
+    }
+
+    // Precompute incoming edges to reject objects whose aliases merge with an external path.
+    let mut has_handler_pad = vec![false; code_len];
+    for &ins in code {
+        if ins.op == Op::PushHandler {
+            if ins.a != 0xFFFF && (ins.a as usize) < code_len {
+                has_handler_pad[ins.a as usize] = true;
+            }
+            if ins.b != 0xFFFF && (ins.b as usize) < code_len {
+                has_handler_pad[ins.b as usize] = true;
+            }
+        }
+    }
+
+    for (alloc_pc, obj_reg, kind, literal_keys) in allocs {
+        if let Some(cand) = analyze_single_sroa_alloc(
+            code,
+            chunk_opt,
+            &has_handler_pad,
+            alloc_pc,
+            obj_reg,
+            kind,
+            literal_keys,
+        ) {
+            candidates.push(cand);
+        }
+    }
+
+    SroaPlan { candidates }
+}
+
+/// Exact forward liveness check: returns `true` iff `reg` is NEVER read along any path starting
+/// at `start_pc` (inclusive) before being overwritten.
+fn is_reg_dead_at_pc(code: &[Instr], start_pc: usize, reg: u16) -> bool {
+    let code_len = code.len();
+    if start_pc >= code_len {
+        return true;
+    }
+    let mut visited = vec![false; code_len];
+    let mut stack = vec![start_pc];
+    visited[start_pc] = true;
+
+    for &ins in code {
+        if ins.op == Op::PushHandler {
+            for target in [ins.a, ins.b] {
+                if target != 0xFFFF {
+                    let t = target as usize;
+                    if t < code_len && !visited[t] {
+                        visited[t] = true;
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(pc) = stack.pop() {
+        let ins = code[pc];
+        if instr_reads_reg(ins, reg) {
+            return false;
+        }
+        if instr_writes_reg(ins, reg) {
+            continue;
+        }
+        let mut push_next = |next_pc: usize| {
+            if next_pc < code_len && !visited[next_pc] {
+                visited[next_pc] = true;
+                stack.push(next_pc);
+            }
+        };
+        match ins.op {
+            Op::Jump => push_next(ins.get_u32() as usize),
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                push_next(ins.get_u32() as usize);
+                push_next(pc + 1);
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                push_next(ins.b as usize);
+                push_next(pc + 1);
+            }
+            Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+            _ => push_next(pc + 1),
+        }
+    }
+    true
+}
+
+fn analyze_single_sroa_alloc(
+    code: &[Instr],
+    chunk_opt: Option<&Chunk>,
+    has_handler_pad: &[bool],
+    alloc_pc: usize,
+    obj_reg: u16,
+    kind: SroaAllocKind,
+    literal_keys: Option<&[Atom]>,
+) -> Option<SroaCandidate> {
+    let code_len = code.len();
+    let max_pc = (alloc_pc + MAX_SROA_WINDOW_OPS).min(code_len);
+
+    // Compact alias set (at most 4 simultaneous register aliases for a local literal).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct AliasSet {
+        regs: [u16; 4],
+        len: u8,
+    }
+    impl AliasSet {
+        fn single(r: u16) -> Self {
+            Self {
+                regs: [r, u16::MAX, u16::MAX, u16::MAX],
+                len: 1,
+            }
+        }
+        fn contains(&self, r: u16) -> bool {
+            self.regs[..self.len as usize].contains(&r)
+        }
+        fn add(&mut self, r: u16) -> bool {
+            if self.contains(r) {
+                return true;
+            }
+            if (self.len as usize) >= 4 {
+                return false;
+            }
+            self.regs[self.len as usize] = r;
+            self.len += 1;
+            true
+        }
+        fn remove(&mut self, r: u16) {
+            let n = self.len as usize;
+            for i in 0..n {
+                if self.regs[i] == r {
+                    for j in i..(n - 1) {
+                        self.regs[j] = self.regs[j + 1];
+                    }
+                    self.regs[n - 1] = u16::MAX;
+                    self.len -= 1;
+                    return;
+                }
+            }
+        }
+        fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    // Forward DFS over reachable acyclic CFG paths starting at `alloc_pc + 1`,
+    // tracking `(pc, aliases, passed_cond_branch)`.
+    // Soundness invariants verified across ALL reachable paths:
+    // 1. No backward jump while any alias is live.
+    // 2. No exception handler landing pad entered while any alias is live.
+    // 3. Every read/write of an alias is EITHER:
+    //    - `Op::Move(dst, alias)` (alias copy),
+    //    - `Op::GetProp(dst, alias, ic_idx)` (known field slot if `literal_keys` provided),
+    //    - `Op::SetProp(alias, val, ic_idx)` (known field slot, `val` must NOT be an alias!),
+    //    - OR a **cold-branch escape** (`passed_cond_branch == true` AND `Op::Return(alias)` /
+    //      `Op::Throw(alias)` — terminates the branch immediately without merging back!).
+    // 4. At least ONE non-escaping path exists (where all aliases die or function returns
+    //    without escaping the virtual object), AND at least 1 `GetProp`/`SetProp` occurs!
+    let mut prop_ops: Vec<SroaPropOp> = Vec::new();
+    let mut cold_escapes: Vec<SroaColdEscape> = Vec::new();
+    let mut has_non_escaping_path = false;
+    let mut last_pc = alloc_pc + 1;
+
+    // Bounded state-space memoization `(pc, passed_cond_branch) -> AliasSet` (guarantees O(N)).
+    let mut visited_states: Vec<(usize, bool, AliasSet)> = Vec::new();
+    let mut stack: Vec<(usize, bool, AliasSet)> = Vec::new();
+    if alloc_pc + 1 < code_len {
+        stack.push((alloc_pc + 1, false, AliasSet::single(obj_reg)));
+    } else {
+        return None;
+    }
+
+    let mut steps = 0usize;
+    while let Some((pc, passed_cond, mut aliases)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_SROA_WINDOW_OPS * 8 || pc >= max_pc || has_handler_pad[pc] {
+            return None;
+        }
+        if aliases.is_empty() {
+            has_non_escaping_path = true;
+            continue;
+        }
+        if visited_states.contains(&(pc, passed_cond, aliases)) {
+            continue;
+        }
+        visited_states.push((pc, passed_cond, aliases));
+
+        let ins = code[pc];
+        if matches!(
+            ins.op,
+            Op::PushHandler | Op::PopHandler | Op::EndFinally | Op::Yield | Op::YieldStar | Op::Await
+        ) {
+            return None;
+        }
+
+        // If a backward jump is reached while aliases are still in scope, allow it ONLY if every
+        // alias is strictly DEAD at the loop header `tgt` (loop-local allocation); otherwise reject!
+        if let Some(tgt) = jump_target(ins) {
+            if tgt <= pc {
+                let all_dead_at_hdr = aliases.regs[..aliases.len as usize]
+                    .iter()
+                    .all(|&r| is_reg_dead_at_pc(code, tgt, r));
+                if !all_dead_at_hdr {
+                    return None;
+                }
+                if ins.op == Op::Jump {
+                    has_non_escaping_path = true;
+                    continue;
+                }
+                // Conditional backedge: fallthrough continues analyzing post-loop uses, while
+                // the taken backedge dies cleanly.
+                has_non_escaping_path = true;
+                if pc + 1 < code_len {
+                    stack.push((pc + 1, true, aliases));
+                }
+                continue;
+            }
+        }
+
+        let reads_alias = aliases.regs[..aliases.len as usize]
+            .iter()
+            .copied()
+            .find(|&r| instr_reads_reg(ins, r));
+
+        if let Some(used_reg) = reads_alias {
+            last_pc = last_pc.max(pc + 1);
+            match ins.op {
+                Op::Move if ins.a == used_reg => {
+                    if ins.dst != ins.a {
+                        aliases.remove(ins.dst);
+                        if !aliases.add(ins.dst) {
+                            return None;
+                        }
+                    }
+                }
+                Op::GetProp if ins.a == used_reg => {
+                    let field_slot = if let (Some(ch), Some(keys)) = (chunk_opt, literal_keys) {
+                        let ic = ch.prop_ics.get(ins.b as usize)?;
+                        let pos = keys.iter().position(|&k| k == ic.atom)?;
+                        Some(pos as u8)
+                    } else {
+                        None
+                    };
+                    let op_rec = SroaPropOp {
+                        pc,
+                        is_set: false,
+                        ic_idx: ins.b,
+                        val_reg: ins.dst,
+                        field_slot,
+                    };
+                    if !prop_ops.iter().any(|p| p.pc == pc) {
+                        prop_ops.push(op_rec);
+                    }
+                    // Overwriting `ins.dst` kills it if `ins.dst` was an alias.
+                    aliases.remove(ins.dst);
+                }
+                Op::SetProp if ins.dst == used_reg && !aliases.contains(ins.a) => {
+                    let field_slot = if let (Some(ch), Some(keys)) = (chunk_opt, literal_keys) {
+                        let ic = ch.prop_ics.get(ins.b as usize)?;
+                        let pos = keys.iter().position(|&k| k == ic.atom)?;
+                        Some(pos as u8)
+                    } else {
+                        None
+                    };
+                    let op_rec = SroaPropOp {
+                        pc,
+                        is_set: true,
+                        ic_idx: ins.b,
+                        val_reg: ins.a,
+                        field_slot,
+                    };
+                    if !prop_ops.iter().any(|p| p.pc == pc) {
+                        prop_ops.push(op_rec);
+                    }
+                }
+                Op::Return | Op::Throw if ins.a == used_reg => {
+                    if !passed_cond {
+                        // Unconditional escape on the hot path -> NOT scalar replaceable!
+                        return None;
+                    }
+                    if !cold_escapes.iter().any(|e| e.pc == pc) {
+                        cold_escapes.push(SroaColdEscape {
+                            pc,
+                            obj_reg: used_reg,
+                        });
+                    }
+                    // Terminating escape branch: never merges back!
+                    continue;
+                }
+                _ => {
+                    // Any other escape (Call arg, SetElem, Store into another object, etc.) -> reject!
+                    return None;
+                }
+            }
+        } else {
+            // Instruction does not read any alias; kill any overwritten alias register.
+            for idx in (0..aliases.len as usize).rev() {
+                let r = aliases.regs[idx];
+                if instr_writes_reg(ins, r) {
+                    aliases.remove(r);
+                }
+            }
+        }
+
+        if aliases.is_empty() {
+            has_non_escaping_path = true;
+            continue;
+        }
+
+        let next_cond = passed_cond || is_cond_jump(ins.op);
+        match ins.op {
+            Op::Jump => {
+                let tgt = ins.get_u32() as usize;
+                if tgt >= code_len {
+                    return None;
+                }
+                stack.push((tgt, next_cond, aliases));
+            }
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish => {
+                let tgt = ins.get_u32() as usize;
+                if tgt >= code_len || pc + 1 >= code_len {
+                    return None;
+                }
+                stack.push((tgt, true, aliases));
+                stack.push((pc + 1, true, aliases));
+            }
+            Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                let tgt = ins.b as usize;
+                if tgt >= code_len || pc + 1 >= code_len {
+                    return None;
+                }
+                stack.push((tgt, true, aliases));
+                stack.push((pc + 1, true, aliases));
+            }
+            Op::Return | Op::ReturnUndefined | Op::Throw => {
+                // Exited function cleanly without escaping the virtual object!
+                has_non_escaping_path = true;
+            }
+            _ => {
+                if pc + 1 < code_len {
+                    stack.push((pc + 1, next_cond, aliases));
+                } else {
+                    has_non_escaping_path = true;
+                }
+            }
+        }
+    }
+
+    if !has_non_escaping_path || prop_ops.is_empty() {
+        return None;
+    }
+
+    prop_ops.sort_by_key(|p| p.pc);
+    cold_escapes.sort_by_key(|e| e.pc);
+
+    Some(SroaCandidate {
+        alloc_pc,
+        end_pc: last_pc,
+        obj_reg,
+        kind,
+        prop_ops,
+        cold_escapes,
     })
 }
