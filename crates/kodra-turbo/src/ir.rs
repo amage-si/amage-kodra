@@ -183,6 +183,44 @@ pub enum FloatCc {
     Ge,
 }
 
+/// One scalar or nested-virtual-object reference inside a lazy deopt materialization plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeoptMatVal {
+    /// Live SSA scalar value (kept alive by `for_each_use(iid, true)`, boxed in the cold stub).
+    Ssa(ValueId),
+    /// Reference to another virtual object `plan[idx]` in the SAME `DeoptState`
+    /// (supports nested `{ value, issues: [] }` AND cyclic self-references via 2-phase materialization!).
+    VirtualObj(u16),
+}
+
+/// Kind of virtual object/array lazily materialized ONLY inside the cold deopt stub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VirtualDeoptKind {
+    /// Plain empty object (`NewObject`).
+    PlainObject,
+    /// Object literal (`NewObjectLiteral`) with `chunk_idx`, `site_idx`, `shape_id`, and live field values.
+    ObjectLiteral {
+        chunk_idx: u32,
+        site_idx: u32,
+        shape_id: u32,
+        fields: Vec<DeoptMatVal>,
+    },
+    /// Dense array (`NewEmptyArray` / `NewArray`) with live elements `0..len`.
+    DenseArray { elems: Vec<DeoptMatVal> },
+}
+
+/// One virtual object/array that was scalar-replaced on the hot path and is materialized
+/// lazily ONLY if its `DeoptState` actually fires at runtime (`0` bytes on the hot path!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDeoptObj {
+    pub kind: VirtualDeoptKind,
+    /// All bytecode vregs in this `DeoptState` that must receive this materialized object
+    /// (preserves exact JS pointer identity `===` when multiple vregs alias the same object!).
+    pub target_vregs: Vec<u16>,
+    /// True if `this_val` of this `DeoptState` also receives this materialized object.
+    pub is_this: bool,
+}
+
 /// Snapshot of live JS bytecode state needed to resume cleanly in `Vm::resume_from_jit_deopt`.
 #[derive(Clone, Debug)]
 pub struct DeoptState {
@@ -251,8 +289,9 @@ pub enum Op {
     LoadThis,
     /// GC-safe constant pool load (`jit_load_const(vm, chunk_idx, const_idx)`).
     LoadConstStr { chunk_idx: u32, const_idx: u32 },
-    /// Load VM global variable by `Atom` (may read global slot or fallback helper).
-    LoadGlobal { atom: Atom },
+    /// Load VM global variable by `Atom` (`deopt.is_some()` => 5-insn inline `global_slots_ptr`
+    /// fast path with `SideEffect::ReadHeap` and zero C-ABI calls; `DeoptId::NONE` => full `jit_get_global`).
+    LoadGlobal { atom: Atom, deopt: DeoptId },
     StoreGlobal { atom: Atom, val: ValueId },
     /// Load closure upvalue by upvalue index in current closure.
     LoadUpvalue { index: u16 },
@@ -620,6 +659,7 @@ impl Op {
             | Op::ConstBool(_)
             | Op::LoadArg { .. }
             | Op::LoadThis
+            | Op::LoadConstStr { .. }
             | Op::ToBool { .. }
             | Op::I32ToF64 { .. }
             | Op::F64ToI32 { .. }
@@ -670,8 +710,7 @@ impl Op {
             | Op::NegI32Checked { .. }
             | Op::UshrI32Checked { .. } => SideEffect::Guard,
 
-            Op::LoadConstStr { .. }
-            | Op::LoadOwnInline { .. }
+            Op::LoadOwnInline { .. }
             | Op::LoadOwnOverflow { .. }
             | Op::LoadProtoInline { .. }
             | Op::LoadProtoOverflow { .. }
@@ -680,6 +719,8 @@ impl Op {
             | Op::LoadUpvalue { .. }
             | Op::LoadClosedUpvalue { .. }
             | Op::LoadCalleeUpvalue { .. } => SideEffect::ReadHeap,
+
+            Op::LoadGlobal { deopt, .. } if deopt.is_some() => SideEffect::ReadHeap,
 
             Op::StoreOwnInline { .. }
             | Op::StoreOwnOverflow { .. }
@@ -699,7 +740,6 @@ impl Op {
         matches!(
             self,
             Op::LoadConstStr { .. }
-                | Op::LoadGlobal { .. }
                 | Op::StoreGlobal { .. }
                 | Op::GenericAdd { .. }
                 | Op::GenericSub { .. }
@@ -723,7 +763,6 @@ impl Op {
                 | Op::GenericGte { .. }
                 | Op::GenericIn { .. }
                 | Op::GenericInstanceof { .. }
-                | Op::GetElemGeneric { .. }
                 | Op::SetElemGeneric { .. }
                 | Op::NewArray { .. }
                 | Op::ArrayPush { .. }
@@ -735,7 +774,7 @@ impl Op {
                 | Op::CallDirectChunk { .. }
                 | Op::CallFastNative { .. }
                 | Op::ConstructJs { .. }
-        )
+        ) || matches!(self, Op::LoadGlobal { deopt, .. } if !deopt.is_some())
     }
 
     /// Optional `DeoptId` attached to this instruction.
@@ -767,6 +806,7 @@ impl Op {
             | Op::GenericGt { deopt, .. }
             | Op::GenericGte { deopt, .. }
             | Op::GetElemGeneric { deopt, .. }
+            | Op::LoadGlobal { deopt, .. }
             | Op::GcSafepoint { deopt }
             | Op::Deopt { deopt } => deopt,
             _ => DeoptId::NONE,
@@ -812,6 +852,8 @@ pub struct TurboFunc {
     pub value_pool: Vec<ValueId>,
     pub shape_cases: Vec<ShapeCase>,
     pub deopts: Vec<DeoptState>,
+    /// Parallel lazy deopt materialization plans indexed 1:1 by [`DeoptId`] (`0` hot-path bytes!).
+    pub deopt_mat_plans: Vec<Vec<VirtualDeoptObj>>,
 }
 
 impl TurboFunc {
@@ -826,6 +868,7 @@ impl TurboFunc {
             value_pool: Vec::with_capacity(64),
             shape_cases: Vec::new(),
             deopts: Vec::new(),
+            deopt_mat_plans: Vec::new(),
         }
     }
 
@@ -899,7 +942,39 @@ impl TurboFunc {
     pub fn add_deopt(&mut self, state: DeoptState) -> DeoptId {
         let id = DeoptId(self.deopts.len() as u32);
         self.deopts.push(state);
+        self.deopt_mat_plans.push(Vec::new());
         id
+    }
+
+    /// Clone an existing [`DeoptState`] AND its lazy materialization plan into a fresh [`DeoptId`].
+    pub fn clone_deopt(&mut self, did: DeoptId) -> DeoptId {
+        let state = self.deopts[did.idx()].clone();
+        let plan = self
+            .deopt_mat_plans
+            .get(did.idx())
+            .cloned()
+            .unwrap_or_default();
+        let id = DeoptId(self.deopts.len() as u32);
+        self.deopts.push(state);
+        self.deopt_mat_plans.push(plan);
+        id
+    }
+
+    /// Borrow the lazy materialization plan attached to `did` (empty slice if none).
+    #[inline]
+    pub fn deopt_mat_plan(&self, did: DeoptId) -> &[VirtualDeoptObj] {
+        self.deopt_mat_plans
+            .get(did.idx())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Replace/attach a lazy materialization plan on `did`.
+    pub fn set_deopt_mat_plan(&mut self, did: DeoptId, objs: Vec<VirtualDeoptObj>) {
+        if self.deopt_mat_plans.len() <= did.idx() {
+            self.deopt_mat_plans.resize_with(self.deopts.len(), Vec::new);
+        }
+        self.deopt_mat_plans[did.idx()] = objs;
     }
 
     /// Append an instruction to `bb`, automatically allocating a `ValueId` when `repr != Void`.
@@ -1234,6 +1309,27 @@ impl TurboFunc {
                 for &(_, v) in &d.vregs {
                     emit(v);
                 }
+                if let Some(plan) = self.deopt_mat_plans.get(did.idx()) {
+                    for obj in plan {
+                        match &obj.kind {
+                            VirtualDeoptKind::PlainObject => {}
+                            VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                                for fv in fields {
+                                    if let DeoptMatVal::Ssa(v) = *fv {
+                                        emit(v);
+                                    }
+                                }
+                            }
+                            VirtualDeoptKind::DenseArray { elems } => {
+                                for ev in elems {
+                                    if let DeoptMatVal::Ssa(v) = *ev {
+                                        emit(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1488,7 +1584,7 @@ impl TurboFunc {
         }
     }
 
-    /// Rewrite all `DeoptState` snapshots across the function with `map`.
+    /// Rewrite all `DeoptState` snapshots (and lazy `DeoptMatPlan` scalar refs) with `map`.
     pub fn rewrite_all_deopts(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
         for d in &mut self.deopts {
             if d.this_val.is_valid() {
@@ -1497,6 +1593,31 @@ impl TurboFunc {
             for (_, v) in &mut d.vregs {
                 if v.is_valid() {
                     *v = map(*v);
+                }
+            }
+        }
+        for plan in &mut self.deopt_mat_plans {
+            for obj in plan {
+                match &mut obj.kind {
+                    VirtualDeoptKind::PlainObject => {}
+                    VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                        for fv in fields {
+                            if let DeoptMatVal::Ssa(v) = fv {
+                                if v.is_valid() {
+                                    *v = map(*v);
+                                }
+                            }
+                        }
+                    }
+                    VirtualDeoptKind::DenseArray { elems } => {
+                        for ev in elems {
+                            if let DeoptMatVal::Ssa(v) = ev {
+                                if v.is_valid() {
+                                    *v = map(*v);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

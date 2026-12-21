@@ -1003,3 +1003,639 @@ globalThis.__runPatchedPushError = function() {
         call_global(&mut vm_ref, "__runPatchedPushError", &[])
     );
 }
+
+#[test]
+fn e2e_zod_multi_check_string_min_max_zero_alloc_happy_path_via_escape_min_cut() {
+    // Locks in PEA v5 Multi-Sink Escape Min-Cut (`\partial E_esc`) end-to-end in real x86-64:
+    //   `z.string().min(2).max(8)` has 3 disjoint cold error branches (`typeof`, `len < 2`,
+    //   `len > 8`) converging at `join` -> cold error loop -> `happy`!
+    //   Single-target sinking gave up (`LCD(err1, err2, err3) == entry`), whereas PEA v5
+    //   multi-sinks `issues = []` ONLY onto `{err1, err2, err3}` with a `BlockParam` at `join`!
+    //
+    // Proves:
+    //   1. `entry` allocates **0** `NewObjectLiteral` / `NewEmptyArray` in optimized SSA IR.
+    //   2. 1,000 live x86-64 happy-path calls allocate **0 heap objects & 0 strings**!
+    //   3. All 3 distinct error branches (`typeof`, `too_small`, `too_big`) + happy path match
+    //      the pure interpreter bit-for-bit!
+    let src = r#"
+const strSchema = (() => {
+  return {
+    _zod: {
+      run(payload) {
+        const v = payload.value;
+        if (typeof v !== "string") {
+          payload.issues.push({ code: "invalid_type", got: v });
+          return payload;
+        }
+        if (v.length < 2) {
+          payload.issues.push({ code: "too_small", got: v });
+          return payload;
+        }
+        if (v.length > 8) {
+          payload.issues.push({ code: "too_big", got: v });
+          return payload;
+        }
+        return payload;
+      }
+    }
+  };
+})();
+function validateCode(input, out, errLog) {
+  const key = strSchema._zod.run({ value: input.code, issues: [] });
+  if (key.issues.length) {
+    for (let i = 0; i < key.issues.length; i++) {
+      errLog.push(key.issues[i]);
+    }
+  }
+  const v = key.value;
+  out["code"] = v;
+  return out.code;
+}
+function snapCode(out, errLog) {
+  const last = errLog.length ? errLog[errLog.length - 1] : null;
+  const tail = last ? last.code + ":" + last.got : "ok";
+  return out.code + "|" + errLog.length + "|" + tail;
+}
+const warmOut = { code: "" };
+const warmErr = [];
+const goodSamples = [{ code: "AB" }, { code: "ORD123" }, { code: "ZOD4" }];
+for (let i = 0; i < 30; i++) {
+  validateCode(goodSamples[i % 3], warmOut, warmErr);
+}
+// Warm all 3 cold error arms once so every IC / error literal shape is initialized.
+validateCode({ code: 42 }, { code: "" }, []);
+validateCode({ code: "A" }, { code: "" }, []);
+validateCode({ code: "TOO_LONG_STRING" }, { code: "" }, []);
+globalThis.__good = { code: "ORD123" };
+globalThis.__errType = { code: 99 };
+globalThis.__errSmall = { code: "X" };
+globalThis.__errBig = { code: "ABCDEFGHIJ" };
+globalThis.__out = { code: "INIT" };
+globalThis.__errLog = [];
+"#;
+
+    let seed_call_feedback = |vm: &mut Vm| {
+        let caller_idx = find_chunk_by_name(vm, "validateCode");
+        let run_idx = find_chunk_by_name(vm, "run");
+        let call_pc = vm.program.chunks[caller_idx]
+            .code
+            .iter()
+            .position(|ins| ins.op == kodra_bytecode::Op::CallThis)
+            .expect("validateCode must contain CallThis for strSchema._zod.run") as u32;
+        vm.record_call_feedback(caller_idx, call_pc, run_idx as u32, u32::MAX);
+    };
+
+    // 1. Structural IR proof: entry allocates ZERO wrapper objects or arrays!
+    let mut vm_ir = run_interp_vm(src);
+    seed_call_feedback(&mut vm_ir);
+    let idx = find_chunk_by_name(&vm_ir, "validateCode");
+    let (mut func, _) = SsaBuilder::build(&vm_ir, idx).expect("SsaBuilder must build validateCode");
+    opt::optimize(&mut func);
+    verify_func(&func).expect("optimized validateCode IR must verify");
+    let entry_allocs = func.blocks[0]
+        .insts
+        .iter()
+        .filter(|&&iid| {
+            matches!(
+                func.insts[iid.idx()].op,
+                Op::NewObjectLiteral { .. } | Op::NewEmptyArray
+            )
+        })
+        .count();
+    if entry_allocs != 0 {
+        let mut dump = String::new();
+        for b in &func.blocks {
+            if b.insts.is_empty() {
+                continue;
+            }
+            dump.push_str(&format!("bb{} (preds={:?}, params={:?}):\n", b.id.0, b.preds, b.params));
+            for &iid in &b.insts {
+                let inst = func.insts[iid.idx()];
+                dump.push_str(&format!("  v{:?} = {:?} (pc={})\n", inst.result.0, inst.op, inst.bytecode_pc));
+            }
+        }
+        panic!("entry_allocs={entry_allocs} (expected 0):\n{dump}");
+    }
+
+    // 2. Live x86-64 zero-allocation proof on 1,000 happy-path calls!
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm_with_setup(src, &["validateCode"], seed_call_feedback);
+
+    let g_t3 = global_val(&mut vm_t3, "__good");
+    let o_t3 = global_val(&mut vm_t3, "__out");
+    let e_t3 = global_val(&mut vm_t3, "__errLog");
+    let _ = call_global(&mut vm_t3, "validateCode", &[g_t3, o_t3, e_t3]).unwrap();
+    let objs_before = vm_t3.heap.objects.len();
+    let allocs_before = vm_t3.heap.alloc_since_gc;
+    for _ in 0..1000 {
+        let r = call_global(&mut vm_t3, "validateCode", &[g_t3, o_t3, e_t3]).unwrap();
+        assert_eq!(r, OwnedVal::Str("ORD123".to_string()));
+    }
+    assert_eq!(
+        vm_t3.heap.objects.len() - objs_before,
+        0,
+        "1,000 happy-path 3-check validateCode calls must allocate 0 heap objects!"
+    );
+    assert_eq!(
+        vm_t3.heap.alloc_since_gc - allocs_before,
+        0,
+        "1,000 happy-path 3-check validateCode calls must allocate 0 strings/objects!"
+    );
+
+    // 3. Bit-exact parity across happy path AND all 3 distinct error branches!
+    let o_ref = global_val(&mut vm_ref, "__out");
+    let e_ref = global_val(&mut vm_ref, "__errLog");
+    for case in ["__good", "__errType", "__errSmall", "__errBig"] {
+        let in_t3 = global_val(&mut vm_t3, case);
+        let in_ref = global_val(&mut vm_ref, case);
+        assert_eq!(
+            call_global(&mut vm_t3, "validateCode", &[in_t3, o_t3, e_t3]),
+            call_global(&mut vm_ref, "validateCode", &[in_ref, o_ref, e_ref]),
+            "return mismatch on case {case}"
+        );
+        assert_eq!(
+            call_global(&mut vm_t3, "snapCode", &[o_t3, e_t3]),
+            call_global(&mut vm_ref, "snapCode", &[o_ref, e_ref]),
+            "errLog/out mismatch on case {case}"
+        );
+    }
+}
+
+#[test]
+fn e2e_deopt_mat_plan_nested_zod_object_and_array_zero_alloc_hot_and_exact_deopt_resume() {
+    // Live x86-64 proof of PEA v6 (`DeoptMatPlan` 2-phase cold lazy materialization):
+    //   1. `iss = [x]`, `box = { value: x, issues: iss }`, `alias = box` are ALL live across
+    //      `const y = z + 1` (which warms as `GuardI32(z)` + `AddI32Checked(z, 1)`).
+    //   2. Optimized IR allocates **0** `NewObjectLiteral` / `NewArray` in `entry` AND populates
+    //      `func.deopt_mat_plans` with a nested 2-object plan (`box` -> `VirtualObj(iss)` with
+    //      `target_vregs.len() >= 2` preserving `box === alias`!).
+    //   3. 1,000 live x86-64 hot-path calls (`z = 10`) allocate **0 heap objects & 0 strings**!
+    //   4. Live `GuardI32` deopt (`z = 1.5`) AND live `AddI32Checked` overflow deopt
+    //      (`z = 2147483647`) both fire the real x86-64 cold stub (`jit_deopts >= 1`), lazily
+    //      materialize ONE `box` and ONE `iss` with `box === alias === true` AND
+    //      `box.issues === iss === true`, and match the pure interpreter bit-for-bit!
+    let src = r#"
+function checkDeoptMat(x, z) {
+  const iss = [x];
+  const box = { value: x, issues: iss };
+  const alias = box;
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const idOk = (box === alias && box.issues === iss) ? 1000 : -9999;
+    return idOk + box.value + box.issues[0] + box.issues.length + y;
+  }
+  return box.value + iss[0] + iss.length + y;
+}
+for (let i = 0; i < 30; i++) checkDeoptMat(i, 10);
+"#;
+
+    // 1. Structural IR proof: entry allocates 0 objects/arrays AND `deopt_mat_plans` is active!
+    let vm_ir = run_interp_vm(src);
+    let idx = find_chunk_by_name(&vm_ir, "checkDeoptMat");
+    let (mut func, _) =
+        SsaBuilder::build(&vm_ir, idx).expect("SsaBuilder must build checkDeoptMat");
+    opt::optimize(&mut func);
+    verify_func(&func).expect("optimized checkDeoptMat IR must verify");
+    let entry_allocs = func.blocks[0]
+        .insts
+        .iter()
+        .filter(|&&iid| {
+            matches!(
+                func.insts[iid.idx()].op,
+                Op::NewObjectLiteral { .. } | Op::NewArray { .. } | Op::NewEmptyArray
+            )
+        })
+        .count();
+    assert_eq!(
+        entry_allocs, 0,
+        "entry block of checkDeoptMat must have 0 allocations after PEA v6!"
+    );
+    let has_nested_aliased_plan = func.deopt_mat_plans.iter().any(|plan| {
+        plan.len() >= 2
+            && plan.iter().any(|o| {
+                o.target_vregs.len() >= 2
+                    && matches!(
+                        &o.kind,
+                        kodra_turbo::ir::VirtualDeoptKind::ObjectLiteral { fields, .. }
+                            if fields.iter().any(|fv| matches!(fv, kodra_turbo::ir::DeoptMatVal::VirtualObj(_)))
+                    )
+            })
+            && plan
+                .iter()
+                .any(|o| matches!(o.kind, kodra_turbo::ir::VirtualDeoptKind::DenseArray { .. }))
+    });
+    assert!(
+        has_nested_aliased_plan,
+        "expected nested ObjectLiteral+DenseArray DeoptMatPlan with >=2 aliased target_vregs; got {:?}",
+        func.deopt_mat_plans
+    );
+
+    // 2. Live x86-64 zero-allocation proof on 1,000 hot calls!
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["checkDeoptMat"]);
+
+    let _ = call_global(
+        &mut vm_t3,
+        "checkDeoptMat",
+        &[Value::from_int(7), Value::from_int(10)],
+    )
+    .unwrap();
+    let objs_before = vm_t3.heap.objects.len();
+    let allocs_before = vm_t3.heap.alloc_since_gc;
+    for _ in 0..1000 {
+        let r = call_global(
+            &mut vm_t3,
+            "checkDeoptMat",
+            &[Value::from_int(7), Value::from_int(10)],
+        )
+        .unwrap();
+        assert_eq!(r, OwnedVal::NumBits(26.0f64.to_bits()));
+    }
+    assert_eq!(
+        vm_t3.heap.objects.len() - objs_before,
+        0,
+        "1,000 hot checkDeoptMat calls must allocate 0 heap objects!"
+    );
+    assert_eq!(
+        vm_t3.heap.alloc_since_gc - allocs_before,
+        0,
+        "1,000 hot checkDeoptMat calls must allocate 0 strings/objects!"
+    );
+    assert_eq!(
+        call_global(
+            &mut vm_t3,
+            "checkDeoptMat",
+            &[Value::from_int(7), Value::from_int(10)]
+        ),
+        call_global(
+            &mut vm_ref,
+            "checkDeoptMat",
+            &[Value::from_int(7), Value::from_int(10)]
+        )
+    );
+
+    // 3. Live GuardI32 deopt (`z = 1.5`): fires cold stub -> `turbo_deopt_materialize` -> exact `===`!
+    let deopts_before = vm_t3.jit_stats.jit_deopts;
+    let res_float_t3 = call_global(
+        &mut vm_t3,
+        "checkDeoptMat",
+        &[Value::from_int(7), Value::from_f64(1.5)],
+    );
+    let res_float_ref = call_global(
+        &mut vm_ref,
+        "checkDeoptMat",
+        &[Value::from_int(7), Value::from_f64(1.5)],
+    );
+    assert!(
+        vm_t3.jit_stats.jit_deopts > deopts_before,
+        "z = 1.5 must trigger a live Tier-3 deopt into turbo_deopt_materialize!"
+    );
+    assert_eq!(res_float_t3, res_float_ref);
+    assert_eq!(res_float_t3.unwrap(), OwnedVal::NumBits(1017.5f64.to_bits()));
+
+    // 4. Live AddI32Checked overflow deopt (`z = i32::MAX`) on a fresh compiled VM!
+    let mut vm_ovf = build_turbo_vm(src, &["checkDeoptMat"]);
+    let deopts_ovf_before = vm_ovf.jit_stats.jit_deopts;
+    let res_ovf_t3 = call_global(
+        &mut vm_ovf,
+        "checkDeoptMat",
+        &[Value::from_int(7), Value::from_int(i32::MAX)],
+    );
+    let res_ovf_ref = call_global(
+        &mut vm_ref,
+        "checkDeoptMat",
+        &[Value::from_int(7), Value::from_int(i32::MAX)],
+    );
+    assert!(
+        vm_ovf.jit_stats.jit_deopts > deopts_ovf_before,
+        "z = i32::MAX must trigger a live AddI32Checked overflow deopt!"
+    );
+    assert_eq!(res_ovf_t3, res_ovf_ref);
+    assert_eq!(
+        res_ovf_t3.unwrap(),
+        OwnedVal::NumBits(2147484663.0f64.to_bits())
+    );
+}
+
+#[test]
+fn e2e_deopt_mat_plan_post_mutation_snapshot_before_deopt() {
+    // Live x86-64 proof of exact pre-guard vs post-guard mutation snapshotting in `DeoptMatPlan`:
+    //   - `o.a = x + 5` BEFORE `const y = z + 1` MUST be materialized as `x + 5` on deopt!
+    //   - `o.b = y` AFTER `const y = z + 1` MUST NOT bleed into the pre-guard `DeoptMatPlan`,
+    //     so `const prevB = o.b` reads `10` (not `y`!) when resuming in the interpreter!
+    //   - Entire optimized function has **0** `NewObjectLiteral` instructions across ALL blocks!
+    let src = r#"
+function mutateAcrossDeopt(x, z) {
+  const o = { a: 0, b: 10 };
+  o.a = x + 5;
+  const y = z + 1;
+  const prevB = o.b;
+  o.b = y;
+  return o.a * 1000 + prevB * 10 + o.b;
+}
+for (let i = 0; i < 30; i++) mutateAcrossDeopt(i, 10);
+"#;
+
+    // 1. Structural IR proof: 0 NewObjectLiteral anywhere in the function + non-empty DeoptMatPlan!
+    let vm_ir = run_interp_vm(src);
+    let idx = find_chunk_by_name(&vm_ir, "mutateAcrossDeopt");
+    let (mut func, _) =
+        SsaBuilder::build(&vm_ir, idx).expect("SsaBuilder must build mutateAcrossDeopt");
+    opt::optimize(&mut func);
+    verify_func(&func).expect("optimized mutateAcrossDeopt IR must verify");
+    let total_allocs: usize = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter(|&&iid| matches!(func.insts[iid.idx()].op, Op::NewObjectLiteral { .. }))
+        .count();
+    assert_eq!(
+        total_allocs, 0,
+        "mutateAcrossDeopt must eliminate NewObjectLiteral completely across all blocks!"
+    );
+    assert!(
+        func.deopt_mat_plans.iter().any(|p| !p.is_empty()),
+        "mutateAcrossDeopt must populate DeoptMatPlan for o across z + 1!"
+    );
+
+    // 2. Live x86-64 zero-allocation proof on 1,000 hot calls!
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["mutateAcrossDeopt"]);
+    let _ = call_global(
+        &mut vm_t3,
+        "mutateAcrossDeopt",
+        &[Value::from_int(7), Value::from_int(10)],
+    )
+    .unwrap();
+    let objs_before = vm_t3.heap.objects.len();
+    let allocs_before = vm_t3.heap.alloc_since_gc;
+    for _ in 0..1000 {
+        let r = call_global(
+            &mut vm_t3,
+            "mutateAcrossDeopt",
+            &[Value::from_int(7), Value::from_int(10)],
+        )
+        .unwrap();
+        assert_eq!(r, OwnedVal::NumBits(12111.0f64.to_bits()));
+    }
+    assert_eq!(vm_t3.heap.objects.len() - objs_before, 0);
+    assert_eq!(vm_t3.heap.alloc_since_gc - allocs_before, 0);
+
+    // 3. Live GuardI32 deopt (`z = 1.5`) -> `prevB` MUST be 10, `o.a` MUST be 12, `o.b` MUST be 2.5!
+    let deopts_before = vm_t3.jit_stats.jit_deopts;
+    let r_f_t3 = call_global(
+        &mut vm_t3,
+        "mutateAcrossDeopt",
+        &[Value::from_int(7), Value::from_f64(1.5)],
+    );
+    let r_f_ref = call_global(
+        &mut vm_ref,
+        "mutateAcrossDeopt",
+        &[Value::from_int(7), Value::from_f64(1.5)],
+    );
+    assert!(vm_t3.jit_stats.jit_deopts > deopts_before);
+    assert_eq!(r_f_t3, r_f_ref);
+    assert_eq!(r_f_t3.unwrap(), OwnedVal::NumBits(12102.5f64.to_bits()));
+
+    // 4. Live AddI32Checked overflow deopt (`z = i32::MAX`)!
+    let mut vm_ovf = build_turbo_vm(src, &["mutateAcrossDeopt"]);
+    let deopts_ovf_before = vm_ovf.jit_stats.jit_deopts;
+    let r_ovf_t3 = call_global(
+        &mut vm_ovf,
+        "mutateAcrossDeopt",
+        &[Value::from_int(7), Value::from_int(i32::MAX)],
+    );
+    let r_ovf_ref = call_global(
+        &mut vm_ref,
+        "mutateAcrossDeopt",
+        &[Value::from_int(7), Value::from_int(i32::MAX)],
+    );
+    assert!(vm_ovf.jit_stats.jit_deopts > deopts_ovf_before);
+    assert_eq!(r_ovf_t3, r_ovf_ref);
+    assert_eq!(
+        r_ovf_t3.unwrap(),
+        OwnedVal::NumBits(2147495748.0f64.to_bits())
+    );
+}
+
+#[test]
+fn e2e_readonly_guard_shape_math_frozen_and_non_writable_strict_throw() {
+    // Locks in `compute_written_obj_ptrs` in `codegen.rs`:
+    //   1. Read-only `GuardShape` on `Math.floor`, `Object.freeze({ a, b })`, and a non-writable
+    //      property defined via `Object.defineProperty(..., { writable: false })` MUST execute
+    //      1,000 hot calls in Tier-3 x86-64 with **0 deopts** and bit-exact parity!
+    //   2. Writing (`StoreOwnInline`) to a frozen or non-writable object MUST still deopt cleanly
+    //      (`jit_deopts >= 1`): throwing `TypeError` in `"use strict"` mode and silently ignoring
+    //      the write in sloppy mode (preserving original `.a` value)!
+    let src = r#"
+const FROZEN = Object.freeze({ a: 10, b: 25 });
+const RO_OBJ = {};
+Object.defineProperty(RO_OBJ, "k", { value: 7, writable: false, enumerable: true, configurable: false });
+
+function readAll(x, frz, ro) {
+  return Math.floor(x) + frz.a + frz.b + ro.k;
+}
+for (let i = 0; i < 30; i++) readAll(i + 0.75, FROZEN, RO_OBJ);
+
+function writeStrict(o, v) {
+  "use strict";
+  o.a = v;
+  return o.a;
+}
+function tryWriteStrict(o, v) {
+  try {
+    writeStrict(o, v);
+    return "ok:" + o.a;
+  } catch (e) {
+    return e.name + ":" + o.a;
+  }
+}
+function writeSloppy(o, v) {
+  o.a = v;
+  return o.a;
+}
+const mut1 = { a: 1, b: 2 };
+const mut2 = { a: 1, b: 2 };
+for (let i = 0; i < 30; i++) {
+  writeStrict(mut1, i);
+  writeSloppy(mut2, i);
+}
+
+const FROZEN_WRITE = Object.freeze({ a: 1, b: 2 });
+const NON_WRITABLE = { a: 1, b: 2 };
+Object.defineProperty(NON_WRITABLE, "a", { writable: false });
+
+globalThis.__FROZEN = FROZEN;
+globalThis.__RO_OBJ = RO_OBJ;
+globalThis.__FROZEN_WRITE = FROZEN_WRITE;
+globalThis.__NON_WRITABLE = NON_WRITABLE;
+globalThis.__MUT_S = { a: 1, b: 2 };
+"#;
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["readAll", "writeStrict", "writeSloppy"]);
+
+    // 1. Read-only GuardShape on Math.floor + Object.freeze + defineProperty(writable:false): 0 deopts!
+    let f_t3 = global_val(&mut vm_t3, "__FROZEN");
+    let r_t3 = global_val(&mut vm_t3, "__RO_OBJ");
+    let f_ref = global_val(&mut vm_ref, "__FROZEN");
+    let r_ref = global_val(&mut vm_ref, "__RO_OBJ");
+    let deopts_start = vm_t3.jit_stats.jit_deopts;
+    for i in 0..1000 {
+        let x = Value::from_f64((i as f64) + 0.9);
+        let got = call_global(&mut vm_t3, "readAll", &[x, f_t3, r_t3]).unwrap();
+        assert_eq!(got, OwnedVal::NumBits(((i + 42) as f64).to_bits()));
+    }
+    assert_eq!(
+        vm_t3.jit_stats.jit_deopts - deopts_start,
+        0,
+        "read-only GuardShape on Math/frozen/non-writable must incur 0 deopts!"
+    );
+    assert_eq!(
+        call_global(&mut vm_t3, "readAll", &[Value::from_f64(12.9), f_t3, r_t3]),
+        call_global(&mut vm_ref, "readAll", &[Value::from_f64(12.9), f_ref, r_ref])
+    );
+
+    // 2. Mutable object write stays fast with 0 deopts!
+    let mut_t3 = global_val(&mut vm_t3, "__MUT_S");
+    let mut_ref = global_val(&mut vm_ref, "__MUT_S");
+    assert_eq!(
+        call_global(&mut vm_t3, "writeStrict", &[mut_t3, Value::from_int(99)]),
+        call_global(&mut vm_ref, "writeStrict", &[mut_ref, Value::from_int(99)])
+    );
+    assert_eq!(vm_t3.jit_stats.jit_deopts - deopts_start, 0);
+
+    // 3. Strict write to frozen object MUST deopt, throw TypeError, and leave `.a === 1`!
+    let fw_t3 = global_val(&mut vm_t3, "__FROZEN_WRITE");
+    let fw_ref = global_val(&mut vm_ref, "__FROZEN_WRITE");
+    let deopts_before_fw = vm_t3.jit_stats.jit_deopts;
+    let err_fw_t3 = call_global(&mut vm_t3, "tryWriteStrict", &[fw_t3, Value::from_int(777)]);
+    let err_fw_ref = call_global(&mut vm_ref, "tryWriteStrict", &[fw_ref, Value::from_int(777)]);
+    assert!(
+        vm_t3.jit_stats.jit_deopts > deopts_before_fw,
+        "strict write to Object.freeze must deopt!"
+    );
+    assert_eq!(err_fw_t3, err_fw_ref);
+    assert_eq!(err_fw_t3.unwrap(), OwnedVal::Str("TypeError:1".to_string()));
+
+    // 4. Strict write to defineProperty(writable:false) on a fresh Turbo VM MUST deopt & throw TypeError!
+    let mut vm_nw = build_turbo_vm(src, &["writeStrict"]);
+    let nw_t3 = global_val(&mut vm_nw, "__NON_WRITABLE");
+    let nw_ref = global_val(&mut vm_ref, "__NON_WRITABLE");
+    let deopts_before_nw = vm_nw.jit_stats.jit_deopts;
+    let err_nw_t3 = call_global(&mut vm_nw, "tryWriteStrict", &[nw_t3, Value::from_int(888)]);
+    let err_nw_ref = call_global(&mut vm_ref, "tryWriteStrict", &[nw_ref, Value::from_int(888)]);
+    assert!(
+        vm_nw.jit_stats.jit_deopts > deopts_before_nw,
+        "strict write to writable:false property must deopt!"
+    );
+    assert_eq!(err_nw_t3, err_nw_ref);
+    assert_eq!(err_nw_t3.unwrap(), OwnedVal::Str("TypeError:1".to_string()));
+
+    // 5. Sloppy write to frozen object MUST deopt and silently keep `.a === 1`!
+    let deopts_before_sloppy = vm_t3.jit_stats.jit_deopts;
+    let res_sl_t3 = call_global(&mut vm_t3, "writeSloppy", &[fw_t3, Value::from_int(555)]);
+    let res_sl_ref = call_global(&mut vm_ref, "writeSloppy", &[fw_ref, Value::from_int(555)]);
+    assert!(vm_t3.jit_stats.jit_deopts > deopts_before_sloppy);
+    assert_eq!(res_sl_t3, res_sl_ref);
+    assert_eq!(res_sl_t3.unwrap(), OwnedVal::NumBits(1.0f64.to_bits()));
+}
+
+#[test]
+fn e2e_strict_eq_and_abstract_eq_inline_strings_utf8_nullish_nan_neg_zero() {
+    // Locks in `build_strict_eq_shared_stub` (inline <=24B JsStr qword compare via vm.strings_ptr),
+    // `=== undefined/null/true/false` 4-insn fast paths, and `(x ^ TAG_PRIM) <= 1` (`== null/undefined`)!
+    let src = r#"
+function checkEqMatrix(a, b) {
+  let mask = 0;
+  if (a === b) mask |= 1;
+  if (a !== b) mask |= 2;
+  if (a === undefined) mask |= 4;
+  if (a !== undefined) mask |= 8;
+  if (a === null) mask |= 16;
+  if (a !== null) mask |= 32;
+  if (a === true) mask |= 64;
+  if (a === false) mask |= 128;
+  if (a == null) mask |= 256;
+  if (a != null) mask |= 512;
+  if (a == undefined) mask |= 1024;
+  if (a != undefined) mask |= 2048;
+  return mask;
+}
+function runAllChecks() {
+  const s24 = "abcdefghijklmnopqrstuvwx";          // exact 24B ASCII boundary
+  const s24_dyn = "abcdefghijkl" + "mnopqrstuvwx"; // distinct allocation, identical 24B
+  const s24_diff0 = "Xbcdefghijklmnopqrstuvwx";    // mismatch at byte 0
+  const s24_diff12 = "abcdefghijklXnopqrstuvwx";   // mismatch at byte 12 (qword 1)
+  const s24_diff23 = "abcdefghijklmnopqrstuvwX";   // mismatch at byte 23 (last byte of qword 2!)
+  const s25 = "abcdefghijklmnopqrstuvwxy";         // 25B (>24B heap string path)
+  const s25_dyn = "abcdefghijklm" + "nopqrstuvwxy";
+  const s25_diff24 = "abcdefghijklmnopqrstuvwxZ";  // mismatch at byte 24!
+  const s40 = "0123456789012345678901234567890123456789";
+  const s40_dyn = "01234567890123456789" + "01234567890123456789";
+  const utf24 = "áéíóúâêîôûãõ";                   // 12 chars * 2 UTF-8 bytes = 24B!
+  const utf24_dyn = "áéíóúâ" + "êîôûãõ";
+  const utf24_diff = "áéíóúâ" + "êîôûãó";          // mismatch in final UTF-8 byte!
+  const emo24 = "🚀🔥🏆🎉💎🌟";                      // 6 emoji * 4 UTF-8 bytes = 24B!
+  const emo24_dyn = "🚀🔥🏆" + "🎉💎🌟";
+  const emo24_diff = "🚀🔥🏆" + "🎉💎⭐";
+
+  const pairs = [
+    ["", "" + ""],
+    ["a", "a"],
+    ["USD", "U" + "SD"],
+    ["USD", "EUR"],
+    ["currency", "curr" + "ency"],
+    ["0123456789abcdef", "01234567" + "89abcdef"],
+    [s24, s24_dyn],
+    [s24, s24_diff0],
+    [s24, s24_diff12],
+    [s24, s24_diff23],
+    [s24, s25],
+    [s25, s25_dyn],
+    [s25, s25_diff24],
+    [s40, s40_dyn],
+    [utf24, utf24_dyn],
+    [utf24, utf24_diff],
+    [emo24, emo24_dyn],
+    [emo24, emo24_diff],
+    [undefined, undefined],
+    [undefined, null],
+    [null, null],
+    [null, 0],
+    [undefined, false],
+    [true, true],
+    [true, false],
+    [true, 1],
+    [false, 0],
+    [0, -0],
+    [-0, 0],
+    [0, "0"],
+    [NaN, NaN],
+    [NaN, 0],
+    [NaN, undefined],
+    [{}, {}],
+    ["", null],
+    ["", false],
+  ];
+  let out = "";
+  for (let i = 0; i < pairs.length; i++) {
+    out += checkEqMatrix(pairs[i][0], pairs[i][1]) + ",";
+  }
+  return out;
+}
+// Warm up checkEqMatrix across diverse types so it compiles with full GenericStrictEq/GenericEq ops.
+for (let i = 0; i < 20; i++) {
+  checkEqMatrix("abc", "a" + "bc");
+  checkEqMatrix(i, i);
+  checkEqMatrix(null, undefined);
+}
+"#;
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["checkEqMatrix"]);
+
+    let got_t3 = call_global(&mut vm_t3, "runAllChecks", &[]).unwrap();
+    let got_ref = call_global(&mut vm_ref, "runAllChecks", &[]).unwrap();
+    assert_eq!(got_t3, got_ref);
+}

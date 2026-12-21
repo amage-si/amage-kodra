@@ -31,8 +31,8 @@
 //!    on the escape path!
 
 use crate::ir::{
-    BlockId, DeoptId, DeoptState, FloatCc, InstId, IntCc, Op, Repr, TurboFunc, ValueId,
-    ValueRange, ValueType,
+    BlockId, DeoptId, DeoptMatVal, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, ValueId,
+    ValueInfo, ValueRange, ValueType, VirtualDeoptKind, VirtualDeoptObj,
 };
 use crate::verify::{block_succs, compute_domtree, dominates};
 use kodra_vm::{ObjKind, Value, INLINE_SLOTS, TAG_INT};
@@ -46,6 +46,12 @@ const MAX_THREAD_JOIN_INSTS: usize = 24;
 
 /// Maximum diamond jump-threads performed per PEA round.
 const MAX_DIAMOND_THREADS_PER_ROUND: usize = 24;
+
+/// Maximum cold frontier blocks cloned by PEA v5 Multi-Sink Escape Min-Cut ($\partial E_{\text{esc}}$).
+const MAX_MULTI_SINK_FRONTIER: usize = 6;
+
+/// Maximum virtual aggregates lazily materialized inside a single cold `DeoptMatPlan` (PEA v6).
+const MAX_VIRTUAL_DEOPT_OBJS: usize = 16;
 
 /// Telemetry returned by [`run_pea`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -252,9 +258,10 @@ fn invalidate_with_children(
 /// Maintains all [`crate::verify::verify_func`] SSA, typing, and dominance invariants.
 pub fn run_pea(func: &mut TurboFunc) -> PeaStats {
     let mut total = PeaStats::default();
-    // Up to 6 fixed-point rounds to dissolve nested non-escaping aggregates (`{ value, issues: [] }`),
-    // thread Zod-style virtual length-check diamonds, and sink cold-only error allocations!
-    for _round in 0..6 {
+    // Up to 16 fixed-point rounds (breaks immediately on convergence) to dissolve nested
+    // non-escaping aggregates (`{ value, issues: [] }`), thread Zod-style virtual length-check
+    // diamonds, and multi-sink cold-only error allocations across multiple validator fields!
+    for _round in 0..16 {
         let round_stats = run_pea_round(func);
         total.candidates += round_stats.candidates;
         total.eliminated_allocs += round_stats.eliminated_allocs;
@@ -387,10 +394,11 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
     let nb = func.blocks.len();
     let nc = cands.len();
 
-    // Build parent -> captured-child DAG (`{ value, issues: [] }` captures `issues` in `payload`).
-    // Creating the parent does NOT mutate the child; the child only escapes/invalidates when
-    // the parent itself escapes or has an ambiguous slot/element load!
+    // Build parent -> captured-child DAG (`{ value, issues: [] }` captures `issues` in `payload`)
+    // AND its reverse `captured_by_parents` (used by PEA v6 `DeoptMatPlan` lowering to preserve
+    // exact JS pointer identity `outer.issues === inner`!).
     let mut captured_children: Vec<Vec<usize>> = vec![Vec::new(); nc];
+    let mut captured_by_parents: Vec<Vec<usize>> = vec![Vec::new(); nc];
     for cid in 0..nc {
         match cands[cid].kind {
             AllocKind::ObjectLiteral { .. } => {
@@ -398,6 +406,7 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                     if let Some(&ocid) = alias_of.get(&v) {
                         if ocid != cid && !captured_children[cid].contains(&ocid) {
                             captured_children[cid].push(ocid);
+                            captured_by_parents[ocid].push(cid);
                         }
                     }
                 }
@@ -409,6 +418,7 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                     if let Some(&ocid) = alias_of.get(&v) {
                         if ocid != cid && !captured_children[cid].contains(&ocid) {
                             captured_children[cid].push(ocid);
+                            captured_by_parents[ocid].push(cid);
                         }
                     }
                 }
@@ -731,7 +741,17 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
     }
 
     // 4. Dominator-tree traversal: forward inline loads, array lengths, array elements, fold
-    //    guards & constant branches, and record virtual states at every block entry & exit!
+    //    guards & constant branches, lower live `DeoptState` virtual-object refs into lazy cold
+    //    `DeoptMatPlan`s (PEA v6), and record virtual states at every block entry & exit!
+    let mut deopt_ref_count = vec![0u32; func.deopts.len()];
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            let did = func.insts[iid.idx()].op.deopt_id();
+            if did.is_some() {
+                deopt_ref_count[did.idx()] = deopt_ref_count[did.idx()].saturating_add(1);
+            }
+        }
+    }
     let mut subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut removed_insts: FxHashSet<InstId> = FxHashSet::default();
     let mut virtualized_muts: FxHashSet<InstId> = FxHashSet::default();
@@ -813,37 +833,101 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
             }
 
             match inst.op {
-                Op::GuardObjPtr { .. } | Op::BoxObjPtr { .. } => {
+                Op::GuardObjPtr { .. } => {
                     // Kept during Phase 4 so any escaping use still has a valid pointer;
                     // Phase 6 strips dead aliases on eliminated allocations.
+                    // Still lower any OTHER virtual candidate live in this guard's `DeoptState`!
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                }
+                Op::BoxObjPtr { .. } => {
+                    // Kept during Phase 4; Phase 6 strips dead aliases on eliminated allocations.
                 }
                 Op::GuardShape {
-                    obj_ptr, shape_id, ..
+                    obj_ptr,
+                    shape_id,
+                    deopt,
                 } => {
                     if let Some(&cid) = alias_of.get(&obj_ptr) {
                         if let Some(st) = states.get(&cid) {
                             if !st.escaped_here && st.known_shape == Some(shape_id) {
+                                if deopt.is_some() {
+                                    deopt_ref_count[deopt.idx()] =
+                                        deopt_ref_count[deopt.idx()].saturating_sub(1);
+                                }
                                 removed_insts.insert(iid);
                                 stats.eliminated_ops += 1;
                                 continue;
                             }
                         }
+                    }
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                    if let Some(&cid) = alias_of.get(&obj_ptr) {
                         invalidate_with_children(&mut states, &captured_children, cid);
                     }
                 }
-                Op::GuardDenseArray { obj_ptr, .. } => {
+                Op::GuardDenseArray { obj_ptr, deopt } => {
                     if let Some(&cid) = alias_of.get(&obj_ptr) {
                         if let Some(st) = states.get(&cid) {
                             if !st.escaped_here && cands[cid].kind.is_array() {
+                                if deopt.is_some() {
+                                    deopt_ref_count[deopt.idx()] =
+                                        deopt_ref_count[deopt.idx()].saturating_sub(1);
+                                }
                                 removed_insts.insert(iid);
                                 stats.eliminated_ops += 1;
                                 continue;
                             }
                         }
+                    }
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                    if let Some(&cid) = alias_of.get(&obj_ptr) {
                         invalidate_with_children(&mut states, &captured_children, cid);
                     }
                 }
-                Op::GuardKind { obj_ptr, kind, .. } => {
+                Op::GuardKind {
+                    obj_ptr,
+                    kind,
+                    deopt,
+                } => {
                     if let Some(&cid) = alias_of.get(&obj_ptr) {
                         let expected = if cands[cid].kind.is_array() {
                             ObjKind::Array as u8
@@ -852,11 +936,31 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                         };
                         if let Some(st) = states.get(&cid) {
                             if !st.escaped_here && kind == expected {
+                                if deopt.is_some() {
+                                    deopt_ref_count[deopt.idx()] =
+                                        deopt_ref_count[deopt.idx()].saturating_sub(1);
+                                }
                                 removed_insts.insert(iid);
                                 stats.eliminated_ops += 1;
                                 continue;
                             }
                         }
+                    }
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                    if let Some(&cid) = alias_of.get(&obj_ptr) {
                         invalidate_with_children(&mut states, &captured_children, cid);
                     }
                 }
@@ -1048,7 +1152,11 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                         forced_materialize[cid] = true;
                     }
                 }
-                Op::LoadArrayElem { obj_ptr, idx, .. } => {
+                Op::LoadArrayElem {
+                    obj_ptr,
+                    idx,
+                    deopt,
+                } => {
                     if let Some(&cid) = alias_of.get(&obj_ptr) {
                         let forwarded = if cands[cid].kind.is_array() {
                             const_i32_of(func, idx).and_then(|k| {
@@ -1072,6 +1180,10 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                             let elem_v = resolve_subst(&subst, elem_v);
                             let dbb = func.values[elem_v.idx()].def_block;
                             if dominates(&idom, dbb, bb) {
+                                if deopt.is_some() {
+                                    deopt_ref_count[deopt.idx()] =
+                                        deopt_ref_count[deopt.idx()].saturating_sub(1);
+                                }
                                 subst.insert(res, elem_v);
                                 removed_insts.insert(iid);
                                 stats.forwarded_loads += 1;
@@ -1087,16 +1199,29 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                                 continue;
                             }
                         }
+                    }
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                    if let Some(&cid) = alias_of.get(&obj_ptr) {
                         for &child in &captured_children[cid] {
                             invalidate_with_children(&mut states, &captured_children, child);
                         }
                         forced_materialize[cid] = true;
                     }
                 }
-                Op::GetElemGeneric { obj, key, .. } => {
-                    if let Some(&kcid) = alias_of.get(&key) {
-                        invalidate_with_children(&mut states, &captured_children, kcid);
-                    }
+                Op::GetElemGeneric { obj, key, deopt } => {
                     if let Some(&cid) = alias_of.get(&obj) {
                         let forwarded = if cands[cid].kind.is_array() {
                             const_tagged_i32_of(func, key).and_then(|k| {
@@ -1120,6 +1245,10 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                             let elem_v = resolve_subst(&subst, elem_v);
                             let dbb = func.values[elem_v.idx()].def_block;
                             if dominates(&idom, dbb, bb) {
+                                if deopt.is_some() {
+                                    deopt_ref_count[deopt.idx()] =
+                                        deopt_ref_count[deopt.idx()].saturating_sub(1);
+                                }
                                 subst.insert(res, elem_v);
                                 removed_insts.insert(iid);
                                 stats.forwarded_loads += 1;
@@ -1135,6 +1264,25 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                                 continue;
                             }
                         }
+                    }
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
+                    if let Some(&kcid) = alias_of.get(&key) {
+                        invalidate_with_children(&mut states, &captured_children, kcid);
+                    }
+                    if let Some(&cid) = alias_of.get(&obj) {
                         invalidate_with_children(&mut states, &captured_children, cid);
                         forced_materialize[cid] = true;
                     }
@@ -1142,6 +1290,20 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                 Op::StoreArrayElem {
                     obj_ptr, idx, val, ..
                 } => {
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
                     if let Some(&vcid) = alias_of.get(&val) {
                         invalidate_with_children(&mut states, &captured_children, vcid);
                     }
@@ -1214,6 +1376,23 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                     }
                 }
                 _ => {
+                    // Lower any unescaped virtual aggregates referenced in this instruction's
+                    // `DeoptState` into a zero-hot-cost cold `DeoptMatPlan` BEFORE applying
+                    // normal-operand escape invalidation (guards deopt before taking effect!).
+                    if try_lower_deopt_mat_plan(
+                        func,
+                        bb,
+                        iid,
+                        &cands,
+                        &alias_of,
+                        &captured_by_parents,
+                        &states,
+                        &subst,
+                        &idom,
+                        &mut deopt_ref_count,
+                    ) {
+                        stats.eliminated_ops += 1;
+                    }
                     // Use `include_deopt = false`: a `DeoptState` is a cold side-exit that never
                     // mutates or escapes a candidate on the continuing path (Phase 5 audits all
                     // `DeoptState`s with `include_deopt = true` to protect live materialization).
@@ -1334,6 +1513,13 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                                 }
                             }
                         }
+                        for_each_deopt_mat_ssa(func.deopt_mat_plan(did), |v| {
+                            if let Some(&ocid) = alias_of.get(&v) {
+                                if ocid != cid {
+                                    escaping_blocks[ocid].push(bb);
+                                }
+                            }
+                        });
                     }
                     continue;
                 }
@@ -1433,10 +1619,42 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
             sink_bb = idom[sink_bb.idx()];
         }
         if sink_bb == BlockId::INVALID
-            || sink_bb == def_bb
             || !dominates(&idom, def_bb, sink_bb)
             || block_loop_depth[sink_bb.idx()] > block_loop_depth[def_bb.idx()]
         {
+            continue;
+        }
+        if sink_bb == def_bb {
+            // Case B2 (PEA v5): Multi-Branch Escape Min-Cut (`\partial E_esc`)!
+            // When escaping uses live across 2..=6 disjoint cold arms (e.g. `z.string().min(1).max(100)`),
+            // single-target LCD collapses to `def_bb`, yet the happy path never escapes.
+            // Materialize the aggregate only on the minimal escape frontier and merge via `IDF(F)`
+            // `BlockParam`s inside the pure escape region -> **0 bytes allocated on the happy path!**
+            if try_multi_sink_escape_cut(
+                func,
+                &cands[cid],
+                cid,
+                &idom,
+                &rpo,
+                &block_loop_depth,
+                &entry_states,
+                &subst,
+                &escaping_blocks[cid],
+                &mut_insts[cid],
+                &surviving_alias_insts[cid],
+                &mut final_delete,
+                &mut stats,
+            ) {
+                if !final_delete.is_empty() {
+                    for &bb in &rpo {
+                        func.blocks[bb.idx()]
+                            .insts
+                            .retain(|iid| !final_delete.contains(iid));
+                    }
+                }
+                func.rebuild_preds();
+                return stats;
+            }
             continue;
         }
 
@@ -2030,11 +2248,501 @@ fn with_deopt_id(mut op: Op, new_deopt: DeoptId) -> Op {
         | Op::GenericGt { deopt, .. }
         | Op::GenericGte { deopt, .. }
         | Op::GetElemGeneric { deopt, .. }
+        | Op::LoadGlobal { deopt, .. }
         | Op::GcSafepoint { deopt }
         | Op::Deopt { deopt } => *deopt = new_deopt,
         _ => {}
     }
     op
+}
+
+/// Visit every live SSA scalar (`DeoptMatVal::Ssa(v)`) inside a lazy deopt materialization plan.
+fn for_each_deopt_mat_ssa(plan: &[VirtualDeoptObj], mut f: impl FnMut(ValueId)) {
+    for obj in plan {
+        match &obj.kind {
+            VirtualDeoptKind::PlainObject => {}
+            VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                for fv in fields {
+                    if let DeoptMatVal::Ssa(v) = *fv {
+                        if v.is_valid() {
+                            f(v);
+                        }
+                    }
+                }
+            }
+            VirtualDeoptKind::DenseArray { elems } => {
+                for ev in elems {
+                    if let DeoptMatVal::Ssa(v) = *ev {
+                        if v.is_valid() {
+                            f(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Remap every live SSA scalar (`DeoptMatVal::Ssa(v)`) inside a lazy deopt materialization plan.
+fn remap_deopt_mat_plan(plan: &mut [VirtualDeoptObj], mut map: impl FnMut(ValueId) -> ValueId) {
+    for obj in plan {
+        match &mut obj.kind {
+            VirtualDeoptKind::PlainObject => {}
+            VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                for fv in fields {
+                    if let DeoptMatVal::Ssa(v) = fv {
+                        if v.is_valid() {
+                            *v = map(*v);
+                        }
+                    }
+                }
+            }
+            VirtualDeoptKind::DenseArray { elems } => {
+                for ev in elems {
+                    if let DeoptMatVal::Ssa(v) = ev {
+                        if v.is_valid() {
+                            *v = map(*v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// PEA v6 — Lower virtual unescaped aggregates captured in `iid`'s `DeoptState` into the cold
+/// 2-phase `DeoptMatPlan` (`func.deopt_mat_plans[did]`), freeing hot-path allocations blocked ONLY
+/// by cold side-exit snapshots while preserving exact JS pointer identity (`===`) and nested
+/// `{ value, issues: [] }` structure on deopt!
+#[allow(clippy::too_many_arguments)]
+fn try_lower_deopt_mat_plan(
+    func: &mut TurboFunc,
+    bb: BlockId,
+    iid: InstId,
+    cands: &[AllocCand],
+    alias_of: &FxHashMap<ValueId, usize>,
+    captured_by_parents: &[Vec<usize>],
+    states: &FxHashMap<usize, VirtualState>,
+    subst: &FxHashMap<ValueId, ValueId>,
+    idom: &[BlockId],
+    deopt_ref_count: &mut Vec<u32>,
+) -> bool {
+    let did = func.insts[iid.idx()].op.deopt_id();
+    if !did.is_some() {
+        return false;
+    }
+
+    // Any candidate directly consumed as a non-deopt operand of `iid` MUST remain materialized at
+    // `iid` anyway, so skip lowering it (and any child captured by it via `captured_by_parents`).
+    let mut direct_op_cids: Vec<usize> = Vec::new();
+    func.for_each_use(iid, false, |v| {
+        if let Some(&cid) = alias_of.get(&v) {
+            if !direct_op_cids.contains(&cid) {
+                direct_op_cids.push(cid);
+            }
+        }
+    });
+
+    // Fast path: exit immediately with 0 heap allocations if `did` references no candidate outside
+    // `direct_op_cids`.
+    let mut has_candidate_ref = false;
+    {
+        let d = &func.deopts[did.idx()];
+        if d.this_val.is_valid() {
+            if let Some(&cid) = alias_of.get(&d.this_val) {
+                if !direct_op_cids.contains(&cid) {
+                    has_candidate_ref = true;
+                }
+            }
+        }
+        if !has_candidate_ref {
+            for &(_, v) in &d.vregs {
+                if v.is_valid() {
+                    if let Some(&cid) = alias_of.get(&v) {
+                        if !direct_op_cids.contains(&cid) {
+                            has_candidate_ref = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_candidate_ref {
+            for_each_deopt_mat_ssa(func.deopt_mat_plan(did), |v| {
+                if let Some(&cid) = alias_of.get(&v) {
+                    if !direct_op_cids.contains(&cid) {
+                        has_candidate_ref = true;
+                    }
+                }
+            });
+        }
+    }
+    if !has_candidate_ref {
+        return false;
+    }
+
+    let inst_res = func.insts[iid.idx()].result;
+    let is_val_avail = |v: ValueId| -> bool {
+        if !v.is_valid() || v == inst_res {
+            return false;
+        }
+        let vi = func.values[v.idx()];
+        if vi.repr == Repr::Void {
+            return false;
+        }
+        vi.def_block == bb || dominates(idom, vi.def_block, bb)
+    };
+
+    // Recursively check whether `cid` can be lazily materialized at `(bb, iid)` without breaking
+    // parent-child JS pointer identity (`outer.issues === inner`).
+    fn can_lower_cid(
+        cid: usize,
+        func: &TurboFunc,
+        bb: BlockId,
+        cands: &[AllocCand],
+        alias_of: &FxHashMap<ValueId, usize>,
+        captured_by_parents: &[Vec<usize>],
+        states: &FxHashMap<usize, VirtualState>,
+        subst: &FxHashMap<ValueId, ValueId>,
+        idom: &[BlockId],
+        direct_op_cids: &[usize],
+        is_val_avail: &dyn Fn(ValueId) -> bool,
+        visiting: &mut FxHashSet<usize>,
+        cache: &mut FxHashMap<usize, bool>,
+    ) -> bool {
+        if let Some(&res) = cache.get(&cid) {
+            return res;
+        }
+        if !visiting.insert(cid) {
+            return false;
+        }
+        let ok = (|| -> bool {
+            if direct_op_cids.contains(&cid) {
+                return false;
+            }
+            let Some(st) = states.get(&cid) else {
+                return false;
+            };
+            if st.escaped_here {
+                return false;
+            }
+            // Soundness: every already-allocated parent capturing `cid` MUST also be lowerable
+            // at this point; otherwise the heap parent would point to the original allocation
+            // while `did` materialized a duplicate object with a different identity!
+            for &parent_cid in &captured_by_parents[cid] {
+                if states.contains_key(&parent_cid)
+                    && !can_lower_cid(
+                        parent_cid,
+                        func,
+                        bb,
+                        cands,
+                        alias_of,
+                        captured_by_parents,
+                        states,
+                        subst,
+                        idom,
+                        direct_op_cids,
+                        is_val_avail,
+                        visiting,
+                        cache,
+                    )
+                {
+                    return false;
+                }
+            }
+            match cands[cid].kind {
+                AllocKind::EmptyObject => st.slots.iter().all(|s| s.is_none()),
+                AllocKind::ObjectLiteral { field_count, .. } => {
+                    let fcount = field_count as usize;
+                    for s in fcount..INLINE_SLOTS {
+                        if st.slots[s].is_some() {
+                            return false;
+                        }
+                    }
+                    for s in 0..fcount {
+                        let Some(raw_v) = st.slots[s] else {
+                            return false;
+                        };
+                        let v = resolve_subst(subst, raw_v);
+                        if !is_val_avail(v) {
+                            return false;
+                        }
+                        if let Some(&ocid) = alias_of.get(&v) {
+                            let alloc_v = cands[ocid].alloc_val;
+                            if !(cands[ocid].def_bb == bb || dominates(idom, cands[ocid].def_bb, bb))
+                                || !alloc_v.is_valid()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                AllocKind::EmptyArray | AllocKind::ArrayLiteral { .. } => {
+                    let Some(len) = st.arr_len else {
+                        return false;
+                    };
+                    if len < 0 || (len as usize) > MAX_VIRTUAL_ARRAY_ELEMS {
+                        return false;
+                    }
+                    for i in 0..(len as usize) {
+                        let Some(raw_v) = st.arr_elems[i] else {
+                            return false;
+                        };
+                        let v = resolve_subst(subst, raw_v);
+                        if !is_val_avail(v) {
+                            return false;
+                        }
+                        if let Some(&ocid) = alias_of.get(&v) {
+                            let alloc_v = cands[ocid].alloc_val;
+                            if !(cands[ocid].def_bb == bb || dominates(idom, cands[ocid].def_bb, bb))
+                                || !alloc_v.is_valid()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+            }
+        })();
+        visiting.remove(&cid);
+        cache.insert(cid, ok);
+        ok
+    }
+
+    let mut visiting: FxHashSet<usize> = FxHashSet::default();
+    let mut cache: FxHashMap<usize, bool> = FxHashMap::default();
+    let mut check = |cid: usize| -> bool {
+        can_lower_cid(
+            cid,
+            func,
+            bb,
+            cands,
+            alias_of,
+            captured_by_parents,
+            states,
+            subst,
+            idom,
+            &direct_op_cids,
+            &is_val_avail,
+            &mut visiting,
+            &mut cache,
+        )
+    };
+
+    // Build the updated plan atomically before mutating `func`.
+    let mut plan: Vec<VirtualDeoptObj> = func.deopt_mat_plan(did).to_vec();
+    let orig_plan_len = plan.len();
+    let mut memo: FxHashMap<usize, u16> = FxHashMap::default();
+
+    fn lower_cid(
+        cid: usize,
+        cands: &[AllocCand],
+        alias_of: &FxHashMap<ValueId, usize>,
+        states: &FxHashMap<usize, VirtualState>,
+        subst: &FxHashMap<ValueId, ValueId>,
+        check: &mut dyn FnMut(usize) -> bool,
+        plan: &mut Vec<VirtualDeoptObj>,
+        memo: &mut FxHashMap<usize, u16>,
+    ) -> Option<u16> {
+        if let Some(&idx) = memo.get(&cid) {
+            return Some(idx);
+        }
+        if plan.len() >= MAX_VIRTUAL_DEOPT_OBJS {
+            return None;
+        }
+        let idx = plan.len() as u16;
+        memo.insert(cid, idx);
+        plan.push(VirtualDeoptObj {
+            kind: VirtualDeoptKind::PlainObject,
+            target_vregs: Vec::new(),
+            is_this: false,
+        });
+        let st = states[&cid];
+        let kind = match cands[cid].kind {
+            AllocKind::EmptyObject => VirtualDeoptKind::PlainObject,
+            AllocKind::ObjectLiteral {
+                chunk_idx,
+                site_idx,
+                shape_id,
+                field_count,
+            } => {
+                let mut fields = Vec::with_capacity(field_count as usize);
+                for s in 0..(field_count as usize) {
+                    let v = resolve_subst(subst, st.slots[s].unwrap());
+                    let mv = if let Some(&ocid) = alias_of.get(&v) {
+                        if check(ocid) {
+                            DeoptMatVal::VirtualObj(lower_cid(
+                                ocid, cands, alias_of, states, subst, check, plan, memo,
+                            )?)
+                        } else {
+                            DeoptMatVal::Ssa(cands[ocid].alloc_val)
+                        }
+                    } else {
+                        DeoptMatVal::Ssa(v)
+                    };
+                    fields.push(mv);
+                }
+                VirtualDeoptKind::ObjectLiteral {
+                    chunk_idx,
+                    site_idx: site_idx as u32,
+                    shape_id,
+                    fields,
+                }
+            }
+            AllocKind::EmptyArray | AllocKind::ArrayLiteral { .. } => {
+                let n = st.arr_len.unwrap() as usize;
+                let mut elems = Vec::with_capacity(n);
+                for i in 0..n {
+                    let v = resolve_subst(subst, st.arr_elems[i].unwrap());
+                    let mv = if let Some(&ocid) = alias_of.get(&v) {
+                        if check(ocid) {
+                            DeoptMatVal::VirtualObj(lower_cid(
+                                ocid, cands, alias_of, states, subst, check, plan, memo,
+                            )?)
+                        } else {
+                            DeoptMatVal::Ssa(cands[ocid].alloc_val)
+                        }
+                    } else {
+                        DeoptMatVal::Ssa(v)
+                    };
+                    elems.push(mv);
+                }
+                VirtualDeoptKind::DenseArray { elems }
+            }
+        };
+        plan[idx as usize].kind = kind;
+        Some(idx)
+    }
+
+    let mut any_lowered = false;
+
+    // 1. Upgrade any pre-existing `DeoptMatVal::Ssa(v)` inside `plan[0..orig_plan_len]`.
+    for pi in 0..orig_plan_len {
+        let existing_kind = plan[pi].kind.clone();
+        match existing_kind {
+            VirtualDeoptKind::PlainObject => {}
+            VirtualDeoptKind::ObjectLiteral {
+                chunk_idx,
+                site_idx,
+                shape_id,
+                mut fields,
+            } => {
+                let mut touched = false;
+                for fv in &mut fields {
+                    if let DeoptMatVal::Ssa(v) = *fv {
+                        if let Some(&cid) = alias_of.get(&v) {
+                            if check(cid) {
+                                let Some(idx) = lower_cid(
+                                    cid, cands, alias_of, states, subst, &mut check, &mut plan,
+                                    &mut memo,
+                                ) else {
+                                    return false;
+                                };
+                                *fv = DeoptMatVal::VirtualObj(idx);
+                                touched = true;
+                                any_lowered = true;
+                            }
+                        }
+                    }
+                }
+                if touched {
+                    plan[pi].kind = VirtualDeoptKind::ObjectLiteral {
+                        chunk_idx,
+                        site_idx,
+                        shape_id,
+                        fields,
+                    };
+                }
+            }
+            VirtualDeoptKind::DenseArray { mut elems } => {
+                let mut touched = false;
+                for ev in &mut elems {
+                    if let DeoptMatVal::Ssa(v) = *ev {
+                        if let Some(&cid) = alias_of.get(&v) {
+                            if check(cid) {
+                                let Some(idx) = lower_cid(
+                                    cid, cands, alias_of, states, subst, &mut check, &mut plan,
+                                    &mut memo,
+                                ) else {
+                                    return false;
+                                };
+                                *ev = DeoptMatVal::VirtualObj(idx);
+                                touched = true;
+                                any_lowered = true;
+                            }
+                        }
+                    }
+                }
+                if touched {
+                    plan[pi].kind = VirtualDeoptKind::DenseArray { elems };
+                }
+            }
+        }
+    }
+
+    // 2. Lower `this_val` and `vregs` entries pointing to lowerable virtual candidates.
+    let orig_this = func.deopts[did.idx()].this_val;
+    let orig_vregs = func.deopts[did.idx()].vregs.clone();
+
+    let mut new_this = orig_this;
+    if orig_this.is_valid() {
+        if let Some(&cid) = alias_of.get(&orig_this) {
+            if check(cid) {
+                let Some(idx) = lower_cid(
+                    cid, cands, alias_of, states, subst, &mut check, &mut plan, &mut memo,
+                ) else {
+                    return false;
+                };
+                plan[idx as usize].is_this = true;
+                new_this = ValueId::INVALID;
+                any_lowered = true;
+            }
+        }
+    }
+
+    let mut new_vregs: Vec<(u16, ValueId)> = Vec::with_capacity(orig_vregs.len());
+    for (vr, v) in orig_vregs {
+        if v.is_valid() {
+            if let Some(&cid) = alias_of.get(&v) {
+                if check(cid) {
+                    let Some(idx) = lower_cid(
+                        cid, cands, alias_of, states, subst, &mut check, &mut plan, &mut memo,
+                    ) else {
+                        return false;
+                    };
+                    if !plan[idx as usize].target_vregs.contains(&vr) {
+                        plan[idx as usize].target_vregs.push(vr);
+                    }
+                    any_lowered = true;
+                    continue;
+                }
+            }
+        }
+        new_vregs.push((vr, v));
+    }
+
+    if !any_lowered {
+        return false;
+    }
+
+    // Unshare `did` before mutating if more than one instruction references it!
+    let target_did = if deopt_ref_count[did.idx()] > 1 {
+        deopt_ref_count[did.idx()] -= 1;
+        let cloned = func.clone_deopt(did);
+        deopt_ref_count.push(1);
+        let updated_op = with_deopt_id(func.insts[iid.idx()].op, cloned);
+        func.insts[iid.idx()].op = updated_op;
+        cloned
+    } else {
+        did
+    };
+    let d_mut = &mut func.deopts[target_did.idx()];
+    d_mut.this_val = new_this;
+    d_mut.vregs = new_vregs;
+    func.set_deopt_mat_plan(target_did, plan);
+    true
 }
 
 /// Symbolically evaluate `join_bb`'s terminating `Branch` condition under `pred_exit`, returning
@@ -2624,11 +3332,18 @@ fn thread_virtual_diamonds(
                             let did = func.insts[u_iid.idx()].op.deopt_id();
                             if did.is_some() {
                                 let d = &func.deopts[did.idx()];
-                                let deopt_uses_join = (d.this_val.is_valid()
+                                let mut deopt_uses_join = (d.this_val.is_valid()
                                     && join_def_set.contains(&d.this_val))
                                     || d.vregs
                                         .iter()
                                         .any(|&(_, v)| v.is_valid() && join_def_set.contains(&v));
+                                if !deopt_uses_join {
+                                    for_each_deopt_mat_ssa(func.deopt_mat_plan(did), |v| {
+                                        if join_def_set.contains(&v) {
+                                            deopt_uses_join = true;
+                                        }
+                                    });
+                                }
                                 if deopt_uses_join {
                                     target_deopts_to_rewrite.insert(did);
                                 }
@@ -2705,30 +3420,22 @@ fn thread_virtual_diamonds(
                     let mut cloned_op = orig_inst.op;
                     let orig_did = cloned_op.deopt_id();
                     if orig_did.is_some() {
-                        let d = &func.deopts[orig_did.idx()];
-                        let resume_pc = d.resume_pc;
-                        let new_this = if d.this_val.is_valid() {
-                            clone_map.get(&d.this_val).copied().unwrap_or(d.this_val)
-                        } else {
-                            ValueId::INVALID
-                        };
-                        let new_vregs: Vec<(u16, ValueId)> = d
-                            .vregs
-                            .iter()
-                            .map(|&(vr, v)| {
-                                let nv = if v.is_valid() {
-                                    clone_map.get(&v).copied().unwrap_or(v)
-                                } else {
-                                    v
-                                };
-                                (vr, nv)
-                            })
-                            .collect();
-                        let new_did = func.add_deopt(DeoptState {
-                            resume_pc,
-                            this_val: new_this,
-                            vregs: new_vregs,
-                        });
+                        let new_did = func.clone_deopt(orig_did);
+                        let d_mut = &mut func.deopts[new_did.idx()];
+                        if d_mut.this_val.is_valid() {
+                            d_mut.this_val = clone_map
+                                .get(&d_mut.this_val)
+                                .copied()
+                                .unwrap_or(d_mut.this_val);
+                        }
+                        for (_, v) in &mut d_mut.vregs {
+                            if v.is_valid() {
+                                *v = clone_map.get(v).copied().unwrap_or(*v);
+                            }
+                        }
+                        if let Some(plan) = func.deopt_mat_plans.get_mut(new_did.idx()) {
+                            remap_deopt_mat_plan(plan, |v| clone_map.get(&v).copied().unwrap_or(v));
+                        }
                         cloned_op = with_deopt_id(cloned_op, new_did);
                     }
                     let (new_iid, new_res) =
@@ -2810,6 +3517,11 @@ fn thread_virtual_diamonds(
                                 }
                             }
                         }
+                        if let Some(plan) = func.deopt_mat_plans.get_mut(did.idx()) {
+                            remap_deopt_mat_plan(plan, |v| {
+                                rewrite_map.get(&v).copied().unwrap_or(v)
+                            });
+                        }
                     }
                 }
 
@@ -2882,6 +3594,490 @@ fn thread_virtual_diamonds(
         func.rebuild_preds();
     }
     threaded
+}
+
+/// Pure data specification of a materialized allocation op before committing to `func.value_pool`.
+enum MaterializedSpec {
+    ObjectLiteral {
+        shape_id: u32,
+        chunk_idx: u32,
+        site_idx: u16,
+        fields: Vec<ValueId>,
+    },
+    EmptyArray,
+    ArrayLiteral {
+        elems: Vec<ValueId>,
+    },
+}
+
+/// Validate & plan the materialized `Op` for `cand` on entry to `target_bb` (does not mutate `func`).
+#[allow(clippy::too_many_arguments)]
+fn plan_materialized_op(
+    func: &TurboFunc,
+    cand: &AllocCand,
+    entry_st: VirtualState,
+    target_bb: BlockId,
+    idom: &[BlockId],
+    subst: &FxHashMap<ValueId, ValueId>,
+    mut_insts: &[(BlockId, InstId)],
+    pre_region_mut: impl Fn(BlockId) -> bool,
+) -> Option<MaterializedSpec> {
+    if entry_st.escaped_here {
+        return None;
+    }
+    match cand.kind {
+        AllocKind::ObjectLiteral {
+            shape_id,
+            chunk_idx,
+            site_idx,
+            field_count,
+        } => {
+            let fcount = field_count as usize;
+            let mut fields = Vec::with_capacity(fcount);
+            for slot in 0..fcount {
+                let v = resolve_subst(subst, entry_st.slots[slot]?);
+                let vi = func.values[v.idx()];
+                if vi.repr != Repr::Tagged {
+                    return None;
+                }
+                let avail = (vi.def_block != target_bb && dominates(idom, vi.def_block, target_bb))
+                    || (vi.def_block == target_bb && vi.param_index != u16::MAX);
+                if !avail {
+                    return None;
+                }
+                fields.push(v);
+            }
+            for &(mbb, miid) in mut_insts {
+                if pre_region_mut(mbb) {
+                    if let Op::StoreOwnInline { byte_off, .. } = func.insts[miid.idx()].op {
+                        if inline_slot_from_off(byte_off).is_none_or(|s| s >= fcount) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(MaterializedSpec::ObjectLiteral {
+                shape_id,
+                chunk_idx,
+                site_idx,
+                fields,
+            })
+        }
+        AllocKind::EmptyArray | AllocKind::ArrayLiteral { .. } => match entry_st.arr_len {
+            Some(0) => Some(MaterializedSpec::EmptyArray),
+            Some(len) if len > 0 && (len as usize) <= MAX_VIRTUAL_ARRAY_ELEMS => {
+                let n = len as usize;
+                let mut elems = Vec::with_capacity(n);
+                for i in 0..n {
+                    let v = resolve_subst(subst, entry_st.arr_elems[i]?);
+                    let vi = func.values[v.idx()];
+                    if vi.repr != Repr::Tagged {
+                        return None;
+                    }
+                    let avail =
+                        (vi.def_block != target_bb && dominates(idom, vi.def_block, target_bb))
+                            || (vi.def_block == target_bb && vi.param_index != u16::MAX);
+                    if !avail {
+                        return None;
+                    }
+                    elems.push(v);
+                }
+                Some(MaterializedSpec::ArrayLiteral { elems })
+            }
+            _ => None,
+        },
+        AllocKind::EmptyObject => None,
+    }
+}
+
+/// Allocate an instruction + result `ValueId` belonging to `bb` without appending to `bb.insts`.
+fn alloc_detached_tagged_inst(
+    func: &mut TurboFunc,
+    bb: BlockId,
+    op: Op,
+    bytecode_pc: u32,
+    ty: ValueType,
+) -> (InstId, ValueId) {
+    let iid = InstId(func.insts.len() as u32);
+    let vid = ValueId(func.values.len() as u32);
+    func.values.push(ValueInfo {
+        repr: Repr::Tagged,
+        ty,
+        def_inst: iid,
+        def_block: bb,
+        param_index: u16::MAX,
+    });
+    func.insts.push(Inst {
+        op,
+        result: vid,
+        bytecode_pc,
+    });
+    (iid, vid)
+}
+
+/// PEA v5 — Multi-Branch Escape Min-Cut ($\partial E_{\text{esc}}$) with Cytron-Ferrante-Rosen-Wegman
+/// `IDF(F)` `BlockParam` placement inside the pure escape region `R`.
+#[allow(clippy::too_many_arguments)]
+fn try_multi_sink_escape_cut(
+    func: &mut TurboFunc,
+    cand: &AllocCand,
+    cid: usize,
+    idom: &[BlockId],
+    rpo: &[BlockId],
+    block_loop_depth: &[u16],
+    entry_states: &[FxHashMap<usize, VirtualState>],
+    subst: &FxHashMap<ValueId, ValueId>,
+    escaping_blocks: &[BlockId],
+    mut_insts: &[(BlockId, InstId)],
+    surviving_alias_insts: &[(BlockId, InstId, ValueId)],
+    final_delete: &mut FxHashSet<InstId>,
+    stats: &mut PeaStats,
+) -> bool {
+    let def_bb = cand.def_bb;
+    if escaping_blocks.is_empty() || escaping_blocks.contains(&def_bb) {
+        return false;
+    }
+
+    let esc_set: FxHashSet<BlockId> = escaping_blocks.iter().copied().collect();
+
+    // 1. Backward BFS for blocks that can reach a return/exit/outside-subtree WITHOUT hitting `esc_set`.
+    let mut has_escape_free_exit: FxHashSet<BlockId> = FxHashSet::default();
+    let mut work: Vec<BlockId> = Vec::new();
+    for &b in rpo {
+        if !esc_set.contains(&b)
+            && (!dominates(idom, def_bb, b) || block_succs(func, b).is_empty())
+            && has_escape_free_exit.insert(b)
+        {
+            work.push(b);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        for &p in &func.blocks[cur.idx()].preds {
+            if idom[p.idx()] != BlockId::INVALID
+                && !esc_set.contains(&p)
+                && has_escape_free_exit.insert(p)
+            {
+                work.push(p);
+            }
+        }
+    }
+    // If EVERY path from `def_bb` must escape anyway, multi-sinking saves nothing!
+    if !has_escape_free_exit.contains(&def_bb) {
+        return false;
+    }
+
+    // 2. Backward BFS for blocks strictly inside `def_bb`'s subtree that can reach `esc_set`.
+    let mut can_reach_escape: FxHashSet<BlockId> = FxHashSet::default();
+    for &eb in &esc_set {
+        if eb != def_bb && dominates(idom, def_bb, eb) && can_reach_escape.insert(eb) {
+            work.push(eb);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        for &p in &func.blocks[cur.idx()].preds {
+            if idom[p.idx()] != BlockId::INVALID
+                && p != def_bb
+                && dominates(idom, def_bb, p)
+                && can_reach_escape.insert(p)
+            {
+                work.push(p);
+            }
+        }
+    }
+
+    // 3. Pure Escape Region `R`: blocks strictly dominated by `def_bb` where EVERY path hits `esc_set`.
+    let mut region: FxHashSet<BlockId> = FxHashSet::default();
+    let mut region_rpo: Vec<BlockId> = Vec::new();
+    for &b in rpo {
+        if b != def_bb
+            && dominates(idom, def_bb, b)
+            && can_reach_escape.contains(&b)
+            && !has_escape_free_exit.contains(&b)
+        {
+            region.insert(b);
+            region_rpo.push(b);
+        }
+    }
+    if !esc_set.iter().all(|b| region.contains(b)) {
+        return false;
+    }
+
+    // 4. Minimal Entry Frontier `F = { f in R | exists reachable pred p not in R }`.
+    let mut frontier: Vec<BlockId> = Vec::new();
+    let mut frontier_set: FxHashSet<BlockId> = FxHashSet::default();
+    for &b in &region_rpo {
+        let mut has_outside_pred = false;
+        let mut has_inside_pred = false;
+        for &p in &func.blocks[b.idx()].preds {
+            if idom[p.idx()] == BlockId::INVALID {
+                continue;
+            }
+            if region.contains(&p) {
+                has_inside_pred = true;
+            } else {
+                has_outside_pred = true;
+            }
+        }
+        if has_outside_pred {
+            // Reject frontier block that also has an internal backedge/predecessor from inside `R`.
+            if has_inside_pred {
+                return false;
+            }
+            frontier.push(b);
+            frontier_set.insert(b);
+        }
+    }
+    if frontier.len() < 2 || frontier.len() > MAX_MULTI_SINK_FRONTIER {
+        return false;
+    }
+
+    // Never sink into a deeper loop than `def_bb`!
+    let def_depth = block_loop_depth[def_bb.idx()];
+    if frontier.iter().any(|&f| block_loop_depth[f.idx()] > def_depth) {
+        return false;
+    }
+
+    // 5. No-Reentry Soundness Check: no path leaving `R` (without re-executing `def_bb`) may
+    //    re-enter `R`, guaranteeing each frontier materialization executes at most once per `def_bb`!
+    let mut outside_seen: FxHashSet<BlockId> = FxHashSet::default();
+    let mut fwd_work: Vec<BlockId> = Vec::new();
+    for &b in &region_rpo {
+        for s in block_succs(func, b) {
+            if !region.contains(&s) && s != def_bb && outside_seen.insert(s) {
+                fwd_work.push(s);
+            }
+        }
+    }
+    while let Some(cur) = fwd_work.pop() {
+        for s in block_succs(func, cur) {
+            if region.contains(&s) {
+                return false;
+            }
+            if s != def_bb && outside_seen.insert(s) {
+                fwd_work.push(s);
+            }
+        }
+    }
+
+    // 6. Outer Alias Check: reject if any `GuardObjPtr`/`BoxObjPtr` defined outside `R` is still
+    //    referenced inside `R` (dead outer aliases are deleted cleanly).
+    let mut outer_alias_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut dead_outer_aliases: Vec<InstId> = Vec::new();
+    for &(abb, aiid, aval) in surviving_alias_insts {
+        if !region.contains(&abb) {
+            outer_alias_vals.insert(aval);
+            dead_outer_aliases.push(aiid);
+        }
+    }
+    if !outer_alias_vals.is_empty() {
+        for &b in &region_rpo {
+            for &iid in &func.blocks[b.idx()].insts {
+                let mut hit = false;
+                func.for_each_use(iid, true, |v| {
+                    if outer_alias_vals.contains(&v) {
+                        hit = true;
+                    }
+                });
+                if hit {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 7. Plan materialized ops for EVERY frontier block before mutating `func`.
+    let mut frontier_specs: Vec<(BlockId, MaterializedSpec)> = Vec::with_capacity(frontier.len());
+    for &f in &frontier {
+        let Some(entry_st) = entry_states[f.idx()].get(&cid).copied() else {
+            return false;
+        };
+        let Some(spec) = plan_materialized_op(
+            func,
+            cand,
+            entry_st,
+            f,
+            idom,
+            subst,
+            mut_insts,
+            |mbb| !region.contains(&mbb),
+        ) else {
+            return false;
+        };
+        frontier_specs.push((f, spec));
+    }
+
+    // 8. Compute Iterated Dominance Frontier `IDF(F) ∩ R` for exact minimal `BlockParam` placement!
+    let mut df: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+    for &b in &region_rpo {
+        let reach_preds: Vec<BlockId> = func.blocks[b.idx()]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| idom[p.idx()] != BlockId::INVALID)
+            .collect();
+        if reach_preds.len() < 2 {
+            continue;
+        }
+        let b_idom = idom[b.idx()];
+        for p in reach_preds {
+            let mut runner = p;
+            while runner != BlockId::INVALID && runner != b_idom {
+                let list = df.entry(runner).or_default();
+                if !list.contains(&b) {
+                    list.push(b);
+                }
+                runner = idom[runner.idx()];
+            }
+        }
+    }
+    let mut phi_set: FxHashSet<BlockId> = FxHashSet::default();
+    let mut idf_work: Vec<BlockId> = frontier.clone();
+    while let Some(x) = idf_work.pop() {
+        if let Some(ys) = df.get(&x) {
+            for &y in ys {
+                if region.contains(&y) && !frontier_set.contains(&y) && phi_set.insert(y) {
+                    idf_work.push(y);
+                }
+            }
+        }
+    }
+    let phi_blocks: Vec<BlockId> = region_rpo
+        .iter()
+        .copied()
+        .filter(|b| phi_set.contains(b))
+        .collect();
+
+    // Verify every block in `R` has a unique dominating definition in `F ∪ phi_blocks`!
+    let mut dom_def_block: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    for &b in &region_rpo {
+        let mut cur = b;
+        while cur != BlockId::INVALID && cur != def_bb {
+            if frontier_set.contains(&cur) || phi_set.contains(&cur) {
+                break;
+            }
+            cur = idom[cur.idx()];
+        }
+        if !frontier_set.contains(&cur) && !phi_set.contains(&cur) {
+            return false;
+        }
+        dom_def_block.insert(b, cur);
+    }
+
+    // ---- 9. COMMIT MULTI-SINK CUT! ----
+    let alloc_pc = func.insts[cand.alloc_iid.idx()].bytecode_pc;
+    let alloc_ty = func.values[cand.alloc_val.idx()].ty;
+
+    let mut def_val: FxHashMap<BlockId, ValueId> = FxHashMap::default();
+    let mut inserted_alloc_iids: FxHashSet<InstId> = FxHashSet::default();
+    for (f, spec) in frontier_specs {
+        let new_op = match spec {
+            MaterializedSpec::ObjectLiteral {
+                shape_id,
+                chunk_idx,
+                site_idx,
+                fields,
+            } => {
+                let rng = func.push_value_list(&fields);
+                Op::NewObjectLiteral {
+                    shape_id,
+                    chunk_idx,
+                    site_idx,
+                    fields: rng,
+                }
+            }
+            MaterializedSpec::EmptyArray => Op::NewEmptyArray,
+            MaterializedSpec::ArrayLiteral { elems } => {
+                let rng = func.push_value_list(&elems);
+                Op::NewArray { elems: rng }
+            }
+        };
+        let (new_iid, new_vid) = alloc_detached_tagged_inst(func, f, new_op, alloc_pc, alloc_ty);
+        func.blocks[f.idx()].insts.insert(0, new_iid);
+        inserted_alloc_iids.insert(new_iid);
+        def_val.insert(f, new_vid);
+    }
+
+    for &pb in &phi_blocks {
+        let p_vid = func.add_block_param(pb, Repr::Tagged, alloc_ty);
+        def_val.insert(pb, p_vid);
+    }
+
+    let mut val_for: FxHashMap<BlockId, ValueId> = FxHashMap::default();
+    for &b in &region_rpo {
+        let d = dom_def_block[&b];
+        val_for.insert(b, def_val[&d]);
+    }
+
+    // Wire `BlockParam` arguments on every incoming edge of each `pb in phi_blocks`.
+    for &pb in &phi_blocks {
+        let reach_preds: Vec<BlockId> = func.blocks[pb.idx()]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| idom[p.idx()] != BlockId::INVALID)
+            .collect();
+        for p in reach_preds {
+            let incoming_v = val_for[&p];
+            append_edge_args_to_target(func, p, pb, &[incoming_v]);
+        }
+    }
+
+    // Rewrite every instruction & `DeoptState` inside `R` from `cand.alloc_val` -> `val_for[b]`.
+    for &b in &region_rpo {
+        let repl = val_for[&b];
+        let b_insts = func.blocks[b.idx()].insts.clone();
+        for iid in b_insts {
+            if inserted_alloc_iids.contains(&iid) {
+                continue;
+            }
+            func.rewrite_uses(iid, |v| if v == cand.alloc_val { repl } else { v });
+            let did = func.insts[iid.idx()].op.deopt_id();
+            if did.is_some() {
+                let d = &func.deopts[did.idx()];
+                let mut needs_deopt_rewrite = d.this_val == cand.alloc_val
+                    || d.vregs.iter().any(|&(_, v)| v == cand.alloc_val);
+                if !needs_deopt_rewrite {
+                    for_each_deopt_mat_ssa(func.deopt_mat_plan(did), |v| {
+                        if v == cand.alloc_val {
+                            needs_deopt_rewrite = true;
+                        }
+                    });
+                }
+                if needs_deopt_rewrite {
+                    let new_did = func.clone_deopt(did);
+                    let d_mut = &mut func.deopts[new_did.idx()];
+                    if d_mut.this_val == cand.alloc_val {
+                        d_mut.this_val = repl;
+                    }
+                    for (_, v) in &mut d_mut.vregs {
+                        if *v == cand.alloc_val {
+                            *v = repl;
+                        }
+                    }
+                    if let Some(plan) = func.deopt_mat_plans.get_mut(new_did.idx()) {
+                        remap_deopt_mat_plan(plan, |v| if v == cand.alloc_val { repl } else { v });
+                    }
+                    let updated_op = with_deopt_id(func.insts[iid.idx()].op, new_did);
+                    func.insts[iid.idx()].op = updated_op;
+                }
+            }
+        }
+    }
+
+    // Delete original allocation from `def_bb`, pre-region mutations, and dead outer aliases!
+    final_delete.insert(cand.alloc_iid);
+    for &(mbb, miid) in mut_insts {
+        if !region.contains(&mbb) {
+            final_delete.insert(miid);
+            stats.eliminated_ops += 1;
+        }
+    }
+    for aiid in dead_outer_aliases {
+        final_delete.insert(aiid);
+        stats.eliminated_ops += 1;
+    }
+    stats.sunk_allocs += 1;
+    true
 }
 
 fn eliminate_dead_inline_stores(func: &mut TurboFunc, rpo: &[BlockId]) -> usize {
@@ -3194,7 +4390,10 @@ mod tests {
     }
 
     #[test]
-    fn pea_preserves_object_referenced_by_unrelated_live_deopt_state() {
+    fn pea_lowers_object_referenced_only_by_live_deopt_state_into_deopt_mat_plan() {
+        // PEA v6: when `obj` is referenced ONLY by a cold side-exit `DeoptState`, PEA eliminates
+        // `NewObjectLiteral` on the hot path (0 bytes!) and lowers `obj` into `deopt_mat_plans`
+        // so the cold stub materializes it lazily iff `GuardI32` fires!
         let mut f = TurboFunc::new(0, 1, 4);
         let entry = f.new_block(0);
         let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
@@ -3231,8 +4430,22 @@ mod tests {
         let stats = run_pea(&mut f);
         verify_func(&f).expect("post-PEA deopt IR must verify");
 
-        assert_eq!(stats.eliminated_allocs, 0);
-        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 1);
+        assert_eq!(stats.eliminated_allocs, 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 0);
+        assert!(f.deopts[live_deopt.idx()].vregs.is_empty());
+        assert_eq!(
+            f.deopt_mat_plan(live_deopt),
+            &[VirtualDeoptObj {
+                kind: VirtualDeoptKind::ObjectLiteral {
+                    chunk_idx: 0,
+                    site_idx: 0,
+                    shape_id: 88,
+                    fields: vec![DeoptMatVal::Ssa(arg0)],
+                },
+                target_vregs: vec![1],
+                is_this: false,
+            }]
+        );
     }
 
     #[test]
@@ -4293,9 +5506,15 @@ mod tests {
     }
 
     #[test]
-    fn pea_init_fold_stops_at_live_deopt_barrier() {
-        // `o.a = arg1` BEFORE GuardI32(deopt=[o]) can fold into NewObjectLiteral([arg1]),
-        // but `o.a = arg2` AFTER GuardI32 MUST NOT cross the deopt barrier!
+    fn pea_init_fold_captures_pre_guard_snapshot_in_deopt_mat_plan_and_folds_post_guard_store() {
+        // PEA v6 + v3 combo:
+        //   const obj = { a: arg0 };
+        //   obj.a = arg1;              // pre-guard mutation -> captured as `[Ssa(arg1)]` in DeoptMatPlan!
+        //   GuardI32(arg0, live_deopt=[obj])
+        //   obj.a = arg2;              // post-guard mutation -> folded into NewObjectLiteral([arg2])!
+        //   return obj;
+        // Hot path: 0 StoreOwnInline, allocates `NewObjectLiteral([arg2])` once right before Return!
+        // Cold deopt path: `DeoptMatPlan` materializes `{ a: arg1 }` BEFORE resuming at GuardI32!
         let mut f = TurboFunc::new(0, 3, 4);
         let entry = f.new_block(0);
         let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
@@ -4359,16 +5578,37 @@ mod tests {
         run_pea(&mut f);
         verify_func(&f).expect("post-PEA deopt barrier IR must verify");
 
-        // Pre-barrier store folded (`[arg1]`), post-barrier store (`arg2`) MUST survive!
-        assert_eq!(count_op(&f, |op| matches!(op, Op::StoreOwnInline { .. })), 1);
-        let alloc_iid = f.blocks[entry.idx()]
+        // DeoptMatPlan MUST snapshot the PRE-guard value `[Ssa(arg1)]` (NOT `arg2`!).
+        assert!(f.deopts[live_deopt.idx()].vregs.is_empty());
+        assert_eq!(
+            f.deopt_mat_plan(live_deopt),
+            &[VirtualDeoptObj {
+                kind: VirtualDeoptKind::ObjectLiteral {
+                    chunk_idx: 0,
+                    site_idx: 0,
+                    shape_id: 502,
+                    fields: vec![DeoptMatVal::Ssa(arg1)],
+                },
+                target_vregs: vec![0],
+                is_this: false,
+            }]
+        );
+        // Hot path sinks `NewObjectLiteral([arg2])` AFTER GuardI32 with 0 `StoreOwnInline`!
+        assert_eq!(count_op(&f, |op| matches!(op, Op::StoreOwnInline { .. })), 0);
+        let guard_pos = f.blocks[entry.idx()]
             .insts
             .iter()
-            .copied()
-            .find(|&id| matches!(f.insts[id.idx()].op, Op::NewObjectLiteral { .. }))
+            .position(|&id| matches!(f.insts[id.idx()].op, Op::GuardI32 { .. }))
             .unwrap();
+        let alloc_pos = f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.idx()].op, Op::NewObjectLiteral { .. }))
+            .unwrap();
+        assert!(alloc_pos > guard_pos, "NewObjectLiteral must sink after GuardI32");
+        let alloc_iid = f.blocks[entry.idx()].insts[alloc_pos];
         match f.insts[alloc_iid.idx()].op {
-            Op::NewObjectLiteral { fields, .. } => assert_eq!(f.value_list(fields), &[arg1]),
+            Op::NewObjectLiteral { fields, .. } => assert_eq!(f.value_list(fields), &[arg2]),
             other => panic!("unexpected op {other:?}"),
         }
     }
@@ -4997,14 +6237,16 @@ mod tests {
 
     #[test]
     fn pea_forwards_loads_and_guards_across_unrelated_guard_whose_deopt_captures_object() {
-        // Regression from `ZOD_DYN #1` (`chunk=2750` pc=197):
+        // Regression from `ZOD_DYN #1` (`chunk=2750` pc=197) + PEA v6 lazy deopt materialization:
         //   const iss = [];
         //   const payload = { value: arg0, issues: iss };
         //   GuardObjPtr(unrelated, DeoptState { vregs: [payload] })  // cold side-exit ONLY!
-        //   GuardShape(payload, 7349)                                // MUST STILL BE ELIMINATED!
-        //   return payload.value;                                    // MUST STILL FORWARD TO arg0!
+        //   GuardShape(payload, 7349)                                // eliminated!
+        //   return payload.value;                                    // forwards to arg0!
         //
-        // Meanwhile `payload` and `iss` MUST NOT be deleted because the live `DeoptState` needs them!
+        // With PEA v6, `unrelated`'s shared `live_deopt` is unshared & lowered into a 2-object
+        // `DeoptMatPlan` (`payload` -> `VirtualObj(iss)`), dissolving BOTH `payload` AND `iss` to
+        // **0 bytes on the hot path** while preserving exact lazy materialization on deopt!
         let mut f = TurboFunc::new(0, 2, 6);
         let entry = f.new_block(0);
         let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
@@ -5027,7 +6269,7 @@ mod tests {
             vregs: vec![(0, payload)],
         });
         // Unrelated guard whose DeoptState captures `payload`!
-        let (_, _other_ptr) = f.push_inst(
+        let (other_guard_iid, _other_ptr) = f.push_inst(
             entry,
             Op::GuardObjPtr {
                 val: unrelated,
@@ -5077,13 +6319,36 @@ mod tests {
         let stats = run_pea(&mut f);
         verify_func(&f).expect("post-PEA live-deopt forward IR must verify");
 
-        // Allocation stays alive for `live_deopt`, yet ALL loads, `GuardShape`, and `.length` fold!
-        assert_eq!(stats.eliminated_allocs, 0);
-        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 1);
-        assert_eq!(count_op(&f, |op| matches!(op, Op::NewEmptyArray)), 1);
+        // BOTH `payload` AND `iss` vanish from the hot path (0 bytes!), while `other_guard_iid`
+        // carries the exact nested 2-object `DeoptMatPlan` (`payload` referencing `VirtualObj(1)`).
+        assert_eq!(stats.eliminated_allocs, 2);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewEmptyArray)), 0);
         assert_eq!(count_op(&f, |op| matches!(op, Op::GuardShape { .. })), 0);
         assert_eq!(count_op(&f, |op| matches!(op, Op::LoadOwnInline { .. })), 0);
         assert_eq!(count_op(&f, |op| matches!(op, Op::GetLengthGeneric { .. })), 0);
+        let other_did = f.insts[other_guard_iid.idx()].op.deopt_id();
+        assert!(f.deopts[other_did.idx()].vregs.is_empty());
+        assert_eq!(
+            f.deopt_mat_plan(other_did),
+            &[
+                VirtualDeoptObj {
+                    kind: VirtualDeoptKind::ObjectLiteral {
+                        chunk_idx: 0,
+                        site_idx: 0,
+                        shape_id: 7349,
+                        fields: vec![DeoptMatVal::Ssa(arg0), DeoptMatVal::VirtualObj(1)],
+                    },
+                    target_vregs: vec![0],
+                    is_this: false,
+                },
+                VirtualDeoptObj {
+                    kind: VirtualDeoptKind::DenseArray { elems: vec![] },
+                    target_vregs: vec![],
+                    is_this: false,
+                },
+            ]
+        );
         assert_eq!(
             f.insts[f.blocks[entry.idx()].insts.last().unwrap().idx()].op,
             Op::Return { val: arg0 }
@@ -5384,5 +6649,668 @@ mod tests {
             f.insts[f.blocks[prehdr_bb.idx()].insts[0].idx()].op,
             Op::NewObjectLiteral { shape_id: 7349, .. }
         ));
+    }
+
+    // ---- PEA v5: Multi-Branch Escape Min-Cut (\partial E_esc) Tests ----
+
+    #[test]
+    fn pea_v5_multi_sinks_issues_array_across_three_cold_error_arms_with_idf_block_param() {
+        // Classic `z.string().min(1).max(100)` multi-check validator pattern:
+        //   const iss = [];
+        //   const payload = { value: v_in, issues: iss };
+        //   if (bad_type) { payload.issues.push(e1); goto join; }
+        //   if (too_short) { payload.issues.push(e2); goto join; }
+        //   if (too_long) { payload.issues.push(e3); goto join; }
+        //   goto ok -> join;
+        //   join:
+        //     if (payload.issues.length) {
+        //       for (let i = 0; i < 2; i++) report(payload.issues);
+        //     }
+        //     return payload.value;
+        //
+        // Expected after PEA v5:
+        //   - `payload` dissolves completely (0 `NewObjectLiteral` anywhere!).
+        //   - `ok` threads straight past `join` to `happy`!
+        //   - `iss` (`NewEmptyArray`) is MULTI-SUNK out of `entry` onto the exact minimal cut
+        //     `{err1, err2, err3}` with **1 `BlockParam` on `join`** and **0 `BlockParam`s on `err_loop`**!
+        //   - Happy path (`entry -> check2 -> check3 -> ok -> split -> happy`) allocates **0 BYTES**!
+        let mut f = TurboFunc::new(0, 5, 10);
+        let entry = f.new_block(0);
+        let check2 = f.new_block(10);
+        let check3 = f.new_block(20);
+        let ok_bb = f.new_block(30);
+        let err1 = f.new_block(40);
+        let err2 = f.new_block(50);
+        let err3 = f.new_block(60);
+        let join_bb = f.new_block(70);
+        let err_loop = f.new_block(80);
+        let happy_bb = f.new_block(90);
+
+        let (_, v_in) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, bad1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, bad2) = f.push_inst(entry, Op::LoadArg { index: 2 }, 2);
+        let (_, bad3) = f.push_inst(entry, Op::LoadArg { index: 3 }, 3);
+        let (_, helper_fn) = f.push_inst(entry, Op::LoadArg { index: 4 }, 4);
+        let (_, c0) = f.push_inst(entry, Op::ConstI32(0), 5);
+        let (_, c1) = f.push_inst(entry, Op::ConstI32(1), 6);
+        let (_, c2) = f.push_inst(entry, Op::ConstI32(2), 7);
+
+        let (_, iss) = f.push_inst(entry, Op::NewEmptyArray, 8);
+        let fields = f.push_value_list(&[v_in, iss]);
+        let (_, payload) = f.push_inst(
+            entry,
+            Op::NewObjectLiteral {
+                shape_id: 7777,
+                chunk_idx: 0,
+                site_idx: 0,
+                fields,
+            },
+            9,
+        );
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 10,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, p_ptr) = f.push_inst(entry, Op::GuardObjPtr { val: payload, deopt }, 10);
+        let (_, b1) = f.push_inst(entry, Op::ToBool { val: bad1 }, 11);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond: b1,
+                then_bb: err1,
+                then_args: ValueRange::EMPTY,
+                else_bb: check2,
+                else_args: ValueRange::EMPTY,
+            },
+            12,
+        );
+
+        let (_, b2) = f.push_inst(check2, Op::ToBool { val: bad2 }, 15);
+        f.push_inst(
+            check2,
+            Op::Branch {
+                cond: b2,
+                then_bb: err2,
+                then_args: ValueRange::EMPTY,
+                else_bb: check3,
+                else_args: ValueRange::EMPTY,
+            },
+            16,
+        );
+
+        let (_, b3) = f.push_inst(check3, Op::ToBool { val: bad3 }, 25);
+        f.push_inst(
+            check3,
+            Op::Branch {
+                cond: b3,
+                then_bb: err3,
+                then_args: ValueRange::EMPTY,
+                else_bb: ok_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            26,
+        );
+
+        f.push_inst(
+            ok_bb,
+            Op::Jump {
+                target: join_bb,
+                args: ValueRange::EMPTY,
+            },
+            30,
+        );
+
+        for (eb, e_arg, pc_base) in [(err1, bad1, 40u32), (err2, bad2, 50u32), (err3, bad3, 60u32)]
+        {
+            let (_, e_iss) = f.push_inst(
+                eb,
+                Op::LoadOwnInline {
+                    obj_ptr: p_ptr,
+                    byte_off: 24,
+                },
+                pc_base,
+            );
+            let pargs = f.push_value_list(&[e_arg]);
+            f.push_inst(
+                eb,
+                Op::CallFastNative {
+                    callee: helper_fn,
+                    expected_oid: 10,
+                    this_val: e_iss,
+                    args: pargs,
+                    fast_kind: 1,
+                    fn_addr: 0x1000,
+                },
+                pc_base + 1,
+            );
+            f.push_inst(
+                eb,
+                Op::Jump {
+                    target: join_bb,
+                    args: ValueRange::EMPTY,
+                },
+                pc_base + 2,
+            );
+        }
+
+        let (_, j_iss) = f.push_inst(
+            join_bb,
+            Op::LoadOwnInline {
+                obj_ptr: p_ptr,
+                byte_off: 24,
+            },
+            70,
+        );
+        let (_, j_len) = f.push_inst(join_bb, Op::GetLengthGeneric { obj: j_iss }, 71);
+        let (_, has_err) = f.push_inst(join_bb, Op::ToBool { val: j_len }, 72);
+        let init_loop_args = f.push_value_list(&[c0]);
+        f.push_inst(
+            join_bb,
+            Op::Branch {
+                cond: has_err,
+                then_bb: err_loop,
+                then_args: init_loop_args,
+                else_bb: happy_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            73,
+        );
+
+        let p_i = f.add_block_param(err_loop, Repr::Int32, ValueType::Int32);
+        let rargs = f.push_value_list(&[j_iss]);
+        f.push_inst(
+            err_loop,
+            Op::CallJs {
+                callee: helper_fn,
+                this_val: j_iss,
+                args: rargs,
+                is_method: false,
+            },
+            80,
+        );
+        let (_, next_i) = f.push_inst(err_loop, Op::AddI32Wrap { a: p_i, b: c1 }, 81);
+        let (_, lcond) = f.push_inst(
+            err_loop,
+            Op::CmpI32 {
+                cc: IntCc::Lt,
+                a: next_i,
+                b: c2,
+            },
+            82,
+        );
+        let back_args = f.push_value_list(&[next_i]);
+        f.push_inst(
+            err_loop,
+            Op::Branch {
+                cond: lcond,
+                then_bb: err_loop,
+                then_args: back_args,
+                else_bb: happy_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            83,
+        );
+
+        let (_, got_val) = f.push_inst(
+            happy_bb,
+            Op::LoadOwnInline {
+                obj_ptr: p_ptr,
+                byte_off: 16,
+            },
+            90,
+        );
+        f.push_inst(happy_bb, Op::Return { val: got_val }, 91);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v5 multi-sink IR must verify");
+
+        let stats = run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v5 multi-sink IR must verify");
+
+        assert_eq!(stats.eliminated_allocs, 1);
+        assert_eq!(stats.sunk_allocs, 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 0);
+        // ZERO allocations anywhere along the happy path (`entry`, `check2`, `check3`, `ok_bb`, `happy_bb`)!
+        for bb in [entry, check2, check3, ok_bb, happy_bb] {
+            assert!(
+                !f.blocks[bb.idx()]
+                    .insts
+                    .iter()
+                    .any(|&id| matches!(f.insts[id.idx()].op, Op::NewEmptyArray | Op::NewArray { .. })),
+                "happy path block bb{} must have 0 array allocations!",
+                bb.0
+            );
+        }
+        // `NewEmptyArray` materialized ONLY at the 3 minimal cut frontier blocks (`err1`, `err2`, `err3`)!
+        for eb in [err1, err2, err3] {
+            assert_eq!(
+                f.insts[f.blocks[eb.idx()].insts[0].idx()].op,
+                Op::NewEmptyArray,
+                "frontier block bb{} must start with NewEmptyArray!",
+                eb.0
+            );
+        }
+        // Exactly 1 `BlockParam` inserted on `join_bb`, and `err_loop` stays with ONLY its loop counter `p_i`!
+        assert_eq!(f.blocks[join_bb.idx()].params.len(), 1);
+        assert_eq!(f.blocks[err_loop.idx()].params.len(), 1);
+        assert_eq!(
+            f.insts[f.blocks[happy_bb.idx()].insts.last().unwrap().idx()].op,
+            Op::Return { val: v_in }
+        );
+    }
+
+    #[test]
+    fn pea_v5_rejects_multi_sink_when_escape_region_can_be_reentered_after_leaving() {
+        // Critical soundness test:
+        //   const iss = [];
+        //   if (c1) { iss.push(e1); }   // err1 -> mid
+        //   // mid (escape-free exit if !c2!):
+        //   if (c2) { iss.push(e2); return iss; } // err2!
+        //   return 0;
+        //
+        // On path `entry -> err1 -> mid -> err2`, `iss` MUST preserve `e1`!
+        // Multi-sinking separate `NewEmptyArray`s into `err1` and `err2` would lose `e1`,
+        // so PEA v5's no-reentry check MUST reject multi-sinking here!
+        let mut f = TurboFunc::new(0, 4, 6);
+        let entry = f.new_block(0);
+        let err1 = f.new_block(10);
+        let mid = f.new_block(20);
+        let err2 = f.new_block(30);
+        let ret0 = f.new_block(40);
+
+        let (_, c1_v) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, c2_v) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, e1) = f.push_inst(entry, Op::LoadArg { index: 2 }, 2);
+        let (_, e2) = f.push_inst(entry, Op::LoadArg { index: 3 }, 3);
+        let (_, iss) = f.push_inst(entry, Op::NewEmptyArray, 4);
+        let (_, c1) = f.push_inst(entry, Op::ToBool { val: c1_v }, 5);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond: c1,
+                then_bb: err1,
+                then_args: ValueRange::EMPTY,
+                else_bb: mid,
+                else_args: ValueRange::EMPTY,
+            },
+            6,
+        );
+
+        f.push_inst(err1, Op::ArrayPush { arr: iss, val: e1 }, 10);
+        f.push_inst(
+            err1,
+            Op::Jump {
+                target: mid,
+                args: ValueRange::EMPTY,
+            },
+            11,
+        );
+
+        let (_, c2) = f.push_inst(mid, Op::ToBool { val: c2_v }, 20);
+        f.push_inst(
+            mid,
+            Op::Branch {
+                cond: c2,
+                then_bb: err2,
+                then_args: ValueRange::EMPTY,
+                else_bb: ret0,
+                else_args: ValueRange::EMPTY,
+            },
+            21,
+        );
+
+        f.push_inst(err2, Op::ArrayPush { arr: iss, val: e2 }, 30);
+        f.push_inst(err2, Op::Return { val: iss }, 31);
+        f.push_inst(ret0, Op::ReturnUndefined, 40);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v5 reentry IR must verify");
+
+        let stats = run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v5 reentry IR must verify");
+
+        assert_eq!(stats.sunk_allocs, 0);
+        assert!(f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .any(|&id| matches!(f.insts[id.idx()].op, Op::NewEmptyArray)));
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewEmptyArray)), 1);
+    }
+
+    #[test]
+    fn pea_v5_does_not_clone_when_every_path_from_def_bb_escapes() {
+        // Soundness & code-size guard: if BOTH `then_bb` and `else_bb` return `arr`, there is
+        // NO escape-free path out of `entry`, so multi-sink MUST NOT needlessly duplicate `arr`!
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let then_bb = f.new_block(10);
+        let else_bb = f.new_block(20);
+
+        let (_, c_v) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arr) = f.push_inst(entry, Op::NewEmptyArray, 1);
+        let (_, c) = f.push_inst(entry, Op::ToBool { val: c_v }, 2);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond: c,
+                then_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            3,
+        );
+        f.push_inst(then_bb, Op::Return { val: arr }, 10);
+        f.push_inst(else_bb, Op::Return { val: arr }, 20);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v5 all-escape IR must verify");
+
+        let stats = run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v5 all-escape IR must verify");
+
+        assert_eq!(stats.sunk_allocs, 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewEmptyArray)), 1);
+    }
+
+    // ---- PEA v6: Lazy DeoptMatPlan Lowering Tests ----
+
+    #[test]
+    fn pea_v6_preserves_identity_when_two_vregs_and_this_alias_same_virtual_object_in_deopt() {
+        // Soundness proof for `===` identity across `this_val`, multiple `vregs`, and nested refs:
+        //   const iss = [arg0];
+        //   const box = { value: arg0, issues: iss };
+        //   // DeoptState binds `this_val = box`, `vreg 0 = box`, `vreg 1 = box`, `vreg 2 = iss`!
+        //   GuardI32(arg0, did)
+        //   return box.value;
+        //
+        // Expected:
+        //   - BOTH `box` and `iss` eliminated (0 bytes on hot path!).
+        //   - `deopt_mat_plan(did)` has EXACTLY 2 `VirtualDeoptObj`s:
+        //     * `box`: `is_this = true`, `target_vregs = [0, 1]`, field[1] = `VirtualObj(1)`
+        //     * `iss`: `is_this = false`, `target_vregs = [2]`, elems = `[Ssa(arg0)]`
+        let mut f = TurboFunc::new(0, 1, 6);
+        let entry = f.new_block(0);
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let arr_elems = f.push_value_list(&[arg0]);
+        let (_, iss) = f.push_inst(entry, Op::NewArray { elems: arr_elems }, 1);
+        let fields = f.push_value_list(&[arg0, iss]);
+        let (_, obj) = f.push_inst(
+            entry,
+            Op::NewObjectLiteral {
+                shape_id: 909,
+                chunk_idx: 2,
+                site_idx: 7,
+                fields,
+            },
+            2,
+        );
+        let did = f.add_deopt(DeoptState {
+            resume_pc: 3,
+            this_val: obj,
+            vregs: vec![(0, obj), (1, obj), (2, iss), (3, arg0)],
+        });
+        let (_, _i) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt: did }, 3);
+        let empty_did = f.add_deopt(DeoptState {
+            resume_pc: 4,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, ptr) = f.push_inst(
+            entry,
+            Op::GuardObjPtr {
+                val: obj,
+                deopt: empty_did,
+            },
+            4,
+        );
+        let (_, v) = f.push_inst(
+            entry,
+            Op::LoadOwnInline {
+                obj_ptr: ptr,
+                byte_off: 16,
+            },
+            5,
+        );
+        f.push_inst(entry, Op::Return { val: v }, 6);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v6 identity IR must verify");
+
+        let stats = run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v6 identity IR must verify");
+
+        assert_eq!(stats.eliminated_allocs, 2);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewArray { .. })), 0);
+        assert_eq!(f.deopts[did.idx()].this_val, ValueId::INVALID);
+        assert_eq!(f.deopts[did.idx()].vregs, vec![(3, arg0)]);
+        assert_eq!(
+            f.deopt_mat_plan(did),
+            &[
+                VirtualDeoptObj {
+                    kind: VirtualDeoptKind::ObjectLiteral {
+                        chunk_idx: 2,
+                        site_idx: 7,
+                        shape_id: 909,
+                        fields: vec![DeoptMatVal::Ssa(arg0), DeoptMatVal::VirtualObj(1)],
+                    },
+                    target_vregs: vec![0, 1],
+                    is_this: true,
+                },
+                VirtualDeoptObj {
+                    kind: VirtualDeoptKind::DenseArray {
+                        elems: vec![DeoptMatVal::Ssa(arg0)],
+                    },
+                    target_vregs: vec![2],
+                    is_this: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pea_v6_keeps_child_materialized_when_capturing_parent_has_unknown_merged_slot_at_deopt() {
+        // Soundness guard for `captured_by_parents`:
+        //   const inner = [];
+        //   const outer = { x: arg0, issues: inner };
+        //   if (cond) { outer.x = arg1; }  // merges `outer.x` -> unknown (`None`)!
+        //   // At merge: `outer` CANNOT be lowered into `DeoptMatPlan` (slot 0 unknown).
+        //   // Therefore `inner` MUST NOT be lowered at `GuardI32(arg0, did=[outer, inner])` either,
+        //   // otherwise deopt would fabricate a second `inner` with `outer.issues !== inner`!
+        let mut f = TurboFunc::new(0, 3, 6);
+        let entry = f.new_block(0);
+        let then_bb = f.new_block(10);
+        let else_bb = f.new_block(20);
+        let merge_bb = f.new_block(30);
+
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arg1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, cond_v) = f.push_inst(entry, Op::LoadArg { index: 2 }, 2);
+        let (_, inner) = f.push_inst(entry, Op::NewEmptyArray, 3);
+        let fields = f.push_value_list(&[arg0, inner]);
+        let (_, outer) = f.push_inst(
+            entry,
+            Op::NewObjectLiteral {
+                shape_id: 910,
+                chunk_idx: 0,
+                site_idx: 0,
+                fields,
+            },
+            4,
+        );
+        let empty_did = f.add_deopt(DeoptState {
+            resume_pc: 5,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, outer_ptr) = f.push_inst(
+            entry,
+            Op::GuardObjPtr {
+                val: outer,
+                deopt: empty_did,
+            },
+            5,
+        );
+        let (_, cond) = f.push_inst(entry, Op::ToBool { val: cond_v }, 6);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond,
+                then_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            7,
+        );
+
+        f.push_inst(
+            then_bb,
+            Op::StoreOwnInline {
+                obj_ptr: outer_ptr,
+                byte_off: 16,
+                val: arg1,
+                need_barrier: true,
+            },
+            10,
+        );
+        f.push_inst(
+            then_bb,
+            Op::Jump {
+                target: merge_bb,
+                args: ValueRange::EMPTY,
+            },
+            11,
+        );
+        f.push_inst(
+            else_bb,
+            Op::Jump {
+                target: merge_bb,
+                args: ValueRange::EMPTY,
+            },
+            20,
+        );
+
+        let merge_did = f.add_deopt(DeoptState {
+            resume_pc: 30,
+            this_val: ValueId::INVALID,
+            vregs: vec![(0, outer), (1, inner)],
+        });
+        let (_, _i) = f.push_inst(
+            merge_bb,
+            Op::GuardI32 {
+                val: arg0,
+                deopt: merge_did,
+            },
+            30,
+        );
+        f.push_inst(merge_bb, Op::Return { val: outer }, 31);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v6 parent-identity IR must verify");
+
+        run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v6 parent-identity IR must verify");
+
+        // Neither `outer` nor `inner` may be lowered at `merge_did`!
+        assert!(f.deopt_mat_plan(merge_did).is_empty());
+        assert_eq!(f.deopts[merge_did.idx()].vregs, vec![(0, outer), (1, inner)]);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewObjectLiteral { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NewEmptyArray)), 1);
+    }
+
+    #[test]
+    fn pea_v6_init_fold_still_stops_at_non_lowerable_live_deopt_barrier() {
+        // Soundness guard: if an object CANNOT be lowered into `DeoptMatPlan` (e.g. a prior
+        // conditional write made its slot unknown at a merge), Phase 7 init-folding MUST still
+        // respect a live `DeoptState` barrier and NEVER fold post-deopt stores across it!
+        let mut f = TurboFunc::new(0, 3, 6);
+        let entry = f.new_block(0);
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arg1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, arg2) = f.push_inst(entry, Op::LoadArg { index: 2 }, 2);
+        let fields = f.push_value_list(&[arg0]);
+        let (_, obj) = f.push_inst(
+            entry,
+            Op::NewObjectLiteral {
+                shape_id: 911,
+                chunk_idx: 0,
+                site_idx: 0,
+                fields,
+            },
+            3,
+        );
+        let empty_did = f.add_deopt(DeoptState {
+            resume_pc: 4,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, ptr) = f.push_inst(
+            entry,
+            Op::GuardObjPtr {
+                val: obj,
+                deopt: empty_did,
+            },
+            4,
+        );
+        // Write slot 0, then a GuardShape with WRONG shape (`999 != 911`) whose deopt captures `obj`!
+        // Because `obj` is a direct operand of `GuardShape`, `obj` is NOT lowered at `GuardShape`
+        // and escapes there, so post-guard `obj.a = arg2` MUST survive intact!
+        f.push_inst(
+            entry,
+            Op::StoreOwnInline {
+                obj_ptr: ptr,
+                byte_off: 16,
+                val: arg1,
+                need_barrier: true,
+            },
+            5,
+        );
+        let barrier_did = f.add_deopt(DeoptState {
+            resume_pc: 6,
+            this_val: ValueId::INVALID,
+            vregs: vec![(0, obj)],
+        });
+        f.push_inst(
+            entry,
+            Op::GuardShape {
+                obj_ptr: ptr,
+                shape_id: 999,
+                deopt: barrier_did,
+            },
+            6,
+        );
+        f.push_inst(
+            entry,
+            Op::StoreOwnInline {
+                obj_ptr: ptr,
+                byte_off: 16,
+                val: arg2,
+                need_barrier: true,
+            },
+            7,
+        );
+        f.push_inst(entry, Op::Return { val: obj }, 8);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-PEA v6 barrier IR must verify");
+
+        run_pea(&mut f);
+        verify_func(&f).expect("post-PEA v6 barrier IR must verify");
+
+        assert!(f.deopt_mat_plan(barrier_did).is_empty());
+        assert_eq!(count_op(&f, |op| matches!(op, Op::StoreOwnInline { .. })), 1);
+        let alloc_iid = f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .copied()
+            .find(|&id| matches!(f.insts[id.idx()].op, Op::NewObjectLiteral { .. }))
+            .unwrap();
+        match f.insts[alloc_iid.idx()].op {
+            Op::NewObjectLiteral { fields, .. } => assert_eq!(f.value_list(fields), &[arg1]),
+            other => panic!("unexpected op {other:?}"),
+        }
     }
 }

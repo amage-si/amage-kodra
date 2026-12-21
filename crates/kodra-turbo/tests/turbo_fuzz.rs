@@ -748,3 +748,519 @@ for (let k = 0; k < 10; k++) f(k);
         assert_fuzz_parity(&format!("family_h#{i}(mode={mode})"), &src, &["f"], "f", cases);
     }
 }
+
+#[test]
+fn fuzz_family_i_pea_v5_multi_sink_escape_cut_and_reentry_16() {
+    let cases_3: &[&[f64]] = &[
+        &[0.0, 5.0, 3.0],
+        &[1.0, 5.0, 3.0],
+        &[2.0, -4.0, 3.0],
+        &[3.0, 200.0, 3.0],
+        &[4.0, 5.0, 99.0],
+        &[5.0, 0.0, 0.0],
+    ];
+
+    let programs: &[(&str, &str)] = &[
+        // 0: 2-arm cold error multi-sink with error loop
+        ("v5_2arm_err_loop", r#"
+function f(flag, a, b) {
+  const iss = [];
+  const p = { value: a, issues: iss };
+  if (flag === 1) { p.issues.push(101); }
+  else if (flag === 2) { p.issues.push(202); }
+  let sum = p.value;
+  if (p.issues.length) {
+    for (let i = 0; i < p.issues.length; i++) sum += p.issues[i];
+  }
+  return sum + b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 1);
+f(1, 1, 1); f(2, 1, 1);
+"#),
+        // 1: 3-arm disjoint cold error checks + cold error loop + live value across join
+        ("v5_3arm_checks_live_join", r#"
+function f(flag, a, b) {
+  const iss = [];
+  const p = { value: a + b, issues: iss };
+  if (flag === 1) { p.issues.push(11); }
+  else if (flag === 2) { p.issues.push(22); }
+  else if (flag === 3) { p.issues.push(33); }
+  const extra = (a * 3 + b) | 0;
+  let acc = extra;
+  if (p.issues.length) {
+    for (let i = 0; i < p.issues.length; i++) acc += p.issues[i] * 2;
+  }
+  return acc + p.value;
+}
+for (let i = 0; i < 12; i++) f(0, i, 2);
+f(1, 1, 2); f(2, 1, 2); f(3, 1, 2);
+"#),
+        // 2: 4-arm disjoint checks (tests frontier len = 4!)
+        ("v5_4arm_frontier", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) iss.push(1);
+  else if (flag === 2) iss.push(2);
+  else if (flag === 3) iss.push(3);
+  else if (flag === 4) iss.push(4);
+  if (iss.length) return iss[0] * 100 + a;
+  return a + b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 1);
+f(1, 1, 1); f(2, 1, 1); f(3, 1, 1); f(4, 1, 1);
+"#),
+        // 3: 5-arm disjoint checks (tests frontier len = 5!)
+        ("v5_5arm_frontier", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) iss.push(10);
+  else if (flag === 2) iss.push(20);
+  else if (flag === 3) iss.push(30);
+  else if (flag === 4) iss.push(40);
+  else if (flag === 5) iss.push(50);
+  if (iss.length) return iss[0] + b;
+  return a * 2 + b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 1);
+f(1, 1, 1); f(2, 1, 1); f(3, 1, 1); f(4, 1, 1); f(5, 1, 1);
+"#),
+        // 4: 6-arm disjoint checks (exact MAX_MULTI_SINK_FRONTIER = 6!)
+        ("v5_6arm_frontier_limit", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) iss.push(1);
+  else if (flag === 2) iss.push(2);
+  else if (flag === 3) iss.push(3);
+  else if (flag === 4) iss.push(4);
+  else if (flag === 5) iss.push(5);
+  else if (flag === 6) iss.push(6);
+  if (iss.length) return iss[0] * 7 + a;
+  return a - b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 1);
+for (let k = 1; k <= 6; k++) f(k, 1, 1);
+"#),
+        // 5: 7-arm (> MAX_MULTI_SINK_FRONTIER = 6 -> must gracefully skip multi-sink with exact parity!)
+        ("v5_7arm_above_limit_graceful", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) iss.push(1);
+  else if (flag === 2) iss.push(2);
+  else if (flag === 3) iss.push(3);
+  else if (flag === 4) iss.push(4);
+  else if (flag === 5) iss.push(5);
+  else if (flag === 6) iss.push(6);
+  else if (flag === 7) iss.push(7);
+  if (iss.length) return iss[0] * 13 + b;
+  return a + b * 3;
+}
+for (let i = 0; i < 12; i++) f(0, i, 1);
+for (let k = 1; k <= 7; k++) f(k, 1, 1);
+"#),
+        // 6: Re-entry trap #1 (`err1 -> mid -> err2`: MUST preserve push from `err1`!)
+        ("v5_reentry_trap_sequential_if", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag >= 1 && flag <= 3) { iss.push(a + 10); }
+  if (flag === 2 || flag === 4) { iss.push(b + 20); }
+  if (iss.length) {
+    let s = iss.length * 1000;
+    for (let i = 0; i < iss.length; i++) s += iss[i];
+    return s;
+  }
+  return a + b;
+}
+for (let i = 0; i < 10; i++) f(0, i, 2);
+f(1, 5, 3); f(2, 5, 3); f(4, 5, 3);
+"#),
+        // 7: Re-entry trap #2 (escape -> non-escaping mid -> escape return!)
+        ("v5_reentry_trap_return_on_second", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1 || flag === 2) iss.push(a);
+  if (flag === 2 || flag === 3) {
+    iss.push(b);
+    return iss.length * 100 + iss[0] + iss[iss.length - 1];
+  }
+  return a * 3;
+}
+for (let i = 0; i < 10; i++) f(0, i, 2);
+f(1, 5, 3); f(2, 5, 3); f(3, 5, 3);
+"#),
+        // 8: Two consecutive independent multi-check diamonds in ONE function (Zod 2-field object!)
+        ("v5_two_consecutive_zod_fields", r#"
+function f(flag, a, b) {
+  let out = 0;
+  const p1 = { value: a, issues: [] };
+  if (flag === 1) p1.issues.push(10);
+  else if (flag === 2) p1.issues.push(20);
+  if (p1.issues.length) out += p1.issues[0];
+  else out += p1.value;
+
+  const p2 = { value: b, issues: [] };
+  if (flag === 3) p2.issues.push(300);
+  else if (flag === 4) p2.issues.push(400);
+  if (p2.issues.length) out += p2.issues[0];
+  else out += p2.value * 5;
+
+  return out;
+}
+for (let i = 0; i < 12; i++) f(0, i, 3);
+f(1, 2, 3); f(2, 2, 3); f(3, 2, 3); f(4, 2, 3);
+"#),
+        // 9: Multi-sink of `NewObjectLiteral` across 2 cold return arms (pre-frontier store baked in!)
+        ("v5_multi_sink_object_with_pre_store", r#"
+function build(flag, a, b) {
+  const o = { x: 0, y: b };
+  o.x = a + 7;
+  if (flag === 1) return o;
+  if (flag === 2) return o;
+  return o.x + o.y;
+}
+function f(flag, a, b) {
+  const r = build(flag, a, b);
+  return typeof r === "number" ? r : r.x * 10 + r.y;
+}
+for (let i = 0; i < 12; i++) f(0, i, 2);
+f(1, 5, 3); f(2, 5, 3);
+"#),
+        // 10: Multi-sink of nested parent + child across 2 cold arms (both sink into both arms!)
+        ("v5_multi_sink_nested_parent_child", r#"
+function wrap(flag, a, b) {
+  const iss = [];
+  const outer = { val: a, issues: iss };
+  if (flag === 1) { outer.issues.push(b); return outer; }
+  if (flag === 2) { outer.issues.push(b + 9); return outer; }
+  return outer.val * 4;
+}
+function f(flag, a, b) {
+  const r = wrap(flag, a, b);
+  return typeof r === "number" ? r : r.val + r.issues[0] + 1000;
+}
+for (let i = 0; i < 12; i++) f(0, i, 3);
+f(1, 5, 3); f(2, 5, 3);
+"#),
+        // 11: Multi-sink inside a loop (fresh per iteration, multi-error cold exit inside loop!)
+        ("v5_multi_sink_inside_loop", r#"
+function f(flag, a, b) {
+  let acc = 0;
+  for (let i = 0; i < 6; i++) {
+    const iss = [];
+    if (flag === 1 && i === 2) iss.push(11);
+    else if (flag === 2 && i === 4) iss.push(22);
+    if (iss.length) acc += iss[0];
+    else acc += i + a;
+  }
+  return acc + b;
+}
+for (let i = 0; i < 10; i++) f(0, i, 1);
+f(1, 2, 1); f(2, 2, 1);
+"#),
+        // 12: Multi-check with 2 pushes in ONE arm, 1 push in another arm, 0 in happy arm!
+        ("v5_multi_sink_varied_push_counts", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) { iss.push(a); iss.push(b); }
+  else if (flag === 2) { iss.push(a + b); }
+  let sum = 0;
+  if (iss.length) {
+    for (let i = 0; i < iss.length; i++) sum += iss[i] * (i + 1);
+    return sum + iss.length * 100;
+  }
+  return a * 2 - b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 2);
+f(1, 5, 3); f(2, 5, 3);
+"#),
+        // 13: All paths escape (NO happy path -> must NOT needlessly duplicate, exact parity!)
+        ("v5_all_paths_escape", r#"
+function mk(flag, a, b) {
+  const arr = [a];
+  if (flag === 0) { arr.push(b); return arr; }
+  arr.push(b + 5);
+  return arr;
+}
+function f(flag, a, b) {
+  const r = mk(flag, a, b);
+  return r[0] + r[1] * 3 + r.length;
+}
+for (let i = 0; i < 10; i++) f(i & 1, i, 2);
+"#),
+        // 14: Hidden alias through loaded field across conditional mutation (soundness regression!)
+        ("v5_hidden_alias_loaded_field_mutation", r#"
+function f(flag, a, b) {
+  const inner = { x: a };
+  const outer = { child: inner };
+  const p = outer.child;
+  if (flag === 1) { p.x = b + 99; }
+  return inner.x + b;
+}
+for (let i = 0; i < 10; i++) f(0, i, 2);
+f(1, 5, 3);
+"#),
+        // 15: Multi-sink with early return vs merge join in same function
+        ("v5_mixed_early_return_and_join", r#"
+function f(flag, a, b) {
+  const iss = [];
+  if (flag === 1) {
+    iss.push(a + 1);
+    return iss.length * 50 + iss[0];
+  }
+  if (flag === 2) {
+    iss.push(b + 2);
+  } else if (flag === 3) {
+    iss.push(a + b + 3);
+  }
+  if (iss.length) return iss[0] * 10;
+  return a + b;
+}
+for (let i = 0; i < 12; i++) f(0, i, 2);
+f(1, 5, 3); f(2, 5, 3); f(3, 5, 3);
+"#),
+    ];
+
+    for (name, src) in programs {
+        assert_fuzz_parity(name, src, &["f"], "f", cases_3);
+    }
+}
+
+#[test]
+fn fuzz_family_j_pea_v6_deopt_mat_plan_live_deopts_and_identity_16() {
+    // 16 adversarial programs hammering PEA v6 `DeoptMatPlan` (2-phase cold lazy materialization)
+    // across live `GuardI32` float deopts, `AddI32Checked`/`MulI32Checked` overflow deopts,
+    // nested `ObjectLiteral`+`DenseArray`+`PlainObject`, `===` identity preservation, unboxed
+    // `i32`/`f64`/`bool`/`-0.0` fields, pre/post-guard mutations, and mid-loop deopts!
+    let cases_3: &[&[f64]] = &[
+        &[7.0, 10.0, 3.0],
+        &[7.0, 1.5, 3.0],
+        &[7.0, i32::MAX as f64, 3.0],
+        &[-4.0, 10.0, 2.5],
+        &[0.0, 10.0, i32::MAX as f64],
+        &[-0.0, 1.5, 2.0],
+    ];
+
+    let programs: &[(&str, &str)] = &[
+        // 0: Plain empty object `{}` live across GuardI32 + AddI32Checked deopt
+        ("v6_plain_empty_object_deopt", r#"
+function f(x, z, w) {
+  const o = {};
+  const a = o;
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    return (o === a ? 100 : -1) + (typeof o === "object" ? 10 : 0) + y + x;
+  }
+  return x + y + w;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 1: Nested `{ value, issues: [x, w] }` + alias identity `===` on deopt
+        ("v6_nested_zod_obj_and_array_identity", r#"
+function f(x, z, w) {
+  const iss = [x, w];
+  const box = { value: x, issues: iss };
+  const alias = box;
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const ok = (box === alias && box.issues === iss) ? 500 : -999;
+    return ok + box.value + box.issues[0] + box.issues[1] + box.issues.length + y;
+  }
+  return box.value + iss[0] + iss[1] + y;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 2: 3-level nested chain `{ a: { b: { c: [x] } } }` across deopt
+        ("v6_three_level_nested_chain", r#"
+function f(x, z, w) {
+  const arr = [x];
+  const l3 = { c: arr };
+  const l2 = { b: l3 };
+  const l1 = { a: l2 };
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const id = (l1.a === l2 && l2.b === l3 && l3.c === arr) ? 1000 : -999;
+    return id + l1.a.b.c[0] + y + w;
+  }
+  return l1.a.b.c[0] + y + w;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 3: Pre-guard mutation vs post-guard mutation snapshot isolation
+        ("v6_pre_vs_post_guard_mutation", r#"
+function f(x, z, w) {
+  const o = { a: 0, b: 10 };
+  o.a = x + 5;
+  const y = z + 1;
+  const beforeB = o.b;
+  o.b = y + w;
+  return o.a * 100 + beforeB * 10 + o.b;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 4: Pre-guard `arr.push(x)` + post-guard `arr.push(y)` snapshot isolation
+        ("v6_array_push_before_and_after_deopt", r#"
+function f(x, z, w) {
+  const arr = [];
+  arr.push(x);
+  arr.push(w);
+  const y = z + 1;
+  const preLen = arr.length;
+  arr.push(y);
+  return preLen * 1000 + arr.length * 100 + arr[0] + arr[1] + arr[2];
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 5: Array element store before & after deopt
+        ("v6_array_elem_store_across_deopt", r#"
+function f(x, z, w) {
+  const arr = [1, 2, 3];
+  arr[0] = x + 7;
+  const y = z + 1;
+  const snap1 = arr[1];
+  arr[1] = y;
+  return arr[0] + snap1 * 10 + arr[1] + arr[2] + w;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 6: Four distinct virtual objects/arrays live across same deopt (`!==` distinct identities!)
+        ("v6_four_distinct_virtual_identities", r#"
+function f(x, z, w) {
+  const o1 = { v: x };
+  const o2 = { v: x };
+  const a1 = [w];
+  const a2 = [w];
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const distinct = (o1 !== o2 && a1 !== a2 && o1 !== a1) ? 777 : -777;
+    return distinct + o1.v + o2.v + a1[0] + a2[0] + y;
+  }
+  return o1.v + o2.v + a1[0] + a2[0] + y;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 7: Triple alias of the same virtual object (`a === b && b === c`)
+        ("v6_triple_alias_same_object", r#"
+function f(x, z, w) {
+  const a = { k: x + w, m: w };
+  const b = a;
+  const c = b;
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const eq = (a === b && b === c && a === c) ? 333 : -333;
+    return eq + a.k + b.m + c.k + y;
+  }
+  return a.k + b.m + y;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 8: Conditional merge mutating parent slot (`captured_by_parents` soundness!)
+        ("v6_merged_parent_slot_keeps_child_identity", r#"
+function f(x, z, w) {
+  const inner = [x];
+  const outer = { v: x, child: inner };
+  if (w > 2) { outer.v = w + 50; }
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const ok = (outer.child === inner) ? 444 : -444;
+    return ok + outer.v + inner[0] + y;
+  }
+  return outer.v + inner[0] + y;
+}
+for (let i = 0; i < 16; i++) f(i, 10, (i & 1) ? 4 : 1);
+"#),
+        // 9: Virtual object allocated inside loop, deopting mid-loop on iteration 3!
+        ("v6_mid_loop_deopt_with_virtual_obj", r#"
+function f(x, z, w) {
+  let acc = 0;
+  for (let i = 0; i < 6; i++) {
+    const cur = { val: x + i, tag: w };
+    const step = (i === 3 ? z : i) + 1;
+    acc += cur.val + cur.tag + step;
+  }
+  return acc;
+}
+for (let i = 0; i < 12; i++) f(i, 10, 2);
+"#),
+        // 10: Unboxed Int32 + Bool + Float64 fields (`unwrap_deopt_boxes` + `DeoptMatPlan`!)
+        ("v6_unboxed_i32_bool_f64_fields", r#"
+function f(x, z, w) {
+  const iVal = (x | 0) + 3;
+  const bVal = x > 0;
+  const fVal = (x + 0.25) * 2.0;
+  const rec = { i: iVal, b: bVal, f: fVal };
+  const y = z + 1;
+  return rec.i + (rec.b ? 10 : 0) + rec.f + y + w;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 11: Zod-style diamond with guard BEFORE error branch + cold push
+        ("v6_zod_diamond_with_pre_branch_deopt", r#"
+function f(x, z, w) {
+  const iss = [];
+  const p = { value: x, issues: iss };
+  const y = z + 1;
+  if (w > 10) { p.issues.push(y); }
+  if (p.issues.length) {
+    return p.issues[0] + 1000;
+  }
+  return p.value + y;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 12: Virtual wrapper holding an ALREADY-ESCAPED external object (`Ssa` ref identity!)
+        ("v6_virtual_wrapper_holding_escaped_ref", r#"
+const SHARED = { magic: 42 };
+function f(x, z, w) {
+  const wrap = { inner: SHARED, n: x };
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    return (wrap.inner === SHARED ? 888 : -888) + wrap.inner.magic + wrap.n + y + w;
+  }
+  return wrap.inner.magic + wrap.n + y + w;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 13: Special NaN-boxed primitive fields (`null`, `undefined`, `false`, `-0.0`)
+        ("v6_special_nanbox_fields_fidelity", r#"
+function f(x, z, w) {
+  const o = { a: null, b: undefined, c: false, d: x };
+  const y = z + 1;
+  if (y > 1000 || y !== (y | 0)) {
+    const chk = (o.a === null && o.b === undefined && o.c === false) ? 1 : -1;
+    return chk * (1 / o.d === -Infinity ? -7 : o.d + y + w);
+  }
+  return (o.a === null ? 1 : 0) + (o.c ? 10 : 0) + y + w;
+}
+for (let i = 0; i < 16; i++) f(i + 1, 10, 3);
+"#),
+        // 14: Two sequential guards with mutation BETWEEN them (2 distinct DeoptMatPlan snapshots!)
+        ("v6_two_sequential_guards_distinct_snapshots", r#"
+function f(x, z, w) {
+  const o = { a: x, b: 1 };
+  const y1 = z + 1;
+  o.a = y1;
+  o.b = 2;
+  const y2 = w + 1;
+  return o.a + o.b * 10 + y1 + y2;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+        // 15: Escaping object mutated before & after guard -> pushed into opaque sink (PEA v6 + v3!)
+        ("v6_escaping_object_sunk_past_guard", r#"
+const SINK = [];
+function f(x, z, w) {
+  const o = { a: 0, b: 0 };
+  o.a = x + 2;
+  const y = z + 1;
+  o.b = y + w;
+  SINK.push(o);
+  const last = SINK[SINK.length - 1];
+  return last.a * 10 + last.b;
+}
+for (let i = 0; i < 16; i++) f(i, 10, 3);
+"#),
+    ];
+
+    for (name, src) in programs {
+        assert_fuzz_parity(name, src, &["f"], "f", cases_3);
+    }
+}

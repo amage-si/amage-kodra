@@ -826,6 +826,7 @@ impl<'a> SsaBuilder<'a> {
 
         // Lower every reachable bytecode block.
         let nb = b.root_cfg.leaders.len();
+        let root_live_in_vecs = b.root_cfg.live_in_vecs.clone();
         for bi in 0..nb {
             let bb = b.root_blocks[bi];
             let mut env = LowerEnv {
@@ -833,7 +834,7 @@ impl<'a> SsaBuilder<'a> {
                     entry_vregs.clone()
                 } else {
                     let mut v = vec![b.undef_val; ch.max_regs as usize];
-                    for (pi, &vr) in b.root_cfg.live_in_vecs[bi].iter().enumerate() {
+                    for (pi, &vr) in root_live_in_vecs[bi].iter().enumerate() {
                         v[vr as usize] = b.func.blocks[bb.idx()].params[pi];
                     }
                     v
@@ -848,7 +849,21 @@ impl<'a> SsaBuilder<'a> {
             };
             let start = b.root_cfg.leaders[bi];
             let end = b.root_cfg.block_ends[bi];
-            b.lower_bc_range(ch, chunk_idx, &b.root_cfg.live_in_vecs.clone(), bi, start, end, bb, &mut env, None)?;
+            // FrontierCut: never spend compile time, IR nodes, or register pressure lowering
+            // cold multi-op error-formatting + `BcOp::Throw` tails (`new TypeError("..." + x)`).
+            // Cut straight to a single cold `Op::Deopt { resume_pc: start }` on first compile!
+            if !b.is_recompile
+                && bi > 0
+                && !b.root_cfg.is_loop_header[bi]
+                && end.saturating_sub(start) >= 3
+                && ch.code[end - 1].op == BcOp::Throw
+            {
+                let deopt = b.make_deopt(ch, bi, start, &env);
+                b.func.blocks[bb.idx()].is_cold = true;
+                b.func.push_inst(bb, Op::Deopt { deopt }, start as u32);
+                continue;
+            }
+            b.lower_bc_range(ch, chunk_idx, &root_live_in_vecs, bi, start, end, bb, &mut env, None)?;
         }
 
         b.func.rebuild_preds();
@@ -1464,9 +1479,17 @@ impl<'a> SsaBuilder<'a> {
                 }
                 BcOp::GetGlobal => {
                     let atom = Atom(ins.get_u32());
+                    let deopt = if self.can_speculate()
+                        && atom.0 < 0x1000_0000
+                        && self.vm.get_global(atom).is_some()
+                    {
+                        self.make_deopt(ch, bc_bb, pc, env)
+                    } else {
+                        DeoptId::NONE
+                    };
                     let (_, v) = self
                         .func
-                        .push_inst(cur_bb, Op::LoadGlobal { atom }, pc_u32);
+                        .push_inst(cur_bb, Op::LoadGlobal { atom, deopt }, pc_u32);
                     env.vregs[ins.dst as usize] = v;
                     env.linked_get_prop.remove(&ins.dst);
                 }

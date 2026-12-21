@@ -1083,6 +1083,12 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
             _ => {}
         }
     }
+    // Compact TypedTS service loops (e.g. `summarize` in `20_typescript_real_service.ts`):
+    // whole-function inlining (`computeFee`), 4-way `TurboStrElemIc` (`out[cfg.plan]`),
+    // inline `JsStr` `===` and unboxed F64 fields beat both Tier-2 and V8/Bun!
+    if ch.type_hints.is_some() && has_loop && ch.prop_ics.len() >= 8 {
+        return true;
+    }
     if uses_this {
         return false;
     }

@@ -14,7 +14,7 @@
 
 use crate::ir::{BlockId, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, ValueId, ValueInfo, ValueType};
 use crate::verify::{compute_domtree, dominates};
-use kodra_vm::Value;
+use kodra_vm::{Value, TAG_INT};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Run constant folding, algebraic simplification, and constant branch folding to a fixed point
@@ -112,6 +112,212 @@ fn eval_float_cc(cc: FloatCc, a: f64, b: f64) -> bool {
         FloatCc::Gt => a > b,
         FloatCc::Ge => a >= b,
     }
+}
+
+/// Exact boolean negation of an integer comparison (total — integers are never `NaN`).
+#[inline]
+const fn invert_int_cc(cc: IntCc) -> IntCc {
+    match cc {
+        IntCc::Eq => IntCc::Ne,
+        IntCc::Ne => IntCc::Eq,
+        IntCc::Lt => IntCc::Ge,
+        IntCc::Le => IntCc::Gt,
+        IntCc::Gt => IntCc::Le,
+        IntCc::Ge => IntCc::Lt,
+        IntCc::Ult => IntCc::Uge,
+        IntCc::Ule => IntCc::Ugt,
+        IntCc::Ugt => IntCc::Ule,
+        IntCc::Uge => IntCc::Ult,
+    }
+}
+
+/// Returns `true` iff `v` (Repr::Tagged) is statically guaranteed NEVER to be IEEE-754 `NaN`.
+#[inline]
+fn is_proven_non_nan(func: &TurboFunc, v: ValueId) -> bool {
+    if !v.is_valid() {
+        return false;
+    }
+    if matches!(
+        func.values[v.idx()].ty,
+        ValueType::Int32
+            | ValueType::Bool
+            | ValueType::Null
+            | ValueType::Undefined
+            | ValueType::String
+            | ValueType::Object
+            | ValueType::PlainShape(_)
+            | ValueType::DenseArray
+    ) {
+        return true;
+    }
+    match def_op(func, v) {
+        Some(
+            Op::BoxI32 { .. }
+            | Op::BoxBool { .. }
+            | Op::BoxObjPtr { .. }
+            | Op::LoadConstStr { .. }
+            | Op::ConcatStr { .. }
+            | Op::GenericTypeof { .. }
+            | Op::GenericNot { .. }
+            | Op::GenericEq { .. }
+            | Op::GenericNeq { .. }
+            | Op::GenericStrictEq { .. }
+            | Op::GenericStrictNeq { .. }
+            | Op::GenericLt { .. }
+            | Op::GenericLte { .. }
+            | Op::GenericGt { .. }
+            | Op::GenericGte { .. }
+            | Op::GenericIn { .. }
+            | Op::GenericInstanceof { .. }
+            | Op::NewObjectLiteral { .. }
+            | Op::NewObject
+            | Op::NewEmptyArray
+            | Op::NewArray { .. }
+            | Op::CreateClosure { .. },
+        ) => true,
+        Some(Op::ConstTagged(bits)) => bits >= TAG_INT || !f64::from_bits(bits).is_nan(),
+        Some(Op::BoxF64 { val }) => const_f64(func, val).is_some_and(|f| !f.is_nan()),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `v` (Repr::Tagged) is statically guaranteed to be a JS `boolean` (`true`/`false`).
+#[inline]
+fn is_proven_bool(func: &TurboFunc, v: ValueId) -> bool {
+    if !v.is_valid() {
+        return false;
+    }
+    if func.values[v.idx()].ty == ValueType::Bool {
+        return true;
+    }
+    match def_op(func, v) {
+        Some(
+            Op::BoxBool { .. }
+            | Op::GenericNot { .. }
+            | Op::GenericEq { .. }
+            | Op::GenericNeq { .. }
+            | Op::GenericStrictEq { .. }
+            | Op::GenericStrictNeq { .. }
+            | Op::GenericLt { .. }
+            | Op::GenericLte { .. }
+            | Op::GenericGt { .. }
+            | Op::GenericGte { .. }
+            | Op::GenericIn { .. }
+            | Op::GenericInstanceof { .. },
+        ) => true,
+        Some(Op::ConstTagged(bits)) => Value::from_bits(bits).as_bool().is_some(),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `v` (Repr::Tagged) is statically guaranteed NEVER to be `null` or `undefined`
+/// (and never `document.all` — standard JS primitives/fresh objects/arrays/strings/numbers/bools).
+#[inline]
+fn is_proven_non_nullish(func: &TurboFunc, v: ValueId) -> bool {
+    if !v.is_valid() {
+        return false;
+    }
+    if matches!(
+        func.values[v.idx()].ty,
+        ValueType::Int32
+            | ValueType::Number
+            | ValueType::Bool
+            | ValueType::String
+            | ValueType::Object
+            | ValueType::PlainShape(_)
+            | ValueType::DenseArray
+    ) {
+        return true;
+    }
+    match def_op(func, v) {
+        Some(
+            Op::BoxI32 { .. }
+            | Op::BoxF64 { .. }
+            | Op::BoxBool { .. }
+            | Op::BoxObjPtr { .. }
+            | Op::LoadConstStr { .. }
+            | Op::ConcatStr { .. }
+            | Op::GenericTypeof { .. }
+            | Op::GenericNot { .. }
+            | Op::GenericEq { .. }
+            | Op::GenericNeq { .. }
+            | Op::GenericStrictEq { .. }
+            | Op::GenericStrictNeq { .. }
+            | Op::GenericLt { .. }
+            | Op::GenericLte { .. }
+            | Op::GenericGt { .. }
+            | Op::GenericGte { .. }
+            | Op::GenericIn { .. }
+            | Op::GenericInstanceof { .. }
+            | Op::NewObjectLiteral { .. }
+            | Op::NewObject
+            | Op::NewEmptyArray
+            | Op::NewArray { .. }
+            | Op::CreateClosure { .. },
+        ) => true,
+        Some(Op::ConstTagged(bits)) => {
+            let tv = Value::from_bits(bits);
+            !tv.is_null() && !tv.is_undefined() && bits != Value::EMPTY.bits()
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_const_nan(func: &TurboFunc, v: ValueId) -> bool {
+    match def_op(func, v) {
+        Some(Op::ConstTagged(bits)) => bits < TAG_INT && f64::from_bits(bits).is_nan(),
+        Some(Op::BoxF64 { val }) => const_f64(func, val).is_some_and(f64::is_nan),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_const_nullish(func: &TurboFunc, v: ValueId) -> bool {
+    const_tagged(func, v).is_some_and(|bits| {
+        let tv = Value::from_bits(bits);
+        tv.is_null() || tv.is_undefined()
+    })
+}
+
+/// Statically evaluate `a === b` when provable without runtime heap/string inspection.
+#[inline]
+fn static_strict_eq(func: &TurboFunc, a: ValueId, b: ValueId) -> Option<bool> {
+    if is_const_nan(func, a) || is_const_nan(func, b) {
+        return Some(false);
+    }
+    if a == b && is_proven_non_nan(func, a) {
+        return Some(true);
+    }
+    // Both statically known non-string/non-object primitives (number, bool, null, undefined).
+    let prim_val = |v: ValueId| -> Option<Value> {
+        match def_op(func, v)? {
+            Op::ConstTagged(bits) => {
+                let tv = Value::from_bits(bits);
+                if tv.as_number().is_some()
+                    || tv.as_bool().is_some()
+                    || tv.is_null()
+                    || tv.is_undefined()
+                {
+                    Some(tv)
+                } else {
+                    None
+                }
+            }
+            Op::BoxI32 { val } => const_i32(func, val).map(Value::from_int),
+            Op::BoxF64 { val } => const_f64(func, val).map(Value::from_f64),
+            Op::BoxBool { val } => const_bool(func, val).map(Value::from_bool),
+            _ => None,
+        }
+    };
+    if let (Some(va), Some(vb)) = (prim_val(a), prim_val(b)) {
+        return Some(if let (Some(fa), Some(fb)) = (va.as_number(), vb.as_number()) {
+            fa == fb
+        } else {
+            va.bits() == vb.bits()
+        });
+    }
+    None
 }
 
 /// Lossless `FloatCc -> IntCc` mapping when both operands are guaranteed `i32` (never `NaN`).
@@ -297,14 +503,144 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                         FoldAction::ReplaceWith(inner)
                     } else if let Some(b) = static_to_bool(func, val) {
                         FoldAction::RewriteOp(Op::ConstBool(b))
+                    } else if let Some(Op::GenericNot { val: inner }) = def_op(func, val) {
+                        // `Boolean(!!x) === Boolean(x)` for EVERY JS value `x`!
+                        // And `ToBool(GenericNot(BoxBool(CmpI32/StrictEqConstI32)))` inverts directly!
+                        match def_op(func, inner) {
+                            Some(Op::GenericNot { val: x }) => {
+                                let x = resolve_subst(&subst, x);
+                                if dominates(&idom, func.values[x.idx()].def_block, bb) {
+                                    FoldAction::RewriteOp(Op::ToBool { val: x })
+                                } else {
+                                    FoldAction::None
+                                }
+                            }
+                            Some(Op::BoxBool { val: raw_b }) => match def_op(func, raw_b) {
+                                Some(Op::CmpI32 { cc, a, b }) => {
+                                    let a = resolve_subst(&subst, a);
+                                    let b = resolve_subst(&subst, b);
+                                    if dominates(&idom, func.values[a.idx()].def_block, bb)
+                                        && dominates(&idom, func.values[b.idx()].def_block, bb)
+                                    {
+                                        FoldAction::RewriteOp(Op::CmpI32 {
+                                            cc: invert_int_cc(cc),
+                                            a,
+                                            b,
+                                        })
+                                    } else {
+                                        FoldAction::None
+                                    }
+                                }
+                                Some(Op::StrictEqConstI32 {
+                                    val: sv,
+                                    imm,
+                                    invert,
+                                }) => {
+                                    let sv = resolve_subst(&subst, sv);
+                                    if dominates(&idom, func.values[sv.idx()].def_block, bb) {
+                                        FoldAction::RewriteOp(Op::StrictEqConstI32 {
+                                            val: sv,
+                                            imm,
+                                            invert: !invert,
+                                        })
+                                    } else {
+                                        FoldAction::None
+                                    }
+                                }
+                                _ => FoldAction::None,
+                            },
+                            _ => FoldAction::None,
+                        }
                     } else {
                         FoldAction::None
                     }
                 }
-                Op::GenericNot { val } => match static_to_bool(func, val) {
-                    Some(b) => FoldAction::RewriteOp(Op::ConstTagged(Value::from_bool(!b).bits())),
-                    None => FoldAction::None,
-                },
+                Op::GenericNot { val } => {
+                    if let Some(b) = static_to_bool(func, val) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::from_bool(!b).bits()))
+                    } else if let Some(Op::GenericNot { val: inner }) = def_op(func, val) {
+                        // `!!b === b` when `b` is already proven JS boolean!
+                        if is_proven_bool(func, inner) {
+                            FoldAction::ReplaceWith(inner)
+                        } else {
+                            FoldAction::None
+                        }
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::GenericStrictEq { a, b, .. } => {
+                    if let Some(eq) = static_strict_eq(func, a, b) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::from_bool(eq).bits()))
+                    } else if const_tagged(func, b) == Some(Value::TRUE.bits())
+                        && is_proven_bool(func, a)
+                    {
+                        FoldAction::ReplaceWith(a)
+                    } else if const_tagged(func, a) == Some(Value::TRUE.bits())
+                        && is_proven_bool(func, b)
+                    {
+                        FoldAction::ReplaceWith(b)
+                    } else if const_tagged(func, b) == Some(Value::FALSE.bits())
+                        && is_proven_bool(func, a)
+                    {
+                        FoldAction::RewriteOp(Op::GenericNot { val: a })
+                    } else if const_tagged(func, a) == Some(Value::FALSE.bits())
+                        && is_proven_bool(func, b)
+                    {
+                        FoldAction::RewriteOp(Op::GenericNot { val: b })
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::GenericStrictNeq { a, b, .. } => {
+                    if let Some(eq) = static_strict_eq(func, a, b) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::from_bool(!eq).bits()))
+                    } else if const_tagged(func, b) == Some(Value::FALSE.bits())
+                        && is_proven_bool(func, a)
+                    {
+                        FoldAction::ReplaceWith(a)
+                    } else if const_tagged(func, a) == Some(Value::FALSE.bits())
+                        && is_proven_bool(func, b)
+                    {
+                        FoldAction::ReplaceWith(b)
+                    } else if const_tagged(func, b) == Some(Value::TRUE.bits())
+                        && is_proven_bool(func, a)
+                    {
+                        FoldAction::RewriteOp(Op::GenericNot { val: a })
+                    } else if const_tagged(func, a) == Some(Value::TRUE.bits())
+                        && is_proven_bool(func, b)
+                    {
+                        FoldAction::RewriteOp(Op::GenericNot { val: b })
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::GenericEq { a, b } => {
+                    if is_const_nullish(func, a) && is_const_nullish(func, b) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::TRUE.bits()))
+                    } else if (is_const_nullish(func, a) && is_proven_non_nullish(func, b))
+                        || (is_const_nullish(func, b) && is_proven_non_nullish(func, a))
+                    {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::FALSE.bits()))
+                    } else if a == b && is_proven_non_nan(func, a) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::TRUE.bits()))
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::GenericNeq { a, b } => {
+                    if is_const_nullish(func, a) && is_const_nullish(func, b) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::FALSE.bits()))
+                    } else if (is_const_nullish(func, a) && is_proven_non_nullish(func, b))
+                        || (is_const_nullish(func, b) && is_proven_non_nullish(func, a))
+                    {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::TRUE.bits()))
+                    } else if a == b && is_proven_non_nan(func, a) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::FALSE.bits()))
+                    } else {
+                        FoldAction::None
+                    }
+                }
 
                 // ---- Checked Int32 ALU (preserve overflow & `-0` deopt semantics!) ----
                 Op::AddI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
@@ -629,6 +965,30 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                             target: then_bb,
                             args: then_args,
                         })
+                    } else if let Some(Op::ToBool { val: not_v }) = def_op(func, cond) {
+                        // Flip `Branch(ToBool(GenericNot(BoxBool(raw_b))), A, B)` -> `Branch(raw_b, B, A)`!
+                        // Preserves exact IEEE-754 `NaN` semantics (even for `CmpF64`) while deleting
+                        // `BoxBool` + `GenericNot` + `ToBool` on every `if (!(a < b))`!
+                        if let Some(Op::GenericNot { val: inner }) = def_op(func, not_v) {
+                            if let Some(Op::BoxBool { val: raw_b }) = def_op(func, inner) {
+                                let raw_b = resolve_subst(&subst, raw_b);
+                                if dominates(&idom, func.values[raw_b.idx()].def_block, bb) {
+                                    FoldAction::RewriteOp(Op::Branch {
+                                        cond: raw_b,
+                                        then_bb: else_bb,
+                                        then_args: else_args,
+                                        else_bb: then_bb,
+                                        else_args: then_args,
+                                    })
+                                } else {
+                                    FoldAction::None
+                                }
+                            } else {
+                                FoldAction::None
+                            }
+                        } else {
+                            FoldAction::None
+                        }
                     } else {
                         FoldAction::None
                     }
@@ -992,5 +1352,156 @@ mod tests {
             .insts
             .iter()
             .any(|&id| f.insts[id.idx()].op == Op::BoxI32 { val: i0 }));
+    }
+
+    #[test]
+    fn fold_v3_strict_eq_reflexive_non_nan_bool_chains_and_nullish_abstract_eq() {
+        let mut f = TurboFunc::new(0, 3, 6);
+        let entry = f.new_block(0);
+        let then_bb = f.new_block(10);
+        let else_bb = f.new_block(20);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 0,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arg1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, i0) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt }, 2);
+        let (_, bi0) = f.push_inst(entry, Op::BoxI32 { val: i0 }, 3);
+        let (_, s0) = f.push_inst(
+            entry,
+            Op::LoadConstStr {
+                chunk_idx: 0,
+                const_idx: 0,
+            },
+            4,
+        );
+        let (_, arr) = f.push_inst(entry, Op::NewEmptyArray, 5);
+        let (_, c_true) = f.push_inst(entry, Op::ConstTagged(Value::TRUE.bits()), 6);
+        let (_, c_false) = f.push_inst(entry, Op::ConstTagged(Value::FALSE.bits()), 7);
+        let (_, c_null) = f.push_inst(entry, Op::ConstTagged(Value::NULL.bits()), 8);
+        let (_, c_undef) = f.push_inst(entry, Op::ConstTagged(Value::UNDEFINED.bits()), 9);
+        let (_, c_nan) = f.push_inst(entry, Op::ConstTagged(f64::NAN.to_bits()), 10);
+
+        // 1. Reflexive non-NaN strict equality folds to TRUE / FALSE!
+        let (_, eq_i) = f.push_inst(entry, Op::GenericStrictEq { a: bi0, b: bi0, deopt }, 11);
+        let (_, neq_s) = f.push_inst(entry, Op::GenericStrictNeq { a: s0, b: s0, deopt }, 12);
+        let (_, eq_arr) = f.push_inst(entry, Op::GenericStrictEq { a: arr, b: arr, deopt }, 13);
+        // 2. Arbitrary `arg1 === arg1` MUST NOT fold (arg1 could be NaN!), while `arg1 === NaN` -> FALSE!
+        let (_, _eq_any) = f.push_inst(entry, Op::GenericStrictEq { a: arg1, b: arg1, deopt }, 14);
+        let (_, eq_nan) = f.push_inst(entry, Op::GenericStrictEq { a: arg1, b: c_nan, deopt }, 15);
+        // 3. Abstract nullish checks: `arr == null` -> FALSE, `null == undefined` -> TRUE!
+        let (_, eq_arr_null) = f.push_inst(entry, Op::GenericEq { a: arr, b: c_null }, 16);
+        let (_, eq_nu) = f.push_inst(entry, Op::GenericEq { a: c_null, b: c_undef }, 17);
+        // 4. `ToBool(GenericStrictEq(BoxBool(CmpI32(Lt, i0, i1)), FALSE))` -> `CmpI32(Ge, i0, i1)`!
+        let (_, i1) = f.push_inst(entry, Op::GuardI32 { val: arg1, deopt }, 18);
+        let (_, lt) = f.push_inst(entry, Op::CmpI32 { cc: IntCc::Lt, a: i0, b: i1 }, 19);
+        let (_, blt) = f.push_inst(entry, Op::BoxBool { val: lt }, 20);
+        let (_, eq_false) = f.push_inst(
+            entry,
+            Op::GenericStrictEq {
+                a: blt,
+                b: c_false,
+                deopt,
+            },
+            21,
+        );
+        let (_, eq_true_on_not) = f.push_inst(
+            entry,
+            Op::GenericStrictEq {
+                a: eq_false,
+                b: c_true,
+                deopt,
+            },
+            22,
+        );
+        let (_, cond) = f.push_inst(entry, Op::ToBool { val: eq_true_on_not }, 23);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond,
+                then_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            24,
+        );
+
+        let _ = (eq_i, neq_s, eq_arr, eq_nan, eq_arr_null, eq_nu);
+        f.push_inst(then_bb, Op::Return { val: eq_i }, 30);
+        f.push_inst(else_bb, Op::Return { val: eq_nan }, 40);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-fold v3 IR must verify");
+
+        assert!(fold_constants(&mut f));
+        verify_func(&f).expect("post-fold v3 IR must verify");
+
+        // Only the unknown `arg1 === arg1` survives among all 6 `GenericStrictEq`/`GenericStrictNeq`!
+        assert_eq!(count_op(&f, |op| matches!(op, Op::GenericStrictEq { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::GenericStrictNeq { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::GenericEq { .. })), 0);
+        // `ToBool(GenericStrictEq(BoxBool(CmpI32(Lt)), FALSE))` folded directly into `CmpI32(Ge)`!
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ToBool { .. })), 0);
+        assert!(f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .any(|&id| f.insts[id.idx()].op == Op::CmpI32 { cc: IntCc::Ge, a: i0, b: i1 }));
+    }
+
+    #[test]
+    fn fold_v3_flips_negated_f64_branch_preserving_nan_semantics() {
+        // `if (!(f0 < f1)) goto then_bb else goto else_bb` -> `Branch(f0 < f1, else_bb, then_bb)`!
+        // Preserves `NaN` (`NaN < 1` is false -> jumps to `then_bb`, exact match!).
+        let mut f = TurboFunc::new(0, 2, 4);
+        let entry = f.new_block(0);
+        let then_bb = f.new_block(10);
+        let else_bb = f.new_block(20);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 0,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arg1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let (_, f0) = f.push_inst(entry, Op::GuardNumberAsF64 { val: arg0, deopt }, 2);
+        let (_, f1) = f.push_inst(entry, Op::GuardNumberAsF64 { val: arg1, deopt }, 3);
+        let (_, cmp) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Lt, a: f0, b: f1 }, 4);
+        let (_, bcmp) = f.push_inst(entry, Op::BoxBool { val: cmp }, 5);
+        let (_, neg) = f.push_inst(entry, Op::GenericNot { val: bcmp }, 6);
+        let (_, tb) = f.push_inst(entry, Op::ToBool { val: neg }, 7);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond: tb,
+                then_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            8,
+        );
+        f.push_inst(then_bb, Op::Return { val: arg0 }, 10);
+        f.push_inst(else_bb, Op::Return { val: arg1 }, 20);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-fold f64 branch flip IR must verify");
+
+        assert!(fold_constants(&mut f));
+        verify_func(&f).expect("post-fold f64 branch flip IR must verify");
+
+        assert_eq!(
+            f.insts[f.blocks[entry.idx()].insts.last().unwrap().idx()].op,
+            Op::Branch {
+                cond: cmp,
+                then_bb: else_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb: then_bb,
+                else_args: ValueRange::EMPTY,
+            }
+        );
     }
 }

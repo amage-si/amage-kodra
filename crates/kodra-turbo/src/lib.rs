@@ -16,6 +16,7 @@
 
 pub mod builder;
 pub mod codegen;
+pub mod effects;
 pub mod fold;
 pub mod ir;
 pub mod opt;
@@ -54,6 +55,8 @@ pub struct TurboEngine {
     shared_stubs: Option<codegen::TurboSharedStubs>,
     prop_ic_arenas: Vec<Box<[codegen::TurboPropIc]>>,
     call_ic_arenas: Vec<Box<[codegen::TurboCallIc]>>,
+    str_elem_ic_arenas: Vec<Box<[codegen::TurboStrElemIc]>>,
+    deopt_mat_plans: Vec<Box<codegen::CompiledDeoptMatPlan>>,
     pub stats: TurboStats,
 }
 
@@ -118,6 +121,8 @@ impl TurboEngine {
             stubs,
             &mut self.prop_ic_arenas,
             &mut self.call_ic_arenas,
+            &mut self.str_elem_ic_arenas,
+            &mut self.deopt_mat_plans,
             &func,
             &ra,
         ) {
@@ -217,6 +222,11 @@ impl TurboEngine {
                 cell.gc_runs = u64::MAX;
                 cell.s0 = codegen::TurboCallIcSlot::EMPTY;
                 cell.s1 = codegen::TurboCallIcSlot::EMPTY;
+            }
+        }
+        for arena in &mut self.str_elem_ic_arenas {
+            for cell in arena.iter_mut() {
+                *cell = codegen::TurboStrElemIc::EMPTY;
             }
         }
     }

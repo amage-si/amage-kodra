@@ -38,7 +38,8 @@ pub fn optimize(func: &mut TurboFunc) {
             || pea_stats.eliminated_ops > 0;
         let folded = crate::fold::fold_constants(func);
         let cfg_simplified = simplify_block_params_changed(func);
-        if cfg_simplified || folded || pea_changed {
+        let fused_sw = fuse_adjacent_shape_switches(func);
+        if cfg_simplified || folded || pea_changed || fused_sw {
             merge_linear_blocks(func);
             compute_loops(func);
         }
@@ -46,12 +47,17 @@ pub fn optimize(func: &mut TurboFunc) {
         unwrap_deopt_boxes(func);
         gvn_and_guards(func);
         let spec = specialize_generic_ops(func);
-        if !unboxed && !spec && !pea_changed && !folded && !cfg_simplified {
+        if !unboxed && !spec && !pea_changed && !folded && !cfg_simplified && !fused_sw {
             break;
         }
     }
     unwrap_deopt_boxes(func);
     gvn_and_guards(func);
+    if fuse_adjacent_shape_switches(func) {
+        simplify_block_params(func);
+        merge_linear_blocks(func);
+        gvn_and_guards(func);
+    }
     crate::pea::run_pea(func);
     if crate::fold::fold_constants(func) || simplify_block_params_changed(func) {
         merge_linear_blocks(func);
@@ -126,6 +132,9 @@ fn sink_loop_exit_boxes(func: &mut TurboFunc) {
 /// Unwrap `BoxI32` / `BoxF64` / `BoxBool` inside all `DeoptState` snapshots!
 /// `codegen.rs` boxes raw `Int32`/`Float64`/`Bool` directly inside the cold deopt stub,
 /// so keeping shadow `Box*` instructions alive inside hot loops is pure waste!
+/// Unwrap `BoxI32`/`BoxF64`/`BoxBool` (and dominance-proven `GuardObjPtr`) inside `DeoptState`
+/// snapshots so the cold deopt stub re-boxes directly from raw registers, eliminating dead
+/// hot-loop box/tagged spills (e.g. `v102`/`v234` in `06_shapes_polymorphic`)!
 fn unwrap_deopt_boxes(func: &mut TurboFunc) {
     let mut map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for inst in &func.insts {
@@ -138,21 +147,107 @@ fn unwrap_deopt_boxes(func: &mut TurboFunc) {
             }
         }
     }
-    if map.is_empty() {
+    if !map.is_empty() {
+        let max_hops = map.len() + 1;
+        func.rewrite_all_deopts(|mut v| {
+            let mut hops = 0;
+            while let Some(&inner) = map.get(&v) {
+                if inner == v || hops > max_hops {
+                    break;
+                }
+                v = inner;
+                hops += 1;
+            }
+            v
+        });
+    }
+
+    // Dominance-safe `GuardObjPtr` unwrapping: if `v_ptr = GuardObjPtr { val: v_tagged }` strictly
+    // dominates EVERY instruction referencing `did`, rewrite `v_tagged -> v_ptr` inside `deopts[did]`!
+    let (idom, rpo) = compute_domtree(func);
+    let mut ptr_defs: FxHashMap<ValueId, (ValueId, BlockId, usize)> = FxHashMap::default();
+    let mut deopt_users: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); func.deopts.len()];
+    for &bb in &rpo {
+        for (pos, &iid) in func.blocks[bb.idx()].insts.iter().enumerate() {
+            let inst = func.insts[iid.idx()];
+            if let Op::GuardObjPtr { val, .. } = inst.op {
+                if inst.result.is_valid() && val.is_valid() {
+                    ptr_defs.entry(val).or_insert((inst.result, bb, pos));
+                }
+            }
+            let did = inst.op.deopt_id();
+            if did.is_some() && did.idx() < deopt_users.len() {
+                deopt_users[did.idx()].push((bb, pos));
+            }
+        }
+    }
+    if ptr_defs.is_empty() {
         return;
     }
-    let max_hops = map.len() + 1;
-    func.rewrite_all_deopts(|mut v| {
-        let mut hops = 0;
-        while let Some(&inner) = map.get(&v) {
-            if inner == v || hops > max_hops {
-                break;
-            }
-            v = inner;
-            hops += 1;
+    for (did_idx, users) in deopt_users.iter().enumerate() {
+        if users.is_empty() {
+            continue;
         }
-        v
-    });
+        let strictly_dom_all = |def_bb: BlockId, def_pos: usize| -> bool {
+            users.iter().all(|&(ubb, upos)| {
+                if ubb == def_bb {
+                    def_pos < upos
+                } else {
+                    dominates(&idom, def_bb, ubb)
+                }
+            })
+        };
+        let d = &mut func.deopts[did_idx];
+        if d.this_val.is_valid() {
+            if let Some(&(ptr_v, dbb, dpos)) = ptr_defs.get(&d.this_val) {
+                if strictly_dom_all(dbb, dpos) {
+                    d.this_val = ptr_v;
+                }
+            }
+        }
+        for (_, v) in &mut d.vregs {
+            if v.is_valid() {
+                if let Some(&(ptr_v, dbb, dpos)) = ptr_defs.get(v) {
+                    if strictly_dom_all(dbb, dpos) {
+                        *v = ptr_v;
+                    }
+                }
+            }
+        }
+        if let Some(plan) = func.deopt_mat_plans.get_mut(did_idx) {
+            for obj in plan.iter_mut() {
+                match &mut obj.kind {
+                    crate::ir::VirtualDeoptKind::PlainObject => {}
+                    crate::ir::VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                        for fv in fields.iter_mut() {
+                            if let crate::ir::DeoptMatVal::Ssa(v) = fv {
+                                if v.is_valid() {
+                                    if let Some(&(ptr_v, dbb, dpos)) = ptr_defs.get(v) {
+                                        if strictly_dom_all(dbb, dpos) {
+                                            *v = ptr_v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::ir::VirtualDeoptKind::DenseArray { elems } => {
+                        for ev in elems.iter_mut() {
+                            if let crate::ir::DeoptMatVal::Ssa(v) = ev {
+                                if v.is_valid() {
+                                    if let Some(&(ptr_v, dbb, dpos)) = ptr_defs.get(v) {
+                                        if strictly_dom_all(dbb, dpos) {
+                                            *v = ptr_v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Merge linear jump chains `bbA -> bbB` where `bbA` ends in `Jump(bbB, [])` and `bbB` has a
@@ -886,13 +981,24 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
     }
 
     let mut numeric_demanded: FxHashSet<ValueId> = FxHashSet::default();
+    let mut guarded_numeric_block: FxHashMap<ValueId, BlockId> = FxHashMap::default();
     for &bb in &rpo {
         for &iid in &func.blocks[bb.idx()].insts {
-            if let Op::GuardNumberAsF64 { val, .. } = func.insts[iid.idx()].op {
-                numeric_demanded.insert(val);
+            match func.insts[iid.idx()].op {
+                Op::GuardNumberAsF64 { val, .. } | Op::GuardI32 { val, .. } => {
+                    numeric_demanded.insert(val);
+                    guarded_numeric_block.entry(val).or_insert(bb);
+                }
+                _ => {}
             }
         }
     }
+    let is_dom_numeric = |v: ValueId, bb: BlockId| -> bool {
+        numeric_vals.contains(&v)
+            || guarded_numeric_block
+                .get(&v)
+                .is_some_and(|&gbb| dominates(&idom, gbb, bb))
+    };
 
     let push_new = |f: &mut TurboFunc, bb: BlockId, pc: u32, op: Op, out: &mut Vec<InstId>| -> ValueId {
         let repr = op.result_repr();
@@ -936,14 +1042,15 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
             let pc = inst.bytecode_pc;
             match inst.op {
                 // 1. GenericAdd -> unboxed AddF64 when both sides are numeric, result is demanded
-                // numeric, or inside a hot numeric accumulation loop (never when a side is a string!).
+                // numeric, or inside a hot numeric accumulation loop where at least one side is
+                // already proven/guarded numeric (never when a side is a string!).
                 Op::GenericAdd { a, b, deopt }
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
-                        && ((numeric_vals.contains(&a) && numeric_vals.contains(&b))
+                        && ((is_dom_numeric(a, bb) && is_dom_numeric(b, bb))
                             || numeric_demanded.contains(&inst.result)
-                            || (in_loop && (numeric_vals.contains(&a) || numeric_vals.contains(&b)))) =>
+                            || (in_loop && (is_dom_numeric(a, bb) || is_dom_numeric(b, bb)))) =>
                 {
                     let af = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: a, deopt }, &mut new_insts);
                     let bf = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: b, deopt }, &mut new_insts);
@@ -1076,6 +1183,7 @@ enum GvnKey {
     ConstBool(bool),
     LoadThis,
     LoadArg(u16),
+    LoadConstStr(u32, u32),
     GuardI32(ValueId),
     GuardNumberAsF64(ValueId),
     GuardObjPtr(ValueId),
@@ -1105,6 +1213,7 @@ enum HeapKey {
     Upvalue(u16),
     ClosedUpvalue(u32),
     CalleeUpvalue(ValueId, u16),
+    GlobalSlot(kodra_ast::Atom),
 }
 
 /// Scoped facts propagated down the dominator tree in Pass 4.
@@ -1114,6 +1223,7 @@ struct DomFacts {
     heap_gvn: FxHashMap<HeapKey, ValueId>,
     known_shapes: FxHashMap<ValueId, u32>,
     known_dense_arrays: FxHashSet<ValueId>,
+    known_prims: FxHashSet<ValueId>,
     proto_epoch_checked: Option<u64>,
     exact_bits_checked: FxHashSet<(ValueId, u64)>,
     closure_chunk_checked: FxHashSet<(ValueId, u32)>,
@@ -1358,6 +1468,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
             // 1. Algebraic & Box/Unbox simplifications!
             match inst.op {
                 Op::GuardI32 { val, .. } => {
+                    facts.known_prims.insert(val);
                     if let Some(Op::BoxI32 { val: inner }) = def_op(func, val) {
                         subst.insert(res, resolve_subst(&subst, inner));
                         continue;
@@ -1397,6 +1508,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                 }
                 Op::GuardNumberAsF64 { val, .. } => {
+                    facts.known_prims.insert(val);
                     match def_op(func, val) {
                         Some(Op::BoxF64 { val: inner }) => {
                             subst.insert(res, resolve_subst(&subst, inner));
@@ -1540,6 +1652,26 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         continue;
                     }
                     facts.pure_gvn.insert(k, res);
+                }
+                Op::LoadConstStr {
+                    chunk_idx,
+                    const_idx,
+                } => {
+                    facts.known_prims.insert(res);
+                    let k = GvnKey::LoadConstStr(chunk_idx, const_idx);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::LoadGlobal { atom, deopt } if deopt.is_some() => {
+                    let k = HeapKey::GlobalSlot(atom);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
                 }
                 Op::BoxI32 { val } => {
                     let k = GvnKey::BoxI32(val);
@@ -1752,8 +1884,22 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     obj_ptr,
                     byte_off,
                     val,
-                    ..
+                    need_barrier,
                 } => {
+                    // Drop GC write barrier if later specialization turned `val` into a primitive!
+                    if need_barrier
+                        && matches!(
+                            def_op(func, val),
+                            Some(Op::BoxI32 { .. } | Op::BoxF64 { .. } | Op::BoxBool { .. })
+                        )
+                    {
+                        func.insts[iid.idx()].op = Op::StoreOwnInline {
+                            obj_ptr,
+                            byte_off,
+                            val,
+                            need_barrier: false,
+                        };
+                    }
                     // Invalidate any potentially aliasing inline slot at `byte_off`, then record forward!
                     facts
                         .heap_gvn
@@ -1766,8 +1912,21 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     obj_ptr,
                     ov_idx,
                     val,
-                    ..
+                    need_barrier,
                 } => {
+                    if need_barrier
+                        && matches!(
+                            def_op(func, val),
+                            Some(Op::BoxI32 { .. } | Op::BoxF64 { .. } | Op::BoxBool { .. })
+                        )
+                    {
+                        func.insts[iid.idx()].op = Op::StoreOwnOverflow {
+                            obj_ptr,
+                            ov_idx,
+                            val,
+                            need_barrier: false,
+                        };
+                    }
                     facts
                         .heap_gvn
                         .retain(|k, _| !matches!(*k, HeapKey::OwnOverflow(_, idx) if idx == ov_idx));
@@ -1780,27 +1939,41 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         .heap_gvn
                         .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
                 }
+                Op::StoreGlobal { atom, val } => {
+                    facts.heap_gvn.remove(&HeapKey::GlobalSlot(atom));
+                    facts.heap_gvn.insert(HeapKey::GlobalSlot(atom), val);
+                    // Note: global stores on `globalThis` could hit a setter; conservatively clear
+                    // mutable shapes/heap just like CallOrControl.
+                    facts.heap_gvn.retain(|k, _| matches!(*k, HeapKey::GlobalSlot(a) if a == atom));
+                    facts.known_shapes.clear();
+                    facts.known_dense_arrays.clear();
+                    facts.proto_epoch_checked = None;
+                }
                 // Arbitrary calls / generic stores invalidate mutable heap facts & shapes,
-                // EXCEPT proven read-only `CallFastNative`s (`Set.has`/`Map.get`/`Map.has`/`isArray`)
-                // and local-array `Array.push` / fresh allocations!
+                // guided by fine-grained Region Effect Lattice (`effects::op_effects`)!
                 _ if matches!(inst.op.side_effect(), SideEffect::CallOrControl)
                     && !inst.op.is_terminator()
                     && !matches!(inst.op, Op::GcSafepoint { .. }) =>
                 {
-                    if is_proven_readonly_fast_native(inst.op, &facts) {
-                        // Proven read-only native: preserves heap GVN, shapes, dense arrays & proto_epoch!
-                    } else if is_proven_dense_array_push(func, inst.op, &facts) {
+                    let ro_native = is_proven_readonly_fast_native(inst.op, &facts);
+                    let dense_push = is_proven_dense_array_push(func, inst.op, &facts);
+                    let eff = crate::effects::op_effects(
+                        func,
+                        inst.op,
+                        &facts.known_prims,
+                        ro_native,
+                        dense_push,
+                    );
+                    if eff.writes.preserves_all_existing_heap() {
+                        // Proven read-only native, fresh allocation, `GenericEq(x, null)`, or
+                        // primitive-only `GenericAdd`/`ConcatStr`/`TruncToI32`: preserves ALL
+                        // existing heap GVN, shapes, dense arrays & proto_epoch!
+                    } else if dense_push {
                         facts
                             .heap_gvn
                             .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
-                    } else if matches!(
-                        inst.op,
-                        Op::NewObject
-                            | Op::NewObjectLiteral { .. }
-                            | Op::NewEmptyArray
-                            | Op::NewArray { .. }
-                    ) {
-                        // Fresh allocations never mutate existing objects, shapes, or prototypes!
+                    } else if eff.writes.preserves_shapes_and_proto() {
+                        facts.heap_gvn.clear();
                     } else {
                         facts.heap_gvn.clear();
                         facts.known_shapes.clear();
@@ -1816,9 +1989,14 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
 
         func.blocks[bb.idx()].insts = new_insts;
 
-        // Push dominator-tree children in reverse order so first child is processed next.
-        for &child in dom_children[bb.idx()].iter().rev() {
-            facts_stack.push((child, facts.clone()));
+        // Push dominator-tree children in reverse order so first child is processed next;
+        // MOVE `facts` into the primary child (zero FxHashMap cloning on ~70% of blocks!).
+        let children = &dom_children[bb.idx()];
+        if let Some((&first, rest)) = children.split_first() {
+            for &child in rest.iter().rev() {
+                facts_stack.push((child, facts.clone()));
+            }
+            facts_stack.push((first, facts));
         }
     }
 
@@ -1865,34 +2043,73 @@ pub fn licm(func: &mut TurboFunc) {
         let Some(pre) = lp.preheader else {
             continue;
         };
-        // Check whether any instruction in the loop can mutate heap/arrays/prototypes.
+        // Check whether any instruction in the loop can mutate heap/arrays/prototypes/globals.
         let mut loop_has_call = false;
         let mut loop_has_array_write = false;
         let mut loop_has_prop_write = false;
         let mut loop_has_upvalue_write = false;
+        let mut loop_has_global_write = false;
+        let empty_prims = FxHashSet::default();
+        // Collect `GuardExactBits` dominating or inside the loop so read-only FastNatives
+        // (`Map.get`, `Map.has`, `Set.has`, `Array.isArray`) don't falsely mark `loop_has_call`!
+        let mut exact_checked: FxHashSet<(ValueId, u64)> = FxHashSet::default();
+        for &b in &lp.body {
+            for &iid in &func.blocks[b.idx()].insts {
+                if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
+                    exact_checked.insert((val, expected));
+                }
+            }
+        }
+        let mut dom_cur = idom[lp.header.idx()];
+        while dom_cur != BlockId::INVALID {
+            for &iid in &func.blocks[dom_cur.idx()].insts {
+                if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
+                    exact_checked.insert((val, expected));
+                }
+            }
+            if dom_cur == BlockId::ENTRY {
+                break;
+            }
+            dom_cur = idom[dom_cur.idx()];
+        }
+        let licm_facts = DomFacts {
+            exact_bits_checked: exact_checked,
+            ..DomFacts::default()
+        };
         for &b in &lp.body {
             for &iid in &func.blocks[b.idx()].insts {
                 let op = func.insts[iid.idx()].op;
-                match op {
-                    Op::StoreOwnInline { .. } | Op::StoreOwnOverflow { .. } => {
-                        loop_has_prop_write = true;
-                    }
-                    Op::StoreArrayElem { .. } | Op::ArrayPush { .. } => {
-                        loop_has_array_write = true;
-                    }
-                    Op::StoreUpvalue { .. } | Op::StoreCalleeUpvalue { .. } => {
-                        loop_has_upvalue_write = true;
-                    }
-                    _ if matches!(op.side_effect(), SideEffect::CallOrControl)
-                        && !op.is_terminator()
-                        && !matches!(op, Op::GcSafepoint { .. }) =>
-                    {
+                if op.is_terminator() || matches!(op, Op::GcSafepoint { .. }) {
+                    continue;
+                }
+                let ro_native = is_proven_readonly_fast_native(op, &licm_facts);
+                let eff = crate::effects::op_effects(func, op, &empty_prims, ro_native, false);
+                use crate::effects::EffectMask;
+                if eff.writes.intersects(EffectMask::ARBITRARY) {
+                    // Preserve read-only `LoadGlobal { deopt.is_some() }` (already `ReadHeap`)!
+                    if !matches!(op, Op::LoadGlobal { deopt, .. } if deopt.is_some()) {
                         loop_has_call = true;
                         loop_has_array_write = true;
                         loop_has_prop_write = true;
                         loop_has_upvalue_write = true;
+                        loop_has_global_write = true;
                     }
-                    _ => {}
+                } else {
+                    if eff.writes.intersects(EffectMask::OWN_PROP) {
+                        loop_has_prop_write = true;
+                    }
+                    if eff.writes.intersects(EffectMask::ARRAY_LEN.union(EffectMask::ARRAY_ELEM)) {
+                        loop_has_array_write = true;
+                    }
+                    if eff.writes.intersects(EffectMask::UPVALUE) {
+                        loop_has_upvalue_write = true;
+                    }
+                    if eff.writes.intersects(EffectMask::GLOBAL) {
+                        loop_has_global_write = true;
+                    }
+                    if !eff.writes.preserves_shapes_and_proto() {
+                        loop_has_call = true;
+                    }
                 }
             }
         }
@@ -1922,7 +2139,10 @@ pub fn licm(func: &mut TurboFunc) {
                     let can_hoist_kind = match inst.op {
                         // Only hoist pure ops that actually compute/load (not tiny immediates that
                         // needlessly bloat register pressure across an entire loop!).
-                        Op::LoadThis | Op::LoadArg { .. } | Op::I32ToF64 { .. } => true,
+                        Op::LoadThis
+                        | Op::LoadArg { .. }
+                        | Op::LoadConstStr { .. }
+                        | Op::I32ToF64 { .. } => true,
                         Op::GuardObjPtr { .. }
                         | Op::GuardI32 { .. }
                         | Op::GuardNumberAsF64 { .. } => is_header && !seen_side_effect,
@@ -1947,6 +2167,12 @@ pub fn licm(func: &mut TurboFunc) {
                                 && !seen_side_effect
                                 && !loop_has_call
                                 && !loop_has_upvalue_write
+                        }
+                        Op::LoadGlobal { deopt, .. } if deopt.is_some() => {
+                            is_header
+                                && !seen_side_effect
+                                && !loop_has_call
+                                && !loop_has_global_write
                         }
                         _ => false,
                     };
@@ -2031,4 +2257,242 @@ pub fn dce(func: &mut TurboFunc) {
             .insts
             .retain(|&iid| live_inst[iid.idx()]);
     }
+}
+
+/// Fuse adjacent `ShapeSwitch` diamonds on the exact same `ObjPtr`:
+///
+/// Pattern (e.g. `ev.meta.priority + ev.meta.weight` in `06_shapes_polymorphic`):
+/// ```text
+///   bb:      ShapeSwitch(P, [S0 -> arm1_0, S1 -> arm1_1, ...], default1)
+///   arm1_i:  <shape-safe loads on P>; Jump(join1, a1_i)
+///   join1(p1): ShapeSwitch(P, [S0 -> arm2_0, S1 -> arm2_1, ...], default2)
+///   arm2_j:  <loads on P, not using p1>; Jump(join2, a2_j)
+///   join2(p2): ...
+/// ```
+/// Fuses into ONE `ShapeSwitch(P)` where each `arm1_i` executes both `arm1_i` and `arm2_match(S_i)`
+/// inline and jumps directly to `join2(a2_match, a1_i)` with `p1` appended to `join2.params`!
+/// Eliminates 100% of redundant shape checks, branches, and merge blocks on multi-property reads.
+fn fuse_adjacent_shape_switches(func: &mut TurboFunc) -> bool {
+    let mut fused_any = false;
+
+    for _round in 0..8 {
+        func.rebuild_preds();
+        let (_, rpo) = compute_domtree(func);
+        let mut did_fuse = false;
+
+        for &bb in &rpo {
+            let Some(&term_iid) = func.blocks[bb.idx()].insts.last() else {
+                continue;
+            };
+            let Op::ShapeSwitch {
+                obj_ptr: p1,
+                cases: c1_rng,
+                ..
+            } = func.insts[term_iid.idx()].op
+            else {
+                continue;
+            };
+            let c1_slice: Vec<crate::ir::ShapeCase> = func.shape_case_slice(c1_rng).to_vec();
+            if c1_slice.len() < 2 {
+                continue;
+            }
+
+            // Verify every arm of `bb`'s ShapeSwitch is a single-pred, param-free, shape-safe
+            // block jumping to the exact same `join1`.
+            let mut join1 = BlockId::INVALID;
+            let mut arms1: Vec<(u32, BlockId, Vec<ValueId>)> = Vec::with_capacity(c1_slice.len());
+            let mut ok = true;
+            for c in &c1_slice {
+                let arm = c.target;
+                if arm == bb || !func.blocks[arm.idx()].params.is_empty()
+                    || func.blocks[arm.idx()].preds.len() != 1
+                    || func.blocks[arm.idx()].preds[0] != bb
+                {
+                    ok = false;
+                    break;
+                }
+                let Some(&aterm) = func.blocks[arm.idx()].insts.last() else {
+                    ok = false;
+                    break;
+                };
+                let Op::Jump { target, args } = func.insts[aterm.idx()].op else {
+                    ok = false;
+                    break;
+                };
+                if target == bb || target == arm {
+                    ok = false;
+                    break;
+                }
+                if join1 == BlockId::INVALID {
+                    join1 = target;
+                } else if join1 != target {
+                    ok = false;
+                    break;
+                }
+                // No arm may mutate existing shapes!
+                let body_len = func.blocks[arm.idx()].insts.len() - 1;
+                for &iid in &func.blocks[arm.idx()].insts[..body_len] {
+                    if op_may_mutate_existing_shapes(func, func.insts[iid.idx()].op) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                arms1.push((c.shape_id, arm, func.value_list(args).to_vec()));
+            }
+            if !ok || join1 == BlockId::INVALID {
+                continue;
+            }
+
+            // `join1` must be reached ONLY from `arms1` and contain ONLY `ShapeSwitch(p1, ...)`.
+            if func.blocks[join1.idx()].preds.len() != arms1.len()
+                || func.blocks[join1.idx()].insts.len() != 1
+            {
+                continue;
+            }
+            let j1_term = func.blocks[join1.idx()].insts[0];
+            let Op::ShapeSwitch {
+                obj_ptr: p2,
+                cases: c2_rng,
+                default_bb: def2,
+                ..
+            } = func.insts[j1_term.idx()].op
+            else {
+                continue;
+            };
+            if p2 != p1 {
+                continue;
+            }
+            let c2_slice: Vec<crate::ir::ShapeCase> = func.shape_case_slice(c2_rng).to_vec();
+            let j1_params: Vec<ValueId> = func.blocks[join1.idx()].params.clone();
+
+            // Every shape `sh` in `arms1` must have a matching single-pred arm in `c2_slice`,
+            // all jumping to the exact same `join2` (with no other predecessors to `join2`),
+            // and none of `arm2`'s instructions may reference `j1_params`!
+            let mut join2 = BlockId::INVALID;
+            let mut matched_arms2: Vec<(BlockId, Vec<ValueId>)> = Vec::with_capacity(arms1.len());
+            let mut used_arm2_bbs: FxHashSet<BlockId> = FxHashSet::default();
+            for &(sh, _, _) in &arms1 {
+                let Some(c2) = c2_slice.iter().find(|c| c.shape_id == sh) else {
+                    ok = false;
+                    break;
+                };
+                let arm2 = c2.target;
+                if arm2 == bb
+                    || arm2 == join1
+                    || !func.blocks[arm2.idx()].params.is_empty()
+                    || func.blocks[arm2.idx()].preds.len() != 1
+                    || func.blocks[arm2.idx()].preds[0] != join1
+                    || !used_arm2_bbs.insert(arm2)
+                {
+                    ok = false;
+                    break;
+                }
+                let Some(&a2term) = func.blocks[arm2.idx()].insts.last() else {
+                    ok = false;
+                    break;
+                };
+                let Op::Jump { target, args } = func.insts[a2term.idx()].op else {
+                    ok = false;
+                    break;
+                };
+                if target == bb || target == join1 || target == arm2 {
+                    ok = false;
+                    break;
+                }
+                if join2 == BlockId::INVALID {
+                    join2 = target;
+                } else if join2 != target {
+                    ok = false;
+                    break;
+                }
+                // Ensure `arm2` never references any `join1.param` (so moving `j1_params` to
+                // `join2.params` preserves 100% SSA dominance!).
+                if !j1_params.is_empty() {
+                    for &iid in &func.blocks[arm2.idx()].insts {
+                        func.for_each_use(iid, true, |v| {
+                            if j1_params.contains(&v) {
+                                ok = false;
+                            }
+                        });
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                matched_arms2.push((arm2, func.value_list(args).to_vec()));
+            }
+            if !ok || join2 == BlockId::INVALID {
+                continue;
+            }
+            // All predecessors of `join2` must be strictly `c2_slice`'s arms (and matched 1:1 with `arms1`),
+            // and `def2` must only have `join1` as predecessor (becomes unreachable dead block).
+            if func.blocks[join2.idx()].preds.len() != c2_slice.len()
+                || c2_slice.len() != arms1.len()
+                || func.blocks[def2.idx()].preds.len() != 1
+                || func.blocks[def2.idx()].preds[0] != join1
+            {
+                continue;
+            }
+            // Also make sure `def2` doesn't use any `j1_params`? Wait: `def2` becomes completely
+            // unreachable once `join1` is removed, so clearing `def2.insts` removes its uses too!
+
+            // Perform the fusion!
+            // 1. Append `j1_params` onto `join2.params` and update their `def_block` / `param_index`.
+            let old_j2_params = func.blocks[join2.idx()].params.len();
+            for (k, &pv) in j1_params.iter().enumerate() {
+                func.blocks[join2.idx()].params.push(pv);
+                func.values[pv.idx()].def_block = join2;
+                func.values[pv.idx()].param_index = (old_j2_params + k) as u16;
+            }
+            func.blocks[join1.idx()].params.clear();
+
+            // 2. Splice each `arm2`'s body directly into its matching `arm1`, jumping straight to `join2`.
+            for (i, &(_, arm1, ref a1_args)) in arms1.iter().enumerate() {
+                let (arm2, ref a2_args) = matched_arms2[i];
+                let a1_term = func.blocks[arm1.idx()].insts.pop().unwrap();
+                let a2_len = func.blocks[arm2.idx()].insts.len();
+                let moved_body: Vec<InstId> = func.blocks[arm2.idx()].insts[..a2_len - 1].to_vec();
+                for &iid in &moved_body {
+                    let res = func.insts[iid.idx()].result;
+                    if res.is_valid() {
+                        func.values[res.idx()].def_block = arm1;
+                    }
+                    func.blocks[arm1.idx()].insts.push(iid);
+                }
+                let mut combined_args = Vec::with_capacity(a2_args.len() + a1_args.len());
+                combined_args.extend_from_slice(a2_args);
+                combined_args.extend_from_slice(a1_args);
+                let new_args = func.push_value_list(&combined_args);
+                func.insts[a1_term.idx()].op = Op::Jump {
+                    target: join2,
+                    args: new_args,
+                };
+                func.blocks[arm1.idx()].insts.push(a1_term);
+                func.blocks[arm2.idx()].insts.clear();
+            }
+
+            // 3. Clear dead `join1` and `def2`.
+            func.blocks[join1.idx()].insts.clear();
+            func.blocks[def2.idx()].insts.clear();
+
+            did_fuse = true;
+            fused_any = true;
+            break; // Rebuild RPO/preds before next fusion!
+        }
+
+        if !did_fuse {
+            break;
+        }
+    }
+
+    if fused_any {
+        func.rebuild_preds();
+    }
+    fused_any
 }

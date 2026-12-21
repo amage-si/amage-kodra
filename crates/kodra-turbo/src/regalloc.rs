@@ -16,7 +16,7 @@
 use crate::ir::{BlockId, InstId, Op, Repr, TurboFunc, ValueId};
 use crate::verify::{block_succs, compute_domtree, dominates};
 use kodra_x64::x64::{Reg, Xmm};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 /// Callee-saved allocatable GPRs (survive C-ABI and JS calls with zero save/restore!).
 pub const CALLEE_SAVED_GPRS: [Reg; 4] = [Reg::Rbp, Reg::R13, Reg::R14, Reg::R15];
@@ -194,8 +194,6 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::UshrI32Checked { .. }
                     | Op::ToBool { .. }
                     | Op::TruncToI32 { .. }
-                    | Op::GenericStrictEq { .. }
-                    | Op::GenericStrictNeq { .. }
                     | Op::GenericNot { .. }
                     | Op::LoadUpvalue { .. }
                     | Op::StoreUpvalue { .. }
@@ -217,59 +215,78 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         bb_end[bb.idx()] = cur_pos;
     }
 
-    // 2. Exact backward SSA liveness (`live_in[bi]`, `live_out[bi]`) over `ValueId`.
-    //    For block parameters: `target.params` are defined at `target` entry (so NOT live_in
-    //    into predecessors' edges as target's param ValueId; instead the edge argument ValueIds
-    //    passed by `bb`'s terminator ARE live_out/used at `bb`'s terminator!).
-    let mut live_in: Vec<FxHashSet<ValueId>> = vec![FxHashSet::default(); nb];
-    let mut live_out: Vec<FxHashSet<ValueId>> = vec![FxHashSet::default(); nb];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bb in block_order.iter().rev() {
-            let mut out: FxHashSet<ValueId> = FxHashSet::default();
-            for succ in block_succs(func, bb) {
-                // Values live into `succ` EXCEPT `succ`'s own BlockParams (those are fed by edge args).
-                for &v in &live_in[succ.idx()] {
-                    if !(func.values[v.idx()].def_block == succ
-                        && func.values[v.idx()].param_index != u16::MAX)
-                    {
-                        out.insert(v);
-                    }
-                }
-            }
-            let mut cur = out.clone();
-            for &iid in func.blocks[bb.idx()].insts.iter().rev() {
-                let res = func.insts[iid.idx()].result;
-                if res.is_valid() {
-                    cur.remove(&res);
-                }
-                func.for_each_use(iid, true, |v| {
-                    if func.values[v.idx()].repr != Repr::Void {
-                        cur.insert(v);
-                    }
-                });
-            }
-            // BlockParams of `bb` are defined at `bb` entry, so keep them in `live_in[bb]`
-            // (already filtered out when propagating to predecessors above).
-            for &p in &func.blocks[bb.idx()].params {
-                if func.values[p.idx()].repr != Repr::Void {
-                    cur.insert(p);
-                }
-            }
-            if cur != live_in[bb.idx()] || out != live_out[bb.idx()] {
-                live_in[bb.idx()] = cur;
-                live_out[bb.idx()] = out;
-                changed = true;
+    // 2. Exact backward SSA liveness (`live_in[bi]`, `live_out[bi]`) using flat `u64` bitsets!
+    //    `O(nb * words)` bitwise OR loops with zero per-block `FxHashSet` hashing/cloning.
+    let words = (nv + 63) / 64;
+    let mut live_in = vec![0u64; nb * words];
+    let mut live_out = vec![0u64; nb * words];
+    // Precompute per-block param mask to clear `succ`'s BlockParams in O(words) bitwise AND-NOT!
+    let mut block_param_mask = vec![0u64; nb * words];
+    for bi in 0..nb {
+        let base = bi * words;
+        for &p in &func.blocks[bi].params {
+            let vi = p.idx();
+            if vi < nv && func.values[vi].repr != Repr::Void {
+                block_param_mask[base + (vi >> 6)] |= 1u64 << (vi & 63);
             }
         }
     }
 
-    // 3. Build conservative contiguous live intervals `[start, end]` for every non-Void value.
+    let mut cur_buf = vec![0u64; words];
+    let mut out_buf = vec![0u64; words];
+    if words > 0 {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bb in block_order.iter().rev() {
+                out_buf.fill(0);
+                for succ in block_succs(func, bb) {
+                    let sbase = succ.idx() * words;
+                    for w in 0..words {
+                        // Values live into `succ` EXCEPT `succ`'s own BlockParams.
+                        out_buf[w] |= live_in[sbase + w] & !block_param_mask[sbase + w];
+                    }
+                }
+                cur_buf.copy_from_slice(&out_buf);
+                for &iid in func.blocks[bb.idx()].insts.iter().rev() {
+                    let res = func.insts[iid.idx()].result;
+                    if res.is_valid() {
+                        let vi = res.idx();
+                        cur_buf[vi >> 6] &= !(1u64 << (vi & 63));
+                    }
+                    func.for_each_use(iid, true, |v| {
+                        let vi = v.idx();
+                        if vi < nv && func.values[vi].repr != Repr::Void {
+                            cur_buf[vi >> 6] |= 1u64 << (vi & 63);
+                        }
+                    });
+                }
+                let bbase = bb.idx() * words;
+                for w in 0..words {
+                    cur_buf[w] |= block_param_mask[bbase + w];
+                }
+                let mut diff = false;
+                for w in 0..words {
+                    if cur_buf[w] != live_in[bbase + w] || out_buf[w] != live_out[bbase + w] {
+                        live_in[bbase + w] = cur_buf[w];
+                        live_out[bbase + w] = out_buf[w];
+                        diff = true;
+                    }
+                }
+                if diff {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 3. Build conservative contiguous live intervals `[start, end]` for every non-Void value,
+    //    separating real hot-loop operand uses from cold `DeoptState`-only liveness!
     let mut iv_start = vec![u32::MAX; nv];
     let mut iv_end = vec![0u32; nv];
-    let mut iv_weight = vec![1u32; nv];
+    let mut iv_weight = vec![0u32; nv];
+    let mut iv_max_use_depth = vec![0u16; nv];
+    let mut iv_hot_use_count = vec![0u32; nv];
 
     let mut touch = |v: ValueId, pos: u32, weight: u32| {
         let i = v.idx();
@@ -299,20 +316,39 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
     for &bb in &block_order {
         let bstart = bb_start[bb.idx()];
         let bend = bb_end[bb.idx()];
-        let w = 1u32 << (func.blocks[bb.idx()].loop_depth.min(4) * 3);
+        let depth = func.blocks[bb.idx()].loop_depth;
+        let is_cold = func.blocks[bb.idx()].is_cold;
+        let w = if is_cold {
+            1u32
+        } else {
+            1u32 << (depth.min(4) * 3)
+        };
 
         for &p in &func.blocks[bb.idx()].params {
             touch(p, bstart, w);
             touch(p, bstart + 1, 0);
         }
-        for &v in &live_out[bb.idx()] {
-            touch(v, bstart, 0);
-            touch(v, bend, 0);
+        let bbase = bb.idx() * words;
+        for w_idx in 0..words {
+            let mut bits = live_out[bbase + w_idx];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let v = ValueId(((w_idx << 6) + tz) as u32);
+                touch(v, bstart, 0);
+                touch(v, bend, 0);
+            }
         }
         if let Some(&loop_end) = header_max_end.get(&bb) {
-            for &v in &live_in[bb.idx()] {
-                touch(v, bstart, w);
-                touch(v, loop_end, 0);
+            for w_idx in 0..words {
+                let mut bits = live_in[bbase + w_idx];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let v = ValueId(((w_idx << 6) + tz) as u32);
+                    touch(v, bstart, 0);
+                    touch(v, loop_end, 0);
+                }
             }
         }
         for &iid in &func.blocks[bb.idx()].insts {
@@ -322,13 +358,22 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 touch(res, pos, w);
                 touch(res, pos + 1, 0);
             }
-            // Normal operand uses get full loop weight.
+            // Normal operand uses get full loop weight (and record max hot-use depth!).
             func.for_each_use(iid, false, |v| {
                 touch(v, pos, w);
+                let vi = v.idx();
+                if vi < nv && !is_cold {
+                    if depth > iv_max_use_depth[vi] {
+                        iv_max_use_depth[vi] = depth;
+                    }
+                    if depth > 0 {
+                        iv_hot_use_count[vi] = iv_hot_use_count[vi].saturating_add(1);
+                    }
+                }
             });
             // Deopt snapshot uses: extend end to `pos + 1` so `res` NEVER clobbers a deopt-live
             // operand before a guard/overflow check fires, with weight=0 so cold deopt vars
-            // (like `LoadThis`/`LoadArg`) never steal GPRs from hot loop variables!
+            // (like `LoadThis`/`LoadArg` or boxed refs after `GuardObjPtr`) NEVER steal GPRs!
             let did = func.insts[iid.idx()].op.deopt_id();
             if did.is_some() {
                 let d = &func.deopts[did.idx()];
@@ -338,6 +383,29 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 for &(_, v) in &d.vregs {
                     if v.is_valid() {
                         touch(v, pos + 1, 0);
+                    }
+                }
+                for obj in func.deopt_mat_plan(did) {
+                    match &obj.kind {
+                        crate::ir::VirtualDeoptKind::PlainObject => {}
+                        crate::ir::VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                            for fv in fields {
+                                if let crate::ir::DeoptMatVal::Ssa(v) = *fv {
+                                    if v.is_valid() {
+                                        touch(v, pos + 1, 0);
+                                    }
+                                }
+                            }
+                        }
+                        crate::ir::VirtualDeoptKind::DenseArray { elems } => {
+                            for ev in elems {
+                                if let crate::ir::DeoptMatVal::Ssa(v) = *ev {
+                                    if v.is_valid() {
+                                        touch(v, pos + 1, 0);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -357,24 +425,62 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         let crosses_call = call_positions
             .iter()
             .any(|&(cpos, _)| s < cpos && e > cpos);
-        // Penalize pure constant defs and deopt-only entry inputs so they NEVER evict hot loop vars!
         let def_op = if func.values[vi].def_inst != InstId::INVALID {
             Some(func.insts[func.values[vi].def_inst.idx()].op)
         } else {
             None
         };
+        let def_depth = func.blocks[func.values[vi].def_block.idx()].loop_depth;
         let is_const = matches!(
             def_op,
             Some(Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) | Op::ConstTagged(_))
         );
+        let is_const_str = matches!(def_op, Some(Op::LoadConstStr { .. }));
+        let is_cheap_single_use_inv = iv_hot_use_count[vi] <= 1
+            && matches!(
+                def_op,
+                Some(
+                    Op::LoadThis
+                        | Op::LoadArg { .. }
+                        | Op::NewObjectLiteral { .. }
+                        | Op::NewObject
+                        | Op::NewEmptyArray
+                        | Op::NewArray { .. }
+                )
+            );
+        // Priority hierarchy (highest stays in register, lowest spills first):
+        // - Loop-carried `BlockParam`s (`depth >= 1`): `6×`
+        // - Hoisted/loop-invariant hot values (`GuardObjPtr`, `LoadArrayLen`, multi-use locals): `4×`
+        // - Ordinary hot-loop body values (`def + uses`): `iv_weight` (`>= 16` at depth 1)
+        // - Single-use `depth=0` entries (`LoadThis`, `LoadArg`, `out` literal): `base_w` (`~9`),
+        //   so they NEVER pin all GPRs and starve short-lived inner-loop temps into 30+ spills!
+        // - `LoadConstStr` / constants / cold deopt-only values: `1..2` (evicted FIRST!)
+        let base_w = iv_weight[vi].max(1);
         let loop_weight = if is_const {
             1
-        } else if matches!(def_op, Some(Op::LoadThis | Op::LoadArg { .. })) && iv_weight[vi] <= 2 {
+        } else if is_const_str && iv_hot_use_count[vi] <= 2 {
+            2
+        } else if iv_max_use_depth[vi] == 0
+            && (def_depth == 0 || matches!(def_op, Some(Op::LoadThis | Op::LoadArg { .. })))
+        {
             1
+        } else if func.values[vi].param_index != u16::MAX && def_depth > 0 {
+            base_w.saturating_mul(6)
+        } else if iv_max_use_depth[vi] > def_depth && iv_hot_use_count[vi] > 0 {
+            if is_cheap_single_use_inv {
+                base_w
+            } else {
+                base_w.saturating_mul(4)
+            }
         } else if func.values[vi].param_index != u16::MAX {
-            iv_weight[vi].saturating_mul(4)
+            base_w.saturating_mul(3)
+        } else if iv_hot_use_count[vi] == 0 && def_depth > 0 && (e - s) > 8 {
+            // Value defined inside a loop whose ONLY long-tail uses are cold `DeoptState`s
+            // (e.g. `v102 = LoadArrayElem` kept alive after `GuardObjPtr` solely for deopt!):
+            // spill it before ever spilling loop counters, `events`, or `events.length`!
+            2
         } else {
-            iv_weight[vi]
+            base_w
         };
         let iv = LiveInterval {
             val: ValueId(vi as u32),
@@ -431,12 +537,18 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 }
                 active.push((iv, reg));
             } else {
-                // Spill heuristic: spill the interval with lowest priority (furthest end / lowest loop weight).
+                // Spill heuristic: evict the active interval with the STRICTLY lowest `loop_weight`
+                // (breaking ties by furthest `end`), NEVER evicting a higher-weight loop variable
+                // for a lower-weight short temporary!
                 let mut spill_idx = None;
-                let mut best_end = iv.end;
+                let mut worst_w = iv.loop_weight;
+                let mut worst_end = iv.end;
                 for (ai, (aiv, _)) in active.iter().enumerate() {
-                    if aiv.end > best_end && aiv.loop_weight <= iv.loop_weight.saturating_mul(2) {
-                        best_end = aiv.end;
+                    if aiv.loop_weight < worst_w
+                        || (aiv.loop_weight == worst_w && aiv.end > worst_end)
+                    {
+                        worst_w = aiv.loop_weight;
+                        worst_end = aiv.end;
                         spill_idx = Some(ai);
                     }
                 }
@@ -481,10 +593,14 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 active.push((iv, reg));
             } else {
                 let mut spill_idx = None;
-                let mut best_end = iv.end;
+                let mut worst_w = iv.loop_weight;
+                let mut worst_end = iv.end;
                 for (ai, (aiv, _)) in active.iter().enumerate() {
-                    if aiv.end > best_end && aiv.loop_weight <= iv.loop_weight.saturating_mul(2) {
-                        best_end = aiv.end;
+                    if aiv.loop_weight < worst_w
+                        || (aiv.loop_weight == worst_w && aiv.end > worst_end)
+                    {
+                        worst_w = aiv.loop_weight;
+                        worst_end = aiv.end;
                         spill_idx = Some(ai);
                     }
                 }

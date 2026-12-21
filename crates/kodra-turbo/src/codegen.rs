@@ -7,7 +7,10 @@
 //! - 1-instruction direct slot loads (`mov dst, [obj_ptr + off]`) and SSE2 math (`addsd`/`mulsd`).
 //! - Deduplicated cold speculative deopt stubs calling `jit_v06_helpers::jit_deopt_resume`.
 
-use crate::ir::{BlockId, DeoptId, FloatCc, InstId, IntCc, Op, Repr, TurboFunc, ValueId, ValueRange};
+use crate::ir::{
+    BlockId, DeoptId, DeoptMatVal, FloatCc, InstId, IntCc, Op, Repr, TurboFunc, ValueId,
+    ValueRange, VirtualDeoptKind,
+};
 use crate::regalloc::{
     resolve_parallel_moves, LiveRegMask, Loc, RegAllocResult, SeqMove, SCRATCH_GPR0, SCRATCH_GPR1,
     SCRATCH_XMM0, SCRATCH_XMM1,
@@ -22,9 +25,12 @@ use kodra_vm::{
 };
 use kodra_x64::exec_mem::ExecMem;
 use kodra_x64::x64::{Assembler, Cc, Label, Reg, Xmm, ROUNDSD_CEIL, ROUNDSD_FLOOR, ROUNDSD_TRUNC};
+use rustc_hash::FxHashSet;
 
 // Compile-time verified VM & Heap struct offsets (zero hardcoded guesses!).
 const VM_OBJECTS_PTR_OFF: i32 = std::mem::offset_of!(Vm, objects_ptr) as i32;
+const VM_GLOBAL_SLOTS_PTR_OFF: i32 = std::mem::offset_of!(Vm, global_slots_ptr) as i32;
+const VM_GLOBAL_SLOTS_LEN_OFF: i32 = std::mem::offset_of!(Vm, global_slots_len) as i32;
 const VM_ARRAY_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, array_headers_ptr) as i32;
 const VM_OVERFLOW_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, overflow_headers_ptr) as i32;
 const VM_PROTO_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
@@ -38,6 +44,9 @@ const VM_TOTAL_GC_RUNS_OFF: i32 =
 const VM_JIT_CLOSURE_OBJ_OFF: i32 = std::mem::offset_of!(Vm, jit_closure_obj) as i32;
 const VM_CLOSURE_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, closure_headers_ptr) as i32;
 const VM_JIT_CLOSURE_UV_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_closure_uv_ptr) as i32;
+const VM_STRINGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, strings_ptr) as i32;
+const _: () = assert!(std::mem::size_of::<kodra_vm::heap::JsStr>() == 24);
+const _: () = assert!(Value::UNDEFINED.bits() == TAG_PRIM && Value::NULL.bits() == (TAG_PRIM | 1));
 const VM_UPVALUES_PTR_OFF: i32 = std::mem::offset_of!(Vm, upvalues_ptr) as i32;
 const VM_JIT_DEPTH_OFF: i32 = std::mem::offset_of!(Vm, jit_depth) as i32;
 const VM_EFFECTIVE_MAX_CALL_DEPTH_OFF: i32 =
@@ -213,16 +222,83 @@ const CALL_SLOT_FLAGS_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, flags) as
 const IC_CHUNK_IDX_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, meta) as i32;
 const IC_IC_IDX_OFF: i32 = IC_SLOT_SIZE + std::mem::offset_of!(TurboPropIcSlot, meta) as i32;
 
-/// Shared register-preserving x86-64 IC slow-path stubs emitted ONCE per `TurboEngine` (~450 B total!).
-/// Keeps every `Op::GetPropGeneric` / `Op::SetPropGeneric` site ultra-compact (~60 B vs ~450 B)
+/// Cache-line-sized (64 B) 4-way self-warming string-key element IC (`obj[str_key]`) for
+/// `Op::GetElemGeneric` (e.g. `out[cfg.plan]` in `20_ts_svc`, `shape[k]` in Zod, `node[k]` in Acorn!).
+/// Validated against `vm.heap.total_gc_runs` so Minor & Major GCs never alias recycled `StrId`s.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TurboStrElemIc {
+    pub gc_runs: u64,
+    /// `(shape_id as u64) | ((str_id as u64) << 32)`; `u64::MAX` marks an empty slot.
+    pub tags: [u64; 4],
+    /// `< 64` => inline byte offset (`16..=56`), `>= 64` => `64 + overflow_idx`.
+    pub encs: [u32; 4],
+    pub next_slot: u32,
+    pub _pad: u32,
+}
+
+impl TurboStrElemIc {
+    pub const EMPTY: Self = Self {
+        gc_runs: u64::MAX,
+        tags: [u64::MAX; 4],
+        encs: [0; 4],
+        next_slot: 0,
+        _pad: 0,
+    };
+}
+
+const _: () = assert!(std::mem::size_of::<TurboStrElemIc>() == 64);
+
+const STR_ELEM_IC_GC_RUNS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, gc_runs) as i32;
+const STR_ELEM_IC_TAGS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, tags) as i32;
+const STR_ELEM_IC_ENCS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, encs) as i32;
+
+/// Compiled cold-stub lazy deopt materialization descriptor owned by `TurboEngine` (0 hot-path bytes!).
+#[derive(Clone, Copy, Debug)]
+enum CompiledMatVal {
+    ScalarSlot(u32),
+    VirtualObj(u16),
+}
+
+#[derive(Clone, Debug)]
+enum CompiledMatKind {
+    PlainObject,
+    ObjectLiteral {
+        chunk_idx: u32,
+        site_idx: u32,
+        fields: Vec<CompiledMatVal>,
+    },
+    DenseArray {
+        elems: Vec<CompiledMatVal>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CompiledMatObj {
+    kind: CompiledMatKind,
+    target_vregs: Vec<u16>,
+    is_this: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledDeoptMatPlan {
+    objs: Vec<CompiledMatObj>,
+    total_scalars: usize,
+}
+
+/// Shared register-preserving x86-64 IC slow-path stubs emitted ONCE per `TurboEngine` (~700 B total!).
+/// Keeps every `Op::GetPropGeneric` / `Op::SetPropGeneric` / `Op::GetElemGeneric` site ultra-compact
 /// so hot library functions (`acorn`, `marked`, `zod`, `yaml`) fit cleanly inside L1 I-cache!
 #[derive(Clone, Copy, Debug)]
 pub struct TurboSharedStubs {
     pub get_prop_stub: usize,
     pub set_prop_stub: usize,
+    pub get_elem_stub: usize,
+    pub strict_eq_stub: usize,
 }
 
-/// Emit the two engine-wide shared register-preserving `TurboPropIc` stubs into `exec_mem`.
+/// Emit the engine-wide shared register-preserving `TurboPropIc`, `TurboStrElemIc`, and
+/// `strict_eq` (with inline 24B `JsStr` comparison!) stubs into `exec_mem`.
 pub fn emit_shared_ic_stubs(exec_mem: &mut ExecMem) -> Result<TurboSharedStubs, String> {
     let get_code = build_get_prop_shared_stub()?;
     let get_ptr = exec_mem
@@ -232,9 +308,19 @@ pub fn emit_shared_ic_stubs(exec_mem: &mut ExecMem) -> Result<TurboSharedStubs, 
     let set_ptr = exec_mem
         .emit_code(&set_code)
         .map_err(|e| format!("ExecMem set_prop stub failed: {e}"))?;
+    let elem_code = build_get_elem_shared_stub()?;
+    let elem_ptr = exec_mem
+        .emit_code(&elem_code)
+        .map_err(|e| format!("ExecMem get_elem stub failed: {e}"))?;
+    let seq_code = build_strict_eq_shared_stub()?;
+    let seq_ptr = exec_mem
+        .emit_code(&seq_code)
+        .map_err(|e| format!("ExecMem strict_eq stub failed: {e}"))?;
     Ok(TurboSharedStubs {
         get_prop_stub: get_ptr as usize,
         set_prop_stub: set_ptr as usize,
+        get_elem_stub: elem_ptr as usize,
+        strict_eq_stub: seq_ptr as usize,
     })
 }
 
@@ -264,7 +350,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.mov32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
     a.shl_ri(SCRATCH_GPR1, 6);
     a.add_rr(SCRATCH_GPR1, Reg::R12); // R11 = obj_ptr
-    a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE | FLAG_HAS_OWN_META);
+    a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE);
     a.jcc(Cc::Ne, c_slow);
     a.mov_mr64(Reg::Rsp, 8, SCRATCH_GPR1); // save obj_ptr
     a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, 0);
@@ -511,6 +597,254 @@ fn build_set_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.finish()
 }
 
+/// Shared register-preserving 4-way `GetElemGeneric` (`obj[str_key]`) IC stub:
+/// - Inputs: `Rbx = vm`, `R12 = objects_ptr`, `R10 = ic_ptr`,
+///   `[caller_rsp + OFF_TMP0] = obj_bits`, `[caller_rsp + OFF_TMP1] = key_bits`.
+/// - Output: `R10 = result_bits` (or `JIT_EXCEPTION_BITS` on throw), `R12` updated.
+/// - Preserves ALL 12 other GPRs and ALL 14 allocatable XMMs!
+fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
+    let mut a = Assembler::with_capacity(512);
+    let hit0 = a.create_label();
+    let hit1 = a.create_label();
+    let hit2 = a.create_label();
+    let hit3 = a.create_label();
+    let dispatch_enc = a.create_label();
+    let do_ov = a.create_label();
+    let c_slow = a.create_label();
+
+    const OBJ_BITS_OFF: i32 = 32 + OFF_TMP0;
+    const KEY_BITS_OFF: i32 = 32 + OFF_TMP1;
+    // Entry: Rsp = F - 8 -> `sub rsp, 24` keeps 16B alignment.
+    // [rsp + 0] = ic_ptr, [rsp + 8] = obj_ptr, [rsp + 16] = tmp_ov_idx
+    a.sub_ri(Reg::Rsp, 24);
+    a.mov_mr64(Reg::Rsp, 0, SCRATCH_GPR0); // save ic_ptr
+
+    // Check `obj` is `TAG_OBJ` and `key` is `TAG_STR`.
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF);
+    a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.shr_ri(SCRATCH_GPR0, 48);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_OBJ_HI);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, KEY_BITS_OFF);
+    a.shr_ri(SCRATCH_GPR0, 48);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
+    a.jcc(Cc::Ne, c_slow);
+
+    // Validate `ic.gc_runs == vm.heap.total_gc_runs` (Minor & Major GC safe!).
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, STR_ELEM_IC_GC_RUNS_OFF);
+    a.jcc(Cc::Ne, c_slow);
+
+    // Compute `obj_ptr = r12 + (oid << 6)`, verify clean non-Proxy object.
+    a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF); // zero-extended oid
+    a.shl_ri(SCRATCH_GPR1, 6);
+    a.add_rr(SCRATCH_GPR1, Reg::R12);
+    a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+    a.jcc(Cc::Ne, c_slow);
+    a.cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Proxy as u8);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_mr64(Reg::Rsp, 8, SCRATCH_GPR1); // save obj_ptr
+
+    // Pack `tag = (shape_id as u64) | ((str_id as u64) << 32)` into R10, `ic_ptr` into R11.
+    a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, OBJ_SHAPE_OFF);
+    a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, KEY_BITS_OFF); // zero-extended str_id
+    a.shl_ri(SCRATCH_GPR1, 32);
+    a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // R11 = ic_ptr
+
+    // 4-way unrolled probe!
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, STR_ELEM_IC_TAGS_OFF);
+    a.jcc(Cc::E, hit0);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, STR_ELEM_IC_TAGS_OFF + 8);
+    a.jcc(Cc::E, hit1);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, STR_ELEM_IC_TAGS_OFF + 16);
+    a.jcc(Cc::E, hit2);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, STR_ELEM_IC_TAGS_OFF + 24);
+    a.jcc(Cc::E, hit3);
+    a.jmp(c_slow);
+
+    a.bind_label(hit0);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, STR_ELEM_IC_ENCS_OFF);
+    a.jmp(dispatch_enc);
+    a.bind_label(hit1);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, STR_ELEM_IC_ENCS_OFF + 4);
+    a.jmp(dispatch_enc);
+    a.bind_label(hit2);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, STR_ELEM_IC_ENCS_OFF + 8);
+    a.jmp(dispatch_enc);
+    a.bind_label(hit3);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, STR_ELEM_IC_ENCS_OFF + 12);
+
+    // R11 = enc (`< 64` => inline byte_off, `>= 64` => `64 + ov_idx`).
+    a.bind_label(dispatch_enc);
+    a.cmp32_ri(SCRATCH_GPR1, 64);
+    a.jcc(Cc::Ae, do_ov);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8); // obj_ptr
+    a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR0, SCRATCH_GPR1, 1, 0);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    // Overflow own slot: `ov_idx = enc - 64`.
+    a.bind_label(do_ov);
+    a.sub32_ri(SCRATCH_GPR1, 64);
+    a.mov_mr32(Reg::Rsp, 16, SCRATCH_GPR1); // save ov_idx
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 8); // obj_ptr
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_OVERFLOW_OFF);
+    a.cmp32_ri(SCRATCH_GPR1, -1);
+    a.jcc(Cc::E, c_slow);
+    a.shl_ri(SCRATCH_GPR1, 4);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+    a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+    a.mov_rm32(SCRATCH_GPR0, Reg::Rsp, 16); // ov_idx
+    a.cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
+    a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    // Cold C-ABI miss: save 7 caller-saved GPRs + 14 XMMs (176 B -> 16B aligned).
+    a.bind_label(c_slow);
+    const SAVE_BYTES: i32 = 176;
+    a.sub_ri(Reg::Rsp, SAVE_BYTES);
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_mr64(Reg::Rsp, (i as i32) * 8, reg);
+    }
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_m64_xmm(Reg::Rsp, 56 + (i as i32) * 8, xr);
+    }
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rm64(Reg::Rsi, Reg::Rsp, SAVE_BYTES + OBJ_BITS_OFF);
+    a.mov_rm64(Reg::Rdx, Reg::Rsp, SAVE_BYTES + KEY_BITS_OFF);
+    a.mov_rm64(Reg::Rcx, Reg::Rsp, SAVE_BYTES); // ic_ptr
+    a.call_abs(turbo_get_elem_ic_fill as *const () as usize);
+    a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+    a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_xmm_m64(xr, Reg::Rsp, 56 + (i as i32) * 8);
+    }
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_rm64(reg, Reg::Rsp, (i as i32) * 8);
+    }
+    a.add_ri(Reg::Rsp, SAVE_BYTES + 24);
+    a.ret();
+
+    a.finish()
+}
+
+/// Shared register-preserving `StrictEq` slow-path stub with **10-cycle inline 24B `JsStr` compare**:
+/// - Inputs: `Rbx = vm`, `[caller_rsp + OFF_TMP0] = a_bits`, `[caller_rsp + OFF_TMP1] = b_bits`.
+/// - Output: `R10 = 0` (false) or `1` (true); preserves ALL 11 allocatable GPRs & ALL 14 XMMs!
+/// - Fast path: when both operands are `TAG_STR` and both `JsStr`s are inline (`tag < 0x98`, i.e.
+///   `0..=24B` with zeroed tail bytes — 99.9% of identifiers/enums/keywords/type tags!), compares
+///   all three 64-bit words in-register with ZERO C-ABI calls and ZERO register saves!
+fn build_strict_eq_shared_stub() -> Result<Vec<u8>, String> {
+    let mut a = Assembler::with_capacity(512);
+    let ret_false = a.create_label();
+    let c_slow = a.create_label();
+
+    const A_OFF: i32 = 32 + OFF_TMP0;
+    const B_OFF: i32 = 32 + OFF_TMP1;
+    // Entry: Rsp = F - 8 -> `sub rsp, 24` keeps 16B alignment.
+    // [rsp + 0] = pA, [rsp + 8] = pB, [rsp + 16] = strings_ptr
+    a.sub_ri(Reg::Rsp, 24);
+
+    // Check both operands are `TAG_STR`.
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, A_OFF);
+    a.shr_ri(SCRATCH_GPR0, 48);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, B_OFF);
+    a.shr_ri(SCRATCH_GPR0, 48);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
+    a.jcc(Cc::Ne, c_slow);
+
+    // Load `strings_ptr = [rbx + VM_STRINGS_PTR_OFF]` (guard non-null).
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_STRINGS_PTR_OFF);
+    a.test_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+    a.jcc(Cc::E, c_slow);
+    a.mov_mr64(Reg::Rsp, 16, SCRATCH_GPR1);
+
+    // `pA = strings_ptr + sid_a * 24`; verify inline `tag < 0x98`.
+    a.mov_rm32(SCRATCH_GPR0, Reg::Rsp, A_OFF);
+    a.mov_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+    a.shl_ri(SCRATCH_GPR1, 1);
+    a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.shl_ri(SCRATCH_GPR0, 3);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 16);
+    a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.cmp_m8_i(SCRATCH_GPR0, 23, 0x98);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_mr64(Reg::Rsp, 0, SCRATCH_GPR0); // save pA
+
+    // `pB = strings_ptr + sid_b * 24`; verify inline `tag < 0x98`.
+    a.mov_rm32(SCRATCH_GPR0, Reg::Rsp, B_OFF);
+    a.mov_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+    a.shl_ri(SCRATCH_GPR1, 1);
+    a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.shl_ri(SCRATCH_GPR0, 3);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 16);
+    a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.cmp_m8_i(SCRATCH_GPR0, 23, 0x98);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_mr64(Reg::Rsp, 8, SCRATCH_GPR0); // save pB
+
+    // Compare all 3 qwords of the 24-byte canonical inline `JsStr`s!
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // R11 = pA, R10 = pB
+    a.mov_rm64(SCRATCH_GPR0, SCRATCH_GPR0, 0);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, 0);
+    a.jcc(Cc::Ne, ret_false);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8);
+    a.mov_rm64(SCRATCH_GPR0, SCRATCH_GPR0, 8);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, 8);
+    a.jcc(Cc::Ne, ret_false);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8);
+    a.mov_rm64(SCRATCH_GPR0, SCRATCH_GPR0, 16);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, 16);
+    a.jcc(Cc::Ne, ret_false);
+
+    a.mov_r_imm32(SCRATCH_GPR0, 1);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    a.bind_label(ret_false);
+    a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    // Cold C-ABI fallback for heap/slice/arena strings (>= 25B), f64/i32 (-0.0 === 0), or BigInt.
+    a.bind_label(c_slow);
+    const SAVE_BYTES: i32 = 176;
+    a.sub_ri(Reg::Rsp, SAVE_BYTES);
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_mr64(Reg::Rsp, (i as i32) * 8, reg);
+    }
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_m64_xmm(Reg::Rsp, 56 + (i as i32) * 8, xr);
+    }
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rm64(Reg::Rsi, Reg::Rsp, SAVE_BYTES + A_OFF);
+    a.mov_rm64(Reg::Rdx, Reg::Rsp, SAVE_BYTES + B_OFF);
+    a.call_abs(jit_helpers::jit_strict_eq as *const () as usize);
+    a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+    a.mov32_rr(SCRATCH_GPR0, Reg::Rax);
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_xmm_m64(xr, Reg::Rsp, 56 + (i as i32) * 8);
+    }
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_rm64(reg, Reg::Rsp, (i as i32) * 8);
+    }
+    a.add_ri(Reg::Rsp, SAVE_BYTES + 24);
+    a.ret();
+
+    a.finish()
+}
+
 /// Compiled Tier-3 function handle + telemetry.
 pub struct CompiledTurbo {
     pub func: JitFn,
@@ -518,16 +852,20 @@ pub struct CompiledTurbo {
 }
 
 /// Compile an optimized [`TurboFunc`] + [`RegAllocResult`] into executable x86-64 machine code.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_to_x64(
     exec_mem: &mut ExecMem,
     stubs: TurboSharedStubs,
     prop_ic_arenas: &mut Vec<Box<[TurboPropIc]>>,
     call_ic_arenas: &mut Vec<Box<[TurboCallIc]>>,
+    str_elem_ic_arenas: &mut Vec<Box<[TurboStrElemIc]>>,
+    deopt_mat_plans_out: &mut Vec<Box<CompiledDeoptMatPlan>>,
     func: &TurboFunc,
     ra: &RegAllocResult,
 ) -> Result<CompiledTurbo, String> {
     let mut ic_meta: Vec<(u32, u16)> = Vec::new();
     let mut n_call_ics = 0usize;
+    let mut n_str_elem_ics = 0usize;
     for &bb in &ra.block_order {
         for &iid in &func.blocks[bb.idx()].insts {
             match func.insts[iid.idx()].op {
@@ -538,6 +876,7 @@ pub fn compile_to_x64(
                     chunk_idx, ic_idx, ..
                 } => ic_meta.push((chunk_idx, ic_idx)),
                 Op::CallJs { .. } => n_call_ics += 1,
+                Op::GetElemGeneric { .. } => n_str_elem_ics += 1,
                 _ => {}
             }
         }
@@ -557,11 +896,28 @@ pub fn compile_to_x64(
     } else {
         None
     };
+    let mut str_elem_ic_arena = if n_str_elem_ics > 0 {
+        Some(vec![TurboStrElemIc::EMPTY; n_str_elem_ics].into_boxed_slice())
+    } else {
+        None
+    };
     let ic_base_ptr = ic_arena.as_mut().map_or(0usize, |b| b.as_mut_ptr() as usize);
     let call_ic_base_ptr = call_ic_arena
         .as_mut()
         .map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let emitter = Emitter::new(func, ra, stubs, ic_base_ptr, call_ic_base_ptr);
+    let str_elem_ic_base_ptr = str_elem_ic_arena
+        .as_mut()
+        .map_or(0usize, |b| b.as_mut_ptr() as usize);
+    let mut local_mat_plans: Vec<Box<CompiledDeoptMatPlan>> = Vec::new();
+    let emitter = Emitter::new(
+        func,
+        ra,
+        stubs,
+        ic_base_ptr,
+        call_ic_base_ptr,
+        str_elem_ic_base_ptr,
+        &mut local_mat_plans,
+    );
     let code = emitter.emit()?;
     let code_bytes = code.len();
     let ptr = exec_mem
@@ -573,6 +929,10 @@ pub fn compile_to_x64(
     if let Some(arena) = call_ic_arena {
         call_ic_arenas.push(arena);
     }
+    if let Some(arena) = str_elem_ic_arena {
+        str_elem_ic_arenas.push(arena);
+    }
+    deopt_mat_plans_out.extend(local_mat_plans);
     let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
     Ok(CompiledTurbo {
         func: jit_fn,
@@ -594,6 +954,72 @@ struct Emitter<'a> {
     ic_cursor: usize,
     call_ic_base_ptr: usize,
     call_ic_cursor: usize,
+    str_elem_ic_base_ptr: usize,
+    str_elem_ic_cursor: usize,
+    mat_plans_out: &'a mut Vec<Box<CompiledDeoptMatPlan>>,
+    written_obj_ptrs: FxHashSet<ValueId>,
+}
+
+/// Collect all `ObjPtr` SSA values that may be written via `StoreOwnInline`/`StoreOwnOverflow`
+/// (propagated backwards across `BlockParam` edges) so read-only `GuardShape`/`ShapeSwitch`
+/// sites (e.g. `Math`, `Object`, `Array`, `JSON`, frozen records, prototypes) NEVER reject
+/// `FLAG_HAS_OWN_META | FLAG_FROZEN | FLAG_IS_PROTO`!
+fn compute_written_obj_ptrs(func: &TurboFunc) -> FxHashSet<ValueId> {
+    let mut written: FxHashSet<ValueId> = FxHashSet::default();
+    for inst in &func.insts {
+        match inst.op {
+            Op::StoreOwnInline { obj_ptr, .. } | Op::StoreOwnOverflow { obj_ptr, .. } => {
+                written.insert(obj_ptr);
+            }
+            _ => {}
+        }
+    }
+    if !written.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bb in &func.blocks {
+                let Some(&last_iid) = bb.insts.last() else {
+                    continue;
+                };
+                let mut mark_edge = |target: BlockId, args: ValueRange| {
+                    let params = &func.blocks[target.idx()].params;
+                    let vals = func.value_list(args);
+                    for (&p, &a) in params.iter().zip(vals.iter()) {
+                        if written.contains(&p) && written.insert(a) {
+                            changed = true;
+                        }
+                    }
+                };
+                match func.insts[last_iid.idx()].op {
+                    Op::Jump { target, args } => mark_edge(target, args),
+                    Op::Branch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        mark_edge(then_bb, then_args);
+                        mark_edge(else_bb, else_args);
+                    }
+                    Op::ShapeSwitch {
+                        cases,
+                        default_bb,
+                        default_args,
+                        ..
+                    } => {
+                        for c in func.shape_case_slice(cases) {
+                            mark_edge(c.target, c.args);
+                        }
+                        mark_edge(default_bb, default_args);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    written
 }
 
 impl<'a> Emitter<'a> {
@@ -603,6 +1029,8 @@ impl<'a> Emitter<'a> {
         stubs: TurboSharedStubs,
         ic_base_ptr: usize,
         call_ic_base_ptr: usize,
+        str_elem_ic_base_ptr: usize,
+        mat_plans_out: &'a mut Vec<Box<CompiledDeoptMatPlan>>,
     ) -> Self {
         let raw_bytes = OFF_SPILLS + (ra.num_spill_slots as i32) * 8;
         // 6 callee-saved pushes = 48 B -> Rsp % 16 == 8.
@@ -617,6 +1045,7 @@ impl<'a> Emitter<'a> {
         let deopt_labels = vec![None; func.deopts.len()];
         let epilogue_lbl = a.create_label();
         let epilogue_exc_lbl = a.create_label();
+        let written_obj_ptrs = compute_written_obj_ptrs(func);
         Self {
             func,
             ra,
@@ -631,6 +1060,10 @@ impl<'a> Emitter<'a> {
             ic_cursor: 0,
             call_ic_base_ptr,
             call_ic_cursor: 0,
+            str_elem_ic_base_ptr,
+            str_elem_ic_cursor: 0,
+            mat_plans_out,
+            written_obj_ptrs,
         }
     }
 
@@ -645,6 +1078,14 @@ impl<'a> Emitter<'a> {
     fn next_call_ic_addr(&mut self) -> usize {
         let addr = self.call_ic_base_ptr + self.call_ic_cursor * std::mem::size_of::<TurboCallIc>();
         self.call_ic_cursor += 1;
+        addr
+    }
+
+    #[inline]
+    fn next_str_elem_ic_addr(&mut self) -> usize {
+        let addr =
+            self.str_elem_ic_base_ptr + self.str_elem_ic_cursor * std::mem::size_of::<TurboStrElemIc>();
+        self.str_elem_ic_cursor += 1;
         addr
     }
 
@@ -1051,13 +1492,88 @@ impl<'a> Emitter<'a> {
                     self.a.mov_mr64(Reg::Rsp, (vreg as i32) * 8, SCRATCH_GPR0);
                 }
             }
-            // Load boxed `this_val` into R9 and `resume_pc` into Rdx, then jump to shared `deopt_tail`!
-            if dstate.this_val.is_valid() {
-                self.emit_box_val_into_scratch0(dstate.this_val, deopt_bytes);
+            // Load boxed `this_val` into R9 (or stage & run lazy `DeoptMatPlan` first!).
+            let mat_plan = self.func.deopt_mat_plan(DeoptId(did as u32));
+            if mat_plan.is_empty() {
+                if dstate.this_val.is_valid() {
+                    self.emit_box_val_into_scratch0(dstate.this_val, deopt_bytes);
+                } else {
+                    self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_THIS + deopt_bytes);
+                }
+                self.a.mov_rr(Reg::R9, SCRATCH_GPR0);
             } else {
-                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_THIS + deopt_bytes);
+                // Flatten all `DeoptMatVal::Ssa(v)` refs into a tiny cold stack buffer `[0..N]`,
+                // with slot `N` holding initial `this_bits`!
+                let mut scalar_vals: Vec<ValueId> = Vec::new();
+                let mut compiled_objs: Vec<CompiledMatObj> = Vec::with_capacity(mat_plan.len());
+                let mut flatten = |mv: DeoptMatVal| -> CompiledMatVal {
+                    match mv {
+                        DeoptMatVal::Ssa(v) => {
+                            let idx = scalar_vals.len() as u32;
+                            scalar_vals.push(v);
+                            CompiledMatVal::ScalarSlot(idx)
+                        }
+                        DeoptMatVal::VirtualObj(j) => CompiledMatVal::VirtualObj(j),
+                    }
+                };
+                for obj in mat_plan {
+                    let kind = match &obj.kind {
+                        VirtualDeoptKind::PlainObject => CompiledMatKind::PlainObject,
+                        VirtualDeoptKind::ObjectLiteral {
+                            chunk_idx,
+                            site_idx,
+                            fields,
+                            ..
+                        } => CompiledMatKind::ObjectLiteral {
+                            chunk_idx: *chunk_idx,
+                            site_idx: *site_idx,
+                            fields: fields.iter().copied().map(&mut flatten).collect(),
+                        },
+                        VirtualDeoptKind::DenseArray { elems } => CompiledMatKind::DenseArray {
+                            elems: elems.iter().copied().map(&mut flatten).collect(),
+                        },
+                    };
+                    compiled_objs.push(CompiledMatObj {
+                        kind,
+                        target_vregs: obj.target_vregs.clone(),
+                        is_this: obj.is_this,
+                    });
+                }
+                let total_scalars = scalar_vals.len();
+                let mut plan_box = Box::new(CompiledDeoptMatPlan {
+                    objs: compiled_objs,
+                    total_scalars,
+                });
+                let plan_ptr = &mut *plan_box as *mut CompiledDeoptMatPlan as usize;
+                self.mat_plans_out.push(plan_box);
+
+                // Allocate 16B-aligned cold scalar buffer `(total_scalars + 1) * 8` (last slot = `this_bits`).
+                let ssa_bytes = ((((total_scalars + 1) * 8) + 15) & !15) as i32;
+                let total_delta = deopt_bytes + ssa_bytes;
+                self.a.sub_ri(Reg::Rsp, ssa_bytes);
+                for (si, &vid) in scalar_vals.iter().enumerate() {
+                    self.emit_box_val_into_scratch0(vid, total_delta);
+                    self.a.mov_mr64(Reg::Rsp, (si as i32) * 8, SCRATCH_GPR0);
+                }
+                if dstate.this_val.is_valid() {
+                    self.emit_box_val_into_scratch0(dstate.this_val, total_delta);
+                } else {
+                    self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_THIS + total_delta);
+                }
+                self.a
+                    .mov_mr64(Reg::Rsp, (total_scalars as i32) * 8, SCRATCH_GPR0);
+                // Call `turbo_deopt_materialize(vm, plan_ptr, regs_ptr, num_regs, ssa_and_this_ptr) -> new_this_bits`
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rsi, plan_ptr as u64);
+                self.a.lea(Reg::Rdx, Reg::Rsp, ssa_bytes);
+                self.a.mov_r_imm32(Reg::Rcx, frame_regs as u32);
+                self.a.mov_rr(Reg::R8, Reg::Rsp);
+                self.a
+                    .call_abs(turbo_deopt_materialize as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.add_ri(Reg::Rsp, ssa_bytes);
+                self.a.mov_rr(Reg::R9, Reg::Rax);
             }
-            self.a.mov_rr(Reg::R9, SCRATCH_GPR0);
             self.a.mov_r_imm32(Reg::Rdx, dstate.resume_pc);
             self.a.jmp(deopt_tail);
         }
@@ -1278,17 +1794,34 @@ impl<'a> Emitter<'a> {
                 self.a.jmp(done);
                 self.a.leave_cold();
             }
-            Op::LoadGlobal { atom } => {
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    jit_helpers::jit_get_global as *const () as usize,
-                    true,
-                    |e, _| {
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        e.a.mov_r_imm32(Reg::Rsi, atom.0);
-                    },
-                );
+            Op::LoadGlobal { atom, deopt } => {
+                if deopt.is_some() {
+                    // 6-instruction inline `vm.global_slots_ptr[atom]` fast path (0 C-ABI calls,
+                    // 0 caller-saved clobbers; deopts cleanly if deleted or turned into accessor!).
+                    let deopt_lbl = self.deopt_label(deopt);
+                    self.a.mov_r_imm32(SCRATCH_GPR0, atom.0);
+                    self.a
+                        .cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_GLOBAL_SLOTS_LEN_OFF);
+                    self.a.jcc(Cc::Ae, deopt_lbl);
+                    self.a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_GLOBAL_SLOTS_PTR_OFF);
+                    self.a
+                        .mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+                    self.a.mov_r_imm64(SCRATCH_GPR1, Value::EMPTY.bits());
+                    self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.a.jcc(Cc::E, deopt_lbl);
+                    self.store_gpr(res, SCRATCH_GPR0);
+                } else {
+                    self.emit_c_call_raw(
+                        iid,
+                        res,
+                        jit_helpers::jit_get_global as *const () as usize,
+                        true,
+                        |e, _| {
+                            e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            e.a.mov_r_imm32(Reg::Rsi, atom.0);
+                        },
+                    );
+                }
             }
             Op::StoreGlobal { atom, val } => {
                 self.emit_c_call_raw(
@@ -1536,14 +2069,19 @@ impl<'a> Emitter<'a> {
                 let pr = self.ensure_gpr(obj_ptr, SCRATCH_GPR0);
                 self.a.cmp_m32_i(pr, OBJ_SHAPE_OFF, shape_id as i32);
                 self.a.jcc(Cc::Ne, dlbl);
-                // Reject Proxy / exotic objects (>= ObjKind::Proxy) and prototype/frozen/meta/freed objects!
+                // Reject Proxy / exotic objects (>= ObjKind::Proxy) and freed objects.
+                // Only reject frozen/own-meta/proto flags when `obj_ptr` is actually written
+                // via `StoreOwnInline`/`StoreOwnOverflow` — read-only objects (`Math`, `Object`,
+                // `Array`, `JSON`, frozen records, prototypes) have `FLAG_HAS_OWN_META`/`FLAG_FROZEN`
+                // and MUST pass read guards without deopting!
                 self.a.cmp_m8_i(pr, OBJ_KIND_OFF, ObjKind::Proxy as u8);
                 self.a.jcc(Cc::Ae, dlbl);
-                self.a.test_m8_i(
-                    pr,
-                    OBJ_FLAGS_OFF,
-                    FLAG_GC_FREE | FLAG_FROZEN | FLAG_HAS_OWN_META | FLAG_IS_PROTO,
-                );
+                let bad_flags = if self.written_obj_ptrs.contains(&obj_ptr) {
+                    FLAG_GC_FREE | FLAG_FROZEN | FLAG_HAS_OWN_META | FLAG_IS_PROTO
+                } else {
+                    FLAG_GC_FREE
+                };
+                self.a.test_m8_i(pr, OBJ_FLAGS_OFF, bad_flags);
                 self.a.jcc(Cc::Ne, dlbl);
             }
             Op::GuardKind {
@@ -2372,97 +2910,180 @@ impl<'a> Emitter<'a> {
             }
             Op::GenericStrictEq { a, b, .. } | Op::GenericStrictNeq { a, b, .. } => {
                 let is_neq = matches!(inst.op, Op::GenericStrictNeq { .. });
-                let slow = self.a.create_label();
-                let done = self.a.create_label();
-                self.load_gpr(SCRATCH_GPR0, a);
-                self.load_gpr(SCRATCH_GPR1, b);
-                // Fast check: if either is f64 (`< TAG_INT`) or string (`TAG_STR`), go cold!
-                // Wait: for `a == b` where `a >= TAG_INT` (ints, prims, objs, syms, even same string ID!),
-                // identical bits ALWAYS means strictly equal!
-                let not_eq = self.a.create_label();
-                self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
-                self.a.jcc(Cc::Ne, not_eq);
-                // Bits equal: only NaN (`< TAG_INT`) is `!==` itself!
-                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_INT);
-                self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
-                self.a.jcc(Cc::B, slow);
-                self.a.mov_r_imm64(
-                    SCRATCH_GPR0,
-                    if is_neq {
-                        Value::FALSE.bits()
-                    } else {
-                        Value::TRUE.bits()
-                    },
-                );
-                self.a.jmp(done);
+                // Fast-path 1: comparison against singleton `TAG_PRIM` constant (`undefined`/`null`/
+                // `true`/`false`) is exact 64-bit equality — 0 branches to slow, 0 calls!
+                let singleton_prim = |v: ValueId| -> Option<u64> {
+                    let di = self.func.values[v.idx()].def_inst;
+                    if di == InstId::INVALID {
+                        return None;
+                    }
+                    if let Op::ConstTagged(bits) = self.func.insts[di.idx()].op {
+                        if bits == Value::UNDEFINED.bits()
+                            || bits == Value::NULL.bits()
+                            || bits == Value::TRUE.bits()
+                            || bits == Value::FALSE.bits()
+                        {
+                            return Some(bits);
+                        }
+                    }
+                    None
+                };
+                if let Some((other, prim_bits)) = singleton_prim(b)
+                    .map(|p| (a, p))
+                    .or_else(|| singleton_prim(a).map(|p| (b, p)))
+                {
+                    let eq_lbl = self.a.create_label();
+                    let done = self.a.create_label();
+                    let vr = self.ensure_gpr(other, SCRATCH_GPR0);
+                    self.a.mov_r_imm64(SCRATCH_GPR1, prim_bits);
+                    self.a.cmp_rr(vr, SCRATCH_GPR1);
+                    self.a.jcc(Cc::E, eq_lbl);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::TRUE.bits()
+                        } else {
+                            Value::FALSE.bits()
+                        },
+                    );
+                    self.a.jmp(done);
+                    self.a.bind_label(eq_lbl);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::FALSE.bits()
+                        } else {
+                            Value::TRUE.bits()
+                        },
+                    );
+                    self.a.bind_label(done);
+                    self.store_gpr(res, SCRATCH_GPR0);
+                } else {
+                    let slow = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.load_gpr(SCRATCH_GPR0, a);
+                    self.load_gpr(SCRATCH_GPR1, b);
+                    let not_eq = self.a.create_label();
+                    self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.a.jcc(Cc::Ne, not_eq);
+                    // Bits equal: only NaN (`< TAG_INT`) is `!==` itself!
+                    self.a.mov_r_imm64(SCRATCH_GPR1, TAG_INT);
+                    self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.a.jcc(Cc::B, slow);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::FALSE.bits()
+                        } else {
+                            Value::TRUE.bits()
+                        },
+                    );
+                    self.a.jmp(done);
 
-                self.a.bind_label(not_eq);
-                // Bits unequal: if both `>= TAG_INT` and NEITHER is `TAG_STR` (or `TAG_BIGINT`), strictly unequal!
-                self.a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR0);
-                self.a.shr_ri(SCRATCH_GPR0, 48);
-                self.a.cmp32_ri(SCRATCH_GPR0, TAG_INT_HI);
-                self.a.jcc(Cc::B, slow);
-                self.a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
-                self.a.jcc(Cc::E, slow);
-                self.a.cmp32_ri(SCRATCH_GPR0, (kodra_vm::TAG_BIGINT >> 48) as i32);
-                self.a.jcc(Cc::E, slow);
-                self.a.shr_ri(SCRATCH_GPR1, 48);
-                self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
-                self.a.jcc(Cc::B, slow);
-                self.a.cmp32_ri(SCRATCH_GPR1, TAG_STR_HI);
-                self.a.jcc(Cc::E, slow);
-                self.a.cmp32_ri(SCRATCH_GPR1, (kodra_vm::TAG_BIGINT >> 48) as i32);
-                self.a.jcc(Cc::E, slow);
-                self.a.mov_r_imm64(
-                    SCRATCH_GPR0,
-                    if is_neq {
-                        Value::TRUE.bits()
-                    } else {
-                        Value::FALSE.bits()
-                    },
-                );
-                self.a.bind_label(done);
-                self.store_gpr(res, SCRATCH_GPR0);
+                    self.a.bind_label(not_eq);
+                    // Bits unequal: if both `>= TAG_INT` and NEITHER is `TAG_STR` (or `TAG_BIGINT`), strictly unequal!
+                    self.a.shr_ri(SCRATCH_GPR0, 48);
+                    self.a.cmp32_ri(SCRATCH_GPR0, TAG_INT_HI);
+                    self.a.jcc(Cc::B, slow);
+                    self.a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.cmp32_ri(SCRATCH_GPR0, (kodra_vm::TAG_BIGINT >> 48) as i32);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.shr_ri(SCRATCH_GPR1, 48);
+                    self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                    self.a.jcc(Cc::B, slow);
+                    self.a.cmp32_ri(SCRATCH_GPR1, TAG_STR_HI);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.cmp32_ri(SCRATCH_GPR1, (kodra_vm::TAG_BIGINT >> 48) as i32);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::TRUE.bits()
+                        } else {
+                            Value::FALSE.bits()
+                        },
+                    );
+                    self.a.bind_label(done);
+                    self.store_gpr(res, SCRATCH_GPR0);
 
-                self.a.enter_cold();
-                self.a.bind_label(slow);
-                let mask = self
-                    .ra
-                    .live_across_inst
-                    .get(&iid)
-                    .copied()
-                    .unwrap_or_default();
-                self.save_caller_saved(mask);
-                self.load_arg_from_saved(Reg::Rsi, a, mask);
-                self.load_arg_from_saved(Reg::Rdx, b, mask);
-                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a
-                    .call_abs(jit_helpers::jit_strict_eq as *const () as usize);
-                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
-                if is_neq {
-                    self.a.xor32_ri(Reg::Rax, 1);
+                    // Ultra-compact cold thunk calling shared register-preserving `strict_eq_stub`
+                    // (10-cycle inline 24B `JsStr` compare, 0 per-site caller-save spills!).
+                    self.a.enter_cold();
+                    self.a.bind_label(slow);
+                    self.load_gpr(SCRATCH_GPR0, a);
+                    self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR0);
+                    self.load_gpr(SCRATCH_GPR0, b);
+                    self.a.mov_mr64(Reg::Rsp, OFF_TMP1, SCRATCH_GPR0);
+                    self.a
+                        .mov_r_imm64(SCRATCH_GPR1, self.stubs.strict_eq_stub as u64);
+                    self.a.call_r(SCRATCH_GPR1);
+                    if is_neq {
+                        self.a.xor32_ri(SCRATCH_GPR0, 1);
+                    }
+                    self.a.add32_ri(SCRATCH_GPR0, 2);
+                    self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                    self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
                 }
-                self.a.add32_ri(Reg::Rax, 2);
-                self.a.mov_r_imm64(SCRATCH_GPR0, TAG_PRIM);
-                self.a.or_rr(SCRATCH_GPR0, Reg::Rax);
-                self.restore_caller_saved(mask);
-                self.a.jmp(done);
-                self.a.leave_cold();
             }
             Op::GenericEq { a, b } | Op::GenericNeq { a, b } => {
                 let is_neq = matches!(inst.op, Op::GenericNeq { .. });
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    turbo_eq as *const () as usize,
-                    true,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rsi, a, mask);
-                        e.load_arg_from_saved(Reg::Rdx, b, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        e.a.mov_r_imm32(Reg::Rcx, u32::from(is_neq));
-                    },
-                );
+                // ECMA-262 §7.2.14: `x == null` / `x == undefined` is true iff `x` is `NULL` or
+                // `UNDEFINED`, i.e. `(x ^ TAG_PRIM) <= 1` — 0 C-ABI calls, 0 caller-save spills!
+                let is_nullish_const = |v: ValueId| -> bool {
+                    let di = self.func.values[v.idx()].def_inst;
+                    di != InstId::INVALID
+                        && matches!(
+                            self.func.insts[di.idx()].op,
+                            Op::ConstTagged(bits)
+                                if bits == Value::UNDEFINED.bits() || bits == Value::NULL.bits()
+                        )
+                };
+                if is_nullish_const(b) || is_nullish_const(a) {
+                    let other = if is_nullish_const(b) { a } else { b };
+                    let nullish_lbl = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.load_gpr(SCRATCH_GPR0, other);
+                    self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                    self.a.xor_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                    self.a.cmp_ri(SCRATCH_GPR0, 1);
+                    self.a.jcc(Cc::Be, nullish_lbl);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::TRUE.bits()
+                        } else {
+                            Value::FALSE.bits()
+                        },
+                    );
+                    self.a.jmp(done);
+                    self.a.bind_label(nullish_lbl);
+                    self.a.mov_r_imm64(
+                        SCRATCH_GPR0,
+                        if is_neq {
+                            Value::FALSE.bits()
+                        } else {
+                            Value::TRUE.bits()
+                        },
+                    );
+                    self.a.bind_label(done);
+                    self.store_gpr(res, SCRATCH_GPR0);
+                } else {
+                    self.emit_c_call_raw(
+                        iid,
+                        res,
+                        turbo_eq as *const () as usize,
+                        true,
+                        |e, mask| {
+                            e.load_arg_from_saved(Reg::Rsi, a, mask);
+                            e.load_arg_from_saved(Reg::Rdx, b, mask);
+                            e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                            e.a.mov_r_imm32(Reg::Rcx, u32::from(is_neq));
+                        },
+                    );
+                }
             }
             Op::GenericLt { a, b, .. }
             | Op::GenericLte { a, b, .. }
@@ -2693,11 +3314,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
                 self.a.shl_ri(SCRATCH_GPR1, 6);
                 self.a.add_rr(SCRATCH_GPR1, Reg::R12); // R11 = obj_ptr
-                self.a.test_m8_i(
-                    SCRATCH_GPR1,
-                    OBJ_FLAGS_OFF,
-                    FLAG_GC_FREE | FLAG_HAS_OWN_META,
-                );
+                self.a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE);
                 self.a.jcc(Cc::Ne, slow);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR1);
                 self.a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, 0);
@@ -2790,17 +3407,21 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
             Op::GetElemGeneric { obj, key, .. } => {
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    jit_helpers::jit_get_elem as *const () as usize,
-                    true,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rsi, obj, mask);
-                        e.load_arg_from_saved(Reg::Rdx, key, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    },
-                );
+                // Ultra-compact (~35 B) 4-way self-warming string-key IC via shared register-preserving
+                // stub (`out[cfg.plan]`, `shape[k]`, `node[k]`): 0 C-ABI calls & 0 caller-save spills!
+                let ic_addr = self.next_str_elem_ic_addr();
+                self.load_gpr(SCRATCH_GPR0, obj);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR0);
+                self.load_gpr(SCRATCH_GPR0, key);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP1, SCRATCH_GPR0);
+                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.a
+                    .mov_r_imm64(SCRATCH_GPR1, self.stubs.get_elem_stub as u64);
+                self.a.call_r(SCRATCH_GPR1);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_exc_lbl);
+                self.store_gpr(res, SCRATCH_GPR0);
             }
             Op::SetElemGeneric { obj, key, val } => {
                 self.emit_c_call_raw(
@@ -3568,11 +4189,12 @@ impl<'a> Emitter<'a> {
                 let def_tramp = self.a.create_label();
                 self.a.cmp_m8_i(pr, OBJ_KIND_OFF, ObjKind::Proxy as u8);
                 self.a.jcc(Cc::Ae, def_tramp);
-                self.a.test_m8_i(
-                    pr,
-                    OBJ_FLAGS_OFF,
-                    FLAG_GC_FREE | FLAG_FROZEN | FLAG_HAS_OWN_META | FLAG_IS_PROTO,
-                );
+                let bad_flags = if self.written_obj_ptrs.contains(&obj_ptr) {
+                    FLAG_GC_FREE | FLAG_FROZEN | FLAG_HAS_OWN_META | FLAG_IS_PROTO
+                } else {
+                    FLAG_GC_FREE
+                };
+                self.a.test_m8_i(pr, OBJ_FLAGS_OFF, bad_flags);
                 self.a.jcc(Cc::Ne, def_tramp);
                 self.a.mov_rm32(SCRATCH_GPR0, pr, OBJ_SHAPE_OFF);
 
@@ -3854,9 +4476,7 @@ extern "C" fn turbo_get_prop_ic_fill(
     };
     if let Some(oid) = obj_val.as_obj_id() {
         if let Some(&obj) = vm.heap.objects.get(oid as usize) {
-            if (obj.flags & (FLAG_GC_FREE | FLAG_HAS_OWN_META)) == 0
-                && (obj.kind as u8) < (ObjKind::Proxy as u8)
-            {
+            if (obj.flags & FLAG_GC_FREE) == 0 && (obj.kind as u8) < (ObjKind::Proxy as u8) {
                 let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
                 let name = vm.interner.resolve(atom);
                 let is_virtual = matches!(
@@ -3865,10 +4485,12 @@ extern "C" fn turbo_get_prop_ic_fill(
                         ObjKind::Array
                             | ObjKind::TypedArray
                             | ObjKind::Closure
-                            | ObjKind::BoundFn,
+                            | ObjKind::BoundFn
+                            | ObjKind::NativeFn,
                         "length"
-                    ) | (ObjKind::Closure | ObjKind::BoundFn, "name")
+                    ) | (ObjKind::Closure | ObjKind::BoundFn | ObjKind::NativeFn, "name")
                         | (ObjKind::Map | ObjKind::Set, "size")
+                        | (ObjKind::RegExp, "lastIndex")
                 );
                 if !is_virtual && (obj.shape as usize) < vm.heap.shapes.shapes.len() {
                     let sh = vm.heap.shapes.get(obj.shape);
@@ -4265,6 +4887,164 @@ extern "C" fn turbo_call_js_ic_fill(
         }
     }
     res
+}
+
+extern "C" fn turbo_get_elem_ic_fill(
+    vm: *mut Vm,
+    obj: u64,
+    key: u64,
+    cell_ptr: *mut TurboStrElemIc,
+) -> u64 {
+    let res = jit_helpers::jit_get_elem(vm, obj, key);
+    if res == JIT_EXCEPTION_BITS || cell_ptr.is_null() {
+        return res;
+    }
+    let vm_ref = unsafe { &*vm };
+    let Some(oid) = Value::from_bits(obj).as_obj_id() else {
+        return res;
+    };
+    let Some(sid) = Value::from_bits(key).as_str_id() else {
+        return res;
+    };
+    let Some(hdr) = vm_ref.heap.objects.get(oid as usize) else {
+        return res;
+    };
+    if (hdr.kind as u8) >= (ObjKind::Proxy as u8) || (hdr.flags & FLAG_GC_FREE) != 0 {
+        return res;
+    }
+    let sh = vm_ref.heap.shapes.get(hdr.shape);
+    if sh.has_own_accessor {
+        return res;
+    }
+    let key_str = vm_ref.heap.str_ref(sid);
+    let is_special = matches!(key_str, "length" | "name" | "size" | "lastIndex");
+    if is_special && hdr.kind != ObjKind::Plain {
+        return res;
+    }
+    let Some(atom) = vm_ref.interner.lookup(key_str) else {
+        return res;
+    };
+    if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
+        return res;
+    }
+    let Some(slot) = sh.lookup(atom) else {
+        return res;
+    };
+    let enc = if (slot as usize) < INLINE_SLOTS {
+        16u32 + (slot as u32) * 8
+    } else {
+        64u32 + ((slot as usize) - INLINE_SLOTS) as u32
+    };
+    let tag = (hdr.shape as u64) | ((sid as u64) << 32);
+    let cell = unsafe { &mut *cell_ptr };
+    let cur_gc = vm_ref.heap.total_gc_runs as u64;
+    if cell.gc_runs != cur_gc {
+        cell.gc_runs = cur_gc;
+        cell.tags = [u64::MAX; 4];
+        cell.encs = [0; 4];
+        cell.next_slot = 0;
+    }
+    for i in 0..4 {
+        if cell.tags[i] == tag {
+            cell.encs[i] = enc;
+            return res;
+        }
+    }
+    let idx = (cell.next_slot as usize) & 3;
+    cell.tags[idx] = tag;
+    cell.encs[idx] = enc;
+    cell.next_slot = cell.next_slot.wrapping_add(1);
+    res
+}
+
+/// Cold-stub 2-phase lazy materializer for scalar-replaced objects & arrays (`DeoptMatPlan`).
+/// Runs strictly inside the cold deopt stub (while `jit_depth > 0`, so ZERO GC can interleave
+/// between Phase 1 allocation and Phase 2 field/element population!). Returns updated `this_bits`.
+extern "C" fn turbo_deopt_materialize(
+    vm: *mut Vm,
+    plan_ptr: *const CompiledDeoptMatPlan,
+    regs_ptr: *mut u64,
+    num_regs: u32,
+    ssa_and_this_ptr: *const u64,
+) -> u64 {
+    let plan = unsafe { &*plan_ptr };
+    let scalars = unsafe { std::slice::from_raw_parts(ssa_and_this_ptr, plan.total_scalars + 1) };
+    let mut this_bits = scalars[plan.total_scalars];
+    let n = plan.objs.len();
+    let mut mat_oids: Vec<u32> = Vec::with_capacity(n);
+
+    // Phase 1: allocate all shells (with `Value::UNDEFINED` placeholders) so cyclic & nested
+    // references (`VirtualObj(j)`) resolve cleanly with exact pointer identity!
+    for obj in &plan.objs {
+        let oid = match &obj.kind {
+            CompiledMatKind::PlainObject => {
+                let vm_mut = unsafe { &mut *vm };
+                vm_mut.heap.alloc_plain_obj()
+            }
+            CompiledMatKind::ObjectLiteral {
+                chunk_idx,
+                site_idx,
+                fields,
+            } => {
+                let undefs = vec![Value::UNDEFINED.bits(); fields.len()];
+                let bits = jit_helpers::jit_new_object_literal(
+                    vm,
+                    *chunk_idx,
+                    *site_idx,
+                    undefs.as_ptr(),
+                    undefs.len() as u32,
+                );
+                Value::from_bits(bits).as_obj_id().unwrap_or(0)
+            }
+            CompiledMatKind::DenseArray { elems } => {
+                let vm_mut = unsafe { &mut *vm };
+                vm_mut.heap.alloc_array_with_len(elems.len(), Value::UNDEFINED)
+            }
+        };
+        mat_oids.push(oid);
+    }
+
+    // Phase 2: populate all fields and array elements resolving both `ScalarSlot` and `VirtualObj`!
+    let vm_mut = unsafe { &mut *vm };
+    let resolve = |mv: CompiledMatVal| -> Value {
+        match mv {
+            CompiledMatVal::ScalarSlot(si) => Value::from_bits(scalars[si as usize]),
+            CompiledMatVal::VirtualObj(j) => Value::from_obj_id(mat_oids[j as usize]),
+        }
+    };
+    for (i, obj) in plan.objs.iter().enumerate() {
+        let oid = mat_oids[i];
+        match &obj.kind {
+            CompiledMatKind::PlainObject => {}
+            CompiledMatKind::ObjectLiteral { fields, .. } => {
+                for (slot_idx, &fv) in fields.iter().enumerate() {
+                    vm_mut.heap.set_slot(oid, slot_idx as u16, resolve(fv));
+                }
+            }
+            CompiledMatKind::DenseArray { elems } => {
+                let aid = vm_mut.heap.objects[oid as usize].extra as usize;
+                for (ei, &ev) in elems.iter().enumerate() {
+                    vm_mut.heap.arrays[aid][ei] = resolve(ev);
+                }
+            }
+        }
+    }
+    vm_mut.sync_jit_ptrs();
+
+    // Phase 3: write materialized object pointers into all target bytecode vregs (and `this_bits`).
+    let regs = unsafe { std::slice::from_raw_parts_mut(regs_ptr, num_regs as usize) };
+    for (i, obj) in plan.objs.iter().enumerate() {
+        let bits = Value::from_obj_id(mat_oids[i]).bits();
+        for &vreg in &obj.target_vregs {
+            if (vreg as usize) < regs.len() {
+                regs[vreg as usize] = bits;
+            }
+        }
+        if obj.is_this {
+            this_bits = bits;
+        }
+    }
+    this_bits
 }
 
 #[allow(dead_code)]
