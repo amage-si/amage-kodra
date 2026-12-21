@@ -209,6 +209,17 @@ pub enum IrOp {
     /// Fast empty-array allocation (`[]`, e.g. escaping `{ value, issues: [] }`) via `jit_new_array_fast`.
     AllocEmptyArray,
 
+    /// Transactional in-place own-slot mutation on a shape-guarded, non-frozen writable `Plain`
+    /// object (emitted ONLY after all read/type/shape guards pass and all allocations succeed,
+    /// right before `Return`, writing directly to inline `[obj + 16 + slot_idx*8]` or overflow
+    /// and marking the L1 generational card table `dirty_cards_ptr[(oid >> 9) & 8191] = 1`).
+    StoreSlot {
+        obj_reg: IrId,
+        slot_idx: u16,
+        val_reg: IrId,
+        is_overflow: bool,
+    },
+
     /// Trace completion returning `IrId`.
     Return(IrId),
 }
@@ -303,6 +314,7 @@ impl ApexTrace {
                 | IrOp::Dispatch2 { .. }
                 | IrOp::DispatchN { .. }
                 | IrOp::MapDenseArraySelf { .. }
+                | IrOp::StoreSlot { .. }
                 | IrOp::Return(_)
         )
     }
@@ -367,6 +379,12 @@ impl ApexTrace {
                 for &e in elems {
                     f(e);
                 }
+            }
+            IrOp::StoreSlot {
+                obj_reg, val_reg, ..
+            } => {
+                f(*obj_reg);
+                f(*val_reg);
             }
         }
     }
@@ -572,6 +590,12 @@ fn remap_op_uses(op: &mut IrOp, remap: &[IrId]) {
             for e in elems.iter_mut() {
                 r(e);
             }
+        }
+        IrOp::StoreSlot {
+            obj_reg, val_reg, ..
+        } => {
+            r(obj_reg);
+            r(val_reg);
         }
     }
 }

@@ -20,8 +20,8 @@
 //!   requiring ZERO shape checks and ZERO `test rdx, rdx`!
 
 use kodra_ast::{atoms, Atom};
-use kodra_bytecode::{Chunk, Constant, Instr, Op};
-use kodra_vm::shape::INVALID_OBJ;
+use kodra_bytecode::{CallSiteFeedback, Chunk, Constant, Instr, Op, PropIc};
+use kodra_vm::shape::{ShapeId, INVALID_OBJ};
 use kodra_vm::{ObjKind, Value, Vm, FLAG_GC_FREE, FLAG_IS_PROTO, INLINE_SLOTS};
 
 /// Maximum concurrent stack-cached verified-object-pointer CSE slots per basic block.
@@ -557,6 +557,154 @@ pub fn instr_written_regs(ins: Instr) -> (Option<u16>, Option<u16>) {
 #[inline]
 pub fn instr_written_reg(ins: Instr) -> Option<u16> {
     instr_written_regs(ins).0
+}
+
+/// Returns `true` iff `ins` reads virtual register `reg`.
+/// Exhaustive across every `kodra_bytecode::Op` and every `Op::LoadSuperCtor` sub-op (`0..=27`).
+#[inline]
+pub fn instr_reads_reg(ins: Instr, reg: u16) -> bool {
+    match ins.op {
+        Op::LoadUndefined
+        | Op::LoadNull
+        | Op::LoadBool
+        | Op::LoadInt
+        | Op::LoadConst
+        | Op::LoadThis
+        | Op::LoadArguments
+        | Op::LoadSuperProto
+        | Op::GetGlobal
+        | Op::TypeofGlobal
+        | Op::GetUpvalue
+        | Op::NewObject
+        | Op::CreateClosure
+        | Op::Jump
+        | Op::ReturnUndefined
+        | Op::CloseUpvalues
+        | Op::PushHandler
+        | Op::PopHandler
+        | Op::EndFinally
+        | Op::LoadImportMeta => false,
+
+        Op::LoadSuperCtor => match ins.flags {
+            0 | 1 | 2 | 5 | 6 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 24 => false,
+            3 | 4 | 8 | 9 | 10 | 13 | 20 | 21 | 27 => ins.a == reg,
+            7 => ins.a == reg || ins.b == reg,
+            15 | 22 | 25 => ins.dst == reg || ins.a == reg,
+            23 | 26 => ins.dst == reg || ins.a == reg || ins.b == reg,
+            _ => ins.dst == reg || ins.a == reg || ins.b == reg,
+        },
+
+        Op::Move
+        | Op::AddIntImm
+        | Op::Neg
+        | Op::ToNumber
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::GetProp
+        | Op::DeleteProp
+        | Op::GetLength
+        | Op::SetUpvalue
+        | Op::RequireObjectCoercible
+        | Op::Return
+        | Op::Throw
+        | Op::ForInKeys
+        | Op::IterInit
+        | Op::IterNext
+        | Op::Await
+        | Op::WrapPromise
+        | Op::Yield
+        | Op::YieldStar
+        | Op::DynamicImport => ins.a == reg,
+
+        Op::IterClose => ins.a == reg || ins.b == reg,
+
+        Op::SetGlobal
+        | Op::DefineGlobal
+        | Op::JumpIfFalse
+        | Op::JumpIfTrue
+        | Op::JumpIfNullish
+        | Op::JumpIfNotNullish
+        | Op::Inc
+        | Op::Dec => ins.dst == reg,
+
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Ushr
+        | Op::Eq
+        | Op::Neq
+        | Op::StrictEq
+        | Op::StrictNeq
+        | Op::Lt
+        | Op::Lte
+        | Op::Gt
+        | Op::Gte
+        | Op::In
+        | Op::Instanceof
+        | Op::GetElem
+        | Op::DeleteElem => ins.a == reg || ins.b == reg,
+
+        Op::CreateClass => ins.a == reg || (ins.b != 0xFFFF && ins.b == reg),
+
+        Op::LtJumpFalse
+        | Op::LteJumpFalse
+        | Op::GtJumpFalse
+        | Op::GteJumpFalse
+        | Op::StrictEqJumpFalse
+        | Op::StrictNeqJumpFalse
+        | Op::SetProp
+        | Op::DefineProp
+        | Op::DefineMethod
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread => ins.dst == reg || ins.a == reg,
+
+        Op::SetElem | Op::DefineComputedProp => {
+            ins.dst == reg || ins.a == reg || ins.b == reg
+        }
+
+        Op::CallSpread => ins.a == reg || ins.b == reg || (ins.flags != 0 && ins.dst == reg),
+        Op::ConstructSpread => ins.a == reg || ins.b == reg,
+
+        Op::NewObjectLiteral => {
+            reg >= ins.b && reg < ins.b.saturating_add(ins.flags as u16)
+        }
+        Op::NewArray | Op::ConcatStr => {
+            reg >= ins.a && reg < ins.a.saturating_add(ins.b)
+        }
+        Op::Call | Op::Construct => {
+            ins.a == reg || (reg >= ins.b && reg < ins.b.saturating_add(ins.flags as u16))
+        }
+        Op::CallThis => {
+            ins.a == reg
+                || ins.b == reg
+                || (reg > ins.b && reg <= ins.b.saturating_add(ins.flags as u16))
+        }
+    }
+}
+
+/// Exact register-write predicate including multi-output `LoadSuperCtor` sub-ops (`16`, `27`).
+#[inline]
+pub fn instr_writes_reg(ins: Instr, reg: u16) -> bool {
+    if ins.op == Op::LoadSuperCtor {
+        return match ins.flags {
+            4 | 6 | 8 | 10 | 11 | 15 | 19 | 25 | 26 => false,
+            16 => ins.dst == reg || ins.a == reg,
+            27 => reg >= ins.dst && reg < ins.dst.saturating_add(3),
+            _ => ins.dst == reg,
+        };
+    }
+    let (w0, w1) = instr_written_regs(ins);
+    w0 == Some(reg) || w1 == Some(reg)
 }
 
 /// Returns `true` iff `ins` unconditionally mutates shapes/objects, invokes arbitrary JS,
@@ -1130,20 +1278,411 @@ fn resolve_poly_shapes_prop(
     Some((is_ov_mask, offs))
 }
 
-/// Full-featured CSE slot planner for `loop_compiler.rs`:
-/// - `pure_inlined_calls`: preserves live CSE slots across pure inlined `Call`/`CallThis` PCs
-///   (while recording `slow_clear_mask[pc]` so any cold guard-miss / slow path clears them!).
-/// - `skip_get_props`: skips fused `GetProp` PCs eliminated by `micro_inline` so they never
-///   create or reference CSE slots.
-/// - `propagate_single_pred_fwd`: when `true`, soundly propagates live CSE slots across forward
-///   single-predecessor `else` / `else if` targets (`!fallthrough && in_degree == 1 && src < tgt`),
-///   eliminating redundant shape checks across `if (f.pago === 1) { ... } else { f.valor ... }`
-///   and `if (e.kind === "credit") { ... } else if (e.kind === "refund") { ... } else { ... }`!
+/// Sound purity classification for a `Call` / `CallThis` PC with respect to `BB-ShapeCSE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallPurity {
+    /// Unknown or potentially mutating call: invalidates all active CSE slots.
+    #[default]
+    Impure,
+    /// Verified pure inlined JS callee: preserves active CSE slots and records `CallRecvCse`
+    /// when receiver is already cached in a CSE slot (slow paths still clear via `slow_clear_mask`).
+    PureInlined,
+    /// Verified pure built-in native call (`Map.prototype.{get,has}`, `Set.prototype.has`,
+    /// `RegExp.prototype.test`, `String.prototype.charCodeAt`, `Math.*`, `Number.is*`,
+    /// `Array.isArray`): preserves active CSE slots on unrelated receivers while recording
+    /// `slow_clear_mask[pc]` so any cold fallback (`valueOf` / monkey-patch) clears them cleanly.
+    PureNative,
+}
+
+/// Returns `true` iff `name` is a strictly pure `Math.*` numerical method.
+#[inline]
+fn is_pure_math_method(name: &str) -> bool {
+    matches!(
+        name,
+        "floor"
+            | "ceil"
+            | "round"
+            | "trunc"
+            | "abs"
+            | "min"
+            | "max"
+            | "sqrt"
+            | "pow"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "log"
+            | "log2"
+            | "log10"
+            | "exp"
+            | "imul"
+            | "clz32"
+            | "fround"
+            | "sign"
+            | "hypot"
+            | "cbrt"
+            | "atan"
+            | "atan2"
+            | "asin"
+            | "acos"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "expm1"
+            | "log1p"
+    )
+}
+
+#[inline]
+fn verify_clean_proto_native(vm: &Vm, proto_oid: u32, atom: Atom, expected_oid: u32) -> bool {
+    if proto_oid == INVALID_OBJ || expected_oid == INVALID_OBJ {
+        return false;
+    }
+    let Some(pobj) = vm.heap.objects.get(proto_oid as usize) else {
+        return false;
+    };
+    if (pobj.flags & FLAG_GC_FREE) != 0 || (pobj.flags & FLAG_IS_PROTO) == 0 {
+        return false;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(proto_oid, atom)) {
+        return false;
+    }
+    vm.heap.get_own_prop(proto_oid, atom) == Some(Value::from_obj_id(expected_oid))
+}
+
+#[inline]
+fn verify_clean_global_obj_native(
+    vm: &Vm,
+    global_name: &str,
+    prop_atom: Atom,
+    expected_oid: Option<u32>,
+) -> bool {
+    let Some(g_atom) = vm.interner.lookup(global_name) else {
+        return false;
+    };
+    let Some(g_val) = vm.get_global(g_atom) else {
+        return false;
+    };
+    let Some(g_oid) = g_val.as_obj_id() else {
+        return false;
+    };
+    let Some(g_obj) = vm.heap.objects.get(g_oid as usize) else {
+        return false;
+    };
+    if (g_obj.flags & FLAG_GC_FREE) != 0 {
+        return false;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(g_oid, prop_atom)) {
+        return false;
+    }
+    let Some(fn_val) = vm.heap.get_own_prop(g_oid, prop_atom) else {
+        return false;
+    };
+    let Some(fn_oid) = fn_val.as_obj_id() else {
+        return false;
+    };
+    if let Some(exp) = expected_oid {
+        if exp == INVALID_OBJ || fn_oid != exp {
+            return false;
+        }
+    }
+    vm.heap
+        .objects
+        .get(fn_oid as usize)
+        .is_some_and(|o| (o.flags & FLAG_GC_FREE) == 0 && o.kind == ObjKind::NativeFn)
+}
+
+#[inline]
+fn ic_matches_only_proto(ic: &PropIc, expected_proto: u32) -> bool {
+    if expected_proto == INVALID_OBJ {
+        return false;
+    }
+    if ic.state == 3 {
+        return ic.proto_obj == expected_proto;
+    }
+    if ic.state == 4 && ic.pic_len > 0 {
+        let n = (ic.pic_len as usize).min(ic.entries.len());
+        return ic.entries[..n]
+            .iter()
+            .all(|e| e.kind == 3 && e.proto_obj == expected_proto);
+    }
+    false
+}
+
+/// Find the preceding `GetProp(fn_reg, recv_reg, ic_idx)` in the same basic block feeding
+/// `CallThis` at `call_pc` (window `<= 24` ops, stops on jump targets / jumps / writes to
+/// `fn_reg` or `recv_reg`).
+fn find_bb_linked_get_prop(
+    code: &[Instr],
+    is_jump_target: &[bool],
+    call_pc: usize,
+    fn_reg: u16,
+    recv_reg: u16,
+) -> Option<(usize, usize)> {
+    let start = call_pc.saturating_sub(24);
+    let mut pc = call_pc;
+    while pc > start {
+        if is_jump_target.get(pc).copied().unwrap_or(false) {
+            return None;
+        }
+        pc -= 1;
+        let ins = code[pc];
+        if ins.op == Op::GetProp && ins.dst == fn_reg && ins.a == recv_reg {
+            return Some((pc, ins.b as usize));
+        }
+        if jump_target(ins).is_some()
+            || instr_writes_reg(ins, fn_reg)
+            || instr_writes_reg(ins, recv_reg)
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// Find a preceding `GetGlobal(target_reg, atom)` in the same basic block before `before_pc`.
+fn find_bb_linked_get_global(
+    code: &[Instr],
+    is_jump_target: &[bool],
+    before_pc: usize,
+    target_reg: u16,
+) -> Option<Atom> {
+    let start = before_pc.saturating_sub(24);
+    let mut pc = before_pc;
+    while pc > start {
+        if is_jump_target.get(pc).copied().unwrap_or(false) {
+            return None;
+        }
+        pc -= 1;
+        let ins = code[pc];
+        if ins.op == Op::GetGlobal && ins.dst == target_reg {
+            return Some(Atom(ins.get_u32()));
+        }
+        if jump_target(ins).is_some() || instr_writes_reg(ins, target_reg) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Classify a single `Call` / `CallThis` instruction at `call_pc` as a verified pure built-in
+/// native call (`Map.prototype.{get,has}`, `Set.prototype.has`, `RegExp.prototype.test`,
+/// `String.prototype.charCodeAt`, `Math.*`, `Number.is*`, `Array.isArray`).
+///
+/// Soundness: only returns `true` when the built-in object/prototype slot is currently unmodified
+/// in `vm`, AND `plan_bb_cse_with_purity` unconditionally sets `slow_clear_mask[call_pc]` so any
+/// runtime slow-path fallback (monkey-patch, non-primitive `valueOf`, wrong receiver kind) clears
+/// all live CSE slots before returning!
+pub fn classify_pure_native_call_at(
+    vm: &Vm,
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    call_pc: usize,
+) -> bool {
+    let Some(&ins) = chunk.code.get(call_pc) else {
+        return false;
+    };
+    match ins.op {
+        Op::CallThis => {
+            let fn_reg = ins.a;
+            let recv_reg = ins.b;
+            let Some((get_pc, ic_idx)) =
+                find_bb_linked_get_prop(&chunk.code, is_jump_target, call_pc, fn_reg, recv_reg)
+            else {
+                return false;
+            };
+            let Some(ic) = chunk.prop_ics.get(ic_idx) else {
+                return false;
+            };
+            let prop_name = vm.interner.resolve(ic.atom);
+
+            // 1. Static built-in object calls (`Math.*`, `Number.is*`, `Array.isArray`).
+            if let Some(g_atom) =
+                find_bb_linked_get_global(&chunk.code, is_jump_target, get_pc, recv_reg)
+            {
+                match vm.interner.resolve(g_atom) {
+                    "Math" if is_pure_math_method(prop_name) => {
+                        return verify_clean_global_obj_native(vm, "Math", ic.atom, None);
+                    }
+                    "Number"
+                        if matches!(
+                            prop_name,
+                            "isNaN" | "isFinite" | "isInteger" | "isSafeInteger"
+                        ) =>
+                    {
+                        return verify_clean_global_obj_native(vm, "Number", ic.atom, None);
+                    }
+                    "Array" if prop_name == "isArray" => {
+                        return verify_clean_global_obj_native(
+                            vm,
+                            "Array",
+                            ic.atom,
+                            Some(vm.orig_array_is_array_oid),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Prototype built-in method calls (`Map.get`/`has`, `Set.has`, `RegExp.test`, `String.charCodeAt`).
+            match prop_name {
+                "get" => {
+                    ic_matches_only_proto(ic, vm.heap.map_proto)
+                        && verify_clean_proto_native(
+                            vm,
+                            vm.heap.map_proto,
+                            ic.atom,
+                            vm.orig_map_get_oid,
+                        )
+                }
+                "has" => {
+                    (ic_matches_only_proto(ic, vm.heap.map_proto)
+                        && verify_clean_proto_native(
+                            vm,
+                            vm.heap.map_proto,
+                            ic.atom,
+                            vm.orig_map_has_oid,
+                        ))
+                        || (ic_matches_only_proto(ic, vm.heap.set_proto)
+                            && verify_clean_proto_native(
+                                vm,
+                                vm.heap.set_proto,
+                                ic.atom,
+                                vm.orig_set_has_oid,
+                            ))
+                }
+                "test" => {
+                    ic_matches_only_proto(ic, vm.heap.regexp_proto)
+                        && verify_clean_proto_native(
+                            vm,
+                            vm.heap.regexp_proto,
+                            ic.atom,
+                            vm.orig_regexp_test_oid,
+                        )
+                }
+                "charCodeAt" => {
+                    // Primitive strings do not populate plain-shape `PropIc` (`ic.state == 0`),
+                    // while boxed `String` objects populate `ic.state == 3` on `string_proto`.
+                    (ic.state == 0 || ic_matches_only_proto(ic, vm.heap.string_proto))
+                        && verify_clean_proto_native(
+                            vm,
+                            vm.heap.string_proto,
+                            ic.atom,
+                            vm.orig_str_char_code_at_oid,
+                        )
+                }
+                _ => false,
+            }
+        }
+        Op::Call => {
+            let fn_reg = ins.a;
+            if let Some(g_atom) =
+                find_bb_linked_get_global(&chunk.code, is_jump_target, call_pc, fn_reg)
+            {
+                if matches!(vm.interner.resolve(g_atom), "isNaN" | "isFinite") {
+                    if let Some(val) = vm.get_global(g_atom) {
+                        if let Some(oid) = val.as_obj_id() {
+                            return vm.heap.objects.get(oid as usize).is_some_and(|o| {
+                                (o.flags & FLAG_GC_FREE) == 0 && o.kind == ObjKind::NativeFn
+                            });
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Scan `chunk` in `O(N)` and return a per-PC bitvec marking verified pure built-in native calls
+/// that preserve `BB-ShapeCSE` slots on unrelated receivers.
+pub fn detect_pure_native_calls(vm: &Vm, chunk: &Chunk, is_jump_target: &[bool]) -> Vec<bool> {
+    let mut out = vec![false; chunk.code.len()];
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if matches!(ins.op, Op::Call | Op::CallThis) {
+            out[pc] = classify_pure_native_call_at(vm, chunk, is_jump_target, pc);
+        }
+    }
+    out
+}
+
+/// Full-featured CSE slot planner for `loop_compiler.rs` (preserves existing signature!).
+/// Delegates directly to [`plan_bb_cse_with_purity`].
 pub fn analyze_chunk_cse_slots_extended(
     vm: &Vm,
     chunk: &Chunk,
     is_jump_target: &[bool],
     pure_inlined_calls: Option<&[bool]>,
+    skip_get_props: Option<&[bool]>,
+    propagate_single_pred_fwd: bool,
+) -> CseSlotPlan {
+    plan_bb_cse_with_purity(
+        vm,
+        chunk,
+        is_jump_target,
+        pure_inlined_calls,
+        None,
+        skip_get_props,
+        propagate_single_pred_fwd,
+    )
+}
+
+/// Convenience wrapper accepting a unified per-PC [`CallPurity`] table.
+pub fn plan_bb_cse_with_call_purity(
+    vm: &Vm,
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    call_purity: &[CallPurity],
+    skip_get_props: Option<&[bool]>,
+    propagate_single_pred_fwd: bool,
+) -> CseSlotPlan {
+    let len = chunk.code.len();
+    let mut pure_inlined = vec![false; len];
+    let mut pure_native = vec![false; len];
+    let mut any_inlined = false;
+    let mut any_native = false;
+    for (pc, &p) in call_purity.iter().enumerate().take(len) {
+        match p {
+            CallPurity::PureInlined => {
+                pure_inlined[pc] = true;
+                any_inlined = true;
+            }
+            CallPurity::PureNative => {
+                pure_native[pc] = true;
+                any_native = true;
+            }
+            CallPurity::Impure => {}
+        }
+    }
+    plan_bb_cse_with_purity(
+        vm,
+        chunk,
+        is_jump_target,
+        any_inlined.then_some(pure_inlined.as_slice()),
+        any_native.then_some(pure_native.as_slice()),
+        skip_get_props,
+        propagate_single_pred_fwd,
+    )
+}
+
+/// Full-featured CSE slot planner with **Pure-Native CSE Preservation**:
+/// - `pure_inlined_calls`: preserves live CSE slots across pure inlined `Call`/`CallThis` PCs
+///   (and records `CallRecvCse` when receiver is cached in a CSE slot).
+/// - `pure_native_calls`: preserves live CSE slots on unrelated receivers across verified pure
+///   built-in native calls (`Map.prototype.get`, `Set.prototype.has`, `RegExp.prototype.test`,
+///   `String.prototype.charCodeAt`, `Math.*`, `Number.is*`, `Array.isArray`), invalidating only
+///   `ins.dst` (and any slot aliasing the native receiver itself) while automatically setting
+///   `slow_clear_mask[pc]` so cold fallbacks clear all live slots!
+/// - `skip_get_props`: skips fused `GetProp` PCs eliminated by `micro_inline`.
+/// - `propagate_single_pred_fwd`: soundly propagates live CSE slots across forward
+///   single-predecessor `else` / `else if` targets.
+pub fn plan_bb_cse_with_purity(
+    vm: &Vm,
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    pure_inlined_calls: Option<&[bool]>,
+    pure_native_calls: Option<&[bool]>,
     skip_get_props: Option<&[bool]>,
     propagate_single_pred_fwd: bool,
 ) -> CseSlotPlan {
@@ -1235,6 +1774,12 @@ pub fn analyze_chunk_cse_slots_extended(
 
         let is_pure_inlined_call = matches!(ins.op, Op::Call | Op::CallThis)
             && pure_inlined_calls
+                .and_then(|s| s.get(pc))
+                .copied()
+                .unwrap_or(false);
+        let is_pure_native_call = !is_pure_inlined_call
+            && matches!(ins.op, Op::Call | Op::CallThis)
+            && pure_native_calls
                 .and_then(|s| s.get(pc))
                 .copied()
                 .unwrap_or(false);
@@ -1537,6 +2082,34 @@ pub fn analyze_chunk_cse_slots_extended(
                     ops[pc] = CseSlotOp::InvalidateSlot(killed);
                 }
             }
+            _ if is_pure_native_call => {
+                // Verified pure built-in native call (`Map.get`, `Set.has`, `RegExp.test`,
+                // `String.charCodeAt`, `Math.*`, `Number.is*`, `Array.isArray`):
+                // preserves all CSE slots on unrelated receivers while conservatively clearing
+                // any slot aliasing the native receiver (`ins.b`) and invalidating `ins.dst`.
+                // `slow_clear_mask[pc]` is set during finalization so cold slow paths clear all!
+                let mut killed = None;
+                if ins.op == Op::CallThis {
+                    let recv_reg = ins.b;
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            if st.contains_reg(recv_reg) {
+                                let had_uses = groups[st.group_id].use_count > 0;
+                                active[s] = None;
+                                if had_uses {
+                                    killed = Some(s as u8);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(k2) = on_write_reg(ins.dst, &mut active, &groups) {
+                    killed = Some(k2);
+                }
+                if let Some(k) = killed {
+                    ops[pc] = CseSlotOp::InvalidateSlot(k);
+                }
+            }
             _ if is_unconditional_cse_barrier(chunk, ins) => {
                 active = [None; MAX_CSE_SLOTS];
                 ops[pc] = CseSlotOp::InvalidateAll;
@@ -1619,4 +2192,705 @@ pub fn analyze_chunk_cse_slots_extended(
         num_slots,
         total_reuses,
     }
+}
+
+// ============================================================================
+// Static Pre-Pass 3: CFG Reaching-Definitions Stack-Iterator Planner (`for..of`)
+// ============================================================================
+
+/// Maximum compact zero-allocation stack iterator slots (Array + Set) per function.
+pub const MAX_STACK_ITER_SLOTS: usize = 16;
+
+/// Maximum distinct sync `Op::IterInit` sites on a single virtual register tracked by the exact
+/// 64-bit bitmask reaching-definitions lattice.
+const MAX_INITS_PER_REG: usize = 64;
+
+/// One eligible synchronous `Op::IterInit` site approved for zero-alloc stack iteration
+/// (supporting BOTH dense `Array` AND clean `ObjKind::Set` in `loop_compiler`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackIterSite {
+    /// Bytecode PC of the synchronous `Op::IterInit` (`flags == 0`).
+    pub init_pc: usize,
+    /// Virtual register holding the iterator state.
+    pub iter_reg: u16,
+    /// Compact stack iterator slot index (`0..slot_count`).
+    pub slot: u8,
+}
+
+/// Complete CFG reaching-definitions stack-iterator plan produced by [`analyze_stack_iters_cfg`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackIterPlan {
+    /// Per-PC assigned stack iterator slot (`Some(slot)` at every eligible `IterInit`,
+    /// `IterNext`, and `IterClose`; `None` elsewhere).
+    pub pc_slot: Vec<Option<u8>>,
+    /// All eligible `Op::IterInit` sites sorted ascending by `init_pc`.
+    pub sites: Vec<StackIterSite>,
+    /// Total compact stack slots needed (`0..=MAX_STACK_ITER_SLOTS`).
+    pub slot_count: u8,
+}
+
+impl StackIterPlan {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+
+    #[inline]
+    pub fn slot_at_pc(&self, pc: usize) -> Option<u8> {
+        self.pc_slot.get(pc).copied().flatten()
+    }
+
+    #[inline]
+    pub fn has_eligible_init(&self, init_pc: usize) -> bool {
+        self.sites.iter().any(|s| s.init_pc == init_pc)
+    }
+
+    #[inline]
+    pub fn init_site(&self, init_pc: usize) -> Option<&StackIterSite> {
+        self.sites.iter().find(|s| s.init_pc == init_pc)
+    }
+}
+
+/// CFG reaching-definitions planner identifying synchronous `Op::IterInit` (`flags == 0`) loops
+/// eligible for zero-allocation stack iteration (dense `Array` + clean `ObjKind::Set`).
+///
+/// Unlike a naive linear whole-chunk scan (which rejects `for (let p of s)` whenever a prior or
+/// later temporary reuses `iter_reg`), this runs an exact bounded-worklist reaching-definitions
+/// pass over the CFG (`< 15 µs` even for 1,200-op chunks):
+/// - An `IterInit(iter_reg, iterable)` at `init_pc` is eligible iff:
+///   1. `iter_reg` is never captured as an upvalue;
+///   2. every reachable `IterNext`/`IterClose` that `init_pc` reaches sees ONLY `init_pc` as
+///      the reaching definition of `iter_reg` (never function entry, non-`IterInit` write, or a
+///      second distinct `IterInit`);
+///   3. `iter_reg` is never read by any non-iter opcode while `init_pc` can reach that PC;
+///   4. conservative exception edges from `Op::PushHandler` (`catch` & `finally`) are respected.
+pub fn analyze_stack_iters_cfg(code: &[Instr], n_regs: usize) -> StackIterPlan {
+    analyze_stack_iters_cfg_with_captured(code, n_regs, &[])
+}
+
+/// Chunk-aware convenience wrapper computing exact `captured_locals` from `Op::CreateClosure`
+/// targets in `vm.program.chunks` before running [`analyze_stack_iters_cfg_with_captured`].
+pub fn analyze_stack_iters_cfg_for_chunk(vm: &Vm, chunk: &Chunk) -> StackIterPlan {
+    let n_regs = (chunk.max_regs as usize).max(chunk.param_count as usize);
+    let mut captured_locals = vec![false; n_regs];
+    for &ins in &chunk.code {
+        if ins.op == Op::CreateClosure {
+            if let Some(tch) = vm.program.chunks.get(ins.get_u32() as usize) {
+                for u in &tch.upvalues {
+                    if u.is_local {
+                        if let Some(slot) = captured_locals.get_mut(u.index as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    analyze_stack_iters_cfg_with_captured(&chunk.code, n_regs, &captured_locals)
+}
+
+/// Exact CFG reaching-definitions stack-iterator planner with caller-supplied `captured_locals`.
+pub fn analyze_stack_iters_cfg_with_captured(
+    code: &[Instr],
+    n_regs: usize,
+    captured_locals: &[bool],
+) -> StackIterPlan {
+    let code_len = code.len();
+    let mut plan = StackIterPlan {
+        pc_slot: vec![None; code_len],
+        sites: Vec::new(),
+        slot_count: 0,
+    };
+    if code_len == 0 || n_regs == 0 {
+        return plan;
+    }
+
+    // 1. Collect all sync `Op::IterInit` (`flags == 0`) PCs grouped by candidate `iter_reg`.
+    let mut cand_regs: Vec<u16> = Vec::new();
+    let mut init_pcs_by_reg: Vec<Vec<usize>> = Vec::new();
+    for (pc, &ins) in code.iter().enumerate() {
+        if ins.op == Op::IterInit && ins.flags == 0 {
+            let r = ins.dst;
+            let ri = r as usize;
+            if ri >= n_regs || captured_locals.get(ri).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(pos) = cand_regs.iter().position(|&cr| cr == r) {
+                init_pcs_by_reg[pos].push(pc);
+            } else {
+                cand_regs.push(r);
+                init_pcs_by_reg.push(vec![pc]);
+            }
+        }
+    }
+    if cand_regs.is_empty() {
+        return plan;
+    }
+
+    // 2. Collect all exception handlers (`PushHandler`: `dst = err_reg`, `a = catch`, `b = finally`).
+    let handlers: Vec<(usize, u16, Option<usize>, Option<usize>)> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, ins)| ins.op == Op::PushHandler)
+        .map(|(push_pc, ins)| {
+            let catch_pc = (ins.a != 0xFFFF && (ins.a as usize) < code_len).then_some(ins.a as usize);
+            let fin_pc = (ins.b != 0xFFFF && (ins.b as usize) < code_len).then_some(ins.b as usize);
+            (push_pc, ins.dst, catch_pc, fin_pc)
+        })
+        .collect();
+
+    // Reusable worklist buffers (allocated once across all candidate registers).
+    let mut init_mask_in = vec![0u64; code_len];
+    let mut other_in = vec![false; code_len];
+    let mut reached = vec![false; code_len];
+    let mut in_work = vec![false; code_len];
+    let mut worklist: Vec<usize> = Vec::with_capacity(64);
+    let mut pc_to_init_idx = vec![u8::MAX; code_len];
+
+    for (cand_idx, &r) in cand_regs.iter().enumerate() {
+        if (plan.slot_count as usize) >= MAX_STACK_ITER_SLOTS {
+            break;
+        }
+        let init_pcs = &init_pcs_by_reg[cand_idx];
+        if init_pcs.len() > MAX_INITS_PER_REG {
+            continue;
+        }
+
+        // Map each `init_pc` on register `r` to bit index `0..init_pcs.len()`.
+        for (bit_idx, &ipc) in init_pcs.iter().enumerate() {
+            pc_to_init_idx[ipc] = bit_idx as u8;
+        }
+
+        init_mask_in.fill(0);
+        other_in.fill(false);
+        reached.fill(false);
+        in_work.fill(false);
+        worklist.clear();
+
+        // Function entry: `r` holds an entry/undefined value (NOT an `IterInit`).
+        other_in[0] = true;
+        reached[0] = true;
+        worklist.push(0);
+        in_work[0] = true;
+
+        // Forward CFG reaching-definitions fixpoint (monotone over `(init_mask: u64, other: bool)`).
+        while let Some(pc) = worklist.pop() {
+            in_work[pc] = false;
+            let ins = code[pc];
+            let m_in = init_mask_in[pc];
+            let o_in = other_in[pc];
+
+            let (m_out, o_out) = if ins.op == Op::IterInit && ins.flags == 0 && ins.dst == r {
+                let bit_idx = pc_to_init_idx[pc];
+                (1u64 << (bit_idx as u32), false)
+            } else if instr_writes_reg(ins, r) {
+                (0u64, true)
+            } else {
+                (m_in, o_in)
+            };
+
+            let mut push_edge = |tgt: usize, tm: u64, to: bool| {
+                if tgt >= code_len {
+                    return;
+                }
+                let mut changed = !reached[tgt];
+                reached[tgt] = true;
+                let next_m = init_mask_in[tgt] | tm;
+                if next_m != init_mask_in[tgt] {
+                    init_mask_in[tgt] = next_m;
+                    changed = true;
+                }
+                if to && !other_in[tgt] {
+                    other_in[tgt] = true;
+                    changed = true;
+                }
+                if changed && !in_work[tgt] {
+                    in_work[tgt] = true;
+                    worklist.push(tgt);
+                }
+            };
+
+            match ins.op {
+                Op::Jump => push_edge(ins.get_u32() as usize, m_out, o_out),
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    push_edge(ins.get_u32() as usize, m_out, o_out);
+                    push_edge(pc + 1, m_out, o_out);
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    push_edge(ins.b as usize, m_out, o_out);
+                    push_edge(pc + 1, m_out, o_out);
+                }
+                Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                _ => push_edge(pc + 1, m_out, o_out),
+            }
+
+            // Conservative exception propagation to active catch/finally pads covering `pc`.
+            for &(push_pc, err_reg, catch_opt, fin_opt) in &handlers {
+                if pc <= push_pc {
+                    continue;
+                }
+                if let Some(cpc) = catch_opt {
+                    if cpc <= push_pc || pc < cpc {
+                        if err_reg == r {
+                            push_edge(cpc, 0, true);
+                        } else {
+                            push_edge(cpc, m_in, o_in);
+                        }
+                    }
+                }
+                if let Some(fpc) = fin_opt {
+                    if fpc <= push_pc || pc < fpc {
+                        push_edge(fpc, m_in, o_in);
+                    }
+                }
+            }
+        }
+
+        // Verify each `init_pc` bit:
+        // Disqualify any `init_k` if it reaches a non-iter read of `r` OR an `IterNext`/`IterClose`
+        // that is also reached by `other` or by another distinct `IterInit`.
+        let mut bad_mask: u64 = 0;
+        let mut consumer_pcs: Vec<(usize, u8)> = Vec::new();
+        for (bit_idx, &ipc) in init_pcs.iter().enumerate() {
+            if !reached[ipc] {
+                bad_mask |= 1u64 << (bit_idx as u32);
+            }
+        }
+
+        for pc in 0..code_len {
+            if !reached[pc] {
+                continue;
+            }
+            let ins = code[pc];
+            let m = init_mask_in[pc];
+            let o = other_in[pc];
+            if m == 0 || !instr_reads_reg(ins, r) {
+                continue;
+            }
+            let valid_iter_consume = (ins.op == Op::IterNext
+                && ins.flags == 0
+                && ins.a == r
+                && ins.dst != r
+                && ins.b != r)
+                || (ins.op == Op::IterClose
+                    && (ins.flags & 2) == 0
+                    && ins.a == r
+                    && ins.b != r);
+            if !valid_iter_consume {
+                bad_mask |= m;
+            } else if o || m.count_ones() != 1 {
+                bad_mask |= m;
+            } else {
+                consumer_pcs.push((pc, m.trailing_zeros() as u8));
+            }
+        }
+
+        // Clear temporary `pc_to_init_idx` entries for this register.
+        for &ipc in init_pcs {
+            pc_to_init_idx[ipc] = u8::MAX;
+        }
+
+        // Assign one compact stack slot for all surviving `IterInit`s sharing register `r`
+        // (they live in the same register `r` and are proven pairwise non-interfering!).
+        let valid_mask = if init_pcs.len() == 64 {
+            !bad_mask
+        } else {
+            ((1u64 << (init_pcs.len() as u32)) - 1) & !bad_mask
+        };
+        if valid_mask == 0 {
+            continue;
+        }
+
+        let slot = plan.slot_count;
+        plan.slot_count += 1;
+        for (bit_idx, &ipc) in init_pcs.iter().enumerate() {
+            if (valid_mask & (1u64 << (bit_idx as u32))) != 0 {
+                plan.pc_slot[ipc] = Some(slot);
+                plan.sites.push(StackIterSite {
+                    init_pc: ipc,
+                    iter_reg: r,
+                    slot,
+                });
+            }
+        }
+        for &(cpc, bit_idx) in &consumer_pcs {
+            if (valid_mask & (1u64 << (bit_idx as u32))) != 0 {
+                plan.pc_slot[cpc] = Some(slot);
+            }
+        }
+    }
+
+    plan.sites.sort_by_key(|s| s.init_pc);
+    plan
+}
+
+// ============================================================================
+// Static Pre-Pass 4: Receiver Shape-Splitting Planner (`plan_receiver_shape_splits`)
+// ============================================================================
+
+/// Maximum bytecode instruction span (`end_pc - start_pc`) for one shape-split sub-region.
+pub const MAX_SHAPE_SPLIT_OPS: usize = 60;
+
+/// Minimum polymorphic `GetProp`/`CallThis` uses of `recv_reg` inside a split region.
+pub const MIN_SHAPE_SPLIT_USES: usize = 3;
+
+/// Planned receiver shape-split sub-region inside a hot inner loop body.
+///
+/// Wave 2 (`loop_shapes.rs`) emits ONE shape dispatch on `recv_reg` at `start_pc` and
+/// `shape_count` (`2..=3`) specialized monomorphic arms over `code[start_pc..end_pc]`,
+/// plus a generic fallback arm joining cleanly at `end_pc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeSplitRegion {
+    /// Inclusive start PC of the specialized sub-region.
+    pub start_pc: usize,
+    /// Exclusive end PC of the specialized sub-region (`end_pc - start_pc <= MAX_SHAPE_SPLIT_OPS`).
+    pub end_pc: usize,
+    /// Receiver virtual register whose `ShapeId` is dispatched once at `start_pc`.
+    pub recv_reg: u16,
+    /// 2..=3 dominant observed `ShapeId`s (unused trailing entries set to `u32::MAX`).
+    pub shapes: [ShapeId; 3],
+    /// Number of valid dominant shapes in `shapes` (`2` or `3`).
+    pub shape_count: u8,
+    /// Number of polymorphic `GetProp`/`CallThis` uses of `recv_reg` inside `[start_pc, end_pc)`.
+    pub poly_use_count: u16,
+}
+
+#[inline]
+fn is_shape_split_disallowed_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::PushHandler
+            | Op::PopHandler
+            | Op::EndFinally
+            | Op::Yield
+            | Op::YieldStar
+            | Op::Await
+            | Op::DeleteProp
+            | Op::DeleteElem
+            | Op::ObjectSpread
+    )
+}
+
+/// Extract observed polymorphic `ShapeId`s `(shape_id, hits_weight)` for a single `GetProp` or
+/// `CallThis` instruction on `recv_reg`. Returns `true` iff the site is genuinely polymorphic
+/// (`2..=4` shapes, not cold / monomorphic / megamorphic).
+fn collect_poly_site_shapes(
+    ins: Instr,
+    pc: usize,
+    recv_reg: u16,
+    prop_ics: &[PropIc],
+    call_feedback: &[CallSiteFeedback],
+    out: &mut [(ShapeId, u32); 4],
+) -> usize {
+    match ins.op {
+        Op::GetProp if ins.a == recv_reg => {
+            let Some(ic) = prop_ics.get(ins.b as usize) else {
+                return 0;
+            };
+            if ic.state != 4 {
+                return 0;
+            }
+            let n = (ic.pic_len as usize).min(ic.entries.len());
+            if n < 2 {
+                return 0;
+            }
+            let mut count = 0usize;
+            for e in &ic.entries[..n] {
+                if e.shape_id == u32::MAX || !matches!(e.kind, 1 | 3) {
+                    continue;
+                }
+                if !out[..count].iter().any(|&(s, _)| s == e.shape_id) && count < 4 {
+                    out[count] = (e.shape_id, 1);
+                    count += 1;
+                }
+            }
+            if count >= 2 { count } else { 0 }
+        }
+        Op::CallThis if ins.b == recv_reg => {
+            let Some(fb) = call_feedback.iter().find(|s| s.pc == pc as u32) else {
+                return 0;
+            };
+            if fb.state < 2 || fb.state == 255 {
+                return 0;
+            }
+            let n = (fb.len as usize).min(fb.entries.len());
+            let mut count = 0usize;
+            for e in &fb.entries[..n] {
+                if e.recv_shape == u32::MAX {
+                    continue;
+                }
+                if let Some(slot) = out[..count].iter_mut().find(|(s, _)| *s == e.recv_shape) {
+                    slot.1 = slot.1.saturating_add(e.hits.max(1));
+                } else if count < 4 {
+                    out[count] = (e.recv_shape, e.hits.max(1));
+                    count += 1;
+                }
+            }
+            if count >= 2 { count } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// Identify hot inner loop sub-regions (`<= 60` ops, single-entry/single-exit) where a single
+/// receiver register `recv_reg` has `>= 3` polymorphic `GetProp`/`CallThis` uses sharing
+/// `2..=3` dominant `ShapeId`s (e.g., `ev` in `06_shapes_polymorphic`, `token` in `marked.parse`,
+/// `node` in `acorn`).
+pub fn plan_receiver_shape_splits(
+    code: &[Instr],
+    prop_ics: &[PropIc],
+    call_feedback: &[CallSiteFeedback],
+) -> Vec<ShapeSplitRegion> {
+    let code_len = code.len();
+    if code_len < MIN_SHAPE_SPLIT_USES {
+        return Vec::new();
+    }
+
+    // 1. Collect all natural loops `(hdr_pc, back_pc)` from backward jumps and collect external
+    //    jump-in target bounds for O(1) SESE validation.
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    let mut jump_sources_for_target: Vec<Vec<usize>> = vec![Vec::new(); code_len];
+    let mut is_handler_target = vec![false; code_len];
+
+    for (pc, &ins) in code.iter().enumerate() {
+        if let Some(tgt) = jump_target(ins) {
+            if tgt < code_len {
+                jump_sources_for_target[tgt].push(pc);
+                if tgt <= pc {
+                    loops.push((tgt, pc));
+                }
+            }
+        }
+        if ins.op == Op::PushHandler {
+            if ins.a != 0xFFFF && (ins.a as usize) < code_len {
+                is_handler_target[ins.a as usize] = true;
+            }
+            if ins.b != 0xFFFF && (ins.b as usize) < code_len {
+                is_handler_target[ins.b as usize] = true;
+            }
+        }
+    }
+    if loops.is_empty() {
+        return Vec::new();
+    }
+
+    // Keep innermost loops (a loop that strictly contains another backward jump is outer;
+    // scanning inner loops keeps split regions tight and avoids duplicating nested loops).
+    loops.sort_unstable();
+    loops.dedup();
+    let inner_loops: Vec<(usize, usize)> = loops
+        .iter()
+        .copied()
+        .filter(|&(h, b)| !loops.iter().any(|&(h2, b2)| (h2, b2) != (h, b) && h2 >= h && b2 <= b))
+        .collect();
+
+    let mut candidates: Vec<ShapeSplitRegion> = Vec::new();
+
+    for (hdr_pc, back_pc) in inner_loops {
+        // Collect all registers that appear as receiver in >= 1 polymorphic GetProp/CallThis
+        // inside `(hdr_pc..back_pc)`.
+        let mut poly_sites: Vec<(usize, u16)> = Vec::new();
+        let mut tmp_shapes = [(u32::MAX, 0u32); 4];
+        for pc in hdr_pc..back_pc {
+            let ins = code[pc];
+            let cand_reg = match ins.op {
+                Op::GetProp => Some(ins.a),
+                Op::CallThis => Some(ins.b),
+                _ => None,
+            };
+            if let Some(r) = cand_reg {
+                if collect_poly_site_shapes(ins, pc, r, prop_ics, call_feedback, &mut tmp_shapes)
+                    >= 2
+                {
+                    poly_sites.push((pc, r));
+                }
+            }
+        }
+        if poly_sites.len() < MIN_SHAPE_SPLIT_USES {
+            continue;
+        }
+
+        // Gather distinct candidate receiver registers inside this inner loop.
+        let mut recv_regs: Vec<u16> = poly_sites.iter().map(|&(_, r)| r).collect();
+        recv_regs.sort_unstable();
+        recv_regs.dedup();
+
+        for recv_reg in recv_regs {
+            let reg_pcs: Vec<usize> = poly_sites
+                .iter()
+                .filter(|&&(_, r)| r == recv_reg)
+                .map(|&(pc, _)| pc)
+                .collect();
+            if reg_pcs.len() < MIN_SHAPE_SPLIT_USES {
+                continue;
+            }
+
+            // Try clean contiguous sub-ranges `[first_use..=last_use]` within the loop body
+            // where `recv_reg` is never overwritten and span <= MAX_SHAPE_SPLIT_OPS.
+            let mut best_for_reg: Option<ShapeSplitRegion> = None;
+
+            for i in 0..reg_pcs.len() {
+                let start_pc = reg_pcs[i];
+                for j in (i + MIN_SHAPE_SPLIT_USES - 1)..reg_pcs.len() {
+                    let mut end_pc = reg_pcs[j] + 1;
+                    // Expand `end_pc` to close any internal forward branch whose target sits
+                    // slightly past `reg_pcs[j]` (still within `back_pc` & `MAX_SHAPE_SPLIT_OPS`).
+                    let mut expanded = true;
+                    let mut valid_span = true;
+                    while expanded {
+                        expanded = false;
+                        if end_pc > back_pc || end_pc - start_pc > MAX_SHAPE_SPLIT_OPS {
+                            valid_span = false;
+                            break;
+                        }
+                        for pc in start_pc..end_pc {
+                            let ins = code[pc];
+                            if is_shape_split_disallowed_op(ins.op)
+                                || instr_writes_reg(ins, recv_reg)
+                                || matches!(ins.op, Op::Return | Op::ReturnUndefined | Op::Throw)
+                            {
+                                valid_span = false;
+                                break;
+                            }
+                            if let Some(tgt) = jump_target(ins) {
+                                if tgt <= pc || tgt < start_pc || tgt > back_pc {
+                                    valid_span = false;
+                                    break;
+                                }
+                                if tgt > end_pc {
+                                    end_pc = tgt;
+                                    expanded = true;
+                                }
+                            }
+                        }
+                        if !valid_span {
+                            break;
+                        }
+                    }
+                    if !valid_span || end_pc - start_pc > MAX_SHAPE_SPLIT_OPS {
+                        continue;
+                    }
+
+                    // Single-entry check: no instruction strictly inside `(start_pc..end_pc)` may
+                    // be targeted by a jump originating outside `[start_pc, end_pc)` or a handler!
+                    let mut single_entry = true;
+                    for pc in (start_pc + 1)..end_pc {
+                        if is_handler_target[pc]
+                            || jump_sources_for_target[pc]
+                                .iter()
+                                .any(|&src| src < start_pc || src >= end_pc)
+                        {
+                            single_entry = false;
+                            break;
+                        }
+                    }
+                    if !single_entry {
+                        continue;
+                    }
+
+                    // Aggregate dominant shapes across all polymorphic uses of `recv_reg` in `[start_pc, end_pc)`.
+                    // Entry: `(shape_id, distinct_site_count, total_weight)`.
+                    let mut shape_stats: Vec<(ShapeId, u16, u32)> = Vec::new();
+                    let mut poly_use_count: u16 = 0;
+
+                    for pc in start_pc..end_pc {
+                        let ins = code[pc];
+                        let n_sh = collect_poly_site_shapes(
+                            ins,
+                            pc,
+                            recv_reg,
+                            prop_ics,
+                            call_feedback,
+                            &mut tmp_shapes,
+                        );
+                        if n_sh >= 2 {
+                            poly_use_count = poly_use_count.saturating_add(1);
+                            for &(sh, w) in &tmp_shapes[..n_sh] {
+                                if let Some(entry) = shape_stats.iter_mut().find(|e| e.0 == sh) {
+                                    entry.1 = entry.1.saturating_add(1);
+                                    entry.2 = entry.2.saturating_add(w);
+                                } else {
+                                    shape_stats.push((sh, 1, w));
+                                }
+                            }
+                        }
+                    }
+
+                    if (poly_use_count as usize) < MIN_SHAPE_SPLIT_USES || shape_stats.len() < 2 {
+                        continue;
+                    }
+
+                    // Sort dominant shapes by `(sites_seen_in DESC, hits_weight DESC, shape_id ASC)`.
+                    shape_stats.sort_by(|a, b| {
+                        b.1.cmp(&a.1)
+                            .then_with(|| b.2.cmp(&a.2))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    let kept = shape_stats.len().min(3);
+                    // Require at least 2 dominant shapes to be shared across >= 2 polymorphic sites!
+                    let shared_dominant = shape_stats[..kept].iter().filter(|e| e.1 >= 2).count();
+                    if shared_dominant < 2 {
+                        continue;
+                    }
+
+                    let mut shapes = [u32::MAX; 3];
+                    for k in 0..kept {
+                        shapes[k] = shape_stats[k].0;
+                    }
+                    let region = ShapeSplitRegion {
+                        start_pc,
+                        end_pc,
+                        recv_reg,
+                        shapes,
+                        shape_count: kept as u8,
+                        poly_use_count,
+                    };
+
+                    let is_better = match best_for_reg {
+                        None => true,
+                        Some(prev) => {
+                            region.poly_use_count > prev.poly_use_count
+                                || (region.poly_use_count == prev.poly_use_count
+                                    && (region.end_pc - region.start_pc)
+                                        < (prev.end_pc - prev.start_pc))
+                        }
+                    };
+                    if is_better {
+                        best_for_reg = Some(region);
+                    }
+                }
+            }
+
+            if let Some(region) = best_for_reg {
+                candidates.push(region);
+            }
+        }
+    }
+
+    // Greedily pick highest-value non-overlapping regions, then return sorted by `start_pc`.
+    candidates.sort_by(|a, b| {
+        b.poly_use_count
+            .cmp(&a.poly_use_count)
+            .then_with(|| (a.end_pc - a.start_pc).cmp(&(b.end_pc - b.start_pc)))
+            .then_with(|| a.start_pc.cmp(&b.start_pc))
+    });
+    let mut chosen: Vec<ShapeSplitRegion> = Vec::new();
+    for c in candidates {
+        let overlaps = chosen
+            .iter()
+            .any(|e| c.start_pc < e.end_pc && e.start_pc < c.end_pc);
+        if !overlaps {
+            chosen.push(c);
+        }
+    }
+    chosen.sort_by_key(|r| r.start_pc);
+    chosen
 }

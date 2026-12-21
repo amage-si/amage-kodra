@@ -19,7 +19,7 @@ use kodra_baseline::exec_mem::ExecMem;
 use kodra_baseline::x64::{Assembler, Cc, Label, Reg};
 use kodra_vm::heap::{
     ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, UpvalueState, FLAG_ARGUMENTS,
-    FLAG_GC_FREE, FLAG_HAS_OWN_META, INLINE_SLOTS,
+    FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, INLINE_SLOTS,
 };
 use kodra_vm::value::{TAG_INT, TAG_OBJ, TAG_PRIM};
 use kodra_vm::{
@@ -47,6 +47,7 @@ const VM_GC_REQUESTED_OFF: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
 const VM_JIT_DEPTH_OFF: i32 = std::mem::offset_of!(Vm, jit_depth) as i32;
 const VM_STRINGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, strings_ptr) as i32;
 const VM_HAS_SPARSE_ARRAYS_OFF: i32 = std::mem::offset_of!(Vm, has_sparse_arrays) as i32;
+const VM_DIRTY_CARDS_PTR_OFF: i32 = std::mem::offset_of!(Vm, dirty_cards_ptr) as i32;
 const VM_MAX_HEAP_BYTES_OFF: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, max_heap_bytes)) as i32;
 const VM_ALLOC_SINCE_GC_OFF: i32 =
@@ -157,6 +158,7 @@ fn is_value_op(op: &IrOp) -> bool {
             | IrOp::GuardFiniteNumber { .. }
             | IrOp::GuardSafeNumber { .. }
             | IrOp::GuardRegExpTest { .. }
+            | IrOp::StoreSlot { .. }
             | IrOp::Return(_)
     )
 }
@@ -1041,6 +1043,57 @@ impl<'a> TraceCompiler<'a> {
                     self.a.jmp(done);
                     self.a.leave_cold();
                     self.rax_holds = Some(id);
+                }
+                IrOp::StoreSlot {
+                    obj_reg,
+                    slot_idx,
+                    val_reg,
+                    is_overflow,
+                } => {
+                    // Load obj bits into Rcx and value bits into R9 safely without clobbering RAX.
+                    self.load_pair(Reg::Rcx, *obj_reg, Reg::R9, *val_reg);
+                    self.invalidate_rax();
+                    self.a.mov32_rr(Reg::R8, Reg::Rcx); // R8 = oid (zero-extended 32->64)
+                    self.a.mov_rr(Reg::Rcx, Reg::R8);
+                    self.a.shl_ri(Reg::Rcx, 6);
+                    self.a.add_rr(Reg::Rcx, Reg::R12); // Rcx = &objects[oid]
+
+                    // Soundness: `Object.freeze` sets `FLAG_FROZEN` without transitioning shape;
+                    // deopt BEFORE writing so frozen objects never get mutated!
+                    self.a.test_m8_i(Reg::Rcx, 5, FLAG_FROZEN);
+                    self.a.jcc(Cc::Ne, self.deopt_lbl);
+
+                    if !*is_overflow && (*slot_idx as usize) < INLINE_SLOTS {
+                        self.a.mov_mr64(
+                            Reg::Rcx,
+                            (16 + (*slot_idx as usize) * 8) as i32,
+                            Reg::R9,
+                        );
+                    } else {
+                        let ov_idx = (*slot_idx as usize)
+                            .checked_sub(INLINE_SLOTS)
+                            .expect("overflow StoreSlot requires slot_idx >= INLINE_SLOTS");
+                        self.a.mov_rm32(Reg::Rdx, Reg::Rcx, 12); // obj.overflow
+                        self.a.cmp32_ri(Reg::Rdx, -1); // NO_OVERFLOW
+                        self.a.jcc(Cc::E, self.deopt_lbl);
+                        self.a.shl_ri(Reg::Rdx, 4); // * 16 (ArrayHeader)
+                        self.a
+                            .mov_rm64(Reg::Rax, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                        self.a.add_rr(Reg::Rdx, Reg::Rax); // &overflow_headers[ov_id]
+                        self.a.mov_r_imm32(Reg::Rax, ov_idx as u32);
+                        self.a.cmp_rm64(Reg::Rax, Reg::Rdx, 8); // ov_idx < hdr.len
+                        self.a.jcc(Cc::Ae, self.deopt_lbl);
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rdx, 0); // hdr.ptr
+                        self.a.mov_mr64(Reg::Rdx, (ov_idx * 8) as i32, Reg::R9);
+                    }
+
+                    // Branchless L1 generational GC write barrier:
+                    // `dirty_cards_ptr[(oid >> 9) & 8191] = 1`
+                    self.a.shr_ri(Reg::R8, 9);
+                    self.a.and32_ri(Reg::R8, 8191);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_DIRTY_CARDS_PTR_OFF);
+                    self.a.mov_r_imm32(Reg::Rax, 1);
+                    self.a.mov_mr8_sib(Reg::Rdx, Reg::R8, 1, 0, Reg::Rax);
                 }
                 IrOp::Return(val) => {
                     self.load_val(Reg::Rax, *val);
