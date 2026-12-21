@@ -3167,6 +3167,7 @@ impl<'a> LoopEmitter<'a> {
                 frame_bytes: frame_bytes as i32,
                 max_direct_depth,
                 objects_ptr_fixed,
+                emit_tier3_check: false,
                 self_kernel_lbl,
                 epilogue_lbl,
                 return_unwind_lbl,

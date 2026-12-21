@@ -19,7 +19,7 @@ use kodra_diag::{Diagnostic, SourceTable, VmStats};
 use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
 use kodra_vm::{
     ChunkProfileEntry, EvalSource, LoadedModule, Vm, JIT_TIER_BASELINE, JIT_TIER_NONE,
-    JIT_TIER_OPT, JIT_TIER_REJECTED,
+    JIT_TIER_OPT, JIT_TIER_REJECTED, JIT_TIER_TURBO,
 };
 use std::fs;
 use std::path::Path;
@@ -305,6 +305,7 @@ fn fallback_interp_chunks(vm: &Vm, top_n: usize) -> Vec<ChunkProfileEntry> {
 
 fn tier_slug(tier: u8) -> &'static str {
     match tier {
+        JIT_TIER_TURBO => "tier3_turbo",
         JIT_TIER_OPT => "tier2_opt",
         JIT_TIER_BASELINE => "baseline",
         JIT_TIER_REJECTED => "rejected",
@@ -315,6 +316,7 @@ fn tier_slug(tier: u8) -> &'static str {
 
 fn tier_label(tier: u8) -> &'static str {
     match tier {
+        JIT_TIER_TURBO => "Tier-3 Turbo",
         JIT_TIER_OPT => "Tier-2 Opt",
         JIT_TIER_BASELINE => "Baseline",
         JIT_TIER_REJECTED => "Rejected",
@@ -615,6 +617,7 @@ fn render_profile_human(
         for r in &rows {
             let tier_padded = format!("{:<w$}", r.tier, w = widths[4]);
             let tier_styled = match r.tier_code {
+                JIT_TIER_TURBO => format!("{bold}{green}{tier_padded}{reset}"),
                 JIT_TIER_OPT => format!("{bold}{green}{tier_padded}{reset}"),
                 JIT_TIER_BASELINE => format!("{cyan}{tier_padded}{reset}"),
                 JIT_TIER_REJECTED => format!("{bold}{red}{tier_padded}{reset}"),

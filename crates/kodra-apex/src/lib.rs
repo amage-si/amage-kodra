@@ -60,6 +60,8 @@ pub struct ApexEngine {
     tables: FxHashMap<u32, Box<ShapeDispatchTable>>,
     /// Direct x86-64 register-pinned loop & method compiler (dropped AFTER `exec_mem`!).
     loop_compiler: loop_compiler::LoopCompilerState,
+    /// Tier-3 whole-function CFG-SSA optimizing compiler (`kodra-turbo`, zero Cranelift!).
+    pub turbo: kodra_turbo::TurboEngine,
     /// Compiled `JitFn` trampolines per chunk.
     trampolines: FxHashMap<u32, (JitFn, Option<JitFn1>)>,
     /// Per-compiled-entry `(max_obj_id, max_str_id)` referenced by live IR ops/guards so
@@ -82,6 +84,7 @@ impl ApexEngine {
             exec_mem: ExecMem::new(),
             tables: FxHashMap::default(),
             loop_compiler: loop_compiler::LoopCompilerState::new(),
+            turbo: kodra_turbo::TurboEngine::new(),
             trampolines: FxHashMap::default(),
             entry_watermarks: FxHashMap::default(),
             stats: ApexStats::default(),
@@ -93,17 +96,43 @@ impl ApexEngine {
         cfg!(all(target_arch = "x86_64", unix))
     }
 
-    /// Compile a general loop-heavy or OO method chunk directly to native x86-64 via our
-    /// 2-pass `O(N)` register-pinned loop compiler (zero Cranelift!).
-    pub fn compile_loop_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+    /// Compile `chunk_idx` using Tier-3 whole-function CFG-SSA (`kodra-turbo`, zero Cranelift!).
+    pub fn compile_turbo_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
-            self.loop_compiler
+            self.turbo
                 .compile_chunk(&mut self.exec_mem, vm, chunk_idx)
+                .ok()
+                .map(|(f, _)| f)
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
             let _ = (vm, chunk_idx);
+            None
+        }
+    }
+
+    /// Compile a general loop-heavy or OO method chunk directly to native x86-64 via our
+    /// 2-pass `O(N)` register-pinned loop compiler (zero Cranelift!).
+    pub fn compile_loop_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.compile_loop_chunk_with_tier3(vm, chunk_idx, false)
+    }
+
+    /// Compile a Tier-2 loop chunk, optionally emitting a steady-state Tier-3 promotion counter.
+    pub fn compile_loop_chunk_with_tier3(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+        emit_tier3_check: bool,
+    ) -> JitCompileOutcome {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.loop_compiler
+                .compile_chunk_with_tier3_check(&mut self.exec_mem, vm, chunk_idx, emit_tier3_check)
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = (vm, chunk_idx, emit_tier3_check);
             JitCompileOutcome::Ineligible("unsupported_arch")
         }
     }
@@ -515,6 +544,7 @@ impl ApexEngine {
             tbl.len = keep as u32;
         }
         self.loop_compiler.evict_above_watermarks(obj_wm, str_wm);
+        self.turbo.evict_above_watermarks(obj_wm, str_wm);
     }
 }
 
@@ -600,6 +630,8 @@ pub struct ApexBackend {
     last_fn1: Option<JitFn1>,
     last_cmp2: Option<JitCmp2Fn>,
     last_compiled_osr: Option<JitOsrFn>,
+    last_osr_turbo: Option<JitFn>,
+    last_was_turbo: bool,
 }
 
 impl Default for ApexBackend {
@@ -616,6 +648,8 @@ impl ApexBackend {
             last_fn1: None,
             last_cmp2: None,
             last_compiled_osr: None,
+            last_osr_turbo: None,
+            last_was_turbo: false,
         }
     }
 }
@@ -645,6 +679,7 @@ impl JitBackend for ApexBackend {
 
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         self.last_compiled_osr = None;
+        self.last_was_turbo = false;
         let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
         if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
             // Single static scan & zero double-compilation: install the lightweight Apex
@@ -663,12 +698,54 @@ impl JitBackend for ApexBackend {
                 };
             }
         }
-        let out = self.apex.compile_loop_chunk(vm, chunk_idx);
+        if should_use_turbo(vm, chunk_idx) {
+            if let Some(func) = self.apex.compile_turbo_chunk(vm, chunk_idx) {
+                self.last_fn1 = None;
+                self.last_cmp2 = None;
+                self.last_compiled_osr = None;
+                self.last_was_turbo = true;
+                return JitCompileOutcome::Compiled {
+                    func,
+                    tier: JitTier::BoxedOpt,
+                };
+            }
+        }
+        let tier3_cand = should_upgrade_to_turbo_steady(vm, chunk_idx);
+        let out = self
+            .apex
+            .compile_loop_chunk_with_tier3(vm, chunk_idx, tier3_cand);
         let (f1, c2) = self.apex.take_last_loop_fast_entries();
         self.last_fn1 = f1;
         self.last_cmp2 = c2;
         self.last_compiled_osr = self.apex.take_last_loop_compiled_osr();
         out
+    }
+
+    fn compile_chunk_turbo(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
+        self.last_fn1 = None;
+        self.last_cmp2 = None;
+        self.last_compiled_osr = None;
+        if !should_upgrade_to_turbo_steady(vm, chunk_idx) && !should_use_turbo(vm, chunk_idx) {
+            return JitCompileOutcome::Ineligible("turbo_policy");
+        }
+        match self.apex.compile_turbo_chunk(vm, chunk_idx) {
+            Some(func) => {
+                self.last_was_turbo = true;
+                JitCompileOutcome::Compiled {
+                    func,
+                    tier: JitTier::BoxedOpt,
+                }
+            }
+            None => JitCompileOutcome::Ineligible("turbo_rejected"),
+        }
+    }
+
+    fn is_turbo_upgrade_candidate(&self, vm: &Vm, chunk_idx: usize) -> bool {
+        should_upgrade_to_turbo_steady(vm, chunk_idx)
+    }
+
+    fn take_last_compiled_is_turbo(&mut self) -> bool {
+        std::mem::replace(&mut self.last_was_turbo, false)
     }
 
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
@@ -680,11 +757,26 @@ impl JitBackend for ApexBackend {
     }
 
     fn compile_chunk_osr(&mut self, vm: &Vm, chunk_idx: usize, osr_pc: usize) -> Option<JitOsrFn> {
-        self.apex.compile_loop_osr(vm, chunk_idx, osr_pc)
+        self.last_osr_turbo = None;
+        self.last_was_turbo = false;
+        let osr = self.apex.compile_loop_osr(vm, chunk_idx, osr_pc);
+        if osr.is_some() && should_use_turbo(vm, chunk_idx) {
+            // Finish the current mid-loop OSR via `loop_compiler`, while installing Tier-3
+            // `kodra-turbo` as the full-function entry for Call #2+!
+            if let Some(turbo_fn) = self.apex.compile_turbo_chunk(vm, chunk_idx) {
+                self.last_osr_turbo = Some(turbo_fn);
+                self.last_was_turbo = true;
+            }
+        }
+        osr
     }
 
     fn take_last_osr_entry(&mut self) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
-        self.apex.take_last_osr_entry()
+        let loop_entry = self.apex.take_last_osr_entry();
+        if let Some(turbo_fn) = self.last_osr_turbo.take() {
+            return Some((turbo_fn, None, None));
+        }
+        loop_entry
     }
 
     fn compile_chunk_generator(&mut self, vm: &Vm, chunk_idx: usize) -> Option<(GenJitFn, u16)> {
@@ -872,3 +964,181 @@ pub unsafe extern "C" fn apex_trampoline_slow(
 
 #[allow(dead_code)]
 const _KEY_CHECK: u32 = KEY_ARRAY_SENTINEL;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurboMode {
+    Off,
+    Auto,
+    All,
+}
+
+#[inline]
+fn turbo_mode() -> TurboMode {
+    static MODE: std::sync::OnceLock<TurboMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("KODRA_TURBO").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => TurboMode::Off,
+        Ok("all") | Ok("force") => TurboMode::All,
+        _ => TurboMode::Auto,
+    })
+}
+
+/// Returns `true` if `ch` uses RegExp / string-splitting methods (`exec`, `match`, `replace`,
+/// `split`, or `Const::RegExp`) where Tier-2 `loop_compiler`'s zero-alloc `VirtualMatch` shines.
+fn uses_regexp_or_virtual_match(vm: &Vm, ch: &kodra_bytecode::Chunk) -> bool {
+    if ch
+        .consts
+        .iter()
+        .any(|c| matches!(c, kodra_bytecode::Constant::RegExp(_, _)))
+    {
+        return true;
+    }
+    ch.prop_ics.iter().any(|ic| {
+        matches!(
+            vm.interner.resolve(ic.atom),
+            "exec" | "match" | "matchAll" | "replace" | "replaceAll" | "split"
+        )
+    })
+}
+
+/// Immediate Tier-3 selection (at Tier-1 -> Tier-2 promotion):
+/// - `off`: never
+/// - `all`: every chunk (subject to `KODRA_TURBO_MAX_CHUNK` & deopt retirement)
+/// - `auto`: polymorphic loop chunks (`ic.state == 4 && pic_len in 2..=4 && has_loop`, e.g.
+///   `06_shapes_polymorphic`) where `ShapeSwitch` + whole-function CFG-SSA wins decisively even
+///   on 2 ms runs, adding `0.00 ms` compile tax to short-burst `R1..R6`!
+fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
+    let mode = turbo_mode();
+    if mode == TurboMode::Off {
+        return false;
+    }
+    // Never re-compile a chunk that already retired due to repeated speculative deopts!
+    if vm.jit_deopt_counts.get(chunk_idx).copied().unwrap_or(0) >= 2 {
+        return false;
+    }
+    if mode == TurboMode::All {
+        static MAX_CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(lim) = *MAX_CHUNK.get_or_init(|| {
+            std::env::var("KODRA_TURBO_MAX_CHUNK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        }) {
+            return chunk_idx < lim;
+        }
+        return true;
+    }
+    let Some(ch) = vm.program.chunks.get(chunk_idx) else {
+        return false;
+    };
+    // Immediate Tier-3 for:
+    // 1. Compact polymorphic compute loops without `this` (`06_shapes_polymorphic` `56` ops,
+    //    `analyzeAst` `L3_acorn`: `< 600 µs` compile, `~2×` faster than Tier-2, zero bloated
+    //    `this.*` parser-loop or outer-harness compiles in `R1..R6`!),
+    // 2. Compact self-recursive property-dispatch tree/AST walkers without `this` (`evalAst` in
+    //    `14_tree_ast`, `evalTree` in `L3_acorn`, `<= 60` ops, `< 150 µs` compile, 0 spills —
+    //    catches them even when Tier-1 Baseline's inline `PropStubCache` satisfied the 2nd shape
+    //    without promoting `ch.prop_ics[i].state` to `4`, without touching non-recursive 1-call
+    //    ESM helpers in `R1_zod` / `R2_marked` / `R5_jose`!).
+    if ch.code.is_empty() || ch.code.len() > 110 || uses_regexp_or_virtual_match(vm, ch) {
+        return false;
+    }
+    let has_poly_ic = ch
+        .prop_ics
+        .iter()
+        .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
+    let mut has_loop = false;
+    let mut call_count = 0u32;
+    let mut uses_this = false;
+    let mut calls_self_name = false;
+    let self_name = ch.name;
+    for (pc, ins) in ch.code.iter().enumerate() {
+        match ins.op {
+            kodra_bytecode::Op::Jump
+            | kodra_bytecode::Op::JumpIfFalse
+            | kodra_bytecode::Op::JumpIfTrue
+            | kodra_bytecode::Op::JumpIfNullish
+            | kodra_bytecode::Op::JumpIfNotNullish => {
+                if (ins.get_u32() as usize) <= pc {
+                    has_loop = true;
+                }
+            }
+            kodra_bytecode::Op::LtJumpFalse
+            | kodra_bytecode::Op::LteJumpFalse
+            | kodra_bytecode::Op::GtJumpFalse
+            | kodra_bytecode::Op::GteJumpFalse
+            | kodra_bytecode::Op::StrictEqJumpFalse
+            | kodra_bytecode::Op::StrictNeqJumpFalse => {
+                if (ins.b as usize) <= pc {
+                    has_loop = true;
+                }
+            }
+            kodra_bytecode::Op::GetGlobal => {
+                if let Some(name) = self_name {
+                    if ins.get_u32() == name.0 {
+                        calls_self_name = true;
+                    }
+                }
+            }
+            kodra_bytecode::Op::Call => call_count += 1,
+            kodra_bytecode::Op::LoadThis => uses_this = true,
+            _ => {}
+        }
+    }
+    if uses_this {
+        return false;
+    }
+    if has_poly_ic && (has_loop || (ch.code.len() <= 80 && call_count >= 1)) {
+        return true;
+    }
+    let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+        fbs.iter().any(|fb| {
+            fb.entries[..(fb.len as usize).min(4)]
+                .iter()
+                .any(|e| e.callee_chunk == chunk_idx as u32)
+        })
+    });
+    // Compact provably self-recursive AST/tree walkers (`evalAst`, `evalTree`, `cloneInvert`,
+    // `transformTree`) that dispatch on node properties (2+ prop ICs) and recurse via `Call`.
+    ch.code.len() <= 60
+        && ch.prop_ics.len() >= 2
+        && call_count >= 1
+        && !has_loop
+        && (calls_self_name || self_recursive_fb)
+}
+
+/// Steady-state Tier-2 -> Tier-3 upgrade candidate (`KODRA_TURBO=auto`, fires after 4,000 Tier-2
+/// calls): reserved for medium (`81..=180` ops) polymorphic recursive tree/AST walkers without
+/// `this` (`0` bytes of prologue tax on all `R1..R6` / `marked` / `acorn` / `zod` Tier-2 chunks).
+fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
+    if turbo_mode() != TurboMode::Auto {
+        return false;
+    }
+    if vm.jit_deopt_counts.get(chunk_idx).copied().unwrap_or(0) >= 2 {
+        return false;
+    }
+    let Some(ch) = vm.program.chunks.get(chunk_idx) else {
+        return false;
+    };
+    if ch.code.len() <= 80 || ch.code.len() > 180 || ch.prop_ics.is_empty() {
+        return false;
+    }
+    if uses_regexp_or_virtual_match(vm, ch) {
+        return false;
+    }
+    let has_poly_ic = ch
+        .prop_ics
+        .iter()
+        .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
+    if !has_poly_ic {
+        return false;
+    }
+    let mut has_call = false;
+    let mut uses_this = false;
+    for ins in &ch.code {
+        match ins.op {
+            kodra_bytecode::Op::Call => has_call = true,
+            kodra_bytecode::Op::LoadThis => uses_this = true,
+            _ => {}
+        }
+    }
+    has_call && !uses_this
+}

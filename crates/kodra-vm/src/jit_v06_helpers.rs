@@ -449,3 +449,25 @@ pub extern "C" fn jit_take_pending_exception(vm: *mut Vm) -> u64 {
     let _ = ObjKind::Error; // keep import used cleanly if needed
     bits
 }
+
+/// Universal cold deoptimization resume entry point for Tier-3 (`kodra-turbo`).
+/// Resumes `chunk_idx` in the interpreter at `resume_pc` with reconstructed bytecode registers
+/// `regs_ptr[0..num_regs]` and `this_bits`, returning the final JS value or `JIT_EXCEPTION_BITS`.
+#[cold]
+#[inline(never)]
+pub extern "C" fn jit_deopt_resume(
+    vm: *mut Vm,
+    chunk_idx: u32,
+    resume_pc: u32,
+    regs_ptr: *const u64,
+    num_regs: u32,
+    this_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let slice = if num_regs == 0 || regs_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(regs_ptr, num_regs as usize) }
+    };
+    vm.resume_from_jit_deopt(chunk_idx as usize, resume_pc as usize, slice, this_bits)
+}

@@ -911,6 +911,7 @@ dependencies = [
  "kodra-diag",
  "kodra-jit",
  "kodra-parser",
+ "kodra-turbo",
  "kodra-vm",
  "kodra-x64",
  "rustc-hash",
@@ -1021,6 +1022,19 @@ dependencies = [
  "kodra-ast",
  "kodra-parser",
  "kodra-vm",
+]
+
+[[package]]
+name = "kodra-turbo"
+version = "0.1.0"
+dependencies = [
+ "kodra-ast",
+ "kodra-bytecode",
+ "kodra-diag",
+ "kodra-parser",
+ "kodra-vm",
+ "kodra-x64",
+ "rustc-hash",
 ]
 
 [[package]]

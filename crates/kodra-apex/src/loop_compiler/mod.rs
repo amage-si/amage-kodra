@@ -185,9 +185,21 @@ impl LoopCompilerState {
         vm: &Vm,
         chunk_idx: usize,
     ) -> JitCompileOutcome {
+        self.compile_chunk_with_tier3_check(exec_mem, vm, chunk_idx, false)
+    }
+
+    /// Compile `chunk_idx` to Tier-2, optionally emitting a 5-instruction prologue countdown
+    /// (`vm.jit_tier_counters_ptr[chunk_idx]`) for steady-state Tier-2 -> Tier-3 promotion.
+    pub fn compile_chunk_with_tier3_check(
+        &mut self,
+        exec_mem: &mut ExecMem,
+        vm: &Vm,
+        chunk_idx: usize,
+        emit_tier3_check: bool,
+    ) -> JitCompileOutcome {
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
-            let _ = (exec_mem, vm, chunk_idx);
+            let _ = (exec_mem, vm, chunk_idx, emit_tier3_check);
             JitCompileOutcome::Ineligible("unsupported_arch")
         }
         #[cfg(all(target_arch = "x86_64", unix))]
@@ -204,7 +216,7 @@ impl LoopCompilerState {
                     tier: JitTier::BoxedOpt,
                 };
             }
-            self.compile_chunk_x64(exec_mem, vm, chunk_idx)
+            self.compile_chunk_x64(exec_mem, vm, chunk_idx, emit_tier3_check)
         }
     }
 
@@ -247,7 +259,7 @@ impl LoopCompilerState {
                 return Some(cached);
             }
             if !self.compiled_chunks.contains_key(&chunk_idx) {
-                match self.compile_chunk_x64(exec_mem, vm, chunk_idx) {
+                match self.compile_chunk_x64(exec_mem, vm, chunk_idx, false) {
                     JitCompileOutcome::Compiled { .. } => {}
                     _ => return None,
                 }
@@ -421,6 +433,8 @@ mod x64_impl {
     const VM_INTERRUPT_WORD_PTR_OFF: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
     const VM_GC_REQUESTED_OFF: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
     const VM_JIT_ENTRY_FLAGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_entry_flags_ptr) as i32;
+    const VM_JIT_TIER_COUNTERS_PTR_OFF: i32 =
+        std::mem::offset_of!(Vm, jit_tier_counters_ptr) as i32;
     const VM_TOTAL_GC_RUNS_OFF: i32 =
         (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, total_gc_runs)) as i32;
     const VM_JIT_FREE_BUF_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_free_buf_ptr) as i32;
@@ -1121,6 +1135,7 @@ mod x64_impl {
         frame_bytes: i32,
         max_direct_depth: usize,
         objects_ptr_fixed: bool,
+        emit_tier3_check: bool,
         self_kernel_lbl: Option<Label>,
         epilogue_lbl: Label,
         return_unwind_lbl: Label,
@@ -1186,6 +1201,7 @@ mod x64_impl {
             exec_mem: &mut ExecMem,
             vm: &Vm,
             chunk_idx: usize,
+            emit_tier3_check: bool,
         ) -> JitCompileOutcome {
             let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
                 return JitCompileOutcome::Ineligible("bad_chunk_idx");
@@ -1456,6 +1472,7 @@ mod x64_impl {
                 frame_bytes: frame_bytes as i32,
                 max_direct_depth,
                 objects_ptr_fixed,
+                emit_tier3_check,
                 self_kernel_lbl,
                 epilogue_lbl,
                 return_unwind_lbl,

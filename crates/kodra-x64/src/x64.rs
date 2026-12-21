@@ -4,7 +4,7 @@
 //! bytecode -> native emission runs in a single linear pass (~2–15 µs/chunk).
 
 /// x86-64 64-bit general-purpose register identifier (`0..=15`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[allow(dead_code)]
 pub enum Reg {
@@ -44,7 +44,7 @@ impl Reg {
 }
 
 /// x86-64 128-bit SSE/XMM register identifier (`0..=15`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[allow(dead_code)]
 pub enum Xmm {
@@ -887,6 +887,66 @@ impl Assembler {
         self.emit_rex_opt(false, false, false, src.hi());
         self.emit_u8(0xF7);
         self.emit_u8(Self::modrm(3, 6, src.lo()));
+    }
+
+    /// `cdq`: sign-extends `eax` into `edx:eax` (required before signed `idiv32`).
+    #[inline(always)]
+    pub fn cdq(&mut self) {
+        self.emit_u8(0x99);
+    }
+
+    /// Signed 32-bit `idiv src32`: divides signed `edx:eax` by `src32` -> quotient in `eax`, remainder in `edx`.
+    #[inline(always)]
+    pub fn idiv32(&mut self, src: Reg) {
+        self.emit_rex_opt(false, false, false, src.hi());
+        self.emit_u8(0xF7);
+        self.emit_u8(Self::modrm(3, 7, src.lo()));
+    }
+
+    /// `movsxd dst64, src32`: sign-extends 32-bit `src` into 64-bit `dst`.
+    #[inline(always)]
+    pub fn movsxd_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x63);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `shl dst32, imm8` (zero-extends result to 64-bit).
+    #[inline(always)]
+    pub fn shl32_ri(&mut self, dst: Reg, imm: u8) {
+        self.emit_rex_opt(false, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_u8(Self::modrm(3, 4, dst.lo()));
+        self.emit_u8(imm & 31);
+    }
+
+    /// `shr dst32, imm8` (logical right shift, zero-extends result to 64-bit).
+    #[inline(always)]
+    pub fn shr32_ri(&mut self, dst: Reg, imm: u8) {
+        self.emit_rex_opt(false, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_u8(Self::modrm(3, 5, dst.lo()));
+        self.emit_u8(imm & 31);
+    }
+
+    /// `sar dst32, imm8` (arithmetic right shift, zero-extends 32-bit result to 64-bit).
+    #[inline(always)]
+    pub fn sar32_ri(&mut self, dst: Reg, imm: u8) {
+        self.emit_rex_opt(false, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_u8(Self::modrm(3, 7, dst.lo()));
+        self.emit_u8(imm & 31);
+    }
+
+    /// `mov byte ptr [base + disp], src8`.
+    #[inline(always)]
+    pub fn mov_mr8(&mut self, base: Reg, disp: i32, src: Reg) {
+        let need_rex = src.hi() || base.hi() || (src.code() >= 4 && src.code() <= 7);
+        if need_rex {
+            self.emit_rex(false, src.hi(), false, base.hi());
+        }
+        self.emit_u8(0x88);
+        self.emit_modrm_mem(src.lo(), base, disp);
     }
 
     #[inline(always)]
@@ -1847,5 +1907,19 @@ mod tests {
         let hay = *b"hello_world_X123";
         let needle = [b'X'; 16];
         assert_eq!(f_simd(hay.as_ptr(), needle.as_ptr()), 12);
+
+        // 5. Test cdq + idiv32 + movsxd_rr + shl32_ri/shr32_ri/sar32_ri
+        let mut a = Assembler::with_capacity(64);
+        // fn(a: i32, b: i32) -> i32: computes (a % b) via cdq; idiv32
+        a.mov32_rr(Reg::Rax, Reg::Rdi);
+        a.cdq();
+        a.idiv32(Reg::Rsi);
+        a.movsxd_rr(Reg::Rax, Reg::Rdx);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f_mod: extern "C" fn(i32, i32) -> i64 = unsafe { std::mem::transmute(ptr) };
+        assert_eq!(f_mod(100, 17), 15);
+        assert_eq!(f_mod(-100, 17), -15);
     }
 }

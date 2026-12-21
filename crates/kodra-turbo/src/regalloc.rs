@@ -1,0 +1,670 @@
+//! Wimmer-Franz Linear Scan Register Allocator for `kodra-turbo`.
+//!
+//! Allocates SSA values across:
+//! - **11 GPRs** (`4` callee-saved `Rbp, R13, R14, R15` + `7` caller-saved `Rax, Rcx, Rdx, Rsi, Rdi, R8, R9`)
+//!   leaving `Rbx` (`vm_ptr`), `R12` (`objects_ptr`), `Rsp`, and scratch `R10`/`R11` dedicated.
+//! - **14 XMMs** (`Xmm0..Xmm13`), leaving `Xmm14`/`Xmm15` dedicated as scratch.
+//!
+//! Features:
+//! - Hot-first loop-contiguous block linearization (cold/deopt blocks moved after hot loops).
+//! - Exact backward SSA liveness including outgoing edge arguments and `DeoptState` snapshots.
+//! - Loop-depth-weighted spill heuristics & callee-saved preference for call-crossing GPRs.
+//! - Per-call exact live caller-saved register bitmasks (so cold-block calls NEVER force hot
+//!   loop XMM/GPR accumulators to spill!).
+//! - Conflict-free **Parallel Move Resolver** with cycle breaking via `R11` / `Xmm15`.
+
+use crate::ir::{BlockId, InstId, Op, Repr, TurboFunc, ValueId};
+use crate::verify::{block_succs, compute_domtree, dominates};
+use kodra_x64::x64::{Reg, Xmm};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Callee-saved allocatable GPRs (survive C-ABI and JS calls with zero save/restore!).
+pub const CALLEE_SAVED_GPRS: [Reg; 4] = [Reg::Rbp, Reg::R13, Reg::R14, Reg::R15];
+
+/// Caller-saved allocatable GPRs.
+pub const CALLER_SAVED_GPRS: [Reg; 7] = [
+    Reg::Rax,
+    Reg::Rcx,
+    Reg::Rdx,
+    Reg::Rsi,
+    Reg::Rdi,
+    Reg::R8,
+    Reg::R9,
+];
+
+/// Full pool of 11 allocatable GPRs (callee-saved first for call-crossing, caller-saved first otherwise).
+pub const ALL_GPRS: [Reg; 11] = [
+    Reg::R8,
+    Reg::R9,
+    Reg::Rcx,
+    Reg::Rdx,
+    Reg::Rsi,
+    Reg::Rdi,
+    Reg::Rax,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+    Reg::Rbp,
+];
+
+/// Full pool of 14 allocatable XMM registers (`Xmm14`/`Xmm15` reserved as scratch).
+pub const ALL_XMMS: [Xmm; 14] = [
+    Xmm::Xmm0,
+    Xmm::Xmm1,
+    Xmm::Xmm2,
+    Xmm::Xmm3,
+    Xmm::Xmm4,
+    Xmm::Xmm5,
+    Xmm::Xmm6,
+    Xmm::Xmm7,
+    Xmm::Xmm8,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+    Xmm::Xmm12,
+    Xmm::Xmm13,
+];
+
+pub const SCRATCH_GPR0: Reg = Reg::R10;
+pub const SCRATCH_GPR1: Reg = Reg::R11;
+pub const SCRATCH_XMM0: Xmm = Xmm::Xmm14;
+pub const SCRATCH_XMM1: Xmm = Xmm::Xmm15;
+
+/// Physical location assigned to one SSA `ValueId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Loc {
+    None,
+    Gpr(Reg),
+    Xmm(Xmm),
+    /// 8-byte stack spill slot index `0..num_spill_slots` (for both GPR and XMM values).
+    Spill(u16),
+}
+
+impl Loc {
+    #[inline(always)]
+    pub const fn is_reg(self) -> bool {
+        matches!(self, Loc::Gpr(_) | Loc::Xmm(_))
+    }
+}
+
+/// Bitmask of caller-saved physical registers live across a specific instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveRegMask {
+    /// Bit `r as u8` set iff GPR `r` is live across this instruction.
+    pub gpr_mask: u16,
+    /// Bit `x as u8` set iff XMM `x` is live across this instruction.
+    pub xmm_mask: u16,
+}
+
+impl LiveRegMask {
+    pub const CALLER_SAVED_GPR_BITS: u16 = (1 << (Reg::Rax as u8))
+        | (1 << (Reg::Rcx as u8))
+        | (1 << (Reg::Rdx as u8))
+        | (1 << (Reg::Rsi as u8))
+        | (1 << (Reg::Rdi as u8))
+        | (1 << (Reg::R8 as u8))
+        | (1 << (Reg::R9 as u8));
+
+    #[inline(always)]
+    pub fn insert_loc(&mut self, loc: Loc) {
+        match loc {
+            Loc::Gpr(r) => self.gpr_mask |= 1u16 << (r as u8),
+            Loc::Xmm(x) => self.xmm_mask |= 1u16 << (x as u8),
+            Loc::None | Loc::Spill(_) => {}
+        }
+    }
+
+    #[inline(always)]
+    pub fn caller_saved_gprs(self) -> u16 {
+        self.gpr_mask & Self::CALLER_SAVED_GPR_BITS
+    }
+}
+
+/// Complete register allocation output consumed by `codegen.rs`.
+#[derive(Clone, Debug)]
+pub struct RegAllocResult {
+    /// Hot-first linearized block order for code emission.
+    pub block_order: Vec<BlockId>,
+    /// Assigned location per `ValueId`.
+    pub locs: Vec<Loc>,
+    /// Number of 8-byte spill slots allocated in the stack frame.
+    pub num_spill_slots: u16,
+    /// Exact live registers across every `InstId` that needs caller-save or fixed-reg protection
+    /// (`clobbers_caller_saved()`, `ModI32Checked`, variable shifts).
+    pub live_across_inst: FxHashMap<InstId, LiveRegMask>,
+    /// Bitmask of callee-saved GPRs (`Rbp`, `R13`, `R14`, `R15`) actually used by this function.
+    pub used_callee_saved_mask: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveInterval {
+    val: ValueId,
+    start: u32,
+    end: u32,
+    is_xmm: bool,
+    crosses_call: bool,
+    loop_weight: u32,
+}
+
+/// Compute hot-first loop-contiguous block ordering (placing `is_cold` blocks at the end).
+pub fn compute_block_order(func: &TurboFunc) -> Vec<BlockId> {
+    let (_, rpo) = compute_domtree(func);
+    let mut hot = Vec::with_capacity(rpo.len());
+    let mut cold = Vec::new();
+    for bb in rpo {
+        if func.blocks[bb.idx()].is_cold {
+            cold.push(bb);
+        } else {
+            hot.push(bb);
+        }
+    }
+    hot.extend(cold);
+    hot
+}
+
+/// Run Linear Scan Register Allocation over `func`.
+pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
+    let block_order = compute_block_order(func);
+    let nb = func.blocks.len();
+    let nv = func.values.len();
+    let (idom, _) = compute_domtree(func);
+
+    // 1. Assign linear positions `[bb_start[bi], bb_end[bi]]` and `inst_pos[iid]`.
+    let mut bb_start = vec![0u32; nb];
+    let mut bb_end = vec![0u32; nb];
+    let mut inst_pos = vec![0u32; func.insts.len()];
+    let mut call_positions: Vec<(u32, InstId)> = Vec::new();
+    let mut clobber_insts: Vec<(u32, InstId)> = Vec::new();
+
+    let mut cur_pos = 0u32;
+    for &bb in &block_order {
+        bb_start[bb.idx()] = cur_pos;
+        cur_pos += 2; // slot for BlockParams at block entry
+        for &iid in &func.blocks[bb.idx()].insts {
+            inst_pos[iid.idx()] = cur_pos;
+            let op = func.insts[iid.idx()].op;
+            if op.clobbers_caller_saved() {
+                call_positions.push((cur_pos, iid));
+                clobber_insts.push((cur_pos, iid));
+            } else if matches!(
+                op,
+                Op::ModI32Checked { .. }
+                    | Op::ShlI32 { .. }
+                    | Op::ShrI32 { .. }
+                    | Op::UshrI32Checked { .. }
+                    | Op::ToBool { .. }
+                    | Op::TruncToI32 { .. }
+                    | Op::GenericStrictEq { .. }
+                    | Op::GenericStrictNeq { .. }
+                    | Op::GenericNot { .. }
+                    | Op::LoadUpvalue { .. }
+                    | Op::StoreUpvalue { .. }
+                    | Op::LoadClosedUpvalue { .. }
+                    | Op::LoadCalleeUpvalue { .. }
+                    | Op::StoreCalleeUpvalue { .. }
+                    | Op::GetPropGeneric { .. }
+                    | Op::SetPropGeneric { .. }
+                    | Op::GetLengthGeneric { .. }
+                    | Op::NewObjectLiteral { .. }
+                    | Op::NewObject
+                    | Op::NewEmptyArray
+                    | Op::RequireObjectCoercible { .. }
+            ) {
+                clobber_insts.push((cur_pos, iid));
+            }
+            cur_pos += 2;
+        }
+        bb_end[bb.idx()] = cur_pos;
+    }
+
+    // 2. Exact backward SSA liveness (`live_in[bi]`, `live_out[bi]`) over `ValueId`.
+    //    For block parameters: `target.params` are defined at `target` entry (so NOT live_in
+    //    into predecessors' edges as target's param ValueId; instead the edge argument ValueIds
+    //    passed by `bb`'s terminator ARE live_out/used at `bb`'s terminator!).
+    let mut live_in: Vec<FxHashSet<ValueId>> = vec![FxHashSet::default(); nb];
+    let mut live_out: Vec<FxHashSet<ValueId>> = vec![FxHashSet::default(); nb];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in block_order.iter().rev() {
+            let mut out: FxHashSet<ValueId> = FxHashSet::default();
+            for succ in block_succs(func, bb) {
+                // Values live into `succ` EXCEPT `succ`'s own BlockParams (those are fed by edge args).
+                for &v in &live_in[succ.idx()] {
+                    if !(func.values[v.idx()].def_block == succ
+                        && func.values[v.idx()].param_index != u16::MAX)
+                    {
+                        out.insert(v);
+                    }
+                }
+            }
+            let mut cur = out.clone();
+            for &iid in func.blocks[bb.idx()].insts.iter().rev() {
+                let res = func.insts[iid.idx()].result;
+                if res.is_valid() {
+                    cur.remove(&res);
+                }
+                func.for_each_use(iid, true, |v| {
+                    if func.values[v.idx()].repr != Repr::Void {
+                        cur.insert(v);
+                    }
+                });
+            }
+            // BlockParams of `bb` are defined at `bb` entry, so keep them in `live_in[bb]`
+            // (already filtered out when propagating to predecessors above).
+            for &p in &func.blocks[bb.idx()].params {
+                if func.values[p.idx()].repr != Repr::Void {
+                    cur.insert(p);
+                }
+            }
+            if cur != live_in[bb.idx()] || out != live_out[bb.idx()] {
+                live_in[bb.idx()] = cur;
+                live_out[bb.idx()] = out;
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Build conservative contiguous live intervals `[start, end]` for every non-Void value.
+    let mut iv_start = vec![u32::MAX; nv];
+    let mut iv_end = vec![0u32; nv];
+    let mut iv_weight = vec![1u32; nv];
+
+    let mut touch = |v: ValueId, pos: u32, weight: u32| {
+        let i = v.idx();
+        if i < nv && func.values[i].repr != Repr::Void {
+            if pos < iv_start[i] {
+                iv_start[i] = pos;
+            }
+            if pos > iv_end[i] {
+                iv_end[i] = pos;
+            }
+            iv_weight[i] = iv_weight[i].saturating_add(weight);
+        }
+    };
+
+    // Precompute loop span `[loop_start..loop_end]` for backedges so loop-carried values extend
+    // across the entire loop range in linear order!
+    let mut header_max_end: FxHashMap<BlockId, u32> = FxHashMap::default();
+    for &bb in &block_order {
+        for succ in block_succs(func, bb) {
+            if dominates(&idom, succ, bb) {
+                let e = header_max_end.entry(succ).or_insert(0);
+                *e = (*e).max(bb_end[bb.idx()]);
+            }
+        }
+    }
+
+    for &bb in &block_order {
+        let bstart = bb_start[bb.idx()];
+        let bend = bb_end[bb.idx()];
+        let w = 1u32 << (func.blocks[bb.idx()].loop_depth.min(4) * 3);
+
+        for &p in &func.blocks[bb.idx()].params {
+            touch(p, bstart, w);
+            touch(p, bstart + 1, 0);
+        }
+        for &v in &live_out[bb.idx()] {
+            touch(v, bstart, 0);
+            touch(v, bend, 0);
+        }
+        if let Some(&loop_end) = header_max_end.get(&bb) {
+            for &v in &live_in[bb.idx()] {
+                touch(v, bstart, w);
+                touch(v, loop_end, 0);
+            }
+        }
+        for &iid in &func.blocks[bb.idx()].insts {
+            let pos = inst_pos[iid.idx()];
+            let res = func.insts[iid.idx()].result;
+            if res.is_valid() {
+                touch(res, pos, w);
+                touch(res, pos + 1, 0);
+            }
+            // Normal operand uses get full loop weight.
+            func.for_each_use(iid, false, |v| {
+                touch(v, pos, w);
+            });
+            // Deopt snapshot uses: extend end to `pos + 1` so `res` NEVER clobbers a deopt-live
+            // operand before a guard/overflow check fires, with weight=0 so cold deopt vars
+            // (like `LoadThis`/`LoadArg`) never steal GPRs from hot loop variables!
+            let did = func.insts[iid.idx()].op.deopt_id();
+            if did.is_some() {
+                let d = &func.deopts[did.idx()];
+                if d.this_val.is_valid() {
+                    touch(d.this_val, pos + 1, 0);
+                }
+                for &(_, v) in &d.vregs {
+                    if v.is_valid() {
+                        touch(v, pos + 1, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Separate GPR and XMM intervals & detect `crosses_call`.
+    let mut gpr_intervals = Vec::new();
+    let mut xmm_intervals = Vec::new();
+    for vi in 0..nv {
+        let repr = func.values[vi].repr;
+        if repr == Repr::Void || iv_start[vi] == u32::MAX {
+            continue;
+        }
+        let s = iv_start[vi];
+        let e = iv_end[vi].max(s + 1);
+        let crosses_call = call_positions
+            .iter()
+            .any(|&(cpos, _)| s < cpos && e > cpos);
+        // Penalize pure constant defs and deopt-only entry inputs so they NEVER evict hot loop vars!
+        let def_op = if func.values[vi].def_inst != InstId::INVALID {
+            Some(func.insts[func.values[vi].def_inst.idx()].op)
+        } else {
+            None
+        };
+        let is_const = matches!(
+            def_op,
+            Some(Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) | Op::ConstTagged(_))
+        );
+        let loop_weight = if is_const {
+            1
+        } else if matches!(def_op, Some(Op::LoadThis | Op::LoadArg { .. })) && iv_weight[vi] <= 2 {
+            1
+        } else if func.values[vi].param_index != u16::MAX {
+            iv_weight[vi].saturating_mul(4)
+        } else {
+            iv_weight[vi]
+        };
+        let iv = LiveInterval {
+            val: ValueId(vi as u32),
+            start: s,
+            end: e,
+            is_xmm: repr.is_xmm(),
+            crosses_call,
+            loop_weight,
+        };
+        if iv.is_xmm {
+            xmm_intervals.push(iv);
+        } else {
+            gpr_intervals.push(iv);
+        }
+    }
+
+    let mut locs = vec![Loc::None; nv];
+    let mut next_spill = 0u16;
+    let mut used_callee_saved_mask = 0u16;
+
+    // 5. Linear Scan for GPRs (11 physical registers: prefer callee-saved for call-crossing!).
+    gpr_intervals.sort_by_key(|iv| (iv.start, iv.end, iv.val.0));
+    {
+        let mut active: Vec<(LiveInterval, Reg)> = Vec::with_capacity(ALL_GPRS.len());
+        let mut free_callee: Vec<Reg> = CALLEE_SAVED_GPRS.iter().copied().rev().collect();
+        let mut free_caller: Vec<Reg> = CALLER_SAVED_GPRS.iter().copied().rev().collect();
+
+        for iv in gpr_intervals {
+            // Expire finished intervals.
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].0.end <= iv.start {
+                    let (_, reg) = active.swap_remove(i);
+                    if CALLEE_SAVED_GPRS.contains(&reg) {
+                        free_callee.push(reg);
+                    } else {
+                        free_caller.push(reg);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+
+            let chosen = if iv.crosses_call {
+                free_callee.pop().or_else(|| free_caller.pop())
+            } else {
+                free_caller.pop().or_else(|| free_callee.pop())
+            };
+
+            if let Some(reg) = chosen {
+                locs[iv.val.idx()] = Loc::Gpr(reg);
+                if CALLEE_SAVED_GPRS.contains(&reg) {
+                    used_callee_saved_mask |= 1u16 << (reg as u8);
+                }
+                active.push((iv, reg));
+            } else {
+                // Spill heuristic: spill the interval with lowest priority (furthest end / lowest loop weight).
+                let mut spill_idx = None;
+                let mut best_end = iv.end;
+                for (ai, (aiv, _)) in active.iter().enumerate() {
+                    if aiv.end > best_end && aiv.loop_weight <= iv.loop_weight.saturating_mul(2) {
+                        best_end = aiv.end;
+                        spill_idx = Some(ai);
+                    }
+                }
+                if let Some(si) = spill_idx {
+                    let (victim, reg) = active.swap_remove(si);
+                    let slot = next_spill;
+                    next_spill += 1;
+                    locs[victim.val.idx()] = Loc::Spill(slot);
+                    locs[iv.val.idx()] = Loc::Gpr(reg);
+                    if CALLEE_SAVED_GPRS.contains(&reg) {
+                        used_callee_saved_mask |= 1u16 << (reg as u8);
+                    }
+                    active.push((iv, reg));
+                } else {
+                    let slot = next_spill;
+                    next_spill += 1;
+                    locs[iv.val.idx()] = Loc::Spill(slot);
+                }
+            }
+        }
+    }
+
+    // 6. Linear Scan for XMMs (14 physical registers: Xmm0..Xmm13!).
+    xmm_intervals.sort_by_key(|iv| (iv.start, iv.end, iv.val.0));
+    {
+        let mut active: Vec<(LiveInterval, Xmm)> = Vec::with_capacity(ALL_XMMS.len());
+        let mut free_xmm: Vec<Xmm> = ALL_XMMS.iter().copied().rev().collect();
+
+        for iv in xmm_intervals {
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].0.end <= iv.start {
+                    let (_, reg) = active.swap_remove(i);
+                    free_xmm.push(reg);
+                } else {
+                    i += 1;
+                }
+            }
+
+            if let Some(reg) = free_xmm.pop() {
+                locs[iv.val.idx()] = Loc::Xmm(reg);
+                active.push((iv, reg));
+            } else {
+                let mut spill_idx = None;
+                let mut best_end = iv.end;
+                for (ai, (aiv, _)) in active.iter().enumerate() {
+                    if aiv.end > best_end && aiv.loop_weight <= iv.loop_weight.saturating_mul(2) {
+                        best_end = aiv.end;
+                        spill_idx = Some(ai);
+                    }
+                }
+                if let Some(si) = spill_idx {
+                    let (victim, reg) = active.swap_remove(si);
+                    let slot = next_spill;
+                    next_spill += 1;
+                    locs[victim.val.idx()] = Loc::Spill(slot);
+                    locs[iv.val.idx()] = Loc::Xmm(reg);
+                    active.push((iv, reg));
+                } else {
+                    let slot = next_spill;
+                    next_spill += 1;
+                    locs[iv.val.idx()] = Loc::Spill(slot);
+                }
+            }
+        }
+    }
+
+    // 7. Compute exact live physical registers across every call / fixed-reg instruction.
+    let mut live_across_inst: FxHashMap<InstId, LiveRegMask> = FxHashMap::default();
+    for &(cpos, iid) in &clobber_insts {
+        let res = func.insts[iid.idx()].result;
+        let mut mask = LiveRegMask::default();
+        for vi in 0..nv {
+            let v = ValueId(vi as u32);
+            if v == res || iv_start[vi] == u32::MAX {
+                continue;
+            }
+            // Value is live STRICTLY across `cpos` (defined before, used after!).
+            if iv_start[vi] < cpos && iv_end[vi] > cpos {
+                mask.insert_loc(locs[vi]);
+            }
+        }
+        live_across_inst.insert(iid, mask);
+    }
+
+    RegAllocResult {
+        block_order,
+        locs,
+        num_spill_slots: next_spill,
+        live_across_inst,
+        used_callee_saved_mask,
+    }
+}
+
+/// One sequentialized move produced by [`resolve_parallel_moves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqMove {
+    /// Copy `src -> dst` (GPR or XMM depending on `is_xmm`).
+    Copy { src: Loc, dst: Loc, is_xmm: bool },
+    /// Save `src` into scratch register (`SCRATCH_GPR1` or `SCRATCH_XMM1`).
+    SaveScratch { src: Loc, is_xmm: bool },
+    /// Copy from scratch register (`SCRATCH_GPR1` or `SCRATCH_XMM1`) into `dst`.
+    FromScratch { dst: Loc, is_xmm: bool },
+}
+
+/// Sequentialize a set of simultaneous parallel moves `(src, dst, is_xmm)` into an ordered list
+/// of non-clobbering sequential moves using `SCRATCH_GPR1` / `SCRATCH_XMM1` to break cycles!
+///
+/// Precondition: all `dst` locations are distinct.
+pub fn resolve_parallel_moves(moves: &[(Loc, Loc, bool)]) -> Vec<SeqMove> {
+    let mut pending: Vec<(Loc, Loc, bool)> = moves
+        .iter()
+        .copied()
+        .filter(|&(src, dst, _)| src != dst && src != Loc::None && dst != Loc::None)
+        .collect();
+    let mut out = Vec::with_capacity(pending.len() + 2);
+
+    while !pending.is_empty() {
+        // Find a move whose `dst` is NOT read as `src` by any remaining pending move.
+        let mut ready_idx = None;
+        for i in 0..pending.len() {
+            let d = pending[i].1;
+            let dst_is_source = pending.iter().any(|&(s, _, _)| s == d);
+            if !dst_is_source {
+                ready_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = ready_idx {
+            let (src, dst, is_xmm) = pending.swap_remove(idx);
+            out.push(SeqMove::Copy { src, dst, is_xmm });
+        } else {
+            // Pure cycle remains! Break cycle at `pending[0]` using scratch register!
+            let (src0, dst0, is_xmm0) = pending[0];
+            out.push(SeqMove::SaveScratch {
+                src: dst0,
+                is_xmm: is_xmm0,
+            });
+            // Now `dst0`'s old value lives in scratch: emit `src0 -> dst0`, remove `pending[0]`,
+            // and rewrite any pending move reading `src == dst0` to finish via scratch!
+            pending.remove(0);
+            out.push(SeqMove::Copy {
+                src: src0,
+                dst: dst0,
+                is_xmm: is_xmm0,
+            });
+            // Find the single pending move whose `src == dst0` (closing the cycle) and mark its dst.
+            let mut cycle_chain_dst = None;
+            let mut cur_free_dst = src0;
+            // Drain the chain backwards until we reach the move reading `dst0`.
+            loop {
+                if let Some(pos) = pending.iter().position(|&(_, d, _)| d == cur_free_dst) {
+                    let (s, d, xm) = pending.remove(pos);
+                    if s == dst0 {
+                        cycle_chain_dst = Some((d, xm));
+                        break;
+                    }
+                    out.push(SeqMove::Copy {
+                        src: s,
+                        dst: d,
+                        is_xmm: xm,
+                    });
+                    cur_free_dst = s;
+                } else {
+                    break;
+                }
+            }
+            if let Some((d, xm)) = cycle_chain_dst {
+                out.push(SeqMove::FromScratch { dst: d, is_xmm: xm });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simulate_moves(init: &[(Loc, u64)], moves: &[(Loc, Loc, bool)]) -> FxHashMap<Loc, u64> {
+        let seq = resolve_parallel_moves(moves);
+        let mut state: FxHashMap<Loc, u64> = init.iter().copied().collect();
+        let mut scratch_gpr = 0u64;
+        let mut scratch_xmm = 0u64;
+        for m in seq {
+            match m {
+                SeqMove::Copy { src, dst, .. } => {
+                    let v = state[&src];
+                    state.insert(dst, v);
+                }
+                SeqMove::SaveScratch { src, is_xmm } => {
+                    let v = state[&src];
+                    if is_xmm {
+                        scratch_xmm = v;
+                    } else {
+                        scratch_gpr = v;
+                    }
+                }
+                SeqMove::FromScratch { dst, is_xmm } => {
+                    state.insert(dst, if is_xmm { scratch_xmm } else { scratch_gpr });
+                }
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn parallel_move_resolver_handles_swaps_3cycles_and_chains() {
+        let r8 = Loc::Gpr(Reg::R8);
+        let r9 = Loc::Gpr(Reg::R9);
+        let rcx = Loc::Gpr(Reg::Rcx);
+        let sp0 = Loc::Spill(0);
+        let sp1 = Loc::Spill(1);
+
+        // 2-cycle swap + chain + spill-to-spill swap!
+        let init = [(r8, 10), (r9, 20), (rcx, 30), (sp0, 40), (sp1, 50)];
+        let moves = [
+            (r8, r9, false),
+            (r9, rcx, false),
+            (rcx, r8, false),
+            (sp0, sp1, false),
+            (sp1, sp0, false),
+        ];
+        let res = simulate_moves(&init, &moves);
+        assert_eq!(res[&r9], 10);
+        assert_eq!(res[&rcx], 20);
+        assert_eq!(res[&r8], 30);
+        assert_eq!(res[&sp1], 40);
+        assert_eq!(res[&sp0], 50);
+    }
+}

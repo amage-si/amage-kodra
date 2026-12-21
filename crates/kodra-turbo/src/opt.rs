@@ -1,0 +1,2034 @@
+//! Whole-Function CFG-SSA Optimization Pipeline for `kodra-turbo`.
+//!
+//! Passes executed in fixed order (all O(N) / near-linear, zero Sea-of-Nodes scheduling bugs):
+//! 1. **Trivial BlockParam Elimination & Unreachable Block Pruning** (`simplify_block_params`)
+//! 2. **Natural Loop Detection & Loop-Depth Annotation** (`compute_loops`)
+//! 3. **Speculative Loop-Param Unboxing** (`unbox_block_params`): promotes `Tagged` loop
+//!    accumulators/counters directly to native `Int32` (GPR) or `Float64` (XMM), eliminating
+//!    NaN-boxing inside hot loops!
+//! 4. **Dominator-Tree GVN + Global Guard/Shape Elimination + Box/Unbox Folding + Load-Store
+//!    Forwarding** (`gvn_and_guards`)
+//! 5. **Loop-Invariant Code Motion (LICM)** (`licm`)
+//! 6. **Dead Code Elimination (DCE)** (`dce`)
+
+use crate::ir::{
+    BlockId, FloatCc, InstId, IntCc, Op, Repr, SideEffect, TurboFunc, ValueId, ValueRange,
+    ValueType,
+};
+use crate::verify::{block_succs, compute_domtree, dominates};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Run the full Tier-3 whole-function optimization pipeline on `func`.
+pub fn optimize(func: &mut TurboFunc) {
+    func.rebuild_preds();
+    simplify_block_params(func);
+    merge_linear_blocks(func);
+    compute_loops(func);
+    // Iterative unboxing + PEA + constant folding + CFG simplification + numeric/array
+    // specialization + GVN fixed-point (up to 6 rounds).
+    // Running `simplify_block_params_changed` + `merge_linear_blocks` INSIDE the loop ensures
+    // pruned branches & diamond-threaded blocks immediately collapse trivial `BlockParam`s so
+    // `fold_constants` and `pea::run_pea` cascade cleanly on the very next round!
+    for _round in 0..6 {
+        gvn_and_guards(func);
+        let pea_stats = crate::pea::run_pea(func);
+        let pea_changed = pea_stats.eliminated_allocs > 0
+            || pea_stats.sunk_allocs > 0
+            || pea_stats.forwarded_loads > 0
+            || pea_stats.eliminated_ops > 0;
+        let folded = crate::fold::fold_constants(func);
+        let cfg_simplified = simplify_block_params_changed(func);
+        if cfg_simplified || folded || pea_changed {
+            merge_linear_blocks(func);
+            compute_loops(func);
+        }
+        let unboxed = unbox_block_params(func);
+        unwrap_deopt_boxes(func);
+        gvn_and_guards(func);
+        let spec = specialize_generic_ops(func);
+        if !unboxed && !spec && !pea_changed && !folded && !cfg_simplified {
+            break;
+        }
+    }
+    unwrap_deopt_boxes(func);
+    gvn_and_guards(func);
+    crate::pea::run_pea(func);
+    if crate::fold::fold_constants(func) || simplify_block_params_changed(func) {
+        merge_linear_blocks(func);
+        crate::fold::fold_constants(func);
+        crate::pea::run_pea(func);
+        simplify_block_params_changed(func);
+        merge_linear_blocks(func);
+    }
+    compute_loops(func);
+    licm(func);
+    // Second GVN + Sink exit-only boxes + DCE after LICM!
+    gvn_and_guards(func);
+    unwrap_deopt_boxes(func);
+    sink_loop_exit_boxes(func);
+    dce(func);
+    func.rebuild_preds();
+    compute_loops(func);
+}
+
+/// Sink `BoxI32` / `BoxF64` / `BoxBool` instructions out of hot loops when ALL their remaining
+/// uses live outside the loop (e.g. `return { gross, weighted, ... }` at loop exit!).
+fn sink_loop_exit_boxes(func: &mut TurboFunc) {
+    let (idom, rpo) = compute_domtree(func);
+    // Collect all use blocks for every ValueId (including DeoptStates).
+    let mut use_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            func.for_each_use(iid, true, |v| {
+                use_blocks.entry(v).or_default().push(bb);
+            });
+        }
+    }
+
+    for &bb in &rpo {
+        let def_depth = func.blocks[bb.idx()].loop_depth;
+        if def_depth == 0 {
+            continue;
+        }
+        let old_insts = func.blocks[bb.idx()].insts.clone();
+        let mut keep = Vec::with_capacity(old_insts.len());
+        for iid in old_insts {
+            let inst = func.insts[iid.idx()];
+            if matches!(inst.op, Op::BoxI32 { .. } | Op::BoxF64 { .. } | Op::BoxBool { .. }) {
+                if let Some(ubs) = use_blocks.get(&inst.result) {
+                    if !ubs.is_empty()
+                        && ubs
+                            .iter()
+                            .all(|&ub| func.blocks[ub.idx()].loop_depth < def_depth)
+                    {
+                        // Compute lowest common dominator of all use blocks (if all uses are in one
+                        // block or dominated by one block outside the loop, sink right there!).
+                        let mut target = ubs[0];
+                        for &ub in &ubs[1..] {
+                            while !dominates(&idom, target, ub) {
+                                target = idom[target.idx()];
+                            }
+                        }
+                        if target != bb && func.blocks[target.idx()].loop_depth < def_depth {
+                            func.blocks[target.idx()].insts.insert(0, iid);
+                            func.values[inst.result.idx()].def_block = target;
+                            continue;
+                        }
+                    }
+                }
+            }
+            keep.push(iid);
+        }
+        func.blocks[bb.idx()].insts = keep;
+    }
+}
+
+/// Unwrap `BoxI32` / `BoxF64` / `BoxBool` inside all `DeoptState` snapshots!
+/// `codegen.rs` boxes raw `Int32`/`Float64`/`Bool` directly inside the cold deopt stub,
+/// so keeping shadow `Box*` instructions alive inside hot loops is pure waste!
+fn unwrap_deopt_boxes(func: &mut TurboFunc) {
+    let mut map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for inst in &func.insts {
+        if inst.result.is_valid() {
+            match inst.op {
+                Op::BoxI32 { val } | Op::BoxF64 { val } | Op::BoxBool { val } => {
+                    map.insert(inst.result, val);
+                }
+                _ => {}
+            }
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let max_hops = map.len() + 1;
+    func.rewrite_all_deopts(|mut v| {
+        let mut hops = 0;
+        while let Some(&inner) = map.get(&v) {
+            if inner == v || hops > max_hops {
+                break;
+            }
+            v = inner;
+            hops += 1;
+        }
+        v
+    });
+}
+
+/// Merge linear jump chains `bbA -> bbB` where `bbA` ends in `Jump(bbB, [])` and `bbB` has a
+/// single predecessor and no block params. Cuts block count & unlocks cross-block GVN/LICM!
+fn merge_linear_blocks(func: &mut TurboFunc) {
+    func.rebuild_preds();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let (_, rpo) = compute_domtree(func);
+        for &bb in &rpo {
+            let Some(&last_iid) = func.blocks[bb.idx()].insts.last() else {
+                continue;
+            };
+            let target = match func.insts[last_iid.idx()].op {
+                Op::Jump { target, args } if args.is_empty() && target != bb => target,
+                _ => continue,
+            };
+            if func.blocks[target.idx()].preds.len() == 1
+                && func.blocks[target.idx()].params.is_empty()
+                && !func.blocks[target.idx()].insts.is_empty()
+                && func.blocks[bb.idx()].is_cold == func.blocks[target.idx()].is_cold
+            {
+                // Pop the Jump from `bb` and append all instructions of `target` directly into `bb`!
+                func.blocks[bb.idx()].insts.pop();
+                let moved = std::mem::take(&mut func.blocks[target.idx()].insts);
+                for &miid in &moved {
+                    let r = func.insts[miid.idx()].result;
+                    if r.is_valid() {
+                        func.values[r.idx()].def_block = bb;
+                    }
+                }
+                func.blocks[bb.idx()].insts.extend(moved);
+                func.rebuild_preds();
+                changed = true;
+                break;
+            }
+        }
+    }
+}
+
+/// Helper: collect edge argument lists targeting `target_bb` from all reachable predecessors.
+fn collect_incoming_args_for_param(
+    func: &TurboFunc,
+    reachable: &[bool],
+    target_bb: BlockId,
+    param_idx: usize,
+) -> Vec<(BlockId, ValueId)> {
+    let mut out = Vec::new();
+    for &pred in &func.blocks[target_bb.idx()].preds {
+        if !reachable[pred.idx()] {
+            continue;
+        }
+        let Some(&last_iid) = func.blocks[pred.idx()].insts.last() else {
+            continue;
+        };
+        match func.insts[last_iid.idx()].op {
+            Op::Jump { target, args } if target == target_bb => {
+                out.push((pred, func.value_list(args)[param_idx]));
+            }
+            Op::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if then_bb == target_bb {
+                    out.push((pred, func.value_list(then_args)[param_idx]));
+                }
+                if else_bb == target_bb {
+                    out.push((pred, func.value_list(else_args)[param_idx]));
+                }
+            }
+            Op::ShapeSwitch {
+                cases,
+                default_bb,
+                default_args,
+                ..
+            } => {
+                for c in func.shape_case_slice(cases) {
+                    if c.target == target_bb {
+                        out.push((pred, func.value_list(c.args)[param_idx]));
+                    }
+                }
+                if default_bb == target_bb {
+                    out.push((pred, func.value_list(default_args)[param_idx]));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Remove block parameters at `keep_mask` indices on `target_bb` and update every incoming edge.
+fn filter_block_params(func: &mut TurboFunc, target_bb: BlockId, keep: &[bool]) {
+    let old_params = std::mem::take(&mut func.blocks[target_bb.idx()].params);
+    let mut new_params = Vec::with_capacity(old_params.len());
+    for (i, p) in old_params.into_iter().enumerate() {
+        if keep[i] {
+            let new_idx = new_params.len() as u16;
+            func.values[p.idx()].param_index = new_idx;
+            new_params.push(p);
+        }
+    }
+    func.blocks[target_bb.idx()].params = new_params;
+
+    // Rewrite every incoming edge's ValueRange to drop removed parameter slots.
+    let preds = func.blocks[target_bb.idx()].preds.clone();
+    for pred in preds {
+        let Some(&last_iid) = func.blocks[pred.idx()].insts.last() else {
+            continue;
+        };
+        let op = func.insts[last_iid.idx()].op;
+        let filter_rng = |f: &mut TurboFunc, rng: ValueRange| -> ValueRange {
+            let old = f.value_list(rng).to_vec();
+            let mut filtered = Vec::with_capacity(old.len());
+            for (i, v) in old.into_iter().enumerate() {
+                if keep[i] {
+                    filtered.push(v);
+                }
+            }
+            f.push_value_list(&filtered)
+        };
+        match op {
+            Op::Jump { target, args } if target == target_bb => {
+                let new_args = filter_rng(func, args);
+                func.insts[last_iid.idx()].op = Op::Jump {
+                    target,
+                    args: new_args,
+                };
+            }
+            Op::Branch {
+                cond,
+                then_bb,
+                mut then_args,
+                else_bb,
+                mut else_args,
+            } => {
+                if then_bb == target_bb {
+                    then_args = filter_rng(func, then_args);
+                }
+                if else_bb == target_bb {
+                    else_args = filter_rng(func, else_args);
+                }
+                func.insts[last_iid.idx()].op = Op::Branch {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                };
+            }
+            Op::ShapeSwitch {
+                obj_ptr,
+                cases,
+                default_bb,
+                mut default_args,
+            } => {
+                let s = cases.start as usize;
+                let e = s + cases.len as usize;
+                for ci in s..e {
+                    if func.shape_cases[ci].target == target_bb {
+                        let old_rng = func.shape_cases[ci].args;
+                        func.shape_cases[ci].args = filter_rng(func, old_rng);
+                    }
+                }
+                if default_bb == target_bb {
+                    default_args = filter_rng(func, default_args);
+                }
+                func.insts[last_iid.idx()].op = Op::ShapeSwitch {
+                    obj_ptr,
+                    cases,
+                    default_bb,
+                    default_args,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Apply a global `ValueId -> ValueId` substitution map across all reachable instructions & deopts.
+fn apply_value_subst(func: &mut TurboFunc, subst: &FxHashMap<ValueId, ValueId>) {
+    if subst.is_empty() {
+        return;
+    }
+    let max_hops = subst.len() + 1;
+    let resolve = |mut v: ValueId| -> ValueId {
+        let mut hops = 0;
+        while let Some(&next) = subst.get(&v) {
+            if next == v || hops > max_hops {
+                break;
+            }
+            v = next;
+            hops += 1;
+        }
+        v
+    };
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        let insts = func.blocks[bi].insts.clone();
+        for iid in insts {
+            func.rewrite_uses(iid, resolve);
+        }
+    }
+    func.rewrite_all_deopts(resolve);
+}
+
+/// Pass 1: Eliminate trivial block parameters (single-predecessor or identical incoming args).
+pub fn simplify_block_params(func: &mut TurboFunc) {
+    let _ = simplify_block_params_changed(func);
+}
+
+fn simplify_block_params_changed(func: &mut TurboFunc) -> bool {
+    func.rebuild_preds();
+    let (idom, rpo) = compute_domtree(func);
+    let mut reachable = vec![false; func.blocks.len()];
+    for &bb in &rpo {
+        reachable[bb.idx()] = true;
+    }
+
+    let mut any_changed = false;
+    // Clear unreachable block instructions so they never contribute stale preds/uses.
+    for bi in 0..func.blocks.len() {
+        if !reachable[bi]
+            && (!func.blocks[bi].insts.is_empty() || !func.blocks[bi].params.is_empty())
+        {
+            func.blocks[bi].insts.clear();
+            func.blocks[bi].params.clear();
+            any_changed = true;
+        }
+    }
+    func.rebuild_preds();
+
+    // Iteratively eliminate trivial block params until fixed point.
+    for _iter in 0..8 {
+        let mut subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let mut removed_any = false;
+
+        for &bb in &rpo {
+            if bb == BlockId::ENTRY || func.blocks[bb.idx()].params.is_empty() {
+                continue;
+            }
+            let nparams = func.blocks[bb.idx()].params.len();
+            let mut keep = vec![true; nparams];
+            let mut bb_changed = false;
+
+            for pi in 0..nparams {
+                let pval = func.blocks[bb.idx()].params[pi];
+                let incoming = collect_incoming_args_for_param(func, &reachable, bb, pi);
+                let mut unique: Option<ValueId> = None;
+                let mut trivial = !incoming.is_empty();
+                for &(_pred, arg) in &incoming {
+                    if arg == pval {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(arg),
+                        Some(u) if u == arg => {}
+                        Some(_) => {
+                            trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if trivial {
+                    if let Some(u) = unique {
+                        // Safety: `u` must dominate `bb`!
+                        let def_bb = func.values[u.idx()].def_block;
+                        if dominates(&idom, def_bb, bb) {
+                            subst.insert(pval, u);
+                            keep[pi] = false;
+                            bb_changed = true;
+                            removed_any = true;
+                        }
+                    }
+                }
+            }
+            if bb_changed {
+                filter_block_params(func, bb, &keep);
+            }
+        }
+        if !removed_any {
+            break;
+        }
+        any_changed = true;
+        apply_value_subst(func, &subst);
+    }
+    any_changed
+}
+
+/// Natural loop descriptor computed by [`compute_loops`].
+#[derive(Clone, Debug)]
+pub struct LoopInfo {
+    pub header: BlockId,
+    pub body: FxHashSet<BlockId>,
+    pub preheader: Option<BlockId>,
+}
+
+/// Pass 2: Detect natural loops and annotate `Block::loop_depth`.
+pub fn compute_loops(func: &mut TurboFunc) -> Vec<LoopInfo> {
+    for b in &mut func.blocks {
+        b.loop_depth = 0;
+    }
+    let (idom, rpo) = compute_domtree(func);
+    let mut header_bodies: FxHashMap<BlockId, FxHashSet<BlockId>> = FxHashMap::default();
+
+    for &bb in &rpo {
+        for succ in block_succs(func, bb) {
+            if dominates(&idom, succ, bb) {
+                let body = header_bodies.entry(succ).or_default();
+                body.insert(succ);
+                if body.insert(bb) {
+                    let mut work = vec![bb];
+                    while let Some(cur) = work.pop() {
+                        for &p in &func.blocks[cur.idx()].preds {
+                            if idom[p.idx()] != BlockId::INVALID && body.insert(p) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut loops = Vec::with_capacity(header_bodies.len());
+    for (header, body) in header_bodies {
+        for &b in &body {
+            func.blocks[b.idx()].loop_depth = func.blocks[b.idx()].loop_depth.saturating_add(1);
+        }
+        // Find unique outside predecessor (natural preheader) if one exists.
+        let mut outside_preds: Vec<BlockId> = func.blocks[header.idx()]
+            .preds
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p) && idom[p.idx()] != BlockId::INVALID)
+            .collect();
+        outside_preds.sort_unstable();
+        outside_preds.dedup();
+        let preheader = if outside_preds.len() == 1 {
+            let pre = outside_preds[0];
+            // Safe preheader iff `pre` ends in an unconditional Jump to `header`.
+            if func.blocks[pre.idx()]
+                .insts
+                .last()
+                .is_some_and(|&iid| matches!(func.insts[iid.idx()].op, Op::Jump { target, .. } if target == header))
+            {
+                Some(pre)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        loops.push(LoopInfo {
+            header,
+            body,
+            preheader,
+        });
+    }
+    // Sort innermost loops first (smallest body size) for clean nested LICM.
+    loops.sort_by_key(|l| l.body.len());
+    loops
+}
+
+/// Insert `op` right before the terminator of `bb` and return its new `ValueId`.
+fn insert_before_terminator(func: &mut TurboFunc, bb: BlockId, op: Op, pc: u32) -> ValueId {
+    let repr = op.result_repr();
+    let iid = InstId(func.insts.len() as u32);
+    let result = if repr == Repr::Void {
+        ValueId::INVALID
+    } else {
+        let vid = ValueId(func.values.len() as u32);
+        let ty = match repr {
+            Repr::Int32 => ValueType::Int32,
+            Repr::Float64 => ValueType::Number,
+            Repr::Bool => ValueType::Bool,
+            Repr::ObjPtr => ValueType::Object,
+            Repr::Tagged | Repr::Void => ValueType::Any,
+        };
+        func.values.push(crate::ir::ValueInfo {
+            repr,
+            ty,
+            def_inst: iid,
+            def_block: bb,
+            param_index: u16::MAX,
+        });
+        vid
+    };
+    func.insts.push(crate::ir::Inst {
+        op,
+        result,
+        bytecode_pc: pc,
+    });
+    let len = func.blocks[bb.idx()].insts.len();
+    let pos = len.saturating_sub(1);
+    func.blocks[bb.idx()].insts.insert(pos, iid);
+    result
+}
+
+/// Insert `op` at the very start of `bb` (immediately after BlockParams) and return its `ValueId`.
+fn insert_at_block_start(func: &mut TurboFunc, bb: BlockId, op: Op, pc: u32) -> ValueId {
+    let repr = op.result_repr();
+    let iid = InstId(func.insts.len() as u32);
+    let result = if repr == Repr::Void {
+        ValueId::INVALID
+    } else {
+        let vid = ValueId(func.values.len() as u32);
+        let ty = match repr {
+            Repr::Int32 => ValueType::Int32,
+            Repr::Float64 => ValueType::Number,
+            Repr::Bool => ValueType::Bool,
+            Repr::ObjPtr => ValueType::Object,
+            Repr::Tagged | Repr::Void => ValueType::Any,
+        };
+        func.values.push(crate::ir::ValueInfo {
+            repr,
+            ty,
+            def_inst: iid,
+            def_block: bb,
+            param_index: u16::MAX,
+        });
+        vid
+    };
+    func.insts.push(crate::ir::Inst {
+        op,
+        result,
+        bytecode_pc: pc,
+    });
+    func.blocks[bb.idx()].insts.insert(0, iid);
+    result
+}
+
+/// Pass 3: Speculative Loop-Param Unboxing!
+///
+/// Promotes `Tagged` block parameters whose incoming edge values are all `BoxI32(...)` -> `Repr::Int32`,
+/// or a mix of `BoxF64(...)` / `BoxI32(...)` -> `Repr::Float64`!
+/// Non-unboxed consumers outside the loop (and any `Tagged` use) receive a cleanly boxed copy,
+/// while inside the loop `GuardI32(BoxI32(p))` and `GuardNumberAsF64(BoxF64(p))` collapse to `p`
+/// on the very next GVN pass — giving **ZERO NaN-boxing in hot loops**!
+/// Pass 3: Fixed-Point Speculative BlockParam Unboxing!
+///
+/// Finds the maximal mutually-consistent set of `Tagged` block parameters (including cyclic
+/// loop-header <-> merge-block pairs like `payments`/`refunds`/`usages` in `if/else` chains!)
+/// whose incoming edges are all `BoxI32`/`BoxF64` or other numeric candidates, and unboxes the
+/// entire group simultaneously to native `Int32` (GPR) or `Float64` (XMM)!
+pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
+    let (_, rpo) = compute_domtree(func);
+    let mut reachable = vec![false; func.blocks.len()];
+    for &bb in &rpo {
+        reachable[bb.idx()] = true;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParamKind {
+        Unknown,
+        Int32,
+        Float64,
+        NotNumeric,
+    }
+
+    // 1. Collect all Tagged BlockParams and their incoming edge argument lists.
+    let mut all_params: Vec<(BlockId, usize, ValueId, Vec<ValueId>)> = Vec::new();
+    let mut param_kind: FxHashMap<ValueId, ParamKind> = FxHashMap::default();
+    for &bb in &rpo {
+        if bb == BlockId::ENTRY {
+            continue;
+        }
+        for (pi, &pval) in func.blocks[bb.idx()].params.iter().enumerate() {
+            if func.values[pval.idx()].repr != Repr::Tagged {
+                continue;
+            }
+            let inc: Vec<ValueId> = collect_incoming_args_for_param(func, &reachable, bb, pi)
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect();
+            if !inc.is_empty() {
+                param_kind.insert(pval, ParamKind::Unknown);
+                all_params.push((bb, pi, pval, inc));
+            }
+        }
+    }
+    if all_params.is_empty() {
+        return false;
+    }
+
+    // 2. Fixed-point lattice propagation over mutually recursive BlockParams!
+    //    Lattice order: Unknown < Int32 < Float64 < NotNumeric.
+    let join = |a: ParamKind, b: ParamKind| -> ParamKind {
+        match (a, b) {
+            (ParamKind::NotNumeric, _) | (_, ParamKind::NotNumeric) => ParamKind::NotNumeric,
+            (ParamKind::Unknown, x) | (x, ParamKind::Unknown) => x,
+            (ParamKind::Float64, _) | (_, ParamKind::Float64) => ParamKind::Float64,
+            (ParamKind::Int32, ParamKind::Int32) => ParamKind::Int32,
+        }
+    };
+    for _iter in 0..16 {
+        let mut changed = false;
+        for &(_, _, pval, ref inc) in &all_params {
+            let mut k = ParamKind::Unknown;
+            for &arg in inc {
+                if arg == pval {
+                    continue;
+                }
+                let ak = if let Some(&pk) = param_kind.get(&arg) {
+                    pk
+                } else {
+                    match def_op(func, arg) {
+                        Some(Op::BoxI32 { .. }) => ParamKind::Int32,
+                        Some(Op::BoxF64 { .. }) => ParamKind::Float64,
+                        _ => ParamKind::NotNumeric,
+                    }
+                };
+                k = join(k, ak);
+            }
+            if param_kind[&pval] != k {
+                param_kind.insert(pval, k);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. Allocate fresh unboxed BlockParams for all surviving `Int32` / `Float64` params first,
+    //    and repurpose the old `pval` as `BoxI32/BoxF64(unboxed)` at the start of its block!
+    let mut unboxed_of: FxHashMap<ValueId, (ValueId, Repr)> = FxHashMap::default();
+    for &(bb, pi, pval, _) in &all_params {
+        let new_repr = match param_kind[&pval] {
+            ParamKind::Int32 => Repr::Int32,
+            ParamKind::Float64 => Repr::Float64,
+            _ => continue,
+        };
+        let new_ty = if new_repr == Repr::Int32 {
+            ValueType::Int32
+        } else {
+            ValueType::Number
+        };
+        let unboxed_param = ValueId(func.values.len() as u32);
+        func.values.push(crate::ir::ValueInfo {
+            repr: new_repr,
+            ty: new_ty,
+            def_inst: InstId::INVALID,
+            def_block: bb,
+            param_index: pi as u16,
+        });
+        func.blocks[bb.idx()].params[pi] = unboxed_param;
+
+        let box_op = if new_repr == Repr::Int32 {
+            Op::BoxI32 { val: unboxed_param }
+        } else {
+            Op::BoxF64 { val: unboxed_param }
+        };
+        let box_iid = InstId(func.insts.len() as u32);
+        let pc = func.blocks[bb.idx()].bytecode_pc;
+        func.insts.push(crate::ir::Inst {
+            op: box_op,
+            result: pval,
+            bytecode_pc: pc,
+        });
+        func.values[pval.idx()].def_inst = box_iid;
+        func.values[pval.idx()].param_index = u16::MAX;
+        func.values[pval.idx()].ty = new_ty;
+        func.blocks[bb.idx()].insts.insert(0, box_iid);
+        unboxed_of.insert(pval, (unboxed_param, new_repr));
+    }
+
+    if unboxed_of.is_empty() {
+        return false;
+    }
+
+    // 4. Rewrite every incoming edge argument for all unboxed params!
+    for &(bb, pi, pval, _) in &all_params {
+        let Some(&(_unboxed_param, new_repr)) = unboxed_of.get(&pval) else {
+            continue;
+        };
+        let pc = func.blocks[bb.idx()].bytecode_pc;
+        let preds = func.blocks[bb.idx()].preds.clone();
+        for pred in preds {
+            if !reachable[pred.idx()] {
+                continue;
+            }
+            let Some(&last_iid) = func.blocks[pred.idx()].insts.last() else {
+                continue;
+            };
+            let unwrap_arg = |f: &mut TurboFunc, arg: ValueId| -> ValueId {
+                // If `arg` was itself one of the unboxed BlockParams, its `def_inst` is now
+                // `BoxI32(u)` or `BoxF64(u)` — handled uniformly right here!
+                let di = f.values[arg.idx()].def_inst;
+                match f.insts[di.idx()].op {
+                    Op::BoxI32 { val: inner } => {
+                        if new_repr == Repr::Int32 {
+                            inner
+                        } else {
+                            let iv = f.values[inner.idx()];
+                            if iv.def_inst != InstId::INVALID {
+                                if let Op::ConstI32(c) = f.insts[iv.def_inst.idx()].op {
+                                    return insert_before_terminator(
+                                        f,
+                                        pred,
+                                        Op::ConstF64((c as f64).to_bits()),
+                                        pc,
+                                    );
+                                }
+                            }
+                            insert_before_terminator(f, pred, Op::I32ToF64 { val: inner }, pc)
+                        }
+                    }
+                    Op::BoxF64 { val: inner } => inner,
+                    _ => unreachable!("verified all incoming args are boxed numeric"),
+                }
+            };
+
+            let op = func.insts[last_iid.idx()].op;
+            match op {
+                Op::Jump { target, args } if target == bb => {
+                    let old = func.value_list(args)[pi];
+                    let new_v = unwrap_arg(func, old);
+                    func.value_list_mut(args)[pi] = new_v;
+                }
+                Op::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    if then_bb == bb {
+                        let old = func.value_list(then_args)[pi];
+                        let new_v = unwrap_arg(func, old);
+                        func.value_list_mut(then_args)[pi] = new_v;
+                    }
+                    if else_bb == bb {
+                        let old = func.value_list(else_args)[pi];
+                        let new_v = unwrap_arg(func, old);
+                        func.value_list_mut(else_args)[pi] = new_v;
+                    }
+                }
+                Op::ShapeSwitch {
+                    cases,
+                    default_bb,
+                    default_args,
+                    ..
+                } => {
+                    let s = cases.start as usize;
+                    let e = s + cases.len as usize;
+                    for ci in s..e {
+                        if func.shape_cases[ci].target == bb {
+                            let rng = func.shape_cases[ci].args;
+                            let old = func.value_list(rng)[pi];
+                            let new_v = unwrap_arg(func, old);
+                            func.value_list_mut(rng)[pi] = new_v;
+                        }
+                    }
+                    if default_bb == bb {
+                        let old = func.value_list(default_args)[pi];
+                        let new_v = unwrap_arg(func, old);
+                        func.value_list_mut(default_args)[pi] = new_v;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = insert_at_block_start;
+    true
+}
+
+/// Upgrade generic JS ops (`GenericAdd`, `GenericLt/Lte/Gt/Gte`, `GenericStrictEq/Neq`,
+/// `GetElemGeneric`) into native unboxed `Int32`/`Float64`/`LoadArrayElem` ops once earlier
+/// unboxing and dominator passes expose their operand types / dominating `GuardDenseArray`!
+fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
+    let (idom, rpo) = compute_domtree(func);
+    let mut reachable = vec![false; func.blocks.len()];
+    for &bb in &rpo {
+        reachable[bb.idx()] = true;
+    }
+
+    // Track `BoxI32` (and constant `BoxI32(ConstI32(k))`!), `BoxF64`, strings, and dense arrays!
+    let mut i32_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut const_i32_vals: FxHashMap<ValueId, i32> = FxHashMap::default();
+    let mut numeric_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut str_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut guard_obj_ptr_of: FxHashMap<ValueId, (ValueId, BlockId)> = FxHashMap::default();
+    let mut dense_array_block: FxHashMap<ValueId, BlockId> = FxHashMap::default();
+
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            let inst = func.insts[iid.idx()];
+            match inst.op {
+                Op::BoxI32 { val: inner } => {
+                    i32_vals.insert(inst.result);
+                    numeric_vals.insert(inst.result);
+                    if let Some(Op::ConstI32(imm)) = def_op(func, inner) {
+                        const_i32_vals.insert(inst.result, imm);
+                    }
+                }
+                Op::BoxF64 { .. } => {
+                    numeric_vals.insert(inst.result);
+                }
+                Op::LoadConstStr { .. } | Op::GenericTypeof { .. } => {
+                    str_vals.insert(inst.result);
+                }
+                Op::ConstTagged(bits) if (bits >> 48) == (kodra_vm::TAG_STR >> 48) => {
+                    str_vals.insert(inst.result);
+                }
+                Op::GuardObjPtr { val, .. } => {
+                    guard_obj_ptr_of.entry(val).or_insert((inst.result, bb));
+                }
+                Op::GuardDenseArray { obj_ptr, .. } => {
+                    dense_array_block.entry(obj_ptr).or_insert(bb);
+                }
+                _ => {}
+            }
+        }
+    }
+    for &bb in &rpo {
+        for (pi, &p) in func.blocks[bb.idx()].params.iter().enumerate() {
+            if func.values[p.idx()].repr != Repr::Tagged {
+                continue;
+            }
+            let incoming = collect_incoming_args_for_param(func, &reachable, bb, pi);
+            if incoming.iter().any(|&(_, a)| a != p && numeric_vals.contains(&a)) {
+                numeric_vals.insert(p);
+            }
+        }
+    }
+
+    let mut numeric_demanded: FxHashSet<ValueId> = FxHashSet::default();
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            if let Op::GuardNumberAsF64 { val, .. } = func.insts[iid.idx()].op {
+                numeric_demanded.insert(val);
+            }
+        }
+    }
+
+    let push_new = |f: &mut TurboFunc, bb: BlockId, pc: u32, op: Op, out: &mut Vec<InstId>| -> ValueId {
+        let repr = op.result_repr();
+        let nid = InstId(f.insts.len() as u32);
+        let res = if repr == Repr::Void {
+            ValueId::INVALID
+        } else {
+            let vid = ValueId(f.values.len() as u32);
+            let ty = match repr {
+                Repr::Float64 => ValueType::Number,
+                Repr::Int32 => ValueType::Int32,
+                Repr::Bool => ValueType::Bool,
+                Repr::ObjPtr => ValueType::Object,
+                _ => ValueType::Any,
+            };
+            f.values.push(crate::ir::ValueInfo {
+                repr,
+                ty,
+                def_inst: nid,
+                def_block: bb,
+                param_index: u16::MAX,
+            });
+            vid
+        };
+        f.insts.push(crate::ir::Inst {
+            op,
+            result: res,
+            bytecode_pc: pc,
+        });
+        out.push(nid);
+        res
+    };
+
+    let mut changed = false;
+    for &bb in &rpo {
+        let in_loop = func.blocks[bb.idx()].loop_depth > 0;
+        let old_insts = func.blocks[bb.idx()].insts.clone();
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 6);
+        for iid in old_insts {
+            let inst = func.insts[iid.idx()];
+            let pc = inst.bytecode_pc;
+            match inst.op {
+                // 1. GenericAdd -> unboxed AddF64 when both sides are numeric, result is demanded
+                // numeric, or inside a hot numeric accumulation loop (never when a side is a string!).
+                Op::GenericAdd { a, b, deopt }
+                    if deopt.is_some()
+                        && !str_vals.contains(&a)
+                        && !str_vals.contains(&b)
+                        && ((numeric_vals.contains(&a) && numeric_vals.contains(&b))
+                            || numeric_demanded.contains(&inst.result)
+                            || (in_loop && (numeric_vals.contains(&a) || numeric_vals.contains(&b)))) =>
+                {
+                    let af = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: a, deopt }, &mut new_insts);
+                    let bf = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: b, deopt }, &mut new_insts);
+                    let sum = push_new(func, bb, pc, Op::AddF64 { a: af, b: bf }, &mut new_insts);
+                    func.insts[iid.idx()].op = Op::BoxF64 { val: sum };
+                    func.values[inst.result.idx()].ty = ValueType::Number;
+                    new_insts.push(iid);
+                    changed = true;
+                    continue;
+                }
+                // 2. GenericLt/Lte/Gt/Gte -> CmpI32 or CmpF64 when both sides are numeric (or inside
+                // a hot numeric loop against a non-string operand).
+                Op::GenericLt { a, b, deopt }
+                | Op::GenericLte { a, b, deopt }
+                | Op::GenericGt { a, b, deopt }
+                | Op::GenericGte { a, b, deopt }
+                    if deopt.is_some()
+                        && !str_vals.contains(&a)
+                        && !str_vals.contains(&b)
+                        && ((numeric_vals.contains(&a) && numeric_vals.contains(&b))
+                            || (in_loop && (numeric_vals.contains(&a) || numeric_vals.contains(&b)))) =>
+                {
+                    let cmp_val = if i32_vals.contains(&a) && i32_vals.contains(&b) {
+                        let ai = push_new(func, bb, pc, Op::GuardI32 { val: a, deopt }, &mut new_insts);
+                        let bi = push_new(func, bb, pc, Op::GuardI32 { val: b, deopt }, &mut new_insts);
+                        let cc = match inst.op {
+                            Op::GenericLt { .. } => IntCc::Lt,
+                            Op::GenericLte { .. } => IntCc::Le,
+                            Op::GenericGt { .. } => IntCc::Gt,
+                            _ => IntCc::Ge,
+                        };
+                        push_new(func, bb, pc, Op::CmpI32 { cc, a: ai, b: bi }, &mut new_insts)
+                    } else {
+                        let af = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: a, deopt }, &mut new_insts);
+                        let bf = push_new(func, bb, pc, Op::GuardNumberAsF64 { val: b, deopt }, &mut new_insts);
+                        let cc = match inst.op {
+                            Op::GenericLt { .. } => FloatCc::Lt,
+                            Op::GenericLte { .. } => FloatCc::Le,
+                            Op::GenericGt { .. } => FloatCc::Gt,
+                            _ => FloatCc::Ge,
+                        };
+                        push_new(func, bb, pc, Op::CmpF64 { cc, a: af, b: bf }, &mut new_insts)
+                    };
+                    func.insts[iid.idx()].op = Op::BoxBool { val: cmp_val };
+                    func.values[inst.result.idx()].ty = ValueType::Bool;
+                    new_insts.push(iid);
+                    changed = true;
+                    continue;
+                }
+                // 3a. GenericStrictEq/Neq -> CmpI32 when BOTH sides are proven Int32!
+                Op::GenericStrictEq { a, b, deopt } | Op::GenericStrictNeq { a, b, deopt }
+                    if deopt.is_some() && i32_vals.contains(&a) && i32_vals.contains(&b) =>
+                {
+                    let is_eq = matches!(inst.op, Op::GenericStrictEq { .. });
+                    let ai = push_new(func, bb, pc, Op::GuardI32 { val: a, deopt }, &mut new_insts);
+                    let bi = push_new(func, bb, pc, Op::GuardI32 { val: b, deopt }, &mut new_insts);
+                    let cc = if is_eq { IntCc::Eq } else { IntCc::Ne };
+                    let cmp_val = push_new(func, bb, pc, Op::CmpI32 { cc, a: ai, b: bi }, &mut new_insts);
+                    func.insts[iid.idx()].op = Op::BoxBool { val: cmp_val };
+                    func.values[inst.result.idx()].ty = ValueType::Bool;
+                    new_insts.push(iid);
+                    changed = true;
+                    continue;
+                }
+                // 3b. Zero-deopt, zero-C-ABI `StrictEqConstI32` when ONE side is a constant `Int32`!
+                // (Fast 4-instruction x64 check for `this.settled === 1` & 38-case `switch(code)`!)
+                Op::GenericStrictEq { a, b, .. } | Op::GenericStrictNeq { a, b, .. }
+                    if const_i32_vals.contains_key(&a) || const_i32_vals.contains_key(&b) =>
+                {
+                    let invert = matches!(inst.op, Op::GenericStrictNeq { .. });
+                    let (val, imm) = if let Some(&imm) = const_i32_vals.get(&b) {
+                        (a, imm)
+                    } else {
+                        (b, const_i32_vals[&a])
+                    };
+                    let cmp_val = push_new(
+                        func,
+                        bb,
+                        pc,
+                        Op::StrictEqConstI32 { val, imm, invert },
+                        &mut new_insts,
+                    );
+                    func.insts[iid.idx()].op = Op::BoxBool { val: cmp_val };
+                    func.values[inst.result.idx()].ty = ValueType::Bool;
+                    new_insts.push(iid);
+                    changed = true;
+                    continue;
+                }
+                // 4. GetElemGeneric(arr, BoxI32(i)) where `arr` has dominating GuardDenseArray -> LoadArrayElem!
+                Op::GetElemGeneric { obj, key, deopt }
+                    if deopt.is_some() && i32_vals.contains(&key) =>
+                {
+                    if let Some(&(obj_ptr, ptr_bb)) = guard_obj_ptr_of.get(&obj) {
+                        if let Some(&da_bb) = dense_array_block.get(&obj_ptr) {
+                            if dominates(&idom, ptr_bb, bb) && dominates(&idom, da_bb, bb) {
+                                let ki = push_new(
+                                    func,
+                                    bb,
+                                    pc,
+                                    Op::GuardI32 { val: key, deopt },
+                                    &mut new_insts,
+                                );
+                                func.insts[iid.idx()].op = Op::LoadArrayElem {
+                                    obj_ptr,
+                                    idx: ki,
+                                    deopt,
+                                };
+                                new_insts.push(iid);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            new_insts.push(iid);
+        }
+        func.blocks[bb.idx()].insts = new_insts;
+    }
+    changed
+}
+
+/// Value-numbering key for pure ops & guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GvnKey {
+    ConstTagged(u64),
+    ConstI32(i32),
+    ConstF64(u64),
+    ConstBool(bool),
+    LoadThis,
+    LoadArg(u16),
+    GuardI32(ValueId),
+    GuardNumberAsF64(ValueId),
+    GuardObjPtr(ValueId),
+    I32ToF64(ValueId),
+    BoxI32(ValueId),
+    BoxF64(ValueId),
+    BoxBool(ValueId),
+    AddI32Wrap(ValueId, ValueId),
+    AddF64(ValueId, ValueId),
+    SubF64(ValueId, ValueId),
+    MulF64(ValueId, ValueId),
+    DivF64(ValueId, ValueId),
+    NegF64(ValueId),
+    CmpI32(IntCc, ValueId, ValueId),
+    StrictEqConstI32(ValueId, i32, bool),
+    CmpF64(FloatCc, ValueId, ValueId),
+}
+
+/// Heap-read value numbering key (invalidated cleanly on writes/calls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HeapKey {
+    OwnInline(ValueId, i32),
+    OwnOverflow(ValueId, u32),
+    ProtoInline(u32, i32),
+    ProtoOverflow(u32, u32),
+    ArrayLen(ValueId),
+    Upvalue(u16),
+    ClosedUpvalue(u32),
+    CalleeUpvalue(ValueId, u16),
+}
+
+/// Scoped facts propagated down the dominator tree in Pass 4.
+#[derive(Clone, Default)]
+struct DomFacts {
+    pure_gvn: FxHashMap<GvnKey, ValueId>,
+    heap_gvn: FxHashMap<HeapKey, ValueId>,
+    known_shapes: FxHashMap<ValueId, u32>,
+    known_dense_arrays: FxHashSet<ValueId>,
+    proto_epoch_checked: Option<u64>,
+    exact_bits_checked: FxHashSet<(ValueId, u64)>,
+    closure_chunk_checked: FxHashSet<(ValueId, u32)>,
+}
+
+/// Returns `true` iff `op` is a `CallFastNative` to a strictly read-only builtin whose callee
+/// identity is proven by `facts.exact_bits_checked` (never mutates heap, shapes, or prototypes!).
+#[inline]
+fn is_proven_readonly_fast_native(op: Op, facts: &DomFacts) -> bool {
+    if let Op::CallFastNative {
+        callee,
+        expected_oid,
+        fn_addr,
+        ..
+    } = op
+    {
+        use kodra_vm::jit_fastpaths as fp;
+        let readonly = fn_addr == (fp::jit_set_has_fast as *const () as usize)
+            || fn_addr == (fp::jit_map_get_fast as *const () as usize)
+            || fn_addr == (fp::jit_map_has_fast as *const () as usize)
+            || fn_addr == (fp::jit_array_is_array_fast as *const () as usize);
+        if readonly {
+            let expected = kodra_vm::Value::from_obj_id(expected_oid).bits();
+            return facts.exact_bits_checked.contains(&(callee, expected));
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `op` is a proven `Array.prototype.push` onto a fresh local dense array
+/// (only modifies that array's length/elements; NEVER mutates any plain object's shape!).
+#[inline]
+fn is_proven_dense_array_push(func: &TurboFunc, op: Op, facts: &DomFacts) -> bool {
+    if let Op::CallFastNative {
+        callee,
+        expected_oid,
+        this_val,
+        fn_addr,
+        ..
+    } = op
+    {
+        let push_addr = kodra_vm::jit_fastpaths::jit_array_push1_fast as *const () as usize;
+        if fn_addr == push_addr {
+            let expected = kodra_vm::Value::from_obj_id(expected_oid).bits();
+            if facts.exact_bits_checked.contains(&(callee, expected))
+                && matches!(
+                    def_op(func, this_val),
+                    Some(Op::NewEmptyArray | Op::NewArray { .. })
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Conservatively checks whether `op` can EVER mutate an existing plain object's `ShapeId`
+/// (used to separate shape invalidation from heap invalidation across diamond joins!).
+#[inline]
+fn op_may_mutate_existing_shapes(func: &TurboFunc, op: Op) -> bool {
+    match op {
+        Op::GcSafepoint { .. }
+        | Op::NewObject
+        | Op::NewObjectLiteral { .. }
+        | Op::NewEmptyArray
+        | Op::NewArray { .. }
+        | Op::StoreOwnInline { .. }
+        | Op::StoreOwnOverflow { .. }
+        | Op::StoreArrayElem { .. }
+        | Op::ArrayPush { .. }
+        | Op::StoreUpvalue { .. }
+        | Op::StoreCalleeUpvalue { .. } => false,
+        Op::CallFastNative {
+            this_val, fn_addr, ..
+        } => {
+            use kodra_vm::jit_fastpaths as fp;
+            let readonly = fn_addr == (fp::jit_set_has_fast as *const () as usize)
+                || fn_addr == (fp::jit_map_get_fast as *const () as usize)
+                || fn_addr == (fp::jit_map_has_fast as *const () as usize)
+                || fn_addr == (fp::jit_array_is_array_fast as *const () as usize);
+            let local_push = fn_addr == (fp::jit_array_push1_fast as *const () as usize)
+                && matches!(
+                    def_op(func, this_val),
+                    Some(Op::NewEmptyArray | Op::NewArray { .. })
+                );
+            // Note: only shape-safe if preceded by `GuardExactBits` in the function; verified conservatively
+            // below via `has_exact_guard` check!
+            !(readonly || local_push)
+        }
+        _ if op.is_terminator() => false,
+        _ => matches!(op.side_effect(), SideEffect::CallOrControl),
+    }
+}
+
+/// Pass 4: Dominator-Tree GVN, Global Guard/Shape Elimination, Box/Unbox Folding & Load-Store Forwarding.
+pub fn gvn_and_guards(func: &mut TurboFunc) {
+    let (idom, rpo) = compute_domtree(func);
+    if rpo.is_empty() {
+        return;
+    }
+
+    // Build dominator tree children lists.
+    let nb = func.blocks.len();
+    let mut dom_children: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
+    for &bb in &rpo {
+        if bb != BlockId::ENTRY {
+            let p = idom[bb.idx()];
+            if p != BlockId::INVALID {
+                dom_children[p.idx()].push(bb);
+            }
+        }
+    }
+
+    // Identify single-predecessor ShapeSwitch arm blocks so we can seed `known_shapes[obj_ptr] = shape_id`!
+    let mut switch_arm_shape: FxHashMap<BlockId, (ValueId, u32)> = FxHashMap::default();
+    for &bb in &rpo {
+        let Some(&last_iid) = func.blocks[bb.idx()].insts.last() else {
+            continue;
+        };
+        if let Op::ShapeSwitch { obj_ptr, cases, .. } = func.insts[last_iid.idx()].op {
+            for c in func.shape_case_slice(cases) {
+                if func.blocks[c.target.idx()].preds.len() == 1 {
+                    switch_arm_shape.insert(c.target, (obj_ptr, c.shape_id));
+                }
+            }
+        }
+    }
+
+    // Identify merge blocks whose predecessor region since `idom[bb]` may mutate heap state or shapes.
+    // Pure read-only diamonds (and local `NewEmptyArray` push-only cold error branches!) preserve
+    // `known_shapes` straight through the join block!
+    let mut guarded_exact_callees: FxHashSet<(ValueId, u64)> = FxHashSet::default();
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
+                guarded_exact_callees.insert((val, expected));
+            }
+        }
+    }
+    let mut block_has_mutation = vec![false; nb];
+    let mut block_mutates_shapes = vec![false; nb];
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            let op = func.insts[iid.idx()].op;
+            if matches!(op.side_effect(), SideEffect::WriteHeap | SideEffect::CallOrControl)
+                && !op.is_terminator()
+                && !matches!(op, Op::GcSafepoint { .. })
+            {
+                block_has_mutation[bb.idx()] = true;
+                let may_mutate_sh = match op {
+                    Op::CallFastNative {
+                        callee,
+                        expected_oid,
+                        ..
+                    } => {
+                        let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
+                        !guarded_exact_callees.contains(&(callee, exp))
+                            || op_may_mutate_existing_shapes(func, op)
+                    }
+                    _ => op_may_mutate_existing_shapes(func, op),
+                };
+                if may_mutate_sh {
+                    block_mutates_shapes[bb.idx()] = true;
+                }
+            }
+        }
+    }
+    let mut merge_needs_invalidation = vec![false; nb];
+    let mut merge_invalidates_shapes = vec![false; nb];
+    for &bb in &rpo {
+        if func.blocks[bb.idx()].preds.len() <= 1 {
+            continue;
+        }
+        // Check if loop header (any backedge pred dominated by `bb`) or any pred block between
+        // `idom[bb]` and `bb` has a mutation!
+        let dom = idom[bb.idx()];
+        let is_loop_hdr = func.blocks[bb.idx()]
+            .preds
+            .iter()
+            .any(|&p| idom[p.idx()] != BlockId::INVALID && dominates(&idom, bb, p));
+        if is_loop_hdr {
+            merge_needs_invalidation[bb.idx()] = true;
+            merge_invalidates_shapes[bb.idx()] = true;
+        } else {
+            let mut work: Vec<BlockId> = func.blocks[bb.idx()]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| p != dom && idom[p.idx()] != BlockId::INVALID)
+                .collect();
+            let mut seen: FxHashSet<BlockId> = work.iter().copied().collect();
+            let mut dirty_heap = false;
+            let mut dirty_shapes = false;
+            while let Some(cur) = work.pop() {
+                if block_has_mutation[cur.idx()] {
+                    dirty_heap = true;
+                }
+                if block_mutates_shapes[cur.idx()] {
+                    dirty_shapes = true;
+                }
+                if dirty_heap && dirty_shapes {
+                    break;
+                }
+                for &p in &func.blocks[cur.idx()].preds {
+                    if p != dom && idom[p.idx()] != BlockId::INVALID && seen.insert(p) {
+                        work.push(p);
+                    }
+                }
+            }
+            merge_needs_invalidation[bb.idx()] = dirty_heap;
+            merge_invalidates_shapes[bb.idx()] = dirty_shapes;
+        }
+    }
+
+    let mut subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut facts_stack: Vec<(BlockId, DomFacts)> = vec![(BlockId::ENTRY, DomFacts::default())];
+
+    while let Some((bb, mut facts)) = facts_stack.pop() {
+        if merge_needs_invalidation[bb.idx()] {
+            facts.heap_gvn.clear();
+        }
+        if merge_invalidates_shapes[bb.idx()] {
+            facts.known_shapes.clear();
+            facts.known_dense_arrays.clear();
+            facts.proto_epoch_checked = None;
+        }
+        if let Some(&(ptr, sh)) = switch_arm_shape.get(&bb) {
+            let ptr = resolve_subst(&subst, ptr);
+            facts.known_shapes.insert(ptr, sh);
+        }
+
+        let old_insts = func.blocks[bb.idx()].insts.clone();
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+
+        for iid in old_insts {
+            // Rewrite uses of `iid` immediately with current substitutions.
+            func.rewrite_uses(iid, |v| resolve_subst(&subst, v));
+            let inst = func.insts[iid.idx()];
+            let res = inst.result;
+
+            // 1. Algebraic & Box/Unbox simplifications!
+            match inst.op {
+                Op::GuardI32 { val, .. } => {
+                    if let Some(Op::BoxI32 { val: inner }) = def_op(func, val) {
+                        subst.insert(res, resolve_subst(&subst, inner));
+                        continue;
+                    }
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::GuardI32(val)) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::GuardI32(val), res);
+                }
+                Op::TruncToI32 { val } => {
+                    if let Some(Op::BoxI32 { val: inner }) = def_op(func, val) {
+                        subst.insert(res, resolve_subst(&subst, inner));
+                        continue;
+                    }
+                    // If `val` is NOT statically known numeric (`BoxF64`/numeric ops), its cold
+                    // `jit_to_i32` helper could call `valueOf`, so conservatively clear heap facts.
+                    let known_prim_num = matches!(
+                        def_op(func, val),
+                        Some(Op::BoxF64 { .. } | Op::BoxBool { .. } | Op::ConstTagged(_))
+                    );
+                    if !known_prim_num {
+                        facts.heap_gvn.clear();
+                        facts.known_shapes.clear();
+                        facts.known_dense_arrays.clear();
+                        facts.proto_epoch_checked = None;
+                    }
+                }
+                Op::BitOrI32 { a, b } | Op::BitXorI32 { a, b } => {
+                    if matches!(def_op(func, b), Some(Op::ConstI32(0))) {
+                        subst.insert(res, a);
+                        continue;
+                    }
+                    if matches!(def_op(func, a), Some(Op::ConstI32(0))) {
+                        subst.insert(res, b);
+                        continue;
+                    }
+                }
+                Op::GuardNumberAsF64 { val, .. } => {
+                    match def_op(func, val) {
+                        Some(Op::BoxF64 { val: inner }) => {
+                            subst.insert(res, resolve_subst(&subst, inner));
+                            continue;
+                        }
+                        Some(Op::BoxI32 { val: inner }) => {
+                            let inner = resolve_subst(&subst, inner);
+                            if let Some(Op::ConstI32(c)) = def_op(func, inner) {
+                                let bits = (c as f64).to_bits();
+                                func.insts[iid.idx()].op = Op::ConstF64(bits);
+                                if let Some(&prev) = facts.pure_gvn.get(&GvnKey::ConstF64(bits)) {
+                                    subst.insert(res, prev);
+                                    continue;
+                                }
+                                facts.pure_gvn.insert(GvnKey::ConstF64(bits), res);
+                            } else {
+                                func.insts[iid.idx()].op = Op::I32ToF64 { val: inner };
+                                if let Some(&prev) = facts.pure_gvn.get(&GvnKey::I32ToF64(inner)) {
+                                    subst.insert(res, prev);
+                                    continue;
+                                }
+                                facts.pure_gvn.insert(GvnKey::I32ToF64(inner), res);
+                            }
+                            new_insts.push(iid);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::GuardNumberAsF64(val)) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::GuardNumberAsF64(val), res);
+                }
+                Op::I32ToF64 { val } => {
+                    if let Some(Op::ConstI32(c)) = def_op(func, val) {
+                        let bits = (c as f64).to_bits();
+                        func.insts[iid.idx()].op = Op::ConstF64(bits);
+                        if let Some(&prev) = facts.pure_gvn.get(&GvnKey::ConstF64(bits)) {
+                            subst.insert(res, prev);
+                            continue;
+                        }
+                        facts.pure_gvn.insert(GvnKey::ConstF64(bits), res);
+                        new_insts.push(iid);
+                        continue;
+                    }
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::I32ToF64(val)) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::I32ToF64(val), res);
+                }
+                Op::ToBool { val } => {
+                    if let Some(Op::BoxBool { val: inner }) = def_op(func, val) {
+                        subst.insert(res, resolve_subst(&subst, inner));
+                        continue;
+                    }
+                }
+                Op::GuardObjPtr { val, .. } => {
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::GuardObjPtr(val)) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::GuardObjPtr(val), res);
+                }
+                Op::GuardShape {
+                    obj_ptr, shape_id, ..
+                } => {
+                    if facts.known_shapes.get(&obj_ptr) == Some(&shape_id) {
+                        continue; // Eliminated redundant shape guard!
+                    }
+                    facts.known_shapes.insert(obj_ptr, shape_id);
+                }
+                Op::GuardDenseArray { obj_ptr, .. } => {
+                    if !facts.known_dense_arrays.insert(obj_ptr) {
+                        continue; // Eliminated redundant dense-array guard!
+                    }
+                }
+                Op::GuardProtoEpoch { expected, .. } => {
+                    if facts.proto_epoch_checked == Some(expected) {
+                        continue; // Eliminated redundant proto_epoch guard!
+                    }
+                    facts.proto_epoch_checked = Some(expected);
+                }
+                Op::GuardExactBits { val, expected, .. } => {
+                    if !facts.exact_bits_checked.insert((val, expected)) {
+                        continue;
+                    }
+                }
+                Op::GuardClosureChunk {
+                    obj_ptr, chunk_idx, ..
+                } => {
+                    if !facts.closure_chunk_checked.insert((obj_ptr, chunk_idx)) {
+                        continue;
+                    }
+                }
+                // Pure value numbering
+                Op::ConstTagged(b) => {
+                    let k = GvnKey::ConstTagged(b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::ConstI32(i) => {
+                    let k = GvnKey::ConstI32(i);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::ConstF64(b) => {
+                    let k = GvnKey::ConstF64(b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::ConstBool(b) => {
+                    let k = GvnKey::ConstBool(b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::LoadThis => {
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::LoadThis) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::LoadThis, res);
+                }
+                Op::LoadArg { index } => {
+                    let k = GvnKey::LoadArg(index);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::BoxI32 { val } => {
+                    let k = GvnKey::BoxI32(val);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::BoxF64 { val } => {
+                    let k = GvnKey::BoxF64(val);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::BoxBool { val } => {
+                    let k = GvnKey::BoxBool(val);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                // Constant folding for f64 arithmetic!
+                Op::AddF64 { a, b } => {
+                    if let (Some(Op::ConstF64(ab)), Some(Op::ConstF64(bb_))) =
+                        (def_op(func, a), def_op(func, b))
+                    {
+                        let bits = (f64::from_bits(ab) + f64::from_bits(bb_)).to_bits();
+                        func.insts[iid.idx()].op = Op::ConstF64(bits);
+                    } else {
+                        let k = GvnKey::AddF64(a, b);
+                        if let Some(&prev) = facts.pure_gvn.get(&k) {
+                            subst.insert(res, prev);
+                            continue;
+                        }
+                        facts.pure_gvn.insert(k, res);
+                    }
+                }
+                Op::SubF64 { a, b } => {
+                    let k = GvnKey::SubF64(a, b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::MulF64 { a, b } => {
+                    if let (Some(Op::ConstF64(ab)), Some(Op::ConstF64(bb_))) =
+                        (def_op(func, a), def_op(func, b))
+                    {
+                        let bits = (f64::from_bits(ab) * f64::from_bits(bb_)).to_bits();
+                        func.insts[iid.idx()].op = Op::ConstF64(bits);
+                    } else {
+                        let k = GvnKey::MulF64(a, b);
+                        if let Some(&prev) = facts.pure_gvn.get(&k) {
+                            subst.insert(res, prev);
+                            continue;
+                        }
+                        facts.pure_gvn.insert(k, res);
+                    }
+                }
+                Op::DivF64 { a, b } => {
+                    let k = GvnKey::DivF64(a, b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::NegF64 { val } => {
+                    let k = GvnKey::NegF64(val);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::AddI32Wrap { a, b } => {
+                    let k = GvnKey::AddI32Wrap(a, b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::CmpI32 { cc, a, b } => {
+                    let k = GvnKey::CmpI32(cc, a, b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::StrictEqConstI32 { val, imm, invert } => {
+                    let k = GvnKey::StrictEqConstI32(val, imm, invert);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                Op::CmpF64 { cc, a, b } => {
+                    let k = GvnKey::CmpF64(cc, a, b);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
+                // Heap read GVN (e.g. `ev.amount` & `ev.tenantId` reused across inlined methods!)
+                Op::LoadOwnInline { obj_ptr, byte_off } => {
+                    let k = HeapKey::OwnInline(obj_ptr, byte_off);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadOwnOverflow { obj_ptr, ov_idx } => {
+                    let k = HeapKey::OwnOverflow(obj_ptr, ov_idx);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadProtoInline {
+                    proto_oid,
+                    byte_off,
+                } => {
+                    let k = HeapKey::ProtoInline(proto_oid, byte_off);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadProtoOverflow { proto_oid, ov_idx } => {
+                    let k = HeapKey::ProtoOverflow(proto_oid, ov_idx);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadArrayLen { obj_ptr } => {
+                    let k = HeapKey::ArrayLen(obj_ptr);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadUpvalue { index } => {
+                    let k = HeapKey::Upvalue(index);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadClosedUpvalue { uv_id } => {
+                    let k = HeapKey::ClosedUpvalue(uv_id);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadCalleeUpvalue { closure_ptr, index } => {
+                    let k = HeapKey::CalleeUpvalue(closure_ptr, index);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::StoreUpvalue { .. } => {
+                    facts.heap_gvn.retain(|k, _| {
+                        !matches!(
+                            *k,
+                            HeapKey::Upvalue(_)
+                                | HeapKey::ClosedUpvalue(_)
+                                | HeapKey::CalleeUpvalue(_, _)
+                        )
+                    });
+                }
+                Op::StoreCalleeUpvalue {
+                    closure_ptr,
+                    index,
+                    val,
+                } => {
+                    facts.heap_gvn.retain(|k, _| {
+                        !matches!(
+                            *k,
+                            HeapKey::Upvalue(_)
+                                | HeapKey::ClosedUpvalue(_)
+                                | HeapKey::CalleeUpvalue(_, _)
+                        )
+                    });
+                    facts
+                        .heap_gvn
+                        .insert(HeapKey::CalleeUpvalue(closure_ptr, index), val);
+                }
+                // Load-Store Forwarding & Fine-Grained Invalidation!
+                Op::StoreOwnInline {
+                    obj_ptr,
+                    byte_off,
+                    val,
+                    ..
+                } => {
+                    // Invalidate any potentially aliasing inline slot at `byte_off`, then record forward!
+                    facts
+                        .heap_gvn
+                        .retain(|k, _| !matches!(*k, HeapKey::OwnInline(_, off) if off == byte_off));
+                    facts
+                        .heap_gvn
+                        .insert(HeapKey::OwnInline(obj_ptr, byte_off), val);
+                }
+                Op::StoreOwnOverflow {
+                    obj_ptr,
+                    ov_idx,
+                    val,
+                    ..
+                } => {
+                    facts
+                        .heap_gvn
+                        .retain(|k, _| !matches!(*k, HeapKey::OwnOverflow(_, idx) if idx == ov_idx));
+                    facts
+                        .heap_gvn
+                        .insert(HeapKey::OwnOverflow(obj_ptr, ov_idx), val);
+                }
+                Op::StoreArrayElem { .. } | Op::ArrayPush { .. } => {
+                    facts
+                        .heap_gvn
+                        .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
+                }
+                // Arbitrary calls / generic stores invalidate mutable heap facts & shapes,
+                // EXCEPT proven read-only `CallFastNative`s (`Set.has`/`Map.get`/`Map.has`/`isArray`)
+                // and local-array `Array.push` / fresh allocations!
+                _ if matches!(inst.op.side_effect(), SideEffect::CallOrControl)
+                    && !inst.op.is_terminator()
+                    && !matches!(inst.op, Op::GcSafepoint { .. }) =>
+                {
+                    if is_proven_readonly_fast_native(inst.op, &facts) {
+                        // Proven read-only native: preserves heap GVN, shapes, dense arrays & proto_epoch!
+                    } else if is_proven_dense_array_push(func, inst.op, &facts) {
+                        facts
+                            .heap_gvn
+                            .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
+                    } else if matches!(
+                        inst.op,
+                        Op::NewObject
+                            | Op::NewObjectLiteral { .. }
+                            | Op::NewEmptyArray
+                            | Op::NewArray { .. }
+                    ) {
+                        // Fresh allocations never mutate existing objects, shapes, or prototypes!
+                    } else {
+                        facts.heap_gvn.clear();
+                        facts.known_shapes.clear();
+                        facts.known_dense_arrays.clear();
+                        facts.proto_epoch_checked = None;
+                    }
+                }
+                _ => {}
+            }
+
+            new_insts.push(iid);
+        }
+
+        func.blocks[bb.idx()].insts = new_insts;
+
+        // Push dominator-tree children in reverse order so first child is processed next.
+        for &child in dom_children[bb.idx()].iter().rev() {
+            facts_stack.push((child, facts.clone()));
+        }
+    }
+
+    // Rewrite all DeoptStates with final substitutions so dead values are never referenced.
+    func.rewrite_all_deopts(|v| resolve_subst(&subst, v));
+}
+
+#[inline]
+fn resolve_subst(subst: &FxHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    let max_hops = subst.len() + 1;
+    let mut hops = 0;
+    while let Some(&next) = subst.get(&v) {
+        if next == v || hops > max_hops {
+            break;
+        }
+        v = next;
+        hops += 1;
+    }
+    v
+}
+
+#[inline]
+fn def_op(func: &TurboFunc, v: ValueId) -> Option<Op> {
+    if !v.is_valid() {
+        return None;
+    }
+    let di = func.values[v.idx()].def_inst;
+    if di == InstId::INVALID {
+        None
+    } else {
+        Some(func.insts[di.idx()].op)
+    }
+}
+
+/// Pass 5: Loop-Invariant Code Motion (LICM).
+///
+/// Hoists loop-invariant pure ops, constants, `GuardObjPtr`, `GuardDenseArray`, `GuardProtoEpoch`,
+/// and unaliased `LoadArrayLen`/`LoadProtoInline` out of natural loops into their preheader!
+pub fn licm(func: &mut TurboFunc) {
+    let loops = compute_loops(func);
+    let (idom, _) = compute_domtree(func);
+
+    for lp in &loops {
+        let Some(pre) = lp.preheader else {
+            continue;
+        };
+        // Check whether any instruction in the loop can mutate heap/arrays/prototypes.
+        let mut loop_has_call = false;
+        let mut loop_has_array_write = false;
+        let mut loop_has_prop_write = false;
+        let mut loop_has_upvalue_write = false;
+        for &b in &lp.body {
+            for &iid in &func.blocks[b.idx()].insts {
+                let op = func.insts[iid.idx()].op;
+                match op {
+                    Op::StoreOwnInline { .. } | Op::StoreOwnOverflow { .. } => {
+                        loop_has_prop_write = true;
+                    }
+                    Op::StoreArrayElem { .. } | Op::ArrayPush { .. } => {
+                        loop_has_array_write = true;
+                    }
+                    Op::StoreUpvalue { .. } | Op::StoreCalleeUpvalue { .. } => {
+                        loop_has_upvalue_write = true;
+                    }
+                    _ if matches!(op.side_effect(), SideEffect::CallOrControl)
+                        && !op.is_terminator()
+                        && !matches!(op, Op::GcSafepoint { .. }) =>
+                    {
+                        loop_has_call = true;
+                        loop_has_array_write = true;
+                        loop_has_prop_write = true;
+                        loop_has_upvalue_write = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Fixed-point hoist from header (and blocks dominating all backedges).
+        let mut header_and_dom_blocks: Vec<BlockId> = vec![lp.header];
+        for &b in &lp.body {
+            if b != lp.header && dominates(&idom, lp.header, b) {
+                // Only hoist side-effect-free `Pure` constants/conversions from arbitrary body blocks;
+                // guards/reads only hoist from `lp.header` (guaranteed to execute on loop entry!).
+                header_and_dom_blocks.push(b);
+            }
+        }
+
+        for _pass in 0..3 {
+            let mut moved_any = false;
+            for &b in &header_and_dom_blocks {
+                let is_header = b == lp.header;
+                let old_insts = func.blocks[b.idx()].insts.clone();
+                let mut keep = Vec::with_capacity(old_insts.len());
+                // Track whether a side-effecting op has occurred earlier in `b`; guards/reads
+                // must NEVER be hoisted across an earlier side effect in the header!
+                let mut seen_side_effect = false;
+
+                for iid in old_insts {
+                    let inst = func.insts[iid.idx()];
+                    let can_hoist_kind = match inst.op {
+                        // Only hoist pure ops that actually compute/load (not tiny immediates that
+                        // needlessly bloat register pressure across an entire loop!).
+                        Op::LoadThis | Op::LoadArg { .. } | Op::I32ToF64 { .. } => true,
+                        Op::GuardObjPtr { .. }
+                        | Op::GuardI32 { .. }
+                        | Op::GuardNumberAsF64 { .. } => is_header && !seen_side_effect,
+                        Op::GuardDenseArray { .. }
+                        | Op::GuardShape { .. }
+                        | Op::GuardProtoEpoch { .. } => {
+                            is_header && !seen_side_effect && !loop_has_call
+                        }
+                        Op::LoadArrayLen { .. } => {
+                            is_header && !seen_side_effect && !loop_has_array_write
+                        }
+                        Op::LoadOwnInline { .. } | Op::LoadOwnOverflow { .. } => {
+                            is_header && !seen_side_effect && !loop_has_prop_write
+                        }
+                        Op::LoadProtoInline { .. } | Op::LoadProtoOverflow { .. } => {
+                            is_header && !seen_side_effect && !loop_has_call
+                        }
+                        Op::LoadUpvalue { .. }
+                        | Op::LoadClosedUpvalue { .. }
+                        | Op::LoadCalleeUpvalue { .. } => {
+                            is_header
+                                && !seen_side_effect
+                                && !loop_has_call
+                                && !loop_has_upvalue_write
+                        }
+                        _ => false,
+                    };
+
+                    if !can_hoist_kind {
+                        if matches!(
+                            inst.op.side_effect(),
+                            SideEffect::WriteHeap | SideEffect::CallOrControl
+                        ) && !inst.op.is_terminator()
+                            && !matches!(inst.op, Op::GcSafepoint { .. })
+                        {
+                            seen_side_effect = true;
+                        }
+                        keep.push(iid);
+                        continue;
+                    }
+
+                    // Every operand (and deopt state if guard!) must be defined OUTSIDE the loop.
+                    // Note: Guards moved to preheader cannot use a deopt snapshot referencing
+                    // inside-loop values! Check `include_deopt = true`.
+                    let mut all_outside = true;
+                    func.for_each_use(iid, true, |v| {
+                        let dbb = func.values[v.idx()].def_block;
+                        if lp.body.contains(&dbb) {
+                            all_outside = false;
+                        }
+                    });
+                    if all_outside {
+                        // Move `iid` right before `pre`'s terminator!
+                        let pre_len = func.blocks[pre.idx()].insts.len();
+                        let pos = pre_len.saturating_sub(1);
+                        func.blocks[pre.idx()].insts.insert(pos, iid);
+                        if inst.result.is_valid() {
+                            func.values[inst.result.idx()].def_block = pre;
+                        }
+                        moved_any = true;
+                    } else {
+                        keep.push(iid);
+                    }
+                }
+                func.blocks[b.idx()].insts = keep;
+            }
+            if !moved_any {
+                break;
+            }
+        }
+    }
+}
+
+/// Pass 6: Dead Code Elimination (DCE).
+///
+/// Keeps all side-effecting ops (`Guard`, `WriteHeap`, `CallOrControl`, `GcSafepoint`, terminators)
+/// and transitively marks every value they (or their live `DeoptState`s) depend on.
+pub fn dce(func: &mut TurboFunc) {
+    let (_, rpo) = compute_domtree(func);
+    let mut live_inst = vec![false; func.insts.len()];
+    let mut work: Vec<InstId> = Vec::with_capacity(func.insts.len());
+
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            let op = func.insts[iid.idx()].op;
+            let is_root = !matches!(op.side_effect(), SideEffect::Pure | SideEffect::ReadHeap);
+            if is_root && !live_inst[iid.idx()] {
+                live_inst[iid.idx()] = true;
+                work.push(iid);
+            }
+        }
+    }
+
+    while let Some(iid) = work.pop() {
+        func.for_each_use(iid, true, |v| {
+            let di = func.values[v.idx()].def_inst;
+            if di != InstId::INVALID && !live_inst[di.idx()] {
+                live_inst[di.idx()] = true;
+                work.push(di);
+            }
+        });
+    }
+
+    for &bb in &rpo {
+        func.blocks[bb.idx()]
+            .insts
+            .retain(|&iid| live_inst[iid.idx()]);
+    }
+}

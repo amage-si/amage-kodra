@@ -2098,6 +2098,30 @@ impl<'a> LoopEmitter<'a> {
 
             self.emit_init_frame_auxiliary();
 
+            // Optional 5-instruction steady-state Tier-2 -> Tier-3 promotion check (ONLY emitted
+            // on Tier-3 upgrade candidates; 0 bytes on all other chunks!).
+            if self.emit_tier3_check {
+                let no_promo = self.a.create_label();
+                let do_promo = self.a.create_label();
+                self.a
+                    .mov_rm64(Reg::Rax, Reg::Rbx, VM_JIT_TIER_COUNTERS_PTR_OFF);
+                self.a.test_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::E, no_promo);
+                self.a
+                    .sub_m32_i(Reg::Rax, (self.chunk_idx * 4) as i32, 1);
+                self.a.jcc(Cc::Le, do_promo);
+                self.a.bind_label(no_promo);
+
+                self.a.enter_cold();
+                self.a.bind_label(do_promo);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rsi, self.chunk_idx as u32);
+                self.a
+                    .call_abs(jit_v06_helpers::jit_promote_chunk as *const () as usize);
+                self.a.jmp(no_promo);
+                self.a.leave_cold();
+            }
+
             // Load cached vm.objects_ptr into R12
             self.load_objs_ptr_prologue();
         }

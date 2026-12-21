@@ -1,0 +1,996 @@
+//! Whole-Function Constant Folding, Algebraic Simplification & Branch Folding for `kodra-turbo`.
+//!
+//! Runs in O(N) RPO over [`TurboFunc`] right after inlining, GVN, and PEA, folding:
+//! - Constant `Int32` checked/wrapping/bitwise arithmetic and comparisons (preserving exact JS
+//!   `-0`, overflow, and `i32::MIN` deopt semantics!).
+//! - Constant `Float64` IEEE-754 arithmetic, unary math (`sqrt`/`floor`/`ceil`/`trunc`/`abs`/`neg`),
+//!   and comparisons (preserving exact `NaN` & `-0.0` semantics!).
+//! - Algebraic identities (`x + 0`, `x - 0`, `x - x`, `x * 1`, `x & -1`, `x & 0`, `x & x`,
+//!   `x | 0`, `x | -1`, `x | x`, `x ^ 0`, `x ^ x`, `~~x`, `--f`, `f * 1.0`, `f / 1.0`,
+//!   reflexive `CmpI32(x, x)`).
+//! - Constant guards & conversions (`GuardI32`, `GuardNumberAsF64`, `GuardExactBits`,
+//!   `I32ToF64`, `F64ToI32`, `TruncToI32`, `ToBool`, `StrictEqConstI32`, `GenericNot`).
+//! - Constant & identical-target `Op::Branch` -> `Op::Jump` folding.
+
+use crate::ir::{BlockId, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, ValueId, ValueInfo, ValueType};
+use crate::verify::{compute_domtree, dominates};
+use kodra_vm::Value;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Run constant folding, algebraic simplification, and constant branch folding to a fixed point
+/// (up to 3 O(N) rounds). Returns `true` iff any instruction or branch was simplified.
+pub fn fold_constants(func: &mut TurboFunc) -> bool {
+    let mut any_changed = false;
+    for _round in 0..3 {
+        if !fold_round(func) {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+#[inline]
+fn def_op(func: &TurboFunc, v: ValueId) -> Option<Op> {
+    if !v.is_valid() {
+        return None;
+    }
+    let di = func.values[v.idx()].def_inst;
+    if di == InstId::INVALID {
+        None
+    } else {
+        Some(func.insts[di.idx()].op)
+    }
+}
+
+#[inline]
+fn const_i32(func: &TurboFunc, v: ValueId) -> Option<i32> {
+    match def_op(func, v) {
+        Some(Op::ConstI32(k)) => Some(k),
+        _ => None,
+    }
+}
+
+#[inline]
+fn const_f64(func: &TurboFunc, v: ValueId) -> Option<f64> {
+    match def_op(func, v) {
+        Some(Op::ConstF64(bits)) => Some(f64::from_bits(bits)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn const_bool(func: &TurboFunc, v: ValueId) -> Option<bool> {
+    match def_op(func, v) {
+        Some(Op::ConstBool(b)) => Some(b),
+        _ => None,
+    }
+}
+
+#[inline]
+fn const_tagged(func: &TurboFunc, v: ValueId) -> Option<u64> {
+    match def_op(func, v) {
+        Some(Op::ConstTagged(bits)) => Some(bits),
+        _ => None,
+    }
+}
+
+/// Exact ECMA-262 `ToInt32(f)` for IEEE-754 `f64`.
+#[inline]
+fn js_f64_to_i32(f: f64) -> i32 {
+    if !f.is_finite() || f == 0.0 {
+        return 0;
+    }
+    let int = f.trunc();
+    let wrapped = int.rem_euclid(4_294_967_296.0);
+    (wrapped as u32) as i32
+}
+
+#[inline]
+fn eval_int_cc(cc: IntCc, a: i32, b: i32) -> bool {
+    match cc {
+        IntCc::Eq => a == b,
+        IntCc::Ne => a != b,
+        IntCc::Lt => a < b,
+        IntCc::Le => a <= b,
+        IntCc::Gt => a > b,
+        IntCc::Ge => a >= b,
+        IntCc::Ult => (a as u32) < (b as u32),
+        IntCc::Ule => (a as u32) <= (b as u32),
+        IntCc::Ugt => (a as u32) > (b as u32),
+        IntCc::Uge => (a as u32) >= (b as u32),
+    }
+}
+
+#[inline]
+fn eval_float_cc(cc: FloatCc, a: f64, b: f64) -> bool {
+    match cc {
+        FloatCc::Eq => a == b,
+        FloatCc::Ne => a != b,
+        FloatCc::Lt => a < b,
+        FloatCc::Le => a <= b,
+        FloatCc::Gt => a > b,
+        FloatCc::Ge => a >= b,
+    }
+}
+
+/// Lossless `FloatCc -> IntCc` mapping when both operands are guaranteed `i32` (never `NaN`).
+#[inline]
+const fn float_to_int_cc(cc: FloatCc) -> IntCc {
+    match cc {
+        FloatCc::Eq => IntCc::Eq,
+        FloatCc::Ne => IntCc::Ne,
+        FloatCc::Lt => IntCc::Lt,
+        FloatCc::Le => IntCc::Le,
+        FloatCc::Gt => IntCc::Gt,
+        FloatCc::Ge => IntCc::Ge,
+    }
+}
+
+/// Allocate a `ConstI32(k)` instruction metadata entry belonging to `bb` without pushing it to
+/// `func.blocks[bb].insts` yet (caller splices it right before its consumer in `bb`).
+fn alloc_const_i32_detached(func: &mut TurboFunc, bb: BlockId, k: i32, pc: u32) -> (InstId, ValueId) {
+    let iid = InstId(func.insts.len() as u32);
+    let vid = ValueId(func.values.len() as u32);
+    func.values.push(ValueInfo {
+        repr: Repr::Int32,
+        ty: ValueType::Int32,
+        def_inst: iid,
+        def_block: bb,
+        param_index: u16::MAX,
+    });
+    func.insts.push(Inst {
+        op: Op::ConstI32(k),
+        result: vid,
+        bytecode_pc: pc,
+    });
+    (iid, vid)
+}
+
+/// Evaluate JS `ToBoolean(v)` statically when `v` is a known constant / boxed constant.
+#[inline]
+fn static_to_bool(func: &TurboFunc, v: ValueId) -> Option<bool> {
+    match def_op(func, v)? {
+        Op::BoxBool { val } => const_bool(func, val),
+        Op::BoxI32 { val } => const_i32(func, val).map(|k| k != 0),
+        Op::BoxF64 { val } => const_f64(func, val).map(|f| f != 0.0 && !f.is_nan()),
+        Op::ConstTagged(bits) => {
+            let val = Value::from_bits(bits);
+            if val.is_undefined() || val.is_null() {
+                Some(false)
+            } else if let Some(b) = val.as_bool() {
+                Some(b)
+            } else if let Some(k) = val.as_int() {
+                Some(k != 0)
+            } else if let Some(f) = val.as_f64() {
+                Some(f != 0.0 && !f.is_nan())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn resolve_subst(subst: &FxHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    let mut hops = 0;
+    let max_hops = subst.len();
+    while let Some(&next) = subst.get(&v) {
+        if next == v || hops >= max_hops {
+            break;
+        }
+        v = next;
+        hops += 1;
+    }
+    v
+}
+
+enum FoldAction {
+    None,
+    /// Rewrite instruction op in-place (must preserve `result_repr()`!).
+    RewriteOp(Op),
+    /// Splice a freshly allocated `ConstI32(k)` immediately before this instruction in the same
+    /// block, then rewrite this instruction to `CmpI32` against it!
+    RewriteCmpI32WithConst {
+        cc: IntCc,
+        var: ValueId,
+        k: i32,
+        var_on_lhs: bool,
+    },
+    /// Replace instruction's result `ValueId` with an existing dominating `ValueId` and delete it.
+    ReplaceWith(ValueId),
+    /// Delete a redundant void guard instruction.
+    DeleteVoid,
+}
+
+fn fold_round(func: &mut TurboFunc) -> bool {
+    func.rebuild_preds();
+    let (idom, rpo) = compute_domtree(func);
+    if rpo.is_empty() {
+        return false;
+    }
+
+    let mut subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut removed: FxHashSet<InstId> = FxHashSet::default();
+    let mut changed = false;
+    let mut cfg_changed = false;
+
+    for &bb in &rpo {
+        let insts = func.blocks[bb.idx()].insts.clone();
+        let mut spliced: Option<Vec<InstId>> = None;
+        for (idx, iid) in insts.iter().copied().enumerate() {
+            if !subst.is_empty() {
+                func.rewrite_uses(iid, |v| resolve_subst(&subst, v));
+            }
+            let inst = func.insts[iid.idx()];
+            let res = inst.result;
+
+            let action = match inst.op {
+                // ---- Conversions & Speculative Guards ----
+                Op::GuardI32 { val, .. } => match def_op(func, val) {
+                    Some(Op::BoxI32 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    Some(Op::ConstTagged(bits)) => match Value::from_bits(bits).as_int() {
+                        Some(k) => FoldAction::RewriteOp(Op::ConstI32(k)),
+                        None => FoldAction::None,
+                    },
+                    _ => FoldAction::None,
+                },
+                Op::GuardNumberAsF64 { val, .. } => match def_op(func, val) {
+                    Some(Op::BoxF64 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    Some(Op::BoxI32 { val: inner }) => match const_i32(func, inner) {
+                        Some(k) => FoldAction::RewriteOp(Op::ConstF64((k as f64).to_bits())),
+                        None => FoldAction::RewriteOp(Op::I32ToF64 { val: inner }),
+                    },
+                    Some(Op::ConstTagged(bits)) => match Value::from_bits(bits).as_number() {
+                        Some(f) => FoldAction::RewriteOp(Op::ConstF64(f.to_bits())),
+                        None => FoldAction::None,
+                    },
+                    _ => FoldAction::None,
+                },
+                Op::GuardExactBits { val, expected, .. } => {
+                    if const_tagged(func, val) == Some(expected) {
+                        FoldAction::DeleteVoid
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::I32ToF64 { val } => match const_i32(func, val) {
+                    Some(k) => FoldAction::RewriteOp(Op::ConstF64((k as f64).to_bits())),
+                    None => FoldAction::None,
+                },
+                Op::F64ToI32 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f64::from_bits(bits))))
+                    }
+                    Some(Op::I32ToF64 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    _ => FoldAction::None,
+                },
+                Op::TruncToI32 { val } => match def_op(func, val) {
+                    Some(Op::BoxI32 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    Some(Op::BoxF64 { val: inner }) => match const_f64(func, inner) {
+                        Some(f) => FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f))),
+                        None => FoldAction::None,
+                    },
+                    Some(Op::BoxBool { val: inner }) => match const_bool(func, inner) {
+                        Some(b) => FoldAction::RewriteOp(Op::ConstI32(i32::from(b))),
+                        None => FoldAction::None,
+                    },
+                    Some(Op::ConstTagged(bits)) => {
+                        let tv = Value::from_bits(bits);
+                        if let Some(k) = tv.as_int() {
+                            FoldAction::RewriteOp(Op::ConstI32(k))
+                        } else if let Some(f) = tv.as_f64() {
+                            FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f)))
+                        } else if let Some(b) = tv.as_bool() {
+                            FoldAction::RewriteOp(Op::ConstI32(i32::from(b)))
+                        } else if tv.is_null() || tv.is_undefined() {
+                            FoldAction::RewriteOp(Op::ConstI32(0))
+                        } else {
+                            FoldAction::None
+                        }
+                    }
+                    _ => FoldAction::None,
+                },
+                Op::ToBool { val } => {
+                    if let Some(Op::BoxBool { val: inner }) = def_op(func, val) {
+                        FoldAction::ReplaceWith(inner)
+                    } else if let Some(b) = static_to_bool(func, val) {
+                        FoldAction::RewriteOp(Op::ConstBool(b))
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::GenericNot { val } => match static_to_bool(func, val) {
+                    Some(b) => FoldAction::RewriteOp(Op::ConstTagged(Value::from_bool(!b).bits())),
+                    None => FoldAction::None,
+                },
+
+                // ---- Checked Int32 ALU (preserve overflow & `-0` deopt semantics!) ----
+                Op::AddI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => match x.checked_add(y) {
+                        Some(s) => FoldAction::RewriteOp(Op::ConstI32(s)),
+                        None => FoldAction::None,
+                    },
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    (Some(0), _) => FoldAction::ReplaceWith(b),
+                    _ => FoldAction::None,
+                },
+                Op::SubI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => match x.checked_sub(y) {
+                        Some(d) => FoldAction::RewriteOp(Op::ConstI32(d)),
+                        None => FoldAction::None,
+                    },
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    _ if a == b => FoldAction::RewriteOp(Op::ConstI32(0)),
+                    _ => FoldAction::None,
+                },
+                Op::MulI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => match x.checked_mul(y) {
+                        // Preserve JS `-0` deopt when multiplying negative * 0!
+                        Some(p) if !(p == 0 && (x < 0 || y < 0)) => {
+                            FoldAction::RewriteOp(Op::ConstI32(p))
+                        }
+                        _ => FoldAction::None,
+                    },
+                    (_, Some(1)) => FoldAction::ReplaceWith(a),
+                    (Some(1), _) => FoldAction::ReplaceWith(b),
+                    _ => FoldAction::None,
+                },
+                Op::ModI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) if y != 0 && !(x == i32::MIN && y == -1) => {
+                        let r = x % y;
+                        // Preserve JS `-0` deopt when `x < 0 && r == 0`!
+                        if r == 0 && x < 0 {
+                            FoldAction::None
+                        } else {
+                            FoldAction::RewriteOp(Op::ConstI32(r))
+                        }
+                    }
+                    _ => FoldAction::None,
+                },
+                Op::NegI32Checked { val, .. } => match const_i32(func, val) {
+                    // Preserve `-0` (`val == 0`) and `i32::MIN` overflow deopts!
+                    Some(x) if x != 0 && x != i32::MIN => FoldAction::RewriteOp(Op::ConstI32(-x)),
+                    _ => FoldAction::None,
+                },
+                Op::UshrI32Checked { a, b, .. } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => {
+                        let u = (x as u32).wrapping_shr((y as u32) & 31);
+                        if u <= i32::MAX as u32 {
+                            FoldAction::RewriteOp(Op::ConstI32(u as i32))
+                        } else {
+                            FoldAction::None
+                        }
+                    }
+                    _ => FoldAction::None,
+                },
+
+                // ---- Wrapping & Bitwise Int32 ALU (always total!) ----
+                Op::AddI32Wrap { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x.wrapping_add(y))),
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    (Some(0), _) => FoldAction::ReplaceWith(b),
+                    _ => FoldAction::None,
+                },
+                Op::SubI32Wrap { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x.wrapping_sub(y))),
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    _ if a == b => FoldAction::RewriteOp(Op::ConstI32(0)),
+                    _ => FoldAction::None,
+                },
+                Op::MulI32Wrap { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x.wrapping_mul(y))),
+                    (_, Some(0)) | (Some(0), _) => FoldAction::RewriteOp(Op::ConstI32(0)),
+                    (_, Some(1)) => FoldAction::ReplaceWith(a),
+                    (Some(1), _) => FoldAction::ReplaceWith(b),
+                    _ => FoldAction::None,
+                },
+                Op::BitAndI32 { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x & y)),
+                    (_, Some(0)) | (Some(0), _) => FoldAction::RewriteOp(Op::ConstI32(0)),
+                    (_, Some(-1)) => FoldAction::ReplaceWith(a),
+                    (Some(-1), _) => FoldAction::ReplaceWith(b),
+                    _ if a == b => FoldAction::ReplaceWith(a),
+                    _ => FoldAction::None,
+                },
+                Op::BitOrI32 { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x | y)),
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    (Some(0), _) => FoldAction::ReplaceWith(b),
+                    (_, Some(-1)) | (Some(-1), _) => FoldAction::RewriteOp(Op::ConstI32(-1)),
+                    _ if a == b => FoldAction::ReplaceWith(a),
+                    _ => FoldAction::None,
+                },
+                Op::BitXorI32 { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstI32(x ^ y)),
+                    (_, Some(0)) => FoldAction::ReplaceWith(a),
+                    (Some(0), _) => FoldAction::ReplaceWith(b),
+                    _ if a == b => FoldAction::RewriteOp(Op::ConstI32(0)),
+                    _ => FoldAction::None,
+                },
+                Op::ShlI32 { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => {
+                        FoldAction::RewriteOp(Op::ConstI32(x.wrapping_shl((y as u32) & 31)))
+                    }
+                    (_, Some(y)) if (y & 31) == 0 => FoldAction::ReplaceWith(a),
+                    _ => FoldAction::None,
+                },
+                Op::ShrI32 { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => {
+                        FoldAction::RewriteOp(Op::ConstI32(x.wrapping_shr((y as u32) & 31)))
+                    }
+                    (_, Some(y)) if (y & 31) == 0 => FoldAction::ReplaceWith(a),
+                    _ => FoldAction::None,
+                },
+                Op::BitNotI32 { val } => match def_op(func, val) {
+                    Some(Op::ConstI32(x)) => FoldAction::RewriteOp(Op::ConstI32(!x)),
+                    Some(Op::BitNotI32 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    _ => FoldAction::None,
+                },
+
+                // ---- Comparisons & StrictEqConstI32 ----
+                Op::CmpI32 { cc, a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstBool(eval_int_cc(cc, x, y))),
+                    _ if a == b => {
+                        let result = matches!(
+                            cc,
+                            IntCc::Eq | IntCc::Le | IntCc::Ge | IntCc::Ule | IntCc::Uge
+                        );
+                        FoldAction::RewriteOp(Op::ConstBool(result))
+                    }
+                    _ => FoldAction::None,
+                },
+                Op::StrictEqConstI32 { val, imm, invert } => match def_op(func, val) {
+                    Some(Op::BoxI32 { val: inner }) => match const_i32(func, inner) {
+                        Some(k) => FoldAction::RewriteOp(Op::ConstBool((k == imm) ^ invert)),
+                        None => FoldAction::None,
+                    },
+                    Some(Op::BoxF64 { val: inner }) => match const_f64(func, inner) {
+                        // In JS `-0.0 === 0` is `true` and `NaN === imm` is `false` — matches Rust `==`!
+                        Some(f) => FoldAction::RewriteOp(Op::ConstBool((f == (imm as f64)) ^ invert)),
+                        None => FoldAction::None,
+                    },
+                    Some(Op::BoxBool { .. }) => FoldAction::RewriteOp(Op::ConstBool(invert)),
+                    Some(Op::ConstTagged(bits)) => {
+                        let tv = Value::from_bits(bits);
+                        let eq = if let Some(k) = tv.as_int() {
+                            k == imm
+                        } else if let Some(f) = tv.as_f64() {
+                            f == (imm as f64)
+                        } else {
+                            // Null, Undefined, Bool, String, Object, Symbol, BigInt are NEVER `===` to an i32!
+                            false
+                        };
+                        FoldAction::RewriteOp(Op::ConstBool(eq ^ invert))
+                    }
+                    _ => FoldAction::None,
+                },
+
+                // ---- IEEE-754 Float64 ALU & Math (preserve exact `-0.0` & `NaN` semantics!) ----
+                Op::AddF64 { a, b } => match (const_f64(func, a), const_f64(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstF64((x + y).to_bits())),
+                    _ => FoldAction::None,
+                },
+                Op::SubF64 { a, b } => match (const_f64(func, a), const_f64(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstF64((x - y).to_bits())),
+                    _ => FoldAction::None,
+                },
+                Op::MulF64 { a, b } => match (const_f64(func, a), const_f64(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstF64((x * y).to_bits())),
+                    (_, Some(y)) if y.to_bits() == 1.0f64.to_bits() => FoldAction::ReplaceWith(a),
+                    (Some(x), _) if x.to_bits() == 1.0f64.to_bits() => FoldAction::ReplaceWith(b),
+                    _ => FoldAction::None,
+                },
+                Op::DivF64 { a, b } => match (const_f64(func, a), const_f64(func, b)) {
+                    (Some(x), Some(y)) => FoldAction::RewriteOp(Op::ConstF64((x / y).to_bits())),
+                    (_, Some(y)) if y.to_bits() == 1.0f64.to_bits() => FoldAction::ReplaceWith(a),
+                    _ => FoldAction::None,
+                },
+                Op::NegF64 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstF64((-f64::from_bits(bits)).to_bits()))
+                    }
+                    Some(Op::NegF64 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    _ => FoldAction::None,
+                },
+                Op::SqrtF64 { val } => match const_f64(func, val) {
+                    Some(x) => FoldAction::RewriteOp(Op::ConstF64(x.sqrt().to_bits())),
+                    None => FoldAction::None,
+                },
+                Op::FloorF64 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstF64(f64::from_bits(bits).floor().to_bits()))
+                    }
+                    Some(Op::I32ToF64 { .. }) => FoldAction::ReplaceWith(val),
+                    _ => FoldAction::None,
+                },
+                Op::CeilF64 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstF64(f64::from_bits(bits).ceil().to_bits()))
+                    }
+                    Some(Op::I32ToF64 { .. }) => FoldAction::ReplaceWith(val),
+                    _ => FoldAction::None,
+                },
+                Op::TruncF64 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstF64(f64::from_bits(bits).trunc().to_bits()))
+                    }
+                    Some(Op::I32ToF64 { .. }) => FoldAction::ReplaceWith(val),
+                    _ => FoldAction::None,
+                },
+                Op::AbsF64 { val } => match def_op(func, val) {
+                    Some(Op::ConstF64(bits)) => {
+                        FoldAction::RewriteOp(Op::ConstF64(f64::from_bits(bits).abs().to_bits()))
+                    }
+                    Some(Op::AbsF64 { .. }) => FoldAction::ReplaceWith(val),
+                    _ => FoldAction::None,
+                },
+                Op::CmpF64 { cc, a, b } => match (def_op(func, a), def_op(func, b)) {
+                    // Never fold `CmpF64(Eq, x, x)` when non-const because `NaN == NaN` is `false`!
+                    (Some(Op::ConstF64(ab)), Some(Op::ConstF64(bb_bits))) => {
+                        FoldAction::RewriteOp(Op::ConstBool(eval_float_cc(
+                            cc,
+                            f64::from_bits(ab),
+                            f64::from_bits(bb_bits),
+                        )))
+                    }
+                    (Some(Op::ConstF64(bits)), _) | (_, Some(Op::ConstF64(bits)))
+                        if f64::from_bits(bits).is_nan() =>
+                    {
+                        FoldAction::RewriteOp(Op::ConstBool(matches!(cc, FloatCc::Ne)))
+                    }
+                    // Every `i32` converts losslessly to `f64` (never NaN) -> native GPR `CmpI32`!
+                    (Some(Op::I32ToF64 { val: ai }), Some(Op::I32ToF64 { val: bi })) => {
+                        FoldAction::RewriteOp(Op::CmpI32 {
+                            cc: float_to_int_cc(cc),
+                            a: resolve_subst(&subst, ai),
+                            b: resolve_subst(&subst, bi),
+                        })
+                    }
+                    (Some(Op::I32ToF64 { val: ai }), Some(Op::ConstF64(bits))) => {
+                        let f = f64::from_bits(bits);
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= (i32::MIN as f64)
+                            && f <= (i32::MAX as f64)
+                        {
+                            FoldAction::RewriteCmpI32WithConst {
+                                cc: float_to_int_cc(cc),
+                                var: resolve_subst(&subst, ai),
+                                k: f as i32,
+                                var_on_lhs: true,
+                            }
+                        } else if f > (i32::MAX as f64) {
+                            FoldAction::RewriteOp(Op::ConstBool(matches!(
+                                cc,
+                                FloatCc::Ne | FloatCc::Lt | FloatCc::Le
+                            )))
+                        } else if f < (i32::MIN as f64) {
+                            FoldAction::RewriteOp(Op::ConstBool(matches!(
+                                cc,
+                                FloatCc::Ne | FloatCc::Gt | FloatCc::Ge
+                            )))
+                        } else {
+                            FoldAction::None
+                        }
+                    }
+                    (Some(Op::ConstF64(bits)), Some(Op::I32ToF64 { val: bi })) => {
+                        let f = f64::from_bits(bits);
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= (i32::MIN as f64)
+                            && f <= (i32::MAX as f64)
+                        {
+                            FoldAction::RewriteCmpI32WithConst {
+                                cc: float_to_int_cc(cc),
+                                var: resolve_subst(&subst, bi),
+                                k: f as i32,
+                                var_on_lhs: false,
+                            }
+                        } else if f > (i32::MAX as f64) {
+                            FoldAction::RewriteOp(Op::ConstBool(matches!(
+                                cc,
+                                FloatCc::Ne | FloatCc::Gt | FloatCc::Ge
+                            )))
+                        } else if f < (i32::MIN as f64) {
+                            FoldAction::RewriteOp(Op::ConstBool(matches!(
+                                cc,
+                                FloatCc::Ne | FloatCc::Lt | FloatCc::Le
+                            )))
+                        } else {
+                            FoldAction::None
+                        }
+                    }
+                    _ => FoldAction::None,
+                },
+
+                // ---- Branch Folding ----
+                Op::Branch {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
+                    if let Some(b) = const_bool(func, cond) {
+                        let (target, args) = if b {
+                            (then_bb, then_args)
+                        } else {
+                            (else_bb, else_args)
+                        };
+                        cfg_changed = true;
+                        FoldAction::RewriteOp(Op::Jump { target, args })
+                    } else if then_bb == else_bb
+                        && func.value_list(then_args) == func.value_list(else_args)
+                    {
+                        cfg_changed = true;
+                        FoldAction::RewriteOp(Op::Jump {
+                            target: then_bb,
+                            args: then_args,
+                        })
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                _ => FoldAction::None,
+            };
+
+            match action {
+                FoldAction::None => {
+                    if let Some(ref mut v) = spliced {
+                        v.push(iid);
+                    }
+                }
+                FoldAction::RewriteOp(new_op) => {
+                    debug_assert_eq!(
+                        new_op.result_repr(),
+                        inst.op.result_repr(),
+                        "fold_constants rewrite changed repr!"
+                    );
+                    func.insts[iid.idx()].op = new_op;
+                    changed = true;
+                    if let Some(ref mut v) = spliced {
+                        v.push(iid);
+                    }
+                }
+                FoldAction::RewriteCmpI32WithConst {
+                    cc,
+                    var,
+                    k,
+                    var_on_lhs,
+                } => {
+                    let (ciid, cvid) = alloc_const_i32_detached(func, bb, k, inst.bytecode_pc);
+                    let (a, b) = if var_on_lhs { (var, cvid) } else { (cvid, var) };
+                    func.insts[iid.idx()].op = Op::CmpI32 { cc, a, b };
+                    let v = spliced.get_or_insert_with(|| insts[..idx].to_vec());
+                    v.push(ciid);
+                    v.push(iid);
+                    changed = true;
+                }
+                FoldAction::ReplaceWith(repl) => {
+                    let repl = resolve_subst(&subst, repl);
+                    let rbb = func.values[repl.idx()].def_block;
+                    if dominates(&idom, rbb, bb) && func.values[repl.idx()].repr == func.values[res.idx()].repr {
+                        subst.insert(res, repl);
+                        removed.insert(iid);
+                        changed = true;
+                    } else if let Some(ref mut v) = spliced {
+                        v.push(iid);
+                    }
+                }
+                FoldAction::DeleteVoid => {
+                    removed.insert(iid);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(new_insts) = spliced {
+            func.blocks[bb.idx()].insts = new_insts;
+        }
+    }
+
+    if !subst.is_empty() {
+        func.rewrite_all_deopts(|v| resolve_subst(&subst, v));
+    }
+    if !removed.is_empty() {
+        for &bb in &rpo {
+            func.blocks[bb.idx()]
+                .insts
+                .retain(|iid| !removed.contains(iid));
+        }
+    }
+    if cfg_changed {
+        func.rebuild_preds();
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{DeoptState, ValueRange};
+    use crate::verify::verify_func;
+
+    fn count_op(func: &TurboFunc, pred: impl Fn(&Op) -> bool) -> usize {
+        let (_, rpo) = compute_domtree(func);
+        rpo.into_iter()
+            .flat_map(|bb| func.blocks[bb.idx()].insts.iter().copied())
+            .filter(|&iid| pred(&func.insts[iid.idx()].op))
+            .count()
+    }
+
+    #[test]
+    fn fold_i32_constants_and_identities_and_branch() {
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let then_bb = f.new_block(10);
+        let else_bb = f.new_block(20);
+
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 1,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, x) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt }, 1);
+        let (_, c0) = f.push_inst(entry, Op::ConstI32(0), 2);
+        let (_, c1) = f.push_inst(entry, Op::ConstI32(1), 3);
+        let (_, cm1) = f.push_inst(entry, Op::ConstI32(-1), 4);
+        let (_, c5) = f.push_inst(entry, Op::ConstI32(5), 5);
+        let (_, c7) = f.push_inst(entry, Op::ConstI32(7), 6);
+
+        // Algebraic identities: (((x + 0) * 1) & -1) | 0 -> x!
+        let (_, a1) = f.push_inst(entry, Op::AddI32Checked { a: x, b: c0, deopt }, 7);
+        let (_, a2) = f.push_inst(entry, Op::MulI32Checked { a: a1, b: c1, deopt }, 8);
+        let (_, a3) = f.push_inst(entry, Op::BitAndI32 { a: a2, b: cm1 }, 9);
+        let (_, a4) = f.push_inst(entry, Op::BitOrI32 { a: a3, b: c0 }, 10);
+        // Constant fold: 5 + 7 == 12 -> CmpI32(Eq, 12, 12) -> true -> Branch folds to Jump(then_bb)!
+        let (_, sum) = f.push_inst(entry, Op::AddI32Checked { a: c5, b: c7, deopt }, 11);
+        let (_, c12) = f.push_inst(entry, Op::ConstI32(12), 12);
+        let (_, cmp) = f.push_inst(entry, Op::CmpI32 { cc: IntCc::Eq, a: sum, b: c12 }, 13);
+        f.push_inst(
+            entry,
+            Op::Branch {
+                cond: cmp,
+                then_bb,
+                then_args: ValueRange::EMPTY,
+                else_bb,
+                else_args: ValueRange::EMPTY,
+            },
+            14,
+        );
+
+        let (_, bx) = f.push_inst(then_bb, Op::BoxI32 { val: a4 }, 15);
+        f.push_inst(then_bb, Op::Return { val: bx }, 16);
+        f.push_inst(else_bb, Op::ReturnUndefined, 20);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-fold IR must verify");
+
+        assert!(fold_constants(&mut f));
+        verify_func(&f).expect("post-fold IR must verify");
+
+        assert_eq!(count_op(&f, |op| matches!(op, Op::Branch { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::AddI32Checked { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::MulI32Checked { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::BitAndI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::BitOrI32 { .. })), 0);
+        // `then_bb` boxes `x` directly!
+        assert_eq!(f.insts[f.blocks[then_bb.idx()].insts[0].idx()].op, Op::BoxI32 { val: x });
+    }
+
+    #[test]
+    fn fold_preserves_neg_zero_and_overflow_deopts_in_checked_i32_ops() {
+        let mut f = TurboFunc::new(0, 0, 4);
+        let entry = f.new_block(0);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 0,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, c_neg5) = f.push_inst(entry, Op::ConstI32(-5), 0);
+        let (_, c0) = f.push_inst(entry, Op::ConstI32(0), 1);
+        let (_, c_max) = f.push_inst(entry, Op::ConstI32(i32::MAX), 2);
+        let (_, c1) = f.push_inst(entry, Op::ConstI32(1), 3);
+        let (_, c_min) = f.push_inst(entry, Op::ConstI32(i32::MIN), 4);
+        let (_, c_neg4) = f.push_inst(entry, Op::ConstI32(-4), 5);
+        let (_, c2) = f.push_inst(entry, Op::ConstI32(2), 6);
+
+        // ALL 5 of these MUST NOT fold because JS requires deopt (`-0` or f64 overflow)!
+        let (_, _m) = f.push_inst(entry, Op::MulI32Checked { a: c_neg5, b: c0, deopt }, 7);
+        let (_, _a) = f.push_inst(entry, Op::AddI32Checked { a: c_max, b: c1, deopt }, 8);
+        let (_, _n0) = f.push_inst(entry, Op::NegI32Checked { val: c0, deopt }, 9);
+        let (_, _nmin) = f.push_inst(entry, Op::NegI32Checked { val: c_min, deopt }, 10);
+        let (_, _rem) = f.push_inst(entry, Op::ModI32Checked { a: c_neg4, b: c2, deopt }, 11);
+        f.push_inst(entry, Op::ReturnUndefined, 12);
+
+        f.rebuild_preds();
+        verify_func(&f).unwrap();
+        assert!(!fold_constants(&mut f));
+        verify_func(&f).unwrap();
+        assert_eq!(count_op(&f, |op| matches!(op, Op::MulI32Checked { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::AddI32Checked { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::NegI32Checked { .. })), 2);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ModI32Checked { .. })), 1);
+    }
+
+    #[test]
+    fn fold_strict_eq_const_i32_and_trunc_to_i32_and_f64_math() {
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let (_, c7) = f.push_inst(entry, Op::ConstI32(7), 0);
+        let (_, b7) = f.push_inst(entry, Op::BoxI32 { val: c7 }, 1);
+        let (_, eq_true) = f.push_inst(
+            entry,
+            Op::StrictEqConstI32 {
+                val: b7,
+                imm: 7,
+                invert: false,
+            },
+            2,
+        );
+        let (_, c_null) = f.push_inst(entry, Op::ConstTagged(Value::NULL.bits()), 3);
+        let (_, eq_null) = f.push_inst(
+            entry,
+            Op::StrictEqConstI32 {
+                val: c_null,
+                imm: 0,
+                invert: false,
+            },
+            4,
+        );
+        let (_, c_neg0) = f.push_inst(entry, Op::ConstF64((-0.0f64).to_bits()), 5);
+        let (_, b_neg0) = f.push_inst(entry, Op::BoxF64 { val: c_neg0 }, 6);
+        let (_, eq_neg0) = f.push_inst(
+            entry,
+            Op::StrictEqConstI32 {
+                val: b_neg0,
+                imm: 0,
+                invert: false,
+            },
+            7,
+        );
+        let (_, c_f) = f.push_inst(entry, Op::ConstF64(4.75f64.to_bits()), 8);
+        let (_, fl) = f.push_inst(entry, Op::FloorF64 { val: c_f }, 9);
+        let (_, bfl) = f.push_inst(entry, Op::BoxF64 { val: fl }, 10);
+        let (_, tr) = f.push_inst(entry, Op::TruncToI32 { val: bfl }, 11);
+        let (_, out) = f.push_inst(entry, Op::BoxI32 { val: tr }, 12);
+        let _ = (eq_true, eq_null, eq_neg0);
+        f.push_inst(entry, Op::Return { val: out }, 13);
+
+        f.rebuild_preds();
+        verify_func(&f).unwrap();
+        assert!(fold_constants(&mut f));
+        verify_func(&f).unwrap();
+
+        assert_eq!(count_op(&f, |op| matches!(op, Op::StrictEqConstI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::FloorF64 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::TruncToI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstBool(true))), 2);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstBool(false))), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstI32(4))), 1);
+    }
+
+    #[test]
+    fn fold_does_not_fold_nan_self_equality_or_f64_add_zero() {
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 1,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, xf) = f.push_inst(entry, Op::GuardNumberAsF64 { val: arg0, deopt }, 1);
+        let (_, c0f) = f.push_inst(entry, Op::ConstF64(0.0f64.to_bits()), 2);
+        // `NaN == NaN` is false, and `-0.0 + 0.0` is `+0.0` -> NEITHER may fold!
+        let (_, _cmp) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Eq, a: xf, b: xf }, 3);
+        let (_, _add) = f.push_inst(entry, Op::AddF64 { a: xf, b: c0f }, 4);
+        f.push_inst(entry, Op::ReturnUndefined, 5);
+
+        f.rebuild_preds();
+        verify_func(&f).unwrap();
+        assert!(!fold_constants(&mut f));
+        verify_func(&f).unwrap();
+        assert_eq!(count_op(&f, |op| matches!(op, Op::CmpF64 { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::AddF64 { .. })), 1);
+    }
+
+    #[test]
+    fn fold_reflexive_cmp_i32_and_xor_self_to_zero() {
+        let mut f = TurboFunc::new(0, 1, 4);
+        let entry = f.new_block(0);
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 1,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, x) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt }, 1);
+        let (_, eq) = f.push_inst(entry, Op::CmpI32 { cc: IntCc::Eq, a: x, b: x }, 2);
+        let (_, lt) = f.push_inst(entry, Op::CmpI32 { cc: IntCc::Lt, a: x, b: x }, 3);
+        let (_, z) = f.push_inst(entry, Op::BitXorI32 { a: x, b: x }, 4);
+        let (_, bx) = f.push_inst(entry, Op::BoxI32 { val: z }, 5);
+        let _ = (eq, lt);
+        f.push_inst(entry, Op::Return { val: bx }, 6);
+
+        f.rebuild_preds();
+        verify_func(&f).unwrap();
+        assert!(fold_constants(&mut f));
+        verify_func(&f).unwrap();
+
+        assert_eq!(count_op(&f, |op| matches!(op, Op::CmpI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::BitXorI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstBool(true))), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstBool(false))), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstI32(0))), 1);
+    }
+
+    #[test]
+    fn fold_cmp_f64_of_i32_to_f64_operands_to_native_cmp_i32() {
+        let mut f = TurboFunc::new(0, 2, 4);
+        let entry = f.new_block(0);
+        let (_, arg0) = f.push_inst(entry, Op::LoadArg { index: 0 }, 0);
+        let (_, arg1) = f.push_inst(entry, Op::LoadArg { index: 1 }, 1);
+        let deopt = f.add_deopt(DeoptState {
+            resume_pc: 2,
+            this_val: ValueId::INVALID,
+            vregs: vec![],
+        });
+        let (_, i0) = f.push_inst(entry, Op::GuardI32 { val: arg0, deopt }, 2);
+        let (_, i1) = f.push_inst(entry, Op::GuardI32 { val: arg1, deopt }, 3);
+        let (_, f0) = f.push_inst(entry, Op::I32ToF64 { val: i0 }, 4);
+        let (_, f1) = f.push_inst(entry, Op::I32ToF64 { val: i1 }, 5);
+
+        // Both operands from I32ToF64 -> direct CmpI32 across all 6 FloatCc variants!
+        for (k, cc) in [
+            FloatCc::Eq,
+            FloatCc::Ne,
+            FloatCc::Lt,
+            FloatCc::Le,
+            FloatCc::Gt,
+            FloatCc::Ge,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            f.push_inst(entry, Op::CmpF64 { cc, a: f0, b: f1 }, 10 + k as u32);
+        }
+
+        // I32ToF64 vs exact integer ConstF64 (e.g. `i < issues.length` or `len > 0` after I32ToF64(0) folds!)
+        let (_, c0_f) = f.push_inst(entry, Op::ConstF64(0.0f64.to_bits()), 20);
+        let (_, c10_f) = f.push_inst(entry, Op::ConstF64(10.0f64.to_bits()), 21);
+        let (_, c_frac) = f.push_inst(entry, Op::ConstF64(1.5f64.to_bits()), 22);
+        let (_, c_huge) = f.push_inst(entry, Op::ConstF64(1e15f64.to_bits()), 23);
+        let (_, _gt0) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Gt, a: f0, b: c0_f }, 24);
+        let (_, _le10) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Le, a: c10_f, b: f1 }, 25);
+        // Fractional constant MUST stay CmpF64!
+        let (_, _lt_frac) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Lt, a: f0, b: c_frac }, 26);
+        // Out-of-i32-range constant folds straight to ConstBool(true)!
+        let (_, _lt_huge) = f.push_inst(entry, Op::CmpF64 { cc: FloatCc::Lt, a: f0, b: c_huge }, 27);
+
+        // Round-trip `F64ToI32(I32ToF64(i0))` -> `i0`, and `FloorF64(I32ToF64(i0))` -> `f0`!
+        let (_, rt) = f.push_inst(entry, Op::F64ToI32 { val: f0 }, 28);
+        let (_, _fl) = f.push_inst(entry, Op::FloorF64 { val: f0 }, 29);
+        let (_, out) = f.push_inst(entry, Op::BoxI32 { val: rt }, 30);
+        f.push_inst(entry, Op::Return { val: out }, 31);
+
+        f.rebuild_preds();
+        verify_func(&f).expect("pre-fold CmpF64 IR must verify");
+
+        assert!(fold_constants(&mut f));
+        verify_func(&f).expect("post-fold CmpF64 IR must verify");
+
+        // 6 (both I32ToF64) + 2 (exact int ConstF64) = 8 CmpI32; only the fractional 1.5 remains CmpF64!
+        assert_eq!(count_op(&f, |op| matches!(op, Op::CmpI32 { .. })), 8);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::CmpF64 { .. })), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::ConstBool(true))), 1);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::F64ToI32 { .. })), 0);
+        assert_eq!(count_op(&f, |op| matches!(op, Op::FloorF64 { .. })), 0);
+        assert!(f.blocks[entry.idx()]
+            .insts
+            .iter()
+            .any(|&id| f.insts[id.idx()].op == Op::BoxI32 { val: i0 }));
+    }
+}

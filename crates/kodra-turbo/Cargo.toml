@@ -1,0 +1,18 @@
+[package]
+name = "kodra-turbo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-Cranelift Tier-3 whole-function CFG-SSA optimizing compiler with Wimmer linear scan regalloc, speculative unboxing, polymorphic shape splitting, and partial escape analysis for amage-kodra."
+
+[dependencies]
+kodra-ast = { workspace = true }
+kodra-bytecode = { workspace = true }
+kodra-diag = { workspace = true }
+kodra-x64 = { workspace = true }
+kodra-vm = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+kodra-parser = { workspace = true }

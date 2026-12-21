@@ -90,6 +90,23 @@ pub trait JitBackend {
         self.compile_chunk_detailed(vm, chunk_idx)
     }
 
+    /// Optional Tier-3 whole-function CFG-SSA optimizing compilation (`kodra-turbo`), invoked
+    /// when a steady-state Tier-2 chunk crosses its Tier-3 promotion threshold.
+    fn compile_chunk_turbo(&mut self, _vm: &Vm, _chunk_idx: usize) -> JitCompileOutcome {
+        JitCompileOutcome::Ineligible("no_turbo")
+    }
+
+    /// Returns `true` if `chunk_idx` should be armed with a Tier-2 -> Tier-3 promotion counter
+    /// after compiling to Tier-2 Opt.
+    fn is_turbo_upgrade_candidate(&self, _vm: &Vm, _chunk_idx: usize) -> bool {
+        false
+    }
+
+    /// Returns `true` if the most recent `compile_chunk_opt` already compiled to Tier-3 Turbo.
+    fn take_last_compiled_is_turbo(&mut self) -> bool {
+        false
+    }
+
     /// Optional register-passed direct entries emitted alongside the last `compile_chunk_detailed`:
     /// `(1-arg callback, 2-arg comparator/reducer)`.
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
@@ -137,6 +154,7 @@ pub trait JitBackend {
 pub const JIT_TIER_NONE: u8 = 0;
 pub const JIT_TIER_BASELINE: u8 = 1;
 pub const JIT_TIER_OPT: u8 = 2;
+pub const JIT_TIER_TURBO: u8 = 3;
 pub const JIT_TIER_REJECTED: u8 = 255;
 
 /// Default call/backedge countdown for promoting a Tier-1 baseline chunk to Tier-2 Cranelift.
@@ -2672,7 +2690,8 @@ impl Vm {
         }
     }
 
-    /// Promote a hot Tier-1 baseline chunk to Tier-2 Cranelift optimizing JIT.
+    /// Promote a hot Tier-1 baseline chunk to Tier-2 Opt, OR upgrade a steady-state Tier-2
+    /// chunk (`JIT_TIER_OPT`) to Tier-3 whole-function CFG-SSA (`JIT_TIER_TURBO`).
     /// Installs the promoted function pointer into `self.jit_entries[chunk_idx]` in place.
     #[cold]
     #[inline(never)]
@@ -2680,9 +2699,8 @@ impl Vm {
         if !self.jit_enabled || chunk_idx >= self.program.chunks.len() {
             return None;
         }
-        if chunk_idx < self.jit_tiers.len()
-            && matches!(self.jit_tiers[chunk_idx], JIT_TIER_OPT | JIT_TIER_REJECTED)
-        {
+        let cur_tier = self.jit_tiers.get(chunk_idx).copied().unwrap_or(JIT_TIER_NONE);
+        if matches!(cur_tier, JIT_TIER_TURBO | JIT_TIER_REJECTED) {
             return self.jit_entries.get(chunk_idx).copied().flatten();
         }
         if self.should_skip_jit_for_heap_limit(chunk_idx) {
@@ -2691,12 +2709,58 @@ impl Vm {
             }
             return self.jit_entries.get(chunk_idx).copied().flatten();
         }
+        // Tier-2 (`JIT_TIER_OPT`) -> Tier-3 (`JIT_TIER_TURBO`) steady-state upgrade!
+        if cur_tier == JIT_TIER_OPT {
+            let mut backend = self.jit.take()?;
+            self.jit_stats.compile_attempts += 1;
+            let t0 = Instant::now();
+            let outcome = backend.compile_chunk_turbo(self, chunk_idx);
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            self.jit_stats.compile_time_us += elapsed_us;
+            self.jit = Some(backend);
+            if chunk_idx < self.jit_tier_counters.len() {
+                self.jit_tier_counters[chunk_idx] = i32::MAX / 2;
+            }
+            if chunk_idx < self.jit_tiers.len() {
+                self.jit_tiers[chunk_idx] = JIT_TIER_TURBO;
+            }
+            return match outcome {
+                JitCompileOutcome::Compiled { func, tier } => {
+                    self.jit_stats.recompiled_chunks += 1;
+                    self.jit_stats.boxed_opt_chunks += 1;
+                    if self.trace_jit || self.trace_jit_stderr {
+                        let ev = self.make_jit_trace_event(
+                            chunk_idx,
+                            elapsed_us,
+                            JitTraceOutcome::Compiled(tier),
+                        );
+                        self.record_jit_trace(ev);
+                    }
+                    self.jit_entries[chunk_idx] = Some(func);
+                    if chunk_idx < self.jit_osr_entries.len() {
+                        self.jit_osr_entries[chunk_idx] = None;
+                    }
+                    if chunk_idx < self.jit_fn1_entries.len() {
+                        self.jit_fn1_entries[chunk_idx] = None;
+                    }
+                    if chunk_idx < self.jit_cmp2_entries.len() {
+                        self.jit_cmp2_entries[chunk_idx] = None;
+                    }
+                    // Refresh `LoopCallIcCell` cached targets so callers immediately dispatch to Tier-3!
+                    self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+                    Some(func)
+                }
+                _ => self.jit_entries.get(chunk_idx).copied().flatten(),
+            };
+        }
         let mut backend = self.jit.take()?;
         self.jit_stats.compile_attempts += 1;
         let t0 = Instant::now();
         let outcome = backend.compile_chunk_opt(self, chunk_idx);
         let (fast1, cmp2) = backend.take_last_fast_entries();
         let opt_osr = backend.take_last_compiled_osr();
+        let was_turbo = backend.take_last_compiled_is_turbo();
+        let can_upgrade_turbo = !was_turbo && backend.is_turbo_upgrade_candidate(self, chunk_idx);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
@@ -2723,7 +2787,17 @@ impl Vm {
                 }
                 self.jit_entries[chunk_idx] = Some(func);
                 if chunk_idx < self.jit_tiers.len() {
-                    self.jit_tiers[chunk_idx] = JIT_TIER_OPT;
+                    self.jit_tiers[chunk_idx] = if was_turbo {
+                        JIT_TIER_TURBO
+                    } else {
+                        JIT_TIER_OPT
+                    };
+                }
+                if can_upgrade_turbo && chunk_idx < self.jit_tier_counters.len() {
+                    // Arm Tier-2 -> Tier-3 steady-state promotion after 4,000 Tier-2 calls:
+                    // zero compile-time tax on short bursts (`01..20`, `R1..R6`), full Tier-3
+                    // CFG-SSA + PEA v4 on steady-state workloads (`14_tree_ast`, `L3_acorn`, `L5_zod`)!
+                    self.jit_tier_counters[chunk_idx] = 4_000;
                 }
                 if chunk_idx < self.jit_entry_flags.len() {
                     self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
@@ -8094,6 +8168,170 @@ impl Vm {
         }
     }
 
+    /// Universal speculative deoptimization resume for Tier-3 (`kodra-turbo`):
+    /// resumes execution of `chunk_idx` in the interpreter starting at `resume_pc` with
+    /// reconstructed bytecode registers `regs_bits` and `this_bits`, returning the final JS
+    /// `Value` bits (or `JIT_EXCEPTION_BITS` after recording `pending_exception_bits`).
+    ///
+    /// Works safely at any `jit_depth` (including nested direct JIT->JIT calls) without modifying
+    /// callers or triggering unsafe mid-JIT GC.
+    #[cold]
+    #[inline(never)]
+    pub fn resume_from_jit_deopt(
+        &mut self,
+        chunk_idx: usize,
+        resume_pc: usize,
+        regs_bits: &[u64],
+        this_bits: u64,
+    ) -> u64 {
+        // 1. Outermost JIT frame (`jit_depth == 1`): ALWAYS unwind out of the native JIT frame
+        //    via `JIT_GC_SAFEPOINT_BITS` -> `invoke_jit` -> `resume_after_gc_safepoint` so
+        //    `jit_depth` drops to `0` and GC runs cleanly!
+        //    - If triggered by a GC safepoint (`self.gc_requested != 0`), do NOT count it as a
+        //      speculative deopt and do NOT retire the compiled Tier-3 entry!
+        //    - If triggered by a speculative guard failure (`gc_requested == 0`), record the deopt
+        //      and invalidate/retire Turbo before unwinding so the interpreter warms missing ICs.
+        let is_gc_safepoint = self.gc_requested != 0 && self.sandbox.termination.is_none();
+        if !is_gc_safepoint {
+            self.jit_stats.jit_deopts += 1;
+            // Anti-deopt-storm + 1-shot warm recompile:
+            // - Deopt #1: clear current Turbo entry so interpreter warms the newly seen shape/IC and
+            //   next promotion recompiles Turbo ONCE with complete polymorphic feedback (`ShapeSwitch`)!
+            // - Deopt #2+: `jit_deopt_counts >= 2` permanently retires Turbo for this chunk so it falls
+            //   back cleanly to Tier-2 (`loop_compiler`) with zero repeated bailouts!
+            if chunk_idx >= self.jit_deopt_counts.len() {
+                self.jit_deopt_counts.resize(chunk_idx + 1, 0);
+            }
+            self.jit_deopt_counts[chunk_idx] = self.jit_deopt_counts[chunk_idx].saturating_add(1);
+            if matches!(
+                self.jit_tiers.get(chunk_idx).copied(),
+                Some(JIT_TIER_OPT | JIT_TIER_TURBO)
+            ) {
+                if chunk_idx < self.jit_entries.len() {
+                    self.jit_entries[chunk_idx] = None;
+                }
+                if chunk_idx < self.jit_osr_entries.len() {
+                    self.jit_osr_entries[chunk_idx] = None;
+                }
+                self.jit_tiers[chunk_idx] = JIT_TIER_NONE;
+                if chunk_idx < self.jit_attempted.len() {
+                    self.jit_attempted[chunk_idx] = false;
+                }
+                self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
+            }
+        }
+        if self.jit_depth == 1
+            && self.active_frames.last().is_some_and(|f| f.chunk_idx as usize == chunk_idx)
+        {
+            self.gc_bailout_pc = resume_pc as u32;
+            self.gc_bailout_regs.clear();
+            self.gc_bailout_regs.reserve(regs_bits.len());
+            for &b in regs_bits {
+                self.gc_bailout_regs.push(Value::from_bits(b));
+            }
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+        let this_val = Value::from_bits(this_bits);
+        let frame_regs = self.program.chunks[chunk_idx].max_regs as usize;
+
+        // Resolve the active closure object for `chunk_idx`. When entered via a `NO_UPVALUES`
+        // direct JIT->JIT call, `self.jit_closure_obj` may belong to the caller; in that case
+        // synthesize a lightweight 0-upvalue closure on this rare cold deopt path.
+        let mut closure_obj = self.jit_closure_obj;
+        let closure_matches = (closure_obj as usize) < self.heap.objects.len()
+            && self.heap.objects[closure_obj as usize].kind == ObjKind::Closure
+            && {
+                let cid = self.heap.objects[closure_obj as usize].extra as usize;
+                self.heap
+                    .closures
+                    .get(cid)
+                    .is_some_and(|c| c.chunk_idx as usize == chunk_idx)
+            };
+        if !closure_matches {
+            closure_obj = self.heap.alloc_closure(chunk_idx as u32, Vec::new());
+        }
+
+        self.call_depth += 1;
+        let base = self.reg_top;
+        let needed = base + frame_regs + 4;
+        if needed > self.regs.len() {
+            self.regs
+                .resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
+        }
+        let prev_top = self.reg_top;
+        self.reg_top = base + frame_regs;
+
+        let copy_n = frame_regs.min(regs_bits.len());
+        for i in 0..copy_n {
+            self.regs[base + i] = Value::from_bits(regs_bits[i]);
+        }
+        if copy_n < frame_regs {
+            self.regs[base + copy_n..base + frame_regs].fill(Value::UNDEFINED);
+        }
+
+        self.active_frames.push(CallFrame {
+            this_val,
+            closure_obj,
+            chunk_idx: chunk_idx as u32,
+            pc: resume_pc as u32,
+            flags: 0,
+        });
+        let root_mark = self.temp_roots.len();
+        let finally_mark = self.pending_finally_stack.len();
+        let handler_mark = self.handlers.len();
+        let with_mark = self.with_stack.len();
+        let prev_reenter = self.jit_osr_reenter_pending;
+        // Prevent immediate OSR re-entry back into the speculative code that just deopted.
+        self.jit_osr_reenter_pending = false;
+
+        let res = self.exec_loop(
+            closure_obj,
+            chunk_idx,
+            base,
+            frame_regs,
+            this_val,
+            &[],
+            resume_pc,
+            None,
+            None,
+        );
+
+        self.jit_osr_reenter_pending = prev_reenter;
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
+        if self.temp_roots.len() != root_mark {
+            self.temp_roots.truncate(root_mark);
+        }
+        self.active_frames.pop();
+        if self.handlers.len() != handler_mark {
+            self.handlers.truncate(handler_mark);
+        }
+        if self.with_stack.len() != with_mark {
+            self.with_stack.truncate(with_mark);
+        }
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues_from(base);
+        }
+        self.reg_top = prev_top;
+        self.call_depth -= 1;
+        self.sync_jit_ptrs();
+
+        match res {
+            Ok(ExecOutcome::Returned(v)) => v.bits(),
+            Ok(ExecOutcome::CreatedGen(gen_oid)) => Value::from_obj_id(gen_oid).bits(),
+            Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => v.bits(),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => self.finish_suspended_async(gen_oid, awaited_oid).bits(),
+            Err(e) => {
+                self.pending_exception_bits = e.bits();
+                JIT_EXCEPTION_BITS
+            }
+        }
+    }
+
     /// Cold OSR (On-Stack Replacement) tier-up helper invoked on hot loop backedges inside `exec_loop`.
     /// Takes only 2 arguments (`base`, `target_pc`) and reads frame metadata from `active_frames.last()`
     /// so `exec_loop`'s native stack frame stays strictly compact (~512 B).
@@ -8194,6 +8432,11 @@ impl Vm {
             } else {
                 None
             };
+            let osr_was_turbo = if osr_full_entry.is_some() {
+                backend.take_last_compiled_is_turbo()
+            } else {
+                false
+            };
             self.jit = Some(backend);
             let f = match compiled {
                 Some(f) => f,
@@ -8224,7 +8467,11 @@ impl Vm {
                     }
                 }
                 if chunk_idx < self.jit_tiers.len() {
-                    self.jit_tiers[chunk_idx] = JIT_TIER_OPT;
+                    self.jit_tiers[chunk_idx] = if osr_was_turbo {
+                        JIT_TIER_TURBO
+                    } else {
+                        JIT_TIER_OPT
+                    };
                 }
                 if chunk_idx < self.jit_entry_flags.len() {
                     self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
