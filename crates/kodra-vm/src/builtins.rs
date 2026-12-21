@@ -2616,7 +2616,7 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                     let val = match mode {
                         ITER_MODE_MAP_KEYS => k,
                         ITER_MODE_MAP_VALUES => v,
-                        _ => Value::from_obj_id(vm.heap.alloc_array(vec![k, v])),
+                        _ => Value::from_obj_id(vm.heap.alloc_array_from_slice(&[k, v])),
                     };
                     return Ok(make_iter_result(vm, val, false));
                 }
@@ -2636,7 +2636,7 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                     let val = if mode == ITER_MODE_SET_VALUES {
                         v
                     } else {
-                        Value::from_obj_id(vm.heap.alloc_array(vec![v, v]))
+                        Value::from_obj_id(vm.heap.alloc_array_from_slice(&[v, v]))
                     };
                     return Ok(make_iter_result(vm, val, false));
                 }
@@ -2754,7 +2754,7 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 if i < entries.len() {
                     let (k, v) = entries[i];
                     vm.heap.iters[iter_id].index = i + 1;
-                    let pair = vm.heap.alloc_array(vec![k, v]);
+                    let pair = vm.heap.alloc_array_from_slice(&[k, v]);
                     (Value::from_obj_id(pair), false)
                 } else {
                     vm.heap.iters[iter_id].kind = IterKind::Empty;
@@ -2771,6 +2771,157 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
         "TypeError",
         "Method Iterator.prototype.next called on incompatible receiver",
     ))
+}
+
+/// Fast zero-`{ value, done }` drain for intact built-in `Set` (`values`/`keys`/`entries`) and
+/// `Map` (`entries`/`keys`/`values`) iterator objects in `collect_strict_iterable` / `collect_iterable`.
+/// Respects partially consumed and mutated iterators, advances `idx` & sets `done = true` upon
+/// completion, and returns `None` if any own or prototype `next` / `[Symbol.iterator]` was overridden.
+pub(crate) fn try_fast_drain_collection_iter(
+    vm: &mut Vm,
+    oid: u32,
+    sym_iter_atom: Option<Atom>,
+) -> Option<Vec<Value>> {
+    let o = vm.heap.objects[oid as usize];
+    if (o.flags & FLAG_IS_ITERATOR) == 0 {
+        return None;
+    }
+    if o.slot_len > 0 && vm.heap.get_own_prop(oid, atoms::NEXT).is_some() {
+        return None;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(oid, atoms::NEXT)) {
+        return None;
+    }
+    let proto = vm.heap.get_proto(oid);
+    let map_iter_proto = get_sub_iter_proto(vm, "\x01map_iter_proto");
+    let set_iter_proto = get_sub_iter_proto(vm, "\x01set_iter_proto");
+    if proto != map_iter_proto && proto != set_iter_proto {
+        return None;
+    }
+    if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(proto, atoms::NEXT)) {
+        return None;
+    }
+    let proto_next = vm.heap.get_own_prop(proto, atoms::NEXT)?;
+    let is_orig_next = proto_next.as_obj_id().is_some_and(|foid| {
+        let fobj = vm.heap.objects[foid as usize];
+        fobj.kind == ObjKind::NativeFn
+            && std::ptr::fn_addr_eq(
+                vm.heap.native_fns[fobj.extra as usize].func,
+                iterator_next as NativeFnPtr,
+            )
+    });
+    if !is_orig_next {
+        return None;
+    }
+    if let Some(sa) = sym_iter_atom {
+        if vm.heap.get_own_prop(proto, sa).is_some()
+            || (!vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(proto, sa)))
+        {
+            return None;
+        }
+    }
+    let iter_proto = vm.heap.iterator_proto;
+    if iter_proto == INVALID_OBJ || vm.heap.get_proto(proto) != iter_proto {
+        return None;
+    }
+    if vm.proto_iter_overridden(iter_proto, vm.orig_iter_proto_iter, sym_iter_atom) {
+        return None;
+    }
+    let state_oid = internal_map_get_u32(vm, STORE_ITER, oid).and_then(Value::as_obj_id)?;
+    let state_aid = vm.heap.objects[state_oid as usize].extra as usize;
+    let (target, mode, idx, done) = {
+        let s = &vm.heap.arrays[state_aid];
+        if s.len() < 4 {
+            return None;
+        }
+        (
+            s[0],
+            s[1].as_int().unwrap_or(0),
+            s[2].as_number().unwrap_or(0.0) as usize,
+            s[3] == Value::TRUE,
+        )
+    };
+    if done {
+        return Some(Vec::new());
+    }
+    match mode {
+        ITER_MODE_SET_VALUES | ITER_MODE_SET_ENTRIES => {
+            let toid = target.as_obj_id()?;
+            let tobj = vm.heap.objects[toid as usize];
+            if tobj.kind != ObjKind::Set {
+                return None;
+            }
+            let sid = tobj.extra as usize;
+            let total_len = vm.heap.sets[sid].items.len();
+            if idx >= total_len {
+                vm.heap.arrays[state_aid][2] = Value::from_number(total_len as f64);
+                vm.heap.arrays[state_aid][3] = Value::TRUE;
+                return Some(Vec::new());
+            }
+            let live_vals: Vec<Value> = vm.heap.sets[sid].items[idx..]
+                .iter()
+                .copied()
+                .filter(|&v| v != Value::EMPTY)
+                .collect();
+            vm.heap.arrays[state_aid][2] = Value::from_number(total_len as f64);
+            vm.heap.arrays[state_aid][3] = Value::TRUE;
+            if mode == ITER_MODE_SET_VALUES {
+                Some(live_vals)
+            } else {
+                let mut out = Vec::with_capacity(live_vals.len());
+                for v in live_vals {
+                    out.push(Value::from_obj_id(
+                        vm.heap.alloc_array_from_slice(&[v, v]),
+                    ));
+                }
+                Some(out)
+            }
+        }
+        ITER_MODE_MAP_KEYS | ITER_MODE_MAP_VALUES | ITER_MODE_MAP_ENTRIES => {
+            let toid = target.as_obj_id()?;
+            let tobj = vm.heap.objects[toid as usize];
+            if tobj.kind != ObjKind::Map {
+                return None;
+            }
+            let mid = tobj.extra as usize;
+            let total_len = vm.heap.maps[mid].entries.len();
+            if idx >= total_len {
+                vm.heap.arrays[state_aid][2] = Value::from_number(total_len as f64);
+                vm.heap.arrays[state_aid][3] = Value::TRUE;
+                return Some(Vec::new());
+            }
+            let out = match mode {
+                ITER_MODE_MAP_KEYS => vm.heap.maps[mid].entries[idx..]
+                    .iter()
+                    .filter(|&&(k, _)| k != Value::EMPTY)
+                    .map(|&(k, _)| k)
+                    .collect(),
+                ITER_MODE_MAP_VALUES => vm.heap.maps[mid].entries[idx..]
+                    .iter()
+                    .filter(|&&(k, _)| k != Value::EMPTY)
+                    .map(|&(_, v)| v)
+                    .collect(),
+                _ => {
+                    let pairs: Vec<(Value, Value)> = vm.heap.maps[mid].entries[idx..]
+                        .iter()
+                        .copied()
+                        .filter(|&(k, _)| k != Value::EMPTY)
+                        .collect();
+                    let mut out = Vec::with_capacity(pairs.len());
+                    for (k, v) in pairs {
+                        out.push(Value::from_obj_id(
+                            vm.heap.alloc_array_from_slice(&[k, v]),
+                        ));
+                    }
+                    out
+                }
+            };
+            vm.heap.arrays[state_aid][2] = Value::from_number(total_len as f64);
+            vm.heap.arrays[state_aid][3] = Value::TRUE;
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 // ---------- console & performance ----------
@@ -3407,7 +3558,8 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                     {
                         if n <= 64 {
                             let mut stack = [Value::UNDEFINED; 64];
-                            stack[..crate::heap::INLINE_SLOTS].copy_from_slice(&obj.inline_slots);
+                            let in_n = n.min(crate::heap::INLINE_SLOTS);
+                            stack[..in_n].copy_from_slice(&obj.inline_slots[..in_n]);
                             let ov = &vm.heap.overflow_slots[obj.overflow as usize];
                             stack[crate::heap::INLINE_SLOTS..n]
                                 .copy_from_slice(&ov[..n - crate::heap::INLINE_SLOTS]);
@@ -3416,7 +3568,8 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                             ));
                         }
                         let mut fast_vals = Vec::with_capacity(n);
-                        fast_vals.extend_from_slice(&obj.inline_slots);
+                        let in_n = n.min(crate::heap::INLINE_SLOTS);
+                        fast_vals.extend_from_slice(&obj.inline_slots[..in_n]);
                         fast_vals.extend_from_slice(
                             &vm.heap.overflow_slots[obj.overflow as usize]
                                 [..n - crate::heap::INLINE_SLOTS],
@@ -3588,11 +3741,14 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
                         }
                         let sids = vm.heap.shape_own_keys_cache[&obj.shape].1.clone();
                         let mut vals_vec = Vec::with_capacity(n);
-                        vals_vec.extend_from_slice(&obj.inline_slots);
-                        vals_vec.extend_from_slice(
-                            &vm.heap.overflow_slots[obj.overflow as usize]
-                                [..n - crate::heap::INLINE_SLOTS],
-                        );
+                        let in_n = n.min(crate::heap::INLINE_SLOTS);
+                        vals_vec.extend_from_slice(&obj.inline_slots[..in_n]);
+                        if n > crate::heap::INLINE_SLOTS {
+                            vals_vec.extend_from_slice(
+                                &vm.heap.overflow_slots[obj.overflow as usize]
+                                    [..n - crate::heap::INLINE_SLOTS],
+                            );
+                        }
                         let mut pairs = Vec::with_capacity(n);
                         for i in 0..n {
                             let pair_oid = vm
@@ -4028,7 +4184,9 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                             let dst_mut = &mut vm.heap.objects[toid as usize];
                             dst_mut.shape = sobj.shape;
                             dst_mut.slot_len = sobj.slot_len;
-                            dst_mut.inline_slots = sobj.inline_slots;
+                            let in_n = (sobj.slot_len as usize).min(crate::heap::INLINE_SLOTS);
+                            dst_mut.inline_slots[..in_n]
+                                .copy_from_slice(&sobj.inline_slots[..in_n]);
                             dst_mut.overflow = new_ov;
                             vm.heap.mark_card_dirty(toid);
                             continue;
@@ -15515,25 +15673,32 @@ fn str_replace_impl(
                 }
             }
             if nb.is_empty() {
-                let mut out = String::with_capacity(rb.len() + sb.len());
-                out.push_str(repl);
-                out.push_str(s);
-                return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+                if rb.is_empty() {
+                    return Ok(this);
+                }
+                let known_ascii = vm.heap.strings[s_id as usize].is_ascii_fast()
+                    && vm.heap.strings[repl_id as usize].is_ascii_fast();
+                let sid = vm
+                    .heap
+                    .alloc_replace_3part_pooled(s_id, 0, repl_id, 0, known_ascii);
+                return Ok(Value::from_str_id(sid));
             }
             let Some(first) = find_bytes_fast(sb, nb) else {
                 return Ok(this);
             };
-            if !all {
-                let mut out = String::with_capacity(s.len() - search.len() + repl.len());
-                out.push_str(&s[..first]);
-                out.push_str(repl);
-                out.push_str(&s[first + search.len()..]);
-                return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+            let first_end = first + nb.len();
+            if !all || find_bytes_fast(&sb[first_end..], nb).is_none() {
+                let known_ascii = vm.heap.strings[s_id as usize].is_ascii_fast()
+                    && vm.heap.strings[repl_id as usize].is_ascii_fast();
+                let sid = vm
+                    .heap
+                    .alloc_replace_3part_pooled(s_id, first, repl_id, first_end, known_ascii);
+                return Ok(Value::from_str_id(sid));
             }
             let mut out = String::with_capacity(s.len() + repl.len());
             out.push_str(&s[..first]);
             out.push_str(repl);
-            let mut cur = first + search.len();
+            let mut cur = first_end;
             while let Some(rel) = find_bytes_fast(&sb[cur..], nb) {
                 out.push_str(&s[cur..cur + rel]);
                 out.push_str(repl);
@@ -17970,72 +18135,35 @@ fn map_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 }
 
 fn map_keys(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let mid = get_map_id(vm, this)?;
-    let snapshot = if vm.heap.maps[mid].live_count <= 65_536 {
-        let keys: Vec<Value> = vm.heap.maps[mid]
-            .entries
-            .iter()
-            .filter(|&&(k, _)| k != Value::EMPTY)
-            .map(|&(k, _)| k)
-            .collect();
-        Some(keys)
-    } else {
-        None
-    };
+    let _mid = get_map_id(vm, this)?;
     Ok(alloc_builtin_iterator(
         vm,
         "\x01map_iter_proto",
         this,
         ITER_MODE_MAP_KEYS,
-        snapshot,
+        None,
     ))
 }
 
 fn map_values(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let mid = get_map_id(vm, this)?;
-    let snapshot = if vm.heap.maps[mid].live_count <= 65_536 {
-        let vals: Vec<Value> = vm.heap.maps[mid]
-            .entries
-            .iter()
-            .filter(|&&(k, _)| k != Value::EMPTY)
-            .map(|&(_, v)| v)
-            .collect();
-        Some(vals)
-    } else {
-        None
-    };
+    let _mid = get_map_id(vm, this)?;
     Ok(alloc_builtin_iterator(
         vm,
         "\x01map_iter_proto",
         this,
         ITER_MODE_MAP_VALUES,
-        snapshot,
+        None,
     ))
 }
 
 fn map_entries(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let mid = get_map_id(vm, this)?;
-    let snapshot = if vm.heap.maps[mid].live_count <= 65_536 {
-        let pairs: Vec<(Value, Value)> = vm.heap.maps[mid]
-            .entries
-            .iter()
-            .copied()
-            .filter(|&(k, _)| k != Value::EMPTY)
-            .collect();
-        let mut out = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            out.push(Value::from_obj_id(vm.heap.alloc_array(vec![k, v])));
-        }
-        Some(out)
-    } else {
-        None
-    };
+    let _mid = get_map_id(vm, this)?;
     Ok(alloc_builtin_iterator(
         vm,
         "\x01map_iter_proto",
         this,
         ITER_MODE_MAP_ENTRIES,
-        snapshot,
+        None,
     ))
 }
 
@@ -18142,50 +18270,24 @@ fn set_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 }
 
 fn set_values(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let sid = get_set_id(vm, this)?;
-    let snapshot = if vm.heap.sets[sid].live_count <= 65_536 {
-        let vals: Vec<Value> = vm.heap.sets[sid]
-            .items
-            .iter()
-            .copied()
-            .filter(|&v| v != Value::EMPTY)
-            .collect();
-        Some(vals)
-    } else {
-        None
-    };
+    let _sid = get_set_id(vm, this)?;
     Ok(alloc_builtin_iterator(
         vm,
         "\x01set_iter_proto",
         this,
         ITER_MODE_SET_VALUES,
-        snapshot,
+        None,
     ))
 }
 
 fn set_entries(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let sid = get_set_id(vm, this)?;
-    let snapshot = if vm.heap.sets[sid].live_count <= 65_536 {
-        let items: Vec<Value> = vm.heap.sets[sid]
-            .items
-            .iter()
-            .copied()
-            .filter(|&v| v != Value::EMPTY)
-            .collect();
-        let mut out = Vec::with_capacity(items.len());
-        for v in items {
-            out.push(Value::from_obj_id(vm.heap.alloc_array(vec![v, v])));
-        }
-        Some(out)
-    } else {
-        None
-    };
+    let _sid = get_set_id(vm, this)?;
     Ok(alloc_builtin_iterator(
         vm,
         "\x01set_iter_proto",
         this,
         ITER_MODE_SET_ENTRIES,
-        snapshot,
+        None,
     ))
 }
 
@@ -18521,7 +18623,7 @@ fn civil_from_days_uncached(days: i64) -> (i64, i64, i64) {
 }
 
 #[inline(always)]
-fn civil_from_days_cached(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days_cached(days: i64) -> (i64, i64, i64) {
     LAST_CIVIL_CACHE.with(|c| {
         let cur = c.get();
         if cur.0 == days {
@@ -18535,7 +18637,7 @@ fn civil_from_days_cached(days: i64) -> (i64, i64, i64) {
 
 /// Split finite JS Date epoch ms into `(days_since_1970, ms_within_day [0..86_400_000))`.
 #[inline(always)]
-fn split_utc_ms(ms: f64) -> Option<(i64, i64)> {
+pub(crate) fn split_utc_ms(ms: f64) -> Option<(i64, i64)> {
     if !ms.is_finite() {
         return None;
     }
@@ -18551,7 +18653,7 @@ fn split_utc_ms(ms: f64) -> Option<(i64, i64)> {
 
 /// ECMA-262 §21.4.1.15 `TimeClip(time)`.
 #[inline]
-fn date_time_clip(time: f64) -> f64 {
+pub(crate) fn date_time_clip(time: f64) -> f64 {
     if !time.is_finite() || time.abs() > MAX_DATE_MS {
         return f64::NAN;
     }
@@ -18585,7 +18687,7 @@ fn date_is_leap_year(y: f64) -> bool {
 
 /// ECMA-262 §21.4.1.12 `MakeTime(hour, min, sec, ms)`.
 #[inline]
-fn date_make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+pub(crate) fn date_make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
         return f64::NAN;
     }
@@ -18598,7 +18700,7 @@ fn date_make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
 
 /// ECMA-262 §21.4.1.13 `MakeDay(year, month, date)`.
 #[inline]
-fn date_make_day(year: f64, month: f64, date: f64) -> f64 {
+pub(crate) fn date_make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
         return f64::NAN;
     }
@@ -18633,7 +18735,7 @@ fn date_make_day(year: f64, month: f64, date: f64) -> f64 {
 
 /// ECMA-262 §21.4.1.14 `MakeDate(day, time)`.
 #[inline]
-fn date_make_date(day: f64, time: f64) -> f64 {
+pub(crate) fn date_make_date(day: f64, time: f64) -> f64 {
     if !day.is_finite() || !time.is_finite() {
         return f64::NAN;
     }
@@ -18643,7 +18745,7 @@ fn date_make_date(day: f64, time: f64) -> f64 {
 
 /// ECMA-262 year normalization for 2-digit years `0 <= trunc(y) <= 99` -> `1900 + trunc(y)`.
 #[inline]
-fn date_adjust_two_digit_year(y: f64) -> f64 {
+pub(crate) fn date_adjust_two_digit_year(y: f64) -> f64 {
     if y.is_finite() {
         let yi = y.trunc();
         if (0.0..=99.0).contains(&yi) {
@@ -24964,6 +25066,14 @@ fn regexp_sym_replace_direct(
                         if update_li && vm.heap.regexps[ex].last_index != li {
                             vm.heap.regexps[ex].last_index = li;
                         }
+                        if r_sid == 0 {
+                            if ms == me {
+                                return Ok(arg0);
+                            }
+                            if ms == 0 && me == vm.heap.strings[s_sid as usize].len() {
+                                return Ok(Value::from_str_id(0));
+                            }
+                        }
                         let repl_is_ascii = vm.heap.strings[r_sid as usize].is_ascii_cached();
                         let sid = vm
                             .heap
@@ -25352,6 +25462,36 @@ pub(crate) fn str_replace_fast_jit(
         }
     }
     None
+}
+
+/// Shared non-throwing JIT fast path for `String.prototype.search(rx)` on clean built-in RegExps.
+pub(crate) fn str_search_fast_jit(vm: &mut Vm, s_sid: u32, rx_oid: u32) -> Option<i32> {
+    let mask = is_default_regexp_sym_mask(vm, rx_oid);
+    if (mask & (REGEXP_SYM_BIT_SEARCH | REGEXP_SYM_BIT_EXEC_CLEAN))
+        != (REGEXP_SYM_BIT_SEARCH | REGEXP_SYM_BIT_EXEC_CLEAN)
+    {
+        return None;
+    }
+    let ex = unsafe { vm.heap.objects.get_unchecked(rx_oid as usize) }.extra as usize;
+    if !vm.heap.has_regexp_compiled(ex) && vm.heap.populate_regexp_compiled(ex).is_err() {
+        return None;
+    }
+    let js = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) };
+    let is_ascii = js.is_ascii_fast();
+    let s = js.as_str();
+    let c = unsafe {
+        vm.heap
+            .regexp_compiled
+            .get_unchecked(ex)
+            .as_ref()
+            .unwrap_unchecked()
+    };
+    let hit = if is_ascii {
+        c.find_ascii_bounds(s.as_bytes(), 0, c.flags.sticky)
+    } else {
+        c.test_str(s, 0, c.flags.sticky)
+    };
+    Some(hit.map_or(-1, |(start_u16, _)| start_u16 as i32))
 }
 
 /// Shared non-throwing JIT fast path for `String.prototype.match(rx)` on clean built-in RegExps
