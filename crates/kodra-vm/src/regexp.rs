@@ -21,9 +21,12 @@
 //!      `^C+$` patterns and full `\p{...}` / lookaround / backreference / ES2025 modifier support)
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::Arc;
+
+const JIT_COMPILE_THRESHOLD: u8 = 4;
 
 const MAX_BACKTRACK_STEPS: usize = 20_000_000;
 const MAX_BACKTRACK_POPS: usize = 500_000;
@@ -2561,13 +2564,13 @@ impl AsciiSet {
         self == Self::word()
     }
 
-    const DIGITS: Self = Self([0x03FFu64 << 48, 0]);
+    pub(crate) const DIGITS: Self = Self([0x03FFu64 << 48, 0]);
     const NOT_DIGITS: Self = Self([!(0x03FFu64 << 48), u64::MAX]);
     // 9..=13 (\t, \n, \x0B, \x0C, \r) and 32 (' ')
-    const SPACE: Self = Self([(0x1Fu64 << 9) | (1u64 << 32), 0]);
+    pub(crate) const SPACE: Self = Self([(0x1Fu64 << 9) | (1u64 << 32), 0]);
     const NOT_SPACE: Self = Self([!((0x1Fu64 << 9) | (1u64 << 32)), u64::MAX]);
     // '0'..='9' (48..=57), 'A'..='Z' (65..=90 -> hi 1..=26), '_' (95 -> hi 31), 'a'..='z' (97..=122 -> hi 33..=58)
-    const WORD: Self = Self([
+    pub(crate) const WORD: Self = Self([
         0x03FFu64 << 48,
         (0x03FF_FFFFu64 << 1) | (1u64 << 31) | (0x03FF_FFFFu64 << 33),
     ]);
@@ -5686,6 +5689,54 @@ fn compute_start_guard(
         Node::Seq(xs) => {
             let mut acc = StartGuard::EMPTY_ANY;
             for x in xs.iter().rev() {
+                if let Node::Lookaround {
+                    positive,
+                    lookbehind: false,
+                    body,
+                } = x
+                {
+                    if *positive {
+                        let g = compute_start_guard(body, flags, unicode, v_mode);
+                        let both_any = g.can_empty_anywhere && acc.can_empty_anywhere;
+                        let first_bytes = if both_any {
+                            AsciiSet::EMPTY
+                        } else {
+                            let ga = if g.can_empty_anywhere {
+                                AsciiSet::ALL
+                            } else {
+                                g.first_bytes
+                            };
+                            let aa = if acc.can_empty_anywhere {
+                                AsciiSet::ALL
+                            } else {
+                                acc.first_bytes
+                            };
+                            ga.intersect(aa)
+                        };
+                        acc = StartGuard {
+                            first_bytes,
+                            can_empty_anywhere: both_any,
+                            can_empty_at_eof: g.can_empty_at_eof && acc.can_empty_at_eof,
+                        };
+                        continue;
+                    } else if let Some(excl) =
+                        node_single_ascii_set(body, flags, unicode, v_mode)
+                    {
+                        if !excl.is_empty() {
+                            let base = if acc.can_empty_anywhere {
+                                AsciiSet::ALL
+                            } else {
+                                acc.first_bytes
+                            };
+                            acc = StartGuard {
+                                first_bytes: base.diff(excl),
+                                can_empty_anywhere: false,
+                                can_empty_at_eof: acc.can_empty_at_eof,
+                            };
+                            continue;
+                        }
+                    }
+                }
                 let g = compute_start_guard(x, flags, unicode, v_mode);
                 acc = StartGuard::compose_seq(g, acc);
             }
@@ -6011,14 +6062,14 @@ fn extract_pure_ascii_literal(node: &Node, ic: bool, out: &mut Vec<u8>) -> bool 
 // ============================================================================
 
 #[derive(Clone, Debug)]
-struct LiteralAltData {
-    first_bytes: AsciiSet,
-    ic: bool,
-    prefix_free: bool,
+pub(crate) struct LiteralAltData {
+    pub(crate) first_bytes: AsciiSet,
+    pub(crate) ic: bool,
+    pub(crate) prefix_free: bool,
     /// Each branch is `(offset_in_literals, byte_len)` in ECMA-262 left-to-right priority order.
-    branches: Vec<(u32, u16)>,
+    pub(crate) branches: Vec<(u32, u16)>,
     /// Fast native-endian `(mask, val, len)` entries when `!ic` and every branch has `len <= 8`.
-    fast_u64: Vec<(u64, u64, u8)>,
+    pub(crate) fast_u64: Vec<(u64, u64, u8)>,
 }
 
 impl LiteralAltData {
@@ -6069,13 +6120,13 @@ impl LiteralAltData {
     }
 }
 
-const TPL_DIGIT: u8 = 128;
-const TPL_SPACE: u8 = 129;
-const TPL_WORD: u8 = 130;
-const TPL_ANY: u8 = 131;
-const TPL_DOT_NO_NL: u8 = 132;
-const TPL_ICASE_BASE: u8 = 133; // 133..159 => 'a'..='z'
-const TPL_CLASS_BASE: u8 = 160; // 160..255 => ascii_classes[t - 160]
+pub(crate) const TPL_DIGIT: u8 = 128;
+pub(crate) const TPL_SPACE: u8 = 129;
+pub(crate) const TPL_WORD: u8 = 130;
+pub(crate) const TPL_ANY: u8 = 131;
+pub(crate) const TPL_DOT_NO_NL: u8 = 132;
+pub(crate) const TPL_ICASE_BASE: u8 = 133; // 133..159 => 'a'..='z'
+pub(crate) const TPL_CLASS_BASE: u8 = 160; // 160..255 => ascii_classes[t - 160]
 
 #[inline(always)]
 fn match_template(slice: &[u8], tpl: &[u8], classes: &[AsciiSet]) -> bool {
@@ -6117,11 +6168,11 @@ fn match_template(slice: &[u8], tpl: &[u8], classes: &[AsciiSet]) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SwarBlock {
-    offset: u16,
-    exact_mask: u64,
-    exact_val: u64,
-    digit_mask: u64,
+pub(crate) struct SwarBlock {
+    pub(crate) offset: u16,
+    pub(crate) exact_mask: u64,
+    pub(crate) exact_val: u64,
+    pub(crate) digit_mask: u64,
 }
 
 #[inline(always)]
@@ -6801,7 +6852,7 @@ impl LazyMultiClause {
 /// Stores up to 6 clauses inline (zero heap indirection) partitioned into narrow-`s0` (`0..num_narrow`)
 /// and wide-`s0` (`num_narrow..num_clauses`) so scalar tails reject ~99% of bytes in 2 instructions.
 #[derive(Clone, Debug)]
-struct LazyStopGuard {
+pub(crate) struct LazyStopGuard {
     single_or_exit: AsciiSet,
     /// Union of `cl.s0` across narrow clauses (`s0.count() <= 16`).
     narrow_b0_union: AsciiSet,
@@ -6814,7 +6865,7 @@ struct LazyStopGuard {
     has_single_or_exit: bool,
     wide_all_have_s2: bool,
     stop_single: AsciiSet,
-    allow_eof: bool,
+    pub(crate) allow_eof: bool,
     has_ssse3: bool,
     num_narrow: u8,
     num_clauses: u8,
@@ -6881,7 +6932,7 @@ impl LazyStopGuard {
     }
 
     #[inline(always)]
-    fn matches_stop_at(&self, bytes: &[u8], pos: usize) -> bool {
+    pub(crate) fn matches_stop_at(&self, bytes: &[u8], pos: usize) -> bool {
         let b0 = bytes[pos];
         if self.stop_single.contains(b0) {
             return true;
@@ -6913,7 +6964,7 @@ impl LazyStopGuard {
     }
 
     #[inline(always)]
-    fn skip_to_stop(&self, bytes: &[u8], mut pos: usize, rem_limit: usize, body_set: AsciiSet) -> usize {
+    pub(crate) fn skip_to_stop(&self, bytes: &[u8], mut pos: usize, rem_limit: usize, body_set: AsciiSet) -> usize {
         if pos >= rem_limit {
             return pos;
         }
@@ -7745,7 +7796,7 @@ enum LinearDetOp {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum AsciiInst {
+pub(crate) enum AsciiInst {
     Byte(u8),
     ByteIcase(u8), // stored lowercased
     Literal {
@@ -11078,23 +11129,23 @@ pub struct CompiledRegexInner {
     /// enabling zero-Match-Array single-pass UTF-8 string & callback replacements!
     pub single_bmp_class: Option<SingleBmpClass>,
     has_named: bool,
-    force_unicode_engine: bool,
+    pub(crate) force_unicode_engine: bool,
     // ASCII fast engine
-    ascii_code: Vec<AsciiInst>,
-    ascii_classes: Vec<AsciiSet>,
+    pub(crate) ascii_code: Vec<AsciiInst>,
+    pub(crate) ascii_classes: Vec<AsciiSet>,
     ascii_class_swar_excl: Vec<ClassScanKind>,
     ascii_nibble_luts: Vec<([u8; 16], [u8; 16])>,
-    ascii_literals: Vec<u8>,
-    ascii_templates: Vec<u8>,
-    ascii_swar_blocks: Vec<SwarBlock>,
-    ascii_literal_alts: Vec<LiteralAltData>,
-    ascii_lazy_guards: Vec<LazyStopGuard>,
+    pub(crate) ascii_literals: Vec<u8>,
+    pub(crate) ascii_templates: Vec<u8>,
+    pub(crate) ascii_swar_blocks: Vec<SwarBlock>,
+    pub(crate) ascii_literal_alts: Vec<LiteralAltData>,
+    pub(crate) ascii_lazy_guards: Vec<LazyStopGuard>,
     ascii_anchored_entry_pc: usize,
     ascii_linear_ops: Vec<LinearDetOp>,
     ascii_linear_entry_pc: usize,
-    ascii_linear_all_caps_written: bool,
-    ascii_num_loops: usize,
-    ascii_deterministic: bool,
+    pub(crate) ascii_linear_all_caps_written: bool,
+    pub(crate) ascii_num_loops: usize,
+    pub(crate) ascii_deterministic: bool,
     ascii_can_memo: bool,
     prefilter: Prefilter,
     start_guard_first: AsciiSet,
@@ -11111,6 +11162,9 @@ pub struct CompiledRegexInner {
     anchored_start_unicode: bool,
     /// Optional v0.6 `RE#` symbolic-derivative / lazy-DFA + SIMD linear engine.
     resharp: Option<crate::regexp_resharp::ReSharpEngine>,
+    /// Lazy native x86-64 RegExp JIT (`kodra-x64`) compiled once hot (`JIT_COMPILE_THRESHOLD`).
+    jit_hits: Cell<u8>,
+    jit_compiled: OnceCell<Option<Arc<crate::regexp_jit::CompiledJitRegex>>>,
 }
 
 #[derive(Clone)]
@@ -11511,6 +11565,8 @@ impl CompiledRegex {
             fast_path,
             anchored_start_unicode,
             resharp,
+            jit_hits: Cell::new(0),
+            jit_compiled: OnceCell::new(),
         })))
     }
 }
@@ -11641,6 +11697,497 @@ impl CompiledRegexInner {
         }
     }
 
+    // ========================================================================
+    // Native x86-64 RegExp JIT (`kodra-x64`) Integration & Zero-Alloc Spans API
+    // ========================================================================
+
+    #[inline(always)]
+    fn get_or_compile_jit(&self) -> Option<&crate::regexp_jit::CompiledJitRegex> {
+        if let Some(opt) = self.jit_compiled.get() {
+            return opt.as_deref();
+        }
+        let hits = self.jit_hits.get();
+        if hits < JIT_COMPILE_THRESHOLD {
+            self.jit_hits.set(hits + 1);
+            return None;
+        }
+        self.compile_jit_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_jit_cold(&self) -> Option<&crate::regexp_jit::CompiledJitRegex> {
+        let compiled = crate::regexp_jit::compile_ascii_jit(self);
+        let _ = self.jit_compiled.set(compiled);
+        self.jit_compiled.get().and_then(|o| o.as_deref())
+    }
+
+    /// Force eager compilation of the native x86-64 RegExp JIT (returns `true` if compiled).
+    pub fn ensure_jit_compiled(&self) -> bool {
+        if let Some(opt) = self.jit_compiled.get() {
+            return opt.is_some();
+        }
+        self.compile_jit_cold().is_some()
+    }
+
+    /// Returns `true` iff this regex has a compiled native x86-64 JIT function attached.
+    #[inline(always)]
+    pub fn has_jit(&self) -> bool {
+        self.jit_compiled.get().and_then(|o| o.as_ref()).is_some()
+    }
+
+    /// Size in bytes of the emitted native x86-64 JIT machine code (`0` if not compiled).
+    #[inline(always)]
+    pub fn jit_code_bytes(&self) -> usize {
+        self.jit_compiled
+            .get()
+            .and_then(|o| o.as_ref())
+            .map_or(0, |j| j.code_bytes)
+    }
+
+    #[inline(always)]
+    fn write_spans_to_ascii_match(&self, spans: &[i32], out: &mut AsciiMatch) {
+        out.start = spans[0] as usize;
+        out.end = spans[1] as usize;
+        let num_caps = self.num_captures;
+        out.num_caps = num_caps;
+        let inline_n = num_caps.min(INLINE_CAPS_MAX);
+        for i in 0..inline_n {
+            let s = spans[2 + i * 2];
+            let e = spans[3 + i * 2];
+            out.inline_caps[i] = if s < 0 {
+                (u32::MAX, u32::MAX)
+            } else {
+                (s as u32, e as u32)
+            };
+        }
+        if num_caps > INLINE_CAPS_MAX {
+            let mut extra = Vec::with_capacity(num_caps - INLINE_CAPS_MAX);
+            for i in INLINE_CAPS_MAX..num_caps {
+                let s = spans[2 + i * 2];
+                let e = spans[3 + i * 2];
+                extra.push(if s < 0 {
+                    None
+                } else {
+                    Some((s as usize, e as usize))
+                });
+            }
+            out.extra_caps = Some(extra);
+        } else if out.extra_caps.is_some() {
+            out.extra_caps = None;
+        }
+    }
+
+    /// Execute the native JIT across prefilter candidates, writing spans into `caps_out`.
+    /// Returns `Ok(true)` on match, `Ok(false)` on proven miss, or `Err(resume_pos)` on
+    /// step-budget / `bt_buf` overflow (caller falls back to `run_ascii_nfa` at `resume_pos`).
+    #[inline]
+    fn find_ascii_jit_spans(
+        &self,
+        jit: &crate::regexp_jit::CompiledJitRegex,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_out: &mut [i32],
+    ) -> Result<bool, usize> {
+        let len = bytes.len();
+        let budget = crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET;
+        if sticky {
+            let rc = jit.exec_at(bytes, start_pos, caps_out, budget, true);
+            return if rc > 0 {
+                Ok(true)
+            } else if rc == 0 {
+                Ok(false)
+            } else {
+                Err(start_pos)
+            };
+        }
+        match self.prefilter {
+            Prefilter::AnchoredStart => {
+                if start_pos != 0 {
+                    return Ok(false);
+                }
+                let rc = jit.exec_at(bytes, 0, caps_out, budget, true);
+                if rc > 0 {
+                    Ok(true)
+                } else if rc == 0 {
+                    Ok(false)
+                } else {
+                    Err(0)
+                }
+            }
+            Prefilter::AnchoredStartMl => {
+                let mut pos = if start_pos == 0
+                    || bytes[start_pos - 1] == b'\n'
+                    || bytes[start_pos - 1] == b'\r'
+                {
+                    start_pos
+                } else {
+                    let Some(next) = next_ml_line_start(bytes, start_pos) else {
+                        return Ok(false);
+                    };
+                    next
+                };
+                loop {
+                    if !self.start_guard_rejects(bytes, pos) {
+                        let rc = jit.exec_at(bytes, pos, caps_out, budget, true);
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(pos);
+                        }
+                    }
+                    if pos >= len {
+                        break;
+                    }
+                    let Some(next) = next_ml_line_start(bytes, pos) else {
+                        break;
+                    };
+                    pos = next;
+                }
+                Ok(false)
+            }
+            Prefilter::WholeLiteralThenDigits { .. }
+            | Prefilter::WholeLiteralThenCapDigits { .. } => Err(start_pos),
+            Prefilter::LiteralPrefix {
+                off,
+                len: llen,
+                rare_idx,
+                rare_byte,
+                rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
+                ic,
+                ..
+            } => {
+                let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
+                let mut search = start_pos;
+                while let Some(hit) = find_literal_rare(
+                    bytes,
+                    search,
+                    needle,
+                    rare_idx as usize,
+                    rare_byte,
+                    rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
+                    ic,
+                ) {
+                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    search = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::SingleByte(b) => {
+                let mut search = start_pos;
+                while search < len {
+                    let Some(rel) = find_byte_swar(&bytes[search..], b) else {
+                        return Ok(false);
+                    };
+                    let hit = search + rel;
+                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    search = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::FirstBytes(set, kind) => {
+                let mut pos = start_pos;
+                while pos < len {
+                    let Some(rel) = find_first_in_set(&bytes[pos..], set, kind) else {
+                        return Ok(false);
+                    };
+                    let hit = pos + rel;
+                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    pos = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::None => {
+                for pos in start_pos..=len {
+                    let rc = jit.exec_at(bytes, pos, caps_out, budget, true);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(pos);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Zero-allocation span execution on an ASCII haystack writing `[start0, end0, start1, end1, ...]`
+    /// directly into caller-owned `caps_out` (`-1` = unmatched capture).
+    ///
+    /// Returns `Some(num_cap_slots)` (`== (1 + self.num_captures) * 2`) on match without touching
+    /// `Vec` or JS `Heap` on the hot path, or `None` on miss.
+    #[inline]
+    pub fn exec_ascii_spans_fast(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_out: &mut [i32],
+    ) -> Option<usize> {
+        let len = hay.len();
+        if self.requires_non_ascii || start > len {
+            return None;
+        }
+        let sticky = self.flags.sticky;
+        let slots = (1 + self.num_captures) * 2;
+        let enforced_limit = active_regexp_step_limit();
+
+        if !self.force_unicode_engine
+            && enforced_limit == 0
+            && caps_out.len() >= slots
+            && len <= i32::MAX as usize
+        {
+            // 1. Anchored `^` non-multiline fast entry: skip outer search loop & ExecScratch!
+            if matches!(self.prefilter, Prefilter::AnchoredStart) {
+                if start != 0 || self.start_guard_rejects(hay, 0) {
+                    return None;
+                }
+                if let Some(ref re_sharp) = self.resharp {
+                    if re_sharp.has_fast_kernel()
+                        || (re_sharp.can_emit_exec_captures() && re_sharp.is_frozen_dfa())
+                    {
+                        match re_sharp.find_ascii_hybrid_spans(hay, 0, sticky, caps_out) {
+                            crate::regexp_resharp::ReSharpHybridOutcome::Matched => {
+                                return Some(slots);
+                            }
+                            crate::regexp_resharp::ReSharpHybridOutcome::NoMatch => return None,
+                            _ => {}
+                        }
+                    } else if re_sharp.has_line_prefix_required()
+                        && re_sharp.line_prefix_rejects(hay, 0)
+                    {
+                        return None;
+                    }
+                }
+                if let Some(jit) = self.get_or_compile_jit() {
+                    let rc = jit.exec_at(
+                        hay,
+                        0,
+                        caps_out,
+                        crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                        true,
+                    );
+                    if rc > 0 {
+                        return Some(slots);
+                    }
+                    if rc == 0 {
+                        if let Some(ref re_sharp) = self.resharp {
+                            re_sharp.notify_exec_no_match();
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                if sticky && self.start_guard_rejects(hay, start) {
+                    return None;
+                }
+                // 2. RE# hybrid: FastKernel, exact no-cap DFA, OR exact-start DFA + anchored JIT!
+                if let Some(ref re_sharp) = self.resharp {
+                    match re_sharp.find_ascii_hybrid_spans(hay, start, sticky, caps_out) {
+                        crate::regexp_resharp::ReSharpHybridOutcome::Matched => {
+                            return Some(slots);
+                        }
+                        crate::regexp_resharp::ReSharpHybridOutcome::NoMatch => return None,
+                        crate::regexp_resharp::ReSharpHybridOutcome::MatchedStart {
+                            start: m_start,
+                            ..
+                        } => {
+                            if let Some(jit) = self.get_or_compile_jit() {
+                                let rc = jit.exec_at(
+                                    hay,
+                                    m_start,
+                                    caps_out,
+                                    crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                                    true,
+                                );
+                                if rc > 0 {
+                                    return Some(slots);
+                                }
+                                if rc == 0 {
+                                    return None;
+                                }
+                            }
+                            // Fallback anchored at exact `m_start` (no outer scan!)
+                            let mut m = AsciiMatch::empty();
+                            let ok = if self.ascii_deterministic {
+                                self.find_ascii_det_into_impl::<false>(hay, m_start, true, &mut m, 0)
+                            } else {
+                                self.find_ascii_nfa_into(hay, m_start, true, &mut m, 0)
+                            };
+                            if !ok {
+                                return None;
+                            }
+                            return Some(self.copy_ascii_match_to_spans(&m, caps_out));
+                        }
+                        crate::regexp_resharp::ReSharpHybridOutcome::Fallback => {}
+                    }
+                }
+                if !matches!(
+                    self.prefilter,
+                    Prefilter::WholeLiteralThenDigits { .. }
+                        | Prefilter::WholeLiteralThenCapDigits { .. }
+                ) {
+                    if let Some(jit) = self.get_or_compile_jit() {
+                        match self.find_ascii_jit_spans(jit, hay, start, sticky, caps_out) {
+                            Ok(true) => return Some(slots),
+                            Ok(false) => {
+                                if let Some(ref re_sharp) = self.resharp {
+                                    re_sharp.notify_exec_no_match();
+                                }
+                                return None;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut m = AsciiMatch::empty();
+        if !self.find_ascii_into(hay, start, sticky, &mut m) {
+            return None;
+        }
+        Some(self.copy_ascii_match_to_spans(&m, caps_out))
+    }
+
+    #[inline(always)]
+    fn copy_ascii_match_to_spans(&self, m: &AsciiMatch, caps_out: &mut [i32]) -> usize {
+        let slots = ((1 + m.num_caps) * 2).min(caps_out.len() & !1);
+        if slots >= 2 {
+            caps_out[0] = m.start as i32;
+            caps_out[1] = m.end as i32;
+        }
+        let max_g = (slots / 2).saturating_sub(1);
+        for g in 0..max_g {
+            match m.get_capture(g) {
+                Some((s, e)) => {
+                    caps_out[2 + g * 2] = s as i32;
+                    caps_out[3 + g * 2] = e as i32;
+                }
+                None => {
+                    caps_out[2 + g * 2] = -1;
+                    caps_out[3 + g * 2] = -1;
+                }
+            }
+        }
+        slots
+    }
+
+    /// Return the raw compiled `JitRegexFn` pointer (compiling lazily if needed).
+    #[inline]
+    pub fn jit_entry_fn(&self) -> Option<crate::regexp_jit::JitRegexFn> {
+        let jit = match self.jit_compiled.get() {
+            Some(opt) => opt.as_ref()?,
+            None => self.compile_jit_cold()?,
+        };
+        Some(jit.entry_fn())
+    }
+
+    /// Direct low-level native JIT execution anchored at `start` (for parity tests & microbenchmarks).
+    #[inline]
+    pub fn debug_exec_jit_raw(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_out: &mut [i32],
+        step_budget: usize,
+    ) -> Option<i32> {
+        let jit = match self.jit_compiled.get() {
+            Some(opt) => opt.as_ref()?,
+            None => self.compile_jit_cold()?,
+        };
+        Some(jit.exec_at(hay, start, caps_out, step_budget, true))
+    }
+
+    /// Direct reference bytecode runner (`run_ascii_det_inner` / `run_ascii_nfa`) bypassing
+    /// `ReSharp`, `run_ascii_linear`, and native JIT — pure bytecode VM baseline!
+    pub fn debug_exec_bytecode_direct(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        if self.force_unicode_engine || start_pos > bytes.len() {
+            return false;
+        }
+        if self.ascii_deterministic {
+            let mut steps = 0usize;
+            if matches!(self.prefilter, Prefilter::AnchoredStart) && !sticky {
+                if start_pos != 0 {
+                    return false;
+                }
+                let num_caps = self.num_captures;
+                let inline_n = num_caps.min(INLINE_CAPS_MAX);
+                out.inline_caps[..inline_n].fill((u32::MAX, u32::MAX));
+                out.extra_caps = None;
+                if let Some(end) = self.run_ascii_det_inner::<false>(
+                    bytes,
+                    self.ascii_anchored_entry_pc,
+                    0,
+                    &mut out.inline_caps,
+                    &mut out.extra_caps,
+                    &mut steps,
+                    usize::MAX,
+                ) {
+                    out.start = 0;
+                    out.end = end;
+                    out.num_caps = num_caps;
+                    return true;
+                }
+                return false;
+            }
+            self.find_ascii_det_into_impl::<false>(bytes, start_pos, sticky, out, 0)
+        } else {
+            self.find_ascii_nfa_into(bytes, start_pos, sticky, out, 0)
+        }
+    }
+
+    /// Direct reference `run_ascii_nfa` execution bypassing both `ReSharp` and native JIT
+    /// (for differential parity testing & microbenchmark baselines).
+    pub fn debug_exec_nfa_direct(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        if self.force_unicode_engine || start_pos > bytes.len() {
+            return false;
+        }
+        if self.ascii_deterministic {
+            self.find_ascii_det_into_impl::<false>(bytes, start_pos, sticky, out, 0)
+        } else {
+            self.find_ascii_nfa_into(bytes, start_pos, sticky, out, 0)
+        }
+    }
+
     /// Find match bounds `(start_byte, end_byte)` on an ASCII byte slice without building capture
     /// structs (ideal for `.test()`, `.search()`, and literal `.replace()`).
     #[inline]
@@ -11678,6 +12225,36 @@ impl CompiledRegexInner {
                     }
                     crate::regexp_resharp::ReSharpBoundsOutcome::NoMatch => return None,
                     crate::regexp_resharp::ReSharpBoundsOutcome::Fallback => {}
+                }
+            }
+        }
+        if enforced_limit == 0
+            && self.num_captures <= 31
+            && bytes.len() <= i32::MAX as usize
+            && !matches!(
+                self.prefilter,
+                Prefilter::WholeLiteralThenDigits { .. }
+                    | Prefilter::WholeLiteralThenCapDigits { .. }
+            )
+        {
+            if let Some(jit) = self.get_or_compile_jit() {
+                let mut spans = [0i32; 64];
+                match self.find_ascii_jit_spans(jit, bytes, start_pos, sticky, &mut spans) {
+                    Ok(true) => {
+                        if let Some(ref re_sharp) = self.resharp {
+                            if re_sharp.is_no_match_only_dfa() {
+                                re_sharp.notify_exec_match();
+                            }
+                        }
+                        return Some((spans[0] as usize, spans[1] as usize));
+                    }
+                    Ok(false) => {
+                        if let Some(ref re_sharp) = self.resharp {
+                            re_sharp.notify_exec_no_match();
+                        }
+                        return None;
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -11999,7 +12576,8 @@ impl CompiledRegexInner {
             }
             return false;
         }
-        if matches!(self.prefilter, Prefilter::AnchoredStart) {
+        let is_anchored_start = matches!(self.prefilter, Prefilter::AnchoredStart);
+        if is_anchored_start {
             if start_pos != 0 || self.start_guard_rejects(bytes, 0) {
                 return false;
             }
@@ -12007,14 +12585,142 @@ impl CompiledRegexInner {
             return false;
         }
         let enforced_limit = active_regexp_step_limit();
-        if let Some(ref re_sharp) = self.resharp {
-            if enforced_limit == 0
-                && !(self.ascii_deterministic && !re_sharp.can_emit_exec_captures())
-            {
-                match re_sharp.find_ascii_into(bytes, start_pos, sticky, out) {
-                    crate::regexp_resharp::ReSharpExecOutcome::Matched => return true,
-                    crate::regexp_resharp::ReSharpExecOutcome::NoMatch => return false,
-                    crate::regexp_resharp::ReSharpExecOutcome::Fallback => {}
+        if enforced_limit == 0 && len <= i32::MAX as usize {
+            // 1. Anchored `^` fast entry: prefer RE# FastKernel / FrozenDfa / LinePrefix pre-reject,
+            //    then jump straight into native x86-64 `JitRegexFn` (zero ExecScratch borrow!).
+            if is_anchored_start {
+                if let Some(ref re_sharp) = self.resharp {
+                    if re_sharp.has_fast_kernel()
+                        || (re_sharp.can_emit_exec_captures() && re_sharp.is_frozen_dfa())
+                    {
+                        match re_sharp.find_ascii_into(bytes, 0, sticky, out) {
+                            crate::regexp_resharp::ReSharpExecOutcome::Matched => return true,
+                            crate::regexp_resharp::ReSharpExecOutcome::NoMatch => return false,
+                            crate::regexp_resharp::ReSharpExecOutcome::Fallback => {}
+                        }
+                    } else if re_sharp.has_line_prefix_required()
+                        && re_sharp.line_prefix_rejects(bytes, 0)
+                    {
+                        return false;
+                    }
+                }
+                if self.num_captures <= 31 {
+                    if let Some(jit) = self.get_or_compile_jit() {
+                        let mut spans = [0i32; 64];
+                        let rc = jit.exec_at(
+                            bytes,
+                            0,
+                            &mut spans,
+                            crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                            true,
+                        );
+                        if rc > 0 {
+                            self.write_spans_to_ascii_match(&spans, out);
+                            if let Some(ref re_sharp) = self.resharp {
+                                if !self.ascii_deterministic
+                                    && (!re_sharp.can_emit_exec_captures()
+                                        || re_sharp.is_no_match_only_dfa())
+                                {
+                                    re_sharp.notify_exec_match();
+                                }
+                            }
+                            return true;
+                        }
+                        if rc == 0 {
+                            if let Some(ref re_sharp) = self.resharp {
+                                re_sharp.notify_exec_no_match();
+                            }
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                // 2. Non-anchored / sticky: RE# Hybrid (FastKernel + SIMD DFA + anchored JIT!)
+                if let Some(ref re_sharp) = self.resharp {
+                    if !(self.ascii_deterministic
+                        && !re_sharp.can_emit_exec_captures()
+                        && re_sharp.is_no_match_only_dfa())
+                    {
+                        match re_sharp.find_ascii_hybrid(bytes, start_pos, sticky, out) {
+                            crate::regexp_resharp::ReSharpHybridOutcome::Matched => return true,
+                            crate::regexp_resharp::ReSharpHybridOutcome::NoMatch => return false,
+                            crate::regexp_resharp::ReSharpHybridOutcome::MatchedStart {
+                                start: m_start,
+                                ..
+                            } => {
+                                if self.num_captures <= 31 {
+                                    if let Some(jit) = self.get_or_compile_jit() {
+                                        let mut spans = [0i32; 64];
+                                        let rc = jit.exec_at(
+                                            bytes,
+                                            m_start,
+                                            &mut spans,
+                                            crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                                            true,
+                                        );
+                                        if rc > 0 {
+                                            self.write_spans_to_ascii_match(&spans, out);
+                                            return true;
+                                        }
+                                        if rc == 0 {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                // Fallback anchored directly at `m_start` (no outer scan!)
+                                return if self.ascii_deterministic {
+                                    self.find_ascii_det_into_impl::<false>(
+                                        bytes, m_start, true, out, 0,
+                                    )
+                                } else {
+                                    self.find_ascii_nfa_into(bytes, m_start, true, out, 0)
+                                };
+                            }
+                            crate::regexp_resharp::ReSharpHybridOutcome::Fallback => {}
+                        }
+                    }
+                }
+                if self.num_captures <= 31
+                    && !matches!(
+                        self.prefilter,
+                        Prefilter::WholeLiteralThenDigits { .. }
+                            | Prefilter::WholeLiteralThenCapDigits { .. }
+                    )
+                {
+                    if let Some(jit) = self.get_or_compile_jit() {
+                        let mut spans = [0i32; 64];
+                        match self.find_ascii_jit_spans(jit, bytes, start_pos, sticky, &mut spans) {
+                            Ok(true) => {
+                                self.write_spans_to_ascii_match(&spans, out);
+                                if let Some(ref re_sharp) = self.resharp {
+                                    if !self.ascii_deterministic
+                                        && (!re_sharp.can_emit_exec_captures()
+                                            || re_sharp.is_no_match_only_dfa())
+                                    {
+                                        re_sharp.notify_exec_match();
+                                    }
+                                }
+                                return true;
+                            }
+                            Ok(false) => {
+                                if let Some(ref re_sharp) = self.resharp {
+                                    re_sharp.notify_exec_no_match();
+                                }
+                                return false;
+                            }
+                            Err(resume_pos) => {
+                                let matched = self.find_ascii_nfa_into(
+                                    bytes, resume_pos, sticky, out, 0,
+                                );
+                                if let Some(ref re_sharp) = self.resharp {
+                                    if !matched {
+                                        re_sharp.notify_exec_no_match();
+                                    }
+                                }
+                                return matched;
+                            }
+                        }
+                    }
                 }
             }
         }

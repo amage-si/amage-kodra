@@ -57,6 +57,21 @@ pub(crate) enum ReSharpExecOutcome {
     Fallback,
 }
 
+/// Result of a hybrid `RE#` + native JIT capture query.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReSharpHybridOutcome {
+    /// Match found and all captures written into output.
+    Matched,
+    /// Proven non-match across the remaining haystack.
+    NoMatch,
+    /// Exact leftmost match bounds `(start, end)` found by `RE#` SIMD DFA; caller can invoke
+    /// the native x86-64 JIT anchored directly at `start` to populate capture groups.
+    MatchedStart { start: usize, end: usize },
+    /// Engine declined — run normal search.
+    Fallback,
+}
+
 // ============================================================================
 // Constants & Limits
 // ============================================================================
@@ -1232,6 +1247,24 @@ impl SimdLiteral {
             }
             // SAFETY: SSE2 is baseline on x86_64; `hlen >= n + 15`.
             return unsafe { self.find_pair_sse2(haystack) };
+        }
+        // Ultra-fast short-string 2-byte exact literal scan (e.g. `/ \|/` in marked tables, `&#`).
+        if n == 2 && !self.ic {
+            let b0 = self.bytes[0];
+            let b1 = self.bytes[1];
+            let ptr = haystack.as_ptr();
+            let last = hlen - 1;
+            let mut i = 0usize;
+            while i < last {
+                // SAFETY: `i + 1 < hlen`.
+                unsafe {
+                    if *ptr.add(i) == b0 && *ptr.add(i + 1) == b1 {
+                        return Some(i);
+                    }
+                }
+                i += 1;
+            }
+            return None;
         }
         let max_start = hlen - n;
         let mut pos = 0usize;
@@ -3033,6 +3066,155 @@ fn is_unambiguous_greedy(
 // ============================================================================
 
 #[derive(Clone, Debug)]
+/// O(1) anchored literal alternation lookup table (e.g. Acorn's 36-keyword regex
+/// `/^(?:break|case|...|super)$/`): length-mask + first/last-byte bitsets + open-addressed hash.
+struct AnchoredLitAltKernel {
+    ic: bool,
+    min_len: usize,
+    max_len: usize,
+    len_mask: u64,
+    first_bytes: AsciiSet,
+    last_bytes: AsciiSet,
+    mask: usize,
+    pool: Box<[u8]>,
+    /// Open-addressed hash slots: `(hash, pool_off, len)`; `len == 0` = empty.
+    slots: Box<[(u32, u16, u16)]>,
+}
+
+impl AnchoredLitAltKernel {
+    #[inline(always)]
+    fn hash_bytes(bytes: &[u8], ic: bool) -> u32 {
+        let mut h = (bytes.len() as u32).wrapping_mul(0x9E37_79B9) ^ 0x811C_9DC5;
+        if !ic {
+            for &b in bytes {
+                h = (h ^ (b as u32)).wrapping_mul(0x0100_0193);
+            }
+        } else {
+            for &b in bytes {
+                h = (h ^ (b.to_ascii_lowercase() as u32)).wrapping_mul(0x0100_0193);
+            }
+        }
+        h ^ (h >> 16)
+    }
+
+    fn build(branches: &[Vec<u8>], ic: bool) -> Option<Self> {
+        if branches.len() < 2 || branches.len() > 256 {
+            return None;
+        }
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        let mut len_mask = 0u64;
+        let mut first_bytes = AsciiSet::EMPTY;
+        let mut last_bytes = AsciiSet::EMPTY;
+        let mut pool = Vec::new();
+        let mut entries: Vec<(u32, u16, u16)> = Vec::with_capacity(branches.len());
+
+        for br in branches {
+            let n = br.len();
+            if n == 0 || n > 32 || pool.len() + n > u16::MAX as usize {
+                return None;
+            }
+            min_len = min_len.min(n);
+            max_len = max_len.max(n);
+            len_mask |= 1u64 << n;
+            let fb = br[0];
+            let lb = br[n - 1];
+            if ic {
+                first_bytes.insert(fb.to_ascii_lowercase());
+                first_bytes.insert(fb.to_ascii_uppercase());
+                last_bytes.insert(lb.to_ascii_lowercase());
+                last_bytes.insert(lb.to_ascii_uppercase());
+            } else {
+                first_bytes.insert(fb);
+                last_bytes.insert(lb);
+            }
+            let off = pool.len() as u16;
+            if ic {
+                for &b in br {
+                    pool.push(b.to_ascii_lowercase());
+                }
+            } else {
+                pool.extend_from_slice(br);
+            }
+            let h = Self::hash_bytes(&pool[off as usize..off as usize + n], false);
+            entries.push((h, off, n as u16));
+        }
+
+        let cap = (entries.len() * 2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut slots = vec![(0u32, 0u16, 0u16); cap];
+        for (h, off, len) in entries {
+            let mut idx = (h as usize) & mask;
+            loop {
+                let s = slots[idx];
+                if s.2 == 0 {
+                    slots[idx] = (h, off, len);
+                    break;
+                }
+                // Deduplicate identical literals
+                if s.0 == h
+                    && s.2 == len
+                    && pool[s.1 as usize..s.1 as usize + s.2 as usize]
+                        == pool[off as usize..off as usize + len as usize]
+                {
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        Some(Self {
+            ic,
+            min_len,
+            max_len,
+            len_mask,
+            first_bytes,
+            last_bytes,
+            mask,
+            pool: pool.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+        })
+    }
+
+    #[inline(always)]
+    fn matches_whole(&self, bytes: &[u8]) -> bool {
+        let n = bytes.len();
+        if n < self.min_len || n > self.max_len || ((self.len_mask >> n) & 1) == 0 {
+            return false;
+        }
+        // SAFETY: `n >= self.min_len >= 1`.
+        let fb = unsafe { *bytes.get_unchecked(0) };
+        let lb = unsafe { *bytes.get_unchecked(n - 1) };
+        if !self.first_bytes.contains(fb) || !self.last_bytes.contains(lb) {
+            return false;
+        }
+        let h = Self::hash_bytes(bytes, self.ic);
+        let mut idx = (h as usize) & self.mask;
+        loop {
+            // SAFETY: `idx <= self.mask == self.slots.len() - 1`.
+            let (sh, off, slen) = unsafe { *self.slots.get_unchecked(idx) };
+            if slen == 0 {
+                return false;
+            }
+            if sh == h && slen as usize == n {
+                let target = &self.pool[off as usize..off as usize + n];
+                let eq = if !self.ic {
+                    bytes == target
+                } else {
+                    bytes
+                        .iter()
+                        .zip(target.iter())
+                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                };
+                if eq {
+                    return true;
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 enum FastKernel {
     None,
     NeverMatches,
@@ -3054,6 +3236,7 @@ enum FastKernel {
         anchored_start: bool,
         anchored_end: bool,
     },
+    AnchoredLiteralAlt(Box<AnchoredLitAltKernel>),
 }
 
 /// Strip outer non-multiline `^` and `$` and optional sole whole-match capture group.
@@ -3272,6 +3455,33 @@ fn try_build_fast_kernel(
                             anchored_start: anc_s,
                             anchored_end: anc_e,
                         };
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Check fully-anchored pure ASCII literal alternation (`^(?:break|case|...|super)$` in Acorn!)
+    if anc_s && anc_e && items.len() == 1 {
+        if let Node::Alt(xs) = items[0] {
+            if xs.len() >= 2 && xs.len() <= 256 {
+                let mut branches: Vec<Vec<u8>> = Vec::with_capacity(xs.len());
+                let mut all_ok = true;
+                for br in xs {
+                    let mut buf = Vec::new();
+                    if extract_pure_literal_bytes(br, eff_flags.0, &mut buf)
+                        && !buf.is_empty()
+                        && buf.len() <= 32
+                    {
+                        branches.push(buf);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    if let Some(kernel) = AnchoredLitAltKernel::build(&branches, eff_flags.0) {
+                        return FastKernel::AnchoredLiteralAlt(Box::new(kernel));
                     }
                 }
             }
@@ -5400,6 +5610,16 @@ impl ReSharpEngine {
     }
 
     #[inline(always)]
+    pub(crate) fn has_line_prefix_required(&self) -> bool {
+        matches!(self.0.prefilter.required, RequiredFactor::LinePrefix { .. })
+    }
+
+    #[inline(always)]
+    pub(crate) fn line_prefix_rejects(&self, bytes: &[u8], start_pos: usize) -> bool {
+        !self.0.prefilter.check_required(bytes, start_pos, self.0.cpu)
+    }
+
+    #[inline(always)]
     pub(crate) fn find_ascii_into(
         &self,
         bytes: &[u8],
@@ -5409,9 +5629,52 @@ impl ReSharpEngine {
     ) -> ReSharpExecOutcome {
         self.0.find_ascii_into(bytes, start_pos, sticky, out)
     }
+
+    /// Hybrid `RE#` + JIT capture execution: when `RE#` cannot emit captures directly but has an
+    /// exact SIMD DFA (`ExactEnd`/`FixedLen`/`SuffixAnchored`), returns `MatchedStart { start, end }`
+    /// so the caller invokes the native x86-64 JIT anchored directly at `start` (zero outer scan!).
+    #[inline(always)]
+    pub(crate) fn find_ascii_hybrid(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> ReSharpHybridOutcome {
+        self.0.find_ascii_hybrid(bytes, start_pos, sticky, out)
+    }
+
+    /// Zero-allocation hybrid `RE#` execution writing directly into caller-owned `[i32]` span slots.
+    #[inline(always)]
+    pub(crate) fn find_ascii_hybrid_spans(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_out: &mut [i32],
+    ) -> ReSharpHybridOutcome {
+        self.0.find_ascii_hybrid_spans(bytes, start_pos, sticky, caps_out)
+    }
 }
 
 impl ReSharpInner {
+
+    #[inline(always)]
+    fn write_match_into_spans(&self, s: usize, e: usize, caps_out: &mut [i32]) {
+        caps_out[0] = s as i32;
+        caps_out[1] = e as i32;
+        if self.num_captures == 0 {
+            return;
+        }
+        if self.cap0_whole_match {
+            caps_out[2] = s as i32;
+            caps_out[3] = e as i32;
+            return;
+        }
+        debug_assert!(self.caps_always_none);
+        let end_slot = (2 + self.num_captures * 2).min(caps_out.len());
+        caps_out[2..end_slot].fill(-1);
+    }
 
     #[inline(always)]
     fn write_match_into(&self, s: usize, e: usize, out: &mut AsciiMatch) {
@@ -5688,6 +5951,16 @@ impl ReSharpInner {
                     search = hit + matched + 1;
                 }
                 ReSharpBoundsOutcome::NoMatch
+            }
+            FastKernel::AnchoredLiteralAlt(alt) => {
+                if start_pos != 0 {
+                    return ReSharpBoundsOutcome::NoMatch;
+                }
+                if alt.matches_whole(bytes) {
+                    ReSharpBoundsOutcome::Matched(0, len)
+                } else {
+                    ReSharpBoundsOutcome::NoMatch
+                }
             }
         }
     }
@@ -6187,5 +6460,120 @@ impl ReSharpInner {
             };
         }
         ReSharpExecOutcome::Fallback
+    }
+
+    #[inline(always)]
+    fn find_ascii_hybrid(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> ReSharpHybridOutcome {
+        if start_pos > bytes.len() {
+            return ReSharpHybridOutcome::NoMatch;
+        }
+        if !matches!(self.kernel, FastKernel::None) {
+            return match self.exec_fast_kernel(bytes, start_pos, sticky) {
+                ReSharpBoundsOutcome::Matched(s, e) => {
+                    self.write_match_into(s, e, out);
+                    ReSharpHybridOutcome::Matched
+                }
+                ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        let can_emit = self.can_emit_exec_captures();
+        if can_emit {
+            return match self.find_ascii_into(bytes, start_pos, sticky, out) {
+                ReSharpExecOutcome::Matched => ReSharpHybridOutcome::Matched,
+                ReSharpExecOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpExecOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        // `!can_emit`: if non-anchored and we have an EXACT-start RE# DFA (`!dfa_is_no_match_only`),
+        // use RE#'s SIMD prefilter + DFA to find the exact leftmost `(m_start, m_end)` so the caller
+        // invokes the native x86-64 JIT anchored directly at `m_start`!
+        if !self.prefilter.anchored_start && !sticky && !self.dfa_is_no_match_only {
+            if let Some(ref compiled) = self.dfa {
+                let Some(first_cand) =
+                    self.prefilter
+                        .quick_check(bytes, start_pos, false, true, self.cpu)
+                else {
+                    return ReSharpHybridOutcome::NoMatch;
+                };
+                return match self.run_dfa(compiled, bytes, first_cand, false, false) {
+                    ReSharpBoundsOutcome::Matched(s, e) => {
+                        ReSharpHybridOutcome::MatchedStart { start: s, end: e }
+                    }
+                    ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                    ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+                };
+            }
+        }
+        match self.find_ascii_into(bytes, start_pos, sticky, out) {
+            ReSharpExecOutcome::Matched => ReSharpHybridOutcome::Matched,
+            ReSharpExecOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+            ReSharpExecOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+        }
+    }
+
+    #[inline(always)]
+    fn find_ascii_hybrid_spans(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_out: &mut [i32],
+    ) -> ReSharpHybridOutcome {
+        if start_pos > bytes.len() {
+            return ReSharpHybridOutcome::NoMatch;
+        }
+        if !matches!(self.kernel, FastKernel::None) {
+            return match self.exec_fast_kernel(bytes, start_pos, sticky) {
+                ReSharpBoundsOutcome::Matched(s, e) => {
+                    self.write_match_into_spans(s, e, caps_out);
+                    ReSharpHybridOutcome::Matched
+                }
+                ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        let can_emit = self.can_emit_exec_captures();
+        if can_emit {
+            return match self.find_ascii_bounds(bytes, start_pos, sticky) {
+                ReSharpBoundsOutcome::Matched(s, e) => {
+                    self.write_match_into_spans(s, e, caps_out);
+                    ReSharpHybridOutcome::Matched
+                }
+                ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        // `!can_emit`: exact non-anchored DFA locates `(m_start, m_end)` for anchored JIT!
+        if !self.prefilter.anchored_start && !sticky && !self.dfa_is_no_match_only {
+            if let Some(ref compiled) = self.dfa {
+                let Some(first_cand) =
+                    self.prefilter
+                        .quick_check(bytes, start_pos, false, true, self.cpu)
+                else {
+                    return ReSharpHybridOutcome::NoMatch;
+                };
+                return match self.run_dfa(compiled, bytes, first_cand, false, false) {
+                    ReSharpBoundsOutcome::Matched(s, e) => {
+                        ReSharpHybridOutcome::MatchedStart { start: s, end: e }
+                    }
+                    ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                    ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+                };
+            }
+        }
+        // Otherwise check LinePrefix / quick reject for anchored patterns without DFA double-scan
+        if matches!(self.prefilter.required, RequiredFactor::LinePrefix { .. }) {
+            if !self.prefilter.check_required(bytes, start_pos, self.cpu) {
+                return ReSharpHybridOutcome::NoMatch;
+            }
+        }
+        ReSharpHybridOutcome::Fallback
     }
 }
