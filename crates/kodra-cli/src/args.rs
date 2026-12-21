@@ -5,7 +5,7 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-pub const KODRA_VERSION: &str = "0.10.0";
+pub const KODRA_VERSION: &str = "0.11.0";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_CODE_ERROR: i32 = 1;
