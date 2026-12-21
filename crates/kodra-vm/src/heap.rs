@@ -3771,7 +3771,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn pop_free_object_id(&mut self) -> Option<u32> {
+    pub(crate) fn pop_free_object_id(&mut self) -> Option<u32> {
         if let Some(id) = self.free_objects.pop() {
             return Some(id);
         }

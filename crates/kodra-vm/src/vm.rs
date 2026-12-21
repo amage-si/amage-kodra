@@ -2269,7 +2269,7 @@ impl Vm {
         // exact order `free_objects.pop()` produces them (strictly ascending after GC's reverse
         // sweep) followed by fresh IDs `base+0..base+need-1` in strictly ascending order!
         while count < 256 {
-            if let Some(id) = self.heap.free_objects.pop() {
+            if let Some(id) = self.heap.pop_free_object_id() {
                 if self.heap.gc_scratch.card_table_active {
                     self.heap.gc_scratch.clear_old_object(id);
                 }
@@ -2963,8 +2963,7 @@ impl Vm {
         }
         let check_all_acc = self.heap.accessors.len() != self.heap.accessors_tracked_len;
         let bloom_hit = !self.heap.accessors.is_empty()
-            && (check_all_acc
-                || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
+            && (check_all_acc || self.heap.may_have_accessor_atom(atom));
         let mut cur = oid;
         let mut depth = 0usize;
         while cur != INVALID_OBJ && depth < 64 {
@@ -2978,7 +2977,7 @@ impl Vm {
                 self.heap.mark_as_proto(cur);
             }
             let sh = self.heap.shapes.get(co.shape);
-            if cur == oid && sh.has_own_accessor {
+            if cur == oid && sh.may_have_own_accessor(atom) {
                 return false;
             }
             if bloom_hit
@@ -3057,7 +3056,7 @@ impl Vm {
         if (obj_kind as u8) >= (ObjKind::Proxy as u8) || obj_kind == ObjKind::TypedArray {
             return;
         }
-        if self.heap.shapes.get(shape_id).has_own_accessor {
+        if self.heap.shapes.get(shape_id).may_have_own_accessor(atom) {
             return;
         }
         if matches!(
@@ -6169,7 +6168,7 @@ impl Vm {
             return None;
         }
         let check_all = self.heap.accessors.len() != self.heap.accessors_tracked_len;
-        if !check_all && (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) == 0 {
+        if !check_all && !self.heap.may_have_accessor_atom(atom) {
             return None;
         }
         self.find_accessor_slow(obj_id, atom, check_all)
@@ -20413,6 +20412,12 @@ impl Vm {
     /// Capture a deep, move-safe, `Send + Sync` clone of the current `Vm` state (e.g. post-`setup.js`).
     pub fn capture_base_image(&self) -> BaseRuntimeImage {
         let mut free_objects = self.heap.free_objects.clone();
+        for &(s, e) in self.heap.free_spans() {
+            free_objects.extend(s..e);
+        }
+        if self.nursery_cur < self.nursery_end {
+            free_objects.extend(self.nursery_cur..self.nursery_end);
+        }
         if self.jit_free_buf_len > 0 {
             free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
         }
@@ -21187,6 +21192,12 @@ impl Vm {
             .store(self.heap.objects.len(), std::sync::atomic::Ordering::Relaxed);
 
         let mut free_objects = self.heap.free_objects.clone();
+        for &(s, e) in self.heap.free_spans() {
+            free_objects.extend(s..e);
+        }
+        if self.nursery_cur < self.nursery_end {
+            free_objects.extend(self.nursery_cur..self.nursery_end);
+        }
         if self.jit_free_buf_len > 0 {
             free_objects.extend_from_slice(&self.jit_free_buf[..self.jit_free_buf_len as usize]);
         }
@@ -21693,6 +21704,10 @@ impl Vm {
                 }
             };
         }
+        self.nursery_cur = 0;
+        self.nursery_end = 0;
+        self.nursery_is_tail = 0;
+        self.heap.free_spans_mut().clear();
         restore_free_vec!(&mut self.heap.free_objects, &ckpt.free_objects);
         restore_free_vec!(&mut self.heap.free_arrays, &ckpt.free_arrays);
         restore_free_vec!(&mut self.heap.free_overflow, &ckpt.free_overflow);

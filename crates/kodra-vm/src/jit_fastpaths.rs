@@ -3887,8 +3887,9 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
     if !vm_ref.heap.has_regexp_compiled(ex) && vm_ref.heap.populate_regexp_compiled(ex).is_err() {
         return -2;
     }
-    let mut m = crate::regexp::AsciiMatch::empty();
-    let (update_li, matched) = {
+    let max_slots = (max_caps as usize).saturating_mul(2);
+    let caps_slice = unsafe { std::slice::from_raw_parts_mut(caps_out, max_slots) };
+    let (update_li, slots_written) = {
         let c = unsafe {
             vm_ref
                 .heap
@@ -3900,45 +3901,35 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
         if c.has_named_groups() || c.flags.has_indices {
             return -2;
         }
+        let needed_slots = (1 + c.num_captures) * 2;
+        if needed_slots > max_slots {
+            return -2;
+        }
         let s_bytes = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_bytes();
+        if s_bytes.len() > i32::MAX as usize {
+            return -2;
+        }
         let stored_li = unsafe { vm_ref.heap.regexps.get_unchecked(ex) }.last_index;
         let global = c.flags.global;
         let sticky = c.flags.sticky;
         let li = if global || sticky { stored_li } else { 0 };
-        let matched = li <= s_bytes.len() && c.find_ascii_into(s_bytes, li, sticky, &mut m);
-        (global || sticky, matched)
+        let slots = if li <= s_bytes.len() {
+            c.exec_ascii_spans_fast(s_bytes, li, &mut caps_slice[..needed_slots])
+        } else {
+            None
+        };
+        (global || sticky, slots)
     };
-    if !matched {
+    let Some(slots) = slots_written else {
         if update_li {
             unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index = 0;
         }
         return -1;
-    }
-    let total = 1 + m.num_caps;
-    if total > max_caps as usize || m.end > i32::MAX as usize {
-        return -2;
-    }
+    };
     if update_li {
-        unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index = m.end;
+        unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index = caps_slice[1] as usize;
     }
-    unsafe {
-        *caps_out = m.start as i32;
-        *caps_out.add(1) = m.end as i32;
-        for i in 0..m.num_caps {
-            let base = (1 + i) * 2;
-            match m.get_capture(i) {
-                Some((cs, ce)) => {
-                    *caps_out.add(base) = cs as i32;
-                    *caps_out.add(base + 1) = ce as i32;
-                }
-                None => {
-                    *caps_out.add(base) = -1;
-                    *caps_out.add(base + 1) = -1;
-                }
-            }
-        }
-    }
-    total as i32
+    (slots / 2) as i32
 }
 
 /// Zero-allocation C-ABI `Number(str.slice(start, end))` directly from `&hay[start..end]`
