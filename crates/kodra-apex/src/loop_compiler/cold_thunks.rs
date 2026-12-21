@@ -1,4 +1,23 @@
-    /// Shared per-slab x86-64 cold IC thunks (populated by Wave 2A).
+    /// Compile-time detection of `kodra_vm::prop_stub_index` 2-way shifted layout:
+    /// `(((shape * MULT ^ atom) & 0x7FF) << 1)` -> Way 0 at even `idx`, Way 1 at `idx | 1` (`+16B`).
+    const PROP_STUB_SHIFTED_2WAY: bool = kodra_vm::prop_stub_index(0, 1) == 2;
+
+    const _: () = assert!(VM_NURSERY_CUR_OFF == std::mem::offset_of!(Vm, nursery_cur));
+    const _: () = assert!(VM_NURSERY_END_OFF == std::mem::offset_of!(Vm, nursery_end));
+    const _: () = assert!(VM_DIRTY_CARDS_PTR_OFF == std::mem::offset_of!(Vm, dirty_cards_ptr));
+
+    /// Bit 16 of packed `ic_idx_and_flags` passed to `get_prop_thunk`:
+    /// `atom` is one of `LENGTH | NAME | SIZE` (only `ObjKind::Plain` may hit IC/stub cache).
+    const GET_PROP_FLAG_SPECIAL: u32 = 1 << 16;
+    /// Bit 17 of packed `ic_idx_and_flags` passed to `get_prop_thunk`:
+    /// `atom == atoms::LENGTH` (`TAG_STR` must bypass `cell.str_val` and go to slow path).
+    const GET_PROP_FLAG_LENGTH: u32 = 1 << 17;
+    /// Conservative direct JIT getter call-depth cap inside shared `get_prop_thunk`
+    /// (safe even for max-size 384-reg frames: `128 * 4.5 KiB < 768 KiB` stack budget;
+    /// deeper legitimate getter recursion seamlessly delegates to `loop_get_prop_fill_ic`).
+    const GET_PROP_THUNK_MAX_GETTER_DEPTH: i32 = 128;
+
+    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~1 KiB total).
     #[derive(Clone, Copy, Default)]
     #[allow(dead_code)]
     pub(super) struct ColdThunkTable {
@@ -15,7 +34,510 @@
 
     impl ColdThunkCache {
         #[inline]
-        pub(super) fn ensure_for_slab(&mut self, _exec_mem: &mut ExecMem) -> ColdThunkTable {
-            self.current
+        pub(super) fn ensure_for_slab(&mut self, exec_mem: &mut ExecMem) -> ColdThunkTable {
+            if self.current.get_prop_thunk != 0
+                && exec_mem
+                    .current_slab_info()
+                    .is_some_and(|(base, _)| base as usize == self.current.slab_base)
+            {
+                return self.current;
+            }
+            self.emit_for_slab(exec_mem)
         }
+
+        #[cold]
+        #[inline(never)]
+        fn emit_for_slab(&mut self, exec_mem: &mut ExecMem) -> ColdThunkTable {
+            let mut a = Assembler::with_capacity(1536);
+            let get_off = a.pos();
+            emit_get_prop_thunk(&mut a);
+            let set_off = a.pos();
+            emit_set_prop_thunk(&mut a);
+
+            let Ok(code) = a.finish() else {
+                return ColdThunkTable::default();
+            };
+            let Ok(base_ptr) = exec_mem.emit_code(&code) else {
+                return ColdThunkTable::default();
+            };
+            let slab_base = exec_mem
+                .current_slab_info()
+                .map_or(base_ptr as usize, |(p, _)| p as usize);
+            let table = ColdThunkTable {
+                slab_base,
+                get_prop_thunk: (base_ptr as usize) + get_off,
+                set_prop_thunk: (base_ptr as usize) + set_off,
+                call_miss_thunk: 0,
+            };
+            self.current = table;
+            table
+        }
+    }
+
+    /// Emit branchless L1 8 KiB generational card-table write barrier into `a`:
+    /// `vm.dirty_cards_ptr[(oid >> 9) & 8191] = 1`.
+    /// `oid_reg` holds `oid` in its low 32 bits (preserved unless aliased with a tmp).
+    #[inline]
+    fn emit_l1_write_barrier(
+        a: &mut Assembler,
+        oid_reg: Reg,
+        ptr_tmp: Reg,
+        idx_tmp: Reg,
+        one_tmp: Reg,
+    ) {
+        debug_assert!(ptr_tmp != idx_tmp && ptr_tmp != one_tmp && idx_tmp != one_tmp);
+        debug_assert!(idx_tmp != Reg::Rsp);
+        a.mov32_rr(idx_tmp, oid_reg);
+        a.shr_ri(idx_tmp, 9);
+        a.and32_ri(idx_tmp, 8191);
+        a.mov_rm64(ptr_tmp, Reg::Rbx, VM_DIRTY_CARDS_PTR_OFF as i32);
+        a.mov_r_imm32(one_tmp, 1);
+        a.mov_mr8_sib(ptr_tmp, idx_tmp, 1, 0, one_tmp);
+    }
+
+    /// Emit the shared `GetProp` cold IC thunk:
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:**
+    ///   - `Rbx` = `vm: *mut Vm` (preserved)
+    ///   - `R12` = `vm.objects_ptr` (preserved & reloaded after any C/getter call)
+    ///   - `Rsi` = `obj_bits: u64` (canonical JS `Value`, never `TAG_U48`)
+    ///   - `R8`  = `cell_ptr: *mut LoopPropIcCell`
+    ///   - `Rdx` = `packed_ic_flags: u32` (`ic_idx | GET_PROP_FLAG_SPECIAL | GET_PROP_FLAG_LENGTH`)
+    ///   - `Rcx` = `site_val: u64` (`(chunk_idx << 32) | pc`)
+    ///   - `R9`  = `atom_u32: u64` (`atom.0 as u64`)
+    /// - **Preserved:** `Rbx`, `Rbp`, `R12` (refreshed), `R13`, `R14`, `R15`, `Rsp`.
+    /// - **Outputs:**
+    ///   - `Rax` = property value `Value::bits()` (or `JIT_EXCEPTION_BITS` on exception)
+    ///   - `Edx` = `0` on normal return, `1` iff `Rax == JIT_EXCEPTION_BITS`
+    ///
+    /// Zero stack traffic on ALL cache hits (Ways 0..3, 2-way `PropStubCache`, `TAG_STR`, neg)!
+    fn emit_get_prop_thunk(a: &mut Assembler) {
+        let not_obj = a.create_label();
+        let check_plain_kind = a.create_label();
+        let kind_ok = a.create_label();
+        let try1 = a.create_label();
+        let try2 = a.create_label();
+        let try3 = a.create_label();
+        let stub_probe = a.create_label();
+        let stub_hit = a.create_label();
+        let stub_own = a.create_label();
+        let stub_ov = a.create_label();
+        let proto_hits = [
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        ];
+        let check_proto_epoch = a.create_label();
+        let getter_hit = a.create_label();
+        let getter_stack_ovf = a.create_label();
+        let proto_ov = a.create_label();
+        let ov_hit = a.create_label();
+        let neg_hit = a.create_label();
+        let slow = a.create_label();
+
+        // 1. Tag check (`Rsi` = obj_bits)
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, not_obj);
+
+        // 2. Compute `Rdi = &objects[oid]` & validate `ObjKind`
+        a.mov32_rr(Reg::Rdi, Reg::Rsi);
+        a.shl_ri(Reg::Rdi, 6);
+        a.add_rr(Reg::Rdi, Reg::R12);
+        a.test32_ri(Reg::Rdx, GET_PROP_FLAG_SPECIAL as i32);
+        a.jcc(Cc::Ne, check_plain_kind);
+        a.cmp_m8_i(Reg::Rdi, 4, ObjKind::Proxy as u8);
+        a.jcc(Cc::Ae, slow);
+        a.jmp(kind_ok);
+
+        a.bind_label(check_plain_kind);
+        a.cmp_m8_i(Reg::Rdi, 4, ObjKind::Plain as u8);
+        a.jcc(Cc::Ne, slow);
+
+        // 3. 4-way `LoopPropIcCell` search (`R8` = cell_ptr, `R10` = obj.shape)
+        a.bind_label(kind_ok);
+        a.mov_rm32(Reg::R10, Reg::Rdi, 0);
+        let next_ways = [try1, try2, try3, stub_probe];
+        for w in 0..4 {
+            if w > 0 {
+                a.bind_label(next_ways[w - 1]);
+            }
+            a.cmp_rm32(Reg::R10, Reg::R8, (w * 4) as i32);
+            a.jcc(Cc::Ne, next_ways[w]);
+            a.mov_rm32(Reg::Rax, Reg::R8, (16 + w * 4) as i32);
+            a.test32_ri(Reg::Rax, 0xC000_0000u32 as i32);
+            a.jcc(Cc::Ne, proto_hits[w]);
+            a.mov_rm64_sib(Reg::Rax, Reg::Rdi, Reg::Rax, 1, 0);
+            a.xor32_rr(Reg::Rdx, Reg::Rdx);
+            a.ret();
+        }
+
+        // 4. Global 4096-entry 2-way set-associative `PropStubCache` probe
+        //    (`Rdi` = obj_addr, `R10` = shape_id, `R9` = atom_u32; `Rsi, Rdx, Rcx, R8` preserved for `slow`!)
+        a.bind_label(stub_probe);
+        a.imul32_rri(Reg::R11, Reg::R10, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::R11, Reg::R9);
+        a.shl_ri(Reg::R9, 32);
+        a.or_rr(Reg::R9, Reg::R10); // R9 = (atom_u32 << 32) | shape_id (`R10` now free!)
+        if PROP_STUB_SHIFTED_2WAY {
+            a.and32_ri(Reg::R11, (PROP_STUB_CACHE_MASK >> 1) as i32); // h & 0x7FF
+            a.shl_ri(Reg::R11, 5); // (((h & 0x7FF) << 1) * 16) = Way 0 byte offset
+            a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.add_rr(Reg::R11, Reg::Rax); // R11 = &cache[way0]
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.add_ri(Reg::R11, 16); // R11 = &cache[way1]
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::Ne, slow);
+        } else {
+            a.and32_ri(Reg::R11, PROP_STUB_CACHE_MASK as i32);
+            a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.mov_rr(Reg::Rax, Reg::R11);
+            a.shl_ri(Reg::R11, 4);
+            a.add_rr(Reg::R11, Reg::R10); // R11 = &cache[idx]
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.xor32_ri(Reg::Rax, 1); // idx ^ 1 (Way 1 partner)
+            a.shl_ri(Reg::Rax, 4);
+            a.lea_sib(Reg::R11, Reg::R10, Reg::Rax, 1, 0);
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::Ne, slow);
+        }
+
+        a.bind_label(stub_hit);
+        a.mov_rm32(Reg::Rax, Reg::R11, 8); // EAX = slot index
+        a.mov_rm32(Reg::R10, Reg::R11, 12); // R10 = proto_oid / INVALID_OBJ(-1) / PROP_STUB_MISSING
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, stub_own);
+
+        // Prototype or negative stub hit: guard `vm.prop_stub_epoch == vm.proto_epoch`
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
+        a.cmp_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.jcc(Cc::Ne, slow);
+        a.cmp32_ri(Reg::R10, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, neg_hit);
+        a.shl_ri(Reg::R10, 6);
+        a.add_rr(Reg::R10, Reg::R12);
+        a.mov_rr(Reg::Rdi, Reg::R10); // RDI = &objects[proto_oid]
+
+        a.bind_label(stub_own);
+        a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, stub_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rdi, Reg::Rax, 8, 16);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(stub_ov);
+        a.sub32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::R10, Reg::Rdi, 12); // target.overflow
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R10, 4);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::R11);
+        a.cmp_rm64(Reg::Rax, Reg::R10, 8); // ov_idx < ov.len?
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::R10, 0); // ov.ptr
+        a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 8, 0);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // 5. `LoopPropIcCell` special encodings: own overflow (`0x8`), proto (`0x4`), getter (`0xC`)
+        for (w, &plbl) in proto_hits.iter().enumerate() {
+            a.bind_label(plbl);
+            // Bit 30 == 0 => `0x8000_0000` (own overflow); Bit 30 == 1 => proto (`0x4`) or getter (`0xC`)
+            a.test32_ri(Reg::Rax, 0x4000_0000);
+            a.jcc(Cc::E, ov_hit);
+            a.mov_rm32(Reg::R11, Reg::R8, (32 + w * 4) as i32); // proto_oids[w]
+            if w != 3 {
+                a.jmp(check_proto_epoch);
+            }
+        }
+
+        a.bind_label(check_proto_epoch);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+        a.cmp_rm64(Reg::R10, Reg::R8, 48); // cell.epoch
+        a.jcc(Cc::Ne, slow);
+        // Bit 31 == 1 => `ENC_GETTER` (`0xC000_0000 | getter_chunk_idx`)!
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, getter_hit);
+        a.cmp32_ri(Reg::R11, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, neg_hit);
+        a.shl_ri(Reg::R11, 6);
+        a.add_rr(Reg::R11, Reg::R12);
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+        a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, proto_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::R11, Reg::Rax, 8, 16);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(neg_hit);
+        a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(proto_ov);
+        a.sub32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::R10, Reg::R11, 12);
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R10, 4);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::R11);
+        a.cmp_rm64(Reg::Rax, Reg::R10, 8);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::R10, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 8, 0);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(ov_hit);
+        a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::R11, Reg::Rdi, 12);
+        a.cmp32_ri(Reg::R11, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R11, 4);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R11, Reg::R10);
+        a.mov_rm64(Reg::R10, Reg::R11, 8);
+        a.shl_ri(Reg::R10, 3);
+        a.cmp_rr(Reg::Rax, Reg::R10);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R11, Reg::R11, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::R11, Reg::Rax, 1, 0);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // 6. Non-`TAG_OBJ`: inline `TAG_STR` prototype method cache (bypassed for `.length`)
+        a.bind_label(not_obj);
+        a.test32_ri(Reg::Rdx, GET_PROP_FLAG_LENGTH as i32);
+        a.jcc(Cc::Ne, slow);
+        a.cmp32_ri(Reg::Rax, TAG_STR_HI);
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+        a.cmp_rm64(Reg::R10, Reg::R8, 64); // cell.str_epoch
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm64(Reg::Rax, Reg::R8, 56); // cell.str_val
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // 7. Direct JIT prototype getter invocation (`Eax = 0xC000_0000 | chunk`, `R11d = getter_oid`)
+        a.bind_label(getter_hit);
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+        a.cmp_rm64(Reg::Rax, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+        a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::Rax, 8, 0);
+        a.test_rr(Reg::R10, Reg::R10);
+        a.jcc(Cc::E, slow);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+        a.cmp_m32_i(Reg::R9, 0, 0);
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_JIT_DEPTH_OFF);
+        a.cmp_rm64(Reg::R9, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
+        a.jcc(Cc::Ae, getter_stack_ovf);
+        a.cmp_ri(Reg::R9, GET_PROP_THUNK_MAX_GETTER_DEPTH);
+        a.jcc(Cc::Ae, getter_stack_ovf);
+
+        // Committed to direct JIT getter call: resolve `uv_ptr`, align stack (`8 - 40 => 0 mod 16`)
+        a.mov_rr(Reg::R8, Reg::R11);
+        a.shl_ri(Reg::R8, 6);
+        a.add_rr(Reg::R8, Reg::R12);
+        a.mov_rm32(Reg::R8, Reg::R8, 8);
+        a.shl_ri(Reg::R8, 4);
+        a.mov_rm64(Reg::Rdi, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+        a.mov_rm64_sib(Reg::Rdi, Reg::Rdi, Reg::R8, 1, 8);
+
+        a.sub_ri(Reg::Rsp, 40); // RSP % 16 == 0 before `call r10`!
+        a.mov_rm32(Reg::Rcx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+        a.mov_mr32(Reg::Rsp, 0, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+        a.mov_mr64(Reg::Rsp, 8, Reg::Rcx);
+        a.mov_mr64(Reg::Rsp, 16, Reg::R9);
+
+        a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::R11);
+        a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rdi);
+        a.add_ri(Reg::R9, 1);
+        a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::R9);
+
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        // RSI ALREADY holds `obj_bits` (`this_val` for getter)!
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.call_r(Reg::R10);
+
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 16);
+        a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+        a.mov_rm32(Reg::Rdx, Reg::Rsp, 0);
+        a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 8);
+        a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 40);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(getter_stack_ovf);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.call_abs(loop_throw_stack_overflow as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
+        a.mov_r_imm32(Reg::Rdx, 1);
+        a.ret();
+
+        // 8. C-ABI `loop_get_prop_fill_ic(vm: Rdi, obj: Rsi, ic_idx: Rdx, site: Rcx, cell: R8)`
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.and32_ri(Reg::Rdx, 0xFFFF); // strip flag bits 16..17
+        a.call_abs(loop_get_prop_fill_ic as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.ret();
+    }
+
+    /// Emit the shared `SetProp` cold IC thunk (with branchless L1 `dirty_cards_ptr` write barrier):
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:**
+    ///   - `Rbx` = `vm: *mut Vm` (preserved)
+    ///   - `R12` = `vm.objects_ptr` (preserved & reloaded after C call)
+    ///   - `Rsi` = `obj_bits: u64` (canonical JS `Value`, never `TAG_U48`)
+    ///   - `Rdx` = `val_bits: u64` (canonical JS `Value`, never `TAG_U48`)
+    ///   - `Rcx` = `ic_idx: u32` (zero-extended)
+    ///   - `R8`  = `site_val: u64` (`(chunk_idx << 32) | pc`)
+    ///   - `R9`  = `cell_ptr: *mut LoopSetPropIcCell`
+    /// - **Preserved:** `Rbx`, `Rbp`, `R12` (refreshed), `R13`, `R14`, `R15`, `Rsp`.
+    /// - **Outputs:**
+    ///   - `Eax` = `0` on normal return, `1` iff exception was thrown (`vm.pending_exception_bits` set)
+    ///
+    /// Zero stack traffic on ALL cache hits (Ways 0..3 inline, shape transition, overflow)!
+    fn emit_set_prop_thunk(a: &mut Assembler) {
+        let try1 = a.create_label();
+        let try2 = a.create_label();
+        let try3 = a.create_label();
+        let trans = [
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        ];
+        let check_trans_epoch = a.create_label();
+        let ov_store = a.create_label();
+        let wb_ret = a.create_label();
+        let slow = a.create_label();
+        let slow_ok = a.create_label();
+        let slow_exc = a.create_label();
+
+        // 1. Tag check (`Rsi` = obj_bits)
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        // 2. Compute `Rdi = &objects[oid]` & check Plain + no forbidden flags
+        a.mov32_rr(Reg::Rdi, Reg::Rsi);
+        a.shl_ri(Reg::Rdi, 6);
+        a.add_rr(Reg::Rdi, Reg::R12);
+        a.movzx_rm16(Reg::Rax, Reg::Rdi, 4);
+        a.test32_ri(Reg::Rax, SET_PROP_KIND_FLAGS_MASK as i32);
+        a.jcc(Cc::Ne, slow);
+
+        // 3. 4-way `LoopSetPropIcCell` search (`R9` = cell_ptr, `R10` = obj.shape)
+        a.mov_rm32(Reg::R10, Reg::Rdi, 0);
+        let next_ways = [try1, try2, try3, slow];
+        for w in 0..4 {
+            if w > 0 {
+                a.bind_label(next_ways[w - 1]);
+            }
+            a.cmp_rm32(Reg::R10, Reg::R9, (w * 4) as i32);
+            a.jcc(Cc::Ne, next_ways[w]);
+            a.mov_rm32(Reg::Rax, Reg::R9, (32 + w * 4) as i32);
+            a.test32_ri(Reg::Rax, 0xC000_0000u32 as i32);
+            a.jcc(Cc::Ne, trans[w]);
+            a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rdx);
+            a.jmp(wb_ret);
+        }
+
+        // 4. Transition (`0x4000_0000 | byte_off`) vs Overflow (`0x8000_0000 | ov_byte_off`)
+        for (w, &tlbl) in trans.iter().enumerate() {
+            a.bind_label(tlbl);
+            a.jcc(Cc::S, ov_store); // SF preserved from `test32_ri(Rax, 0xC000_0000)`!
+            a.mov_rm32(Reg::R10, Reg::R9, (16 + w * 4) as i32); // new_shapes[w]
+            if w != 3 {
+                a.jmp(check_trans_epoch);
+            }
+        }
+
+        // Inline shape transition + GC `slot_len` update + L1 card write barrier
+        a.bind_label(check_trans_epoch);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.cmp_rm64(Reg::R11, Reg::R9, 48); // cell.epoch
+        a.jcc(Cc::Ne, slow);
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+        a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rdx);
+        a.mov_mr32(Reg::Rdi, 0, Reg::R10); // obj.shape = new_shape
+        a.sub32_ri(Reg::Rax, 8);
+        a.shr_ri(Reg::Rax, 3);
+        a.mov_mr16(Reg::Rdi, 6, Reg::Rax); // obj.slot_len = slot + 1
+        a.jmp(wb_ret);
+
+        // Overflow slot overwrite + L1 card write barrier
+        a.bind_label(ov_store);
+        a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::R10, Reg::Rdi, 12); // obj.overflow
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R10, 4);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::R11);
+        a.mov_rm64(Reg::R11, Reg::R10, 8); // ov.len
+        a.shl_ri(Reg::R11, 3); // ov.len * 8
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::R10, 0); // ov.ptr
+        a.mov_mr64_sib(Reg::R10, Reg::Rax, 1, 0, Reg::Rdx);
+
+        // Shared branchless L1 `dirty_cards_ptr[(oid >> 9) & 8191] = 1` + OK return (`Eax = 0`)
+        a.bind_label(wb_ret);
+        emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rax);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.ret();
+
+        // 5. C-ABI `loop_set_prop_fill_ic(vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9)`
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 24); // RSP % 16 == 0 before C call; [rsp+0] saves obj_bits!
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rsi);
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.call_abs(loop_set_prop_fill_ic as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.jcc(Cc::E, slow_exc);
+        // Mirror L1 `dirty_cards_ptr` mark for object receivers even on initial IC fill!
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rr(Reg::Rcx, Reg::Rsi);
+        a.shr_ri(Reg::Rcx, 48);
+        a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow_ok);
+        emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rax);
+        a.bind_label(slow_ok);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.add_ri(Reg::Rsp, 24);
+        a.ret();
+
+        a.bind_label(slow_exc);
+        a.mov_r_imm32(Reg::Rax, 1);
+        a.add_ri(Reg::Rsp, 24);
+        a.ret();
     }
