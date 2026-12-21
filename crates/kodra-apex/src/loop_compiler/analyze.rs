@@ -1,3 +1,127 @@
+    /// Closed-upvalue ESM/closure micro-inlining gate: flipped to `true` once W2-B's
+    /// `emit_inlined_call` upvalue emission lands at Wave-2 merge.
+    const ENABLE_CLOSED_UV_INLINE: bool = false;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FastIntArrayStep {
+        Const(i32),
+        Reg(u16),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FastIntArrayKind {
+        /// `flags[m] = const_int` (optionally growing empty/short dense arrays when `step == Const(1)` and `m == 0`).
+        StoreConst { val_int: i32 },
+        /// `acc += flags[i]` (32-bit signed integer reduction with overflow/non-int bailout).
+        SumInt { acc_reg: u16 },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct FastIntArrayLoop {
+        hdr_pc: usize,
+        exit_pc: usize,
+        arr_reg: u16,
+        idx_reg: u16,
+        bound_reg: u16,
+        /// `true` for `m <= limit` (`LteJumpFalse`), `false` for `m < limit` (`LtJumpFalse`).
+        inclusive: bool,
+        step: FastIntArrayStep,
+        kind: FastIntArrayKind,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SplitRecvState {
+        /// `true` once any instruction in this arm could invoke arbitrary JS (e.g. cold slow path).
+        maybe_invalidated: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SplitArmLabels {
+        start_pc: usize,
+        end_pc: usize,
+        labels: Vec<Label>,
+        after_lbl: Label,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct FusedMathFloor {
+        arith_op: Op,
+        a: u16,
+        b: u16,
+        call_pc: usize,
+        fn_reg: u16,
+        recv_reg: u16,
+        dst: u16,
+        tmp_reg: u16,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SroaSlotInfo {
+        #[allow(dead_code)]
+        alloc_pc: usize,
+        site_idx: u16,
+        field_count: u8,
+        /// First hidden virtual register in `[frame_regs + inline_extra .. total_frame_regs]`.
+        scalar_base: u16,
+        #[allow(dead_code)]
+        obj_reg: u16,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SroaPcAction {
+        None,
+        Alloc {
+            sroa_idx: u16,
+            base_reg: u16,
+            field_count: u8,
+            obj_reg: u16,
+        },
+        AliasMove,
+        GetField {
+            sroa_idx: u16,
+            field_slot: u8,
+            dst: u16,
+        },
+        SetField {
+            sroa_idx: u16,
+            field_slot: u8,
+            val_reg: u16,
+        },
+        ColdMaterializeAndExit {
+            sroa_idx: u16,
+            is_throw: bool,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum VMatchUseKind {
+        ParseNumber {
+            cap_idx: u8,
+            num_fn_reg: u16,
+            dst: u16,
+        },
+        CapLength {
+            cap_idx: u8,
+            dst: u16,
+        },
+        ReadCapStr {
+            cap_idx: u8,
+            dst: u16,
+        },
+    }
+
+    #[derive(Clone, Debug)]
+    struct VirtualMatchPlan {
+        exec_pc: usize,
+        m_reg: u16,
+        fn_reg: u16,
+        re_reg: u16,
+        str_reg: u16,
+        number_ctor_oid: u32,
+        skip_pcs: Vec<bool>,
+        uses_at_pc: Vec<Option<VMatchUseKind>>,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PinRepr {
         /// Holds full 64-bit NaN-boxed `Value` (or `TAG_U48` if `may_be_u48[vreg]`).
@@ -201,6 +325,8 @@
         fast_iter_slot: Vec<i16>,
         /// Register index owning each compact stack-iterator slot `0..fast_iter_regs.len()`.
         fast_iter_regs: Vec<u16>,
+        /// CFG reaching-definitions stack-iterator plan (`Array` + `Set` + 1-deep `Generator`).
+        stack_iter_plan: StackIterPlan,
         pinned: [Option<PinnedSlot>; 3],
         pinned_len: usize,
         /// O(1) lookup `vreg -> Option<(Reg, PinRepr)>`
@@ -214,6 +340,8 @@
         rhs_const_i32: Vec<Option<i32>>,
         /// Peephole-fused `Add tmp, a, b` + (`LoadInt z, 0` +) `BitOr dst, tmp, z` plans.
         fused_add_bitor: Vec<Option<FusedAddBitOr>>,
+        /// Peephole-fused `Div`/`Mul` + `Math.floor(tmp)` unboxed SSE4.1 plans.
+        fused_math_floor: Vec<Option<FusedMathFloor>>,
         /// Instructions consumed by a preceding peephole fusion (skip emission).
         skip_pc: Vec<bool>,
         /// Entry-block `LoadUndefined` instructions proven dead before any read/branch.
@@ -225,6 +353,8 @@
         call_arg_f64_mask: Vec<u8>,
         /// Optional guarded unboxed-i32 fast inner loop at `hdr_pc` (for tight `(s + i) | 0` loops).
         fast_i32_add_loops: Vec<Option<FastI32AddLoop>>,
+        /// Optional guarded strip-mined dense integer `Array` fill/mark/sum loop at `hdr_pc` (`03_sieve`).
+        fast_int_array_loops: Vec<Option<FastIntArrayLoop>>,
         /// Optional guarded strip-mined unboxed `TypedArray` bitwise super-loop at `hdr_pc` (`crc32`, hashes, LUTs).
         fast_ta_bit_loops: Vec<Option<FastTaBitLoop>>,
         /// Optional guarded strip-mined unboxed `Float64Array` arithmetic/stencil/reduction super-loop at `hdr_pc`.
@@ -244,6 +374,16 @@
         inline_plan: CallerInlinePlan,
         /// Basic-block + single-pred forward `else` object-pointer CSE plan (`bb_cse`).
         cse_plan: CseSlotPlan,
+        /// Per-PC expected built-in `NativeFn` OID for `PureNative` CSE-preserving calls (`u32::MAX` if none).
+        pure_native_expected_oid: Vec<u32>,
+        /// 2..3-way monomorphic receiver shape-splitting diamonds (`06_shapes`, `marked`, `acorn`).
+        shape_split_regions: Vec<ShapeSplitRegion>,
+        /// Local scalar-replaced object-literal metadata (`L5_zod` `{ value, issues }`).
+        sroa_slots: Vec<SroaSlotInfo>,
+        /// Per-PC SROA rewrite action.
+        sroa_pc_actions: Vec<SroaPcAction>,
+        /// Non-escaping `re.exec(s)` stack-span virtual match plan (`08_regexp_log_parser`).
+        virtual_match: Option<VirtualMatchPlan>,
         /// Snapshot of `vm.proto_epoch` when this chunk was analyzed.
         snapshot_proto_epoch: u64,
         /// Snapshot of `vm.ic_valid_epoch` when this chunk was analyzed (GC + proto-sound CSE!).
@@ -758,185 +898,26 @@
             loop_depth[pc] = cur_depth.max(0) as u32;
         }
 
-        // ---- Zero-alloc stack array-iterator analysis (mirrors kodra-baseline) ----
-        let mut fast_iter_slot = Vec::new();
-        let mut fast_iter_regs = Vec::new();
-        if has_sync_iter_init {
-            let mut is_iter_init = vec![false; frame_regs];
-            let mut bad = vec![false; frame_regs];
+        // ---- Zero-alloc CFG reaching-definitions stack-iterator analysis (`Array` + `Set` + 1-deep `Generator`) ----
+        let stack_iter_plan = if has_sync_iter_init {
             let param_end = (chunk.param_count as usize).min(frame_regs);
-            for b in &mut bad[..param_end] {
-                *b = true;
-            }
+            let mut blocked = vec![false; frame_regs];
             for r in 0..frame_regs {
-                if is_handler_err_reg[r] {
-                    bad[r] = true;
+                if r < param_end || captured_locals[r] || is_handler_err_reg[r] {
+                    blocked[r] = true;
                 }
             }
-            let mark_bad = |bad: &mut [bool], r: u16| {
-                if let Some(slot) = bad.get_mut(r as usize) {
-                    *slot = true;
-                }
-            };
-            for ins in &chunk.code {
-                match ins.op {
-                    Op::IterInit => {
-                        mark_bad(&mut bad, ins.a);
-                        if ins.flags == 0 && (ins.dst as usize) < frame_regs {
-                            is_iter_init[ins.dst as usize] = true;
-                        } else {
-                            mark_bad(&mut bad, ins.dst);
-                        }
-                    }
-                    Op::IterNext => {
-                        mark_bad(&mut bad, ins.dst);
-                        mark_bad(&mut bad, ins.b);
-                        if ins.flags != 0 {
-                            mark_bad(&mut bad, ins.a);
-                        }
-                    }
-                    Op::IterClose => {
-                        mark_bad(&mut bad, ins.b);
-                        if (ins.flags & 2) != 0 {
-                            mark_bad(&mut bad, ins.a);
-                        }
-                    }
-                    Op::LoadUndefined
-                    | Op::LoadNull
-                    | Op::LoadBool
-                    | Op::LoadInt
-                    | Op::LoadConst
-                    | Op::LoadThis
-                    | Op::GetGlobal
-                    | Op::TypeofGlobal
-                    | Op::GetUpvalue
-                    | Op::NewObject
-                    | Op::CreateClosure
-                    | Op::SetGlobal
-                    | Op::DefineGlobal
-                    | Op::Inc
-                    | Op::Dec
-                    | Op::JumpIfFalse
-                    | Op::JumpIfTrue
-                    | Op::JumpIfNullish
-                    | Op::JumpIfNotNullish => mark_bad(&mut bad, ins.dst),
-                    Op::LoadSuperCtor => {
-                        if ins.flags != 6 {
-                            mark_bad(&mut bad, ins.dst);
-                        }
-                        if matches!(ins.flags, 9 | 13 | 20) {
-                            mark_bad(&mut bad, ins.a);
-                        }
-                    }
-                    Op::SetUpvalue | Op::Return | Op::Throw | Op::RequireObjectCoercible => {
-                        mark_bad(&mut bad, ins.a);
-                    }
-                    Op::Move
-                    | Op::AddIntImm
-                    | Op::Neg
-                    | Op::ToNumber
-                    | Op::Not
-                    | Op::BitNot
-                    | Op::Typeof
-                    | Op::GetProp
-                    | Op::SetProp
-                    | Op::DefineProp
-                    | Op::DeleteProp
-                    | Op::GetLength
-                    | Op::ForInKeys
-                    | Op::ArrayPush
-                    | Op::ArraySpread
-                    | Op::ObjectSpread
-                    | Op::LtJumpFalse
-                    | Op::LteJumpFalse
-                    | Op::GtJumpFalse
-                    | Op::GteJumpFalse
-                    | Op::StrictEqJumpFalse
-                    | Op::StrictNeqJumpFalse => {
-                        mark_bad(&mut bad, ins.dst);
-                        mark_bad(&mut bad, ins.a);
-                    }
-                    Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Div
-                    | Op::Mod
-                    | Op::Pow
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-                    | Op::Ushr
-                    | Op::Eq
-                    | Op::Neq
-                    | Op::StrictEq
-                    | Op::StrictNeq
-                    | Op::Lt
-                    | Op::Lte
-                    | Op::Gt
-                    | Op::Gte
-                    | Op::In
-                    | Op::Instanceof
-                    | Op::GetElem
-                    | Op::SetElem
-                    | Op::DeleteElem
-                    | Op::DefineComputedProp
-                    | Op::CallSpread => {
-                        mark_bad(&mut bad, ins.dst);
-                        mark_bad(&mut bad, ins.a);
-                        mark_bad(&mut bad, ins.b);
-                    }
-                    Op::NewObjectLiteral => {
-                        mark_bad(&mut bad, ins.dst);
-                        for i in 0..ins.flags as u16 {
-                            mark_bad(&mut bad, ins.b.wrapping_add(i));
-                        }
-                    }
-                    Op::NewArray | Op::ConcatStr => {
-                        mark_bad(&mut bad, ins.dst);
-                        for i in 0..ins.b {
-                            mark_bad(&mut bad, ins.a.wrapping_add(i));
-                        }
-                    }
-                    Op::Call | Op::Construct => {
-                        mark_bad(&mut bad, ins.dst);
-                        mark_bad(&mut bad, ins.a);
-                        for i in 0..ins.flags as u16 {
-                            mark_bad(&mut bad, ins.b.wrapping_add(i));
-                        }
-                    }
-                    Op::CallThis => {
-                        mark_bad(&mut bad, ins.dst);
-                        mark_bad(&mut bad, ins.a);
-                        mark_bad(&mut bad, ins.b);
-                        for i in 0..ins.flags as u16 {
-                            mark_bad(&mut bad, ins.b.wrapping_add(1 + i));
-                        }
-                    }
-                    Op::PushHandler => {
-                        if ins.a != 0xFFFF {
-                            mark_bad(&mut bad, ins.dst);
-                        }
-                    }
-                    Op::CloseUpvalues
-                    | Op::Jump
-                    | Op::ReturnUndefined
-                    | Op::PopHandler
-                    | Op::EndFinally => {}
-                    _ => {}
-                }
-            }
-            fast_iter_slot.resize(frame_regs, -1);
-            for r in 0..frame_regs {
-                if is_iter_init[r]
-                    && !bad[r]
-                    && !captured_locals[r]
-                    && fast_iter_regs.len() < MAX_FAST_ITERS
-                {
-                    fast_iter_slot[r] = fast_iter_regs.len() as i16;
-                    fast_iter_regs.push(r as u16);
-                }
+            bb_cse::analyze_stack_iters_cfg_with_captured(&chunk.code, frame_regs, &blocked)
+        } else {
+            StackIterPlan::default()
+        };
+        let mut fast_iter_slot = vec![-1i16; frame_regs];
+        let mut fast_iter_regs = vec![0u16; stack_iter_plan.slot_count as usize];
+        for site in &stack_iter_plan.sites {
+            let s = site.slot as usize;
+            if s < fast_iter_regs.len() && (site.iter_reg as usize) < frame_regs {
+                fast_iter_regs[s] = site.iter_reg;
+                fast_iter_slot[site.iter_reg as usize] = site.slot as i16;
             }
         }
 
@@ -1024,13 +1005,29 @@
         let mut write_count = vec![0u32; n_regs];
         let mut single_load_int: Vec<Option<i32>> = vec![None; n_regs];
         let mut load_int_all_nonneg = vec![true; n_regs];
+        let mut load_int_all_gt_min = vec![true; n_regs];
         let mut inc_count = vec![0u32; n_regs];
         let mut inc_pc_slot = vec![0usize; n_regs];
+        let mut dec_count = vec![0u32; n_regs];
+        let mut dec_pc_slot = vec![0usize; n_regs];
+        let mut add_imm_count = vec![0u32; n_regs];
+        let mut add_imm_pc_slot = vec![0usize; n_regs];
+        let mut add_imm_step_val = vec![0i32; n_regs];
         let mut has_unsafe_write = vec![false; n_regs];
         let mut has_super_tdz_use = vec![false; n_regs];
         for r in 0..n_regs {
             if is_handler_err_reg[r] {
                 has_unsafe_write[r] = true;
+            }
+        }
+        // Boost integer parameter pinning weights when TypeScript `Chunk.type_hints` marks Int32!
+        if has_loops {
+            if let Some(ref th) = chunk.type_hints {
+                for (p, &hint) in th.param_types.iter().enumerate() {
+                    if p < n_regs && matches!(hint, TsTypeHint::Int32) {
+                        weights[p] = weights[p].saturating_add(16);
+                    }
+                }
             }
         }
 
@@ -1620,6 +1617,9 @@
                         if imm < 0 || imm == i32::MAX {
                             load_int_all_nonneg[di] = false;
                         }
+                        if imm <= i32::MIN + 1 {
+                            load_int_all_gt_min[di] = false;
+                        }
                     }
                     Op::Move
                     | Op::BitAnd
@@ -1637,6 +1637,19 @@
                         single_load_int[di] = None;
                         inc_count[di] += 1;
                         inc_pc_slot[di] = pc;
+                    }
+                    Op::Dec => {
+                        cur_const_i32[di] = None;
+                        single_load_int[di] = None;
+                        dec_count[di] += 1;
+                        dec_pc_slot[di] = pc;
+                    }
+                    Op::AddIntImm if ins.a == ins.dst && (ins.b as i16) > 0 => {
+                        cur_const_i32[di] = None;
+                        single_load_int[di] = None;
+                        add_imm_count[di] += 1;
+                        add_imm_pc_slot[di] = pc;
+                        add_imm_step_val[di] = ins.b as i16 as i32;
                     }
                     _ => {
                         cur_const_i32[di] = None;
@@ -1680,75 +1693,187 @@
             }
         }
 
-        let mut inc_bound_reg: Vec<Option<u16>> = vec![None; n_regs];
+        let mut inc_bound_reg: Vec<Option<(u16, i32)>> = vec![None; n_regs];
+        let mut dec_bound_reg: Vec<Option<(u16, bool)>> = vec![None; n_regs];
         for r in param_cnt..n_regs {
-            if !always_i32[r] || inc_count[r] == 0 {
+            if !always_i32[r] {
                 continue;
             }
-            if inc_count[r] != 1 || !load_int_all_nonneg[r] {
+            let n_step_kinds = usize::from(inc_count[r] > 0)
+                + usize::from(dec_count[r] > 0)
+                + usize::from(add_imm_count[r] > 0);
+            if n_step_kinds == 0 {
+                continue;
+            }
+            if n_step_kinds > 1 {
                 always_i32[r] = false;
                 continue;
             }
-            let ipc = inc_pc_slot[r];
-            let mut found_bound: Option<u16> = None;
-            let mut only_init_and_inc = true;
-            for (pc, &ins) in chunk.code.iter().enumerate() {
-                if skip_pc[pc] || dead_undef_pc[pc] {
-                    continue;
-                }
-                if let Some(f) = fused_add_bitor[pc] {
-                    if f.dst as usize == r {
-                        only_init_and_inc = false;
+            if inc_count[r] > 0 || add_imm_count[r] > 0 {
+                let (is_add_imm, ipc, step_k) = if inc_count[r] > 0 {
+                    if inc_count[r] != 1 || !load_int_all_nonneg[r] {
+                        always_i32[r] = false;
+                        continue;
                     }
-                    continue;
-                }
-                if ins.op == Op::LoadSuperCtor && ins.flags == 5 && ins.dst as usize == r {
-                    continue;
-                }
-                let is_w = match ins.op {
-                    Op::LoadInt | Op::Inc => ins.dst as usize == r,
-                    Op::Move
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-                    | Op::Ushr
-                    | Op::BitNot => {
-                        if ins.dst as usize == r {
-                            only_init_and_inc = false;
-                        }
-                        false
+                    (false, inc_pc_slot[r], 1i32)
+                } else {
+                    if add_imm_count[r] != 1 || !load_int_all_nonneg[r] {
+                        always_i32[r] = false;
+                        continue;
                     }
-                    _ => false,
+                    (true, add_imm_pc_slot[r], add_imm_step_val[r])
                 };
-                if is_w && ins.op == Op::Inc && pc != ipc {
-                    only_init_and_inc = false;
+                let mut found_bound: Option<(u16, i32)> = None;
+                let mut only_init_and_step = true;
+                for (pc, &ins) in chunk.code.iter().enumerate() {
+                    if skip_pc[pc] || dead_undef_pc[pc] {
+                        continue;
+                    }
+                    if let Some(f) = fused_add_bitor[pc] {
+                        if f.dst as usize == r {
+                            only_init_and_step = false;
+                        }
+                        continue;
+                    }
+                    if ins.op == Op::LoadSuperCtor && ins.flags == 5 && ins.dst as usize == r {
+                        continue;
+                    }
+                    let is_step_op = if is_add_imm {
+                        ins.op == Op::AddIntImm && ins.dst as usize == r
+                    } else {
+                        ins.op == Op::Inc && ins.dst as usize == r
+                    };
+                    if is_step_op {
+                        if pc != ipc {
+                            only_init_and_step = false;
+                        }
+                    } else if ins.op != Op::LoadInt && ins.dst as usize == r {
+                        let (w0, _) = bb_cse::instr_written_regs(ins);
+                        if w0 == Some(r as u16) {
+                            only_init_and_step = false;
+                        }
+                    }
                 }
-            }
-            if only_init_and_inc {
-                for &(hdr, back) in &loop_spans {
-                    if hdr <= ipc && ipc <= back {
-                        for hpc in hdr..ipc {
-                            let hins = chunk.code[hpc];
-                            if hins.op == Op::LtJumpFalse
-                                && hins.dst as usize == r
-                                && (hins.b as usize) > back
-                            {
-                                found_bound = Some(hins.a);
-                                break;
-                            }
-                            if jump_target(hins).is_some() {
-                                break;
+                if only_init_and_step {
+                    for &(hdr, back) in &loop_spans {
+                        if hdr <= ipc && ipc <= back {
+                            for hpc in hdr..ipc {
+                                let hins = chunk.code[hpc];
+                                if hins.op == Op::LtJumpFalse
+                                    && hins.dst as usize == r
+                                    && (hins.b as usize) > back
+                                {
+                                    // `i < b` with `step_k == 1` never overflows `i32` for any `b: i32`.
+                                    // For `step_k > 1`, require constant `b <= i32::MAX - step_k + 1`.
+                                    let req_headroom = if step_k == 1 { 0 } else { step_k - 1 };
+                                    found_bound = Some((hins.a, req_headroom));
+                                    break;
+                                }
+                                if hins.op == Op::LteJumpFalse
+                                    && hins.dst as usize == r
+                                    && (hins.b as usize) > back
+                                {
+                                    // `i <= b` requires constant `b <= i32::MAX - step_k`!
+                                    found_bound = Some((hins.a, step_k));
+                                    break;
+                                }
+                                if jump_target(hins).is_some() {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Some(breg) = found_bound {
-                inc_bound_reg[r] = Some(breg);
+                if let Some((breg, headroom)) = found_bound {
+                    let headroom_ok = if headroom == 0 {
+                        true
+                    } else {
+                        (breg as usize) < n_regs
+                            && const_i32[breg as usize]
+                                .is_some_and(|bv| bv <= i32::MAX - headroom)
+                    };
+                    if headroom_ok {
+                        inc_bound_reg[r] = Some((breg, headroom));
+                    } else {
+                        always_i32[r] = false;
+                    }
+                } else {
+                    always_i32[r] = false;
+                }
             } else {
-                always_i32[r] = false;
+                // Countdown `Op::Dec` loop (`i > bound` or `i >= bound`)
+                if dec_count[r] != 1 || !load_int_all_gt_min[r] {
+                    always_i32[r] = false;
+                    continue;
+                }
+                let dpc = dec_pc_slot[r];
+                let mut found_bound: Option<(u16, bool)> = None;
+                let mut only_init_and_dec = true;
+                for (pc, &ins) in chunk.code.iter().enumerate() {
+                    if skip_pc[pc] || dead_undef_pc[pc] {
+                        continue;
+                    }
+                    if let Some(f) = fused_add_bitor[pc] {
+                        if f.dst as usize == r {
+                            only_init_and_dec = false;
+                        }
+                        continue;
+                    }
+                    if ins.op == Op::LoadSuperCtor && ins.flags == 5 && ins.dst as usize == r {
+                        continue;
+                    }
+                    if ins.op == Op::Dec && ins.dst as usize == r {
+                        if pc != dpc {
+                            only_init_and_dec = false;
+                        }
+                    } else if ins.op != Op::LoadInt {
+                        let (w0, _) = bb_cse::instr_written_regs(ins);
+                        if w0 == Some(r as u16) {
+                            only_init_and_dec = false;
+                        }
+                    }
+                }
+                if only_init_and_dec {
+                    for &(hdr, back) in &loop_spans {
+                        if hdr <= dpc && dpc <= back {
+                            for hpc in hdr..dpc {
+                                let hins = chunk.code[hpc];
+                                if hins.op == Op::GtJumpFalse
+                                    && hins.dst as usize == r
+                                    && (hins.b as usize) > back
+                                {
+                                    found_bound = Some((hins.a, false));
+                                    break;
+                                }
+                                if hins.op == Op::GteJumpFalse
+                                    && hins.dst as usize == r
+                                    && (hins.b as usize) > back
+                                {
+                                    found_bound = Some((hins.a, true));
+                                    break;
+                                }
+                                if jump_target(hins).is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((breg, inclusive)) = found_bound {
+                    let ok = if !inclusive {
+                        true
+                    } else {
+                        (breg as usize) < n_regs
+                            && const_i32[breg as usize].is_some_and(|bv| bv > i32::MIN)
+                    };
+                    if ok {
+                        dec_bound_reg[r] = Some((breg, inclusive));
+                    } else {
+                        always_i32[r] = false;
+                    }
+                } else {
+                    always_i32[r] = false;
+                }
             }
         }
 
@@ -1786,8 +1911,10 @@
                                 && const_i32[ins.b as usize].is_some_and(|k| (k & 31) >= 1));
                         a_ok && b_shift_pos
                     }
-                    Op::Inc => inc_bound_reg[d]
-                        .is_some_and(|br| (br as usize) < n_regs && is_pure_i32_src[br as usize]),
+                    Op::Inc | Op::AddIntImm => inc_bound_reg[d]
+                        .is_some_and(|(br, _)| (br as usize) < n_regs && is_pure_i32_src[br as usize]),
+                    Op::Dec => dec_bound_reg[d]
+                        .is_some_and(|(br, _)| (br as usize) < n_regs && is_pure_i32_src[br as usize]),
                     _ => false,
                 };
                 if !ok {
@@ -1820,7 +1947,7 @@
 
         let mut pinned: [Option<PinnedSlot>; 3] = [None; 3];
         let mut pin_map: Vec<Option<(Reg, PinRepr)>> = vec![None; n_regs];
-        let pinned_len = ranked.len().min(3);
+        let mut pinned_len = ranked.len().min(3);
         for slot_idx in 0..pinned_len {
             let vreg = ranked[slot_idx].1;
             let hw = PINNED_HW_REGS[slot_idx];
@@ -2093,6 +2220,31 @@
             }
         }
 
+        // ---- Detect guarded strip-mined dense integer `Array` fill/mark/sum loops (`03_sieve`!) ----
+        let mut fast_int_array_loops: Vec<Option<FastIntArrayLoop>> = vec![None; code_len];
+        if has_loops && !has_captured_locals && n_regs <= 64 {
+            for &(hdr, back) in &loop_spans {
+                if fast_i32_add_loops[hdr].is_some()
+                    || fast_ta_bit_loops[hdr].is_some()
+                    || fast_ta_f64_loops[hdr].is_some()
+                {
+                    continue;
+                }
+                if let Some(plan) = analyze_fast_int_array_loop(
+                    chunk,
+                    hdr,
+                    back,
+                    n_regs,
+                    &is_jump_target,
+                    &skip_pc,
+                    &captured_locals,
+                    &pin_map,
+                ) {
+                    fast_int_array_loops[hdr] = Some(plan);
+                }
+            }
+        }
+
         // ---- Per-PC `GetElem` bitwise-only consumer analysis (`CRC_TABLE[idx] ^ ...`) ----
         // If EVERY instruction in the chunk that reads `d` is a bitwise op (`ToInt32`/`ToUint32`),
         // `Uint32Array` reads >= 2^31 can be boxed directly as `TAG_INT | raw_u32` (zero 50/50 branch!).
@@ -2137,6 +2289,7 @@
             for (hdr, back) in sorted_spans {
                 if ta_hoist_slots.len() >= MAX_TA_HOIST_SLOTS
                     || fast_i32_add_loops[hdr].is_some()
+                    || fast_int_array_loops[hdr].is_some()
                     || fast_ta_bit_loops[hdr].is_some()
                     || fast_ta_f64_loops[hdr].is_some()
                 {
@@ -2407,20 +2560,24 @@
             }
         }
 
-        // ---- 1..3-Way Polymorphic Depth-2 Micro-Inlining Planner (`micro_inline`) ----
-        // Inline in small functions (`<= 96` ops) or loop-bearing functions (`<= 220` ops) to keep
-        // compile time & L1 I-cache tight on huge straight-line parser functions (`acorn`), while
-        // inlining all hot service/loop methods (`aggregatePolymorphic`, `summarize`, `marked`, etc.).
+        // ---- 1..3-Way Polymorphic Depth-2 Micro-Inlining Planner (`micro_inline` v1.0!) ----
+        // Raised caller cap to `MAX_CALLER_OPS_V10` (`800` ops, `320`-op expanded budget) so
+        // `$ZodObjectJIT`'s ~712-op generated validators inline hot leaf helpers cleanly!
         let inline_plan = if !chunk.is_class_ctor
             && !has_captured_locals
             && frame_regs < MAX_LOOP_REGS
-            && (code_len <= 96 || (has_loops && code_len <= 220))
+            && code_len <= micro_inline::MAX_CALLER_OPS_V10
         {
-            micro_inline::plan_caller_inlines(vm, chunk_idx, frame_regs)
+            let cfg = InlinePlanConfig {
+                max_caller_ops: micro_inline::MAX_CALLER_OPS_V10,
+                max_expanded_ops: micro_inline::MAX_CALLER_INLINE_EXPANDED_OPS,
+                allow_closed_upvalues: ENABLE_CLOSED_UV_INLINE,
+                caller_closure_oid: None,
+            };
+            micro_inline::plan_caller_inlines_with_config(vm, chunk_idx, frame_regs, cfg)
         } else {
             CallerInlinePlan::default()
         };
-        let total_frame_regs = frame_regs + inline_plan.extra_frame_regs;
 
         // Propagate float-returning inlined calls (e.g. `weighted += ev.score(1.05)`) into caller
         // `float_known_pc` so downstream `Add`/`Sub`/`Mul`/`Neg` stay 100% hot in SSE2!
@@ -2510,41 +2667,459 @@
             }
         }
 
-        // ---- Basic-Block & Forward Single-Pred `else` Shape-CSE Planner (`bb_cse`) ----
-        let cse_plan = if !has_captured_locals {
-            let pure_inlined_calls: Option<Vec<bool>> = if inline_plan.is_empty() {
-                None
-            } else {
-                let mut pure = vec![false; code_len];
-                for site in &inline_plan.sites {
-                    if site.call_pc < code_len
-                        && site
-                            .branches
-                            .iter()
-                            .all(|b| is_inline_branch_pure_for_cse(vm, b))
+        // Helper: collect all fast-loop PC ranges `[hdr..=back]` so downstream passes never overlap them.
+        let mut fast_loop_ranges: Vec<(usize, usize)> = Vec::new();
+        for &(hdr, back) in &loop_spans {
+            if fast_i32_add_loops[hdr].is_some()
+                || fast_int_array_loops[hdr].is_some()
+                || fast_ta_bit_loops[hdr].is_some()
+                || fast_ta_f64_loops[hdr].is_some()
+            {
+                fast_loop_ranges.push((hdr, back));
+            }
+        }
+        let in_fast_loop = |pc: usize| -> bool {
+            fast_loop_ranges.iter().any(|&(h, b)| pc >= h && pc <= b)
+        };
+
+        // ---- 2..3-Way Receiver Shape-Splitting Diamond Planner (`bb_cse`) ----
+        let shape_split_regions: Vec<ShapeSplitRegion> = if has_loops
+            && !has_captured_locals
+            && !has_handlers
+            && !chunk.is_class_ctor
+        {
+            let fb_slice = vm
+                .call_feedback
+                .get(chunk_idx)
+                .map_or(&[][..], Vec::as_slice);
+            bb_cse::plan_receiver_shape_splits(&chunk.code, &chunk.prop_ics, fb_slice)
+                .into_iter()
+                .filter(|r| {
+                    if r.start_pc >= r.end_pc || r.end_pc > code_len || r.shape_count < 2 {
+                        return false;
+                    }
+                    if skip_pc[r.start_pc] || (r.end_pc < code_len && skip_pc[r.end_pc]) {
+                        return false;
+                    }
+                    if fast_loop_ranges
+                        .iter()
+                        .any(|&(h, b)| r.start_pc <= b && h < r.end_pc)
                     {
-                        pure[site.call_pc] = true;
+                        return false;
+                    }
+                    for pc in r.start_pc..r.end_pc {
+                        if ta_hoist_hdr_mask[pc] != 0
+                            || matches!(
+                                chunk.code[pc].op,
+                                Op::IterInit | Op::IterNext | Op::IterClose
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                    // Ensure no fused GetProp/CallThis inline pair straddles `[start_pc, end_pc)`.
+                    for site in &inline_plan.sites {
+                        if let Some(gpc) = site.fused_get_prop_pc {
+                            let c_in = site.call_pc >= r.start_pc && site.call_pc < r.end_pc;
+                            let g_in = gpc >= r.start_pc && gpc < r.end_pc;
+                            if c_in != g_in {
+                                return false;
+                            }
+                        }
+                    }
+                    // Ensure all dominant shapes are clean non-accessor shapes.
+                    for k in 0..(r.shape_count as usize) {
+                        let sh_id = r.shapes[k];
+                        let ok = vm
+                            .heap
+                            .shapes
+                            .shapes
+                            .get(sh_id as usize)
+                            .is_some_and(|sh| !sh.has_own_accessor);
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let in_shape_split = |pc: usize| -> bool {
+            shape_split_regions
+                .iter()
+                .any(|r| pc >= r.start_pc && pc < r.end_pc)
+        };
+
+        // ---- Local SROA Planner (`micro_inline::plan_local_sroa_for_chunk`: `{ value, issues }`) ----
+        let mut sroa_slots: Vec<SroaSlotInfo> = Vec::new();
+        let mut sroa_pc_actions: Vec<SroaPcAction> = vec![SroaPcAction::None; code_len];
+        let mut sroa_extra_regs: usize = 0;
+        let inline_end_reg = frame_regs + inline_plan.extra_frame_regs;
+        if !has_captured_locals && !has_handlers && !chunk.is_class_ctor {
+            let sroa_plan = micro_inline::plan_local_sroa_for_chunk(vm, chunk, &inline_plan);
+            for cand in &sroa_plan.candidates {
+                let SroaAllocKind::LocalLiteral {
+                    site_idx,
+                    base_reg,
+                    field_count,
+                } = cand.kind
+                else {
+                    continue;
+                };
+                if field_count == 0 || field_count > 4 {
+                    continue;
+                }
+                let Some(site) = chunk.obj_sites.get(site_idx as usize) else {
+                    continue;
+                };
+                if site.keys.len() != field_count as usize {
+                    continue;
+                }
+                // Reject duplicate keys in the object literal.
+                let mut distinct_keys = true;
+                for i in 0..site.keys.len() {
+                    for j in (i + 1)..site.keys.len() {
+                        if site.keys[i] == site.keys[j] {
+                            distinct_keys = false;
+                            break;
+                        }
                     }
                 }
-                Some(pure)
-            };
-            let skip_get_props: Option<Vec<bool>> = if inline_plan.fused_get_prop_pcs.is_empty() {
-                None
-            } else {
-                let mut skip = vec![false; code_len];
-                for &gpc in &inline_plan.fused_get_prop_pcs {
-                    if gpc < code_len {
-                        skip[gpc] = true;
+                if !distinct_keys {
+                    continue;
+                }
+                if cand.prop_ops.iter().any(|p| p.field_slot.is_none()) {
+                    continue;
+                }
+                // Guarantee SROA object is never live across a GC safepoint backedge!
+                if loop_spans
+                    .iter()
+                    .any(|&(_, b)| b >= cand.alloc_pc && b < cand.end_pc)
+                {
+                    continue;
+                }
+                if inline_end_reg + sroa_extra_regs + (field_count as usize) > MAX_LOOP_REGS {
+                    continue;
+                }
+                // Collect exact unambiguous alias `Op::Move` PCs via mini forward walk.
+                let Some(alias_move_pcs) =
+                    collect_sroa_alias_move_pcs(&chunk.code, cand.alloc_pc, cand.end_pc, cand.obj_reg)
+                else {
+                    continue;
+                };
+                // Verify zero conflicts with existing fusions, splits, fast loops, or prior SROAs.
+                let mut conflict = skip_pc[cand.alloc_pc]
+                    || fused_add_bitor[cand.alloc_pc].is_some()
+                    || in_fast_loop(cand.alloc_pc)
+                    || in_shape_split(cand.alloc_pc)
+                    || !matches!(sroa_pc_actions[cand.alloc_pc], SroaPcAction::None);
+                for &mpc in &alias_move_pcs {
+                    if skip_pc[mpc]
+                        || in_fast_loop(mpc)
+                        || in_shape_split(mpc)
+                        || !matches!(sroa_pc_actions[mpc], SroaPcAction::None)
+                    {
+                        conflict = true;
                     }
                 }
-                Some(skip)
-            };
-            bb_cse::analyze_chunk_cse_slots_extended(
+                for p in &cand.prop_ops {
+                    if skip_pc[p.pc]
+                        || in_fast_loop(p.pc)
+                        || in_shape_split(p.pc)
+                        || inline_plan.is_fused_get_prop(p.pc)
+                        || !matches!(sroa_pc_actions[p.pc], SroaPcAction::None)
+                    {
+                        conflict = true;
+                    }
+                }
+                for e in &cand.cold_escapes {
+                    if skip_pc[e.pc]
+                        || in_fast_loop(e.pc)
+                        || in_shape_split(e.pc)
+                        || !matches!(sroa_pc_actions[e.pc], SroaPcAction::None)
+                    {
+                        conflict = true;
+                    }
+                }
+                if conflict {
+                    continue;
+                }
+
+                let sroa_idx = sroa_slots.len() as u16;
+                let scalar_base = (inline_end_reg + sroa_extra_regs) as u16;
+                sroa_extra_regs += field_count as usize;
+                sroa_slots.push(SroaSlotInfo {
+                    alloc_pc: cand.alloc_pc,
+                    site_idx,
+                    field_count,
+                    scalar_base,
+                    obj_reg: cand.obj_reg,
+                });
+                sroa_pc_actions[cand.alloc_pc] = SroaPcAction::Alloc {
+                    sroa_idx,
+                    base_reg,
+                    field_count,
+                    obj_reg: cand.obj_reg,
+                };
+                for mpc in alias_move_pcs {
+                    sroa_pc_actions[mpc] = SroaPcAction::AliasMove;
+                }
+                for p in &cand.prop_ops {
+                    let slot = p.field_slot.unwrap();
+                    sroa_pc_actions[p.pc] = if p.is_set {
+                        SroaPcAction::SetField {
+                            sroa_idx,
+                            field_slot: slot,
+                            val_reg: p.val_reg,
+                        }
+                    } else {
+                        SroaPcAction::GetField {
+                            sroa_idx,
+                            field_slot: slot,
+                            dst: p.val_reg,
+                        }
+                    };
+                }
+                for e in &cand.cold_escapes {
+                    sroa_pc_actions[e.pc] = SroaPcAction::ColdMaterializeAndExit {
+                        sroa_idx,
+                        is_throw: chunk.code[e.pc].op == Op::Throw,
+                    };
+                }
+            }
+        }
+
+        // ---- Non-Escaping `VirtualMatch` (`re.exec(s)` Spans Fusion — `08_regexp_log_parser`!) ----
+        let virtual_match = if has_loops && !has_captured_locals && !has_handlers {
+            analyze_virtual_match(
+                vm,
+                chunk,
+                n_regs,
+                &is_jump_target,
+                &loop_spans,
+                &skip_pc,
+                &fused_add_bitor,
+                &reg_read_count,
+                &captured_locals,
+                &fast_iter_slot,
+                &pin_map,
+                &inline_plan,
+                &sroa_pc_actions,
+                &shape_split_regions,
+                &fast_loop_ranges,
+            )
+        } else {
+            None
+        };
+
+        // ---- Unboxed `Math.floor(x / C)` & `Math.floor(x * C)` Fusion (`20_typescript_real_service`) ----
+        let mut fused_math_floor: Vec<Option<FusedMathFloor>> = vec![None; code_len];
+        if vm.orig_math_floor_oid != INVALID_OBJ {
+            let mut pc = 0usize;
+            while pc + 1 < code_len {
+                let i0 = chunk.code[pc];
+                let i1 = chunk.code[pc + 1];
+                let ok_op = matches!(i0.op, Op::Div | Op::Mul)
+                    && i1.op == Op::CallThis
+                    && i1.flags == 1
+                    && !is_jump_target[pc + 1]
+                    && i0.dst == i1.b.wrapping_add(1)
+                    && !skip_pc[pc]
+                    && !skip_pc[pc + 1]
+                    && fused_add_bitor[pc].is_none()
+                    && !in_fast_loop(pc)
+                    && !in_fast_loop(pc + 1)
+                    && !in_shape_split(pc)
+                    && !in_shape_split(pc + 1)
+                    && matches!(sroa_pc_actions[pc], SroaPcAction::None)
+                    && matches!(sroa_pc_actions[pc + 1], SroaPcAction::None)
+                    && inline_plan.site_at_pc(pc + 1).is_none()
+                    && virtual_match.as_ref().is_none_or(|vm_p| {
+                        vm_p.exec_pc != pc + 1
+                            && !vm_p.skip_pcs[pc]
+                            && !vm_p.skip_pcs[pc + 1]
+                            && vm_p.uses_at_pc[pc].is_none()
+                            && vm_p.uses_at_pc[pc + 1].is_none()
+                    });
+                if ok_op {
+                    let tmp = i0.dst;
+                    let tmp_ok = (tmp as usize) < n_regs
+                        && !captured_locals[tmp as usize]
+                        && (tmp == i1.dst
+                            || reg_read_count[tmp as usize] == 1
+                            || is_reg_dead_after_pc(&chunk.code, pc + 2, tmp, usize::MAX));
+                    if tmp_ok
+                        && detect_inline_math_in_chunk(
+                            chunk,
+                            &is_jump_target,
+                            pc + 1,
+                            true,
+                            i1.a,
+                            1,
+                        ) == Some(InlineMathKind::Floor)
+                    {
+                        fused_math_floor[pc] = Some(FusedMathFloor {
+                            arith_op: i0.op,
+                            a: i0.a,
+                            b: i0.b,
+                            call_pc: pc + 1,
+                            fn_reg: i1.a,
+                            recv_reg: i1.b,
+                            dst: i1.dst,
+                            tmp_reg: tmp,
+                        });
+                        skip_pc[pc + 1] = true;
+                        pc += 2;
+                        continue;
+                    }
+                }
+                pc += 1;
+            }
+        }
+
+        // ---- Finalize `total_frame_regs`, extend `pin_map` / `may_be_u48`, & pin unused HW regs to hot inlined temps ----
+        let total_frame_regs = frame_regs + inline_plan.extra_frame_regs + sroa_extra_regs;
+        pin_map.resize(total_frame_regs.max(1), None);
+        may_be_u48.resize(total_frame_regs.max(1), false);
+        if pinned_len < 3 && !inline_plan.is_empty() && !has_captured_locals {
+            let mut inl_weights = vec![0u32; inline_end_reg];
+            let mut inl_forbidden = vec![false; inline_end_reg];
+            fn scan_inline_branch_pin(
+                vm: &Vm,
+                br: &InlineBranch,
+                arg_mask: u8,
+                weights: &mut [u32],
+                forbidden: &mut [bool],
+            ) {
+                let cch = &vm.program.chunks[br.callee_chunk_idx];
+                let hints = analyze_callee_local_hints(cch, arg_mask);
+                let base = br.reg_base as usize;
+                for k in 0..(br.param_count as usize) {
+                    if base + k < forbidden.len() {
+                        forbidden[base + k] = true;
+                    }
+                }
+                for &u in &hints.init_undef_locals {
+                    if base + (u as usize) < forbidden.len() {
+                        forbidden[base + (u as usize)] = true;
+                    }
+                }
+                let mut rc = vec![0u32; cch.max_regs.max(cch.param_count) as usize + 1];
+                for (cpc, &ins) in cch.code.iter().enumerate() {
+                    if br.is_nested_fused_get_prop(cpc) {
+                        continue;
+                    }
+                    if let Some(nsite) = br.nested_site_at_pc(cpc) {
+                        for nb in &nsite.branches {
+                            scan_inline_branch_pin(
+                                vm,
+                                nb,
+                                hints.call_arg_f64_mask[cpc],
+                                weights,
+                                forbidden,
+                            );
+                        }
+                        continue;
+                    }
+                    rc.fill(0);
+                    count_instr_reads(ins, &mut rc);
+                    for (r, &cnt) in rc.iter().enumerate() {
+                        if cnt > 0 && base + r < weights.len() {
+                            weights[base + r] = weights[base + r].saturating_add(cnt * 8);
+                        }
+                    }
+                    let (w0, w1) = bb_cse::instr_written_regs(ins);
+                    for w in [w0, w1].into_iter().flatten() {
+                        if base + (w as usize) < weights.len() {
+                            weights[base + (w as usize)] =
+                                weights[base + (w as usize)].saturating_add(8);
+                        }
+                    }
+                }
+            }
+            for site in &inline_plan.sites {
+                let am = call_arg_f64_mask.get(site.call_pc).copied().unwrap_or(0);
+                for br in &site.branches {
+                    scan_inline_branch_pin(vm, br, am, &mut inl_weights, &mut inl_forbidden);
+                }
+            }
+            let mut inl_ranked: Vec<(u32, u16)> = (frame_regs..inline_end_reg)
+                .filter_map(|r| (inl_weights[r] >= 16 && !inl_forbidden[r]).then_some((inl_weights[r], r as u16)))
+                .collect();
+            inl_ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, vreg) in inl_ranked {
+                if pinned_len >= 3 {
+                    break;
+                }
+                let hw = PINNED_HW_REGS[pinned_len];
+                pinned[pinned_len] = Some(PinnedSlot {
+                    vreg,
+                    hw,
+                    repr: PinRepr::Boxed,
+                });
+                pin_map[vreg as usize] = Some((hw, PinRepr::Boxed));
+                pinned_len += 1;
+            }
+        }
+
+        // ---- Basic-Block & Forward Single-Pred `else` Shape-CSE Planner with Pure-Native Preservation (`bb_cse`) ----
+        let mut pure_native_expected_oid = vec![u32::MAX; code_len];
+        let cse_plan = if !has_captured_locals {
+            let mut call_purity = vec![CallPurity::Impure; code_len];
+            for site in &inline_plan.sites {
+                if site.call_pc < code_len
+                    && site
+                        .branches
+                        .iter()
+                        .all(|b| is_inline_branch_pure_for_cse(vm, b))
+                {
+                    call_purity[site.call_pc] = CallPurity::PureInlined;
+                }
+            }
+            let pure_native_flags = bb_cse::detect_pure_native_calls(vm, chunk, &is_jump_target);
+            for pc in 0..code_len {
+                if pure_native_flags[pc] && call_purity[pc] == CallPurity::Impure {
+                    if let Some(exp_oid) =
+                        resolve_pure_native_expected_oid(vm, chunk, &is_jump_target, pc)
+                    {
+                        call_purity[pc] = CallPurity::PureNative;
+                        pure_native_expected_oid[pc] = exp_oid;
+                    }
+                }
+            }
+            let mut skip_get_props = vec![false; code_len];
+            let mut any_skip_gp = false;
+            for &gpc in &inline_plan.fused_get_prop_pcs {
+                if gpc < code_len {
+                    skip_get_props[gpc] = true;
+                    any_skip_gp = true;
+                }
+            }
+            for r in &shape_split_regions {
+                for pc in r.start_pc..r.end_pc {
+                    let ins = chunk.code[pc];
+                    if ins.op == Op::GetProp && ins.a == r.recv_reg {
+                        skip_get_props[pc] = true;
+                        any_skip_gp = true;
+                    }
+                }
+            }
+            for pc in 0..code_len {
+                if !matches!(sroa_pc_actions[pc], SroaPcAction::None)
+                    && chunk.code[pc].op == Op::GetProp
+                {
+                    skip_get_props[pc] = true;
+                    any_skip_gp = true;
+                }
+            }
+            bb_cse::plan_bb_cse_with_call_purity(
                 vm,
                 chunk,
                 &is_jump_target,
-                pure_inlined_calls.as_deref(),
-                skip_get_props.as_deref(),
+                &call_purity,
+                any_skip_gp.then_some(skip_get_props.as_slice()),
                 true,
             )
         } else {
@@ -2552,7 +3127,7 @@
         };
 
         // ---- Detect pure self-recursive `i32` functions (`SelfIntKernel`: `fib`, `ack`, `tak`, ...) ----
-        let self_int_kernel = if inline_plan.is_empty() {
+        let self_int_kernel = if inline_plan.is_empty() && sroa_slots.is_empty() {
             analyze_self_int_kernel(
                 chunk,
                 frame_regs,
@@ -2583,6 +3158,7 @@
             osr_headers,
             fast_iter_slot,
             fast_iter_regs,
+            stack_iter_plan,
             pinned,
             pinned_len,
             pin_map,
@@ -2591,11 +3167,13 @@
             any_u48,
             rhs_const_i32,
             fused_add_bitor,
+            fused_math_floor,
             skip_pc,
             dead_undef_pc,
             float_known_pc,
             call_arg_f64_mask,
             fast_i32_add_loops,
+            fast_int_array_loops,
             fast_ta_bit_loops,
             fast_ta_f64_loops,
             get_elem_bitop_only,
@@ -2605,9 +3183,1066 @@
             self_int_kernel,
             inline_plan,
             cse_plan,
+            pure_native_expected_oid,
+            shape_split_regions,
+            sroa_slots,
+            sroa_pc_actions,
+            virtual_match,
             snapshot_proto_epoch,
             snapshot_ic_valid_epoch,
         })
+    }
+
+    /// Resolve the exact expected built-in `NativeFn` OID for a `PureNative` call at `call_pc`
+    /// so `emit_core.rs` can guard `fn_reg == TAG_OBJ | exp_oid` in 3 instructions before `emit_call`
+    /// (guaranteeing 100% monkey-patch soundness for `PureNative` CSE preservation!).
+    fn resolve_pure_native_expected_oid(
+        vm: &Vm,
+        chunk: &Chunk,
+        is_jump_target: &[bool],
+        call_pc: usize,
+    ) -> Option<u32> {
+        let ins = *chunk.code.get(call_pc)?;
+        let find_get_global = |before_pc: usize, target_reg: u16| -> Option<Atom> {
+            let start = before_pc.saturating_sub(24);
+            let mut pc = before_pc;
+            while pc > start {
+                if is_jump_target.get(pc).copied().unwrap_or(false) {
+                    return None;
+                }
+                pc -= 1;
+                let i = chunk.code[pc];
+                if i.op == Op::GetGlobal && i.dst == target_reg {
+                    return Some(Atom(i.get_u32()));
+                }
+                if jump_target(i).is_some() || bb_cse::instr_writes_reg(i, target_reg) {
+                    return None;
+                }
+            }
+            None
+        };
+        let check_native = |oid: u32| -> Option<u32> {
+            if oid == INVALID_OBJ {
+                return None;
+            }
+            vm.heap
+                .objects
+                .get(oid as usize)
+                .is_some_and(|o| (o.flags & FLAG_GC_FREE) == 0 && o.kind == ObjKind::NativeFn)
+                .then_some(oid)
+        };
+        match ins.op {
+            Op::CallThis => {
+                let fn_reg = ins.a;
+                let recv_reg = ins.b;
+                let start = call_pc.saturating_sub(24);
+                let mut pc = call_pc;
+                let mut found_gp = None;
+                while pc > start {
+                    if is_jump_target.get(pc).copied().unwrap_or(false) {
+                        break;
+                    }
+                    pc -= 1;
+                    let i = chunk.code[pc];
+                    if i.op == Op::GetProp && i.dst == fn_reg && i.a == recv_reg {
+                        found_gp = Some((pc, i.b as usize));
+                        break;
+                    }
+                    if jump_target(i).is_some()
+                        || bb_cse::instr_writes_reg(i, fn_reg)
+                        || bb_cse::instr_writes_reg(i, recv_reg)
+                    {
+                        break;
+                    }
+                }
+                let (get_pc, ic_idx) = found_gp?;
+                let ic = chunk.prop_ics.get(ic_idx)?;
+                if let Some(g_atom) = find_get_global(get_pc, recv_reg) {
+                    if let Some(g_oid) = vm.get_global(g_atom).and_then(Value::as_obj_id) {
+                        if let Some(fn_oid) = vm.heap.get_own_prop(g_oid, ic.atom).and_then(Value::as_obj_id) {
+                            return check_native(fn_oid);
+                        }
+                    }
+                }
+                match vm.interner.resolve(ic.atom) {
+                    "get" => check_native(vm.orig_map_get_oid),
+                    "has" => {
+                        let proto = if ic.state == 3 {
+                            ic.proto_obj
+                        } else if ic.state == 4 && ic.pic_len > 0 {
+                            ic.entries[0].proto_obj
+                        } else {
+                            INVALID_OBJ
+                        };
+                        if proto == vm.heap.map_proto {
+                            check_native(vm.orig_map_has_oid)
+                        } else if proto == vm.heap.set_proto {
+                            check_native(vm.orig_set_has_oid)
+                        } else {
+                            None
+                        }
+                    }
+                    "test" => check_native(vm.orig_regexp_test_oid),
+                    "charCodeAt" => check_native(vm.orig_str_char_code_at_oid),
+                    _ => None,
+                }
+            }
+            Op::Call => {
+                let g_atom = find_get_global(call_pc, ins.a)?;
+                let fn_oid = vm.get_global(g_atom)?.as_obj_id()?;
+                check_native(fn_oid)
+            }
+            _ => None,
+        }
+    }
+
+    /// Analyze a single-block inner dense integer `Array` loop (`03_sieve_primes.js`!):
+    /// - `for (let m = start; m <= limit; m += step) flags[m] = const_int;` (`StoreConst`)
+    /// - `for (let i = start; i <= limit; i++) acc += flags[i];` (`SumInt`)
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_fast_int_array_loop(
+        chunk: &Chunk,
+        hdr: usize,
+        back: usize,
+        n_regs: usize,
+        is_jump_target: &[bool],
+        skip_pc: &[bool],
+        captured_locals: &[bool],
+        pin_map: &[Option<(Reg, PinRepr)>],
+    ) -> Option<FastIntArrayLoop> {
+        let code_len = chunk.code.len();
+        if back < hdr + 3 || back - hdr > 14 || back >= code_len || n_regs > 64 {
+            return None;
+        }
+        if (hdr + 1..=back).any(|k| is_jump_target[k]) {
+            return None;
+        }
+        for (jpc, &jins) in chunk.code.iter().enumerate() {
+            if let Some(tgt) = jump_target(jins) {
+                if tgt > hdr && tgt <= back {
+                    return None;
+                }
+                if tgt == hdr && (jpc < hdr || jpc > back) {
+                    return None;
+                }
+            }
+        }
+
+        let h0 = chunk.code[hdr];
+        let h_jmp = chunk.code[back];
+        if h_jmp.op != Op::Jump || (h_jmp.get_u32() as usize) != hdr {
+            return None;
+        }
+        let inclusive = match h0.op {
+            Op::LteJumpFalse => true,
+            Op::LtJumpFalse => false,
+            _ => return None,
+        };
+        let exit_pc = h0.b as usize;
+        if exit_pc <= back || exit_pc >= code_len {
+            return None;
+        }
+        let idx_reg = h0.dst;
+        let bound_reg = h0.a;
+        if idx_reg == bound_reg
+            || (idx_reg as usize) >= n_regs
+            || (bound_reg as usize) >= n_regs
+            || captured_locals[idx_reg as usize]
+            || captured_locals[bound_reg as usize]
+        {
+            return None;
+        }
+
+        // Decode loop induction step right before `back` (`Inc`, `AddIntImm`, `Add`, or `Add + Move`).
+        let s1 = chunk.code[back - 1];
+        let (step, body_end) = if s1.op == Op::Inc && s1.dst == idx_reg {
+            (FastIntArrayStep::Const(1), back - 1)
+        } else if s1.op == Op::AddIntImm
+            && s1.dst == idx_reg
+            && s1.a == idx_reg
+            && (s1.b as i16) > 0
+        {
+            (FastIntArrayStep::Const(s1.b as i16 as i32), back - 1)
+        } else if s1.op == Op::Add && s1.dst == idx_reg {
+            let other = if s1.a == idx_reg && s1.b != idx_reg {
+                s1.b
+            } else if s1.b == idx_reg && s1.a != idx_reg {
+                s1.a
+            } else {
+                return None;
+            };
+            (FastIntArrayStep::Reg(other), back - 1)
+        } else if back >= hdr + 4
+            && s1.op == Op::Move
+            && s1.dst == idx_reg
+            && chunk.code[back - 2].op == Op::Add
+            && chunk.code[back - 2].dst == s1.a
+        {
+            let s2 = chunk.code[back - 2];
+            let other = if s2.a == idx_reg && s2.b != idx_reg {
+                s2.b
+            } else if s2.b == idx_reg && s2.a != idx_reg {
+                s2.a
+            } else {
+                return None;
+            };
+            (FastIntArrayStep::Reg(other), back - 2)
+        } else {
+            return None;
+        };
+        if body_end <= hdr + 1 {
+            return None;
+        }
+
+        // Track written regs in `hdr..=back` & reject any branches inside body.
+        let mut written_any = vec![false; n_regs];
+        for pc in hdr..=back {
+            if skip_pc[pc] {
+                return None;
+            }
+            let ins = chunk.code[pc];
+            if pc > hdr && pc < back && jump_target(ins).is_some() {
+                return None;
+            }
+            let (w0, w1) = bb_cse::instr_written_regs(ins);
+            for w in [w0, w1].into_iter().flatten() {
+                if (w as usize) < n_regs {
+                    written_any[w as usize] = true;
+                }
+            }
+        }
+        if written_any[bound_reg as usize] {
+            return None;
+        }
+        if let FastIntArrayStep::Reg(sr) = step {
+            if (sr as usize) >= n_regs
+                || captured_locals[sr as usize]
+                || written_any[sr as usize]
+            {
+                return None;
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Sym {
+            None,
+            Idx,
+            Invar(u16),
+            ConstInt(i32),
+            ElemOf(u16),
+            SumOf(u16),
+        }
+        let mut sym = vec![Sym::None; n_regs];
+        for r in 0..n_regs {
+            if !written_any[r] && !captured_locals[r] {
+                sym[r] = Sym::Invar(r as u16);
+            }
+        }
+        sym[idx_reg as usize] = Sym::Idx;
+
+        let mut store_info: Option<(u16, i32)> = None;
+        let mut get_elem_count = 0usize;
+        let mut add_acc_info: Option<(u16, u16)> = None; // (arr_reg, acc_reg)
+        let mut acc_updated_reg: Option<u16> = None;
+
+        for pc in (hdr + 1)..body_end {
+            let ins = chunk.code[pc];
+            match ins.op {
+                Op::LoadInt => {
+                    let d = ins.dst as usize;
+                    if d >= n_regs || ins.dst == idx_reg || ins.dst == bound_reg {
+                        return None;
+                    }
+                    sym[d] = Sym::ConstInt(ins.get_i32());
+                }
+                Op::Move => {
+                    let d = ins.dst as usize;
+                    let a = ins.a as usize;
+                    if d >= n_regs || a >= n_regs || ins.dst == idx_reg || ins.dst == bound_reg {
+                        return None;
+                    }
+                    if let Sym::SumOf(acc_r) = sym[a] {
+                        if ins.dst == acc_r {
+                            acc_updated_reg = Some(acc_r);
+                        }
+                    }
+                    sym[d] = sym[a];
+                }
+                Op::SetElem => {
+                    if store_info.is_some() || get_elem_count > 0 {
+                        return None;
+                    }
+                    let Sym::Invar(arr_r) = sym.get(ins.dst as usize).copied()? else {
+                        return None;
+                    };
+                    let Sym::Idx = sym.get(ins.a as usize).copied()? else {
+                        return None;
+                    };
+                    let Sym::ConstInt(val_int) = sym.get(ins.b as usize).copied()? else {
+                        return None;
+                    };
+                    if arr_r == idx_reg || arr_r == bound_reg || captured_locals[arr_r as usize] {
+                        return None;
+                    }
+                    store_info = Some((arr_r, val_int));
+                }
+                Op::GetElem => {
+                    if store_info.is_some() || get_elem_count > 0 {
+                        return None;
+                    }
+                    let d = ins.dst as usize;
+                    if d >= n_regs || ins.dst == idx_reg || ins.dst == bound_reg {
+                        return None;
+                    }
+                    let Sym::Invar(arr_r) = sym.get(ins.a as usize).copied()? else {
+                        return None;
+                    };
+                    let Sym::Idx = sym.get(ins.b as usize).copied()? else {
+                        return None;
+                    };
+                    if arr_r == idx_reg || arr_r == bound_reg || captured_locals[arr_r as usize] {
+                        return None;
+                    }
+                    sym[d] = Sym::ElemOf(arr_r);
+                    get_elem_count += 1;
+                }
+                Op::Add => {
+                    if store_info.is_some() || add_acc_info.is_some() {
+                        return None;
+                    }
+                    let d = ins.dst as usize;
+                    let a = ins.a as usize;
+                    let b = ins.b as usize;
+                    if d >= n_regs || a >= n_regs || b >= n_regs || ins.dst == idx_reg {
+                        return None;
+                    }
+                    let (arr_r, acc_r) = match (sym[a], sym[b]) {
+                        (Sym::None, Sym::ElemOf(ar)) if ins.a != idx_reg && ins.a != bound_reg => {
+                            (ar, ins.a)
+                        }
+                        (Sym::ElemOf(ar), Sym::None) if ins.b != idx_reg && ins.b != bound_reg => {
+                            (ar, ins.b)
+                        }
+                        _ => return None,
+                    };
+                    if acc_r == arr_r
+                        || captured_locals[acc_r as usize]
+                        || pin_map
+                            .get(acc_r as usize)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(_, rp)| rp == PinRepr::UnboxedI32)
+                    {
+                        return None;
+                    }
+                    add_acc_info = Some((arr_r, acc_r));
+                    if ins.dst == acc_r {
+                        acc_updated_reg = Some(acc_r);
+                        sym[d] = Sym::None;
+                    } else {
+                        sym[d] = Sym::SumOf(acc_r);
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        let (arr_reg, kind, live_out_acc) = if let Some((arr_r, val_int)) = store_info {
+            (arr_r, FastIntArrayKind::StoreConst { val_int }, None)
+        } else if let Some((arr_r, acc_r)) = add_acc_info {
+            if acc_updated_reg != Some(acc_r) {
+                return None;
+            }
+            (arr_r, FastIntArrayKind::SumInt { acc_reg: acc_r }, Some(acc_r))
+        } else {
+            return None;
+        };
+
+        // Exact 64-bit backward liveness at `exit_pc`: no temporary written in loop escapes!
+        let mut temp_written_mask = 0u64;
+        for r in 0..n_regs {
+            if written_any[r] && r != idx_reg as usize && Some(r as u16) != live_out_acc {
+                temp_written_mask |= 1u64 << r;
+            }
+        }
+        if temp_written_mask != 0 {
+            let mut live_in = vec![0u64; code_len];
+            let mut use_m = vec![0u64; code_len];
+            let mut def_m = vec![0u64; code_len];
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                let mut rc = [0u32; 64];
+                count_instr_reads(ins, &mut rc[..n_regs]);
+                let mut um = 0u64;
+                for (r, &c) in rc[..n_regs].iter().enumerate() {
+                    if c > 0 {
+                        um |= 1u64 << r;
+                    }
+                }
+                use_m[pc] = um;
+                let (w0, w1) = bb_cse::instr_written_regs(ins);
+                let mut dm = 0u64;
+                if let Some(d) = w0 {
+                    if (d as usize) < n_regs {
+                        dm |= 1u64 << d;
+                    }
+                }
+                if let Some(d) = w1 {
+                    if (d as usize) < n_regs {
+                        dm |= 1u64 << d;
+                    }
+                }
+                def_m[pc] = dm;
+            }
+            for _ in 0..32 {
+                let mut changed = false;
+                for pc in (0..code_len).rev() {
+                    let ins = chunk.code[pc];
+                    let mut out_m = 0u64;
+                    if let Some(tgt) = jump_target(ins) {
+                        if tgt < code_len {
+                            out_m |= live_in[tgt];
+                        }
+                    }
+                    let falls = !matches!(
+                        ins.op,
+                        Op::Jump | Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally
+                    );
+                    if falls && pc + 1 < code_len {
+                        out_m |= live_in[pc + 1];
+                    }
+                    let new_in = use_m[pc] | (out_m & !def_m[pc]);
+                    if new_in != live_in[pc] {
+                        live_in[pc] = new_in;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if (live_in[exit_pc] & temp_written_mask) != 0 {
+                return None;
+            }
+        }
+
+        Some(FastIntArrayLoop {
+            hdr_pc: hdr,
+            exit_pc,
+            arr_reg,
+            idx_reg,
+            bound_reg,
+            inclusive,
+            step,
+            kind,
+        })
+    }
+
+    /// Collect exact unambiguous alias-copy `Op::Move` PCs for a local SROA candidate.
+    /// Returns `None` if any `Op::Move` PC is visited both as an alias copy and as a non-alias copy.
+    fn collect_sroa_alias_move_pcs(
+        code: &[Instr],
+        alloc_pc: usize,
+        end_pc: usize,
+        obj_reg: u16,
+    ) -> Option<Vec<usize>> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct AS {
+            regs: [u16; 4],
+            len: u8,
+        }
+        impl AS {
+            fn single(r: u16) -> Self {
+                Self {
+                    regs: [r, u16::MAX, u16::MAX, u16::MAX],
+                    len: 1,
+                }
+            }
+            fn contains(&self, r: u16) -> bool {
+                self.regs[..self.len as usize].contains(&r)
+            }
+            fn add(&mut self, r: u16) -> bool {
+                if self.contains(r) {
+                    return true;
+                }
+                if (self.len as usize) >= 4 {
+                    return false;
+                }
+                self.regs[self.len as usize] = r;
+                self.len += 1;
+                true
+            }
+            fn remove(&mut self, r: u16) {
+                let n = self.len as usize;
+                for i in 0..n {
+                    if self.regs[i] == r {
+                        for j in i..(n - 1) {
+                            self.regs[j] = self.regs[j + 1];
+                        }
+                        self.regs[n - 1] = u16::MAX;
+                        self.len -= 1;
+                        return;
+                    }
+                }
+            }
+        }
+        let code_len = code.len();
+        let mut visited: Vec<(usize, AS)> = Vec::new();
+        let mut stack: Vec<(usize, AS)> = vec![(alloc_pc + 1, AS::single(obj_reg))];
+        let mut move_is_alias: Vec<usize> = Vec::new();
+        let mut move_non_alias: Vec<usize> = Vec::new();
+        let mut steps = 0usize;
+        while let Some((pc, mut al)) = stack.pop() {
+            steps += 1;
+            if steps > 512 || pc >= end_pc || pc >= code_len {
+                continue;
+            }
+            if al.len == 0 || visited.contains(&(pc, al)) {
+                continue;
+            }
+            visited.push((pc, al));
+            let ins = code[pc];
+            if ins.op == Op::Move {
+                if al.contains(ins.a) {
+                    if !move_is_alias.contains(&pc) {
+                        move_is_alias.push(pc);
+                    }
+                    if ins.dst != ins.a {
+                        al.remove(ins.dst);
+                        if !al.add(ins.dst) {
+                            return None;
+                        }
+                    }
+                } else {
+                    if !move_non_alias.contains(&pc) {
+                        move_non_alias.push(pc);
+                    }
+                    al.remove(ins.dst);
+                }
+            } else {
+                let (w0, w1) = bb_cse::instr_written_regs(ins);
+                for w in [w0, w1].into_iter().flatten() {
+                    al.remove(w);
+                }
+            }
+            if al.len == 0 {
+                continue;
+            }
+            match ins.op {
+                Op::Jump => {
+                    let t = ins.get_u32() as usize;
+                    if t > pc && t < end_pc {
+                        stack.push((t, al));
+                    }
+                }
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    let t = ins.get_u32() as usize;
+                    if t > pc && t < end_pc {
+                        stack.push((t, al));
+                    }
+                    if pc + 1 < end_pc {
+                        stack.push((pc + 1, al));
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    let t = ins.b as usize;
+                    if t > pc && t < end_pc {
+                        stack.push((t, al));
+                    }
+                    if pc + 1 < end_pc {
+                        stack.push((pc + 1, al));
+                    }
+                }
+                Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                _ => {
+                    if pc + 1 < end_pc {
+                        stack.push((pc + 1, al));
+                    }
+                }
+            }
+        }
+        if move_is_alias.iter().any(|pc| move_non_alias.contains(pc)) {
+            return None;
+        }
+        Some(move_is_alias)
+    }
+
+    /// Exact forward CFG reachability check: returns `true` iff `reg` is NEVER read along any
+    /// path starting at `start_pc` before being overwritten (or before reaching `stop_pc`).
+    fn is_reg_dead_after_pc(code: &[Instr], start_pc: usize, reg: u16, stop_pc: usize) -> bool {
+        let code_len = code.len();
+        if start_pc >= code_len {
+            return true;
+        }
+        let mut vis = vec![false; code_len];
+        let mut st = vec![start_pc];
+        vis[start_pc] = true;
+        while let Some(pc) = st.pop() {
+            if pc == stop_pc {
+                continue;
+            }
+            let ins = code[pc];
+            if bb_cse::instr_reads_reg(ins, reg) {
+                return false;
+            }
+            if bb_cse::instr_writes_reg(ins, reg) {
+                continue;
+            }
+            let mut push = |t: usize| {
+                if t < code_len && !vis[t] {
+                    vis[t] = true;
+                    st.push(t);
+                }
+            };
+            match ins.op {
+                Op::Jump => push(ins.get_u32() as usize),
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    push(ins.get_u32() as usize);
+                    push(pc + 1);
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    push(ins.b as usize);
+                    push(pc + 1);
+                }
+                Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                _ => push(pc + 1),
+            }
+        }
+        true
+    }
+
+    /// Analyze non-escaping `const m = re.exec(str)` loops (`08_regexp_log_parser`!)
+    /// where `m` is only tested for null/truthiness and indexed by constant small capture
+    /// indices `0 <= k < 16` (for `Number(m[k])`, `m[k].length`, or on-demand slice reads).
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_virtual_match(
+        vm: &Vm,
+        chunk: &Chunk,
+        n_regs: usize,
+        is_jump_target: &[bool],
+        loop_spans: &[(usize, usize)],
+        skip_pc: &[bool],
+        fused_add_bitor: &[Option<FusedAddBitOr>],
+        reg_read_count: &[u32],
+        captured_locals: &[bool],
+        fast_iter_slot: &[i16],
+        pin_map: &[Option<(Reg, PinRepr)>],
+        inline_plan: &CallerInlinePlan,
+        sroa_pc_actions: &[SroaPcAction],
+        shape_split_regions: &[ShapeSplitRegion],
+        fast_loop_ranges: &[(usize, usize)],
+    ) -> Option<VirtualMatchPlan> {
+        if vm.orig_regexp_exec_oid == INVALID_OBJ {
+            return None;
+        }
+        let code_len = chunk.code.len();
+        let number_ctor_oid = vm
+            .interner
+            .lookup("Number")
+            .and_then(|a| vm.get_global(a))
+            .and_then(Value::as_obj_id)
+            .filter(|&oid| {
+                vm.heap
+                    .objects
+                    .get(oid as usize)
+                    .is_some_and(|o| (o.flags & FLAG_GC_FREE) == 0 && o.kind == ObjKind::NativeFn)
+            })
+            .unwrap_or(INVALID_OBJ);
+
+        let is_blocked_pc = |pc: usize| -> bool {
+            skip_pc[pc]
+                || fused_add_bitor[pc].is_some()
+                || !matches!(sroa_pc_actions[pc], SroaPcAction::None)
+                || inline_plan.site_at_pc(pc).is_some()
+                || inline_plan.is_fused_get_prop(pc)
+                || shape_split_regions
+                    .iter()
+                    .any(|r| pc >= r.start_pc && pc < r.end_pc)
+                || fast_loop_ranges.iter().any(|&(h, b)| pc >= h && pc <= b)
+        };
+
+        // Precompute intra-block constant `LoadInt`, `LoadNull`/`LoadUndefined`, & `GetGlobal` defs.
+        let mut const_int_at: Vec<Vec<Option<i32>>> = vec![Vec::new(); code_len];
+        let mut is_nullish_at: Vec<Vec<bool>> = vec![Vec::new(); code_len];
+        let mut global_at: Vec<Vec<Option<Atom>>> = vec![Vec::new(); code_len];
+        {
+            let mut ci: Vec<Option<i32>> = vec![None; n_regs];
+            let mut nl = vec![false; n_regs];
+            let mut gl: Vec<Option<Atom>> = vec![None; n_regs];
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if is_jump_target[pc] {
+                    ci.fill(None);
+                    nl.fill(false);
+                    gl.fill(None);
+                }
+                if matches!(
+                    ins.op,
+                    Op::GetElem
+                        | Op::Call
+                        | Op::StrictEqJumpFalse
+                        | Op::StrictNeqJumpFalse
+                        | Op::StrictEq
+                        | Op::StrictNeq
+                        | Op::Eq
+                        | Op::Neq
+                ) {
+                    const_int_at[pc] = ci.clone();
+                    is_nullish_at[pc] = nl.clone();
+                    global_at[pc] = gl.clone();
+                }
+                match ins.op {
+                    Op::LoadInt if (ins.dst as usize) < n_regs => {
+                        ci[ins.dst as usize] = Some(ins.get_i32());
+                        nl[ins.dst as usize] = false;
+                        gl[ins.dst as usize] = None;
+                    }
+                    Op::LoadNull | Op::LoadUndefined if (ins.dst as usize) < n_regs => {
+                        ci[ins.dst as usize] = None;
+                        nl[ins.dst as usize] = true;
+                        gl[ins.dst as usize] = None;
+                    }
+                    Op::GetGlobal if (ins.dst as usize) < n_regs => {
+                        ci[ins.dst as usize] = None;
+                        nl[ins.dst as usize] = false;
+                        gl[ins.dst as usize] = Some(Atom(ins.get_u32()));
+                    }
+                    Op::Move if (ins.dst as usize) < n_regs && (ins.a as usize) < n_regs => {
+                        ci[ins.dst as usize] = ci[ins.a as usize];
+                        nl[ins.dst as usize] = nl[ins.a as usize];
+                        gl[ins.dst as usize] = gl[ins.a as usize];
+                    }
+                    _ => {
+                        let (w0, w1) = bb_cse::instr_written_regs(ins);
+                        for w in [w0, w1].into_iter().flatten() {
+                            if (w as usize) < n_regs {
+                                ci[w as usize] = None;
+                                nl[w as usize] = false;
+                                gl[w as usize] = None;
+                            }
+                        }
+                    }
+                }
+                if matches!(
+                    ins.op,
+                    Op::Jump | Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally
+                ) {
+                    ci.fill(None);
+                    nl.fill(false);
+                    gl.fill(None);
+                }
+            }
+        }
+
+        // Helper: prove `reg` is dead (never read before write/exec_pc) from `start_pc`.
+        let is_dead_from = |start_pc: usize, reg: u16, def_pc: usize| -> bool {
+            is_reg_dead_after_pc(&chunk.code, start_pc, reg, def_pc)
+        };
+
+        for (exec_pc, &ins) in chunk.code.iter().enumerate() {
+            if ins.op != Op::CallThis || ins.flags != 1 || is_blocked_pc(exec_pc) {
+                continue;
+            }
+            // Must sit inside a loop!
+            if !loop_spans.iter().any(|&(h, b)| exec_pc >= h && exec_pc <= b) {
+                continue;
+            }
+            let fn_reg = ins.a;
+            let re_reg = ins.b;
+            let str_reg = ins.b.wrapping_add(1);
+            if (str_reg as usize) >= n_regs {
+                continue;
+            }
+
+            // Verify preceding `GetProp(fn_reg, re_reg, ic)` with atom `"exec"`.
+            let mut is_exec = false;
+            let start = exec_pc.saturating_sub(24);
+            let mut p = exec_pc;
+            while p > start {
+                if is_jump_target[p] {
+                    break;
+                }
+                p -= 1;
+                let prev = chunk.code[p];
+                if prev.op == Op::GetProp && prev.dst == fn_reg && prev.a == re_reg {
+                    if let Some(ic) = chunk.prop_ics.get(prev.b as usize) {
+                        if vm.interner.resolve(ic.atom) == "exec" {
+                            is_exec = true;
+                        }
+                    }
+                    break;
+                }
+                if jump_target(prev).is_some()
+                    || bb_cse::instr_writes_reg(prev, fn_reg)
+                    || bb_cse::instr_writes_reg(prev, re_reg)
+                {
+                    break;
+                }
+            }
+            if !is_exec {
+                continue;
+            }
+
+            // Optional immediate `Move m_reg, tmp` fusion (`const m = LINE_RE.exec(line)`).
+            let (m_reg, move_pc) = if exec_pc + 1 < code_len
+                && !is_jump_target[exec_pc + 1]
+                && !is_blocked_pc(exec_pc + 1)
+                && chunk.code[exec_pc + 1].op == Op::Move
+                && chunk.code[exec_pc + 1].a == ins.dst
+                && (ins.dst as usize) < n_regs
+                && (reg_read_count[ins.dst as usize] == 1
+                    || is_dead_from(exec_pc + 2, ins.dst, usize::MAX))
+            {
+                (chunk.code[exec_pc + 1].dst, Some(exec_pc + 1))
+            } else {
+                (ins.dst, None)
+            };
+            let mi = m_reg as usize;
+            if mi >= n_regs
+                || m_reg == re_reg
+                || m_reg == fn_reg
+                || m_reg == str_reg
+                || captured_locals[mi]
+                || fast_iter_slot.get(mi).copied().unwrap_or(-1) >= 0
+                || pin_map
+                    .get(mi)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(_, rp)| rp == PinRepr::UnboxedI32)
+            {
+                continue;
+            }
+
+            // Exact CFG liveness + reaching-definitions for `m_reg` starting from `def_pc = move_pc.unwrap_or(exec_pc)`:
+            // 1. Prove `m_reg` is strictly DEAD at function entry (`0`) and at EVERY loop header `h`
+            //    (guarantees `VirtualMatch` NEVER crosses a loop backedge / GC safepoint, even when
+            //    `m_reg` is freely reused after the loop, e.g. `errCount * 17` in `08_regexp_log_parser`!).
+            let def_pc = move_pc.unwrap_or(exec_pc);
+            if !is_dead_from(0, m_reg, def_pc)
+                || loop_spans
+                    .iter()
+                    .any(|&(h, _)| !is_dead_from(h, m_reg, def_pc))
+            {
+                continue;
+            }
+            // 2. Forward reaching-definitions for `m_reg` (do not propagate `from_exec` across
+            //    backward edges since Step 1 already proved `m_reg` is dead at every loop header!).
+            let mut from_exec = vec![false; code_len];
+            let mut from_other = vec![false; code_len];
+            let mut in_work = vec![false; code_len];
+            let mut work: Vec<usize> = Vec::with_capacity(code_len.min(64));
+            from_other[0] = true;
+            in_work[0] = true;
+            work.push(0);
+            while let Some(pc) = work.pop() {
+                in_work[pc] = false;
+                let ci = chunk.code[pc];
+                let (out_e, out_o) = if pc == def_pc {
+                    (true, false)
+                } else if pc != exec_pc && bb_cse::instr_writes_reg(ci, m_reg) {
+                    (false, true)
+                } else {
+                    (from_exec[pc], from_other[pc])
+                };
+                let mut push_e = |tgt: usize| {
+                    if tgt >= code_len {
+                        return;
+                    }
+                    let prop_e = out_e && tgt > pc;
+                    let mut ch = false;
+                    if prop_e && !from_exec[tgt] {
+                        from_exec[tgt] = true;
+                        ch = true;
+                    }
+                    if out_o && !from_other[tgt] {
+                        from_other[tgt] = true;
+                        ch = true;
+                    }
+                    if ch && !in_work[tgt] {
+                        in_work[tgt] = true;
+                        work.push(tgt);
+                    }
+                };
+                match ci.op {
+                    Op::Jump => push_e(ci.get_u32() as usize),
+                    Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish => {
+                        push_e(ci.get_u32() as usize);
+                        push_e(pc + 1);
+                    }
+                    Op::LtJumpFalse
+                    | Op::LteJumpFalse
+                    | Op::GtJumpFalse
+                    | Op::GteJumpFalse
+                    | Op::StrictEqJumpFalse
+                    | Op::StrictNeqJumpFalse => {
+                        push_e(ci.b as usize);
+                        push_e(pc + 1);
+                    }
+                    Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                    _ => push_e(pc + 1),
+                }
+            }
+
+            // 3. Audit ONLY reads of `m_reg` actually reached by `def_pc`!
+            let mut v_skip_pcs = vec![false; code_len];
+            let mut uses_at_pc: Vec<Option<VMatchUseKind>> = vec![None; code_len];
+            if let Some(mpc) = move_pc {
+                v_skip_pcs[mpc] = true;
+            }
+            let mut valid = true;
+            let mut use_count = 0usize;
+
+            for (pc, &ci) in chunk.code.iter().enumerate() {
+                if pc == exec_pc || Some(pc) == move_pc || !from_exec[pc] {
+                    continue;
+                }
+                if !bb_cse::instr_reads_reg(ci, m_reg) {
+                    continue;
+                }
+                // Must NEVER see a mixed definition (`exec` + non-`exec` value merged at a read)!
+                if from_other[pc] {
+                    valid = false;
+                    break;
+                }
+                match ci.op {
+                    Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish
+                    | Op::Not => {}
+                    Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse => {
+                        let other = if ci.dst == m_reg { ci.a } else { ci.dst };
+                        if !is_nullish_at[pc]
+                            .get(other as usize)
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Op::StrictEq | Op::StrictNeq | Op::Eq | Op::Neq => {
+                        let other = if ci.a == m_reg { ci.b } else { ci.a };
+                        if !is_nullish_at[pc]
+                            .get(other as usize)
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Op::GetElem if ci.a == m_reg && ci.b != m_reg && ci.dst != m_reg => {
+                        if is_blocked_pc(pc) {
+                            valid = false;
+                            break;
+                        }
+                        let Some(k) = const_int_at[pc].get(ci.b as usize).copied().flatten() else {
+                            valid = false;
+                            break;
+                        };
+                        if !(0..16).contains(&k) {
+                            valid = false;
+                            break;
+                        }
+                        let cap_idx = k as u8;
+                        let elem_dst = ci.dst;
+                        let mut fused = false;
+                        if pc + 1 < code_len
+                            && !is_jump_target[pc + 1]
+                            && !is_blocked_pc(pc + 1)
+                            && (elem_dst as usize) < n_regs
+                            && !captured_locals[elem_dst as usize]
+                        {
+                            let nxt = chunk.code[pc + 1];
+                            let single_use = elem_dst == nxt.dst
+                                || reg_read_count[elem_dst as usize] == 1
+                                || is_dead_from(pc + 2, elem_dst, usize::MAX);
+                            if single_use
+                                && nxt.op == Op::Call
+                                && nxt.flags == 1
+                                && nxt.b == elem_dst
+                                && number_ctor_oid != INVALID_OBJ
+                            {
+                                let is_num_glob = global_at[pc + 1]
+                                    .get(nxt.a as usize)
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|a| vm.interner.resolve(a) == "Number");
+                                if is_num_glob {
+                                    v_skip_pcs[pc] = true;
+                                    uses_at_pc[pc + 1] = Some(VMatchUseKind::ParseNumber {
+                                        cap_idx,
+                                        num_fn_reg: nxt.a,
+                                        dst: nxt.dst,
+                                    });
+                                    use_count += 1;
+                                    fused = true;
+                                }
+                            } else if single_use
+                                && (nxt.op == Op::GetLength
+                                    || (nxt.op == Op::GetProp
+                                        && chunk
+                                            .prop_ics
+                                            .get(nxt.b as usize)
+                                            .is_some_and(|ic| ic.atom == atoms::LENGTH)))
+                                && nxt.a == elem_dst
+                            {
+                                v_skip_pcs[pc] = true;
+                                uses_at_pc[pc + 1] = Some(VMatchUseKind::CapLength {
+                                    cap_idx,
+                                    dst: nxt.dst,
+                                });
+                                use_count += 1;
+                                fused = true;
+                            }
+                        }
+                        if !fused {
+                            uses_at_pc[pc] = Some(VMatchUseKind::ReadCapStr {
+                                cap_idx,
+                                dst: elem_dst,
+                            });
+                            use_count += 1;
+                        }
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+
+            if valid && use_count > 0 {
+                return Some(VirtualMatchPlan {
+                    exec_pc,
+                    m_reg,
+                    fn_reg,
+                    re_reg,
+                    str_reg,
+                    number_ctor_oid,
+                    skip_pcs: v_skip_pcs,
+                    uses_at_pc,
+                });
+            }
+        }
+        None
     }
 
     /// Analyze a single-block call-free `for (let i = start; i < bound; i++)` loop over `Float64Array`
@@ -4653,6 +6288,7 @@
             | Op::LoadThis
             | Op::GetGlobal
             | Op::TypeofGlobal
+            | Op::GetUpvalue
             | Op::NewObject
             | Op::SetGlobal
             | Op::DefineGlobal
@@ -4739,7 +6375,7 @@
                 ins.a = ins.a.wrapping_add(base);
                 ins.b = ins.b.wrapping_add(base);
             }
-            Op::Return | Op::RequireObjectCoercible | Op::CloseUpvalues => {
+            Op::Return | Op::SetUpvalue | Op::RequireObjectCoercible | Op::CloseUpvalues => {
                 ins.a = ins.a.wrapping_add(base);
             }
             Op::Jump | Op::ReturnUndefined => {}
