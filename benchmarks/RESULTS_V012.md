@@ -1,124 +1,182 @@
-# amage-kodra Tier-3 `kodra-turbo` Checkpoint — 4-Tier Zero-Cranelift Engine (2026-12-21)
+# amage-kodra v0.12.0 — 4-Tier Zero-Cranelift Engine Final Benchmark Report (2026-12-21)
 
-**`crates/kodra-turbo`** (**21,061 LOC**, 100% Zero-Cranelift Whole-Function CFG-SSA Optimizing Compiler over `kodra-x64`) turns **`amage-kodra`** into a true **4-Tier Engine** (`Interpreter → Tier-1 Baseline → Tier-2 loop_compiler / Apex → Tier-3 kodra-turbo`), bringing the workspace to **15 Rust crates, 0 circular dependencies, 0 compiler warnings, 760 / 760 workspace tests passing** (including **63 / 63 `kodra-turbo`** tests with **128 deterministic fuzz programs** and live x86-64 **0-allocation** Zod proof).
+**`amage-kodra v0.12.0`** introduces **`crates/kodra-turbo`** (**27,273 LOC**, 100% Zero-Cranelift Whole-Function CFG-SSA Optimizing Compiler over `kodra-x64`, PEA v6 `DeoptMatPlan` + Escape Min-Cut + Diamond Threading, Effect Lattice & Constant Folder v3) paired with **`HBT-64` Hierarchical Card Table GC + `L2-TDM` Flat SSE2 Shapes + Single-Pass Zero-Read Sweep + Pooled Closures** in `kodra-vm`, turning **`amage-kodra`** into a true **4-Tier Zero-Cranelift Engine** (`Interpreter → Tier-1 Baseline → Tier-2 loop_compiler / Apex → Tier-3 kodra-turbo`).
+
+The workspace now spans **15 Rust crates (~367,488 LOC)** with **0 circular dependencies**, **0 compiler warnings**, **782 / 782 workspace tests green** (including **85 / 85 `kodra-turbo`** tests with **160 deterministic fuzz programs** and live x86-64 **0-allocation** Zod proof), and **ZERO TC39 Test262 regressions** across all **38,909** official tests in both `KODRA_TURBO=auto` and `KODRA_TURBO=all`.
 
 ---
 
-## Executive Highlights (All Verified on Real Hardware — 2026-12-21 14:25 -03)
+## Executive Highlights (All Verified on Real Hardware — 2026-12-21 16:30 -03)
 
+- **DOUBLE `20 / 20` CLEAN SWEEP OVER V8 (`40 / 40` WINS, ZERO LOSSES ON BOTH VPS AND DESKTOP!):**
+  - **Production VPS (`amage-ci`, AMD EPYC 32 vCPU, Linux 7.0.14):**
+    - **vs Node `v26.15.0` Active LTS (V8 `14.6`):** **`20 / 20` WINS (100% CLEAN SWEEP!)**, **`2.31×` overall geomean** (**Core `01..06` `6 / 6` at `3.33×`**, **Real-World `07..20` `14 / 14` at `1.98×`**, slowest win `1.16×`!).
+    - **vs Bun `1.4.5` (JSC):** **`16 / 20` WINS (ALL-TIME RECORD! Up from `13/20`)**, **`1.61×` overall geomean** (Core `5 / 6` at **`2.40×`**, Real-World `11 / 14` at **`1.36×`**).
+  - **Desktop (`Intel Core Ultra 9 290HX Plus`, 24 vCPU, Arch WSL2):**
+    - **vs Node `v26.15.0` Active LTS (V8 `14.6`):** **`20 / 20` WINS (100% CLEAN SWEEP! Up from `17/20`)**, **`1.91×` overall geomean** (**Core `01..06` `6 / 6` at `2.44×`**, **Real-World `07..20` `14 / 14` at `1.71×`**, slowest win `1.13×`!).
+    - **vs Bun `1.4.5` (JSC):** **`15 / 20` WINS (ALL-TIME RECORD! Up from `13/20`)**, **`1.45×` overall geomean** (Core `5 / 6` at **`2.14×`**, Real-World `10 / 14` at **`1.23×`**).
+- **Headline Tier-3 + VM Flips (`v0.11.0 → v0.12.0`):**
+  - `06_shapes_polymorphic`: VPS `20.43 →` **`7.58 ms`** (**`2.70×` faster · `1.21×` V8 · `1.90×` Bun**); Desktop `5.46 →` **`2.38 ms`** (**`2.29×` faster · `1.28×` V8 · `2.18×` Bun**)!
+  - `04_resumo_cobranca`: VPS `4.74 →` **`3.29 ms`** (**`2.56×` V8**); Desktop `1.53 →` **`1.00 ms`** (**`2.39×` V8 · `0.88×` Bun**)!
+  - `11_closures_higher_order`: VPS `10.29 →` **`8.12 ms`** (**`1.73×` V8 · `1.09×` Bun — flipped Bun!**); Desktop `4.18 →` **`3.53 ms`** (**`1.62×` V8 · `1.08×` Bun — flipped Bun!**)!
+  - `14_tree_ast_eval`: VPS `25.04 →` **`20.38 ms`** (**`1.35×` V8**); Desktop `12.54 →` **`11.51 ms`** (**`1.15×` V8**)!
+  - `20_typescript_real_service.ts`: VPS `10.59 →` **`9.05 ms`** (**`1.30×` V8 · `1.17×` Bun — flipped Bun!**); Desktop `4.04 →` **`2.86 ms`** (**`1.33×` V8 · `1.40×` Bun — flipped both V8 & Bun!**)!
+- **Real-World npm Libraries & Steady-State (`12 / 12` Parity OK on both VPS & Desktop):**
+  - **Desktop All-Time Record:** Combined **`0.70×` V8 / `0.74×` Bun** · **`L1..L6` geomean `0.91×` V8 / `0.88×` Bun** (`L3_acorn` jumped `0.54× →` **`0.71×` V8 & `0.71×` Bun** at `2,537.68 ms`, `L2_join` **`1.03×` V8 / `1.19×` Bun**, `L6_crypto` **`11.01×` V8 / `9.29×` Bun**, `R1_zod` **`0.60×` V8 / `0.80×` Bun**, `R2_marked` **`0.56×` V8 / `0.74×` Bun**, `R5_jose` **`3.69×` V8 / `3.24×` Bun**)!
+  - **Production VPS:** Combined **`0.65×` V8 / `0.65×` Bun** (`L3_acorn` cut **`-2.54 s`** from `9,016 → 6,477 ms` = `0.36×` V8 / `0.54×` Bun, `R2_marked` **`0.61×` V8 / `0.78×` Bun**, `L1_json` **`1.24×` V8**, `L6_crypto` **`7.88×` V8 / `4.89×` Bun**)!
 - **Official TC39 Test262 (`0` skipped, `0` timeouts, `0` panics, `0` crashes, `0` regressions):**
   - Default (`KODRA_TURBO=auto`): **`38,132 / 38,909` (`98.00%`)** — Core 18: `33,626 / 34,362` (`97.86%`) · Pillars 13: `4,506 / 4,547` (`99.10%`).
-  - Full-Stress (`KODRA_TURBO=all`, every eligible function compiled through Tier-3 CFG-SSA + PEA v4): **`38,132 / 38,909` (`98.00%`) — ZERO regressions across all 38,909 official tests!**
-- **Desktop (`Intel Core Ultra 9 290HX Plus`, Arch WSL2) — `01..20` (`20/20` Parity OK, 0% Cranelift):**
-  - **vs Node `v26.15.0` Active LTS (V8 `14.6`):** **`19 / 20` wins (NEW ALL-TIME DESKTOP RECORD! Up from `17/20`)**, **`1.76×` overall geomean** (up from `1.67×`) — **Core `01..06` `6 / 6` Clean Sweep at `2.16×`** · Real-World `07..20` `13 / 14` at `1.61×`!
-  - **vs Bun `1.4.5` (JSC):** **`13 / 20` wins**, **`1.39×` overall geomean** (Core `5 / 6` at **`1.94×`**)!
-  - **Headline Tier-3 Flips on Desktop:**
-    - `06_shapes_polymorphic`: `5.46 ms` (v0.11.0) → **`2.60 ms`** (**`2.10×` faster · `1.11×` V8 `2.88 ms` · `2.04×` Bun `5.31 ms`!**)
-    - `14_tree_ast_eval`: `12.54 ms` (v0.11.0) → **`10.72 ms`** (**`1.25×` V8 `13.42 ms`!**)
-  - **Desktop Real-World & Steady-State (`12 / 12` Parity OK):**
-    - `L1..L6` geomean jumped **`0.86× → 0.90×` V8 (`3/6` wins)** and **`0.81× → 0.92×` Bun (`2/6` wins)**!
-    - `L3_compiler_ast_walk`: **`0.54× → 0.65×` V8 · `0.52× → 0.65×` Bun** (`2,879 ms` vs `3,054 ms` v0.11.0 / `3,410 ms` T2)!
-    - `L6_crypto_jwt_verify`: **`215.44 ms` (`9.73×` V8 · `9.20×` Bun)**!
-- **Production VPS (`amage-ci`, AMD EPYC 32 vCPU, Linux 7.0.14) — `01..20` (`20/20` Parity OK, 0% Cranelift):**
-  - **vs Node `v26.15.0` Active LTS (V8 `14.6`):** **`19 / 20` wins**, **`2.17×` geomean** (up to **`2.20×`**, **Real-World `07..20` `14 / 14` Clean Sweep at `1.92×`**, Core **`2.88×–3.06×`**)!
-  - **vs Bun `1.4.5` (JSC):** **`15 / 20` wins (NEW ALL-TIME VPS RECORD! Up from `13/20`)**, **`1.52×–1.53×` geomean** (Core `5 / 6` at **`2.20×`** · Real-World `10 / 14` at **`1.30×`**)!
-  - **Headline Tier-3 VPS Gains:**
-    - `06_shapes_polymorphic`: `20.43 ms` (v0.11.0) → **`8.59 ms`** (**`2.38×` faster · `1.69×` Bun `14.50 ms` · `0.82×` V8 `7.02 ms`**!)
-    - `14_tree_ast_eval`: `25.04 ms` (v0.11.0) → **`19.21 ms`** (**`1.38×` V8 `26.47 ms` · `1.05×` Bun `20.20 ms`**!)
-    - `L3_compiler_ast_walk`: `9,016 ms` (v0.11.0) → **`7,512 ms`** (**`-1.50 s` · `0.28× → 0.35×` V8 · `0.37× → 0.46×` Bun**!)
-    - Cold startup (VPS, median 15): `eval "1+1"` **`5.03 ms` (`7.04×` V8 / `1.97×` Bun)** · `run small.ts` **`5.44 ms` (`12.46×` V8 / `1.84×` Bun)**!
+  - Full-Stress (`KODRA_TURBO=all`, every eligible function compiled through Tier-3 CFG-SSA + PEA v6): **`38,132 / 38,909` (`98.00%`) — ZERO regressions across all 38,909 official tests!**
+- **Convex C15 Full-Stack 6-Way Matrix (`c15-kodra` recompiled with `v0.12.0`, `28/28` isolate tests green, `30/30` exact SHA-256 parity, `0` V8 isolates/fallbacks):**
+  - **`Postgres 17 + Kodra` (#1 at 50u):** **`1,170.4 req/s`** (**`1.94×` PG17+V8 `602.8` / `2.12×` SQLite+V8 `551.3`**), `20u = 1,165.3 req/s` (`2.07×`), Warm 10q tab **`22.48 ms`** vs `51.75 ms` (**`2.30×`**), 50u Read p95 **`159.2 ms` (`-51.8%`)**, 50u Tab p95 **`182.2 ms` (`-53.0%`)**, Cold 10q tab `124.1 ms` vs `178.3 ms` (`-30.4%`), `11/11` 1u sweep!
+  - **`Turso + Kodra` (#1 at 20u):** **`1,267.1 req/s`** (**`2.07×` Turso+V8 `611.3`**), `50u = 1,122.2 req/s` (`1.92×` Turso+V8 / `2.04×` SQLite+V8), `S1_full_catalog_page` cut **`-16.3%`** (`10.60 → 8.87 ms`), 50u Read p95 **`182.7 ms` (`-45.6%`)**! Back-to-back A/B on Turso confirmed `KODRA_TURBO=auto` beats `KODRA_TURBO=off` at both `20u` (`1,231.6` vs `1,212.6 req/s`) and `50u` (`1,211.4` vs `1,203.9 req/s`).
+  - **`SQLite + Kodra`:** **`988.4 req/s`** at 50u (**`1.79×` SQLite+V8 `551.3`**, up from `1.54×` in v0.11.0!), `20u = 1,060.2 req/s` (**`1.88×`**), Warm 10q tab **`21.62 ms`** vs `53.04 ms` (**`2.45×`**), `11/11` 1u sweep, RSS `2,053.3 MiB` (`<` V8 `2,104.8 MiB`)!
 
 ---
 
-## Architecture Delivered in `crates/kodra-turbo` (21,061 LOC, 0% Cranelift)
+## Architecture Delivered in `v0.12.0` (0% Cranelift Default)
 
-1. **Whole-Function CFG-SSA IR & Verifier (`ir.rs`, `verify.rs`):** explicit block parameters (`BlockParam`), dominator-tree SSA verification, precise `DeoptState` snapshots, typed representations (`Tagged`, `Int32`, `Float64`, `Bool`, `ObjPtr`).
-2. **Feedback-Driven SSA Lowerer & Cross-Function Inliner (`builder.rs`):** polymorphic `ShapeSwitch` block splitting, monomorphic `Own`/`Proto` fast paths, `Source 1` + `Source 2` inlining (including dynamic closure upvalues `LoadCalleeUpvalue`/`StoreCalleeUpvalue`), 24 zero-deopt `CallFastNative` builtins, full `ArraySpread` / `ObjectSpread` / `RequireObjectCoercible` / `ConcatStr` / `CreateClosure` / `Const::RegExp` coverage, and pre-allocation checkpoint rewinding.
-3. **Optimization Pipeline (`opt.rs`, `fold.rs`, `pea.rs`):**
-   - Iterative fixed-point loop combining Dominator-Tree GVN, Global Guard/Shape Elimination, Speculative Loop-Param Unboxing (`Int32`/`Float64`), Constant Folding (`fold.rs`), LICM, loop-exit box sinking, and DCE.
-   - **PEA v4 (`pea.rs`):** Partial Escape Analysis for objects + dense arrays, nested-object cascade scalar replacement, Zod Diamond Jump-Threading (`thread_virtual_diamonds`), cold-loop preheader allocation sinking, init-field & push-to-literal folding, and intra-block DSE — **proven live on unmodified `zod@4.6.7` (`chunk=2750`) and in `turbo_e2e.rs` (`0` heap objects / `0` strings allocated across 1,000 live x86-64 calls)**.
-4. **Linear-Scan Register Allocator & Direct x86-64 Backend (`regalloc.rs`, `codegen.rs`):** parallel-move cycle resolver, caller-saved spill minimization, 2-way self-warming GC-safe `TurboPropIc` and `TurboCallIc` (supporting `Closure` + zero-arg `BoundFn`), `BigInt`-safe relational ops, and clean `resume_from_turbo_deopt` (`jit_osr_entries` & `ic_valid_epoch` coherence).
+1. **Whole-Function CFG-SSA Tier-3 Compiler (`crates/kodra-turbo`, 27,273 LOC):**
+   - **SSA IR & Verifier (`ir.rs`, `verify.rs`):** explicit `BlockParam`s, dominator-tree verification, precise `DeoptState` + `DeoptMatPlan` virtual-object descriptors, typed representations (`Tagged`, `Int32`, `Float64`, `Bool`, `ObjPtr`).
+   - **Feedback-Driven Lowerer & Inliner (`builder.rs`):** polymorphic `ShapeSwitch` block splitting, monomorphic `Own`/`Proto` fast paths, `Source 1` + `Source 2` inlining (including dynamic closure-chain `LoadCalleeUpvalue`/`StoreCalleeUpvalue` upvalue inlining), read-only `GuardShape` (eliminating false deopts on frozen/meta objects like `Math`), 24 zero-deopt `CallFastNative` builtins, full `ArraySpread`/`ObjectSpread`/`RequireObjectCoercible`/`ConcatStr`/`CreateClosure`/`Const::RegExp` support.
+   - **Optimization Pipeline (`opt.rs`, `fold.rs`, `effects.rs`, `pea.rs`):** fixed-point Dominator-Tree GVN, Global Guard/Shape Elimination, Speculative Loop-Param Unboxing (`Int32`/`Float64`), Constant Folding v3 (`fold.rs`), Region-Based Effect Lattice (`effects.rs`), LICM, loop-exit box sinking, DCE, and **PEA v6 (`pea.rs`)**: object + dense-array partial escape analysis, **Escape Min-Cut Multi-Sink ($\partial E_{\text{esc}}$)**, **`DeoptMatPlan` cold-stub materialization** (unblocking zero-allocation hot paths across live guards!), Zod Diamond Jump-Threading, cold-loop preheader sinking, init-field & push-to-literal folding, and intra-block DSE.
+   - **Linear-Scan Allocator & Direct x86-64 Backend (`regalloc.rs`, `codegen.rs`):** parallel-move cycle resolver, loop-aware spill weighting, 2-way self-warming GC-safe `TurboPropIc` / `TurboCallIc` (Closure + `BoundFn`), 4-way `TurboStrElemIc`, inline 24B `JsStr` `===`/`!==` shared stub + `(x ^ TAG_PRIM) <= 1` nullish equality, `GuardI32` exact-`f64` integer fallback, and `BigInt`-safe relational ops.
+2. **GC & Hidden-Class Breakthroughs (`crates/kodra-vm`):**
+   - **`HBT-64` Hierarchical Card Table:** 2-level bitmap (`rust_dirty_words` + L2, 64-object precision) + `u64` SWAR skip on `jit_dirty_cards` + write barriers on `Reflect.set` fast paths + direct `IterKind::Builtin` (eliminating `\x01store:iter`).
+   - **Single-Pass Zero-Read Sweep & Pooled Closures:** `proto_oids` in $O(|\text{protos}|)$ and `freed_callable` from side arenas avoid reading dead `JsObject` lines; stack-allocated `[UpvalueDesc; 16]` + pooled `ClosureData.upvalues` eliminate closure `Vec` churn; incremental Minor GC fast paths (`recent_accessors`, `recent_atom_str_slots`, `recent_const_cache_chunks`).
+   - **`L2-TDM` Flat SSE2 Shapes (`shape.rs`):** replaces `OnceLock<Box<FxHashMap<Atom, u16>>>` with lock-free single-allocation flat `AtomicPtr<u64>` open table + SSE2 `_mm_cmpeq_epi32` vectorized linear search for `5..=16` properties.
 
 ---
 
-## 1. Desktop Standalone `01..20` (`Intel Core Ultra 9 290HX Plus`, Arch WSL2)
+## 1. Production VPS Standalone `01..20` (`amage-ci`, AMD EPYC 32 vCPU, Linux 7.0.14)
 
-> **vs Node v26.15.0 LTS:** **`19 / 20` wins**, **`1.76×` geomean** (Core **`6/6` at `2.16×`** · Real-World **`13/14` at `1.61×`**)
-> **vs Bun 1.4.5 (JSC):** **`13 / 20` wins**, **`1.39×` geomean** (Core **`5/6` at `1.94×`** · Real-World **`8/14` at `1.20×`**)
+> **vs Node v26.15.0 LTS:** **`20 / 20` CLEAN SWEEP**, **`2.31×` geomean** (Core **`6/6` at `3.33×`** · Real-World **`14/14` at `1.98×`**)
+> **vs Bun 1.4.5 (JSC):** **`16 / 20` WINS (ALL-TIME RECORD)**, **`1.61×` geomean** (Core **`5/6` at `2.40×`** · Real-World **`11/14` at `1.36×`**)
 
-| Benchmark | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra 4-Tier Turbo (ms) | V8 / Kodra | Bun / Kodra | Parity |
+| Benchmark | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra | Parity |
 |---|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` | 11.27 | 11.26 | **4.73** | **2.38x** | **2.38x** | OK |
-| `02_fib_recursive` | 75.74 | 47.67 | **19.28** | **3.93x** | **2.47x** | OK |
-| `03_sieve_primes` | 3.73 | 3.78 | **0.87** | **4.29x** | **4.34x** | OK |
-| `04_resumo_cobranca` | 2.14 | 0.86 | **1.43** | **1.50x** | 0.60x | OK |
-| `05_convex_json_pipeline` | 3.87 | 4.27 | **2.52** | **1.54x** | **1.69x** | OK |
-| `06_shapes_polymorphic` | 2.88 | 5.31 | **2.60** | **1.11x** | **2.04x** | OK |
-| `07_json_large_payload` | 20.09 | 18.46 | **13.38** | **1.50x** | **1.38x** | OK |
-| `08_regexp_log_parser` | 6.96 | 5.35 | **2.01** | **3.46x** | **2.66x** | OK |
-| `09_typed_array_binary` | 3.23 | 3.30 | **2.93** | **1.10x** | **1.13x** | OK |
-| `10_async_promise_pipeline` | 1.75 | 0.95 | **1.03** | **1.70x** | 0.92x | OK |
-| `11_closures_higher_order` | 5.96 | 3.83 | **4.02** | **1.48x** | 0.95x | OK |
-| `12_map_set_index_join` | 11.91 | 17.09 | **10.35** | **1.15x** | **1.65x** | OK |
-| `13_string_template_builder` | 36.01 | 34.21 | **30.88** | **1.17x** | **1.11x** | OK |
-| `14_tree_ast_eval` | 13.42 | 7.21 | **10.72** | **1.25x** | 0.67x | OK |
-| `15_array_sort_objects` | 24.34 | 21.26 | **4.12** | **5.91x** | **5.16x** | OK |
-| `16_bigint_crypto_math` | 8.75 | 3.65 | **7.29** | **1.20x** | 0.50x | OK |
-| `17_proxy_reactive_state` | 8.36 | 3.41 | **5.45** | **1.53x** | 0.63x | OK |
-| `18_date_billing_schedule` | 10.12 | 5.38 | **2.83** | **3.58x** | **1.90x** | OK |
-| `19_generator_stream_etl` | 4.27 | 4.46 | **4.19** | **1.02x** | **1.06x** | OK |
-| `20_typescript_real_service.ts` | 3.31 | 3.57 | 3.90 | 0.85x | 0.92x | OK |
+| `01_sum_loop` | 27.40 | 24.55 | **8.30** | **3.30x** | **2.96x** | OK |
+| `02_fib_recursive` | 204.70 | 140.80 | **42.82** | **4.78x** | **3.29x** | OK |
+| `03_sieve_primes` | 9.63 | 6.09 | **0.81** | **11.89x** | **7.52x** | OK |
+| `04_resumo_cobranca` | 8.42 | 2.17 | **3.29** | **2.56x** | 0.66x | OK |
+| `05_convex_json_pipeline` | 10.47 | 9.13 | **4.43** | **2.36x** | **2.06x** | OK |
+| `06_shapes_polymorphic` | 9.18 | 14.42 | **7.58** | **1.21x** | **1.90x** | OK |
+| `07_json_large_payload` | 63.10 | 53.82 | **31.89** | **1.98x** | **1.69x** | OK |
+| `08_regexp_log_parser` | 18.03 | 14.85 | **5.50** | **3.28x** | **2.70x** | OK |
+| `09_typed_array_binary` | 7.02 | 6.51 | **6.03** | **1.16x** | **1.08x** | OK |
+| `10_async_promise_pipeline` | 6.51 | 2.29 | **2.22** | **2.93x** | **1.03x** | OK |
+| `11_closures_higher_order` | 14.06 | 8.89 | **8.12** | **1.73x** | **1.09x** | OK |
+| `12_map_set_index_join` | 38.17 | 43.33 | **24.62** | **1.55x** | **1.76x** | OK |
+| `13_string_template_builder` | 95.29 | 107.51 | **81.72** | **1.17x** | **1.32x** | OK |
+| `14_tree_ast_eval` | 27.58 | 19.35 | **20.38** | **1.35x** | 0.95x | OK |
+| `15_array_sort_objects` | 48.55 | 43.75 | **5.14** | **9.45x** | **8.51x** | OK |
+| `16_bigint_crypto_math` | 22.63 | 10.00 | **13.57** | **1.67x** | 0.74x | OK |
+| `17_proxy_reactive_state` | 34.42 | 13.36 | **26.82** | **1.28x** | 0.50x | OK |
+| `18_date_billing_schedule` | 35.77 | 14.84 | **9.38** | **3.81x** | **1.58x** | OK |
+| `19_generator_stream_etl` | 16.86 | 12.09 | **11.48** | **1.47x** | **1.05x** | OK |
+| `20_typescript_real_service.ts` | 11.81 | 10.62 | **9.05** | **1.30x** | **1.17x** | OK |
 
-## 2. Production VPS Standalone `01..20` (`amage-ci`, AMD EPYC 32 vCPU, Linux 7.0.14)
+### Cold Process Startup (VPS, median of 15 runs)
 
-> **vs Node v26.15.0 LTS:** **`19 / 20` wins**, **`2.17×` geomean** (Core **`5/6` at `2.88×`** · Real-World **`14/14` Clean Sweep at `1.92×`**)
-> **vs Bun 1.4.5 (JSC):** **`15 / 20` wins**, **`1.52×` geomean** (Core **`5/6` at `2.20×`** · Real-World **`10/14` at `1.30×`**)
-
-| Benchmark | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra 4-Tier Turbo (ms) | V8 / Kodra | Bun / Kodra | Parity |
-|---|---:|---:|---:|---:|---:|:---:|
-| `01_sum_loop` | 27.27 | 25.08 | **8.71** | **3.13x** | **2.88x** | OK |
-| `02_fib_recursive` | 206.50 | 150.38 | **43.04** | **4.80x** | **3.49x** | OK |
-| `03_sieve_primes` | 9.53 | 6.39 | **0.82** | **11.62x** | **7.79x** | OK |
-| `04_resumo_cobranca` | 8.07 | 2.17 | **4.80** | **1.68x** | 0.45x | OK |
-| `05_convex_json_pipeline` | 11.42 | 9.08 | **4.78** | **2.39x** | **1.90x** | OK |
-| `06_shapes_polymorphic` | 7.02 | 14.50 | **8.59** | 0.82x | **1.69x** | OK |
-| `07_json_large_payload` | 64.85 | 56.91 | **33.81** | **1.92x** | **1.68x** | OK |
-| `08_regexp_log_parser` | 17.82 | 15.54 | **5.73** | **3.11x** | **2.71x** | OK |
-| `09_typed_array_binary` | 7.51 | 6.87 | **6.33** | **1.19x** | **1.09x** | OK |
-| `10_async_promise_pipeline` | 6.37 | 2.36 | **2.33** | **2.73x** | **1.01x** | OK |
-| `11_closures_higher_order` | 15.00 | 8.23 | **10.05** | **1.49x** | 0.82x | OK |
-| `12_map_set_index_join` | 36.90 | 42.51 | **25.41** | **1.45x** | **1.67x** | OK |
-| `13_string_template_builder` | 104.32 | 113.92 | **84.14** | **1.24x** | **1.35x** | OK |
-| `14_tree_ast_eval` | 26.47 | 20.20 | **19.21** | **1.38x** | **1.05x** | OK |
-| `15_array_sort_objects` | 50.85 | 44.83 | **5.98** | **8.50x** | **7.50x** | OK |
-| `16_bigint_crypto_math` | 24.80 | 9.23 | **14.30** | **1.73x** | 0.65x | OK |
-| `17_proxy_reactive_state` | 32.58 | 12.07 | **24.27** | **1.34x** | 0.50x | OK |
-| `18_date_billing_schedule` | 34.81 | 13.68 | **8.59** | **4.05x** | **1.59x** | OK |
-| `19_generator_stream_etl` | 16.56 | 12.65 | **10.72** | **1.54x** | **1.18x** | OK |
-| `20_typescript_real_service.ts` | 11.61 | 10.00 | **11.14** | **1.04x** | 0.90x | OK |
-
-### Cold Startup (VPS, median of 15 runs)
-
-| Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra 4-Tier Turbo (ms) | V8 / Kodra | Bun / Kodra |
+| Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra |
 |---|---:|---:|---:|---:|---:|
-| `eval "1+1"` (JS) | 35.39 | 9.90 | **5.03** | **7.04x** | **1.97x** |
-| `run small.ts` (Native TS) | 67.78 | 10.03 | **5.44** | **12.46x** | **1.84x** |
+| `eval "1+1"` (JS) | 35.41 | 10.16 | **5.32** | **6.66x** | **1.91x** |
+| `run small.ts` (Native TS) | 68.18 | 9.62 | **5.41** | **12.60x** | **1.78x** |
 
-## 3. Desktop Real-World & Steady-State (`R1..R6` & `L1..L6`, `12/12` Parity OK)
+---
 
-| Benchmark | Library / Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra 4-Tier Turbo (ms) | V8 / Kodra | Bun / Kodra | Parity |
+## 2. Desktop Standalone `01..20` (`Intel Core Ultra 9 290HX Plus`, 24 vCPU, Arch WSL2)
+
+> **vs Node v26.15.0 LTS:** **`20 / 20` CLEAN SWEEP**, **`1.91×` geomean** (Core **`6/6` at `2.44×`** · Real-World **`14/14` at `1.71×`**)
+> **vs Bun 1.4.5 (JSC):** **`15 / 20` WINS (ALL-TIME RECORD)**, **`1.45×` geomean** (Core **`5/6` at `2.14×`** · Real-World **`10/14` at `1.23×`**)
+
+| Benchmark | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra | Parity |
+|---|---:|---:|---:|---:|---:|:---:|
+| `01_sum_loop` | 11.64 | 11.66 | **4.93** | **2.36x** | **2.37x** | OK |
+| `02_fib_recursive` | 80.32 | 47.98 | **19.31** | **4.16x** | **2.48x** | OK |
+| `03_sieve_primes` | 4.81 | 4.52 | **0.96** | **5.01x** | **4.71x** | OK |
+| `04_resumo_cobranca` | 2.39 | 0.88 | **1.00** | **2.39x** | 0.88x | OK |
+| `05_convex_json_pipeline` | 3.63 | 4.65 | **2.58** | **1.41x** | **1.80x** | OK |
+| `06_shapes_polymorphic` | 3.05 | 5.18 | **2.38** | **1.28x** | **2.18x** | OK |
+| `07_json_large_payload` | 20.89 | 18.48 | **14.04** | **1.49x** | **1.32x** | OK |
+| `08_regexp_log_parser` | 6.59 | 5.19 | **2.04** | **3.23x** | **2.54x** | OK |
+| `09_typed_array_binary` | 3.37 | 3.37 | **2.98** | **1.13x** | **1.13x** | OK |
+| `10_async_promise_pipeline` | 1.56 | 1.02 | **1.08** | **1.44x** | 0.94x | OK |
+| `11_closures_higher_order` | 5.72 | 3.83 | **3.53** | **1.62x** | **1.08x** | OK |
+| `12_map_set_index_join` | 12.31 | 16.86 | **10.55** | **1.17x** | **1.60x** | OK |
+| `13_string_template_builder` | 37.99 | 36.63 | **31.59** | **1.20x** | **1.16x** | OK |
+| `14_tree_ast_eval` | 13.28 | 7.53 | **11.51** | **1.15x** | 0.65x | OK |
+| `15_array_sort_objects` | 22.01 | 19.57 | **3.85** | **5.72x** | **5.08x** | OK |
+| `16_bigint_crypto_math` | 8.60 | 3.40 | **7.25** | **1.19x** | 0.47x | OK |
+| `17_proxy_reactive_state` | 8.02 | 3.37 | **5.45** | **1.47x** | 0.62x | OK |
+| `18_date_billing_schedule` | 11.48 | 5.47 | **3.00** | **3.83x** | **1.82x** | OK |
+| `19_generator_stream_etl` | 8.14 | 4.80 | **4.48** | **1.82x** | **1.07x** | OK |
+| `20_typescript_real_service.ts` | 3.81 | 3.99 | **2.86** | **1.33x** | **1.40x** | OK |
+
+### Cold Process Startup (Desktop, median of 15 runs)
+
+| Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra |
+|---|---:|---:|---:|---:|---:|
+| `eval "1+1"` (JS) | 18.49 | 4.10 | **2.62** | **7.06x** | **1.56x** |
+| `run small.ts` (Native TS) | 36.17 | 14.67 | **2.76** | **13.11x** | **5.32x** |
+
+---
+
+## 3. Real-World npm Libraries & Steady-State (`R1..R6` & `L1..L6`, `12/12` Parity OK)
+
+### Production VPS (`amage-ci`, AMD EPYC 32 vCPU)
+
+| Benchmark | Library / Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra | Parity |
 |---|---|---:|---:|---:|---:|---:|:---:|
-| `R1_zod_schema_validation` | `zod@4.6.7` | 9.70 | 10.29 | 24.01 | 0.40x | 0.43x | OK |
-| `R2_marked_markdown_render` | `marked@18.4.2` | 17.22 | 23.47 | 40.67 | 0.42x | 0.58x | OK |
-| `R3_acorn_js_ast_parse` | `acorn@8.19.2` | 30.41 | 23.78 | 159.48 | 0.19x | 0.15x | OK |
-| `R4_superjson_rich_serde` | `superjson@2.2.7` | 10.54 | 10.67 | 31.52 | 0.33x | 0.34x | OK |
-| `R5_jose_jwt_webcrypto` | `jose@6.3.1` | 16.66 | 11.90 | **6.56** | **2.54x** | **1.81x** | OK |
-| `R6_yaml_config_serde` | `yaml@2.9.1` | 68.21 | 83.72 | 163.67 | 0.42x | 0.51x | OK |
-| `L1_json_http_service` | 500k JSON enrich | 5259.74 | 2589.99 | **4178.99** | **1.26x** | 0.62x | OK |
-| `L2_relational_join_stream` | 450×60k hash-join | 2898.99 | 5429.42 | **2837.31** | **1.02x** | **1.91x** | OK |
-| `L3_compiler_ast_walk` | `acorn` AST + GC | 1880.33 | 1872.51 | **2879.08** | **0.65x** | **0.65x** | OK |
-| `L4_markdown_template_render` | `marked` GFM render | 1828.38 | 2941.61 | **5238.43** | **0.35x** | **0.56x** | OK |
-| `L5_zod_validation_burst` | 4,800×256 `zod` | 2038.06 | 1611.44 | 10741.13 | 0.19x | 0.15x | OK |
-| `L6_crypto_jwt_verify` | 54k `crypto.subtle` | 2096.77 | 1981.28 | **215.44** | **9.73x** | **9.20x** | OK |
+| `R1_zod_schema_validation` | `zod@4.6.7` | 40.07 | 43.56 | 80.64 | 0.50x | 0.54x | OK |
+| `R2_marked_markdown_render` | `marked@18.4.2` | 62.61 | 80.28 | 103.38 | 0.61x | 0.78x | OK |
+| `R3_acorn_js_ast_parse` | `acorn@8.19.2` | 111.19 | 88.33 | 464.75 | 0.24x | 0.19x | OK |
+| `R4_superjson_rich_serde` | `superjson@2.2.7` | 34.07 | 35.97 | 96.49 | 0.35x | 0.37x | OK |
+| `R5_jose_jwt_webcrypto` | `jose@6.3.1` | 39.89 | 25.80 | **14.21** | **2.81x** | **1.82x** | OK |
+| `R6_yaml_config_serde` | `yaml@2.9.1` | 196.49 | 286.73 | 487.83 | 0.40x | 0.59x | OK |
+| `L1_json_http_service` | 500k JSON enrich | 6185.12 | 3669.08 | **4983.90** | **1.24x** | 0.74x | OK |
+| `L2_relational_join_stream` | 450×60k hash-join | 4751.28 | 7349.10 | **6589.96** | 0.72x | **1.12x** | OK |
+| `L3_compiler_ast_walk` | `acorn` AST + GC | 2345.13 | 3519.91 | 6477.28 | 0.36x | 0.54x | OK |
+| `L4_markdown_template_render` | `marked` GFM render | 7302.59 | 9213.86 | 16568.99 | 0.44x | 0.56x | OK |
+| `L5_zod_validation_burst` | 4,800×256 `zod` | 7900.56 | 5981.28 | 42643.54 | 0.19x | 0.14x | OK |
+| `L6_crypto_jwt_verify` | 54k `crypto.subtle` | 4379.00 | 2715.95 | **555.46** | **7.88x** | **4.89x** | OK |
 
-> **Desktop Summary (`12/12` OK):** `L1..L6` geomean **`0.90×` V8 (`3/6` wins) / `0.92×` Bun (`2/6` wins)** · Combined **`0.66×` V8 / `0.66×` Bun**.
+> **VPS Summary (`12/12` OK):** `R1..R6` `0.55×` V8 / `0.56×` Bun · `L1..L6` `0.77×` V8 / `0.74×` Bun · Combined **`0.65×` V8 / `0.65×` Bun**.
+
+### Desktop (`Intel Core Ultra 9 290HX Plus`, 24 vCPU)
+
+| Benchmark | Library / Workload | Node v26.15.0 (ms) | Bun 1.4.5 (ms) | Kodra v0.12.0 (ms) | V8 / Kodra | Bun / Kodra | Parity |
+|---|---|---:|---:|---:|---:|---:|:---:|
+| `R1_zod_schema_validation` | `zod@4.6.7` | 19.35 | 25.78 | 32.33 | 0.60x | 0.80x | OK |
+| `R2_marked_markdown_render` | `marked@18.4.2` | 29.72 | 39.65 | 53.42 | 0.56x | 0.74x | OK |
+| `R3_acorn_js_ast_parse` | `acorn@8.19.2` | 49.06 | 43.76 | 306.85 | 0.16x | 0.14x | OK |
+| `R4_superjson_rich_serde` | `superjson@2.2.7` | 13.22 | 12.48 | 38.48 | 0.34x | 0.32x | OK |
+| `R5_jose_jwt_webcrypto` | `jose@6.3.1` | 27.61 | 24.26 | **7.49** | **3.69x** | **3.24x** | OK |
+| `R6_yaml_config_serde` | `yaml@2.9.1` | 103.03 | 174.72 | 265.96 | 0.39x | 0.66x | OK |
+| `L1_json_http_service` | 500k JSON enrich | 1995.32 | 1477.77 | 2330.92 | 0.86x | 0.63x | OK |
+| `L2_relational_join_stream` | 450×60k hash-join | 2166.85 | 2510.63 | **2104.16** | **1.03x** | **1.19x** | OK |
+| `L3_compiler_ast_walk` | `acorn` AST + GC | 1797.54 | 1800.68 | 2537.68 | 0.71x | 0.71x | OK |
+| `L4_markdown_template_render` | `marked` GFM render | 2147.35 | 3109.37 | 5316.46 | 0.40x | 0.58x | OK |
+| `L5_zod_validation_burst` | 4,800×256 `zod` | 1998.80 | 1577.66 | 9909.22 | 0.20x | 0.16x | OK |
+| `L6_crypto_jwt_verify` | 54k `crypto.subtle` | 2400.98 | 2025.28 | **218.05** | **11.01x** | **9.29x** | OK |
+
+> **Desktop Summary (`12/12` OK — ALL-TIME RECORD):** `R1..R6` `0.54×` V8 / `0.62×` Bun · `L1..L6` **`0.91×` V8 / `0.88×` Bun** · Combined **`0.70×` V8 / `0.74×` Bun**.
+
+---
+
+## 4. Convex C15 Full-Stack 6-Way Matrix (`v012-turbo-results.json`, 2026-12-21 16:26 -03)
+
+Full-scale self-hosted Convex C15 server (`convex-local-backend`, `amage/c15-kodra`, `28/28` Kodra isolate tests green, `12k` SKUs / `2.5k` profiles / `4k` demands / `1.5k` threads) comparing **V8 14.9** vs **Kodra v0.12.0 4-Tier Turbo (0% Cranelift)** across **SQLite, Turso, and Postgres 17**:
+
+> **Exact SHA-256 Parity:** **`30 / 30` (`100% IDÊNTICO`)** · **V8 Fallbacks:** **`0`** (`isolates=0`, `contexts=0`, `modules=0`, `v8Heap=0 MiB`) · **1u Scenarios:** **`31 / 33` wins** (`11/11` SQLite, `11/11` Postgres 17, `9/11` Turso).
+
+| Mode | Cold 10q Tab | 1u Geo (11) | Warm 10q Tab (`S9`) | 10u req/s | 20u req/s | **50u req/s** | 50u Read p95 | 50u Write p95 | 50u Tab p95 | 50u Peak RSS | V8 Isolates |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SQLite + V8 14.9` | 96.2 ms | 12.9 ms | 53.04 ms | 537.0 | 562.5 | 551.3 | 367.5 ms | 295.9 ms | 442.6 ms | 2,104.8 MiB | 275 |
+| **`SQLite + Kodra v0.12`** | **95.0 ms** | **7.3 ms** | **21.62 ms** (`2.45×`) | **1,008.5** | **1,060.2** (`1.88×`) | **988.4** (`1.79×`) | **173.9 ms** | 422.2 ms | **195.9 ms** | **2,053.3 MiB** | **0** |
+| `Turso + V8 14.9` | 72.1 ms | 11.9 ms | 44.67 ms | 634.5 | 611.3 | 583.6 | 336.1 ms | 180.1 ms | 391.9 ms | 2,281.4 MiB | 297 |
+| **`Turso + Kodra v0.12`** | 78.4 ms | **8.3 ms** | **23.20 ms** (`1.93×`) | **1,132.1** | **1,267.1** (`2.07×`) | **1,122.2** (`1.92×`) | **182.7 ms** | 199.4 ms | **213.2 ms** | 2,422.2 MiB | **0** |
+| `Postgres 17 + V8 14.9` | 178.3 ms | 15.0 ms | 51.75 ms | 541.4 | 563.2 | 602.8 | 330.0 ms | 162.3 ms | 387.5 ms | 2,003.3 MiB | 282 |
+| **`Postgres 17 + Kodra v0.12` (#1)** | **124.1 ms** | **9.1 ms** | **22.48 ms** (`2.30×`) | **1,069.8** | **1,165.3** (`2.07×`) | **1,170.4** (`1.94×`) | **159.2 ms** | 220.4 ms | **182.2 ms** | 2,129.7 MiB | **0** |
+
+*Note: Afternoon thermal envelope ran ~15% lower absolute clocks for BOTH V8 (`Turso+V8 685 → 584 req/s`, `SQLite+V8 606 → 551 req/s`) and Kodra vs the 05:23 BRT `v0.11.0` run. Back-to-back A/B on `Turso` confirmed `KODRA_TURBO=auto` beats `KODRA_TURBO=off` at both 20u (`1,231.6` vs `1,212.6 req/s`) and 50u (`1,211.4` vs `1,203.9 req/s`), `S1_full_catalog_page` dropped `-16%` to `-18%` across all 3 DBs (`8.87–9.85 ms`), and `SQLite 50u` jumped from `1.54×` to **`1.79×`** V8.*

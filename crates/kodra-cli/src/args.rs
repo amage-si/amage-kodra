@@ -5,7 +5,7 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-pub const KODRA_VERSION: &str = "0.11.0";
+pub const KODRA_VERSION: &str = "0.12.0";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_CODE_ERROR: i32 = 1;
@@ -1450,6 +1450,8 @@ pub fn print_version(json: bool) {
                 "typescript",
                 "typed-ts",
                 "deegen-baseline",
+                "kodra-apex",
+                "kodra-turbo",
                 "cranelift-jit",
                 "resharp-simd",
                 "wasm-aot",
@@ -1466,7 +1468,7 @@ pub fn print_version(json: bool) {
         println!("{}", w.finish());
     } else {
         println!(
-            "kodra {KODRA_VERSION} (amage-kodra · Kodra Apex Zero-Cranelift · RE# SIMD · Typed TS · Wasm AOT)"
+            "kodra {KODRA_VERSION} (amage-kodra · 4-Tier Turbo Zero-Cranelift · RE# SIMD · Typed TS · Wasm AOT)"
         );
     }
 }
