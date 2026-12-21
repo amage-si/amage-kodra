@@ -10,6 +10,7 @@ pub mod json;
 pub mod modules;
 pub mod proxy_reflect;
 pub mod regexp;
+pub mod regexp_jit;
 pub(crate) mod regexp_resharp;
 pub mod sandbox;
 pub mod shape;
@@ -28,10 +29,11 @@ pub use sandbox::{
     INTERRUPT_NONE, INTERRUPT_OOM, INTERRUPT_TERMINATE_MASK, INTERRUPT_TIMEOUT,
 };
 pub use heap::{
-    ArrayBufferData, ArrayHeader, DataViewData, ErrorData, GeneratorData, GeneratorState, Heap,
-    JsObject, ModuleNamespaceData, NativeFnPtr, ObjKind, PendingFinally, PromiseState, ProxyData,
-    RawStackFrame, TypedArrayData, TypedArrayHeader, TypedArrayKind, WeakMapData, WeakRefData,
-    WeakSetData, EMPTY_ARRAY_HEADER_ID, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK,
+    ArrayBufferData, ArrayHeader, DataViewData, DataViewHeader, ErrorData, GeneratorData,
+    GeneratorState, Heap, JsObject, ModuleNamespaceData, NativeFnPtr, ObjKind, PendingFinally,
+    PromiseState, ProxyData, RawStackFrame, TypedArrayData, TypedArrayHeader, TypedArrayKind,
+    WeakMapData, WeakRefData, WeakSetData, DV_FLAG_DETACHED_OR_RESIZABLE, DV_FLAG_IMMUTABLE,
+    EMPTY_ARRAY_HEADER_ID, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_GC_MARK,
     FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
     MAX_DENSE_ARRAY_LEN, TA_FLAG_DETACHED_OR_RESIZABLE, TA_FLAG_IMMUTABLE,
 };
@@ -62,5 +64,7 @@ pub use vm::{
     VM_ORIG_REFLECT_OWN_KEYS_OID_OFF, VM_ORIG_REGEXP_EXEC_OID_OFF, VM_ORIG_SET_HAS_OID_OFF,
     VM_ORIG_STR_CHAR_CODE_AT_OID_OFF, VM_ORIG_STR_INDEX_OF_OID_OFF, VM_ORIG_STR_SLICE_OID_OFF,
     VM_ORIG_STR_STARTS_WITH_OID_OFF, VM_TYPED_ARRAY_HEADERS_LEN_OFF,
-    VM_TYPED_ARRAY_HEADERS_PTR_OFF,
+    VM_TYPED_ARRAY_HEADERS_PTR_OFF, VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
+    VM_DIRTY_CARDS_PTR_OFF, VM_DATA_VIEW_HEADERS_PTR_OFF, VM_DATA_VIEW_HEADERS_LEN_OFF,
+    VM_JIT_GEN_ENTRIES_PTR_OFF, VM_JIT_GEN_ENTRIES_LEN_OFF,
 };

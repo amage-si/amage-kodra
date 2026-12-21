@@ -4812,7 +4812,7 @@ impl<'a> Emitter<'a> {
                 self.a.add_rr(Reg::R8, Reg::R9); // R8 = &strings[sid]
 
                 self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23); // tag byte
-                self.a.cmp32_ri(Reg::Rcx, 0xFE); // 0xFE slice or 0xFF heap
+                self.a.cmp32_ri(Reg::Rcx, 0xFD); // 0xFE slice or 0xFF heap
                 self.a.jcc(Cc::Ae, str_recv_heap);
                 self.a.cmp32_ri(Reg::Rcx, 0x97);
                 self.a.jcc(Cc::A, slow);
@@ -5163,7 +5163,7 @@ impl<'a> Emitter<'a> {
                 self.a.add_rr(Reg::Rdx, Reg::R8); // str_ptr
 
                 self.a.movzx_rm8(Reg::Rcx, Reg::Rdx, 23); // tag byte
-                self.a.cmp32_ri(Reg::Rcx, 0xFE); // 0xFE slice or 0xFF heap (shared len @ +8, ascii_flag @ +16!)
+                self.a.cmp32_ri(Reg::Rcx, 0xFD); // 0xFE slice or 0xFF heap (shared len @ +8, ascii_flag @ +16!)
                 self.a.jcc(Cc::Ae, str_heap);
                 self.a.cmp32_ri(Reg::Rcx, 0x97);
                 self.a.jcc(Cc::A, slow);

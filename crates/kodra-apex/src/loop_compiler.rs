@@ -18031,7 +18031,7 @@ mod x64_impl {
                 self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_STRINGS_PTR_OFF);
                 self.a.add_rr(Reg::R8, Reg::R9);
                 self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23);
-                self.a.cmp32_ri(Reg::Rcx, 0xFE);
+                self.a.cmp32_ri(Reg::Rcx, 0xFD);
                 self.a.jcc(Cc::Ae, str_recv_heap);
                 self.a.cmp32_ri(Reg::Rcx, 0x97);
                 self.a.jcc(Cc::A, slow);
@@ -18286,7 +18286,7 @@ mod x64_impl {
             self.a.add_rr(Reg::R8, Reg::R9);
 
             self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23);
-            self.a.cmp32_ri(Reg::Rcx, 0xFE);
+            self.a.cmp32_ri(Reg::Rcx, 0xFD);
             self.a.jcc(Cc::Ae, str_recv_heap);
             self.a.cmp32_ri(Reg::Rcx, 0x97);
             self.a.jcc(Cc::A, slow);
@@ -19301,7 +19301,7 @@ mod x64_impl {
             self.a.add_rr(Reg::Rdx, Reg::R8);
 
             self.a.movzx_rm8(Reg::Rcx, Reg::Rdx, 23);
-            self.a.cmp32_ri(Reg::Rcx, 0xFE);
+            self.a.cmp32_ri(Reg::Rcx, 0xFD);
             self.a.jcc(Cc::Ae, str_heap);
             self.a.cmp32_ri(Reg::Rcx, 0x97);
             self.a.jcc(Cc::A, slow);

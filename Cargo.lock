@@ -912,6 +912,7 @@ dependencies = [
  "kodra-jit",
  "kodra-parser",
  "kodra-vm",
+ "kodra-x64",
  "rustc-hash",
 ]
 
@@ -930,6 +931,7 @@ dependencies = [
  "kodra-bytecode",
  "kodra-diag",
  "kodra-vm",
+ "kodra-x64",
 ]
 
 [[package]]
@@ -1038,6 +1040,7 @@ dependencies = [
  "kodra-diag",
  "kodra-lexer",
  "kodra-parser",
+ "kodra-x64",
  "pbkdf2",
  "rustc-hash",
  "ryu",
@@ -1060,6 +1063,10 @@ dependencies = [
  "wasm-encoder 0.264.0",
  "wasmtime",
 ]
+
+[[package]]
+name = "kodra-x64"
+version = "0.1.0"
 
 [[package]]
 name = "leb128fmt"

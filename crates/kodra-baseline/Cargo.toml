@@ -9,3 +9,4 @@ kodra-ast.workspace = true
 kodra-bytecode.workspace = true
 kodra-diag.workspace = true
 kodra-vm.workspace = true
+kodra-x64.workspace = true

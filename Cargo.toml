@@ -6,6 +6,7 @@ members = [
     "crates/kodra-lexer",
     "crates/kodra-parser",
     "crates/kodra-bytecode",
+    "crates/kodra-x64",
     "crates/kodra-vm",
     "crates/kodra-baseline",
     "crates/kodra-apex",
@@ -28,6 +29,7 @@ kodra-diag = { path = "crates/kodra-diag" }
 kodra-lexer = { path = "crates/kodra-lexer" }
 kodra-parser = { path = "crates/kodra-parser" }
 kodra-bytecode = { path = "crates/kodra-bytecode" }
+kodra-x64 = { path = "crates/kodra-x64" }
 kodra-vm = { path = "crates/kodra-vm" }
 kodra-baseline = { path = "crates/kodra-baseline" }
 kodra-apex = { path = "crates/kodra-apex" }

@@ -7883,7 +7883,7 @@ fn emit_inline_str_eq_branch(
     let min_tag = b.ins().umin(tag_a, tag_b);
     let both_long = b
         .ins()
-        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, min_tag, 0xFE);
+        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, min_tag, 0xFD);
     let len_a = b.ins().load(types::I32, mem_trusted, ptr_a, 8);
     let len_b = b.ins().load(types::I32, mem_trusted, ptr_b, 8);
     let same_len = b.ins().icmp(IntCC::Equal, len_a, len_b);
@@ -7926,7 +7926,7 @@ fn emit_inline_str_ascii_byte(
     let str_ptr = b.ins().iadd(strings_ptr, off);
 
     let tag = b.ins().uload8(types::I32, mem_trusted, str_ptr, 23);
-    let is_inline = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, tag, 0xFE);
+    let is_inline = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, tag, 0xFD);
     let inline_blk = b.create_block();
     let heap_blk = b.create_block();
     b.ins().brif(is_inline, inline_blk, &[], heap_blk, &[]);

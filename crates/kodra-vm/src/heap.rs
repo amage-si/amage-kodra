@@ -1656,6 +1656,30 @@ pub struct TypedArrayHeader {
 
 const _: () = assert!(std::mem::size_of::<TypedArrayHeader>() == 16);
 
+/// `DataViewHeader.flags` bit 0: backing `ArrayBuffer` is ES2026 immutable (read-only).
+pub const DV_FLAG_IMMUTABLE: u32 = 1 << 0;
+/// `DataViewHeader.flags` bit 1: backing `ArrayBuffer` is detached, resizable/growable, or view is OOB.
+pub const DV_FLAG_DETACHED_OR_RESIZABLE: u32 = 1 << 1;
+
+/// `#[repr(C)]` flat 16-byte `DataView` header for single-load inline x86-64 bounds + pointer access.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DataViewHeader {
+    pub ptr: *mut u8,
+    pub byte_len: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DataViewHeader>() == 16);
+
+impl DataViewHeader {
+    pub const DETACHED: Self = Self {
+        ptr: std::ptr::null_mut(),
+        byte_len: 0,
+        flags: DV_FLAG_DETACHED_OR_RESIZABLE,
+    };
+}
+
 impl TypedArrayHeader {
     pub const DETACHED: Self = Self {
         ptr: std::ptr::null_mut(),
@@ -1875,6 +1899,7 @@ pub struct Heap {
     pub typed_arrays: Vec<TypedArrayData>,
     pub typed_array_headers: Vec<TypedArrayHeader>,
     pub data_views: Vec<DataViewData>,
+    pub data_view_headers: Vec<DataViewHeader>,
     pub proxies: Vec<ProxyData>,
     pub weak_maps: Vec<WeakMapData>,
     pub weak_sets: Vec<WeakSetData>,
@@ -2099,6 +2124,7 @@ impl Heap {
             typed_arrays: Vec::new(),
             typed_array_headers: Vec::new(),
             data_views: Vec::new(),
+            data_view_headers: Vec::new(),
             proxies: Vec::new(),
             weak_maps: Vec::new(),
             weak_sets: Vec::new(),

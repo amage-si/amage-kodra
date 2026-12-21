@@ -5,7 +5,7 @@
 
 use std::ptr;
 
-const SLAB_SIZE: usize = 256 * 1024;
+const SLAB_SIZE: usize = 2 * 1024 * 1024;
 const PAGE_SIZE: usize = 4096;
 const FN_ALIGN: usize = 16;
 
@@ -52,6 +52,15 @@ impl Default for ExecMem {
 impl ExecMem {
     pub fn new() -> Self {
         Self { slabs: Vec::new() }
+    }
+
+    /// Returns `(base_ptr, remaining_bytes)` of the active executable slab, if any.
+    #[inline]
+    pub fn current_slab_info(&self) -> Option<(*const u8, usize)> {
+        self.slabs.last().map(|s| {
+            let aligned = align_up(s.used, FN_ALIGN);
+            (s.ptr as *const u8, s.len.saturating_sub(aligned))
+        })
     }
 
     /// Copy `code` into 16-byte aligned executable memory and return its entry pointer.

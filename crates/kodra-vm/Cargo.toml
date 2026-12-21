@@ -10,6 +10,7 @@ kodra-diag.workspace = true
 kodra-lexer.workspace = true
 kodra-parser.workspace = true
 kodra-bytecode.workspace = true
+kodra-x64.workspace = true
 rustc-hash.workspace = true
 ryu.workspace = true
 aes.workspace = true

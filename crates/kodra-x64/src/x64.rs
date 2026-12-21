@@ -1214,6 +1214,120 @@ impl Assembler {
         self.sse_rr(0x66, 0x54, dst, src);
     }
 
+    /// `movdqu dst, xmmword ptr [base + disp]` (`F3 [REX] 0F 6F /r`).
+    #[inline(always)]
+    pub fn movdqu_xmm_m(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, dst.hi(), false, base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6F);
+        self.emit_modrm_mem(dst.code(), base, disp);
+    }
+
+    /// `movdqu dst, xmmword ptr [base + idx * scale + disp]` (`F3 [REX] 0F 6F /r`).
+    #[inline(always)]
+    pub fn movdqu_xmm_sib(&mut self, dst: Xmm, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, dst.hi(), idx.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6F);
+        self.emit_modrm_sib(dst.code(), base, idx, scale, disp);
+    }
+
+    /// `movdqu xmmword ptr [base + disp], src` (`F3 [REX] 0F 7F /r`).
+    #[inline(always)]
+    pub fn movdqu_m_xmm(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, src.hi(), false, base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7F);
+        self.emit_modrm_mem(src.code(), base, disp);
+    }
+
+    /// `pcmpeqb dst, src` (`66 [REX] 0F 74 /r`).
+    #[inline(always)]
+    pub fn pcmpeqb(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0x74, dst, src);
+    }
+
+    /// `pand dst, src` (`66 [REX] 0F DB /r`).
+    #[inline(always)]
+    pub fn pand_xmm(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0xDB, dst, src);
+    }
+
+    /// `por dst, src` (`66 [REX] 0F EB /r`).
+    #[inline(always)]
+    pub fn por_xmm(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0xEB, dst, src);
+    }
+
+    /// `pxor dst, src` (`66 [REX] 0F EF /r`).
+    #[inline(always)]
+    pub fn pxor_xmm(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(0x66, 0xEF, dst, src);
+    }
+
+    /// SSSE3 `pshufb dst, src` (`66 [REX] 0F 38 00 /r`).
+    #[inline(always)]
+    pub fn pshufb(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x38);
+        self.emit_u8(0x00);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `psrlw dst, imm8` (`66 [REX] 0F 71 /2 imm8`).
+    #[inline(always)]
+    pub fn psrlw_imm8(&mut self, dst: Xmm, imm: u8) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, false, false, dst.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x71);
+        self.emit_u8(Self::modrm(3, 2, dst.lo()));
+        self.emit_u8(imm);
+    }
+
+    /// `pmovmskb r32_dst, xmm_src` (`66 [REX] 0F D7 /r`, zero-extends to 64-bit).
+    #[inline(always)]
+    pub fn pmovmskb(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xD7);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `bsf r32_dst, r32_src` (`[REX] 0F BC /r`, finds lowest set bit when `src != 0`).
+    #[inline(always)]
+    pub fn bsf_r32_r32(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `tzcnt r32_dst, r32_src` (`F3 [REX] 0F BC /r`; executes as `bsf` on pre-BMI1 if `src != 0`).
+    #[inline(always)]
+    pub fn tzcnt_r32_r32(&mut self, dst: Reg, src: Reg) {
+        self.emit_u8(0xF3);
+        self.emit_rex_opt(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.emit_u8(Self::modrm(3, dst.lo(), src.lo()));
+    }
+
+    /// `bt r64_base, r64_bit` (`REX.W 0F A3 /r`, copies bit `(bit & 63)` of `base` into `CF`).
+    #[inline(always)]
+    pub fn bt_r64_r64(&mut self, base: Reg, bit: Reg) {
+        self.emit_rex(true, bit.hi(), false, base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xA3);
+        self.emit_u8(Self::modrm(3, bit.lo(), base.lo()));
+    }
+
     /// SSE4.1 `roundsd dst, src, mode` (`66 [REX] 0F 3A 0B /r imm8`).
     /// Standard modes: `0x08` nearest, `0x09` floor, `0x0A` ceil, `0x0B` trunc.
     #[inline(always)]
@@ -1717,5 +1831,21 @@ mod tests {
         assert_eq!(f_swap(0x1122_3344_5566_7788, 0), 0x8877_6655);
         assert_eq!(f_swap(0x1122_3344_5566_7788, 1), 0x8877_6655_4433_2211);
         assert_eq!(f_swap(0x0000_0000_0000_1234, 2), 0x0000_0000_0000_3412);
+
+        // 4. Test SIMD byte-scan instructions (movdqu + pcmpeqb + pmovmskb + tzcnt + bt_r64_r64):
+        //    fn(hay: *const u8, needle_vec: *const u8) -> u32 (index of first matching byte in 16B)
+        let mut a = Assembler::with_capacity(64);
+        a.movdqu_xmm_m(Xmm::Xmm0, Reg::Rdi, 0);
+        a.movdqu_xmm_m(Xmm::Xmm1, Reg::Rsi, 0);
+        a.pcmpeqb(Xmm::Xmm0, Xmm::Xmm1);
+        a.pmovmskb(Reg::Rax, Xmm::Xmm0);
+        a.tzcnt_r32_r32(Reg::Rax, Reg::Rax);
+        a.ret();
+        let code = a.finish().unwrap();
+        let ptr = mem.emit_code(&code).unwrap();
+        let f_simd: extern "C" fn(*const u8, *const u8) -> u32 = unsafe { std::mem::transmute(ptr) };
+        let hay = *b"hello_world_X123";
+        let needle = [b'X'; 16];
+        assert_eq!(f_simd(hay.as_ptr(), needle.as_ptr()), 12);
     }
 }

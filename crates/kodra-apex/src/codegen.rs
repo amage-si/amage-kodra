@@ -443,7 +443,7 @@ impl<'a> TraceCompiler<'a> {
         self.a.add_rr(Reg::Rdx, Reg::R8); // &strings[sid]
 
         self.a.movzx_rm8(Reg::Rcx, Reg::Rdx, 23); // tag
-        self.a.cmp32_ri(Reg::Rcx, 0xFE); // 0xFE slice or 0xFF heap
+        self.a.cmp32_ri(Reg::Rcx, 0xFD); // 0xFD arena, 0xFE slice, or 0xFF heap
         self.a.jcc(Cc::Ae, str_heap);
         self.a.cmp32_ri(Reg::Rcx, 0x97);
         self.a.jcc(Cc::A, slow_len);

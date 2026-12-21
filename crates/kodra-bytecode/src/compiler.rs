@@ -3606,6 +3606,14 @@ impl<'a> Compiler<'a> {
                         recv,
                         idx,
                     ));
+                } else if let Some(prop) = self.static_prop_index_atom(index) {
+                    let obj = self.compile_expr_ref(object)?;
+                    if prop == atoms::LENGTH {
+                        self.cur_mut().emit(Instr::new(Op::GetLength, dst, obj, 0));
+                    } else {
+                        let ic = self.cur_mut().add_prop_ic(prop);
+                        self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, ic));
+                    }
                 } else {
                     let obj = self.compile_expr_ref(object)?;
                     let idx = self.compile_expr_ref(index)?;
@@ -3882,6 +3890,22 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             ExprKind::Index { object, index, .. } => {
+                if let Some(prop) = self.static_prop_index_atom(index) {
+                    let obj = self.compile_expr_ref(object)?;
+                    let get_ic = self.cur_mut().add_prop_ic(prop);
+                    let set_ic = self.cur_mut().add_prop_ic(prop);
+                    let tmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::new(Op::GetProp, tmp, obj, get_ic));
+                    if !prefix {
+                        self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, tmp, 0));
+                    }
+                    self.cur_mut().emit(Instr::new(delta_op, tmp, 0, 0));
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, tmp, set_ic));
+                    if prefix {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, tmp, 0));
+                    }
+                    return Ok(());
+                }
                 let obj = self.compile_expr_ref(object)?;
                 let idx = if matches!(index.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
                     self.compile_expr_ref(index)?
@@ -4219,6 +4243,29 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Index { object, index, .. } => {
+                if let Some(prop) = self.static_prop_index_atom(index) {
+                    let obj = self.compile_expr_ref(object)?;
+                    let get_ic = self.cur_mut().add_prop_ic(prop);
+                    let set_ic = self.cur_mut().add_prop_ic(prop);
+                    self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, get_ic));
+                    if let Some(bop) = bin_op {
+                        let r = self.compile_expr_ref(rhs)?;
+                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
+                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    } else {
+                        let j = match op {
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            _ => unreachable!(),
+                        };
+                        self.compile_expr_into(rhs, dst)?;
+                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                        let end = self.cur().current_pc();
+                        self.cur_mut().patch_jump(j, end);
+                    }
+                    return Ok(());
+                }
                 let obj = self.compile_expr_ref(object)?;
                 let idx = if matches!(index.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
                     self.compile_expr_ref(index)?
@@ -4414,6 +4461,31 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// If `idx` is a constant non-numeric-index string literal (e.g. `obj["eventId"]` in Zod v4
+    /// `new Function` validators), intern it as an `Atom` so bytecode lowers to `Op::GetProp`/`SetProp`
+    /// (unlocking `BB-ShapeCSE`, `MicroInline`, and inline shape-transition ICs).
+    ///
+    /// Rejects empty strings, internal `\x01` store keys, `"__proto__"`, and any canonical-numeric-like
+    /// string (`0..9`, `-`, `NaN`, `Infinity`) so `Array`/`String`/`TypedArray` integer-index semantics
+    /// stay 100% ECMA-262 compliant.
+    fn static_prop_index_atom(&mut self, idx: &Expr) -> Option<Atom> {
+        let ExprKind::Str(s) = &idx.kind else {
+            return None;
+        };
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let b0 = bytes[0];
+        if b0 == 0x01 || b0.is_ascii_digit() || b0 == b'-' || b0 == b'+' {
+            return None;
+        }
+        if s.as_ref() == "__proto__" || s.as_ref() == "NaN" || s.as_ref() == "Infinity" {
+            return None;
+        }
+        Some(self.interner.intern(s))
+    }
+
     fn compile_assign_target(&mut self, lhs: &Expr, val_reg: u16) -> Result<(), CompileError> {
         match &lhs.kind {
             ExprKind::Ident(atom) => {
@@ -4435,8 +4507,13 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index { object, index, .. } => {
                 let obj = self.compile_expr_ref(object)?;
-                let idx = self.compile_expr_ref(index)?;
-                self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, val_reg));
+                if let Some(prop) = self.static_prop_index_atom(index) {
+                    let ic = self.cur_mut().add_prop_ic(prop);
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, val_reg, ic));
+                } else {
+                    let idx = self.compile_expr_ref(index)?;
+                    self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, val_reg));
+                }
                 Ok(())
             }
             ExprKind::Array(elems) => {
@@ -4670,7 +4747,13 @@ impl<'a> Compiler<'a> {
                     let mangled = self.resolve_private_atom(*prop, callee.span)?;
                     (object.as_ref(), Some(mangled), None, *mo)
                 }
-                ExprKind::Index { object, index, optional: mo } => (object.as_ref(), None, Some(index.as_ref()), *mo),
+                ExprKind::Index { object, index, optional: mo } => {
+                    if let Some(prop) = self.static_prop_index_atom(index) {
+                        (object.as_ref(), Some(prop), None, *mo)
+                    } else {
+                        (object.as_ref(), None, Some(index.as_ref()), *mo)
+                    }
+                }
                 _ => unreachable!(),
             };
             let is_super_method = matches!(recv_expr.kind, ExprKind::Super);
@@ -4713,10 +4796,10 @@ impl<'a> Compiler<'a> {
                     callee_reg,
                     base,
                 ));
-                if let ExprKind::Member { prop, .. } = &callee.kind {
+                if let Some(prop) = method_prop {
                     self.cur_mut().chunk.call_sites.push(CallSiteInfo {
                         call_pc: call_pc as u32,
-                        prop: *prop,
+                        prop,
                         prop_span: callee.span,
                     });
                 }
@@ -4758,10 +4841,10 @@ impl<'a> Compiler<'a> {
                     callee_reg,
                     args_arr,
                 ));
-                if let ExprKind::Member { prop, .. } = &callee.kind {
+                if let Some(prop) = method_prop {
                     self.cur_mut().chunk.call_sites.push(CallSiteInfo {
                         call_pc: call_pc as u32,
-                        prop: *prop,
+                        prop,
                         prop_span: callee.span,
                     });
                 }

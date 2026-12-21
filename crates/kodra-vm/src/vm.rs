@@ -866,6 +866,25 @@ pub struct Vm {
     /// O(1) direct-indexed tag table (`oid -> FAST_NATIVE_*`, 0 = none) for zero-frame Tier-2
     /// `jit_call_at` native built-in intercepts (replaces 15-way branch chain with 1 byte load!).
     pub(crate) fast_native_tags: Vec<u8>,
+    // v1.0 Pinnacle ABI contracts (strictly at VERY END of Vm so fast-header offsets 0..=72 NEVER move!).
+    /// Unified Immix bump-pointer nursery cursor (`oid` of next unallocated object in current span).
+    pub nursery_cur: u32,
+    /// Exclusive upper bound `oid` of current contiguous nursery span (`nursery_cur == nursery_end` triggers refill).
+    pub nursery_end: u32,
+    /// `1` iff `[nursery_cur, nursery_end)` sits at the tail of `heap.objects` (O(1) truncate on flush).
+    pub nursery_is_tail: u8,
+    /// Move-stable raw pointer to the fixed 8 KiB L1 generational card table (`dirty_cards_buf`).
+    /// JIT write barriers emit `mov byte ptr [dirty_cards_ptr + ((oid >> 9) & 8191)], 1` (zero branches!).
+    pub dirty_cards_ptr: *mut u8,
+    pub(crate) dirty_cards_buf: Box<[u8; 8192]>,
+    /// Flat 16-byte `DataViewHeader` table synced 1:1 with `heap.data_views` for inline x86-64 `DataView.{get,set}*`.
+    pub data_view_headers_ptr: *const crate::heap::DataViewHeader,
+    pub data_view_headers_len: usize,
+    /// Direct raw-pointer table parallel to `jit_gen_entries` (`chunk_idx -> fn_ptr as usize`, 0 = none)
+    /// eliminating TLS/Mutex lookup in `lookup_gen_entry_fast` and enabling JIT-to-JIT generator resume.
+    pub jit_gen_entries_ptr: *const usize,
+    pub jit_gen_entries_len: usize,
+    pub(crate) jit_gen_raw_ptrs: Vec<usize>,
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1062,6 +1081,14 @@ pub const VM_TYPED_ARRAY_HEADERS_PTR_OFF: usize =
 pub const VM_TYPED_ARRAY_HEADERS_LEN_OFF: usize =
     std::mem::offset_of!(Vm, typed_array_headers_len);
 pub const VM_ARRAY_SHAPE_ID_OFF: usize = std::mem::offset_of!(Vm, array_shape_id);
+// v1.0 Pinnacle JIT field offsets (strictly after fast header `0..=72`).
+pub const VM_NURSERY_CUR_OFF: usize = std::mem::offset_of!(Vm, nursery_cur);
+pub const VM_NURSERY_END_OFF: usize = std::mem::offset_of!(Vm, nursery_end);
+pub const VM_DIRTY_CARDS_PTR_OFF: usize = std::mem::offset_of!(Vm, dirty_cards_ptr);
+pub const VM_DATA_VIEW_HEADERS_PTR_OFF: usize = std::mem::offset_of!(Vm, data_view_headers_ptr);
+pub const VM_DATA_VIEW_HEADERS_LEN_OFF: usize = std::mem::offset_of!(Vm, data_view_headers_len);
+pub const VM_JIT_GEN_ENTRIES_PTR_OFF: usize = std::mem::offset_of!(Vm, jit_gen_entries_ptr);
+pub const VM_JIT_GEN_ENTRIES_LEN_OFF: usize = std::mem::offset_of!(Vm, jit_gen_entries_len);
 
 impl Default for Vm {
     fn default() -> Self {
@@ -1297,7 +1324,18 @@ impl Vm {
             orig_array_includes_oid: INVALID_OBJ,
             orig_array_index_of_oid: INVALID_OBJ,
             fast_native_tags: Vec::new(),
+            nursery_cur: 0,
+            nursery_end: 0,
+            nursery_is_tail: 0,
+            dirty_cards_ptr: std::ptr::null_mut(),
+            dirty_cards_buf: Box::new([0u8; 8192]),
+            data_view_headers_ptr: std::ptr::null(),
+            data_view_headers_len: 0,
+            jit_gen_entries_ptr: std::ptr::null(),
+            jit_gen_entries_len: 0,
+            jit_gen_raw_ptrs: Vec::new(),
         };
+        vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
         *vm.ascii_char_sids_buf = vm.heap.ascii_char_sids;
@@ -2187,6 +2225,10 @@ impl Vm {
         self.has_sparse_arrays = (!self.heap.array_sparse_lengths.is_empty()) as u8;
         self.typed_array_headers_ptr = self.heap.typed_array_headers.as_ptr();
         self.typed_array_headers_len = self.heap.typed_array_headers.len();
+        self.data_view_headers_ptr = self.heap.data_view_headers.as_ptr();
+        self.data_view_headers_len = self.heap.data_view_headers.len();
+        self.jit_gen_entries_ptr = self.jit_gen_raw_ptrs.as_ptr();
+        self.jit_gen_entries_len = self.jit_gen_raw_ptrs.len();
         self.array_shape_id = self.heap.array_root_shape;
         self.regexp_match_shape_id = self.heap.regexp_match_shape;
         self.poll_jit_gc_request();
@@ -19606,6 +19648,7 @@ impl Vm {
             typed_arrays: hi.typed_arrays.clone(),
             typed_array_headers: Vec::with_capacity(hi.typed_arrays.len()),
             data_views: hi.data_views.clone(),
+            data_view_headers: Vec::with_capacity(hi.data_views.len()),
             proxies: hi.proxies.clone(),
             weak_maps: hi.weak_maps.clone(),
             weak_sets: hi.weak_sets.clone(),
@@ -19990,7 +20033,18 @@ impl Vm {
             orig_array_includes_oid: img.orig_array_includes_oid,
             orig_array_index_of_oid: img.orig_array_index_of_oid,
             fast_native_tags: Vec::new(),
+            nursery_cur: 0,
+            nursery_end: 0,
+            nursery_is_tail: 0,
+            dirty_cards_ptr: std::ptr::null_mut(),
+            dirty_cards_buf: Box::new([0u8; 8192]),
+            data_view_headers_ptr: std::ptr::null(),
+            data_view_headers_len: 0,
+            jit_gen_entries_ptr: std::ptr::null(),
+            jit_gen_entries_len: 0,
+            jit_gen_raw_ptrs: Vec::new(),
         };
+        vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
         vm.prop_stub_cache_ptr = vm.prop_stub_cache.as_mut_ptr();
