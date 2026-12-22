@@ -174,7 +174,7 @@ pub(crate) fn sym_key_atom(vm: &mut Vm, sym_id: u32) -> Atom {
 
 #[inline]
 fn is_internal_key(s: &str) -> bool {
-    s.starts_with('\x01')
+    s.starts_with('\x01') || s.starts_with("__kodra_priv_")
 }
 
 #[inline]
@@ -196,7 +196,7 @@ pub(crate) fn set_prop_attrs(
     // (Zod `_zod` / esbuild) while setting `FLAG_HAS_OWN_META` whenever `!writable || !configurable`
     // so all existing JIT `SetProp`/`DeleteProp` ICs stay 100% sound.
     let obj = vm.heap.objects[oid as usize];
-    if obj.kind == ObjKind::Plain
+    if matches!(obj.kind, ObjKind::Plain | ObjKind::NativeFn)
         && (obj.flags & crate::heap::FLAG_ARGUMENTS) == 0
         && oid != vm.global_obj
         && !vm.heap.accessors.contains_key(&(oid, key))
@@ -227,6 +227,12 @@ pub(crate) fn set_prop_attrs(
             let new_sh = vm.heap.shapes.get(new_shape);
             if new_sh.has_non_writable() || new_sh.has_non_configurable() {
                 vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
+            }
+            if oid == vm.heap.async_iterator_proto
+                && oid != INVALID_OBJ
+                && key == sym_key_atom(vm, SYM_ASYNC_ITERATOR)
+            {
+                crate::iterator_helpers::install_async_iterator_dispose(vm, oid);
             }
             return;
         }
@@ -694,6 +700,14 @@ pub(crate) fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result
                 return Ok(arr[idx as usize]);
             }
         }
+    } else if obj.kind == ObjKind::TypedArray {
+        let ks = vm.interner.resolve(atom);
+        if crate::typed_array::canonical_numeric_index_string(ks).is_some() {
+            let kv = vm.atom_to_str_val(atom);
+            if let Some(v) = crate::typed_array::get_typed_array_elem(vm, oid, kv)? {
+                return Ok(v);
+            }
+        }
     } else if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
         && (atom == atoms::LENGTH || atom == atoms::NAME)
         && vm.heap.get_own_prop(oid, atom).is_none()
@@ -742,7 +756,7 @@ pub(crate) fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result
 }
 
 /// Read property `atom` from any JS value (handling primitives via their prototype).
-fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<Value, Value> {
+pub(crate) fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<Value, Value> {
     if let Some(oid) = val.as_obj_id() {
         return get_prop_atom_checked(vm, oid, atom);
     }
@@ -832,7 +846,7 @@ pub(crate) fn to_object_checked(vm: &mut Vm, val: Value) -> Result<u32, Value> {
 
 /// Read a well-known Symbol property (e.g. `SYM_ITERATOR`, `SYM_TO_STRING_TAG`) on any value,
 /// checking the shared `\x01sym:{id}` key first (and pre-merge `"Symbol(...)"` fallback for user-set keys).
-fn get_sym_prop_val(vm: &mut Vm, val: Value, sym_id: u32) -> Result<Value, Value> {
+pub(crate) fn get_sym_prop_val(vm: &mut Vm, val: Value, sym_id: u32) -> Result<Value, Value> {
     let atom = sym_key_atom(vm, sym_id);
     let v = get_val_prop_atom(vm, val, atom)?;
     if !v.is_undefined() {
@@ -1147,7 +1161,7 @@ fn to_relative_index_checked(vm: &mut Vm, val: Value, len: u64) -> Result<u64, V
 
 /// ECMA-262 §7.4.6 `IteratorClose`: calls `iterator.return()` suppressing close errors
 /// when `abrupt == true` so the original error wins.
-fn iterator_close_es(vm: &mut Vm, iter: Value, abrupt: bool) -> Result<(), Value> {
+pub(crate) fn iterator_close_es(vm: &mut Vm, iter: Value, abrupt: bool) -> Result<(), Value> {
     let Some(iter_oid) = iter.as_obj_id() else {
         return Ok(());
     };
@@ -1550,7 +1564,13 @@ pub fn install_builtins(vm: &mut Vm) {
     vm.heap.fn_root_shape = vm.heap.shapes.root_for_proto(fn_proto);
     def_fn_meta(vm, fn_proto, "", 0);
 
+    // Keep `Array.prototype` as `ObjKind::Plain` so prototype-chain indexed lookups
+    // (`Array.prototype[k] = v`) resolve via `heap.get_prop_chain`, while installing
+    // own `length: 0` (writable, non-enumerable, non-configurable) and recognizing
+    // `oid == vm.heap.array_proto` in `is_real_array`, `obj_to_string`, and `JSON.stringify`.
     let arr_proto = vm.heap.alloc_plain_obj();
+    vm.heap.set_own_prop(arr_proto, atoms::LENGTH, Value::from_int(0));
+    set_prop_attrs(vm, arr_proto, atoms::LENGTH, true, false, false);
     vm.heap.array_proto = arr_proto;
     vm.heap.array_root_shape = vm.heap.shapes.root_for_proto(arr_proto);
     {
@@ -1616,9 +1636,6 @@ pub fn install_builtins(vm: &mut Vm) {
     let iter_self_fn = alloc_builtin_fn(vm, iter_self_name, 0, iterator_self);
     vm.heap.set_own_prop(iter_proto, k_sym_iterator, Value::from_obj_id(iter_self_fn));
     set_prop_attrs(vm, iter_proto, k_sym_iterator, true, false, true);
-    let iter_tag_val = Value::from_str_id(vm.heap.alloc_str("Iterator"));
-    vm.heap.set_own_prop(iter_proto, k_sym_to_string_tag, iter_tag_val);
-    set_prop_attrs(vm, iter_proto, k_sym_to_string_tag, true, false, true);
 
     let make_sub_iter_proto = |vm: &mut Vm, tag: &str, key_global: &str| -> u32 {
         let p = vm.heap.alloc_obj(vm.heap.iterator_root_shape, ObjKind::Plain, NO_EXTRA);
@@ -1822,10 +1839,17 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn_len(vm, str_proto, atoms::STARTS_WITH, 1, str_starts_with);
     def_fn_len(vm, str_proto, atoms::ENDS_WITH, 1, str_ends_with);
     def_fn_len(vm, str_proto, atoms::TRIM, 0, str_trim);
-    def_fn_len(vm, str_proto, atoms::TRIM_START, 0, str_trim_start);
-    def_fn_len(vm, str_proto, atoms::TRIM_END, 0, str_trim_end);
-    def_fn_named_len(vm, str_proto, "trimLeft", 0, str_trim_start);
-    def_fn_named_len(vm, str_proto, "trimRight", 0, str_trim_end);
+    let trim_start_fn = def_fn_len(vm, str_proto, atoms::TRIM_START, 0, str_trim_start);
+    let trim_end_fn = def_fn_len(vm, str_proto, atoms::TRIM_END, 0, str_trim_end);
+    // ECMA-262 Annex B §B.2.2.15-16: `trimLeft === trimStart` and `trimRight === trimEnd`
+    let a_trim_left = vm.interner.intern("trimLeft");
+    vm.heap.set_own_prop(str_proto, a_trim_left, Value::from_obj_id(trim_start_fn));
+    set_prop_attrs(vm, str_proto, a_trim_left, true, false, true);
+    let a_trim_right = vm.interner.intern("trimRight");
+    vm.heap.set_own_prop(str_proto, a_trim_right, Value::from_obj_id(trim_end_fn));
+    set_prop_attrs(vm, str_proto, a_trim_right, true, false, true);
+    // Annex B §B.2.2.2-14 String.prototype HTML wrapper methods
+    install_string_html_methods(vm, str_proto);
     def_fn_len(vm, str_proto, atoms::TO_LOWER_CASE, 0, str_to_lower);
     def_fn_len(vm, str_proto, atoms::TO_UPPER_CASE, 0, str_to_upper);
     def_fn_named_len(vm, str_proto, "toLocaleLowerCase", 0, str_to_lower);
@@ -1866,7 +1890,7 @@ pub fn install_builtins(vm: &mut Vm) {
     set_prop_attrs(vm, global_obj, atoms::STRING, true, false, true);
 
     // 6. Number.prototype & Number constructor
-    def_fn_len(vm, num_proto, atoms::TO_STRING, 0, num_to_string);
+    def_fn_len(vm, num_proto, atoms::TO_STRING, 1, num_to_string);
     def_fn_named_len(vm, num_proto, "toLocaleString", 0, num_to_locale_string);
     def_fn_len(vm, num_proto, atoms::TO_FIXED, 1, num_to_fixed);
     def_fn_named_len(vm, num_proto, "toExponential", 1, num_to_exponential);
@@ -2274,6 +2298,7 @@ pub fn install_builtins(vm: &mut Vm) {
     def_fn_len(vm, regexp_proto, atoms::TEST, 1, regexp_test);
     def_fn_len(vm, regexp_proto, atoms::EXEC, 1, regexp_exec);
     def_fn_len(vm, regexp_proto, atoms::TO_STRING, 0, regexp_to_string);
+    def_fn_named_len(vm, regexp_proto, "compile", 2, regexp_compile);
     for (sym_k, disp, arity, fptr) in [
         (k_sym_match, "[Symbol.match]", 1, regexp_sym_match as NativeFnPtr),
         (k_sym_match_all, "[Symbol.matchAll]", 1, regexp_sym_match_all),
@@ -2412,9 +2437,12 @@ pub fn install_builtins(vm: &mut Vm) {
     def_global_fn_named(vm, global_obj, "decodeURI", global_decode_uri);
     def_global_fn_named(vm, global_obj, "encodeURIComponent", global_encode_uri_component);
     def_global_fn_named(vm, global_obj, "decodeURIComponent", global_decode_uri_component);
+    def_global_fn_named_len(vm, global_obj, "escape", 1, global_escape);
+    def_global_fn_named_len(vm, global_obj, "unescape", 1, global_unescape);
     def_global_fn_named(vm, global_obj, "structuredClone", global_structured_clone);
 
     // Modular ES2025/2026 & Web Platform builtin suites
+    crate::iterator_helpers::install_iterator_builtins(vm, global_obj);
     crate::typed_array::install_typed_array_builtins(vm);
     crate::bigint::install_bigint_builtins(vm);
     crate::proxy_reflect::install_proxy_reflect_weak_builtins(vm);
@@ -2551,7 +2579,17 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 ITER_MODE_ARR_KEYS | ITER_MODE_ARR_VALUES | ITER_MODE_ARR_ENTRIES => {
                     let len = if let Some(toid) = target.as_obj_id() {
                         let tobj = vm.heap.objects[toid as usize];
-                        if tobj.kind == ObjKind::Array && (tobj.flags & FLAG_IS_ITERATOR) == 0 {
+                        if tobj.kind == ObjKind::TypedArray {
+                            if crate::typed_array::is_typed_array_out_of_bounds(vm, toid) {
+                                return Err(throw_error_kind(
+                                    vm,
+                                    "TypeError",
+                                    "TypedArray is detached or out of bounds",
+                                ));
+                            }
+                            crate::typed_array::typed_array_length(vm, toid) as u64
+                        } else if tobj.kind == ObjKind::Array && (tobj.flags & FLAG_IS_ITERATOR) == 0
+                        {
                             vm.heap.array_len_u32(tobj.extra as usize) as u64
                         } else {
                             read_array_like_len(vm, target)?
@@ -2928,7 +2966,7 @@ fn object_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::from_obj_id(vm.heap.alloc_plain_obj()))
 }
 
-fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<bool, Value> {
+pub(crate) fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<bool, Value> {
     let atom = val_to_prop_key_atom(vm, key_val)?;
     if let Some(sid) = target.as_str_id() {
         if atom == atoms::LENGTH {
@@ -2962,6 +3000,11 @@ fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<bool, Value
         }
     } else if obj.kind == ObjKind::RegExp && atom == atoms::LAST_INDEX {
         return Ok(true);
+    } else if obj.kind == ObjKind::TypedArray {
+        let ks = vm.interner.resolve(atom);
+        if crate::typed_array::canonical_numeric_index_string(ks).is_some() {
+            return Ok(crate::typed_array::has_typed_array_elem(vm, oid, ks));
+        }
     } else if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
         && (atom == atoms::LENGTH || atom == atoms::NAME)
         && get_prop_attrs(vm, oid, atom).is_none()
@@ -3242,6 +3285,7 @@ fn obj_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 ObjKind::Plain if (obj.flags & crate::heap::FLAG_ARGUMENTS) != 0 => {
                     "[object Arguments]"
                 }
+                ObjKind::Plain if oid == vm.heap.array_proto => "[object Array]",
                 ObjKind::Array if (obj.flags & FLAG_IS_ITERATOR) == 0 => "[object Array]",
                 ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => "[object Function]",
                 ObjKind::Date => "[object Date]",
@@ -3287,7 +3331,7 @@ fn is_arguments_non_enum_builtin_key(vm: &Vm, oid: u32, atom: Atom) -> bool {
     false
 }
 
-fn is_own_slot_enumerable(vm: &Vm, oid: u32, atom: Atom) -> bool {
+pub(crate) fn is_own_slot_enumerable(vm: &Vm, oid: u32, atom: Atom) -> bool {
     if let Some((_, e, _)) = get_prop_attrs(vm, oid, atom) {
         return e;
     }
@@ -3875,14 +3919,26 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
     } else {
         None
     };
-    if obj.kind == ObjKind::Plain
+    if !include_symbols
+        && obj.kind == ObjKind::Plain
         && (obj.flags & crate::heap::FLAG_ARGUMENTS) == 0
         && obj.shape != 0
         && !has_own_acc
         && key_order_oid.is_none()
         && vm.ensure_shape_own_keys_cache(obj.shape)
     {
-        return vm.heap.shape_own_keys_cache[&obj.shape].0.clone();
+        let cached = &vm.heap.shape_own_keys_cache[&obj.shape].0;
+        if cached
+            .iter()
+            .all(|&a| !vm.interner.resolve(a).starts_with("__kodra_priv_"))
+        {
+            return cached.clone();
+        }
+        return cached
+            .iter()
+            .copied()
+            .filter(|&a| !vm.interner.resolve(a).starts_with("__kodra_priv_"))
+            .collect();
     }
 
     // Fast path for non-Array objects without own accessors (`!has_own_acc`):
@@ -4716,6 +4772,23 @@ fn define_property_parsed(
         vm.heap.set_own_prop(oid, atom, li);
         let cur_w = get_prop_attrs(vm, oid, atom).map_or((flags & FLAG_FROZEN) == 0, |(w, _, _)| w);
         set_prop_attrs(vm, oid, atom, cur_w, false, false);
+    }
+    // Materialize virtual Closure/BoundFn `length` & `name` own properties on first `Object.defineProperty`
+    // (ECMA-262 §10.2.9 / §10.2.10: `{ writable: false, enumerable: false, configurable: true }`)
+    if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
+        && (atom == atoms::LENGTH || atom == atoms::NAME)
+        && vm.heap.get_own_prop(oid, atom).is_none()
+        && !vm.heap.accessors.contains_key(&(oid, atom))
+        && !is_virtual_prop_deleted(vm, oid, atom)
+    {
+        let init_v = if atom == atoms::LENGTH {
+            Value::from_int(fn_length_of_obj(vm, oid))
+        } else {
+            let s = fn_name_of_obj(vm, oid);
+            Value::from_str_id(vm.heap.alloc_string(s))
+        };
+        vm.heap.set_own_prop(oid, atom, init_v);
+        set_prop_attrs(vm, oid, atom, false, false, true);
     }
 
     let ks = vm.interner.resolve(atom).to_owned();
@@ -5815,7 +5888,8 @@ fn fn_bind(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 fn is_real_array(vm: &Vm, v: Value) -> bool {
     v.as_obj_id().is_some_and(|oid| {
         let o = vm.heap.objects[oid as usize];
-        o.kind == ObjKind::Array && (o.flags & FLAG_IS_ITERATOR) == 0
+        (o.kind == ObjKind::Array && (o.flags & FLAG_IS_ITERATOR) == 0)
+            || oid == vm.heap.array_proto
     })
 }
 
@@ -5883,6 +5957,9 @@ fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Val
         let kv = vm.atom_to_str_val(atom);
         return crate::proxy_reflect::proxy_has(vm, oid, kv);
     }
+    if obj.kind == ObjKind::TypedArray {
+        return Ok(crate::typed_array::is_valid_integer_index(vm, oid, idx as f64).is_some());
+    }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         let arr = &vm.heap.arrays[obj.extra as usize];
         if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
@@ -5904,6 +5981,9 @@ fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Val
         }
         if cur != oid {
             let co = vm.heap.objects[cur as usize];
+            if co.kind == ObjKind::TypedArray {
+                return Ok(crate::typed_array::is_valid_integer_index(vm, cur, idx as f64).is_some());
+            }
             if co.kind == ObjKind::Array && (co.flags & FLAG_IS_ITERATOR) == 0 {
                 let arr = &vm.heap.arrays[co.extra as usize];
                 if (idx as usize) < arr.len() && arr[idx as usize] != Value::EMPTY {
@@ -5920,6 +6000,15 @@ fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Val
 fn get_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<Value, Value> {
     if let Some(oid) = target.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::TypedArray {
+            if let Some(valid_idx) = crate::typed_array::is_valid_integer_index(vm, oid, idx as f64)
+            {
+                return Ok(crate::typed_array::read_ta_elem_unchecked(
+                    vm, oid, valid_idx,
+                ));
+            }
+            return Ok(Value::UNDEFINED);
+        }
         if obj.kind == ObjKind::Array
             && (obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META)) == 0
             && (idx as usize) < vm.heap.arrays[obj.extra as usize].len()
@@ -5936,7 +6025,52 @@ fn get_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<Value, Va
     get_val_prop_atom(vm, target, atom)
 }
 
-fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result<(), Value> {
+pub(crate) fn atom_to_key_val_pub(vm: &mut Vm, atom: Atom) -> Value {
+    atom_to_key_val(vm, atom)
+}
+
+pub(crate) fn create_data_property_atom_or_throw(
+    vm: &mut Vm,
+    oid: u32,
+    atom: Atom,
+    val: Value,
+) -> Result<(), Value> {
+    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+        let kv = atom_to_key_val(vm, atom);
+        let desc = vm.heap.alloc_plain_obj();
+        vm.heap.set_own_prop(desc, atoms::VALUE, val);
+        let a_w = vm.interner.intern("writable");
+        let a_e = vm.interner.intern("enumerable");
+        let a_c = vm.interner.intern("configurable");
+        vm.heap.set_own_prop(desc, a_w, Value::TRUE);
+        vm.heap.set_own_prop(desc, a_e, Value::TRUE);
+        vm.heap.set_own_prop(desc, a_c, Value::TRUE);
+        let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, kv, Value::from_obj_id(desc))?;
+        if !ok {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "Proxy defineProperty returned false",
+            ));
+        }
+        return Ok(());
+    }
+    define_property_parsed(
+        vm,
+        oid,
+        atom,
+        ParsedPropDesc {
+            value: Some(val),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            getter: None,
+            setter: None,
+        },
+    )
+}
+
+pub(crate) fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result<(), Value> {
     let recv = Value::from_obj_id(oid);
     if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
         let kv = atom_to_key_val(vm, atom);
@@ -5945,6 +6079,22 @@ fn set_prop_atom_strict(vm: &mut Vm, oid: u32, atom: Atom, val: Value) -> Result
             return Err(throw_error_kind(vm, "TypeError", "'set' on proxy returned falsish"));
         }
         return Ok(());
+    }
+    if vm.heap.objects[oid as usize].kind == ObjKind::TypedArray {
+        let ks = vm.interner.resolve(atom);
+        if crate::typed_array::canonical_numeric_index_string(ks).is_some() {
+            if crate::typed_array::is_typed_array_immutable(vm, oid) {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "Cannot modify an immutable TypedArray",
+                ));
+            }
+            let kv = vm.atom_to_str_val(atom);
+            if crate::typed_array::set_typed_array_elem(vm, oid, kv, val)? {
+                return Ok(());
+            }
+        }
     }
     // 1. Check OWN accessor first (ECMA-262 §10.1.9.2 OrdinarySetWithOwnDescriptor)
     if let Some(acc) = vm.heap.accessors.get(&(oid, atom)).cloned() {
@@ -6096,6 +6246,16 @@ fn set_array_like_elem(vm: &mut Vm, target: Value, idx: u64, val: Value) -> Resu
     let Some(oid) = target.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Cannot set property on non-object"));
     };
+    if vm.heap.objects[oid as usize].kind == ObjKind::TypedArray {
+        if crate::typed_array::is_typed_array_immutable(vm, oid) {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "Cannot modify an immutable TypedArray",
+            ));
+        }
+        return crate::typed_array::ta_set_elem_checked(vm, oid, idx as f64, val);
+    }
     let atom = idx_to_atom(vm, idx);
     set_prop_atom_strict(vm, oid, atom, val)
 }
@@ -6104,8 +6264,18 @@ fn delete_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<(), Va
     let Some(oid) = target.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Cannot delete property on non-object"));
     };
-    let atom = idx_to_atom(vm, idx);
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::TypedArray {
+        if crate::typed_array::is_valid_integer_index(vm, oid, idx as f64).is_some() {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                format!("Cannot delete property '{idx}' of a TypedArray"),
+            ));
+        }
+        return Ok(());
+    }
+    let atom = idx_to_atom(vm, idx);
     if obj.kind == ObjKind::Proxy {
         let kv = vm.atom_to_str_val(atom);
         let ok = crate::proxy_reflect::proxy_delete(vm, oid, kv)?;
@@ -6786,6 +6956,10 @@ fn arr_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         }
         let oid = this.as_obj_id().unwrap();
         let aid = vm.heap.ensure_owned_array_id_with_cap(oid, args.len()) as usize;
+        if vm.heap.max_heap_bytes != 0 {
+            vm.heap
+                .charge_bytes(args.len().saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr = &mut vm.heap.arrays[aid];
         if args.len() == 1 {
             arr.push(args[0]);
@@ -6868,6 +7042,10 @@ fn arr_unshift(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         }
         let oid = this.as_obj_id().unwrap();
         let aid = vm.heap.ensure_owned_array_id_with_cap(oid, args.len()) as usize;
+        if vm.heap.max_heap_bytes != 0 {
+            vm.heap
+                .charge_bytes(args.len().saturating_mul(std::mem::size_of::<Value>()));
+        }
         let arr = &mut vm.heap.arrays[aid];
         arr.splice(0..0, args.iter().copied());
         let len = arr.len() as i32;
@@ -7030,7 +7208,13 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
     {
         let u = idx as usize;
         let aid = vm.heap.ensure_owned_array_id_with_cap(oid, u + 1) as usize;
-        if u >= vm.heap.arrays[aid].len() {
+        let cur_len = vm.heap.arrays[aid].len();
+        if u >= cur_len {
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(
+                    (u + 1 - cur_len).saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             vm.heap.arrays[aid].resize(u + 1, Value::EMPTY);
             vm.heap.sync_array_header(aid);
         }
@@ -7076,7 +7260,13 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 && idx < MAX_DENSE_ARRAY_LEN as u64 {
         let u = idx as usize;
         let aid = vm.heap.ensure_owned_array_id_with_cap(oid, u + 1) as usize;
-        if u >= vm.heap.arrays[aid].len() {
+        let cur_len = vm.heap.arrays[aid].len();
+        if u >= cur_len {
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(
+                    (u + 1 - cur_len).saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             vm.heap.arrays[aid].resize(u + 1, Value::EMPTY);
             vm.heap.sync_array_header(aid);
         }
@@ -7970,7 +8160,43 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         }
 
         let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let native_fn = if jit_info.is_none() {
+            cb.as_obj_id().and_then(|cid| {
+                let co = vm.heap.objects[cid as usize];
+                if co.kind == ObjKind::NativeFn {
+                    Some(vm.heap.native_fns[co.extra as usize].func)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut i = 0usize;
+
+        if let Some(nf) = native_fn {
+            vm.native_depth += 1;
+            let res: Result<(), Value> = (|| {
+                while i < len {
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    nf(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                    i += 1;
+                }
+                Ok(())
+            })();
+            vm.native_depth -= 1;
+            res?;
+            return Ok(Value::UNDEFINED);
+        }
 
         if jit_fn.is_none() {
             let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
@@ -15430,6 +15656,17 @@ fn invoke_replacer_for_match(
         Ok(out)
     } else {
         let group_names = compiled.map(|c| c.group_names.as_slice()).unwrap_or(&[]);
+        if find_byte_fast(repl_str.as_bytes(), b'$').is_some() {
+            let est = estimate_expanded_utf8_len(
+                repl_str,
+                input,
+                m_start,
+                m_end,
+                captures,
+                group_names,
+            );
+            check_js_str_len_limit(vm, est)?;
+        }
         Ok(regexp_engine::expand_substitution(
             repl_str,
             input,
@@ -15439,6 +15676,216 @@ fn invoke_replacer_for_match(
             group_names,
         ))
     }
+}
+
+const MAX_JS_STR_BYTES: usize = (1 << 29) - 24;
+
+#[cold]
+#[inline(never)]
+fn make_str_len_limit_err(vm: &mut Vm, needed_bytes: usize) -> Value {
+    if vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(needed_bytes) {
+        let used = vm.heap.allocated_bytes.saturating_add(needed_bytes);
+        return vm.trigger_termination(crate::sandbox::TerminationReason::OutOfMemory {
+            used_bytes: used,
+            limit_bytes: vm.heap.max_heap_bytes,
+        });
+    }
+    throw_error_kind(vm, "RangeError", "Invalid string length")
+}
+
+#[inline]
+fn check_js_str_len_limit(vm: &mut Vm, needed_bytes: usize) -> Result<(), Value> {
+    if needed_bytes > MAX_JS_STR_BYTES
+        || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(needed_bytes))
+    {
+        return Err(make_str_len_limit_err(vm, needed_bytes));
+    }
+    Ok(())
+}
+
+#[inline]
+fn max_str_budget(vm: &Vm) -> usize {
+    if vm.heap.max_heap_bytes != 0 {
+        vm.heap
+            .max_heap_bytes
+            .saturating_sub(vm.heap.allocated_bytes)
+            .min(MAX_JS_STR_BYTES)
+    } else {
+        MAX_JS_STR_BYTES
+    }
+}
+
+/// Zero-allocation exact expanded byte length estimator for `$`-substitution templates.
+fn estimate_expanded_ascii_len(
+    repl: &str,
+    src_len: usize,
+    m: &regexp_engine::AsciiMatch,
+    group_names: &[Option<String>],
+) -> usize {
+    let bytes = repl.as_bytes();
+    let len = bytes.len();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    let match_len = m.end - m.start;
+    let num_caps = m.num_caps;
+    let has_named = group_names.iter().any(|n| n.is_some());
+    while i < len {
+        if bytes[i] == b'$' && i + 1 < len {
+            match bytes[i + 1] {
+                b'$' => {
+                    total = total.saturating_add(1);
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    total = total.saturating_add(match_len);
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    total = total.saturating_add(m.start);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    total = total.saturating_add(src_len - m.end);
+                    i += 2;
+                    continue;
+                }
+                b'<' if has_named => {
+                    if let Some(rel) = repl[i + 2..].find('>') {
+                        let name = &repl[i + 2..i + 2 + rel];
+                        for (idx, gname) in group_names.iter().enumerate() {
+                            if gname.as_deref() == Some(name) {
+                                if let Some((cs, ce)) = m.get_capture(idx) {
+                                    total = total.saturating_add(ce - cs);
+                                }
+                                break;
+                            }
+                        }
+                        i += 3 + rel;
+                        continue;
+                    }
+                }
+                b'0'..=b'9' => {
+                    let d1 = (bytes[i + 1] - b'0') as usize;
+                    if i + 2 < len && bytes[i + 2].is_ascii_digit() {
+                        let d2 = (bytes[i + 2] - b'0') as usize;
+                        let nn = d1 * 10 + d2;
+                        if nn >= 1 && nn <= num_caps {
+                            if let Some((cs, ce)) = m.get_capture(nn - 1) {
+                                total = total.saturating_add(ce - cs);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if d1 >= 1 && d1 <= num_caps {
+                        if let Some((cs, ce)) = m.get_capture(d1 - 1) {
+                            total = total.saturating_add(ce - cs);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        total = total.saturating_add(1);
+        i += 1;
+    }
+    total
+}
+
+fn estimate_expanded_utf8_len(
+    repl: &str,
+    input: &regexp_engine::InputText<'_>,
+    m_start: usize,
+    m_end: usize,
+    captures: &[Option<(usize, usize)>],
+    group_names: &[Option<String>],
+) -> usize {
+    let bytes = repl.as_bytes();
+    let len = bytes.len();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    let match_bytes = input.byte_offsets[m_end] - input.byte_offsets[m_start];
+    let before_bytes = input.byte_offsets[m_start];
+    let after_bytes = input.src.len() - input.byte_offsets[m_end];
+    let num_caps = captures.len();
+    let has_named = group_names.iter().any(|n| n.is_some());
+    while i < len {
+        if bytes[i] == b'$' && i + 1 < len {
+            match bytes[i + 1] {
+                b'$' => {
+                    total = total.saturating_add(1);
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    total = total.saturating_add(match_bytes);
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    total = total.saturating_add(before_bytes);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    total = total.saturating_add(after_bytes);
+                    i += 2;
+                    continue;
+                }
+                b'<' if has_named => {
+                    if let Some(rel) = repl[i + 2..].find('>') {
+                        let name = &repl[i + 2..i + 2 + rel];
+                        for (idx, gname) in group_names.iter().enumerate() {
+                            if gname.as_deref() == Some(name) {
+                                if let Some(Some((cs, ce))) = captures.get(idx) {
+                                    total = total.saturating_add(
+                                        input.byte_offsets[*ce] - input.byte_offsets[*cs],
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                        i += 3 + rel;
+                        continue;
+                    }
+                }
+                b'0'..=b'9' => {
+                    let d1 = (bytes[i + 1] - b'0') as usize;
+                    if i + 2 < len && bytes[i + 2].is_ascii_digit() {
+                        let d2 = (bytes[i + 2] - b'0') as usize;
+                        let nn = d1 * 10 + d2;
+                        if nn >= 1 && nn <= num_caps {
+                            if let Some((cs, ce)) = captures[nn - 1] {
+                                total = total.saturating_add(
+                                    input.byte_offsets[ce] - input.byte_offsets[cs],
+                                );
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if d1 >= 1 && d1 <= num_caps {
+                        if let Some((cs, ce)) = captures[d1 - 1] {
+                            total = total.saturating_add(
+                                input.byte_offsets[ce] - input.byte_offsets[cs],
+                            );
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        total = total.saturating_add(1);
+        i += 1;
+    }
+    total
 }
 
 fn str_replace_impl(
@@ -15483,9 +15930,14 @@ fn str_replace_impl(
                     return Ok(this);
                 };
                 if second_opt.is_none() {
-                    let tail_len = sb.len() - (first + 1);
-                    let exact_len = first + rb.len() + tail_len;
-                    if exact_len <= 32 {
+                let tail_len = sb.len() - (first + 1);
+                let exact_len = first.saturating_add(rb.len()).saturating_add(tail_len);
+                if exact_len > MAX_JS_STR_BYTES
+                    || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(exact_len))
+                {
+                    return Err(make_str_len_limit_err(vm, exact_len));
+                }
+                if exact_len <= 32 {
                         let mut stack = MaybeUninit::<[u8; 32]>::uninit();
                         let dst = stack.as_mut_ptr() as *mut u8;
                         unsafe {
@@ -15524,7 +15976,12 @@ fn str_replace_impl(
                     count += 1;
                     scan += rel + 1;
                 }
-                let new_len = sb.len() - count + count * rb.len();
+                let new_len = (sb.len() - count).saturating_add(count.saturating_mul(rb.len()));
+                if new_len > MAX_JS_STR_BYTES
+                    || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(new_len))
+                {
+                    return Err(make_str_len_limit_err(vm, new_len));
+                }
                 if new_len <= 32 {
                     let mut stack = MaybeUninit::<[u8; 32]>::uninit();
                     let dst = stack.as_mut_ptr() as *mut u8;
@@ -15618,14 +16075,26 @@ fn str_replace_impl(
                     .alloc_replace_3part_pooled(s_id, first, repl_id, first_end, known_ascii);
                 return Ok(Value::from_str_id(sid));
             }
-            let mut out = String::with_capacity(s.len() + repl.len());
+            let budget = max_str_budget(vm);
+            if first.saturating_add(repl.len()) > budget {
+                return Err(make_str_len_limit_err(vm, first.saturating_add(repl.len())));
+            }
+            let mut out = String::with_capacity(s.len().saturating_add(repl.len()).min(budget));
             out.push_str(&s[..first]);
             out.push_str(repl);
             let mut cur = first_end;
             while let Some(rel) = find_bytes_fast(&sb[cur..], nb) {
+                let next_len = out.len().saturating_add(rel).saturating_add(repl.len());
+                if next_len > budget {
+                    return Err(make_str_len_limit_err(vm, next_len));
+                }
                 out.push_str(&s[cur..cur + rel]);
                 out.push_str(repl);
                 cur += rel + search.len();
+            }
+            let final_len = out.len().saturating_add(s.len() - cur);
+            if final_len > budget {
+                return Err(make_str_len_limit_err(vm, final_len));
             }
             out.push_str(&s[cur..]);
             return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
@@ -15766,11 +16235,12 @@ fn str_replace_impl(
             return Ok(orig_val);
         }
 
-        let mut out = String::with_capacity(s.len());
+        let budget = max_str_budget(vm);
+        let mut out = String::with_capacity(s.len().min(budget));
         let mut cursor = 0usize;
         for m in matches {
             if m.start >= cursor {
-                out.push_str(input.slice(cursor, m.start));
+                let gap = input.slice(cursor, m.start);
                 let rep = invoke_replacer_for_match(
                     vm,
                     repl_arg,
@@ -15783,11 +16253,21 @@ fn str_replace_impl(
                     m.end,
                     &m.captures,
                 )?;
+                let next_len = out.len().saturating_add(gap.len()).saturating_add(rep.len());
+                if next_len > budget {
+                    check_js_str_len_limit(vm, next_len)?;
+                }
+                out.push_str(gap);
                 out.push_str(&rep);
                 cursor = m.end;
             }
         }
-        out.push_str(input.slice(cursor, len));
+        let tail = input.slice(cursor, len);
+        let final_len = out.len().saturating_add(tail.len());
+        if final_len > budget {
+            check_js_str_len_limit(vm, final_len)?;
+        }
+        out.push_str(tail);
         return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
     }
 
@@ -15837,10 +16317,11 @@ fn str_replace_impl(
         return Ok(orig_val);
     }
 
-    let mut out = String::with_capacity(s.len());
+    let budget = max_str_budget(vm);
+    let mut out = String::with_capacity(s.len().min(budget));
     let mut cursor = 0usize;
     for (m_start, m_end) in positions {
-        out.push_str(input.slice(cursor, m_start));
+        let gap = input.slice(cursor, m_start);
         let rep = invoke_replacer_for_match(
             vm,
             repl_arg,
@@ -15853,10 +16334,20 @@ fn str_replace_impl(
             m_end,
             &[],
         )?;
+        let next_len = out.len().saturating_add(gap.len()).saturating_add(rep.len());
+        if next_len > budget {
+            check_js_str_len_limit(vm, next_len)?;
+        }
+        out.push_str(gap);
         out.push_str(&rep);
         cursor = m_end;
     }
-    out.push_str(input.slice(cursor, len));
+    let tail = input.slice(cursor, len);
+    let final_len = out.len().saturating_add(tail.len());
+    if final_len > budget {
+        check_js_str_len_limit(vm, final_len)?;
+    }
+    out.push_str(tail);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -15871,9 +16362,190 @@ fn str_replace_all(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
 fn str_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let mut out = require_str_this(vm, this)?;
     for &a in args {
-        out.push_str(&to_string_checked(vm, a)?);
+        let part = to_string_checked(vm, a)?;
+        let next_len = out.len().saturating_add(part.len());
+        if next_len > MAX_JS_STR_BYTES
+            || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(next_len))
+        {
+            check_js_str_len_limit(vm, next_len)?;
+        }
+        out.push_str(&part);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+// ---------- Annex B String.prototype HTML wrapper methods (§B.2.2.2–§B.2.2.14) ----------
+
+fn create_html_tag(
+    vm: &mut Vm,
+    this: Value,
+    tag: &str,
+    attr: Option<(&str, Value)>,
+) -> Result<Value, Value> {
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "String.prototype HTML method called on null or undefined",
+        ));
+    }
+    let s = to_string_checked(vm, this)?;
+    let out = if let Some((attr_name, attr_val)) = attr {
+        let v = to_string_checked(vm, attr_val)?;
+        let mut escaped = String::with_capacity(v.len());
+        for ch in v.chars() {
+            if ch == '"' {
+                escaped.push_str("&quot;");
+            } else {
+                escaped.push(ch);
+            }
+        }
+        format!("<{tag} {attr_name}=\"{escaped}\">{s}</{tag}>")
+    } else {
+        format!("<{tag}>{s}</{tag}>")
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+fn str_html_anchor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "a", Some(("name", args.first().copied().unwrap_or(Value::UNDEFINED))))
+}
+fn str_html_big(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "big", None)
+}
+fn str_html_blink(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "blink", None)
+}
+fn str_html_bold(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "b", None)
+}
+fn str_html_fixed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "tt", None)
+}
+fn str_html_fontcolor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "font", Some(("color", args.first().copied().unwrap_or(Value::UNDEFINED))))
+}
+fn str_html_fontsize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "font", Some(("size", args.first().copied().unwrap_or(Value::UNDEFINED))))
+}
+fn str_html_italics(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "i", None)
+}
+fn str_html_link(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "a", Some(("href", args.first().copied().unwrap_or(Value::UNDEFINED))))
+}
+fn str_html_small(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "small", None)
+}
+fn str_html_strike(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "strike", None)
+}
+fn str_html_sub(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "sub", None)
+}
+fn str_html_sup(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    create_html_tag(vm, this, "sup", None)
+}
+
+fn install_string_html_methods(vm: &mut Vm, str_proto: u32) {
+    const HTML_METHODS: &[(&str, i32, NativeFnPtr)] = &[
+        ("anchor", 1, str_html_anchor),
+        ("big", 0, str_html_big),
+        ("blink", 0, str_html_blink),
+        ("bold", 0, str_html_bold),
+        ("fixed", 0, str_html_fixed),
+        ("fontcolor", 1, str_html_fontcolor),
+        ("fontsize", 1, str_html_fontsize),
+        ("italics", 0, str_html_italics),
+        ("link", 1, str_html_link),
+        ("small", 0, str_html_small),
+        ("strike", 0, str_html_strike),
+        ("sub", 0, str_html_sub),
+        ("sup", 0, str_html_sup),
+    ];
+    for &(name, arity, func) in HTML_METHODS {
+        def_fn_named_len(vm, str_proto, name, arity, func);
+    }
+}
+
+// ---------- Annex B Global `escape` & `unescape` (§B.2.1.1–§B.2.1.2) ----------
+
+fn global_escape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let mut out = String::with_capacity(s.len());
+    for u in s.encode_utf16() {
+        if u < 128 {
+            let b = u as u8;
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/')
+            {
+                out.push(b as char);
+                continue;
+            }
+        }
+        if u < 256 {
+            out.push('%');
+            out.push(HEX[((u >> 4) & 0xF) as usize] as char);
+            out.push(HEX[(u & 0xF) as usize] as char);
+        } else {
+            out.push_str("%u");
+            out.push(HEX[((u >> 12) & 0xF) as usize] as char);
+            out.push(HEX[((u >> 8) & 0xF) as usize] as char);
+            out.push(HEX[((u >> 4) & 0xF) as usize] as char);
+            out.push(HEX[(u & 0xF) as usize] as char);
+        }
+    }
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+}
+
+#[inline]
+fn hex_u16_digit(u: u16) -> Option<u16> {
+    match u {
+        0x30..=0x39 => Some(u - 0x30),
+        0x41..=0x46 => Some(u - 0x41 + 10),
+        0x61..=0x66 => Some(u - 0x61 + 10),
+        _ => None,
+    }
+}
+
+fn global_unescape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len();
+    let mut out_units: Vec<u16> = Vec::with_capacity(len);
+    let mut k = 0usize;
+    while k < len {
+        let c = units[k];
+        if c == b'%' as u16 {
+            if k + 5 < len && units[k + 1] == b'u' as u16 {
+                if let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                    hex_u16_digit(units[k + 2]),
+                    hex_u16_digit(units[k + 3]),
+                    hex_u16_digit(units[k + 4]),
+                    hex_u16_digit(units[k + 5]),
+                ) {
+                    out_units.push((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    k += 6;
+                    continue;
+                }
+            }
+            if k + 2 < len {
+                if let (Some(h0), Some(h1)) = (
+                    hex_u16_digit(units[k + 1]),
+                    hex_u16_digit(units[k + 2]),
+                ) {
+                    out_units.push((h0 << 4) | h1);
+                    k += 3;
+                    continue;
+                }
+            }
+        }
+        out_units.push(c);
+        k += 1;
+    }
+    let decoded = String::from_utf16_lossy(&out_units);
+    Ok(Value::from_str_id(vm.heap.alloc_string(decoded)))
 }
 
 fn str_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -16148,7 +16820,7 @@ fn num_to_fixed(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    let s = if !n.is_finite() {
+    let s = if !n.is_finite() || n.abs() >= 1e21 {
         crate::value::format_js_number(n)
     } else if n == 0.0 {
         let d = digits as usize;
@@ -16161,20 +16833,6 @@ fn num_to_fixed(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         format!("{:.*}", digits as usize, n)
     };
     Ok(Value::from_str_id(vm.heap.alloc_string(s)))
-}
-
-fn normalize_rust_exp(raw: &str) -> String {
-    if let Some(ep) = raw.find('e') {
-        let (mant, exp_part) = raw.split_at(ep);
-        let exp_s = &exp_part[1..];
-        if exp_s.starts_with('-') || exp_s.starts_with('+') {
-            raw.to_owned()
-        } else {
-            format!("{mant}e+{exp_s}")
-        }
-    } else {
-        raw.to_owned()
-    }
 }
 
 fn shortest_decimal_digits_and_exp(abs: f64) -> (String, i32) {
@@ -16202,6 +16860,134 @@ fn shortest_decimal_digits_and_exp(abs: f64) -> (String, i32) {
     }
     let exp = base_exp + int_digits - 1 - (leading_zeros as i32);
     (trimmed.to_owned(), exp)
+}
+
+/// Exact ECMA-262 §21.1.3.2 `Number.prototype.toExponential(d)` formatting with
+/// round-half-away-from-zero (correcting Rust's round-half-to-even on exact decimal midpoints).
+fn format_exp_half_away(x: f64, d: usize) -> String {
+    let neg = x < 0.0;
+    let abs_x = x.abs();
+    let raw = format!("{abs_x:.*e}", d);
+    let Some(ep) = raw.find('e') else {
+        return raw;
+    };
+    let mant_raw = &raw[..ep];
+    let mut exp: i32 = raw[ep + 1..].parse().unwrap_or(0);
+    let mut digits: Vec<u8> = mant_raw.bytes().filter(|&b| b != b'.').collect();
+    if let Some(&last) = digits.last() {
+        // Round-half-to-even can only differ from round-half-away-from-zero when last digit is EVEN
+        // and `abs_x == (D + 0.5) * 10^(exp - d)` is an exact midpoint tie!
+        if ((last - b'0') & 1) == 0 && is_exact_exp_midpoint(abs_x, &digits, exp - d as i32) {
+            let mut carry = 1u8;
+            for b in digits.iter_mut().rev() {
+                let sum = (*b - b'0') + carry;
+                if sum == 10 {
+                    *b = b'0';
+                    carry = 1;
+                } else {
+                    *b = b'0' + sum;
+                    carry = 0;
+                    break;
+                }
+            }
+            if carry != 0 {
+                digits.fill(b'0');
+                digits[0] = b'1';
+                exp += 1;
+            }
+        }
+    }
+    let mut out = String::with_capacity(digits.len() + 8);
+    if neg {
+        out.push('-');
+    }
+    out.push(digits[0] as char);
+    if digits.len() > 1 {
+        out.push('.');
+        for &b in &digits[1..] {
+            out.push(b as char);
+        }
+    }
+    if exp >= 0 {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("e+{exp}"));
+    } else {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("e{exp}"));
+    }
+    out
+}
+
+/// Exact integer test for `2 * abs_x == (2 * D + 1) * 10^p`, where `abs_x = m * 2^e` (`m` odd).
+fn is_exact_exp_midpoint(abs_x: f64, digits: &[u8], p: i32) -> bool {
+    let bits = abs_x.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        ((1u64 << 52) | frac, exp_bits - 1075)
+    };
+    if m == 0 {
+        return false;
+    }
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    // `m * 2^(e + 1) == (2*D + 1) * 2^p * 5^p`: powers of 2 must match since both `m` and `2*D + 1` are odd!
+    if e + 1 != p {
+        return false;
+    }
+    // Build decimal string of `2*D + 1` (strip leading zeros)
+    let mut rhs_dec = Vec::with_capacity(digits.len() + 1);
+    let mut carry = 1u8;
+    for &b in digits.iter().rev() {
+        let v = (b - b'0') * 2 + carry;
+        rhs_dec.push(v % 10);
+        carry = v / 10;
+    }
+    if carry > 0 {
+        rhs_dec.push(carry);
+    }
+    while rhs_dec.len() > 1 && *rhs_dec.last().unwrap() == 0 {
+        rhs_dec.pop();
+    }
+    if p >= 0 {
+        // Need `m == (2*D + 1) * 5^p`. Since `m < 2^53`, `5^p <= m` requires `p <= 22`.
+        if p > 22 {
+            return false;
+        }
+        let mut rhs_val: u128 = 0;
+        for &d in rhs_dec.iter().rev() {
+            rhs_val = rhs_val.saturating_mul(10).saturating_add(d as u128);
+        }
+        let Some(pow5) = 5u128.checked_pow(p as u32) else {
+            return false;
+        };
+        rhs_val.checked_mul(pow5) == Some(m as u128)
+    } else {
+        // Need `m * 5^(-p) == 2*D + 1`. Multiply `m` by 5 `(-p)` times in base 10!
+        let mut lhs_dec = Vec::with_capacity(rhs_dec.len() + 2);
+        let mut tmp = m;
+        while tmp > 0 {
+            lhs_dec.push((tmp % 10) as u8);
+            tmp /= 10;
+        }
+        for _ in 0..(-p) {
+            let mut c = 0u16;
+            for d in lhs_dec.iter_mut() {
+                let v = (*d as u16) * 5 + c;
+                *d = (v % 10) as u8;
+                c = v / 10;
+            }
+            while c > 0 {
+                lhs_dec.push((c % 10) as u8);
+                c /= 10;
+            }
+            if lhs_dec.len() > rhs_dec.len() + 2 {
+                return false;
+            }
+        }
+        lhs_dec == rhs_dec
+    }
 }
 
 fn num_to_exponential(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -16232,7 +17018,7 @@ fn num_to_exponential(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
                 format!("0.{}e+0", "0".repeat(d))
             }
         } else {
-            normalize_rust_exp(&format!("{x:.*e}", d))
+            format_exp_half_away(x, d)
         };
         return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
     }
@@ -16352,12 +17138,12 @@ fn number_is_nan(_vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn global_is_nan(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let n = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let n = to_number_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     Ok(Value::from_bool(n.is_nan()))
 }
 
 fn global_is_finite(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let n = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let n = to_number_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     Ok(Value::from_bool(n.is_finite()))
 }
 
@@ -17498,7 +18284,8 @@ fn json_fast_protos_status_slow(vm: &mut Vm, vm_ptr: usize, epoch: u64) -> (bool
         && vm.heap.get_proto(arr_p) == obj_p
         && !has_to_json(obj_p)
         && !has_to_json(arr_p)
-        && !has_to_json(fn_p);
+        && !has_to_json(fn_p)
+        && !has_to_json(vm.heap.bigint_proto);
 
     let is_native_prop = |vm: &Vm, oid: u32, atom: Atom, expected: NativeFnPtr| -> bool {
         !vm.heap.accessors.contains_key(&(oid, atom))
@@ -17551,9 +18338,9 @@ fn stringify_with_hooks(
     if depth > 256 {
         return Err(throw_error_kind(vm, "TypeError", "Converting circular structure to JSON"));
     }
-    // Step 2: Invoke `.toJSON(key)` if callable on objects (including Date.prototype.toJSON!)
-    if let Some(oid) = val.as_obj_id() {
-        let to_json_fn = get_prop_atom_checked(vm, oid, atoms::TO_JSON)?;
+    // Step 2: Invoke `.toJSON(key)` if callable on objects OR BigInts (ECMA-262 §25.5.2.1!)
+    if val.is_obj() || val.is_bigint() {
+        let to_json_fn = get_val_prop_atom(vm, val, atoms::TO_JSON)?;
         if is_callable(vm, to_json_fn) {
             let kv = Value::from_str_id(vm.heap.alloc_str(key_str));
             val = vm.call_value(to_json_fn, val, &[kv])?;
@@ -17579,7 +18366,7 @@ fn stringify_with_hooks(
                 } else if prim.is_str() {
                     let s = to_string_checked(vm, val)?;
                     val = Value::from_str_id(vm.heap.alloc_string(s));
-                } else if prim.is_bool() {
+                } else if prim.is_bool() || prim.is_bigint() {
                     val = prim;
                 }
             }
@@ -17597,6 +18384,14 @@ fn stringify_with_hooks(
     }
     if let Some(oid) = val.as_obj_id() {
         let obj = vm.heap.objects[oid as usize];
+        if obj.kind == ObjKind::Proxy && crate::proxy_reflect::proxy_is_callable(vm, oid) {
+            return Ok(false);
+        }
+        let is_proxy_arr = if obj.kind == ObjKind::Proxy {
+            crate::proxy_reflect::proxy_is_array(vm, oid)?
+        } else {
+            false
+        };
         match obj.kind {
             ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn => return Ok(false),
             ObjKind::Date => {
@@ -17635,7 +18430,89 @@ fn stringify_with_hooks(
                             out.push_str(ind);
                         }
                     }
-                    let e = get_array_like_elem(vm, val, i as u64)?;
+                    let e = match get_array_like_elem(vm, val, i as u64) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            ancestors.pop();
+                            return Err(err);
+                        }
+                    };
+                    let idx_s = i.to_string();
+                    let mark = out.len();
+                    let ok = stringify_with_hooks(
+                        vm,
+                        val,
+                        &idx_s,
+                        e,
+                        replacer,
+                        indent,
+                        depth + 1,
+                        ancestors,
+                        out,
+                    );
+                    match ok {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            out.truncate(mark);
+                            out.push_str("null");
+                        }
+                        Err(err) => {
+                            ancestors.pop();
+                            return Err(err);
+                        }
+                    }
+                }
+                if let Some(ind) = indent {
+                    out.push('\n');
+                    for _ in 0..depth {
+                        out.push_str(ind);
+                    }
+                }
+                out.push(']');
+                ancestors.pop();
+                return Ok(true);
+            }
+            ObjKind::Proxy | ObjKind::Plain
+                if (obj.kind == ObjKind::Proxy && is_proxy_arr) || oid == vm.heap.array_proto =>
+            {
+                if ancestors.contains(&oid) {
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "Converting circular structure to JSON",
+                    ));
+                }
+                ancestors.push(oid);
+                let len = match read_array_like_len(vm, val) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        ancestors.pop();
+                        return Err(err);
+                    }
+                };
+                if len == 0 {
+                    ancestors.pop();
+                    out.push_str("[]");
+                    return Ok(true);
+                }
+                out.push('[');
+                for i in 0..len {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(ind) = indent {
+                        out.push('\n');
+                        for _ in 0..=depth {
+                            out.push_str(ind);
+                        }
+                    }
+                    let e = match get_array_like_elem(vm, val, i) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            ancestors.pop();
+                            return Err(err);
+                        }
+                    };
                     let idx_s = i.to_string();
                     let mark = out.len();
                     let ok = stringify_with_hooks(
@@ -17685,6 +18562,46 @@ fn stringify_with_hooks(
                         .iter()
                         .map(|s| (s.clone(), vm.interner.intern(s)))
                         .collect(),
+                    _ if obj.kind == ObjKind::Proxy => {
+                        let raw_keys = match crate::proxy_reflect::proxy_own_keys(vm, oid) {
+                            Ok(rk) => rk,
+                            Err(e) => {
+                                ancestors.pop();
+                                return Err(e);
+                            }
+                        };
+                        let a_enum = vm.interner.intern("enumerable");
+                        let mut ks = Vec::with_capacity(raw_keys.len());
+                        for kv in raw_keys {
+                            let Some(sid) = kv.as_str_id() else {
+                                continue;
+                            };
+                            let desc = match crate::proxy_reflect::proxy_get_own_prop_desc(
+                                vm, oid, kv,
+                            ) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    ancestors.pop();
+                                    return Err(e);
+                                }
+                            };
+                            if let Some(desc_oid) = desc.as_obj_id() {
+                                let ev = match get_prop_atom_checked(vm, desc_oid, a_enum) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        ancestors.pop();
+                                        return Err(e);
+                                    }
+                                };
+                                if vm.is_truthy(ev) {
+                                    let s = vm.heap.str_ref(sid).to_owned();
+                                    let atom = vm.interner.intern(&s);
+                                    ks.push((s, atom));
+                                }
+                            }
+                        }
+                        ks
+                    }
                     _ => {
                         let ordered = own_property_keys_ordered(vm, oid, false);
                         let mut ks = Vec::with_capacity(ordered.len());
@@ -17977,10 +18894,16 @@ fn map_group_by(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
         if let Some(&idx) = vm.heap.maps[mid].index.get(&kh) {
             let arr_oid = vm.heap.maps[mid].entries[idx].1.as_obj_id().unwrap();
             let aid = vm.heap.objects[arr_oid as usize].extra as usize;
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(std::mem::size_of::<Value>());
+            }
             vm.heap.arrays[aid].push(item);
             vm.heap.sync_array_header(aid);
         } else {
             let arr_oid = vm.heap.alloc_array(vec![item]);
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(48);
+            }
             let m = &mut vm.heap.maps[mid];
             let idx = m.entries.len();
             m.entries.push((key, Value::from_obj_id(arr_oid)));
@@ -18052,9 +18975,128 @@ fn map_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
 fn map_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let mid = get_map_id(vm, this)?;
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let jit_info = resolve_jit_chunk(vm, cb);
+    if jit_info.is_none() && !is_callable(vm, cb) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Map.prototype.forEach callback is not a function",
+        ));
+    }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let entries = vm.heap.maps[mid].entries.clone();
-    for (k, v) in entries {
+    let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+    let mut i = 0usize;
+
+    if jit_fn.is_none() {
+        let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
+        while i < vm.heap.maps[mid].entries.len() {
+            let (k, v) = vm.heap.maps[mid].entries[i];
+            i += 1;
+            if k == Value::EMPTY {
+                continue;
+            }
+            vm.call_value(cb, this_arg, &[v, k, this])?;
+            if checks_left > 0 {
+                checks_left -= 1;
+                if let Some((_, c)) = jit_info {
+                    if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        jit_fn = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
+        if i < vm.heap.maps[mid].entries.len() {
+            let prev = enter_jit_closure(vm, cb_oid);
+            let mut err: Option<Value> = None;
+            let mut bailed: Option<(Value, Value)> = None;
+            match entry {
+                JitHofEntry::Fn1(f1) => {
+                    while i < vm.heap.maps[mid].entries.len() {
+                        let (k, v) = vm.heap.maps[mid].entries[i];
+                        i += 1;
+                        if k == Value::EMPTY {
+                            continue;
+                        }
+                        let ret_bits = f1(vm as *mut Vm, v.bits());
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some((k, v));
+                            break;
+                        }
+                    }
+                }
+                JitHofEntry::Cmp2(f2) => {
+                    while i < vm.heap.maps[mid].entries.len() {
+                        let (k, v) = vm.heap.maps[mid].entries[i];
+                        i += 1;
+                        if k == Value::EMPTY {
+                            continue;
+                        }
+                        let ret_bits = f2(vm as *mut Vm, v.bits(), k.bits());
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some((k, v));
+                            break;
+                        }
+                    }
+                }
+                JitHofEntry::Generic(f) => {
+                    let this_bits = this_arg.bits();
+                    let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
+                    while i < vm.heap.maps[mid].entries.len() {
+                        let (k, v) = vm.heap.maps[mid].entries[i];
+                        i += 1;
+                        if k == Value::EMPTY {
+                            continue;
+                        }
+                        call_args[0] = v;
+                        call_args[1] = k;
+                        let ret_bits = f(
+                            vm as *mut Vm,
+                            this_bits,
+                            call_args.as_ptr() as *const u64,
+                            3,
+                        );
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some((k, v));
+                            break;
+                        }
+                    }
+                }
+            }
+            leave_jit_closure(vm, prev);
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some((k, v)) = bailed {
+                vm.call_value(cb, this_arg, &[v, k, this])?;
+            }
+        }
+    }
+
+    while i < vm.heap.maps[mid].entries.len() {
+        let (k, v) = vm.heap.maps[mid].entries[i];
+        i += 1;
         if k != Value::EMPTY {
             vm.call_value(cb, this_arg, &[v, k, this])?;
         }
@@ -18187,9 +19229,128 @@ fn set_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
 fn set_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = get_set_id(vm, this)?;
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let jit_info = resolve_jit_chunk(vm, cb);
+    if jit_info.is_none() && !is_callable(vm, cb) {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Set.prototype.forEach callback is not a function",
+        ));
+    }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let items = vm.heap.sets[sid].items.clone();
-    for v in items {
+    let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+    let mut i = 0usize;
+
+    if jit_fn.is_none() {
+        let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
+        while i < vm.heap.sets[sid].items.len() {
+            let v = vm.heap.sets[sid].items[i];
+            i += 1;
+            if v == Value::EMPTY {
+                continue;
+            }
+            vm.call_value(cb, this_arg, &[v, v, this])?;
+            if checks_left > 0 {
+                checks_left -= 1;
+                if let Some((_, c)) = jit_info {
+                    if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        jit_fn = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
+        if i < vm.heap.sets[sid].items.len() {
+            let prev = enter_jit_closure(vm, cb_oid);
+            let mut err: Option<Value> = None;
+            let mut bailed: Option<Value> = None;
+            match entry {
+                JitHofEntry::Fn1(f1) => {
+                    while i < vm.heap.sets[sid].items.len() {
+                        let v = vm.heap.sets[sid].items[i];
+                        i += 1;
+                        if v == Value::EMPTY {
+                            continue;
+                        }
+                        let ret_bits = f1(vm as *mut Vm, v.bits());
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some(v);
+                            break;
+                        }
+                    }
+                }
+                JitHofEntry::Cmp2(f2) => {
+                    while i < vm.heap.sets[sid].items.len() {
+                        let v = vm.heap.sets[sid].items[i];
+                        i += 1;
+                        if v == Value::EMPTY {
+                            continue;
+                        }
+                        let ret_bits = f2(vm as *mut Vm, v.bits(), v.bits());
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some(v);
+                            break;
+                        }
+                    }
+                }
+                JitHofEntry::Generic(f) => {
+                    let this_bits = this_arg.bits();
+                    let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
+                    while i < vm.heap.sets[sid].items.len() {
+                        let v = vm.heap.sets[sid].items[i];
+                        i += 1;
+                        if v == Value::EMPTY {
+                            continue;
+                        }
+                        call_args[0] = v;
+                        call_args[1] = v;
+                        let ret_bits = f(
+                            vm as *mut Vm,
+                            this_bits,
+                            call_args.as_ptr() as *const u64,
+                            3,
+                        );
+                        if ret_bits == JIT_EXCEPTION_BITS {
+                            let e = Value::from_bits(vm.pending_exception_bits);
+                            vm.pending_exception_bits = 0;
+                            err = Some(e);
+                            break;
+                        }
+                        if ret_bits == crate::JIT_BAILOUT_BITS {
+                            bailed = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+            leave_jit_closure(vm, prev);
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some(v) = bailed {
+                vm.call_value(cb, this_arg, &[v, v, this])?;
+            }
+        }
+    }
+
+    while i < vm.heap.sets[sid].items.len() {
+        let v = vm.heap.sets[sid].items[i];
+        i += 1;
         if v != Value::EMPTY {
             vm.call_value(cb, this_arg, &[v, v, this])?;
         }
@@ -20092,7 +21253,7 @@ fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCapability,
 }
 
 /// ECMA-262 §27.2.4.7.1 `PromiseResolve(C, x)`.
-fn promise_resolve_es(vm: &mut Vm, ctor: Value, x: Value) -> Result<Value, Value> {
+pub(crate) fn promise_resolve_es(vm: &mut Vm, ctor: Value, x: Value) -> Result<Value, Value> {
     if !ctor.is_obj() {
         return Err(throw_error_kind(vm, "TypeError", "Promise.resolve called on non-object"));
     }
@@ -21163,7 +22324,7 @@ pub fn is_promise_handled(vm: &Vm, oid: u32) -> bool {
     internal_map_get_u32(vm, STORE_PROM_HANDLED, oid).is_some()
 }
 
-fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(oid) = this.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Promise.prototype.then called on non-Promise"));
     };
@@ -22773,7 +23934,92 @@ fn regexp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         Some(compiled),
         shape,
     );
+    let is_subclass = !new_target.is_undefined()
+        && vm.get_global(atoms::REGEXP) != Some(new_target);
+    if is_subclass {
+        let a_no_legacy = vm.interner.intern("\x01re_no_legacy");
+        vm.heap.set_own_prop(oid, a_no_legacy, Value::TRUE);
+    }
     Ok(Value::from_obj_id(oid))
+}
+
+fn regexp_compile(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method RegExp.prototype.compile called on incompatible receiver",
+        ));
+    };
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind != ObjKind::RegExp {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Method RegExp.prototype.compile called on incompatible receiver",
+        ));
+    }
+    let a_no_legacy = vm.interner.intern("\x01re_no_legacy");
+    if vm.heap.get_proto(oid) != vm.heap.regexp_proto
+        || vm.heap.get_own_prop(oid, a_no_legacy).is_some()
+    {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "RegExp.prototype.compile cannot be called on a subclass or cross-realm RegExp",
+        ));
+    }
+    let ex = obj.extra as usize;
+    let pattern = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let flags = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let (p_str, f_str) = if let Some(p_oid) = pattern.as_obj_id() {
+        let p_obj = vm.heap.objects[p_oid as usize];
+        if p_obj.kind == ObjKind::RegExp {
+            if !flags.is_undefined() {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "Cannot supply flags when constructing one RegExp from another",
+                ));
+            }
+            let p_ex = p_obj.extra as usize;
+            (
+                vm.heap.regexps[p_ex].pattern.to_string(),
+                vm.heap.regexps[p_ex].flags.to_string(),
+            )
+        } else {
+            let p = to_string_checked(vm, pattern)?;
+            let f = if flags.is_undefined() {
+                String::new()
+            } else {
+                to_string_checked(vm, flags)?
+            };
+            (p, f)
+        }
+    } else {
+        let p = if pattern.is_undefined() {
+            String::new()
+        } else {
+            to_string_checked(vm, pattern)?
+        };
+        let f = if flags.is_undefined() {
+            String::new()
+        } else {
+            to_string_checked(vm, flags)?
+        };
+        (p, f)
+    };
+    let compiled = regexp_engine::CompiledRegex::compile(&p_str, &f_str)
+        .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+    let canonical_flags = compiled.flags.canonical();
+    vm.heap.regexps[ex].pattern = p_str.into_boxed_str();
+    vm.heap.regexps[ex].flags = canonical_flags.into_boxed_str();
+    if ex < vm.heap.regexp_compiled.len() {
+        vm.heap.regexp_compiled[ex] = Some(compiled);
+    }
+    set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+    vm.heap.regexps[ex].last_index = 0;
+    Ok(this)
 }
 
 fn regexp_source_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -23557,9 +24803,13 @@ fn regexp_get_substitution(
 ) -> Result<String, Value> {
     let bytes = tmpl.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len);
+    let budget = max_str_budget(vm);
+    let mut out = String::with_capacity(len.min(budget));
     let mut i = 0usize;
     while i < len {
+        if out.len() > budget {
+            check_js_str_len_limit(vm, out.len())?;
+        }
         if bytes[i] != b'$' || i + 1 >= len {
             let ch = tmpl[i..].chars().next().unwrap();
             out.push(ch);
@@ -24497,11 +25747,9 @@ fn regexp_sym_replace_direct(
                     let repl_empty = r_sid == 0;
                     let repl_bytes = vm.heap.strings[r_sid as usize].as_bytes();
                     let s_len = vm.heap.strings[s_sid as usize].len();
-                    let oom_safe = vm.heap.max_heap_bytes == 0
-                        || repl_empty
-                        || !vm
-                            .heap
-                            .would_exceed_memory_limit(s_len.saturating_mul(repl_bytes.len()));
+                    let budget = max_str_budget(vm);
+                    let oom_safe = repl_empty
+                        || s_len.saturating_mul(repl_bytes.len()) <= budget;
                     let can_fast =
                         oom_safe && (repl_empty || find_byte_fast(repl_bytes, b'$').is_none());
                     if can_fast {
@@ -24562,31 +25810,87 @@ fn regexp_sym_replace_direct(
                         return Ok(arg0);
                     }
                     let s_len = vm.heap.strings[s_sid as usize].len();
-                    let mut out = String::with_capacity(s_len);
+                    let budget = max_str_budget(vm);
+                    let mut out = String::with_capacity(s_len.min(budget));
                     let mut cursor = 0usize;
                     let roots_base = vm.temp_roots.len();
                     vm.temp_roots.push(arg0);
                     vm.temp_roots.push(repl_arg);
+                    let jit_info = resolve_jit_chunk(vm, repl_arg);
+                    let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+                    let mut checks_left = if jit_fn.is_none() && jit_info.is_some() {
+                        vm.jit_threshold.saturating_add(1)
+                    } else {
+                        0
+                    };
                     for (bs, be, u16_pos) in matches {
                         if bs > cursor {
                             let s = vm.heap.strings[s_sid as usize].as_str();
                             out.push_str(unsafe { s.get_unchecked(cursor..bs) });
                         }
                         let matched_sid = vm.heap.alloc_str_slice_from_parent(s_sid, bs, be);
+                        let matched_val = Value::from_str_id(matched_sid);
                         let pos_val = if u16_pos <= i32::MAX as usize {
                             Value::from_int(u16_pos as i32)
                         } else {
                             Value::from_number(u16_pos as f64)
                         };
-                        let call_args = [Value::from_str_id(matched_sid), pos_val, arg0];
-                        let rv = match vm.call_value(repl_arg, Value::UNDEFINED, &call_args) {
-                            Ok(v) => v,
-                            Err(e) => {
+                        let call_args = [matched_val, pos_val, arg0];
+                        let rv = if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
+                            let prev = enter_jit_closure(vm, cb_oid);
+                            let ret_bits = match entry {
+                                JitHofEntry::Fn1(f1) => f1(vm as *mut Vm, matched_val.bits()),
+                                JitHofEntry::Cmp2(f2) => {
+                                    f2(vm as *mut Vm, matched_val.bits(), pos_val.bits())
+                                }
+                                JitHofEntry::Generic(f) => f(
+                                    vm as *mut Vm,
+                                    Value::UNDEFINED.bits(),
+                                    call_args.as_ptr() as *const u64,
+                                    3,
+                                ),
+                            };
+                            leave_jit_closure(vm, prev);
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
                                 vm.temp_roots.truncate(roots_base);
                                 return Err(e);
+                            } else if ret_bits == crate::JIT_BAILOUT_BITS {
+                                jit_fn = None;
+                                match vm.call_value(repl_arg, Value::UNDEFINED, &call_args) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        vm.temp_roots.truncate(roots_base);
+                                        return Err(e);
+                                    }
+                                }
+                            } else {
+                                Value::from_bits(ret_bits)
                             }
+                        } else {
+                            let r = match vm.call_value(repl_arg, Value::UNDEFINED, &call_args) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    vm.temp_roots.truncate(roots_base);
+                                    return Err(e);
+                                }
+                            };
+                            if checks_left > 0 {
+                                checks_left -= 1;
+                                if let Some((_, c)) = jit_info {
+                                    jit_fn = resolve_jit_hof_entry(vm, c);
+                                }
+                            }
+                            r
                         };
                         if let Some(rv_sid) = rv.as_str_id() {
+                            let piece_len = vm.heap.strings[rv_sid as usize].len();
+                            let next_len = out.len().saturating_add(piece_len);
+                            if next_len > budget {
+                                vm.temp_roots.truncate(roots_base);
+                                return Err(make_str_len_limit_err(vm, next_len));
+                            }
                             out.push_str(vm.heap.strings[rv_sid as usize].as_str());
                         } else {
                             let r_owned = match to_string_checked(vm, rv) {
@@ -24596,19 +25900,12 @@ fn regexp_sym_replace_direct(
                                     return Err(e);
                                 }
                             };
+                            let next_len = out.len().saturating_add(r_owned.len());
+                            if next_len > budget {
+                                vm.temp_roots.truncate(roots_base);
+                                check_js_str_len_limit(vm, next_len)?;
+                            }
                             out.push_str(&r_owned);
-                        }
-                        if vm.heap.max_heap_bytes != 0
-                            && vm.heap.would_exceed_memory_limit(out.len())
-                        {
-                            vm.temp_roots.truncate(roots_base);
-                            let used = vm.heap.allocated_bytes.saturating_add(out.len());
-                            return Err(vm.trigger_termination(
-                                crate::sandbox::TerminationReason::OutOfMemory {
-                                    used_bytes: used,
-                                    limit_bytes: vm.heap.max_heap_bytes,
-                                },
-                            ));
                         }
                         cursor = be;
                     }
@@ -24715,11 +26012,19 @@ fn regexp_sym_replace_direct(
                     } else if sticky {
                         vm.heap.regexps[ex].last_index = last_end;
                     }
-                    let mut out = String::with_capacity(s_len);
+                    let budget = max_str_budget(vm);
+                    let mut out = String::with_capacity(s_len.min(budget));
                     let mut cursor = 0usize;
                     let roots_base = vm.temp_roots.len();
                     vm.temp_roots.push(arg0);
                     vm.temp_roots.push(repl_arg);
+                    let jit_info = resolve_jit_chunk(vm, repl_arg);
+                    let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+                    let mut checks_left = if jit_fn.is_none() && jit_info.is_some() {
+                        vm.jit_threshold.saturating_add(1)
+                    } else {
+                        0
+                    };
                     let mut call_args: Vec<Value> = Vec::with_capacity(8);
                     for (ms, me, c0, c1) in spans {
                         call_args.clear();
@@ -24743,7 +26048,41 @@ fn regexp_sym_replace_direct(
                         call_args.push(arg0);
                         let args_root_mark = vm.temp_roots.len();
                         vm.temp_roots.extend_from_slice(&call_args);
-                        let rv = vm.call_value(repl_arg, Value::UNDEFINED, &call_args);
+                        let rv = if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
+                            let prev = enter_jit_closure(vm, cb_oid);
+                            let ret_bits = match entry {
+                                JitHofEntry::Fn1(f1) => f1(vm as *mut Vm, call_args[0].bits()),
+                                JitHofEntry::Cmp2(f2) => {
+                                    f2(vm as *mut Vm, call_args[0].bits(), call_args[1].bits())
+                                }
+                                JitHofEntry::Generic(f) => f(
+                                    vm as *mut Vm,
+                                    Value::UNDEFINED.bits(),
+                                    call_args.as_ptr() as *const u64,
+                                    call_args.len() as u32,
+                                ),
+                            };
+                            leave_jit_closure(vm, prev);
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                Err(e)
+                            } else if ret_bits == crate::JIT_BAILOUT_BITS {
+                                jit_fn = None;
+                                vm.call_value(repl_arg, Value::UNDEFINED, &call_args)
+                            } else {
+                                Ok(Value::from_bits(ret_bits))
+                            }
+                        } else {
+                            let r = vm.call_value(repl_arg, Value::UNDEFINED, &call_args);
+                            if checks_left > 0 {
+                                checks_left -= 1;
+                                if let Some((_, c)) = jit_info {
+                                    jit_fn = resolve_jit_hof_entry(vm, c);
+                                }
+                            }
+                            r
+                        };
                         vm.temp_roots.truncate(args_root_mark);
                         let rv = match rv {
                             Ok(v) => v,
@@ -24753,8 +26092,9 @@ fn regexp_sym_replace_direct(
                             }
                         };
                         let r_str_owned;
-                        let r_slice: &str = if let Some(rv_sid) = rv.as_str_id() {
-                            vm.heap.strings[rv_sid as usize].as_str()
+                        let r_len = if let Some(rv_sid) = rv.as_str_id() {
+                            r_str_owned = String::new();
+                            vm.heap.strings[rv_sid as usize].len()
                         } else {
                             r_str_owned = match to_string_checked(vm, rv) {
                                 Ok(rs) => rs,
@@ -24763,25 +26103,25 @@ fn regexp_sym_replace_direct(
                                     return Err(e);
                                 }
                             };
-                            &r_str_owned
+                            r_str_owned.len()
                         };
                         if ms >= cursor {
+                            let next_len = out
+                                .len()
+                                .saturating_add(ms - cursor)
+                                .saturating_add(r_len);
+                            if next_len > budget {
+                                vm.temp_roots.truncate(roots_base);
+                                return Err(make_str_len_limit_err(vm, next_len));
+                            }
                             let s = vm.heap.strings[s_sid as usize].as_str();
                             out.push_str(unsafe { s.get_unchecked(cursor..ms) });
-                            out.push_str(r_slice);
+                            if let Some(rv_sid) = rv.as_str_id() {
+                                out.push_str(vm.heap.strings[rv_sid as usize].as_str());
+                            } else {
+                                out.push_str(&r_str_owned);
+                            }
                             cursor = me;
-                        }
-                        if vm.heap.max_heap_bytes != 0
-                            && vm.heap.would_exceed_memory_limit(out.len())
-                        {
-                            vm.temp_roots.truncate(roots_base);
-                            let used = vm.heap.allocated_bytes.saturating_add(out.len());
-                            return Err(vm.trigger_termination(
-                                crate::sandbox::TerminationReason::OutOfMemory {
-                                    used_bytes: used,
-                                    limit_bytes: vm.heap.max_heap_bytes,
-                                },
-                            ));
                         }
                     }
                     vm.temp_roots.truncate(roots_base);
@@ -24800,6 +26140,7 @@ fn regexp_sym_replace_direct(
             // Fast Path 4: Full ASCII string-replacement engine
             if repl_is_str && is_ascii {
                 let r_sid = repl_arg.as_str_id().unwrap();
+                let budget = max_str_budget(vm);
                 enum ReplacePlan {
                     NoMatch {
                         update_li: bool,
@@ -24815,6 +26156,7 @@ fn regexp_sym_replace_direct(
                         li: usize,
                         out: String,
                     },
+                    Overflow(usize),
                 }
                 let plan = {
                     let compiled = unsafe {
@@ -24852,60 +26194,109 @@ fn regexp_sym_replace_direct(
                                 None
                             };
                             if let Some((mut ms2, mut me2)) = second {
-                                let mut out =
-                                    String::with_capacity(s.len().saturating_add(repl.len() * 2));
-                                out.push_str(&s[..ms]);
-                                out.push_str(repl);
-                                let mut cursor = me;
-                                loop {
-                                    out.push_str(&s[cursor..ms2]);
+                                let mut out = String::with_capacity(
+                                    s.len().saturating_add(repl.len() * 2).min(budget),
+                                );
+                                let init_len = ms.saturating_add(repl.len());
+                                if init_len > budget {
+                                    ReplacePlan::Overflow(init_len)
+                                } else {
+                                    out.push_str(&s[..ms]);
                                     out.push_str(repl);
-                                    cursor = me2;
-                                    let next_pos = if me2 == ms2 {
-                                        if me2 >= bytes.len() {
+                                    let mut cursor = me;
+                                    let mut overflow: Option<usize> = None;
+                                    loop {
+                                        let next_len = out
+                                            .len()
+                                            .saturating_add(ms2 - cursor)
+                                            .saturating_add(repl.len());
+                                        if next_len > budget {
+                                            overflow = Some(next_len);
                                             break;
                                         }
-                                        me2 + 1
+                                        out.push_str(&s[cursor..ms2]);
+                                        out.push_str(repl);
+                                        cursor = me2;
+                                        let next_pos = if me2 == ms2 {
+                                            if me2 >= bytes.len() {
+                                                break;
+                                            }
+                                            me2 + 1
+                                        } else {
+                                            me2
+                                        };
+                                        let Some((ns, ne)) =
+                                            compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                                        else {
+                                            break;
+                                        };
+                                        ms2 = ns;
+                                        me2 = ne;
+                                    }
+                                    if let Some(need) = overflow {
+                                        ReplacePlan::Overflow(need)
                                     } else {
-                                        me2
-                                    };
-                                    let Some((ns, ne)) =
-                                        compiled.find_ascii_bounds(bytes, next_pos, sticky)
-                                    else {
-                                        break;
-                                    };
-                                    ms2 = ns;
-                                    me2 = ne;
-                                }
-                                out.push_str(&s[cursor..]);
-                                ReplacePlan::Owned {
-                                    update_li,
-                                    li: 0,
-                                    out,
+                                        let final_len =
+                                            out.len().saturating_add(s.len() - cursor);
+                                        if final_len > budget {
+                                            ReplacePlan::Overflow(final_len)
+                                        } else {
+                                            out.push_str(&s[cursor..]);
+                                            ReplacePlan::Owned {
+                                                update_li,
+                                                li: 0,
+                                                out,
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
-                                let li = if global {
-                                    0
-                                } else if sticky {
-                                    me
+                                let single_len = ms
+                                    .saturating_add(repl.len())
+                                    .saturating_add(s.len() - me);
+                                if single_len > budget {
+                                    ReplacePlan::Overflow(single_len)
                                 } else {
-                                    0
-                                };
-                                ReplacePlan::Single3Part {
-                                    update_li,
-                                    li,
-                                    ms,
-                                    me,
+                                    let li = if global {
+                                        0
+                                    } else if sticky {
+                                        me
+                                    } else {
+                                        0
+                                    };
+                                    ReplacePlan::Single3Part {
+                                        update_li,
+                                        li,
+                                        ms,
+                                        me,
+                                    }
                                 }
                             }
                         } else {
                             ReplacePlan::NoMatch { update_li }
                         }
                     } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
-                        let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                        let mut out = String::with_capacity(
+                            s.len().saturating_add(repl.len()).min(budget),
+                        );
                         let mut cursor = 0usize;
-                        let mut last_end;
+                        let mut last_end = 0usize;
+                        let mut overflow: Option<usize> = None;
                         loop {
+                            let est = estimate_expanded_ascii_len(
+                                repl,
+                                s.len(),
+                                &m,
+                                &compiled.group_names,
+                            );
+                            let next_len = out
+                                .len()
+                                .saturating_add(m.start - cursor)
+                                .saturating_add(est);
+                            if next_len > budget {
+                                overflow = Some(next_len);
+                                break;
+                            }
                             out.push_str(&s[cursor..m.start]);
                             regexp_engine::push_expanded_ascii(
                                 &mut out,
@@ -24932,18 +26323,27 @@ fn regexp_sym_replace_direct(
                             };
                             m = nm;
                         }
-                        out.push_str(&s[cursor..]);
-                        let li = if global {
-                            0
-                        } else if sticky {
-                            last_end
+                        if let Some(need) = overflow {
+                            ReplacePlan::Overflow(need)
                         } else {
-                            0
-                        };
-                        ReplacePlan::Owned {
-                            update_li,
-                            li,
-                            out,
+                            let final_len = out.len().saturating_add(s.len() - cursor);
+                            if final_len > budget {
+                                ReplacePlan::Overflow(final_len)
+                            } else {
+                                out.push_str(&s[cursor..]);
+                                let li = if global {
+                                    0
+                                } else if sticky {
+                                    last_end
+                                } else {
+                                    0
+                                };
+                                ReplacePlan::Owned {
+                                    update_li,
+                                    li,
+                                    out,
+                                }
+                            }
                         }
                     } else {
                         ReplacePlan::NoMatch { update_li }
@@ -24952,6 +26352,10 @@ fn regexp_sym_replace_direct(
                 regexp_engine::check_regexp_step_limit(vm)?;
 
                 return match plan {
+                    ReplacePlan::Overflow(need) => {
+                        check_js_str_len_limit(vm, need)?;
+                        unreachable!()
+                    }
                     ReplacePlan::NoMatch { update_li } => {
                         if update_li && vm.heap.regexps[ex].last_index != 0 {
                             vm.heap.regexps[ex].last_index = 0;
@@ -25123,13 +26527,30 @@ fn regexp_sym_replace_direct(
             )?
         };
         if position >= next_source_pos {
-            accumulated.push_str(&slice_utf16_str(&s_str, next_source_pos, position));
+            let gap = slice_utf16_str(&s_str, next_source_pos, position);
+            let next_len = accumulated
+                .len()
+                .saturating_add(gap.len())
+                .saturating_add(replacement.len());
+            if next_len > MAX_JS_STR_BYTES
+                || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(next_len))
+            {
+                check_js_str_len_limit(vm, next_len)?;
+            }
+            accumulated.push_str(&gap);
             accumulated.push_str(&replacement);
             next_source_pos = position.saturating_add(matched_u16_len);
         }
     }
     if next_source_pos < s_u16_len {
-        accumulated.push_str(&slice_utf16_str(&s_str, next_source_pos, s_u16_len));
+        let tail = slice_utf16_str(&s_str, next_source_pos, s_u16_len);
+        let final_len = accumulated.len().saturating_add(tail.len());
+        if final_len > MAX_JS_STR_BYTES
+            || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(final_len))
+        {
+            check_js_str_len_limit(vm, final_len)?;
+        }
+        accumulated.push_str(&tail);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(accumulated)))
 }
@@ -25204,10 +26625,12 @@ pub(crate) fn str_replace_fast_jit(
             }
             return Some(this);
         }
+        let budget = max_str_budget(vm);
         enum JitRepPlan {
             NoMatch { update_li: bool },
             Single3Part { update_li: bool, li: usize, ms: usize, me: usize },
             Owned { update_li: bool, li: usize, out: String },
+            Bailout,
         }
         let plan = {
             let compiled = unsafe {
@@ -25239,31 +26662,49 @@ pub(crate) fn str_replace_fast_jit(
                         None
                     };
                     if let Some((mut ms2, mut me2)) = second {
-                        let mut out =
-                            String::with_capacity(s.len().saturating_add(repl.len() * 2));
-                        out.push_str(&s[..ms]);
-                        out.push_str(repl);
-                        let mut cursor = me;
-                        loop {
-                            out.push_str(&s[cursor..ms2]);
+                        if ms.saturating_add(repl.len()) > budget {
+                            JitRepPlan::Bailout
+                        } else {
+                            let mut out = String::with_capacity(
+                                s.len().saturating_add(repl.len() * 2).min(budget),
+                            );
+                            out.push_str(&s[..ms]);
                             out.push_str(repl);
-                            cursor = me2;
-                            let next_pos = if me2 == ms2 {
-                                if me2 >= bytes.len() { break; }
-                                me2 + 1
+                            let mut cursor = me;
+                            let mut bailed = false;
+                            loop {
+                                if out.len().saturating_add(ms2 - cursor).saturating_add(repl.len())
+                                    > budget
+                                {
+                                    bailed = true;
+                                    break;
+                                }
+                                out.push_str(&s[cursor..ms2]);
+                                out.push_str(repl);
+                                cursor = me2;
+                                let next_pos = if me2 == ms2 {
+                                    if me2 >= bytes.len() { break; }
+                                    me2 + 1
+                                } else {
+                                    me2
+                                };
+                                let Some((ns, ne)) =
+                                    compiled.find_ascii_bounds(bytes, next_pos, sticky)
+                                else {
+                                    break;
+                                };
+                                ms2 = ns;
+                                me2 = ne;
+                            }
+                            if bailed || out.len().saturating_add(s.len() - cursor) > budget {
+                                JitRepPlan::Bailout
                             } else {
-                                me2
-                            };
-                            let Some((ns, ne)) =
-                                compiled.find_ascii_bounds(bytes, next_pos, sticky)
-                            else {
-                                break;
-                            };
-                            ms2 = ns;
-                            me2 = ne;
+                                out.push_str(&s[cursor..]);
+                                JitRepPlan::Owned { update_li, li: 0, out }
+                            }
                         }
-                        out.push_str(&s[cursor..]);
-                        JitRepPlan::Owned { update_li, li: 0, out }
+                    } else if ms.saturating_add(repl.len()).saturating_add(s.len() - me) > budget {
+                        JitRepPlan::Bailout
                     } else {
                         let li = if global { 0 } else if sticky { me } else { 0 };
                         JitRepPlan::Single3Part { update_li, li, ms, me }
@@ -25272,10 +26713,18 @@ pub(crate) fn str_replace_fast_jit(
                     JitRepPlan::NoMatch { update_li }
                 }
             } else if let Some(mut m) = compiled.find_ascii(bytes, start_pos, sticky) {
-                let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
+                let mut out =
+                    String::with_capacity(s.len().saturating_add(repl.len()).min(budget));
                 let mut cursor = 0usize;
-                let mut last_end;
+                let mut last_end = 0usize;
+                let mut bailed = false;
                 loop {
+                    let est =
+                        estimate_expanded_ascii_len(repl, s.len(), &m, &compiled.group_names);
+                    if out.len().saturating_add(m.start - cursor).saturating_add(est) > budget {
+                        bailed = true;
+                        break;
+                    }
                     out.push_str(&s[cursor..m.start]);
                     regexp_engine::push_expanded_ascii(
                         &mut out,
@@ -25300,14 +26749,19 @@ pub(crate) fn str_replace_fast_jit(
                     };
                     m = nm;
                 }
-                out.push_str(&s[cursor..]);
-                let li = if global { 0 } else if sticky { last_end } else { 0 };
-                JitRepPlan::Owned { update_li, li, out }
+                if bailed || out.len().saturating_add(s.len() - cursor) > budget {
+                    JitRepPlan::Bailout
+                } else {
+                    out.push_str(&s[cursor..]);
+                    let li = if global { 0 } else if sticky { last_end } else { 0 };
+                    JitRepPlan::Owned { update_li, li, out }
+                }
             } else {
                 JitRepPlan::NoMatch { update_li }
             }
         };
         return Some(match plan {
+            JitRepPlan::Bailout => return None,
             JitRepPlan::NoMatch { update_li } => {
                 if update_li && vm.heap.regexps[ex].last_index != 0 {
                     vm.heap.regexps[ex].last_index = 0;
@@ -26339,6 +27793,13 @@ fn structured_clone_inner(
             for e in elems {
                 cloned_elems.push(structured_clone_inner(vm, e, seen, depth + 1)?);
             }
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(
+                    cloned_elems
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                );
+            }
             vm.heap.arrays[new_aid] = cloned_elems;
             vm.heap.sync_array_header(new_aid);
             for (slot, atom) in prop_order.into_iter().enumerate() {
@@ -26357,6 +27818,9 @@ fn structured_clone_inner(
                 .collect();
             let new_mid = vm.heap.maps.len() as u32;
             vm.heap.maps.push(MapData::default());
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(entries.len().saturating_mul(48));
+            }
             let new_oid = vm.heap.alloc_obj(vm.heap.map_root_shape, ObjKind::Map, new_mid);
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);
@@ -26385,6 +27849,9 @@ fn structured_clone_inner(
                 .collect();
             let new_sid = vm.heap.sets.len() as u32;
             vm.heap.sets.push(SetData::default());
+            if vm.heap.max_heap_bytes != 0 {
+                vm.heap.charge_bytes(items.len().saturating_mul(32));
+            }
             let new_oid = vm.heap.alloc_obj(vm.heap.set_root_shape, ObjKind::Set, new_sid);
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);

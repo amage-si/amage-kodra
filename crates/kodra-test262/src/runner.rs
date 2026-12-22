@@ -57,21 +57,36 @@ pub fn read_file_lossy(path: &Path) -> Result<String, std::io::Error> {
     })
 }
 
-pub fn load_harness_cache(root: &Path) -> FxHashMap<String, String> {
-    let mut cache = FxHashMap::default();
-    let harness_dir = root.join("harness");
-    if let Ok(entries) = fs::read_dir(&harness_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("js") {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if let Ok(src) = read_file_lossy(&path) {
-                        cache.insert(name.to_owned(), src);
-                    }
+fn collect_harness_files(
+    harness_root: &Path,
+    dir: &Path,
+    cache: &mut FxHashMap<String, String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_harness_files(harness_root, &path, cache);
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("js") {
+            if let Ok(rel) = path.strip_prefix(harness_root) {
+                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(src) = read_file_lossy(&path) {
+                    cache.insert(rel_key, src);
                 }
             }
         }
     }
+}
+
+pub fn load_harness_cache(root: &Path) -> FxHashMap<String, String> {
+    let mut cache = FxHashMap::default();
+    let harness_dir = root.join("harness");
+    collect_harness_files(&harness_dir, &harness_dir, &mut cache);
     cache
 }
 

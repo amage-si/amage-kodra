@@ -696,6 +696,139 @@ fn native_module_dynamic_import(
     dynamic_import_with_referrer(vm, spec_val, opts_val, referrer.as_deref(), phase)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImportModuleType {
+    Js,
+    Json,
+    Text,
+}
+
+impl ImportModuleType {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Json,
+            2 => Self::Text,
+            _ => Self::Js,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Js => 0,
+            Self::Json => 1,
+            Self::Text => 2,
+        }
+    }
+}
+
+fn typed_module_key(resolved: &str, mod_type: ImportModuleType) -> String {
+    match mod_type {
+        ImportModuleType::Js => resolved.to_owned(),
+        ImportModuleType::Json => format!("{resolved}\x00json"),
+        ImportModuleType::Text => format!("{resolved}\x00text"),
+    }
+}
+
+fn classify_ast_import_attrs(
+    vm: &mut Vm,
+    attrs: &[ImportAttribute],
+) -> Result<ImportModuleType, Value> {
+    let mut mod_type = ImportModuleType::Js;
+    for attr in attrs {
+        if attr.key.as_ref() == "type" {
+            match attr.value.as_ref() {
+                "json" => mod_type = ImportModuleType::Json,
+                "text" => mod_type = ImportModuleType::Text,
+                other => {
+                    return Err(vm.throw_type_error(format!(
+                        "Unsupported import attribute type '{other}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(mod_type)
+}
+
+fn load_synthetic_module(
+    vm: &mut Vm,
+    mod_key: &str,
+    resolved_path: &str,
+    mod_type: ImportModuleType,
+    referrer_span: Option<SourceSpan>,
+) -> Result<u32, Value> {
+    if let Some(rec) = vm.module_state.records.get(mod_key) {
+        return Ok(rec.ns_oid);
+    }
+    let loaded = load_with_vm_loader(vm, resolved_path)
+        .map_err(|err| throw_module_load_error(vm, err, referrer_span))?;
+    let default_val = match mod_type {
+        ImportModuleType::Json => crate::json::json_parse(
+            &loaded.original_source,
+            &mut vm.heap,
+            &mut vm.interner,
+        )
+        .map_err(|e| vm.throw_syntax_error(format!("Invalid JSON module: {e}")))?,
+        ImportModuleType::Text => {
+            Value::from_str_id(vm.heap.alloc_string(loaded.original_source))
+        }
+        ImportModuleType::Js => unreachable!(),
+    };
+
+    let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
+    let env_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
+    vm.module_state.env_roots.push(env_oid);
+    vm.heap.set_own_prop(env_oid, atoms::DEFAULT, default_val);
+
+    let cell_idx = vm.module_state.cells.len();
+    vm.module_state.cells.push(BindingCell {
+        env_oid,
+        local_atom: atoms::DEFAULT,
+        is_const: true,
+        mode: BindingMaterializeMode::ConstOnInit,
+        initialized: true,
+        materialized: true,
+        ns_targets: Vec::new(),
+        imp_targets: Vec::new(),
+    });
+
+    let ns_oid = vm
+        .heap
+        .alloc_module_namespace(ModuleNamespaceData {
+            live_bindings: vec![(atoms::DEFAULT, env_oid, atoms::DEFAULT)],
+        });
+    vm.module_state.env_roots.push(ns_oid);
+    vm.heap.set_own_prop(ns_oid, atoms::DEFAULT, default_val);
+    builtins::set_prop_attrs(vm, ns_oid, atoms::DEFAULT, true, true, false);
+    let tag_atom = builtins::sym_key_atom(vm, builtins::SYM_TO_STRING_TAG);
+    let mod_tag_str = Value::from_str_id(vm.heap.alloc_str("Module"));
+    vm.heap.set_own_prop(ns_oid, tag_atom, mod_tag_str);
+    builtins::set_prop_attrs(vm, ns_oid, tag_atom, false, false, false);
+    vm.heap.objects[ns_oid as usize].flags |= FLAG_NON_EXTENSIBLE;
+
+    let mut resolved_exports = FxHashMap::default();
+    resolved_exports.insert(atoms::DEFAULT, ExportResolution::Found(cell_idx));
+
+    vm.module_state.cache.insert(mod_key.to_owned(), ns_oid);
+    vm.module_state.records.insert(
+        mod_key.to_owned(),
+        ModuleRecord {
+            state: ModuleEvalState::Evaluated,
+            ns_oid,
+            env_oid,
+            env_has_const: true,
+            eval_materialize_cells: Vec::new(),
+            deps: Vec::new(),
+            resolved_exports,
+            body_thunk_oid: None,
+            error_key: None,
+            cycle_root: None,
+            eval_waiter_oid: None,
+        },
+    );
+    Ok(ns_oid)
+}
+
 fn native_dynamic_import_job(
     vm: &mut Vm,
     _this_val: Value,
@@ -707,6 +840,7 @@ fn native_dynamic_import_job(
     let a_spec = vm.interner.intern("spec");
     let a_ref = vm.interner.intern("ref");
     let a_phase = vm.interner.intern("phase");
+    let a_mtype = vm.interner.intern("mtype");
     let spec_str = vm
         .heap
         .get_own_prop(payload_oid, a_spec)
@@ -723,6 +857,12 @@ fn native_dynamic_import_job(
         .get_own_prop(payload_oid, a_phase)
         .and_then(|v| v.as_int())
         .unwrap_or(0) as u8;
+    let mod_type = ImportModuleType::from_u8(
+        vm.heap
+            .get_own_prop(payload_oid, a_mtype)
+            .and_then(|v| v.as_int())
+            .unwrap_or(0) as u8,
+    );
 
     let resolved = resolve_with_vm_loader(vm, &spec_str, referrer.as_deref())
         .map_err(|err| throw_module_load_error(vm, err, None))?;
@@ -731,6 +871,11 @@ fn native_dynamic_import_job(
         return Err(vm.throw_syntax_error(
             "Source phase import is not supported for source text modules",
         ));
+    }
+    if mod_type != ImportModuleType::Js {
+        let mod_key = typed_module_key(&resolved, mod_type);
+        let ns_oid = load_synthetic_module(vm, &mod_key, &resolved, mod_type, None)?;
+        return Ok(Value::from_obj_id(ns_oid));
     }
     // ECMA-262 §16.2.1.5.2 ContinueDynamicImport: if the target module is still actively
     // evaluating (e.g. suspended on a top-level `await`) and its cycle root has NOT errored,
@@ -762,60 +907,72 @@ fn native_dynamic_import_job(
     Ok(Value::from_obj_id(ns_oid))
 }
 
-fn get_obj_prop_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result<Value, Value> {
-    let recv = Value::from_obj_id(oid);
-    let mut cur = oid;
-    let mut depth = 0;
-    while cur != INVALID_OBJ && depth < 64 {
-        if let Some(acc) = vm.heap.accessors.get(&(cur, atom)).cloned() {
-            return if let Some(getter) = acc.getter {
-                vm.call_value(getter, recv, &[])
-            } else {
-                Ok(Value::UNDEFINED)
-            };
-        }
-        if let Some(v) = vm.heap.get_own_prop(cur, atom) {
-            return Ok(v);
-        }
-        cur = vm.heap.get_proto(cur);
-        depth += 1;
-    }
-    Ok(Value::UNDEFINED)
-}
-
-fn validate_import_options(vm: &mut Vm, opts: Value) -> Result<(), Value> {
+fn validate_import_options(vm: &mut Vm, opts: Value) -> Result<ImportModuleType, Value> {
     if opts.is_undefined() {
-        return Ok(());
+        return Ok(ImportModuleType::Js);
     }
     let Some(opts_oid) = opts.as_obj_id() else {
         return Err(vm.throw_type_error("Import options must be an object"));
     };
     let a_with = vm.interner.intern("with");
-    let with_val = get_obj_prop_checked(vm, opts_oid, a_with)?;
+    let with_val = builtins::get_prop_atom_checked(vm, opts_oid, a_with)?;
     if with_val.is_undefined() {
-        return Ok(());
+        return Ok(ImportModuleType::Js);
     }
     let Some(with_oid) = with_val.as_obj_id() else {
         return Err(vm.throw_type_error("Import options 'with' property must be an object"));
     };
-    let shape = vm.heap.objects[with_oid as usize].shape;
-    let prop_order = vm.heap.shapes.get(shape).prop_order.clone();
-    for atom in prop_order {
-        let s = vm.interner.resolve(atom);
-        if s.starts_with('\x01') {
-            continue;
-        }
-        if let Some((_, enumerable, _)) = builtins::get_prop_attrs(vm, with_oid, atom) {
-            if !enumerable {
+
+    // ECMA-262 §13.3.10.1.1 EvaluateImportCall: EnumerableOwnProperties(assertionsObj, KEY)
+    let mut keys: Vec<(String, Atom)> = Vec::new();
+    if vm.heap.objects[with_oid as usize].kind == ObjKind::Proxy {
+        let raw_keys = crate::proxy_reflect::proxy_own_keys(vm, with_oid)?;
+        let a_enum = vm.interner.intern("enumerable");
+        for kv in raw_keys {
+            let Some(sid) = kv.as_str_id() else {
                 continue;
+            };
+            let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, with_oid, kv)?;
+            if let Some(desc_oid) = desc.as_obj_id() {
+                let ev = builtins::get_prop_atom_checked(vm, desc_oid, a_enum)?;
+                if vm.is_truthy(ev) {
+                    let ks = vm.heap.str_ref(sid).to_owned();
+                    let atom = vm.interner.intern(&ks);
+                    keys.push((ks, atom));
+                }
             }
         }
-        let val = get_obj_prop_checked(vm, with_oid, atom)?;
-        if !val.is_str() {
-            return Err(vm.throw_type_error("Import attribute value must be a string"));
+    } else {
+        let ordered = builtins::own_property_keys_ordered(vm, with_oid, false);
+        for atom in ordered {
+            if !builtins::is_own_slot_enumerable(vm, with_oid, atom) {
+                continue;
+            }
+            let ks = vm.interner.resolve(atom).to_owned();
+            keys.push((ks, atom));
         }
     }
-    Ok(())
+
+    let mut mod_type = ImportModuleType::Js;
+    for (ks, atom) in keys {
+        let val = builtins::get_prop_atom_checked(vm, with_oid, atom)?;
+        let Some(vsid) = val.as_str_id() else {
+            return Err(vm.throw_type_error("Import attribute value must be a string"));
+        };
+        if ks == "type" {
+            let vstr = vm.heap.str_ref(vsid).to_owned();
+            match vstr.as_str() {
+                "json" => mod_type = ImportModuleType::Json,
+                "text" => mod_type = ImportModuleType::Text,
+                other => {
+                    return Err(vm.throw_type_error(format!(
+                        "Unsupported import attribute type '{other}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(mod_type)
 }
 
 fn alloc_bound_cell_fn(vm: &mut Vm, target_fn_oid: u32, cell_idx: usize) -> Value {
@@ -963,11 +1120,14 @@ fn dynamic_import_with_referrer(
         Err(err) => return Ok(builtins::make_rejected_promise(vm, err)),
     };
 
-    if let Some(opts) = options {
-        if let Err(err) = validate_import_options(vm, opts) {
-            return Ok(builtins::make_rejected_promise(vm, err));
+    let mod_type = if let Some(opts) = options {
+        match validate_import_options(vm, opts) {
+            Ok(mt) => mt,
+            Err(err) => return Ok(builtins::make_rejected_promise(vm, err)),
         }
-    }
+    } else {
+        ImportModuleType::Js
+    };
 
     if phase == 1 {
         // Source phase import of a SourceTextModule always rejects with SyntaxError!
@@ -979,7 +1139,8 @@ fn dynamic_import_with_referrer(
 
     // Fast path: if already resolved & evaluated cleanly, return a fresh fulfilled Promise directly!
     if let Ok(resolved) = resolve_with_vm_loader(vm, &spec_str, referrer) {
-        if let Some(rec) = vm.module_state.records.get(&resolved) {
+        let mod_key = typed_module_key(&resolved, mod_type);
+        if let Some(rec) = vm.module_state.records.get(&mod_key) {
             let root_errored = rec.cycle_root.as_ref().is_some_and(|rid| {
                 vm.module_state
                     .records
@@ -1008,9 +1169,11 @@ fn dynamic_import_with_referrer(
     let a_spec = vm.interner.intern("spec");
     let a_ref = vm.interner.intern("ref");
     let a_phase = vm.interner.intern("phase");
+    let a_mtype = vm.interner.intern("mtype");
     let spec_val = Value::from_str_id(vm.heap.alloc_string(spec_str));
     vm.heap.set_own_prop(payload_oid, a_spec, spec_val);
     vm.heap.set_own_prop(payload_oid, a_phase, Value::from_int(phase as i32));
+    vm.heap.set_own_prop(payload_oid, a_mtype, Value::from_int(mod_type.as_u8() as i32));
     if let Some(r) = referrer {
         let ref_val = Value::from_str_id(vm.heap.alloc_str(r));
         vm.heap.set_own_prop(payload_oid, a_ref, ref_val);
@@ -1252,7 +1415,7 @@ struct ParsedModule {
     program: Program,
     type_hints: Option<kodra_bytecode::ProgramTypeHints>,
     deps: Vec<String>,
-    dep_map: FxHashMap<String, String>,
+    dep_map: FxHashMap<(String, ImportModuleType), String>,
 }
 
 enum RawImportEntry {
@@ -1399,41 +1562,61 @@ fn load_graph_dfs(
         },
     )?;
 
-    // Collect static module requests in source order WITH their original AST spans!
-    let mut raw_specs: Vec<(String, Span)> = Vec::new();
+    // Collect static module requests in source order WITH their original AST spans and attributes!
+    let mut raw_specs: Vec<(String, Span, ImportModuleType)> = Vec::new();
     for stmt in &program.body {
         match &stmt.kind {
-            StmtKind::Import(decl) => raw_specs.push((decl.source.to_string(), decl.span)),
+            StmtKind::Import(decl) => {
+                let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                raw_specs.push((decl.source.to_string(), decl.span, mt));
+            }
             StmtKind::ExportNamed(decl) => {
                 if let Some(src) = &decl.source {
-                    raw_specs.push((src.to_string(), decl.span));
+                    let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                    raw_specs.push((src.to_string(), decl.span, mt));
                 }
             }
-            StmtKind::ExportAll(decl) => raw_specs.push((decl.source.to_string(), decl.span)),
+            StmtKind::ExportAll(decl) => {
+                let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                raw_specs.push((decl.source.to_string(), decl.span, mt));
+            }
             _ => {}
         }
     }
 
     let mut deps: Vec<String> = Vec::new();
-    let mut dep_map: FxHashMap<String, String> = FxHashMap::default();
-    for (spec, spec_span) in raw_specs {
-        let dep_id = if let Some(existing) = dep_map.get(&spec) {
+    let mut js_deps: Vec<String> = Vec::new();
+    let mut dep_map: FxHashMap<(String, ImportModuleType), String> = FxHashMap::default();
+    for (spec, spec_span, mod_type) in raw_specs {
+        let dep_id = if let Some(existing) = dep_map.get(&(spec.clone(), mod_type)) {
             existing.clone()
         } else {
             let resolved = resolve_with_vm_loader(vm, &spec, Some(mod_id)).map_err(|err| {
                 throw_module_load_error(vm, err, Some(SourceSpan::new(source_id, spec_span)))
             })?;
-            dep_map.insert(spec, resolved.clone());
-            resolved
+            let dep_key = typed_module_key(&resolved, mod_type);
+            if mod_type != ImportModuleType::Js {
+                load_synthetic_module(
+                    vm,
+                    &dep_key,
+                    &resolved,
+                    mod_type,
+                    Some(SourceSpan::new(source_id, spec_span)),
+                )?;
+            }
+            dep_map.insert((spec, mod_type), dep_key.clone());
+            dep_key
         };
         if !deps.contains(&dep_id) {
-            deps.push(dep_id);
+            deps.push(dep_id.clone());
+            if mod_type == ImportModuleType::Js {
+                js_deps.push(dep_id);
+            }
         }
     }
 
     let idx = batch.len();
     batch_index.insert(mod_id.to_owned(), idx);
-    let deps_clone = deps.clone();
     batch.push(ParsedModule {
         id: mod_id.to_owned(),
         source_id,
@@ -1443,7 +1626,7 @@ fn load_graph_dfs(
         dep_map,
     });
 
-    for dep_id in deps_clone {
+    for dep_id in js_deps {
         load_graph_dfs(vm, &dep_id, None, batch, batch_index)?;
     }
 
@@ -1492,7 +1675,8 @@ fn link_batch(
         for (stmt_idx, stmt) in pm.program.body.iter().enumerate() {
             match &stmt.kind {
                 StmtKind::Import(decl) => {
-                    let dep_id = pm.dep_map[&*decl.source].clone();
+                    let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                    let dep_id = pm.dep_map[&(decl.source.to_string(), mt)].clone();
                     for spec in &decl.specifiers {
                         match *spec {
                             ImportSpecifier::Default { local, span } => {
@@ -1589,7 +1773,8 @@ fn link_batch(
                 }
                 StmtKind::ExportNamed(decl) => {
                     if let Some(src) = &decl.source {
-                        let dep_id = pm.dep_map[&**src].clone();
+                        let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                        let dep_id = pm.dep_map[&(src.to_string(), mt)].clone();
                         for spec in &decl.specifiers {
                             indirect_exports
                                 .insert(spec.exported, (dep_id.clone(), spec.local));
@@ -1601,7 +1786,8 @@ fn link_batch(
                     }
                 }
                 StmtKind::ExportAll(decl) => {
-                    let dep_id = pm.dep_map[&*decl.source].clone();
+                    let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                    let dep_id = pm.dep_map[&(decl.source.to_string(), mt)].clone();
                     if decl.exported.is_none() {
                         star_exports.push(dep_id);
                     }
@@ -1791,7 +1977,8 @@ fn link_batch(
         for stmt in &pm.program.body {
             if let StmtKind::ExportAll(decl) = &stmt.kind {
                 if let Some(exported) = decl.exported {
-                    star_as_items.push((exported, pm.dep_map[&*decl.source].clone()));
+                    let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                    star_as_items.push((exported, pm.dep_map[&(decl.source.to_string(), mt)].clone()));
                 }
             } else if let StmtKind::ExportNamed(decl) = &stmt.kind {
                 if decl.source.is_none() {

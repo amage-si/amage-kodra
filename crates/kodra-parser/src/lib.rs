@@ -159,11 +159,29 @@ impl<'a> Parser<'a> {
     }
 
     pub fn new_module(src: &'a str, interner: &'a mut Interner) -> Result<Self, ParseError> {
-        let mut p = Self::new(src, interner)?;
-        p.is_module = true;
-        p.strict = true;
-        p.in_async = true; // Enables top-level `await` & disallows `await` as module-level identifier
-        Ok(p)
+        let mut lexer = Lexer::new_module(src);
+        let cur = lexer.next_token(interner)?;
+        Ok(Self {
+            lexer,
+            interner,
+            cur,
+            prev_end: 0,
+            is_module: true,
+            strict: true,
+            in_async: true, // Enables top-level `await` & disallows `await` as module-level identifier
+            in_generator: false,
+            in_function: false,
+            in_loop: 0,
+            in_switch: 0,
+            disallow_await_expr: false,
+            disallow_yield_expr: false,
+            disallow_await_ident: false,
+            allow_super_call: false,
+            allow_super_prop: false,
+            in_class_field_init: false,
+            labels: Vec::new(),
+            priv_scopes: Vec::new(),
+        })
     }
 
     #[inline]
