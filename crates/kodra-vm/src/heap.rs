@@ -1053,16 +1053,25 @@ impl StringBumpArena {
     }
 
     /// Reset all arena chunks in O(1) after GC promoted surviving `0xFD` strings to `0xFF`.
-    /// Drops all chunks under OOM pressure, or retains 1 warm chunk for zero-`malloc` reuse.
+    /// Drops all chunks under OOM pressure, or retains at most 1 warm chunk `<= 64 KiB` so
+    /// multi-isolate fleets never pin 256 KiB..2 MiB spike chunks per idle VM.
     #[inline]
     pub(crate) fn reset_after_gc(&mut self, drop_all: bool) {
+        const MAX_RETAINED_WARM_CHUNK_CAP: usize = 64 * 1024;
         if drop_all {
             self.chunks.clear();
-        } else if self.chunks.len() > 1 {
-            // Keep the largest (most recently grown) chunk warm and release smaller/spike chunks.
-            let last = self.chunks.pop().unwrap();
-            self.chunks.clear();
-            self.chunks.push(last);
+        } else if !self.chunks.is_empty() {
+            let keep = self
+                .chunks
+                .iter()
+                .rposition(|c| c.cap <= MAX_RETAINED_WARM_CHUNK_CAP);
+            if let Some(idx) = keep {
+                let warm = self.chunks.swap_remove(idx);
+                self.chunks.clear();
+                self.chunks.push(warm);
+            } else {
+                self.chunks.clear();
+            }
         }
         for c in &mut self.chunks {
             c.used = 0;
@@ -1313,7 +1322,7 @@ impl ObjectsArena {
         self.len = src.len();
     }
 
-    /// Return unused physical pages above `self.len` (+ 256 KiB warm headroom) back to the OS via
+    /// Return unused physical pages above `self.len` (+ 64 KiB warm headroom) back to the OS via
     /// `madvise(MADV_DONTNEED)` while keeping the fixed `mmap` virtual base pointer 100% invariant.
     /// In `Vec` fallback mode, shrinks severely bloated backing capacity with 2× hysteresis.
     /// Returns the number of bytes advised/reclaimed (`0` for normal requests with no spike).
@@ -1324,8 +1333,8 @@ impl ObjectsArena {
         if self.is_mmap {
             #[cfg(all(unix, target_pointer_width = "64"))]
             {
-                const KEEP_HEADROOM_OBJS: usize = 4096; // 256 KiB warm headroom
-                const MIN_RECLAIM_OBJS: usize = 16_384; // 1 MiB minimum growth -> avoids TLB shootdowns on small requests
+                const KEEP_HEADROOM_OBJS: usize = 1024; // 64 KiB warm headroom
+                const MIN_RECLAIM_OBJS: usize = 4096; // 256 KiB minimum growth -> tight multi-VM RSS without tiny-req shootdowns
                 let keep_objs = self.len.saturating_add(KEEP_HEADROOM_OBJS).min(self.cap);
                 let high = self.high_water_len.min(self.cap);
                 if high > keep_objs.saturating_add(MIN_RECLAIM_OBJS) {
@@ -2350,6 +2359,16 @@ pub struct Heap {
     pub(crate) gc_byte_budget: usize,
     /// Last observed backing bytes of dynamic collections (`maps`, `sets`, `weak_maps`, `weak_sets`, `accessors`).
     pub(crate) tracked_collection_bytes: usize,
+    /// Baseline & last-charged `ShapeTable` bytes (enables exact O(N^2) shape OOM accounting
+    /// under `max_heap_bytes` without penalizing pre-configured bootstrap shapes).
+    pub(crate) base_shape_bytes: usize,
+    pub(crate) tracked_shape_bytes: usize,
+    /// Baseline & last-charged `Interner` bytes (enables exact unique-key OOM accounting).
+    pub(crate) base_interner_bytes: usize,
+    pub(crate) tracked_interner_bytes: usize,
+    /// Latched `true` when an infallible `set_own_prop` / `set_slot` hit `MAX_SHAPE_SLOTS`,
+    /// letting VM/native post-checks throw a clean `RangeError` without corrupting slot 0.
+    pub shape_slot_overflow: bool,
     pub total_gc_runs: usize,
     pub total_freed_objects: usize,
     pub total_freed_strings: usize,
@@ -2560,6 +2579,11 @@ impl Heap {
             bytes_since_gc: 0,
             gc_byte_budget: 0,
             tracked_collection_bytes: 0,
+            base_shape_bytes: 0,
+            tracked_shape_bytes: 0,
+            base_interner_bytes: 0,
+            tracked_interner_bytes: 0,
+            shape_slot_overflow: false,
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
@@ -5213,8 +5237,11 @@ impl Heap {
         compiled: Option<crate::regexp::CompiledRegex>,
         shape: ShapeId,
     ) -> u32 {
-        // Keep thread-local anti-ReDoS step limit synchronized with the active VM's Heap.
-        crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
+        // Keep thread-local anti-ReDoS step limit synchronized without clobbering an active
+        // `timeout_ms` fallback step cap when `self.max_regexp_steps == 0`.
+        if self.max_regexp_steps != 0 {
+            crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
+        }
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(
                 std::mem::size_of::<RegExpData>()
@@ -5927,14 +5954,34 @@ impl Heap {
         }
     }
 
+    /// Reconcile `ShapeTable` growth into `allocated_bytes` when `max_heap_bytes != 0`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_shape_bytes_cold(&mut self) {
+        let cur = self.shapes.total_bytes();
+        let prev = self.tracked_shape_bytes;
+        if cur > prev {
+            self.tracked_shape_bytes = cur;
+            self.charge_bytes_cold(cur - prev);
+        }
+    }
+
     #[inline]
     pub fn set_slot(&mut self, obj_id: u32, slot: u16, val: Value) {
+        let Some(next_slot_len) = slot.checked_add(1) else {
+            self.shape_slot_overflow = true;
+            return;
+        };
         let idx = slot as usize;
+        if idx >= crate::shape::MAX_SHAPE_SLOTS {
+            self.shape_slot_overflow = true;
+            return;
+        }
         if idx < INLINE_SLOTS {
             let obj = &mut self.objects[obj_id as usize];
             obj.inline_slots[idx] = val;
-            if slot + 1 > obj.slot_len {
-                obj.slot_len = slot + 1;
+            if next_slot_len > obj.slot_len {
+                obj.slot_len = next_slot_len;
             }
         } else {
             let ov_idx = idx - INLINE_SLOTS;
@@ -5964,8 +6011,8 @@ impl Heap {
             if grow_bytes != 0 {
                 self.charge_bytes_cold(grow_bytes);
             }
-            if slot + 1 > self.objects[obj_id as usize].slot_len {
-                self.objects[obj_id as usize].slot_len = slot + 1;
+            if next_slot_len > self.objects[obj_id as usize].slot_len {
+                self.objects[obj_id as usize].slot_len = next_slot_len;
             }
         }
         self.write_barrier_obj(obj_id, val);
@@ -5978,17 +6025,67 @@ impl Heap {
         Some(self.get_slot(obj_id, slot))
     }
 
-    /// Set own property, transitioning shape if new, returning `(old_shape, new_shape, slot)`.
-    /// Calls `transition_add` directly (eliminates double `Shape::lookup` on new property adds!).
+    /// Fallible version of [`Self::set_own_prop`]: returns `Err(())` instead of wrapping `u16`
+    /// when `obj_id`'s shape already reached [`crate::shape::MAX_SHAPE_SLOTS`] properties.
     #[inline]
-    pub fn set_own_prop(&mut self, obj_id: u32, key: Atom, val: Value) -> (ShapeId, ShapeId, u16) {
+    pub fn try_set_own_prop(
+        &mut self,
+        obj_id: u32,
+        key: Atom,
+        val: Value,
+    ) -> Result<(ShapeId, ShapeId, u16), ()> {
         let old_shape = self.objects[obj_id as usize].shape;
-        let (new_shape, slot) = self.shapes.transition_add(old_shape, key);
+        let Some((new_shape, slot)) = self.shapes.try_transition_add(old_shape, key) else {
+            return Err(());
+        };
         if new_shape != old_shape {
             self.objects[obj_id as usize].shape = new_shape;
+            if self.max_heap_bytes != 0 {
+                self.sync_shape_bytes_cold();
+            }
         }
         self.set_slot(obj_id, slot, val);
-        (old_shape, new_shape, slot)
+        Ok((old_shape, new_shape, slot))
+    }
+
+    /// Set own property, transitioning shape if new, returning `(old_shape, new_shape, slot)`.
+    /// Calls `try_transition_add` directly (eliminates double `Shape::lookup` on new property adds!).
+    /// On `MAX_SHAPE_SLOTS` overflow, latches `self.shape_slot_overflow = true` and leaves slot 0 untouched.
+    #[inline]
+    pub fn set_own_prop(&mut self, obj_id: u32, key: Atom, val: Value) -> (ShapeId, ShapeId, u16) {
+        match self.try_set_own_prop(obj_id, key, val) {
+            Ok(res) => res,
+            Err(()) => {
+                self.shape_slot_overflow = true;
+                let old_shape = self.objects[obj_id as usize].shape;
+                (old_shape, old_shape, u16::MAX)
+            }
+        }
+    }
+
+    /// Fallible version of [`Self::set_own_prop_with_attrs`].
+    #[inline]
+    pub fn try_set_own_prop_with_attrs(
+        &mut self,
+        obj_id: u32,
+        key: Atom,
+        val: Value,
+        attrs: u8,
+    ) -> Result<(ShapeId, ShapeId, u16), ()> {
+        let old_shape = self.objects[obj_id as usize].shape;
+        let Some((new_shape, slot)) =
+            self.shapes.try_transition_add_with_attrs(old_shape, key, attrs)
+        else {
+            return Err(());
+        };
+        if new_shape != old_shape {
+            self.objects[obj_id as usize].shape = new_shape;
+            if self.max_heap_bytes != 0 {
+                self.sync_shape_bytes_cold();
+            }
+        }
+        self.set_slot(obj_id, slot, val);
+        Ok((old_shape, new_shape, slot))
     }
 
     /// Set own property with explicit 3-bit data property attributes stored directly on `Shape`.
@@ -6000,13 +6097,14 @@ impl Heap {
         val: Value,
         attrs: u8,
     ) -> (ShapeId, ShapeId, u16) {
-        let old_shape = self.objects[obj_id as usize].shape;
-        let (new_shape, slot) = self.shapes.transition_add_with_attrs(old_shape, key, attrs);
-        if new_shape != old_shape {
-            self.objects[obj_id as usize].shape = new_shape;
+        match self.try_set_own_prop_with_attrs(obj_id, key, val, attrs) {
+            Ok(res) => res,
+            Err(()) => {
+                self.shape_slot_overflow = true;
+                let old_shape = self.objects[obj_id as usize].shape;
+                (old_shape, old_shape, u16::MAX)
+            }
         }
-        self.set_slot(obj_id, slot, val);
-        (old_shape, new_shape, slot)
     }
 
     pub fn delete_own_prop(&mut self, obj_id: u32, key: Atom) -> bool {
@@ -6115,9 +6213,13 @@ impl Heap {
 
         // Safely promote any pre-checkpoint `0xFD` arena strings still surviving in `0..strings.len()`
         // (and re-point any `0xFE` slices referencing them) before resetting arena chunks in O(1)!
-        if self.gc_scratch.str_arena.alloc_count > 0 {
+        if self.gc_scratch.str_arena.alloc_count > 0
+            || self.gc_scratch.str_arena.capacity_bytes() > 64 * 1024
+        {
             let str_len = self.strings.len();
-            if self.gc_scratch.str_arena.min_sid < str_len {
+            if self.gc_scratch.str_arena.alloc_count > 0
+                && self.gc_scratch.str_arena.min_sid < str_len
+            {
                 let mut fixups: Vec<(usize, usize, usize)> = Vec::new();
                 if self.has_str_slices {
                     for sid in 0..str_len {
@@ -6148,80 +6250,84 @@ impl Heap {
             self.gc_scratch.str_arena.reset_after_gc(false);
         }
 
+        // Reclaim bloated GC mark bitsets & worklists left behind by spike requests
+        self.gc_scratch
+            .shrink_after_checkpoint(self.objects.len(), self.strings.len());
+
         // Cap idle recycled heap String buffer pool (~3.5 MiB/VM worst case -> ~40 KiB warm cache)
-        const CHECKPOINT_POOL_CAPS: [usize; STR_POOL_BUCKETS] = [64, 64, 32, 16, 8];
+        const CHECKPOINT_POOL_CAPS: [usize; STR_POOL_BUCKETS] = [32, 32, 16, 8, 4];
         for (bucket, &cap_lim) in self.str_buf_pool.iter_mut().zip(CHECKPOINT_POOL_CAPS.iter()) {
             if bucket.len() > cap_lim {
                 bucket.truncate(cap_lim);
             }
             shrink_vec(bucket, cap_lim);
         }
-        if self.gc_scratch.match_array_pool.len() > 64 {
-            self.gc_scratch.match_array_pool.truncate(64);
+        if self.gc_scratch.match_array_pool.len() > 32 {
+            self.gc_scratch.match_array_pool.truncate(32);
         }
-        shrink_vec(&mut self.gc_scratch.match_array_pool, 64);
+        shrink_vec(&mut self.gc_scratch.match_array_pool, 32);
         self.gc_scratch.free_spans.clear();
-        shrink_vec(&mut self.gc_scratch.free_spans, 64);
+        shrink_vec(&mut self.gc_scratch.free_spans, 32);
 
-        shrink_vec(&mut self.strings, 2048);
-        shrink_map(&mut self.str_intern, 2048);
-        let shrank_arrays = shrink_vec(&mut self.arrays, 1024);
-        shrink_vec(&mut self.array_headers, 1024);
-        let shrank_overflow = shrink_vec(&mut self.overflow_slots, 1024);
-        shrink_vec(&mut self.overflow_headers, 1024);
-        let shrank_closures = shrink_vec(&mut self.closures, 1024);
-        shrink_vec(&mut self.closure_headers, 1024);
-        shrink_vec(&mut self.upvalues, 1024);
-        shrink_vec(&mut self.native_fns, 512);
-        shrink_vec(&mut self.bound_fns, 256);
-        shrink_vec(&mut self.maps, 256);
-        shrink_vec(&mut self.sets, 256);
-        shrink_vec(&mut self.dates, 128);
-        shrink_vec(&mut self.regexps, 128);
-        shrink_vec(&mut self.regexp_compiled, 128);
-        shrink_vec(&mut self.errors, 128);
-        shrink_vec(&mut self.promises, 512);
-        shrink_vec(&mut self.iters, 256);
-        shrink_vec(&mut self.generators, 256);
-        shrink_vec(&mut self.bigints, 128);
-        let shrank_array_buffers = shrink_vec(&mut self.array_buffers, 64);
-        let shrank_typed_arrays = shrink_vec(&mut self.typed_arrays, 64);
-        shrink_vec(&mut self.typed_array_headers, 64);
-        let shrank_data_views = shrink_vec(&mut self.data_views, 64);
-        shrink_vec(&mut self.data_view_headers, 64);
-        shrink_vec(&mut self.proxies, 64);
-        shrink_vec(&mut self.weak_maps, 32);
-        shrink_vec(&mut self.weak_sets, 32);
-        shrink_vec(&mut self.weak_refs, 32);
-        shrink_vec(&mut self.module_namespaces, 64);
+        shrink_vec(&mut self.strings, 1024);
+        shrink_map(&mut self.str_intern, 1024);
+        let shrank_arrays = shrink_vec(&mut self.arrays, 512);
+        shrink_vec(&mut self.array_headers, 512);
+        let shrank_overflow = shrink_vec(&mut self.overflow_slots, 512);
+        shrink_vec(&mut self.overflow_headers, 512);
+        let shrank_closures = shrink_vec(&mut self.closures, 512);
+        shrink_vec(&mut self.closure_headers, 512);
+        shrink_vec(&mut self.upvalues, 512);
+        shrink_vec(&mut self.native_fns, 256);
+        shrink_vec(&mut self.bound_fns, 128);
+        shrink_vec(&mut self.maps, 128);
+        shrink_vec(&mut self.sets, 128);
+        shrink_vec(&mut self.dates, 64);
+        shrink_vec(&mut self.regexps, 64);
+        shrink_vec(&mut self.regexp_compiled, 64);
+        shrink_vec(&mut self.errors, 64);
+        shrink_vec(&mut self.promises, 256);
+        shrink_vec(&mut self.iters, 128);
+        shrink_vec(&mut self.generators, 128);
+        shrink_vec(&mut self.bigints, 64);
+        let shrank_array_buffers = shrink_vec(&mut self.array_buffers, 32);
+        let shrank_typed_arrays = shrink_vec(&mut self.typed_arrays, 32);
+        shrink_vec(&mut self.typed_array_headers, 32);
+        let shrank_data_views = shrink_vec(&mut self.data_views, 32);
+        shrink_vec(&mut self.data_view_headers, 32);
+        shrink_vec(&mut self.proxies, 32);
+        shrink_vec(&mut self.weak_maps, 16);
+        shrink_vec(&mut self.weak_sets, 16);
+        shrink_vec(&mut self.weak_refs, 16);
+        shrink_vec(&mut self.module_namespaces, 32);
 
-        shrink_vec(&mut self.free_objects, 256);
-        shrink_vec(&mut self.free_arrays, 256);
-        shrink_vec(&mut self.free_overflow, 256);
-        shrink_vec(&mut self.free_strings, 256);
-        shrink_vec(&mut self.free_closures, 256);
-        shrink_vec(&mut self.free_upvalues, 256);
-        shrink_vec(&mut self.free_maps, 128);
-        shrink_vec(&mut self.free_sets, 128);
-        shrink_vec(&mut self.free_dates, 128);
-        shrink_vec(&mut self.free_regexps, 128);
-        shrink_vec(&mut self.free_errors, 128);
-        shrink_vec(&mut self.free_promises, 256);
-        shrink_vec(&mut self.free_iters, 128);
-        shrink_vec(&mut self.free_generators, 128);
-        shrink_vec(&mut self.free_bigints, 64);
-        shrink_vec(&mut self.free_array_buffers, 64);
-        shrink_vec(&mut self.free_typed_arrays, 64);
-        shrink_vec(&mut self.free_data_views, 64);
-        shrink_vec(&mut self.free_proxies, 64);
-        shrink_vec(&mut self.free_bound_fns, 128);
-        shrink_vec(&mut self.free_native_fns, 128);
+        shrink_vec(&mut self.free_objects, 128);
+        shrink_vec(&mut self.free_arrays, 128);
+        shrink_vec(&mut self.free_overflow, 128);
+        shrink_vec(&mut self.free_strings, 128);
+        shrink_vec(&mut self.free_closures, 128);
+        shrink_vec(&mut self.free_upvalues, 128);
+        shrink_vec(&mut self.free_maps, 64);
+        shrink_vec(&mut self.free_sets, 64);
+        shrink_vec(&mut self.free_dates, 64);
+        shrink_vec(&mut self.free_regexps, 64);
+        shrink_vec(&mut self.free_errors, 64);
+        shrink_vec(&mut self.free_promises, 128);
+        shrink_vec(&mut self.free_iters, 64);
+        shrink_vec(&mut self.free_generators, 64);
+        shrink_vec(&mut self.free_bigints, 32);
+        shrink_vec(&mut self.free_array_buffers, 32);
+        shrink_vec(&mut self.free_typed_arrays, 32);
+        shrink_vec(&mut self.free_data_views, 32);
+        shrink_vec(&mut self.free_proxies, 32);
+        shrink_vec(&mut self.free_bound_fns, 64);
+        shrink_vec(&mut self.free_native_fns, 64);
 
-        shrink_map(&mut self.array_sparse_lengths, 64);
-        shrink_map(&mut self.prepared_error_stacks, 64);
-        shrink_map(&mut self.shape_keys_cache, 128);
-        shrink_map(&mut self.shape_own_keys_cache, 128);
-        shrink_map(&mut self.shape_enum_keys_cache, 128);
+        shrink_map(&mut self.array_sparse_lengths, 32);
+        shrink_map(&mut self.prepared_error_stacks, 32);
+        shrink_map(&mut self.shape_keys_cache, 64);
+        shrink_map(&mut self.shape_own_keys_cache, 64);
+        shrink_map(&mut self.shape_enum_keys_cache, 64);
 
         // Re-sync side header tables ONLY when the backing Vec actually shrank/reallocated
         if shrank_arrays {

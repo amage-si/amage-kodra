@@ -1005,6 +1005,84 @@ pub struct Vm {
     /// Smallest `program.chunks.len()` any checkpoint of this VM was captured at (`usize::MAX` =
     /// none). See [`Vm::is_request_chunk`].
     pub(crate) ckpt_chunks_len: usize,
+    /// Per-VM lifetime RegExp JIT compilation byte budget (prevents one tenant from exhausting the
+    /// 32 MiB process-global `REGEXP_JIT_MEM` pool while allowing identical patterns to hit cache).
+    pub(crate) regexp_jit_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct SavedRegexpGuard {
+    prev_limit: u64,
+    prev_deadline: Option<Instant>,
+    prev_interrupt: *const std::sync::atomic::AtomicU32,
+    budget_arc: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    prev_budget: usize,
+}
+
+thread_local! {
+    static REGEXP_GUARD_STACK: std::cell::RefCell<Vec<SavedRegexpGuard>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 1-byte top-level RAII guard installing the active VM's RegExp anti-ReDoS step limit,
+/// wall-clock timeout/interrupt watcher, and per-VM RegExp JIT budget into thread-local storage.
+/// Zero stack bloat across 4,096 recursive frames and zero overhead when `call_depth > 0`.
+struct RegexpLimitGuard(bool);
+
+impl RegexpLimitGuard {
+    #[inline(always)]
+    fn enter_if_top_level(vm: &Vm) -> Self {
+        if vm.call_depth != 0 {
+            return Self(false);
+        }
+        Self::enter_top_level_cold(vm)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_top_level_cold(vm: &Vm) -> Self {
+        let prev_limit =
+            crate::regexp::set_active_regexp_step_limit(vm.effective_regexp_step_limit());
+        let (prev_deadline, prev_interrupt) = crate::regexp::set_active_regexp_deadline(
+            vm.effective_regexp_deadline(),
+            vm.interrupt_word_ptr,
+        );
+        let cur_budget = vm
+            .regexp_jit_budget
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let prev_budget = crate::regexp_jit::set_active_regexp_jit_budget(cur_budget);
+        REGEXP_GUARD_STACK.with(|s| {
+            s.borrow_mut().push(SavedRegexpGuard {
+                prev_limit,
+                prev_deadline,
+                prev_interrupt,
+                budget_arc: std::sync::Arc::clone(&vm.regexp_jit_budget),
+                prev_budget,
+            });
+        });
+        Self(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold() {
+        if let Some(saved) = REGEXP_GUARD_STACK.with(|s| s.borrow_mut().pop()) {
+            crate::regexp::set_active_regexp_step_limit(saved.prev_limit);
+            crate::regexp::set_active_regexp_deadline(saved.prev_deadline, saved.prev_interrupt);
+            let rem = crate::regexp_jit::set_active_regexp_jit_budget(saved.prev_budget);
+            saved
+                .budget_arc
+                .store(rem, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for RegexpLimitGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.0 {
+            Self::drop_cold();
+        }
+    }
 }
 
 pub(crate) const REFLECT_SLOT_CACHE_LEN: usize = 2048;
@@ -1296,7 +1374,7 @@ impl Vm {
             program: CompiledProgram { chunks: Vec::new() },
             global_slots: vec![Value::EMPTY; 256],
             global_obj: INVALID_OBJ,
-            regs: vec![Value::UNDEFINED; 16384],
+            regs: vec![Value::UNDEFINED; 4096],
             reg_top: 0,
             open_upvalues: Vec::with_capacity(64),
             handlers: Vec::with_capacity(32),
@@ -1544,6 +1622,9 @@ impl Vm {
             ckpt_full_restores: 0,
             jit_trace_roots: Vec::new(),
             ckpt_chunks_len: usize::MAX,
+            regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
+            )),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -2785,6 +2866,7 @@ impl Vm {
             self.jit_stats.compile_attempts += 1;
             let t0 = Instant::now();
             let outcome = backend.compile_chunk_turbo(self, chunk_idx);
+            let new_roots = backend.take_last_jit_roots();
             let elapsed_us = t0.elapsed().as_micros() as u64;
             self.jit_stats.compile_time_us += elapsed_us;
             self.jit = Some(backend);
@@ -2796,6 +2878,9 @@ impl Vm {
             }
             return match outcome {
                 JitCompileOutcome::Compiled { func, tier } => {
+                    for r in new_roots {
+                        self.push_jit_trace_root(r);
+                    }
                     self.jit_stats.recompiled_chunks += 1;
                     self.jit_stats.boxed_opt_chunks += 1;
                     if self.trace_jit || self.trace_jit_stderr {
@@ -2830,6 +2915,7 @@ impl Vm {
         let (fast1, cmp2) = backend.take_last_fast_entries();
         let opt_osr = backend.take_last_compiled_osr();
         let was_turbo = backend.take_last_compiled_is_turbo();
+        let new_roots = backend.take_last_jit_roots();
         let can_upgrade_turbo = !was_turbo && backend.is_turbo_upgrade_candidate(self, chunk_idx);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
@@ -2839,6 +2925,9 @@ impl Vm {
         }
         match outcome {
             JitCompileOutcome::Compiled { func, tier } => {
+                for r in new_roots {
+                    self.push_jit_trace_root(r);
+                }
                 self.jit_stats.recompiled_chunks += 1;
                 match tier {
                     JitTier::PureI32 => self.jit_stats.pure_i32_chunks += 1,
@@ -2959,6 +3048,26 @@ impl Vm {
         Some(atom)
     }
 
+    /// Charge `Interner` and `ShapeTable` growth into `Heap::allocated_bytes` when `max_heap_bytes != 0`.
+    #[inline(always)]
+    pub(crate) fn sync_interner_and_shape_bytes(&mut self) {
+        if self.heap.max_heap_bytes != 0 {
+            self.sync_interner_and_shape_bytes_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_interner_and_shape_bytes_cold(&mut self) {
+        self.heap.sync_shape_bytes_cold();
+        let cur = self.interner.approx_bytes();
+        let prev = self.heap.tracked_interner_bytes;
+        if cur > prev {
+            self.heap.tracked_interner_bytes = cur;
+            self.heap.charge_bytes_cold(cur - prev);
+        }
+    }
+
     /// O(1) conversion of a `u32` index to an `Atom` (uses pre-interned `small_ints` for `0..64`).
     #[inline(always)]
     pub(crate) fn u32_key_atom(&mut self, n: u32) -> Atom {
@@ -2967,13 +3076,16 @@ impl Vm {
         }
         let mut buf = [0u8; 16];
         let s = format_u32_stack(n, &mut buf);
-        self.interner.intern(s)
+        let atom = self.interner.intern(s);
+        self.sync_interner_and_shape_bytes();
+        atom
     }
 
     #[cold]
     fn str_id_to_atom_slow(&mut self, sid: u32) -> Atom {
         let s = self.heap.str_ref(sid);
         let atom = self.interner.intern(s);
+        self.sync_interner_and_shape_bytes();
         let idx = sid as usize;
         if idx >= self.str_atom_cache.len() {
             self.str_atom_cache.resize(idx + 1, Atom(u32::MAX));
@@ -3647,6 +3759,30 @@ impl Vm {
         self.sandbox.interrupt.clone()
     }
 
+    /// Effective anti-ReDoS RegExp step limit for this VM: returns explicit `max_regexp_steps`
+    /// when configured, or a safe fallback cap (`DEFAULT_TIMEOUT_REGEXP_STEPS`) when `timeout_ms`
+    /// is active without an explicit step cap so catastrophic backtracking cannot hang past timeout.
+    #[inline(always)]
+    pub(crate) fn effective_regexp_step_limit(&self) -> u64 {
+        if self.heap.max_regexp_steps != 0 {
+            self.heap.max_regexp_steps
+        } else if self.sandbox.config.timeout_ms.is_some() {
+            crate::regexp::DEFAULT_TIMEOUT_REGEXP_STEPS
+        } else {
+            0
+        }
+    }
+
+    /// Wall-clock deadline for active RegExp matching when `SandboxConfig::timeout_ms` is enabled.
+    #[inline]
+    fn effective_regexp_deadline(&self) -> Option<Instant> {
+        let limit_ms = self.sandbox.config.timeout_ms?;
+        let elapsed_ns = self.sandbox.elapsed_cpu_ns();
+        let limit_ns = limit_ms.saturating_mul(1_000_000);
+        let rem_ns = limit_ns.saturating_sub(elapsed_ns);
+        Some(Instant::now() + std::time::Duration::from_nanos(rem_ns))
+    }
+
     /// Apply a declarative [`crate::sandbox::SandboxConfig`] to this VM.
     pub fn configure_sandbox(&mut self, cfg: crate::sandbox::SandboxConfig) {
         self.capture_output = cfg.capture_console;
@@ -3660,6 +3796,24 @@ impl Vm {
         self.heap.max_regexp_steps = cfg.max_regexp_steps.unwrap_or(0);
         self.heap.max_bigint_bits = cfg.max_bigint_bits.unwrap_or(0);
         self.heap.oom_triggered = false;
+        self.heap.shape_slot_overflow = false;
+        let sb = self.heap.shapes.total_bytes();
+        self.heap.base_shape_bytes = sb;
+        self.heap.tracked_shape_bytes = sb;
+        let ib = self.interner.approx_bytes();
+        self.heap.base_interner_bytes = ib;
+        self.heap.tracked_interner_bytes = ib;
+        let is_sandboxed = cfg.max_heap_bytes.is_some()
+            || cfg.timeout_ms.is_some()
+            || cfg.max_fuel.is_some()
+            || cfg.max_regexp_steps.is_some();
+        let jit_budget = if is_sandboxed {
+            crate::regexp_jit::DEFAULT_SANDBOX_REGEXP_JIT_BUDGET
+        } else {
+            crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET
+        };
+        self.regexp_jit_budget
+            .store(jit_budget, std::sync::atomic::Ordering::Relaxed);
         self.effective_max_call_depth = cfg.max_call_depth.unwrap_or(MAX_CALL_DEPTH).max(1);
         if let Some(seed) = cfg.rng_seed {
             self.rng_state = if seed == 0 {
@@ -3670,9 +3824,9 @@ impl Vm {
         }
         self.fuel_remaining = cfg.max_fuel.unwrap_or(u64::MAX);
         self.sandbox.fuel_limit = cfg.max_fuel.unwrap_or(0);
-        crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps);
         self.sandbox.config = cfg;
         self.sandbox.reset_invocation();
+        crate::regexp::set_active_regexp_step_limit(self.effective_regexp_step_limit());
     }
 
     /// Reset per-invocation sandbox state (termination, CPU timer, fuel, OOM flag, queued
@@ -3888,6 +4042,7 @@ impl Vm {
         }
         if self.heap.max_heap_bytes != 0 {
             self.heap.sync_dynamic_collection_bytes();
+            self.sync_interner_and_shape_bytes();
         }
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
@@ -3922,6 +4077,7 @@ impl Vm {
         self.sandbox.budget_check_stride = s;
         if self.heap.max_heap_bytes != 0 && (s & 31) == 0 {
             self.heap.sync_dynamic_collection_bytes();
+            self.sync_interner_and_shape_bytes();
         }
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
@@ -3961,6 +4117,7 @@ impl Vm {
             || self.sandbox.termination.is_some()
             || self.heap.max_regexp_steps != 0
             || self.heap.max_heap_bytes != 0
+            || self.heap.shape_slot_overflow
         {
             return self.post_native_sandbox_check_cold(res);
         }
@@ -3973,7 +4130,23 @@ impl Vm {
         &mut self,
         res: Result<Value, Value>,
     ) -> Result<Value, Value> {
-        if self.heap.max_regexp_steps != 0 {
+        if self.heap.shape_slot_overflow {
+            self.heap.shape_slot_overflow = false;
+            return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
+        }
+        if crate::regexp::take_regexp_timeout_or_interrupt() {
+            self.check_interrupt_or_budget(0)?;
+            if let Some(limit_ms) = self.sandbox.config.timeout_ms {
+                let elapsed = self.sandbox.elapsed_cpu_ms().max(limit_ms);
+                return Err(self.trigger_termination(
+                    crate::sandbox::TerminationReason::Timeout {
+                        elapsed_ms: elapsed,
+                        limit_ms,
+                    },
+                ));
+            }
+        }
+        if self.heap.max_regexp_steps != 0 || self.sandbox.config.timeout_ms.is_some() {
             if let Err(err) = crate::regexp::check_regexp_step_limit(self) {
                 return Err(err);
             }
@@ -3988,6 +4161,7 @@ impl Vm {
                 ));
             }
             self.heap.sync_dynamic_collection_bytes();
+            self.sync_interner_and_shape_bytes();
         }
         if self.is_sandbox_terminated() {
             return Err(self.termination_error_value());
@@ -4189,14 +4363,7 @@ impl Vm {
                 }
             }
         }
-        struct RegexpLimitGuard(u64);
-        impl Drop for RegexpLimitGuard {
-            fn drop(&mut self) {
-                crate::regexp::set_active_regexp_step_limit(self.0);
-            }
-        }
-        let _regexp_limit_guard =
-            RegexpLimitGuard(crate::regexp::set_active_regexp_step_limit(self.heap.max_regexp_steps));
+        let _regexp_limit_guard = RegexpLimitGuard::enter_if_top_level(self);
         let script_closure = self.heap.alloc_closure(base_chunk as u32, Vec::new());
         let this_val = Value::from_obj_id(self.global_obj);
         let res = self.call_closure(script_closure, this_val, &[]);
@@ -6095,7 +6262,12 @@ impl Vm {
         {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
-        let (old_shape, new_shape, slot) = self.heap.set_own_prop(oid, atom, val);
+        let Ok((old_shape, new_shape, slot)) = self.heap.try_set_own_prop(oid, atom, val) else {
+            return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
+        };
+        if self.heap.oom_triggered {
+            self.check_oom_with_rescue()?;
+        }
         if oid == self.global_obj {
             self.set_global(atom, val);
         }
@@ -6719,7 +6891,14 @@ impl Vm {
                 }
                 return Ok(());
             }
-            self.heap.set_own_prop(oid, atom, val);
+            if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+                return Err(
+                    self.throw_range_error("Maximum object property limit (65534) exceeded"),
+                );
+            }
+            if self.heap.oom_triggered {
+                self.check_oom_with_rescue()?;
+            }
             self.note_proto_mutation(oid);
             return Ok(());
         }
@@ -6855,7 +7034,13 @@ impl Vm {
         {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
-        self.heap.set_own_prop(oid, atom, val);
+        if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+            return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
+        }
+        self.sync_interner_and_shape_bytes();
+        if self.heap.oom_triggered {
+            self.check_oom_with_rescue()?;
+        }
         if oid == self.global_obj {
             self.set_global(atom, val);
         }
@@ -6883,7 +7068,14 @@ impl Vm {
             if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
                 self.heap.maybe_clear_obj_accessor(oid);
             }
-            self.heap.set_own_prop(oid, atom, val);
+            if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+                return Err(
+                    self.throw_range_error("Maximum object property limit (65534) exceeded"),
+                );
+            }
+            if self.heap.oom_triggered {
+                self.check_oom_with_rescue()?;
+            }
             if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
                 builtins::set_prop_attrs(self, oid, atom, true, true, true);
             }
@@ -6897,7 +7089,14 @@ impl Vm {
             if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
                 self.heap.maybe_clear_obj_accessor(oid);
             }
-            self.heap.set_own_prop(oid, atom, val);
+            if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+                return Err(
+                    self.throw_range_error("Maximum object property limit (65534) exceeded"),
+                );
+            }
+            if self.heap.oom_triggered {
+                self.check_oom_with_rescue()?;
+            }
             if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
                 builtins::set_prop_attrs(self, oid, atom, true, true, true);
             }
@@ -6938,12 +7137,19 @@ impl Vm {
                     return self.set_array_index(oid, obj.extra as usize, idx, val, false);
                 }
             }
-            self.interner.intern(&key_str)
+            let a = self.interner.intern(&key_str);
+            self.sync_interner_and_shape_bytes();
+            a
         };
         if !self.heap.accessors.is_empty() && self.heap.remove_accessor(oid, atom).is_some() {
             self.heap.maybe_clear_obj_accessor(oid);
         }
-        self.heap.set_own_prop(oid, atom, val);
+        if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+            return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
+        }
+        if self.heap.oom_triggered {
+            self.check_oom_with_rescue()?;
+        }
         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
@@ -7051,6 +7257,7 @@ impl Vm {
     }
 
     pub fn call_value(&mut self, callee: Value, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+        let _regexp_limit_guard = RegexpLimitGuard::enter_if_top_level(self);
         let Some(oid) = callee.as_obj_id() else {
             return Err(self.throw_type_error(format!(
                 "{} is not a function",
@@ -7653,6 +7860,7 @@ impl Vm {
     /// Invoke a JS closure, automatically using Cranelift JIT if hot & eligible!
     #[inline(never)]
     pub fn call_closure(&mut self, closure_obj: u32, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+        let _regexp_limit_guard = RegexpLimitGuard::enter_if_top_level(self);
         self.call_closure_with_flags(closure_obj, this_val, args, 0)
     }
 
@@ -7829,11 +8037,15 @@ impl Vm {
             backend.compile_chunk_detailed(self, chunk_idx)
         };
         let (fast1, cmp2) = backend.take_last_fast_entries();
+        let new_roots = backend.take_last_jit_roots();
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
         match outcome {
             JitCompileOutcome::Compiled { func: jit_fn, tier } => {
+                for r in new_roots {
+                    self.push_jit_trace_root(r);
+                }
                 self.jit_stats.compiled_chunks += 1;
                 match tier {
                     JitTier::PureI32 => self.jit_stats.pure_i32_chunks += 1,
@@ -10226,7 +10438,15 @@ impl Vm {
                         {
                             self.heap.maybe_clear_obj_accessor(oid);
                         }
-                        self.heap.set_own_prop(oid, atom, val);
+                        if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+                            let err = self.throw_range_error(
+                                "Maximum object property limit (65534) exceeded",
+                            );
+                            try_or_throw!(Err(err));
+                        }
+                        if self.heap.oom_triggered {
+                            try_or_throw!(self.check_oom_with_rescue());
+                        }
                         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
                             builtins::set_prop_attrs(self, oid, atom, true, true, true);
                         }
@@ -13692,7 +13912,14 @@ impl Vm {
                         {
                             self.heap.maybe_clear_obj_accessor(oid);
                         }
-                        self.heap.set_own_prop(oid, atom, val);
+                        if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+                            return Err(self.throw_range_error(
+                                "Maximum object property limit (65534) exceeded",
+                            ));
+                        }
+                        if self.heap.oom_triggered {
+                            self.check_oom_with_rescue()?;
+                        }
                         if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
                             builtins::set_prop_attrs(self, oid, atom, true, true, true);
                         }
@@ -18112,6 +18339,7 @@ impl Vm {
     }
 
     pub fn drain_microtasks(&mut self) {
+        let _regexp_limit_guard = RegexpLimitGuard::enter_if_top_level(self);
         while let Some(task) = self.microtasks.pop_front() {
             if self.interrupt_word_fast() != 0 {
                 if self.poll_budget_tick_cold().is_err() {
@@ -21370,6 +21598,11 @@ impl Vm {
             bytes_since_gc: 0,
             gc_byte_budget: 0,
             tracked_collection_bytes: 0,
+            base_shape_bytes: 0,
+            tracked_shape_bytes: 0,
+            base_interner_bytes: 0,
+            tracked_interner_bytes: 0,
+            shape_slot_overflow: false,
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
@@ -21436,7 +21669,7 @@ impl Vm {
             program,
             global_slots: img.global_slots.clone(),
             global_obj: img.global_obj,
-            regs: vec![Value::UNDEFINED; 16384],
+            regs: vec![Value::UNDEFINED; 4096],
             reg_top: 0,
             open_upvalues: Vec::with_capacity(64),
             handlers: Vec::with_capacity(32),
@@ -21684,6 +21917,9 @@ impl Vm {
             ckpt_full_restores: 0,
             jit_trace_roots: Vec::new(),
             ckpt_chunks_len: usize::MAX,
+            regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
+            )),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -21770,16 +22006,28 @@ impl Vm {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         debug_assert!(self.can_collect_garbage());
         self.hide_free_ids();
+        // Release physical mmap tail pages & spike Vec/HashMap capacities from module bootstrap
+        // immediately before entering a warm standby pool (major multi-VM RSS savings!).
+        self.heap.shrink_after_checkpoint_restore();
+        self.sync_jit_ptrs();
         self.ckpt_promoted_protos.clear();
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.rebase_checkpoint_tracking(id, self.heap.objects.len(), self.heap.strings.len());
         self.ckpt_chunks_len = self.ckpt_chunks_len.min(self.program.chunks.len());
+        let mut ckpt_str_intern = self.heap.str_intern.clone();
+        if ckpt_str_intern.capacity() > ckpt_str_intern.len().saturating_mul(2).max(256) {
+            ckpt_str_intern.shrink_to_fit();
+        }
+        let mut ckpt_accessors = self.heap.accessors.clone();
+        if ckpt_accessors.capacity() > ckpt_accessors.len().saturating_mul(2).max(64) {
+            ckpt_accessors.shrink_to_fit();
+        }
         RequestCheckpoint {
             id,
             objects: self.heap.objects.to_vec(),
             overflow_slots: self.heap.overflow_slots.clone(),
             strings: self.heap.strings.clone(),
-            str_intern: self.heap.str_intern.clone(),
+            str_intern: ckpt_str_intern,
             str_l1: self.heap.str_l1,
             arrays: self.heap.arrays.clone(),
             array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
@@ -21806,7 +22054,7 @@ impl Vm {
             weak_refs: self.heap.weak_refs.clone(),
             module_namespaces: self.heap.module_namespaces.clone(),
             symbols: self.heap.symbols.clone(),
-            accessors: self.heap.accessors.clone(),
+            accessors: ckpt_accessors,
             accessor_atoms_bloom: self.heap.accessor_atoms_bloom,
             accessors_tracked_len: self.heap.accessors_tracked_len,
             accessors_gen: self.heap.accessors_gen,
@@ -22105,13 +22353,18 @@ impl Vm {
         }
 
         // Maps & Sets: skip cloning untouched maps (e.g. 2,000-entry `STORE_PMETA` FxHashMap!)
+        // ONLY when `prefix_intact` holds — after a mid-request GC, a reused string ID can have
+        // identical `Value` bits in `entries`/`items` while `index` holds a stale content hash!
         let map_wm = ckpt.maps.len();
         if self.heap.maps.len() >= map_wm {
             self.heap.maps.truncate(map_wm);
             for i in 0..map_wm {
                 let cur = &mut self.heap.maps[i];
                 let saved = &ckpt.maps[i];
-                if cur.live_count != saved.live_count || cur.entries != saved.entries {
+                if !prefix_intact
+                    || cur.live_count != saved.live_count
+                    || cur.entries != saved.entries
+                {
                     cur.clone_from(saved);
                 }
             }
@@ -22125,7 +22378,10 @@ impl Vm {
             for i in 0..set_wm {
                 let cur = &mut self.heap.sets[i];
                 let saved = &ckpt.sets[i];
-                if cur.live_count != saved.live_count || cur.items != saved.items {
+                if !prefix_intact
+                    || cur.live_count != saved.live_count
+                    || cur.items != saved.items
+                {
                     cur.clone_from(saved);
                 }
             }
@@ -22195,19 +22451,25 @@ impl Vm {
         }
         self.bigint_div_cache.bid = u32::MAX;
         let mut ta_headers_dirty = false;
+        let mut dv_headers_dirty = false;
         if !self.heap.array_buffers.is_empty() || !ckpt.array_buffers.is_empty() {
             self.heap.array_buffers.clone_from(&ckpt.array_buffers);
             ta_headers_dirty = true;
+            dv_headers_dirty = true;
         }
         if !self.heap.typed_arrays.is_empty() || !ckpt.typed_arrays.is_empty() {
             self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
             ta_headers_dirty = true;
         }
+        if !self.heap.data_views.is_empty() || !ckpt.data_views.is_empty() {
+            self.heap.data_views.clone_from(&ckpt.data_views);
+            dv_headers_dirty = true;
+        }
         if ta_headers_dirty {
             self.heap.sync_all_typed_array_headers();
         }
-        if !self.heap.data_views.is_empty() || !ckpt.data_views.is_empty() {
-            self.heap.data_views.clone_from(&ckpt.data_views);
+        if dv_headers_dirty {
+            self.heap.sync_all_data_view_headers();
         }
         if !self.heap.proxies.is_empty() || !ckpt.proxies.is_empty() {
             self.heap.proxies.clone_from(&ckpt.proxies);
@@ -22332,9 +22594,15 @@ impl Vm {
         self.heap.allocated_bytes = ckpt.allocated_bytes;
         self.heap.peak_allocated_bytes = ckpt.peak_allocated_bytes;
         self.heap.oom_triggered = ckpt.oom_triggered;
+        self.heap.shape_slot_overflow = false;
         self.heap.bytes_since_gc = ckpt.bytes_since_gc;
         self.heap.gc_byte_budget = ckpt.gc_byte_budget;
         self.heap.tracked_collection_bytes = ckpt.tracked_collection_bytes;
+        // Prune request-local prototype roots (`proto >= obj_wm`) so recycled OIDs are NEVER pinned
+        // by GC `root_protos()` across requests, parking up to 64 roots for zero-growth ShapeId reuse.
+        self.heap.shapes.prune_local_protos(obj_wm as u32, same_lineage);
+        self.heap.tracked_shape_bytes = self.heap.shapes.total_bytes();
+        self.heap.tracked_interner_bytes = self.interner.approx_bytes();
 
         // 3. Monotonic epoch invalidation for string/OID caches without touching JIT machine code!
         self.heap.total_gc_runs = self.heap.total_gc_runs.wrapping_add(1);
@@ -22475,19 +22743,26 @@ impl Vm {
         } else {
             self.heap.rebuild_accessor_bloom_ext();
         }
+        let uv_wm = ckpt.upvalues.len();
+        let mut evicted_chunks: Vec<usize> = Vec::new();
         if let Some(jit) = self.jit.as_mut() {
             if chunks_dropped {
                 jit.on_chunks_truncated(ckpt.chunks_len);
             }
             if same_lineage {
-                jit.on_request_checkpoint_restore(obj_wm, str_wm);
+                jit.on_request_checkpoint_restore_ex(obj_wm, str_wm, uv_wm, prefix_intact);
             } else {
                 // Ids below the watermarks may name something else in this checkpoint.
-                jit.on_request_checkpoint_restore(0, 0);
+                jit.on_request_checkpoint_restore_ex(0, 0, 0, false);
             }
+            evicted_chunks.extend(jit.take_evicted_jit_chunks());
             if proto_changed {
                 jit.on_proto_epoch_bumped(self.proto_epoch);
+                evicted_chunks.extend(jit.take_evicted_jit_chunks());
             }
+        }
+        if !evicted_chunks.is_empty() {
+            self.evict_jit_chunks(&evicted_chunks);
         }
         if same_lineage {
             let objects = &self.heap.objects;
@@ -22530,6 +22805,44 @@ impl Vm {
         self.refresh_array_iter_clean_epoch();
         self.rebase_checkpoint_tracking(ckpt.id, obj_wm, str_wm);
         self.sync_jit_ptrs();
+    }
+
+    /// Clear compiled JIT entries & reset tier state for chunks evicted by the backend on
+    /// checkpoint restore or `proto_epoch` invalidation so they recompile cleanly next call.
+    fn evict_jit_chunks(&mut self, chunks: &[usize]) {
+        for &cidx in chunks {
+            if cidx < self.jit_entries.len() {
+                self.jit_entries[cidx] = None;
+            }
+            if cidx < self.jit_tiers.len() {
+                self.jit_tiers[cidx] = JIT_TIER_NONE;
+            }
+            if cidx < self.jit_attempted.len() {
+                self.jit_attempted[cidx] = false;
+            }
+            if cidx < self.jit_fn1_entries.len() {
+                self.jit_fn1_entries[cidx] = None;
+            }
+            if cidx < self.jit_cmp2_entries.len() {
+                self.jit_cmp2_entries[cidx] = None;
+            }
+            if cidx < self.jit_osr_entries.len() {
+                self.jit_osr_entries[cidx] = None;
+            }
+            if cidx < self.jit_osr_attempted.len() {
+                self.jit_osr_attempted[cidx] = false;
+            }
+            if cidx < self.jit_entry_flags.len() {
+                self.jit_entry_flags[cidx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
+            }
+            if cidx < self.jit_tier_counters.len() {
+                self.jit_tier_counters[cidx] = self
+                    .jit_tier_counter_inits
+                    .get(cidx)
+                    .copied()
+                    .unwrap_or(JIT_TIER_COUNTER_INIT);
+            }
+        }
     }
 
     /// Introspect a Convex UDF wrapper closure (`invokeQuery` / `invokeMutation`) to locate its

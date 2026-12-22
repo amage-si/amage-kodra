@@ -7,6 +7,12 @@ const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
 pub type ShapeId = u32;
 pub const INVALID_OBJ: u32 = u32::MAX;
+/// Hard ceiling on own property slots per object (`0..MAX_SHAPE_SLOTS`), ensuring `slot: u16`
+/// and `slot_len = slot + 1` NEVER overflow or wrap to 0 (reserving `u16::MAX` as sentinel).
+pub const MAX_SHAPE_SLOTS: usize = 65_534;
+/// Maximum request-local root shapes retained in `dormant_local_roots` for zero-growth `ShapeId`
+/// reuse across identical warm requests without pinning recycled OIDs in `root_by_proto`.
+const MAX_DORMANT_LOCAL_ROOTS: usize = 64;
 
 /// 3-bit ECMA-262 data property attribute flags stored compactly per slot on `Shape`.
 pub const SHAPE_ATTR_WRITABLE: u8 = 1 << 0;
@@ -256,15 +262,56 @@ impl Shape {
     }
 
     #[inline(always)]
-    fn record_transition(&mut self, key: Atom, next: ShapeId) {
+    fn record_transition(&mut self, key: Atom, next: ShapeId) -> usize {
         let len = self.fast_len as usize;
         if len < 4 {
             self.fast_transitions[len] = (key, next);
             self.fast_len = (len + 1) as u8;
+            0
         } else {
-            self.transitions
-                .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                .insert(key, next);
+            let map = self
+                .transitions
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            let prev_cap = map.capacity();
+            map.insert(key, next);
+            let new_cap = map.capacity();
+            if new_cap > prev_cap {
+                (new_cap - prev_cap).saturating_mul(16)
+            } else {
+                0
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prop_index_alloc_bytes(&self) -> usize {
+        let ptr = self.prop_index.load(Ordering::Acquire);
+        if ptr.is_null() {
+            0
+        } else {
+            // SAFETY: header word holds `(cap_mask | (count << 32))`.
+            let cap = (unsafe { *ptr } as u32) as usize + 1;
+            (1 + cap).saturating_mul(std::mem::size_of::<u64>())
+        }
+    }
+
+    /// Release all heap-allocated side buffers owned by an unreachable dead shape without
+    /// reusing its `ShapeId` (keeping all own-property ICs sound).
+    fn release_dead_buffers(&mut self) {
+        self.prop_order = Vec::new();
+        self.fast_len = 0;
+        self.fast_transitions = [(Atom(u32::MAX), u32::MAX); 4];
+        self.transitions = None;
+        self.rare = None;
+        let ptr = self
+            .prop_index
+            .swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            unsafe {
+                let cap = ((*ptr as u32) as usize) + 1;
+                let layout = std::alloc::Layout::array::<u64>(1 + cap).unwrap_unchecked();
+                std::alloc::dealloc(ptr as *mut u8, layout);
+            }
         }
     }
 
@@ -445,11 +492,18 @@ impl Shape {
 pub struct ShapeTable {
     pub shapes: Vec<Shape>,
     root_by_proto: FxHashMap<u32, ShapeId>,
+    /// Bounded cache of pruned request-local root shapes (`proto >= obj_wm`) so warm requests
+    /// that repeatedly create local prototypes at the same OIDs reuse the exact same `ShapeId`
+    /// without pinning recycled OIDs in `root_by_proto` or leaking `shapes` across requests.
+    dormant_local_roots: FxHashMap<u32, ShapeId>,
     accessor_variants: FxHashMap<ShapeId, ShapeId>,
     accessor_bloom_variants: FxHashMap<(ShapeId, u64), ShapeId>,
     clean_variants: FxHashMap<ShapeId, ShapeId>,
     attr_add_transitions: FxHashMap<(ShapeId, Atom, u8), ShapeId>,
     attr_mod_transitions: FxHashMap<(ShapeId, u16, u8), ShapeId>,
+    /// Approximate heap bytes retained by `Shape` structs, `prop_order`, `prop_attrs`, and
+    /// transition/lookup maps (drives `Heap::charge_bytes` under sandbox `max_heap_bytes`).
+    total_bytes: usize,
     /// First object id that does not belong to the active `RequestCheckpoint` (`u32::MAX` = none).
     local_proto_wm: u32,
     /// `true` once a shape hanging off a request-local prototype (`proto >= local_proto_wm`) was
@@ -470,17 +524,53 @@ impl ShapeTable {
             // Startup registers ~1,155 built-in prototype shapes; 1,280 avoids 4 Vec reallocs on cold start.
             shapes: Vec::with_capacity(1280),
             root_by_proto: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            dormant_local_roots: FxHashMap::default(),
             accessor_variants: FxHashMap::default(),
             accessor_bloom_variants: FxHashMap::default(),
             clean_variants: FxHashMap::default(),
             attr_add_transitions: FxHashMap::default(),
             attr_mod_transitions: FxHashMap::default(),
+            total_bytes: 0,
             local_proto_wm: u32::MAX,
             local_proto_linked: false,
         };
         // Shape 0: empty object with null prototype (patched/replaced once Object.prototype exists)
         table.root_for_proto(INVALID_OBJ);
         table
+    }
+
+    #[inline(always)]
+    fn account_shape_push(&mut self, prop_cap: usize, prop_attrs_cap: usize, has_rare: bool) {
+        let mut bytes = std::mem::size_of::<Shape>()
+            .saturating_add(prop_cap.saturating_mul(std::mem::size_of::<Atom>()));
+        if has_rare {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<ShapeRare>())
+                .saturating_add(prop_attrs_cap);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    /// Approximate bytes owned by this `ShapeTable` (excluding lazy `prop_index` tables).
+    #[inline(always)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Exact total bytes owned by this `ShapeTable` including materialized lazy `prop_index` tables
+    /// (called during Major GC live-byte reconciliation under `max_heap_bytes`).
+    pub fn total_bytes_with_prop_indices(&self) -> usize {
+        let mut total = self.total_bytes;
+        for sh in &self.shapes {
+            total = total.saturating_add(sh.prop_index_alloc_bytes());
+        }
+        total
+    }
+
+    /// Number of active prototype roots tracked in `root_by_proto`.
+    #[inline]
+    pub fn root_by_proto_len(&self) -> usize {
+        self.root_by_proto.len()
     }
 
     #[inline]
@@ -497,6 +587,9 @@ impl ShapeTable {
 
     /// Start tracking prototypes allocated from object id `wm` onwards as request-local.
     pub(crate) fn set_local_proto_watermark(&mut self, wm: u32) {
+        if wm == u32::MAX {
+            self.dormant_local_roots.clear();
+        }
         self.local_proto_wm = wm;
         self.local_proto_linked = false;
     }
@@ -505,6 +598,61 @@ impl ShapeTable {
     #[inline]
     pub(crate) fn local_proto_linked(&self) -> bool {
         self.local_proto_linked
+    }
+
+    /// Prune all request-local prototype roots (`proto >= obj_wm && proto != INVALID_OBJ`) on
+    /// `Vm::restore_request_checkpoint` so recycled post-watermark object IDs are NEVER pinned
+    /// by GC `root_protos()` across requests.
+    ///
+    /// When `same_lineage` is true, up to `MAX_DORMANT_LOCAL_ROOTS` pruned root shapes are parked
+    /// in `dormant_local_roots` so repeated requests that recreate local prototypes at the same
+    /// OIDs reuse the exact same `ShapeId` with zero `shapes` growth.
+    pub(crate) fn prune_local_protos(&mut self, obj_wm: u32, same_lineage: bool) -> usize {
+        if !same_lineage {
+            for (_, sid) in self.dormant_local_roots.drain() {
+                if let Some(sh) = self.shapes.get_mut(sid as usize) {
+                    sh.release_dead_buffers();
+                }
+            }
+        }
+        let had_local_link = self.local_proto_linked;
+        let mut pruned_pairs: Vec<(u32, ShapeId)> = Vec::new();
+        self.root_by_proto.retain(|&proto, &mut sid| {
+            if proto >= obj_wm && proto != INVALID_OBJ {
+                pruned_pairs.push((proto, sid));
+                false
+            } else {
+                true
+            }
+        });
+        let pruned_count = pruned_pairs.len();
+        if same_lineage {
+            for (proto, sid) in pruned_pairs {
+                if self.dormant_local_roots.contains_key(&proto)
+                    || self.dormant_local_roots.len() < MAX_DORMANT_LOCAL_ROOTS
+                {
+                    self.dormant_local_roots.insert(proto, sid);
+                } else if let Some(sh) = self.shapes.get_mut(sid as usize) {
+                    sh.release_dead_buffers();
+                }
+            }
+        } else {
+            for (_, sid) in pruned_pairs {
+                if let Some(sh) = self.shapes.get_mut(sid as usize) {
+                    sh.release_dead_buffers();
+                }
+            }
+        }
+        if had_local_link || !same_lineage || pruned_count > 0 {
+            for sh in &mut self.shapes {
+                if let Some(ref mut rare) = sh.rare {
+                    if let Some(ref mut pt) = rare.proto_transitions {
+                        pt.retain(|&proto, _| proto < obj_wm || proto == INVALID_OBJ);
+                    }
+                }
+            }
+        }
+        pruned_count
     }
 
     /// Every way of obtaining a shape for a *new* `(proto, layout)` pair goes through
@@ -522,43 +670,56 @@ impl ShapeTable {
         if let Some(&id) = self.root_by_proto.get(&proto) {
             return id;
         }
+        if let Some(reused_id) = self.dormant_local_roots.remove(&proto) {
+            self.root_by_proto.insert(proto, reused_id);
+            return reused_id;
+        }
         let id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape::new(proto));
         self.root_by_proto.insert(proto, id);
+        self.account_shape_push(0, 0, false);
+        self.total_bytes = self.total_bytes.saturating_add(16);
         id
     }
 
-    /// Transition from `from` by adding property `key`, returning `(new_shape, slot_index)`.
+    /// Fallible property-addition transition from `from` by adding `key`, returning
+    /// `Some((new_shape, slot_index))`, or `None` if `from` already has `MAX_SHAPE_SLOTS`
+    /// properties and `key` is new (prevents `u16` slot wrap/corruption!).
     #[inline]
-    pub fn transition_add(&mut self, from: ShapeId, key: Atom) -> (ShapeId, u16) {
+    pub fn try_transition_add(&mut self, from: ShapeId, key: Atom) -> Option<(ShapeId, u16)> {
         let parent = &self.shapes[from as usize];
         // Fast path 1: 4-entry inline polymorphic transition array (zero hashing, zero FxHashMap alloc!)
         let fast_len = parent.fast_len as usize;
         for i in 0..fast_len {
             let (fk, fnext) = parent.fast_transitions[i];
             if fk == key {
-                return (fnext, parent.prop_order.len() as u16);
+                return Some((fnext, parent.prop_order.len() as u16));
             }
         }
         // Fast path 2: property already exists in `from` (do not build a throwaway HashMap on transient parent!)
         if let Some(slot) = parent.lookup_no_alloc(key) {
-            return (from, slot);
+            return Some((from, slot));
         }
         // Fast path 3: cached outgoing transition in spill map (only allocated if > 4 children)
         if fast_len == 4 {
             if let Some(ref map) = parent.transitions {
                 if let Some(&next) = map.get(&key) {
-                    return (next, parent.prop_order.len() as u16);
+                    return Some((next, parent.prop_order.len() as u16));
                 }
             }
         }
-        // Cold path: create a new child Shape (ZERO eager `prop_index` alloc/clone!)
+        // Hard u16 slot overflow guard: never wrap `slot` to 0 or exceed `MAX_SHAPE_SLOTS`!
         let parent_len = parent.prop_order.len();
+        if parent_len >= MAX_SHAPE_SLOTS {
+            return None;
+        }
+        // Cold path: create a new child Shape (ZERO eager `prop_index` alloc/clone!)
         let new_len = parent_len + 1;
         let slot = parent_len as u16;
         let mut prop_order = Vec::with_capacity(new_len);
         prop_order.extend_from_slice(&parent.prop_order);
         prop_order.push(key);
+        let prop_cap = prop_order.capacity();
         let proto = parent.proto;
         let has_own_accessor = parent.has_own_accessor;
         let own_acc_bloom = parent.own_accessor_bloom();
@@ -569,6 +730,9 @@ impl ShapeTable {
             v.push(SHAPE_ATTR_DEFAULT);
             v
         });
+        let prop_attrs_cap = prop_attrs.as_ref().map_or(0, Vec::capacity);
+        let rare = Shape::rare_with_attrs_and_bloom(prop_attrs, own_acc_bloom);
+        let has_rare = rare.is_some();
         let next_id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape {
             proto,
@@ -580,10 +744,84 @@ impl ShapeTable {
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
-            rare: Shape::rare_with_attrs_and_bloom(prop_attrs, own_acc_bloom),
+            rare,
         });
-        self.shapes[from as usize].record_transition(key, next_id);
-        (next_id, slot)
+        let trans_bytes = self.shapes[from as usize].record_transition(key, next_id);
+        self.account_shape_push(prop_cap, prop_attrs_cap, has_rare);
+        self.total_bytes = self.total_bytes.saturating_add(trans_bytes);
+        Some((next_id, slot))
+    }
+
+    /// Transition from `from` by adding property `key`, returning `(new_shape, slot_index)`.
+    /// If `from` is already at `MAX_SHAPE_SLOTS`, returns `(from, u16::MAX)` without wrapping slot 0.
+    #[inline]
+    pub fn transition_add(&mut self, from: ShapeId, key: Atom) -> (ShapeId, u16) {
+        self.try_transition_add(from, key)
+            .unwrap_or((from, u16::MAX))
+    }
+
+    /// Fallible transition from `from` by adding property `key` with explicit 3-bit data attributes
+    /// `attrs`, returning `None` if `from` already has `MAX_SHAPE_SLOTS` properties and `key` is new.
+    #[inline]
+    pub fn try_transition_add_with_attrs(
+        &mut self,
+        from: ShapeId,
+        key: Atom,
+        attrs: u8,
+    ) -> Option<(ShapeId, u16)> {
+        let attrs = attrs & SHAPE_ATTR_DEFAULT;
+        if attrs == SHAPE_ATTR_DEFAULT {
+            return self.try_transition_add(from, key);
+        }
+        if let Some(&cached) = self.attr_add_transitions.get(&(from, key, attrs)) {
+            let slot = self.shapes[from as usize].prop_order.len() as u16;
+            return Some((cached, slot));
+        }
+        if let Some(existing_slot) = self.shapes[from as usize].lookup_no_alloc(key) {
+            let next = self.transition_set_attr(from, existing_slot, attrs);
+            return Some((next, existing_slot));
+        }
+        let parent = &self.shapes[from as usize];
+        let parent_len = parent.prop_order.len();
+        if parent_len >= MAX_SHAPE_SLOTS {
+            return None;
+        }
+        let new_len = parent_len + 1;
+        let slot = parent_len as u16;
+        let mut prop_order = Vec::with_capacity(new_len);
+        prop_order.extend_from_slice(&parent.prop_order);
+        prop_order.push(key);
+        let prop_cap = prop_order.capacity();
+        let mut pa = Vec::with_capacity(new_len);
+        match parent.prop_attrs_slice() {
+            Some(existing) => pa.extend_from_slice(existing),
+            None => pa.resize(parent_len, SHAPE_ATTR_DEFAULT),
+        }
+        pa.push(attrs);
+        let prop_attrs_cap = pa.capacity();
+        let attr_flags = compute_attr_flags(&pa);
+        let proto = parent.proto;
+        let has_own_accessor = parent.has_own_accessor;
+        let own_acc_bloom = parent.own_accessor_bloom();
+        let rare = Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom);
+        let has_rare = rare.is_some();
+        let next_id = self.shapes.len() as ShapeId;
+        self.shapes.push(Shape {
+            proto,
+            fast_len: 0,
+            lookup_hits: AtomicU8::new(0),
+            has_own_accessor,
+            attr_flags,
+            prop_order,
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
+            transitions: None,
+            rare,
+        });
+        self.attr_add_transitions.insert((from, key, attrs), next_id);
+        self.account_shape_push(prop_cap, prop_attrs_cap, has_rare);
+        self.total_bytes = self.total_bytes.saturating_add(32);
+        Some((next_id, slot))
     }
 
     /// Transition from `from` by adding property `key` with explicit 3-bit data attributes `attrs`.
@@ -595,50 +833,8 @@ impl ShapeTable {
         key: Atom,
         attrs: u8,
     ) -> (ShapeId, u16) {
-        let attrs = attrs & SHAPE_ATTR_DEFAULT;
-        if attrs == SHAPE_ATTR_DEFAULT {
-            return self.transition_add(from, key);
-        }
-        if let Some(&cached) = self.attr_add_transitions.get(&(from, key, attrs)) {
-            let slot = self.shapes[from as usize].prop_order.len() as u16;
-            return (cached, slot);
-        }
-        if let Some(existing_slot) = self.shapes[from as usize].lookup_no_alloc(key) {
-            let next = self.transition_set_attr(from, existing_slot, attrs);
-            return (next, existing_slot);
-        }
-        let parent = &self.shapes[from as usize];
-        let parent_len = parent.prop_order.len();
-        let new_len = parent_len + 1;
-        let slot = parent_len as u16;
-        let mut prop_order = Vec::with_capacity(new_len);
-        prop_order.extend_from_slice(&parent.prop_order);
-        prop_order.push(key);
-        let mut pa = Vec::with_capacity(new_len);
-        match parent.prop_attrs_slice() {
-            Some(existing) => pa.extend_from_slice(existing),
-            None => pa.resize(parent_len, SHAPE_ATTR_DEFAULT),
-        }
-        pa.push(attrs);
-        let attr_flags = compute_attr_flags(&pa);
-        let proto = parent.proto;
-        let has_own_accessor = parent.has_own_accessor;
-        let own_acc_bloom = parent.own_accessor_bloom();
-        let next_id = self.shapes.len() as ShapeId;
-        self.shapes.push(Shape {
-            proto,
-            fast_len: 0,
-            lookup_hits: AtomicU8::new(0),
-            has_own_accessor,
-            attr_flags,
-            prop_order,
-            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
-            prop_index: AtomicPtr::new(std::ptr::null_mut()),
-            transitions: None,
-            rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
-        });
-        self.attr_add_transitions.insert((from, key, attrs), next_id);
-        (next_id, slot)
+        self.try_transition_add_with_attrs(from, key, attrs)
+            .unwrap_or((from, u16::MAX))
     }
 
     /// Transition an existing slot `slot` of shape `from` to new 3-bit data attributes `attrs`.
@@ -677,6 +873,8 @@ impl ShapeTable {
             }
         } else {
             let prop_order = parent.prop_order.clone();
+            let prop_cap = prop_order.capacity();
+            let prop_attrs_cap = pa.capacity();
             let id = self.shapes.len() as ShapeId;
             self.shapes.push(Shape {
                 proto,
@@ -690,18 +888,55 @@ impl ShapeTable {
                 transitions: None,
                 rare: Shape::rare_with_attrs_and_bloom(Some(pa), own_acc_bloom),
             });
+            self.account_shape_push(prop_cap, prop_attrs_cap, true);
             id
         };
         self.attr_mod_transitions.insert((from, slot, attrs), next_id);
+        self.total_bytes = self.total_bytes.saturating_add(24);
         next_id
     }
 
     /// Build or fetch the final shape for a static object literal `{ k0, k1, ... }`.
     pub fn shape_for_keys(&mut self, base_proto: u32, keys: &[Atom]) -> ShapeId {
+        if keys.len() > 64 {
+            // Avoid O(N^2) intermediate shape creation for huge object literals / deletes / re-protos.
+            let _ = self.root_for_proto(base_proto);
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                keys.len().min(MAX_SHAPE_SLOTS),
+                Default::default(),
+            );
+            let mut prop_order = Vec::with_capacity(keys.len().min(MAX_SHAPE_SLOTS));
+            for &k in keys {
+                if seen.insert(k) {
+                    if prop_order.len() >= MAX_SHAPE_SLOTS {
+                        break;
+                    }
+                    prop_order.push(k);
+                }
+            }
+            let prop_cap = prop_order.capacity();
+            let id = self.shapes.len() as ShapeId;
+            self.shapes.push(Shape {
+                proto: base_proto,
+                fast_len: 0,
+                lookup_hits: AtomicU8::new(0),
+                has_own_accessor: false,
+                attr_flags: 0,
+                prop_order,
+                fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+                prop_index: AtomicPtr::new(std::ptr::null_mut()),
+                transitions: None,
+                rare: None,
+            });
+            self.account_shape_push(prop_cap, 0, false);
+            return id;
+        }
         let mut shape = self.root_for_proto(base_proto);
         for &k in keys {
-            let (next, _) = self.transition_add(shape, k);
-            shape = next;
+            match self.try_transition_add(shape, k) {
+                Some((next, _)) => shape = next,
+                None => break,
+            }
         }
         shape
     }
@@ -714,10 +949,58 @@ impl ShapeTable {
         attrs: &[u8],
     ) -> ShapeId {
         debug_assert_eq!(keys.len(), attrs.len());
+        if keys.len() > 64 {
+            let _ = self.root_for_proto(base_proto);
+            let mut seen = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                keys.len().min(MAX_SHAPE_SLOTS),
+                Default::default(),
+            );
+            let mut prop_order = Vec::with_capacity(keys.len().min(MAX_SHAPE_SLOTS));
+            let mut pa = Vec::with_capacity(keys.len().min(MAX_SHAPE_SLOTS));
+            for (&k, &a) in keys.iter().zip(attrs.iter()) {
+                let masked = a & SHAPE_ATTR_DEFAULT;
+                if let Some(&idx) = seen.get(&k) {
+                    pa[idx] = masked;
+                } else {
+                    if prop_order.len() >= MAX_SHAPE_SLOTS {
+                        break;
+                    }
+                    seen.insert(k, prop_order.len());
+                    prop_order.push(k);
+                    pa.push(masked);
+                }
+            }
+            let attr_flags = compute_attr_flags(&pa);
+            let prop_cap = prop_order.capacity();
+            let (rare, pa_cap) = if attr_flags == 0 {
+                (None, 0)
+            } else {
+                let cap = pa.capacity();
+                (Shape::rare_with_attrs_and_bloom(Some(pa), 0), cap)
+            };
+            let has_rare = rare.is_some();
+            let id = self.shapes.len() as ShapeId;
+            self.shapes.push(Shape {
+                proto: base_proto,
+                fast_len: 0,
+                lookup_hits: AtomicU8::new(0),
+                has_own_accessor: false,
+                attr_flags,
+                prop_order,
+                fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+                prop_index: AtomicPtr::new(std::ptr::null_mut()),
+                transitions: None,
+                rare,
+            });
+            self.account_shape_push(prop_cap, pa_cap, has_rare);
+            return id;
+        }
         let mut shape = self.root_for_proto(base_proto);
         for (&k, &a) in keys.iter().zip(attrs.iter()) {
-            let (next, _) = self.transition_add_with_attrs(shape, k, a);
-            shape = next;
+            match self.try_transition_add_with_attrs(shape, k, a) {
+                Some((next, _)) => shape = next,
+                None => break,
+            }
         }
         shape
     }
@@ -771,10 +1054,14 @@ impl ShapeTable {
         }
         let proto = self.shapes[from as usize].proto;
         let prop_order = self.shapes[from as usize].prop_order.clone();
+        let prop_cap = prop_order.capacity();
         let attr_flags = self.shapes[from as usize].attr_flags;
         let prop_attrs = self.shapes[from as usize]
             .prop_attrs_slice()
             .map(|s| s.to_vec());
+        let pa_cap = prop_attrs.as_ref().map_or(0, Vec::capacity);
+        let rare = Shape::rare_with_attrs_and_bloom(prop_attrs, combined);
+        let has_rare = rare.is_some();
         let acc_id = self.shapes.len() as ShapeId;
         self.shapes.push(Shape {
             proto,
@@ -786,10 +1073,12 @@ impl ShapeTable {
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
-            rare: Shape::rare_with_attrs_and_bloom(prop_attrs, combined),
+            rare,
         });
+        self.account_shape_push(prop_cap, pa_cap, has_rare);
         self.accessor_bloom_variants
             .insert((clean_base, combined), acc_id);
+        self.total_bytes = self.total_bytes.saturating_add(32);
         if !self.shapes[clean_base as usize].has_own_accessor {
             self.clean_variants.insert(acc_id, clean_base);
         }

@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Source byte span `[start, end)`.
 ///
@@ -287,10 +288,14 @@ define_well_known_atoms! {
 }
 
 /// Fast string interner mapping strings <-> `Atom(u32)`.
+///
+/// Uses shared `Arc<str>` storage so each interned string has a single heap allocation shared
+/// between `map`, `strings`, and cloned VMs (`BaseRuntimeImage -> Vm::from_base_image`).
 #[derive(Debug, Clone)]
 pub struct Interner {
-    map: FxHashMap<Box<str>, Atom>,
-    strings: Vec<Box<str>>,
+    map: FxHashMap<Arc<str>, Atom>,
+    strings: Vec<Arc<str>>,
+    approx_bytes: usize,
 }
 
 impl Default for Interner {
@@ -305,6 +310,7 @@ impl Interner {
         let mut interner = Self {
             map: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
             strings: Vec::with_capacity(cap),
+            approx_bytes: 0,
         };
         for &s in WELL_KNOWN_ATOM_STRS {
             interner.intern(s);
@@ -318,10 +324,12 @@ impl Interner {
             return atom;
         }
         let id = self.strings.len() as u32;
-        let boxed: Box<str> = s.into();
+        let shared: Arc<str> = Arc::from(s);
         let atom = Atom(id);
-        self.strings.push(boxed.clone());
-        self.map.insert(boxed, atom);
+        self.strings.push(Arc::clone(&shared));
+        self.map.insert(shared, atom);
+        // Single Arc<str> payload (~16B header + len) + Vec slot (16B) + map bucket (~32B).
+        self.approx_bytes = self.approx_bytes.saturating_add(64usize.saturating_add(s.len()));
         atom
     }
 
@@ -343,6 +351,12 @@ impl Interner {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.strings.is_empty()
+    }
+
+    /// Approximate heap bytes retained by interned atom storage (for sandbox memory accounting).
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        self.approx_bytes
     }
 }
 

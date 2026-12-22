@@ -2084,7 +2084,7 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     if obj.kind != ObjKind::RegExp
         || obj.shape != vm_ref.heap.regexp_root_shape
         || (obj.flags & (crate::heap::FLAG_HAS_OWN_META | crate::heap::FLAG_FROZEN)) != 0
-        || vm_ref.heap.max_regexp_steps != 0
+        || vm_ref.effective_regexp_step_limit() != 0
     {
         return Value::EMPTY.bits();
     }
@@ -2161,13 +2161,19 @@ impl InstanceofIcCell {
     };
 }
 
+/// `ConstructIcCell::direct_ok` value for upvalue-capturing constructors (`!ch.upvalues.is_empty()`),
+/// ONLY populated by [`jit_construct_fill_ic_with_uv`] for JIT callers that load `closure.uv_ptr`
+/// into `Vm::jit_closure_uv_ptr` (while [`jit_construct_fill_ic`] keeps `direct_ok = 0` for upvalue
+/// constructors because `kodra-baseline` writes `0` to `VM_JIT_CLOSURE_UV_PTR_OFF` whenever `direct_ok != 0`).
+pub const CONSTRUCT_DIRECT_OK_WITH_UV: u32 = 3;
+
 /// Monomorphic 1-way inline cache cell for `Op::Construct` (`24 bytes`, `#[repr(C)]`).
 ///
 /// Layout:
 /// - offset  0: `ctor_oid: u32` (cached constructor `Closure` OID)
 /// - offset  4: `instance_shape: u32` (root `ShapeId` for `ctor.prototype`)
 /// - offset  8: `ctor_chunk_idx: u32` (`ClosureData::chunk_idx`)
-/// - offset 12: `direct_ok: u32` (`1` iff eligible for direct inline alloc + native JIT call)
+/// - offset 12: `direct_ok: u32` (`1` = zero-uv direct ctor, `2` = zero-uv derived ctor, `3` = upvalue-aware direct ctor)
 /// - offset 16: `epoch: u64` (`vm.ic_valid_epoch` snapshot; invalidates on ANY proto mutation or GC!)
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -2478,7 +2484,13 @@ pub extern "C" fn jit_object_spread_fast(vm: *mut Vm, dst_bits: u64, src_bits: u
                     }
                 }
                 let v = vm_ref.heap.get_slot(soid, slot as u16);
-                vm_ref.heap.set_own_prop(doid, k, v);
+                if vm_ref.heap.try_set_own_prop(doid, k, v).is_err() {
+                    let err = vm_ref
+                        .throw_range_error("Maximum object property limit (65534) exceeded");
+                    vm_ref.pending_exception_bits = err.bits();
+                    vm_ref.sync_jit_ptrs();
+                    return crate::value::JIT_EXCEPTION_BITS;
+                }
             }
             vm_ref.sync_jit_ptrs();
             return Value::UNDEFINED.bits();
@@ -2637,7 +2649,37 @@ pub extern "C" fn jit_instanceof_fill_ic(
 
 /// C-ABI `Op::Construct` fast-hit + slow/fill helper that populates `ConstructIcCell` for clean JS
 /// constructors (`Closure` with static `.prototype` object, non-derived, non-async/gen/arrow/method).
+///
+/// Keeps `direct_ok = 0` when `!ch.upvalues.is_empty()` because `kodra-baseline` tests
+/// `direct_ok != 0` and writes `0` into `VM_JIT_CLOSURE_UV_PTR_OFF`. Upvalue-aware JIT callers
+/// that populate `VM_JIT_CLOSURE_UV_PTR_OFF` from `closure_headers` can call
+/// [`jit_construct_fill_ic_with_uv`] instead.
 pub extern "C" fn jit_construct_fill_ic(
+    vm: *mut Vm,
+    cell: *mut ConstructIcCell,
+    callee_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    site: u64,
+) -> u64 {
+    jit_construct_fill_ic_impl::<false>(vm, cell, callee_bits, args_ptr, argc, site)
+}
+
+/// Upvalue-aware variant of [`jit_construct_fill_ic`] for Tier-2 callers (`kodra-apex`) that
+/// load `closure.uv_ptr` into `Vm::jit_closure_uv_ptr` when `direct_ok == CONSTRUCT_DIRECT_OK_WITH_UV`.
+pub extern "C" fn jit_construct_fill_ic_with_uv(
+    vm: *mut Vm,
+    cell: *mut ConstructIcCell,
+    callee_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    site: u64,
+) -> u64 {
+    jit_construct_fill_ic_impl::<true>(vm, cell, callee_bits, args_ptr, argc, site)
+}
+
+#[inline(always)]
+fn jit_construct_fill_ic_impl<const ALLOW_UPVALUES: bool>(
     vm: *mut Vm,
     cell: *mut ConstructIcCell,
     callee_bits: u64,
@@ -2767,8 +2809,7 @@ pub extern "C" fn jit_construct_fill_ic(
                     && !ch.is_async
                     && !ch.is_method
                     && !ch.is_derived_ctor;
-                let direct_ok = elig
-                    && ch.upvalues.is_empty()
+                let base_direct = elig
                     && !ch.uses_arguments
                     && !ch.skip_jit
                     && !ch.code.iter().any(|ins| {
@@ -2779,6 +2820,15 @@ pub extern "C" fn jit_construct_fill_ic(
                                 | kodra_bytecode::Op::LoadSuperProto
                         )
                     });
+                let direct_ok = if !base_direct {
+                    0u32
+                } else if ch.upvalues.is_empty() {
+                    1u32
+                } else if ALLOW_UPVALUES {
+                    CONSTRUCT_DIRECT_OK_WITH_UV
+                } else {
+                    0u32
+                };
                 (elig, direct_ok)
             };
             if elig {
@@ -2816,7 +2866,7 @@ pub extern "C" fn jit_construct_fill_ic(
                     cell_ref.ctor_oid = ctor_oid;
                     cell_ref.instance_shape = inst_shape;
                     cell_ref.ctor_chunk_idx = cidx as u32;
-                    cell_ref.direct_ok = direct_ok as u32;
+                    cell_ref.direct_ok = direct_ok;
                     cell_ref.epoch = vm_ref.ic_valid_epoch;
                 }
             }
@@ -2869,7 +2919,7 @@ pub extern "C" fn jit_regexp_exec_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     let vm_ref = unsafe { &mut *vm };
     if under_heap_pressure(vm_ref)
         || vm_ref.heap.max_string_bytes != 0
-        || vm_ref.heap.max_regexp_steps != 0
+        || vm_ref.effective_regexp_step_limit() != 0
     {
         return Value::EMPTY.bits();
     }
@@ -3493,7 +3543,7 @@ pub extern "C" fn jit_str_replace_fast(
     let vm_ref = unsafe { &mut *vm };
     if under_heap_pressure(vm_ref)
         || vm_ref.heap.max_string_bytes != 0
-        || vm_ref.heap.max_regexp_steps != 0
+        || vm_ref.effective_regexp_step_limit() != 0
     {
         return Value::EMPTY.bits();
     }
@@ -3521,7 +3571,7 @@ pub extern "C" fn jit_str_match_fast(vm: *mut Vm, str_bits: u64, rx_bits: u64) -
     let vm_ref = unsafe { &mut *vm };
     if under_heap_pressure(vm_ref)
         || vm_ref.heap.max_string_bytes != 0
-        || vm_ref.heap.max_regexp_steps != 0
+        || vm_ref.effective_regexp_step_limit() != 0
     {
         return Value::EMPTY.bits();
     }
@@ -3720,7 +3770,10 @@ pub extern "C" fn jit_object_assign2_fast(vm: *mut Vm, dst_bits: u64, src_bits: 
                 .copy_from_slice(&ov[..prop_len - crate::heap::INLINE_SLOTS]);
         }
         for i in 0..prop_len {
-            vm_ref.heap.set_own_prop(toid, abuf[i], vbuf[i]);
+            if vm_ref.heap.try_set_own_prop(toid, abuf[i], vbuf[i]).is_err() {
+                vm_ref.heap.shape_slot_overflow = true;
+                return Value::EMPTY.bits();
+            }
         }
         vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
         vm_ref.poll_jit_gc_request();
@@ -3763,7 +3816,10 @@ pub extern "C" fn jit_object_assign2_fast(vm: *mut Vm, dst_bits: u64, src_bits: 
         }
     }
     for i in 0..n {
-        vm_ref.heap.set_own_prop(toid, abuf[i], vbuf[i]);
+        if vm_ref.heap.try_set_own_prop(toid, abuf[i], vbuf[i]).is_err() {
+            vm_ref.heap.shape_slot_overflow = true;
+            return Value::EMPTY.bits();
+        }
     }
     vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
     vm_ref.poll_jit_gc_request();
@@ -4215,7 +4271,7 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
         return -2;
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_regexp_steps != 0 {
+    if vm_ref.effective_regexp_step_limit() != 0 {
         return -2;
     }
     let obj = unsafe { *vm_ref.heap.objects.get_unchecked(re_oid as usize) };
@@ -4690,7 +4746,7 @@ pub extern "C" fn jit_str_search_fast(vm: *mut Vm, str_bits: u64, rx_bits: u64) 
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.heap.max_regexp_steps != 0 {
+    if vm_ref.effective_regexp_step_limit() != 0 {
         return Value::EMPTY.bits();
     }
     let Some(pos) = crate::builtins::str_search_fast_jit(vm_ref, sid, rx_oid) else {

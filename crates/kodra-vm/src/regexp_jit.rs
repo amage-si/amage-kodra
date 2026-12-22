@@ -66,11 +66,51 @@ struct JitBtSlot {
     buf: UnsafeCell<Box<[u64; JIT_BT_BUF_WORDS]>>,
 }
 
+/// Default per-VM RegExp JIT code budget for sandboxed isolates (`256 KiB`), preventing any
+/// single tenant from exhausting the 32 MiB process-global `REGEXP_JIT_MEM` pool.
+pub const DEFAULT_SANDBOX_REGEXP_JIT_BUDGET: usize = 256 * 1024;
+/// Default per-VM RegExp JIT code budget for unrestricted VMs (`4 MiB`).
+pub const DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET: usize = 4 * 1024 * 1024;
+
 thread_local! {
     static JIT_BT_SLOT: JitBtSlot = JitBtSlot {
         in_use: Cell::new(false),
         buf: UnsafeCell::new(Box::new([0u64; JIT_BT_BUF_WORDS])),
     };
+    /// Remaining RegExp JIT machine-code byte budget for the active VM on this thread
+    /// (`usize::MAX` when called directly outside a `Vm` guard).
+    static ACTIVE_REGEXP_JIT_BUDGET: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Swap the active thread-local RegExp JIT compilation byte budget, returning the previous value.
+#[inline]
+pub fn set_active_regexp_jit_budget(budget_bytes: usize) -> usize {
+    ACTIVE_REGEXP_JIT_BUDGET.with(|c| {
+        let prev = c.get();
+        c.set(budget_bytes);
+        prev
+    })
+}
+
+/// Read the active thread-local remaining RegExp JIT compilation byte budget.
+#[inline]
+pub fn active_regexp_jit_budget() -> usize {
+    ACTIVE_REGEXP_JIT_BUDGET.with(|c| c.get())
+}
+
+#[inline]
+fn try_consume_regexp_jit_budget(bytes: usize) -> bool {
+    ACTIVE_REGEXP_JIT_BUDGET.with(|c| {
+        let rem = c.get();
+        if rem == usize::MAX {
+            return true;
+        }
+        if bytes > rem {
+            return false;
+        }
+        c.set(rem - bytes);
+        true
+    })
 }
 
 /// Pinned argument block for `RepeatClassLazyExt` helper callbacks.
@@ -206,16 +246,28 @@ impl CompiledJitRegex {
 }
 
 /// Compile `CompiledRegexInner`'s ASCII bytecode into an `Arc<CompiledJitRegex>` (or `None` if
-/// unsupported or on non-x86_64/non-Unix targets).
+/// unsupported, per-VM/global RegExp JIT budget is exhausted, or on non-x86_64/non-Unix targets).
 pub fn compile_ascii_jit(re: &CompiledRegexInner) -> Option<Arc<CompiledJitRegex>> {
     #[cfg(all(target_arch = "x86_64", unix))]
     {
-        x64_backend::compile_ascii_jit_x64(re).map(Arc::new)
+        x64_backend::compile_ascii_jit_x64(re)
     }
     #[cfg(not(all(target_arch = "x86_64", unix)))]
     {
         let _ = re;
         None
+    }
+}
+
+/// Current total bytes allocated in the process-global RegExp JIT executable pool (for telemetry/tests).
+pub fn global_regexp_jit_exec_bytes() -> usize {
+    #[cfg(all(target_arch = "x86_64", unix))]
+    {
+        x64_backend::global_exec_bytes()
+    }
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    {
+        0
     }
 }
 
@@ -239,6 +291,7 @@ mod x64_backend {
     const MAX_LA_DEPTH: usize = 4;
     const MAX_CAP_LA_CAPTURES: usize = 16;
     const MAX_GLOBAL_EXEC_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_GLOBAL_JIT_CACHE_ENTRIES: usize = 4096;
 
     // NFA stack frame fixed header offsets (relative to `RSP`):
     const OFF_BT_BASE: i32 = 0;
@@ -259,19 +312,62 @@ mod x64_backend {
     const LA_OFF_CAPS_PTR: i32 = 32;
     const LA_OFF_SUB_CAPS: i32 = 40;
 
-    struct GlobalExecMem(ExecMem);
-    // SAFETY: Protected by `Mutex`; slabs are only bump-allocated and live for `'static`.
+    struct GlobalExecMem {
+        mem: ExecMem,
+        cache: rustc_hash::FxHashMap<(Box<str>, u8), Arc<CompiledJitRegex>>,
+    }
+    // SAFETY: Protected by `Mutex`; slabs are only bump-allocated and live for `'static`,
+    // and `CompiledJitRegex` is `Send + Sync`.
     unsafe impl Send for GlobalExecMem {}
 
     static REGEXP_JIT_MEM: OnceLock<Mutex<GlobalExecMem>> = OnceLock::new();
 
-    fn emit_into_global_exec_mem(code: &[u8]) -> Option<*const u8> {
-        let mutex = REGEXP_JIT_MEM.get_or_init(|| Mutex::new(GlobalExecMem(ExecMem::new())));
-        let mut guard = mutex.lock().ok()?;
-        if guard.0.total_bytes().saturating_add(code.len()) > MAX_GLOBAL_EXEC_BYTES {
+    fn global_state() -> &'static Mutex<GlobalExecMem> {
+        REGEXP_JIT_MEM.get_or_init(|| {
+            Mutex::new(GlobalExecMem {
+                mem: ExecMem::new(),
+                cache: rustc_hash::FxHashMap::default(),
+            })
+        })
+    }
+
+    pub(super) fn global_exec_bytes() -> usize {
+        REGEXP_JIT_MEM
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map_or(0, |g| g.mem.total_bytes())
+    }
+
+    fn lookup_cached_jit(key: &(Box<str>, u8)) -> Option<Arc<CompiledJitRegex>> {
+        let guard = REGEXP_JIT_MEM.get()?.lock().ok()?;
+        guard.cache.get(key).map(Arc::clone)
+    }
+
+    fn emit_and_cache_global_jit(
+        code: &[u8],
+        cache_key: Option<&(Box<str>, u8)>,
+        build: impl FnOnce(*const u8) -> CompiledJitRegex,
+    ) -> Option<Arc<CompiledJitRegex>> {
+        let mut guard = global_state().lock().ok()?;
+        if let Some(key) = cache_key {
+            if let Some(existing) = guard.cache.get(key) {
+                return Some(Arc::clone(existing));
+            }
+        }
+        if !try_consume_regexp_jit_budget(code.len()) {
             return None;
         }
-        guard.0.emit_code(code).ok()
+        if guard.mem.total_bytes().saturating_add(code.len()) > MAX_GLOBAL_EXEC_BYTES {
+            return None;
+        }
+        let entry_ptr = guard.mem.emit_code(code).ok()?;
+        let compiled = Arc::new(build(entry_ptr));
+        if let Some(key) = cache_key {
+            if guard.cache.len() < MAX_GLOBAL_JIT_CACHE_ENTRIES {
+                guard.cache.insert(key.clone(), Arc::clone(&compiled));
+            }
+        }
+        Some(compiled)
     }
 
     // ---- Helper callbacks invoked from native NFA code ----
@@ -2147,10 +2243,13 @@ mod x64_backend {
             self.a.mov_rm32(self.t0, self.r_caps, (slot * 4) as i32);
             self.a.test32_rr(self.t0, self.t0);
             self.a.jcc(Cc::S, done);
-            // Load `ce = caps[slot + 1]`
+            // Load `ce = caps[slot + 1]`; if `< 0` (unfinished self-referencing capture like `/(a\1)/`),
+            // ECMA-262 treats the capture as `undefined` -> match empty string!
             self.a.mov_rm32(self.t1, self.r_caps, ((slot + 1) * 4) as i32);
+            self.a.test32_rr(self.t1, self.t1);
+            self.a.jcc(Cc::S, done);
             self.a.sub32_rr(self.t1, self.t0); // t1 = blen = ce - cs
-            self.a.jcc(Cc::E, done);
+            self.a.jcc(Cc::Le, done);
             // Bounds check: `pos + blen <= len`
             self.a.lea_sib(self.t2, self.r_pos, self.t1, 1, 0);
             self.a.cmp_rr(self.t2, self.r_len);
@@ -3548,7 +3647,16 @@ mod x64_backend {
         }
     }
 
-    pub(super) fn compile_ascii_jit_x64(re: &CompiledRegexInner) -> Option<CompiledJitRegex> {
+    pub(super) fn compile_ascii_jit_x64(re: &CompiledRegexInner) -> Option<Arc<CompiledJitRegex>> {
+        if let Some(ref key) = re.source_key {
+            if let Some(cached) = lookup_cached_jit(key) {
+                return Some(cached);
+            }
+        }
+        // Fast reject before assembling x86-64 when this VM's per-isolate RegExp JIT budget is 0.
+        if active_regexp_jit_budget() == 0 {
+            return None;
+        }
         if re.force_unicode_engine
             || re.ascii_code.is_empty()
             || re.ascii_code.len() > MAX_JIT_INSTS
@@ -4085,20 +4193,20 @@ mod x64_backend {
 
         let code = em.a.finish().ok()?;
         let code_bytes = code.len();
-        let entry_ptr = emit_into_global_exec_mem(&code)?;
-        // SAFETY: `entry_ptr` points to 16-byte aligned `PROT_READ|PROT_WRITE|PROT_EXEC` memory
-        // containing our valid SysV AMD64 function.
-        let entry: JitRegexFn = unsafe { std::mem::transmute(entry_ptr) };
-
-        Some(CompiledJitRegex {
-            entry,
-            all_caps_written: is_leaf && re.ascii_linear_all_caps_written,
-            is_leaf,
-            num_captures: re.num_captures,
-            code_bytes,
-            _const_pool: const_pool,
-            _lazy_ext_args: lazy_ext_args,
-            _lit_alt_args: lit_alt_args,
+        emit_and_cache_global_jit(&code, re.source_key.as_ref(), |entry_ptr| {
+            // SAFETY: `entry_ptr` points to 16-byte aligned `PROT_READ|PROT_WRITE|PROT_EXEC` memory
+            // containing our valid SysV AMD64 function.
+            let entry: JitRegexFn = unsafe { std::mem::transmute(entry_ptr) };
+            CompiledJitRegex {
+                entry,
+                all_caps_written: is_leaf && re.ascii_linear_all_caps_written,
+                is_leaf,
+                num_captures: re.num_captures,
+                code_bytes,
+                _const_pool: const_pool,
+                _lazy_ext_args: lazy_ext_args,
+                _lit_alt_args: lit_alt_args,
+            }
         })
     }
 }
