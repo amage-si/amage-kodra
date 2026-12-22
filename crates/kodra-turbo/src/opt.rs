@@ -68,10 +68,18 @@ pub fn optimize(func: &mut TurboFunc) {
     }
     compute_loops(func);
     licm(func);
-    // Second GVN + Sink exit-only boxes + DCE after LICM!
+    // Second GVN + Sink exit-only boxes + strip un-specialized GetElemGeneric deopt snapshots + DCE!
     gvn_and_guards(func);
     unwrap_deopt_boxes(func);
     sink_loop_exit_boxes(func);
+    // Any `GetElemGeneric` that survived `specialize_generic_ops` (e.g. string-indexed `obj[k]`)
+    // executes via the shared stub and never deopts; drop its unused `DeoptId` so DCE & regalloc
+    // do not keep dead deopt snapshot values alive!
+    for inst in &mut func.insts {
+        if let Op::GetElemGeneric { deopt, .. } = &mut inst.op {
+            *deopt = DeoptId::NONE;
+        }
+    }
     dce(func);
     func.rebuild_preds();
     compute_loops(func);

@@ -18,11 +18,13 @@ use crate::regalloc::{
 };
 use kodra_vm::heap::{ArrayHeader, ClosureHeader, Heap, JsObject, ObjKind, EMPTY_ARRAY_HEADER_ID, NO_OVERFLOW};
 use kodra_vm::{
-    jit_fastpaths, jit_helpers, jit_v06_helpers, JitFn, Value, Vm, FLAG_FROZEN, FLAG_GC_FREE,
-    FLAG_HAS_OWN_META, FLAG_IS_PROTO, INLINE_SLOTS, JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN,
-    JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW,
-    JIT_EXCEPTION_BITS, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, VM_ARRAY_SHAPE_ID_OFF,
-    VM_DIRTY_CARDS_PTR_OFF, VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
+    jit_fastpaths, jit_helpers, jit_v06_helpers, InstanceofIcCell, JitFn, TerminationReason, Value,
+    Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO, INLINE_SLOTS,
+    JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
+    JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS,
+    PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT, PROP_STUB_MISSING, TAG_BIGINT, TAG_INT, TAG_OBJ,
+    TAG_PRIM, TAG_STR, TAG_SYM, VM_ARRAY_SHAPE_ID_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_NURSERY_CUR_OFF,
+    VM_NURSERY_END_OFF,
 };
 use kodra_x64::exec_mem::ExecMem;
 use kodra_x64::x64::{Assembler, Cc, Label, Reg, Xmm, ROUNDSD_CEIL, ROUNDSD_FLOOR, ROUNDSD_TRUNC};
@@ -36,10 +38,15 @@ const VM_ARRAY_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, array_headers_ptr
 const VM_OVERFLOW_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, overflow_headers_ptr) as i32;
 const VM_PROTO_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
 const VM_IC_VALID_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
+const VM_PROP_STUB_CACHE_PTR_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_cache_ptr) as i32;
+const VM_PROP_STUB_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_epoch) as i32;
+const VM_TYPEOF_STR_BITS_OFF: i32 = std::mem::offset_of!(Vm, typeof_str_bits) as i32;
 const VM_JIT_ENTRIES_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_entries_ptr) as i32;
 const VM_JIT_ENTRIES_LEN_OFF: i32 = std::mem::offset_of!(Vm, jit_entries_len) as i32;
-#[allow(dead_code)]
 const VM_JIT_ENTRY_FLAGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_entry_flags_ptr) as i32;
+const _: () = assert!(ObjKind::Closure as u8 == 2);
+const _: () = assert!(ObjKind::NativeFn as u8 == 3);
+const _: () = assert!(ObjKind::BoundFn as u8 == 4);
 const VM_TOTAL_GC_RUNS_OFF: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, total_gc_runs)) as i32;
 const VM_JIT_CLOSURE_OBJ_OFF: i32 = std::mem::offset_of!(Vm, jit_closure_obj) as i32;
@@ -72,8 +79,11 @@ const CHDR_UV_LEN_OFF: i32 = std::mem::offset_of!(ClosureHeader, uv_len) as i32;
 const CHDR_UV_PTR_OFF: i32 = std::mem::offset_of!(ClosureHeader, uv_ptr) as i32;
 
 const TAG_INT_HI: i32 = (TAG_INT >> 48) as i32;
+const TAG_PRIM_HI: i32 = (TAG_PRIM >> 48) as i32;
 const TAG_OBJ_HI: i32 = (TAG_OBJ >> 48) as i32;
 const TAG_STR_HI: i32 = (TAG_STR >> 48) as i32;
+const TAG_SYM_HI: i32 = (TAG_SYM >> 48) as i32;
+const TAG_BIGINT_HI: i32 = (TAG_BIGINT >> 48) as i32;
 
 // Stack frame layout (all relative to Rsp after `sub rsp, frame_bytes`, 16-byte aligned!):
 const OFF_THIS: i32 = 0;
@@ -100,80 +110,104 @@ const CALLER_SAVE_GPRS: [Reg; 7] = [
 const OFF_CALLER_SAVE_XMM: i32 = OFF_CALLER_SAVE + 7 * 8; // 376
 const OFF_SPILLS: i32 = OFF_CALLER_SAVE_XMM + 14 * 8; // 488
 
-/// Single slot inside a 2-way self-warming [`TurboPropIc`] cache line (32 B).
+/// Flag on `TurboPropIc.s0.flags`: property name is virtual on non-Plain kinds
+/// (`"length" | "name" | "size" | "lastIndex"`), so `PropStubCache` only accepts `ObjKind::Plain`.
+const PROP_IC_FLAG_SPECIAL: u8 = 1 << 0;
+
+/// Single slot inside a 2-way self-warming [`TurboPropIc`] cache line (24 B).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TurboPropIcSlot {
     /// `(shape_id as u64) | ((obj_kind as u64) << 32)`; `u64::MAX` marks an empty slot.
     pub shape_and_kind: u64,
-    /// `vm.ic_valid_epoch` snapshot (validated for prototype & negative lookups).
-    pub ic_epoch: u64,
     /// Byte offset (`16..=56`) for `OwnInline`/`ProtoInline`, or overflow index for `OwnOverflow`/`ProtoOverflow`.
     pub offset_or_idx: u32,
     /// Prototype object ID for `ProtoInline`/`ProtoOverflow`.
     pub proto_oid: u32,
     /// `0=empty`, `1=OwnInline`, `2=OwnOverflow`, `3=ProtoInline`, `4=ProtoOverflow`, `5=Absent`.
     pub kind: u8,
-    pub _pad: [u8; 3],
-    /// Site metadata packed into the slot's 4 spare bytes: `s0.meta = chunk_idx`, `s1.meta = ic_idx`.
-    pub meta: u32,
+    /// Site flags (stored on `s0`: `PROP_IC_FLAG_SPECIAL`).
+    pub flags: u8,
+    /// Site `ic_idx` (stored on `s0`).
+    pub ic_idx: u16,
+    /// Site `chunk_idx` (stored on `s0`).
+    pub chunk_idx: u32,
 }
 
 impl TurboPropIcSlot {
     pub const EMPTY: Self = Self {
         shape_and_kind: u64::MAX,
-        ic_epoch: 0,
         offset_or_idx: 0,
         proto_oid: 0,
         kind: 0,
-        _pad: [0; 3],
-        meta: 0,
+        flags: 0,
+        ic_idx: 0,
+        chunk_idx: 0,
     };
 }
 
 /// Cache-line-sized (64 B) 2-way self-warming polymorphic inline cache for `Op::GetPropGeneric`
-/// and `Op::SetPropGeneric` (zero C-ABI calls & zero caller-save spills on hit!).
+/// and `Op::SetPropGeneric` (zero C-ABI calls & zero caller-save spills on hit, with global
+/// `vm.prop_stub_cache` probe on 2-way miss!).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TurboPropIc {
     pub s0: TurboPropIcSlot,
     pub s1: TurboPropIcSlot,
+    /// Shared `vm.ic_valid_epoch` snapshot for all prototype & absent slots (`kind >= 3`).
+    pub ic_epoch: u64,
+    /// Property `Atom` ID (`atom.0`) for direct 4096-entry `vm.prop_stub_cache` probing!
+    pub atom_id: u32,
+    pub _pad: u32,
 }
 
 impl TurboPropIc {
     pub const EMPTY: Self = Self {
         s0: TurboPropIcSlot::EMPTY,
         s1: TurboPropIcSlot::EMPTY,
+        ic_epoch: 0,
+        atom_id: u32::MAX,
+        _pad: 0,
     };
 }
 
-const _: () = assert!(std::mem::size_of::<TurboPropIcSlot>() == 32);
+const _: () = assert!(std::mem::size_of::<TurboPropIcSlot>() == 24);
 const _: () = assert!(std::mem::size_of::<TurboPropIc>() == 64);
 
 const IC_SLOT_SHAPE_KIND_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, shape_and_kind) as i32;
-const IC_SLOT_EPOCH_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, ic_epoch) as i32;
 const IC_SLOT_OFF_IDX_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, offset_or_idx) as i32;
 const IC_SLOT_PROTO_OID_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, proto_oid) as i32;
 const IC_SLOT_KIND_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, kind) as i32;
 const IC_SLOT_SIZE: i32 = std::mem::size_of::<TurboPropIcSlot>() as i32;
+const IC_FLAGS_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, flags) as i32;
+const IC_IC_IDX_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, ic_idx) as i32;
+const IC_CHUNK_IDX_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, chunk_idx) as i32;
+const IC_EPOCH_OFF: i32 = std::mem::offset_of!(TurboPropIc, ic_epoch) as i32;
+const IC_ATOM_ID_OFF: i32 = std::mem::offset_of!(TurboPropIc, atom_id) as i32;
 
-/// Single slot inside a 2-way self-warming [`TurboCallIc`] (40 B).
-/// Supports BOTH `ObjKind::Closure` AND zero-bound-arg `ObjKind::BoundFn` (e.g. Zod v4's
-/// `.safeParse` and bound `._zod.run` methods!), eliminating millions of C-ABI `jit_call` traps!
+const CALL_IC_WAYS: usize = 4;
+const CALL_SLOT_FLAG_BOUND: u32 = 1 << 0;
+const CALL_SLOT_FLAG_REQ_OBJ_THIS: u32 = 1 << 1;
+const CALL_SLOT_FLAG_NATIVE: u32 = 1 << 2;
+
+/// Single slot inside a 4-way self-warming [`TurboCallIc`] (40 B).
+/// Supports `ObjKind::Closure`, zero-bound-arg `ObjKind::BoundFn`, AND direct fast `ObjKind::NativeFn`
+/// targets (reusing `uv_ptr` for `fn_addr` and `chunk_idx` for `fast_kind` when `CALL_SLOT_FLAG_NATIVE`
+/// is set!), eliminating millions of C-ABI `jit_call` traps!
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TurboCallIcSlot {
-    /// Expected NaN-boxed `callee` (`TAG_OBJ | oid`, Closure or BoundFn); `Value::EMPTY` = empty.
+    /// Expected NaN-boxed `callee` (`TAG_OBJ | oid`, Closure, BoundFn, or NativeFn); `Value::EMPTY` = empty.
     pub callee_bits: u64,
-    /// Stable `ClosureHeader.uv_ptr` for `closure_oid`.
+    /// Stable `ClosureHeader.uv_ptr` (for Closure/BoundFn) OR `fn_addr` (for NativeFn).
     pub uv_ptr: u64,
-    /// Bound `this` value bits when `(flags & 1) != 0`.
+    /// Bound `this` value bits when `(flags & CALL_SLOT_FLAG_BOUND) != 0`.
     pub bound_this: u64,
-    /// Target closure's bytecode `chunk_idx` (indexes `vm.jit_entries_ptr[chunk_idx]` LIVE!).
+    /// Target closure's bytecode `chunk_idx` (indexes `vm.jit_entries_ptr[chunk_idx]` LIVE!) OR `fast_kind` (for NativeFn).
     pub chunk_idx: u32,
     /// Target `ObjKind::Closure` OID (`vm.jit_closure_obj`).
     pub closure_oid: u32,
-    /// Bit 0 = `is_bound` (override `Rsi = bound_this`), Bit 1 = `require_obj_this` (sloppy method).
+    /// Bit 0 = `is_bound`, Bit 1 = `require_obj_this`, Bit 2 = `is_native`.
     pub flags: u32,
     pub _pad: u32,
 }
@@ -190,29 +224,27 @@ impl TurboCallIcSlot {
     };
 }
 
-/// 2-way self-warming direct JIT->JIT call inline cache (88 B, validated against
+/// 4-way self-warming direct JIT->JIT & fast-native call inline cache (168 B, validated against
 /// `vm.heap.total_gc_runs` so Minor & Major GCs never alias stale object IDs).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TurboCallIc {
     pub gc_runs: u64,
-    pub s0: TurboCallIcSlot,
-    pub s1: TurboCallIcSlot,
+    pub slots: [TurboCallIcSlot; CALL_IC_WAYS],
 }
 
 impl TurboCallIc {
     pub const EMPTY: Self = Self {
         gc_runs: u64::MAX,
-        s0: TurboCallIcSlot::EMPTY,
-        s1: TurboCallIcSlot::EMPTY,
+        slots: [TurboCallIcSlot::EMPTY; CALL_IC_WAYS],
     };
 }
 
 const _: () = assert!(std::mem::size_of::<TurboCallIcSlot>() == 40);
-const _: () = assert!(std::mem::size_of::<TurboCallIc>() == 88);
+const _: () = assert!(std::mem::size_of::<TurboCallIc>() == 168);
 
 const CALL_IC_GC_RUNS_OFF: i32 = std::mem::offset_of!(TurboCallIc, gc_runs) as i32;
-const CALL_IC_S0_OFF: i32 = std::mem::offset_of!(TurboCallIc, s0) as i32;
+const CALL_IC_S0_OFF: i32 = std::mem::offset_of!(TurboCallIc, slots) as i32;
 const CALL_IC_SLOT_SIZE: i32 = std::mem::size_of::<TurboCallIcSlot>() as i32;
 const CALL_SLOT_CALLEE_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, callee_bits) as i32;
 const CALL_SLOT_UV_PTR_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, uv_ptr) as i32;
@@ -220,8 +252,11 @@ const CALL_SLOT_BOUND_THIS_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, boun
 const CALL_SLOT_CHUNK_IDX_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, chunk_idx) as i32;
 const CALL_SLOT_CLOSURE_OID_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, closure_oid) as i32;
 const CALL_SLOT_FLAGS_OFF: i32 = std::mem::offset_of!(TurboCallIcSlot, flags) as i32;
-const IC_CHUNK_IDX_OFF: i32 = std::mem::offset_of!(TurboPropIcSlot, meta) as i32;
-const IC_IC_IDX_OFF: i32 = IC_SLOT_SIZE + std::mem::offset_of!(TurboPropIcSlot, meta) as i32;
+
+const INSTOF_IC_LHS_SHAPE_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, lhs_shape) as i32;
+const INSTOF_IC_RHS_OID_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, rhs_oid) as i32;
+const INSTOF_IC_RESULT_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, result) as i32;
+const INSTOF_IC_EPOCH_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, epoch) as i32;
 
 /// Cache-line-sized (64 B) 4-way self-warming string-key element IC (`obj[str_key]`) for
 /// `Op::GetElemGeneric` (e.g. `out[cfg.plan]` in `20_ts_svc`, `shape[k]` in Zod, `node[k]` in Acorn!).
@@ -325,23 +360,32 @@ pub fn emit_shared_ic_stubs(exec_mem: &mut ExecMem) -> Result<TurboSharedStubs, 
     })
 }
 
-/// Shared register-preserving `GetProp` IC stub:
+/// Shared register-preserving `GetProp` IC stub (2-way `TurboPropIc` + global 4096-entry
+/// `vm.prop_stub_cache` probe before C-ABI fallback!):
 /// - Inputs: `Rbx = vm`, `R12 = objects_ptr`, `R10 = ic_ptr`, `[caller_rsp + OFF_TMP0] = obj_bits`.
 /// - Output: `R10 = result_bits` (or `JIT_EXCEPTION_BITS` on throw), `R12` updated.
 /// - Preserves ALL 12 other GPRs and ALL 14 allocatable XMMs!
 fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
-    let mut a = Assembler::with_capacity(512);
+    let mut a = Assembler::with_capacity(768);
     let hit_slot = a.create_label();
     let try_ov = a.create_label();
     let try_proto = a.create_label();
     let try_proto_ov = a.create_label();
     let try_absent = a.create_label();
+    let stub_probe = a.create_label();
+    let check_plain_kind = a.create_label();
+    let kind_ok = a.create_label();
+    let stub_hit = a.create_label();
+    let stub_own = a.create_label();
+    let stub_ov = a.create_label();
+    let stub_missing = a.create_label();
     let c_slow = a.create_label();
 
-    // Entry: Rsp = F - 8 (caller pushed return addr). `sub rsp, 24` -> Rsp = F - 32 (16B aligned!).
-    // [rsp + 0] = ic_ptr, [rsp + 8] = obj_ptr, [rsp + 16] = ov_idx, [rsp + 32 + OFF_TMP0] = obj_bits.
-    const OBJ_BITS_OFF: i32 = 32 + OFF_TMP0;
-    a.sub_ri(Reg::Rsp, 24);
+    // Entry: Rsp = F - 8 (caller pushed return addr). `sub rsp, 40` -> Rsp = F - 48 (16B aligned!).
+    // [rsp + 0] = ic_ptr, [rsp + 8] = obj_ptr, [rsp + 16] = ov_idx / key64, [rsp + 24] = entry_ptr.
+    const LOCAL_BYTES: i32 = 40;
+    const OBJ_BITS_OFF: i32 = LOCAL_BYTES + 8 + OFF_TMP0;
+    a.sub_ri(Reg::Rsp, LOCAL_BYTES);
     a.mov_mr64(Reg::Rsp, 0, SCRATCH_GPR0); // save ic_ptr
     a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF);
     a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR1);
@@ -362,7 +406,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::E, hit_slot);
     a.add_ri(SCRATCH_GPR0, IC_SLOT_SIZE); // R10 = &ic.s1
     a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_SHAPE_KIND_OFF);
-    a.jcc(Cc::Ne, c_slow);
+    a.jcc(Cc::Ne, stub_probe);
 
     // Matched slot in R10, obj_ptr in [rsp + 8]: handle all 5 kinds with ZERO register saves!
     a.bind_label(hit_slot);
@@ -371,7 +415,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_OFF_IDX_OFF);
     a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8);
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR0, SCRATCH_GPR1, 1, 0);
-    a.add_ri(Reg::Rsp, 24);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
     // kind == 2: OwnOverflow
@@ -392,31 +436,33 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::Ae, c_slow);
     a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
-    a.add_ri(Reg::Rsp, 24);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
-    // kind == 3: ProtoInline (epoch-guarded)
+    // kind == 3: ProtoInline (epoch-guarded via shared ic.ic_epoch)
     a.bind_label(try_proto);
     a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 3);
     a.jcc(Cc::Ne, try_proto_ov);
-    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
-    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_EPOCH_OFF);
-    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, IC_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+    a.jcc(Cc::Ne, stub_probe);
     a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_PROTO_OID_OFF);
     a.shl_ri(SCRATCH_GPR1, 6);
     a.add_rr(SCRATCH_GPR1, Reg::R12);
     a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, IC_SLOT_OFF_IDX_OFF);
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 1, 0);
-    a.add_ri(Reg::Rsp, 24);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
-    // kind == 4: ProtoOverflow (epoch-guarded)
+    // kind == 4: ProtoOverflow (epoch-guarded via shared ic.ic_epoch)
     a.bind_label(try_proto_ov);
     a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 4);
     a.jcc(Cc::Ne, try_absent);
-    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
-    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_EPOCH_OFF);
-    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, IC_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+    a.jcc(Cc::Ne, stub_probe);
     a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_PROTO_OID_OFF);
     a.shl_ri(SCRATCH_GPR1, 6);
     a.add_rr(SCRATCH_GPR1, Reg::R12);
@@ -433,18 +479,98 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::Ae, c_slow);
     a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
-    a.add_ri(Reg::Rsp, 24);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
-    // kind == 5: Absent -> undefined (epoch-guarded)
+    // kind == 5: Absent -> undefined (epoch-guarded via shared ic.ic_epoch)
     a.bind_label(try_absent);
     a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 5);
-    a.jcc(Cc::Ne, c_slow);
-    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
-    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_EPOCH_OFF);
-    a.jcc(Cc::Ne, c_slow);
+    a.jcc(Cc::Ne, stub_probe);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, IC_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+    a.jcc(Cc::Ne, stub_probe);
     a.mov_r_imm64(SCRATCH_GPR0, Value::UNDEFINED.bits());
-    a.add_ri(Reg::Rsp, 24);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
+    a.ret();
+
+    // Global 4096-entry 2-way `vm.prop_stub_cache` probe (megamorphic hit with ZERO C-ABI!)
+    a.bind_label(stub_probe);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 8); // obj_ptr
+    a.test_m8_i(SCRATCH_GPR0, IC_FLAGS_OFF, PROP_IC_FLAG_SPECIAL);
+    a.jcc(Cc::Ne, check_plain_kind);
+    a.cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Proxy as u8);
+    a.jcc(Cc::Ae, c_slow);
+    a.jmp(kind_ok);
+
+    a.bind_label(check_plain_kind);
+    a.cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Plain as u8);
+    a.jcc(Cc::Ne, c_slow);
+
+    a.bind_label(kind_ok);
+    a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, OBJ_SHAPE_OFF); // R10 = shape_id
+    a.mov_mr32(Reg::Rsp, 16, SCRATCH_GPR0);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, IC_ATOM_ID_OFF); // R11 = atom_id
+    a.mov_mr32(Reg::Rsp, 20, SCRATCH_GPR1); // [rsp + 16] = (atom_id << 32) | shape_id
+    a.imul32_rri(SCRATCH_GPR0, SCRATCH_GPR0, PROP_STUB_HASH_MULT);
+    a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.and32_ri(SCRATCH_GPR0, (PROP_STUB_CACHE_MASK >> 1) as i32);
+    a.shl_ri(SCRATCH_GPR0, 5); // Way 0 byte offset
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+    a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1); // R10 = &cache[way0]
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 16); // key64
+    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, 0);
+    a.jcc(Cc::E, stub_hit);
+    a.add_ri(SCRATCH_GPR0, 16); // R10 = &cache[way1]
+    a.cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, 0);
+    a.jcc(Cc::Ne, c_slow);
+
+    a.bind_label(stub_hit);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, 12); // proto_oid / INVALID_OBJ / PROP_STUB_MISSING
+    a.cmp32_ri(SCRATCH_GPR1, -1);
+    a.jcc(Cc::E, stub_own);
+    a.mov_mr64(Reg::Rsp, 24, SCRATCH_GPR0); // save &PropStubEntry
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+    a.jcc(Cc::Ne, c_slow);
+    a.cmp32_ri(SCRATCH_GPR1, PROP_STUB_MISSING as i32);
+    a.jcc(Cc::E, stub_missing);
+    a.shl_ri(SCRATCH_GPR1, 6);
+    a.add_rr(SCRATCH_GPR1, Reg::R12); // &objects[proto_oid]
+    a.mov_mr64(Reg::Rsp, 8, SCRATCH_GPR1);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 24);
+
+    a.bind_label(stub_own);
+    a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, 8); // slot index (zero-ext u64)
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 8); // target obj_ptr
+    a.cmp32_ri(SCRATCH_GPR0, INLINE_SLOTS as i32);
+    a.jcc(Cc::Ae, stub_ov);
+    a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 16);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
+    a.ret();
+
+    a.bind_label(stub_ov);
+    a.sub32_ri(SCRATCH_GPR0, INLINE_SLOTS as i32);
+    a.mov_mr32(Reg::Rsp, 16, SCRATCH_GPR0);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_OVERFLOW_OFF);
+    a.cmp32_ri(SCRATCH_GPR1, -1);
+    a.jcc(Cc::E, c_slow);
+    a.shl_ri(SCRATCH_GPR1, 4);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+    a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+    a.mov_rm32(SCRATCH_GPR0, Reg::Rsp, 16);
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
+    a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
+    a.ret();
+
+    a.bind_label(stub_missing);
+    a.mov_r_imm64(SCRATCH_GPR0, Value::UNDEFINED.bits());
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
     // Cold C-ABI miss: save 7 caller-saved GPRs + 14 XMMs (168 B -> sub 176 keeps 16B alignment!).
@@ -462,7 +588,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.mov_rm64(Reg::Rsi, Reg::Rsp, SAVE_BYTES + OBJ_BITS_OFF);
     a.mov_rm64(Reg::R8, Reg::Rsp, SAVE_BYTES); // ic_ptr
     a.mov_rm32(Reg::Rdx, Reg::R8, IC_CHUNK_IDX_OFF);
-    a.mov_rm32(Reg::Rcx, Reg::R8, IC_IC_IDX_OFF);
+    a.movzx_rm16(Reg::Rcx, Reg::R8, IC_IC_IDX_OFF);
     a.call_abs(turbo_get_prop_ic_fill as *const () as usize);
     a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
     a.mov_rr(SCRATCH_GPR0, Reg::Rax);
@@ -473,7 +599,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
         a.mov_rm64(reg, Reg::Rsp, (i as i32) * 8);
     }
-    a.add_ri(Reg::Rsp, SAVE_BYTES + 24);
+    a.add_ri(Reg::Rsp, SAVE_BYTES + LOCAL_BYTES);
     a.ret();
 
     a.finish()
@@ -581,7 +707,7 @@ fn build_set_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.mov_rm64(Reg::Rdx, Reg::Rsp, SAVE_BYTES + VAL_BITS_OFF);
     a.mov_rm64(Reg::R9, Reg::Rsp, SAVE_BYTES); // ic_ptr
     a.mov_rm32(Reg::Rcx, Reg::R9, IC_CHUNK_IDX_OFF);
-    a.mov_rm32(Reg::R8, Reg::R9, IC_IC_IDX_OFF);
+    a.movzx_rm16(Reg::R8, Reg::R9, IC_IC_IDX_OFF);
     a.call_abs(turbo_set_prop_ic_fill as *const () as usize);
     a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
     a.mov_rr(SCRATCH_GPR0, Reg::Rax);
@@ -598,13 +724,16 @@ fn build_set_prop_shared_stub() -> Result<Vec<u8>, String> {
     a.finish()
 }
 
-/// Shared register-preserving 4-way `GetElemGeneric` (`obj[str_key]`) IC stub:
+/// Shared register-preserving `GetElemGeneric` IC stub:
+/// - Fast path 1: inline `TAG_INT` dense `ObjKind::Array` element load (ZERO register spills, ZERO C-ABI!).
+/// - Fast path 2: 4-way self-warming string-key IC (`obj[str_key]`, ZERO register spills, ZERO C-ABI!).
 /// - Inputs: `Rbx = vm`, `R12 = objects_ptr`, `R10 = ic_ptr`,
 ///   `[caller_rsp + OFF_TMP0] = obj_bits`, `[caller_rsp + OFF_TMP1] = key_bits`.
 /// - Output: `R10 = result_bits` (or `JIT_EXCEPTION_BITS` on throw), `R12` updated.
 /// - Preserves ALL 12 other GPRs and ALL 14 allocatable XMMs!
 fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
-    let mut a = Assembler::with_capacity(512);
+    let mut a = Assembler::with_capacity(640);
+    let try_int_arr = a.create_label();
     let hit0 = a.create_label();
     let hit1 = a.create_label();
     let hit2 = a.create_label();
@@ -620,7 +749,7 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.sub_ri(Reg::Rsp, 24);
     a.mov_mr64(Reg::Rsp, 0, SCRATCH_GPR0); // save ic_ptr
 
-    // Check `obj` is `TAG_OBJ` and `key` is `TAG_STR`.
+    // Check `obj` is `TAG_OBJ` and dispatch `TAG_INT` (dense array) vs `TAG_STR` (4-way str IC).
     a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF);
     a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR1);
     a.shr_ri(SCRATCH_GPR0, 48);
@@ -628,6 +757,8 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::Ne, c_slow);
     a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, KEY_BITS_OFF);
     a.shr_ri(SCRATCH_GPR0, 48);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_INT_HI);
+    a.jcc(Cc::E, try_int_arr);
     a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
     a.jcc(Cc::Ne, c_slow);
 
@@ -702,6 +833,36 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::Ae, c_slow);
     a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    // Inline `TAG_INT` dense `ObjKind::Array` element fast path (ZERO spills, ZERO C-ABI!)
+    a.bind_label(try_int_arr);
+    a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF); // zero-extended oid
+    a.shl_ri(SCRATCH_GPR1, 6);
+    a.add_rr(SCRATCH_GPR1, Reg::R12); // obj_ptr
+    a.cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Array as u8);
+    a.jcc(Cc::Ne, c_slow);
+    a.test_m8_i(
+        SCRATCH_GPR1,
+        OBJ_FLAGS_OFF,
+        FLAG_GC_FREE | FLAG_HAS_OWN_META | FLAG_ARGUMENTS,
+    );
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_EXTRA_OFF); // arr_id
+    a.shl_ri(SCRATCH_GPR1, 4); // * 16 (ArrayHeader)
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+    a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0); // &array_headers[arr_id]
+    a.mov_rm32(SCRATCH_GPR0, Reg::Rsp, KEY_BITS_OFF); // zero-ext idx32 (negatives >= 0x8000_0000!)
+    a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
+    a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+    a.mov_r_imm64(SCRATCH_GPR1, Value::EMPTY.bits());
+    a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.jcc(Cc::E, c_slow);
     a.add_ri(Reg::Rsp, 24);
     a.ret();
 
@@ -846,47 +1007,86 @@ fn build_strict_eq_shared_stub() -> Result<Vec<u8>, String> {
     a.finish()
 }
 
-/// Compiled Tier-3 function handle + telemetry.
+/// Per-chunk pinned IC arenas and lazy deopt plans owned by `TurboEngine` and freed immediately
+/// when that chunk is evicted across a `RequestCheckpoint` restore or `proto_epoch` bump!
+#[derive(Default)]
+pub struct TurboChunkArenas {
+    pub prop_ics: Vec<Box<[TurboPropIc]>>,
+    pub call_ics: Vec<Box<[TurboCallIc]>>,
+    pub str_elem_ics: Vec<Box<[TurboStrElemIc]>>,
+    pub instanceof_ics: Vec<Box<[InstanceofIcCell]>>,
+    pub deopt_mat_plans: Vec<Box<CompiledDeoptMatPlan>>,
+}
+
+impl TurboChunkArenas {
+    pub fn extend(&mut self, other: Self) {
+        self.prop_ics.extend(other.prop_ics);
+        self.call_ics.extend(other.call_ics);
+        self.str_elem_ics.extend(other.str_elem_ics);
+        self.instanceof_ics.extend(other.instanceof_ics);
+        self.deopt_mat_plans.extend(other.deopt_mat_plans);
+    }
+}
+
+/// Compiled Tier-3 function handle + telemetry + owned IC arenas.
 pub struct CompiledTurbo {
     pub func: JitFn,
     pub code_bytes: usize,
+    pub arenas: TurboChunkArenas,
 }
 
 /// Compile an optimized [`TurboFunc`] + [`RegAllocResult`] into executable x86-64 machine code.
-#[allow(clippy::too_many_arguments)]
 pub fn compile_to_x64(
     exec_mem: &mut ExecMem,
     stubs: TurboSharedStubs,
-    prop_ic_arenas: &mut Vec<Box<[TurboPropIc]>>,
-    call_ic_arenas: &mut Vec<Box<[TurboCallIc]>>,
-    str_elem_ic_arenas: &mut Vec<Box<[TurboStrElemIc]>>,
-    deopt_mat_plans_out: &mut Vec<Box<CompiledDeoptMatPlan>>,
+    vm: &Vm,
     func: &TurboFunc,
     ra: &RegAllocResult,
 ) -> Result<CompiledTurbo, String> {
-    let mut ic_meta: Vec<(u32, u16)> = Vec::new();
+    let mut ic_meta: Vec<(u32, u16, u32, u8)> = Vec::new();
     let mut n_call_ics = 0usize;
     let mut n_str_elem_ics = 0usize;
+    let mut n_instanceof_ics = 0usize;
     for &bb in &ra.block_order {
         for &iid in &func.blocks[bb.idx()].insts {
             match func.insts[iid.idx()].op {
                 Op::GetPropGeneric {
-                    chunk_idx, ic_idx, ..
+                    atom,
+                    chunk_idx,
+                    ic_idx,
+                    ..
                 }
                 | Op::SetPropGeneric {
-                    chunk_idx, ic_idx, ..
-                } => ic_meta.push((chunk_idx, ic_idx)),
+                    atom,
+                    chunk_idx,
+                    ic_idx,
+                    ..
+                } => {
+                    let is_special = matches!(
+                        vm.interner.resolve(atom),
+                        "length" | "name" | "size" | "lastIndex"
+                    );
+                    ic_meta.push((
+                        chunk_idx,
+                        ic_idx,
+                        atom.0,
+                        if is_special { PROP_IC_FLAG_SPECIAL } else { 0 },
+                    ));
+                }
                 Op::CallJs { .. } => n_call_ics += 1,
                 Op::GetElemGeneric { .. } => n_str_elem_ics += 1,
+                Op::GenericInstanceof { .. } => n_instanceof_ics += 1,
                 _ => {}
             }
         }
     }
     let mut ic_arena = if !ic_meta.is_empty() {
         let mut cells = vec![TurboPropIc::EMPTY; ic_meta.len()].into_boxed_slice();
-        for (cell, &(cidx, iidx)) in cells.iter_mut().zip(&ic_meta) {
-            cell.s0.meta = cidx;
-            cell.s1.meta = iidx as u32;
+        for (cell, &(cidx, iidx, atom_id, flags)) in cells.iter_mut().zip(&ic_meta) {
+            cell.s0.chunk_idx = cidx;
+            cell.s0.ic_idx = iidx;
+            cell.s0.flags = flags;
+            cell.atom_id = atom_id;
         }
         Some(cells)
     } else {
@@ -902,11 +1102,19 @@ pub fn compile_to_x64(
     } else {
         None
     };
+    let mut instanceof_ic_arena = if n_instanceof_ics > 0 {
+        Some(vec![InstanceofIcCell::EMPTY; n_instanceof_ics].into_boxed_slice())
+    } else {
+        None
+    };
     let ic_base_ptr = ic_arena.as_mut().map_or(0usize, |b| b.as_mut_ptr() as usize);
     let call_ic_base_ptr = call_ic_arena
         .as_mut()
         .map_or(0usize, |b| b.as_mut_ptr() as usize);
     let str_elem_ic_base_ptr = str_elem_ic_arena
+        .as_mut()
+        .map_or(0usize, |b| b.as_mut_ptr() as usize);
+    let instanceof_ic_base_ptr = instanceof_ic_arena
         .as_mut()
         .map_or(0usize, |b| b.as_mut_ptr() as usize);
     let mut local_mat_plans: Vec<Box<CompiledDeoptMatPlan>> = Vec::new();
@@ -917,6 +1125,7 @@ pub fn compile_to_x64(
         ic_base_ptr,
         call_ic_base_ptr,
         str_elem_ic_base_ptr,
+        instanceof_ic_base_ptr,
         &mut local_mat_plans,
     );
     let code = emitter.emit()?;
@@ -924,20 +1133,25 @@ pub fn compile_to_x64(
     let ptr = exec_mem
         .emit_code(&code)
         .map_err(|e| format!("ExecMem emit failed: {e}"))?;
+    let mut arenas = TurboChunkArenas::default();
     if let Some(arena) = ic_arena {
-        prop_ic_arenas.push(arena);
+        arenas.prop_ics.push(arena);
     }
     if let Some(arena) = call_ic_arena {
-        call_ic_arenas.push(arena);
+        arenas.call_ics.push(arena);
     }
     if let Some(arena) = str_elem_ic_arena {
-        str_elem_ic_arenas.push(arena);
+        arenas.str_elem_ics.push(arena);
     }
-    deopt_mat_plans_out.extend(local_mat_plans);
+    if let Some(arena) = instanceof_ic_arena {
+        arenas.instanceof_ics.push(arena);
+    }
+    arenas.deopt_mat_plans = local_mat_plans;
     let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
     Ok(CompiledTurbo {
         func: jit_fn,
         code_bytes,
+        arenas,
     })
 }
 
@@ -957,6 +1171,8 @@ struct Emitter<'a> {
     call_ic_cursor: usize,
     str_elem_ic_base_ptr: usize,
     str_elem_ic_cursor: usize,
+    instanceof_ic_base_ptr: usize,
+    instanceof_ic_cursor: usize,
     mat_plans_out: &'a mut Vec<Box<CompiledDeoptMatPlan>>,
     written_obj_ptrs: FxHashSet<ValueId>,
 }
@@ -1024,6 +1240,7 @@ fn compute_written_obj_ptrs(func: &TurboFunc) -> FxHashSet<ValueId> {
 }
 
 impl<'a> Emitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         func: &'a TurboFunc,
         ra: &'a RegAllocResult,
@@ -1031,6 +1248,7 @@ impl<'a> Emitter<'a> {
         ic_base_ptr: usize,
         call_ic_base_ptr: usize,
         str_elem_ic_base_ptr: usize,
+        instanceof_ic_base_ptr: usize,
         mat_plans_out: &'a mut Vec<Box<CompiledDeoptMatPlan>>,
     ) -> Self {
         let raw_bytes = OFF_SPILLS + (ra.num_spill_slots as i32) * 8;
@@ -1063,9 +1281,19 @@ impl<'a> Emitter<'a> {
             call_ic_cursor: 0,
             str_elem_ic_base_ptr,
             str_elem_ic_cursor: 0,
+            instanceof_ic_base_ptr,
+            instanceof_ic_cursor: 0,
             mat_plans_out,
             written_obj_ptrs,
         }
+    }
+
+    #[inline]
+    fn next_instanceof_ic_addr(&mut self) -> usize {
+        let addr = self.instanceof_ic_base_ptr
+            + self.instanceof_ic_cursor * std::mem::size_of::<InstanceofIcCell>();
+        self.instanceof_ic_cursor += 1;
+        addr
     }
 
     #[inline]
@@ -1461,6 +1689,8 @@ impl<'a> Emitter<'a> {
 
         self.a.enter_cold();
         let deopt_tail = self.a.create_label();
+        let mat_exc_lbl = self.a.create_label();
+        let mut has_mat_plan = false;
         for did in 0..self.deopt_labels.len() {
             let Some(lbl) = self.deopt_labels[did] else {
                 continue;
@@ -1564,6 +1794,7 @@ impl<'a> Emitter<'a> {
                 self.a
                     .mov_mr64(Reg::Rsp, (total_scalars as i32) * 8, SCRATCH_GPR0);
                 // Call `turbo_deopt_materialize(vm, plan_ptr, regs_ptr, num_regs, ssa_and_this_ptr) -> new_this_bits`
+                has_mat_plan = true;
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_r_imm64(Reg::Rsi, plan_ptr as u64);
                 self.a.lea(Reg::Rdx, Reg::Rsp, ssa_bytes);
@@ -1573,10 +1804,21 @@ impl<'a> Emitter<'a> {
                     .call_abs(turbo_deopt_materialize as *const () as usize);
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
                 self.a.add_ri(Reg::Rsp, ssa_bytes);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, mat_exc_lbl);
                 self.a.mov_rr(Reg::R9, Reg::Rax);
             }
             self.a.mov_r_imm32(Reg::Rdx, dstate.resume_pc);
             self.a.jmp(deopt_tail);
+        }
+
+        if has_mat_plan {
+            self.a.bind_label(mat_exc_lbl);
+            if deopt_bytes > 0 {
+                self.a.add_ri(Reg::Rsp, deopt_bytes);
+            }
+            self.a.jmp(self.epilogue_lbl);
         }
 
         // Shared per-function deopt tail (`jit_deopt_resume(vm, chunk_idx, resume_pc, regs_ptr, num_regs, this_bits)`).
@@ -2904,28 +3146,190 @@ impl<'a> Emitter<'a> {
                 );
             }
             Op::GenericNot { val } => {
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    turbo_not as *const () as usize,
-                    false,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rsi, val, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    },
-                );
+                // Zero-C-ABI inline JS `!val` for TAG_PRIM, TAG_INT, TAG_OBJ, and inline TAG_STR;
+                // cold `jit_is_truthy` fallback ONLY for f64 / heap string / BigInt / Symbol!
+                let not_prim = self.a.create_label();
+                let not_int = self.a.create_label();
+                let not_obj = self.a.create_label();
+                let slow = self.a.create_label();
+                let done = self.a.create_label();
+
+                let vr = self.ensure_gpr(val, SCRATCH_GPR0);
+                self.a.mov_rr(SCRATCH_GPR1, vr);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_PRIM_HI);
+                self.a.jcc(Cc::Ne, not_prim);
+                self.a.mov_r_imm64(SCRATCH_GPR1, Value::TRUE.bits());
+                self.a.cmp_rr(vr, SCRATCH_GPR1);
+                self.a.setcc_zext(Cc::Ne, SCRATCH_GPR0);
+                self.a.add32_ri(SCRATCH_GPR0, 2);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jmp(done);
+
+                self.a.bind_label(not_prim);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, not_int);
+                self.a.test32_rr(vr, vr);
+                self.a.setcc_zext(Cc::E, SCRATCH_GPR0);
+                self.a.add32_ri(SCRATCH_GPR0, 2);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jmp(done);
+
+                self.a.bind_label(not_int);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, not_obj);
+                self.a.mov_r_imm64(SCRATCH_GPR0, Value::FALSE.bits());
+                self.a.jmp(done);
+
+                self.a.bind_label(not_obj);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_STR_HI);
+                self.a.jcc(Cc::Ne, slow);
+                // Inline `JsStr` tag check: `0x80` = empty string (`true`), `< 0x98 && != 0x80` = non-empty (`false`).
+                self.a.mov32_rr(SCRATCH_GPR1, vr);
+                self.a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.shl_ri(SCRATCH_GPR0, 1);
+                self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.shl_ri(SCRATCH_GPR1, 3);
+                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_STRINGS_PTR_OFF);
+                self.a.test_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jcc(Cc::E, slow);
+                self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.movzx_rm8(SCRATCH_GPR1, SCRATCH_GPR1, 23);
+                self.a.cmp32_ri(SCRATCH_GPR1, 0x98);
+                self.a.jcc(Cc::Ae, slow);
+                self.a.cmp32_ri(SCRATCH_GPR1, 0x80);
+                self.a.setcc_zext(Cc::E, SCRATCH_GPR0);
+                self.a.add32_ri(SCRATCH_GPR0, 2);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+
+                self.a.bind_label(done);
+                self.store_gpr(res, SCRATCH_GPR0);
+
+                self.a.enter_cold();
+                self.a.bind_label(slow);
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.save_caller_saved(mask);
+                self.load_arg_from_saved(Reg::Rsi, val, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(jit_helpers::jit_is_truthy as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov32_rr(SCRATCH_GPR0, Reg::Rax);
+                self.a.xor32_ri(SCRATCH_GPR0, 1);
+                self.a.add32_ri(SCRATCH_GPR0, 2);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.restore_caller_saved(mask);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::GenericTypeof { val } => {
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    jit_helpers::jit_typeof as *const () as usize,
-                    false,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rsi, val, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    },
+                // Zero-C-ABI inline x86-64 `typeof val` via `vm.typeof_str_bits[0..8]`!
+                // Cold `jit_typeof` fallback ONLY for `ObjKind::Proxy`!
+                let is_obj = self.a.create_label();
+                let is_str = self.a.create_label();
+                let is_num = self.a.create_label();
+                let is_prim = self.a.create_label();
+                let is_sym = self.a.create_label();
+                let is_bigint = self.a.create_label();
+                let proxy_slow = self.a.create_label();
+                let load_tbl = self.a.create_label();
+                let done = self.a.create_label();
+
+                let vr = self.ensure_gpr(val, SCRATCH_GPR0);
+                self.a.mov_rr(SCRATCH_GPR1, vr);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+                self.a.jcc(Cc::E, is_obj);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_STR_HI);
+                self.a.jcc(Cc::E, is_str);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_PRIM_HI);
+                self.a.jcc(Cc::B, is_num);
+                self.a.jcc(Cc::E, is_prim);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_SYM_HI);
+                self.a.jcc(Cc::E, is_sym);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_BIGINT_HI);
+                self.a.jcc(Cc::E, is_bigint);
+                self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_obj);
+                self.a.mov32_rr(SCRATCH_GPR1, vr);
+                self.a.shl_ri(SCRATCH_GPR1, 6);
+                self.a
+                    .movzx_rm8_sib(SCRATCH_GPR1, Reg::R12, SCRATCH_GPR1, 1, OBJ_KIND_OFF);
+                self.a.cmp32_ri(SCRATCH_GPR1, ObjKind::Proxy as i32);
+                self.a.jcc(Cc::E, proxy_slow);
+                self.a.sub32_ri(SCRATCH_GPR1, ObjKind::Closure as i32);
+                self.a.cmp32_ri(SCRATCH_GPR1, 2);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 1); // "object"
+                self.a.mov_r_imm32(SCRATCH_GPR1, 7); // "function"
+                self.a.cmovcc(Cc::Be, SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_str);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 4);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_num);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 3);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_prim);
+                // 0 -> 0 ("undefined"), 1 -> 1 ("object"), 2/3 -> 2 ("boolean")!
+                self.a.mov32_rr(SCRATCH_GPR1, vr);
+                self.a.cmp32_ri(SCRATCH_GPR1, 2);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 2);
+                self.a.cmovcc(Cc::B, SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_sym);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 5);
+                self.a.jmp(load_tbl);
+
+                self.a.bind_label(is_bigint);
+                self.a.mov_r_imm32(SCRATCH_GPR0, 6);
+
+                self.a.bind_label(load_tbl);
+                self.a.mov_rm64_sib(
+                    SCRATCH_GPR0,
+                    Reg::Rbx,
+                    SCRATCH_GPR0,
+                    8,
+                    VM_TYPEOF_STR_BITS_OFF,
                 );
+
+                self.a.bind_label(done);
+                self.store_gpr(res, SCRATCH_GPR0);
+
+                self.a.enter_cold();
+                self.a.bind_label(proxy_slow);
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.save_caller_saved(mask);
+                self.load_arg_from_saved(Reg::Rsi, val, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(jit_helpers::jit_typeof as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+                self.restore_caller_saved(mask);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::GenericBitAnd { a, b }
             | Op::GenericBitOr { a, b }
@@ -3216,17 +3620,81 @@ impl<'a> Emitter<'a> {
                 );
             }
             Op::GenericInstanceof { lhs, rhs } => {
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    jit_v06_helpers::jit_instanceof as *const () as usize,
-                    true,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rsi, lhs, mask);
-                        e.load_arg_from_saved(Reg::Rdx, rhs, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    },
-                );
+                // Inline `InstanceofIcCell` fast path (ZERO caller-save spills, ZERO C-ABI on hit
+                // for both primitive `lhs` -> `false` and monomorphic object `lhs`!).
+                let ic_addr = self.next_instanceof_ic_addr();
+                let ret_false = self.a.create_label();
+                let slow = self.a.create_label();
+                let done = self.a.create_label();
+
+                self.load_gpr(SCRATCH_GPR0, rhs);
+                self.a.mov_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov32_rr(SCRATCH_GPR0, SCRATCH_GPR0); // rhs_oid
+                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.a
+                    .cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_RHS_OID_OFF);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                self.a
+                    .cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_EPOCH_OFF);
+                self.a.jcc(Cc::Ne, slow);
+
+                self.load_gpr(SCRATCH_GPR0, lhs);
+                self.a.mov_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, ret_false);
+                self.a.mov32_rr(SCRATCH_GPR0, SCRATCH_GPR0); // lhs_oid
+                self.a.shl_ri(SCRATCH_GPR0, 6);
+                self.a.add_rr(SCRATCH_GPR0, Reg::R12);
+                self.a.test_m8_i(SCRATCH_GPR0, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+                self.a.jcc(Cc::Ne, slow);
+                self.a
+                    .cmp_m8_i(SCRATCH_GPR0, OBJ_KIND_OFF, ObjKind::Proxy as u8);
+                self.a.jcc(Cc::E, slow);
+                self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, OBJ_SHAPE_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.a
+                    .cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_LHS_SHAPE_OFF);
+                self.a.jcc(Cc::Ne, slow);
+                self.a
+                    .mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_RESULT_OFF);
+                self.a.add32_ri(SCRATCH_GPR0, 2);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_PRIM);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.jmp(done);
+
+                self.a.bind_label(ret_false);
+                self.a.mov_r_imm64(SCRATCH_GPR0, Value::FALSE.bits());
+                self.a.bind_label(done);
+                self.store_gpr(res, SCRATCH_GPR0);
+
+                self.a.enter_cold();
+                self.a.bind_label(slow);
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.save_caller_saved(mask);
+                self.load_arg_from_saved(Reg::Rdx, lhs, mask);
+                self.load_arg_from_saved(Reg::Rcx, rhs, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rsi, ic_addr as u64);
+                self.a
+                    .call_abs(jit_fastpaths::jit_instanceof_fill_ic as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_lbl);
+                self.a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+                self.restore_caller_saved(mask);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
 
             // ---- Direct Object & Array Memory Access (ZERO C-ABI!) ----
@@ -3965,7 +4433,7 @@ impl<'a> Emitter<'a> {
                 );
             }
 
-            // ---- Calls & Safepoints (Inline Direct JIT->JIT Dispatch + Cold `jit_call` Fallback!) ----
+            // ---- Calls & Safepoints (Inline Direct JIT->JIT + Fast Native + Megamorphic Closure Dispatch!) ----
             Op::CallJs {
                 callee,
                 this_val,
@@ -3999,34 +4467,48 @@ impl<'a> Emitter<'a> {
 
                 let call_ic_addr = self.next_call_ic_addr();
                 let ic_hit = self.a.create_label();
+                let ic_miss = self.a.create_label();
+                let native_hit = self.a.create_label();
                 let not_bound = self.a.create_label();
                 let this_ready = self.a.create_label();
+                let direct_dispatch = self.a.create_label();
+                let cold_int_watch = self.a.create_label();
+                let int_ok = self.a.create_label();
 
-                // ---- Fast 2-Way `TurboCallIc` Direct JIT->JIT Dispatch (Closure + BoundFn!) ----
-                // 1. Validate `vm.heap.total_gc_runs == cell.gc_runs` and probe 2-way `s0`/`s1`.
+                // ---- Fast 4-Way `TurboCallIc` (Closure + BoundFn + Fast NativeFn!) ----
                 self.a.mov_r_imm64(Reg::R8, call_ic_addr as u64);
                 self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.cmp_rm64(Reg::Rcx, Reg::R8, CALL_IC_GC_RUNS_OFF);
-                self.a.jcc(Cc::Ne, slow);
+                self.a.jcc(Cc::Ne, ic_miss);
                 self.a.add_ri(Reg::R8, CALL_IC_S0_OFF);
-                self.a.cmp_rm64(Reg::Rax, Reg::R8, CALL_SLOT_CALLEE_OFF);
-                self.a.jcc(Cc::E, ic_hit);
-                self.a.add_ri(Reg::R8, CALL_IC_SLOT_SIZE);
-                self.a.cmp_rm64(Reg::Rax, Reg::R8, CALL_SLOT_CALLEE_OFF);
-                self.a.jcc(Cc::Ne, slow);
+                for w in 0..CALL_IC_WAYS {
+                    if w > 0 {
+                        self.a.add_ri(Reg::R8, CALL_IC_SLOT_SIZE);
+                    }
+                    self.a.cmp_rm64(Reg::Rax, Reg::R8, CALL_SLOT_CALLEE_OFF);
+                    if w + 1 < CALL_IC_WAYS {
+                        self.a.jcc(Cc::E, ic_hit);
+                    } else {
+                        self.a.jcc(Cc::Ne, ic_miss);
+                    }
+                }
 
                 self.a.bind_label(ic_hit);
                 // R8 points to matching `TurboCallIcSlot`!
-                // 2. Apply `BoundFn` bound_this or check `require_obj_this` for sloppy methods.
-                self.a.mov_rm32(Reg::R9, Reg::R8, CALL_SLOT_CHUNK_IDX_OFF);
                 self.a.mov_rm32(Reg::Rdx, Reg::R8, CALL_SLOT_FLAGS_OFF);
-                self.a.test32_ri(Reg::Rdx, 1);
+                self.a
+                    .test32_ri(Reg::Rdx, CALL_SLOT_FLAG_NATIVE as i32);
+                self.a.jcc(Cc::Ne, native_hit);
+                self.a.mov_rm32(Reg::R9, Reg::R8, CALL_SLOT_CHUNK_IDX_OFF);
+                self.a
+                    .test32_ri(Reg::Rdx, CALL_SLOT_FLAG_BOUND as i32);
                 self.a.jcc(Cc::E, not_bound);
                 self.a.mov_rm64(Reg::Rsi, Reg::R8, CALL_SLOT_BOUND_THIS_OFF);
                 self.a.jmp(this_ready);
 
                 self.a.bind_label(not_bound);
-                self.a.test32_ri(Reg::Rdx, 2);
+                self.a
+                    .test32_ri(Reg::Rdx, CALL_SLOT_FLAG_REQ_OBJ_THIS as i32);
                 self.a.jcc(Cc::E, this_ready);
                 self.a.mov_rr(Reg::Rcx, Reg::Rsi);
                 self.a.shr_ri(Reg::Rcx, 48);
@@ -4034,19 +4516,23 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, slow);
 
                 self.a.bind_label(this_ready);
-                // 3. Load live `jit_fn = vm.jit_entries_ptr[chunk_idx]` (auto-tracks tier-up & deopt!)
+                // Load live `jit_fn = vm.jit_entries_ptr[chunk_idx]` (auto-tracks tier-up & deopt!)
                 self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
                 self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
                 self.a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
                 self.a.test_rr(Reg::R10, Reg::R10);
                 self.a.jcc(Cc::E, slow);
+                self.a.mov_rm64(Reg::R11, Reg::R8, CALL_SLOT_UV_PTR_OFF);
+                self.a.mov_rm32(Reg::R8, Reg::R8, CALL_SLOT_CLOSURE_OID_OFF);
 
-                // 4. Interrupt & call-depth guard.
+                // ---- Shared Direct JIT->JIT Dispatch (`R10=jit_fn`, `R8d=closure_oid`, `R11=uv_ptr`, `Rsi=this`) ----
+                self.a.bind_label(direct_dispatch);
                 self.a
                     .mov_rm64(Reg::Rcx, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
                 self.a.cmp_m32_i(Reg::Rcx, 0, 0);
-                self.a.jcc(Cc::Ne, slow);
+                self.a.jcc(Cc::Ne, cold_int_watch);
+                self.a.bind_label(int_ok);
 
                 self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_DEPTH_OFF);
                 self.a
@@ -4055,7 +4541,7 @@ impl<'a> Emitter<'a> {
                 self.a.cmp_ri(Reg::Rcx, 64);
                 self.a.jcc(Cc::Ae, slow);
 
-                // 5. Save & update `jit_closure_obj`, `jit_closure_uv_ptr`, and `jit_depth`!
+                // Save & update `jit_closure_obj`, `jit_closure_uv_ptr`, and `jit_depth`!
                 self.a.mov_rm32(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
                 self.a.mov_mr32(Reg::Rsp, OFF_SAVE_COBJ, Reg::Rdx);
                 self.a
@@ -4063,21 +4549,19 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::Rsp, OFF_SAVE_UV, Reg::Rdx);
                 self.a.mov_mr64(Reg::Rsp, OFF_SAVE_DEPTH, Reg::Rcx);
 
-                self.a.mov_rm32(Reg::Rdx, Reg::R8, CALL_SLOT_CLOSURE_OID_OFF);
-                self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
-                self.a.mov_rm64(Reg::Rdx, Reg::R8, CALL_SLOT_UV_PTR_OFF);
+                self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::R8);
                 self.a
-                    .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rdx);
+                    .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::R11);
                 self.a.add_ri(Reg::Rcx, 1);
                 self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
 
-                // 6. Direct System V AMD64 call: `jit_fn(vm=Rdi, this=Rsi, args_ptr=Rdx, argc=Rcx)`!
+                // Direct System V AMD64 call: `jit_fn(vm=Rdi, this=Rsi, args_ptr=Rdx, argc=Rcx)`!
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.lea(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
                 self.a.mov_r_imm32(Reg::Rcx, argc);
                 self.a.call_r(Reg::R10);
 
-                // 7. Restore `jit_depth`, `jit_closure_obj`, `jit_closure_uv_ptr`, and `R12`!
+                // Restore `jit_depth`, `jit_closure_obj`, `jit_closure_uv_ptr`, and `R12`!
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, OFF_SAVE_DEPTH);
                 self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
                 self.a.mov_rm32(Reg::Rdx, Reg::Rsp, OFF_SAVE_COBJ);
@@ -4087,7 +4571,7 @@ impl<'a> Emitter<'a> {
                     .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rdx);
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
 
-                // 8. Check sentinel (`>= 0xFFFF_0000_0000_0000`: exception or bailout!).
+                // Check sentinel (`>= 0xFFFF_0000_0000_0000`: exception or bailout!).
                 self.a.mov_r_imm64(SCRATCH_GPR1, 0xFFFF_0000_0000_0000);
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
                 self.a.jcc(Cc::Ae, check_sentinel);
@@ -4101,8 +4585,145 @@ impl<'a> Emitter<'a> {
                     self.store_gpr(res, SCRATCH_GPR1);
                 }
 
-                // ---- Cold Sentinels & Self-Warming `turbo_call_js_ic_fill` Fallback ----
+                // ---- Cold: Megamorphic `ObjKind::Closure`, Fast `NativeFn`, Interrupt Watch, & `turbo_call_js_ic_fill` ----
                 self.a.enter_cold();
+
+                // Cold interrupt/budget poll (keeps Convex `INTERRUPT_BUDGET_WATCH` 100% direct JIT->JIT!)
+                self.a.bind_label(cold_int_watch);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP0, Reg::R10);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP1, Reg::R11);
+                self.a.mov_mr32(Reg::Rsp, OFF_SAVE_COBJ, Reg::R8);
+                self.a.mov_mr64(Reg::Rsp, OFF_SAVE_UV, Reg::Rsi);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rsi, 1);
+                self.a
+                    .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ne, self.epilogue_exc_lbl);
+                self.a.mov_rm64(Reg::R10, Reg::Rsp, OFF_TMP0);
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, OFF_TMP1);
+                self.a.mov_rm32(Reg::R8, Reg::Rsp, OFF_SAVE_COBJ);
+                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, OFF_SAVE_UV);
+                self.a.jmp(int_ok);
+
+                // Cached direct fast `ObjKind::NativeFn` target (`R8 = &TurboCallIcSlot`, `Rsi = this`)
+                self.a.bind_label(native_hit);
+                self.a.mov_rm64(Reg::R10, Reg::R8, CALL_SLOT_UV_PTR_OFF); // fn_addr
+                self.a.mov_rm32(Reg::Rdx, Reg::R8, CALL_SLOT_CHUNK_IDX_OFF); // fast_kind
+                let nat_call = self.a.create_label();
+                let nat_varargs = self.a.create_label();
+                self.a.cmp32_ri(Reg::Rdx, 5);
+                self.a.jcc(Cc::E, nat_varargs);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                if argc == 1 {
+                    let nat_static = self.a.create_label();
+                    let nat_opt2 = self.a.create_label();
+                    self.a.cmp32_ri(Reg::Rdx, 3);
+                    self.a.jcc(Cc::E, nat_static);
+                    self.a.cmp32_ri(Reg::Rdx, 4);
+                    self.a.jcc(Cc::E, nat_opt2);
+                    // fast_kind == 1: (vm, this, arg0)
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                    self.a.jmp(nat_call);
+                    self.a.bind_label(nat_static);
+                    // fast_kind == 3: (vm, arg0)
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, OFF_CALL_ARGS);
+                    self.a.jmp(nat_call);
+                    self.a.bind_label(nat_opt2);
+                    // fast_kind == 4: (vm, this, arg0, EMPTY)
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.jmp(nat_call);
+                } else if argc == 2 {
+                    // fast_kind == 2: (vm, this, arg0, arg1)
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS + 8);
+                    self.a.jmp(nat_call);
+                } else {
+                    // argc == 0 => fast_kind == 0: (vm, this)
+                    self.a.jmp(nat_call);
+                }
+                self.a.bind_label(nat_varargs);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.lea(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                self.a.mov_r_imm32(Reg::Rcx, argc);
+                self.a.bind_label(nat_call);
+                self.a.call_r(Reg::R10);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, slow);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_lbl);
+                self.a.jmp(done);
+
+                // Inline Megamorphic `ObjKind::Closure` -> `ClosureHeader` -> `vm.jit_entries_ptr[chunk_idx]`
+                // (ZERO C-ABI `turbo_call_js_ic_fill` / `jit_call` traps on megamorphic closures like `L5_zod`!)
+                self.a.bind_label(ic_miss);
+                self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov32_rr(Reg::R8, Reg::Rax); // R8d = closure_oid (zero-ext u64)
+                self.a.mov_rr(Reg::R10, Reg::R8);
+                self.a.shl_ri(Reg::R10, 6);
+                self.a.add_rr(Reg::R10, Reg::R12);
+                self.a.test_m8_i(Reg::R10, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+                self.a.jcc(Cc::Ne, slow);
+                self.a
+                    .cmp_m8_i(Reg::R10, OBJ_KIND_OFF, ObjKind::Closure as u8);
+                self.a.jcc(Cc::Ne, slow);
+
+                self.a.mov_rm32(Reg::Rcx, Reg::R10, OBJ_EXTRA_OFF);
+                self.a
+                    .mov_rm64(Reg::R10, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+                self.a.shl_ri(Reg::Rcx, 4);
+                self.a.add_rr(Reg::R10, Reg::Rcx);
+                self.a.mov_rm32(Reg::R9, Reg::R10, CHDR_CHUNK_IDX_OFF);
+                self.a.mov_rm64(Reg::R11, Reg::R10, CHDR_UV_PTR_OFF);
+                let mega_has_uv = self.a.create_label();
+                self.a.cmp_m32_i(Reg::R10, CHDR_UV_LEN_OFF, 0);
+                self.a.jcc(Cc::Ne, mega_has_uv);
+                self.a.xor32_rr(Reg::R11, Reg::R11);
+                self.a.bind_label(mega_has_uv);
+
+                self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+                self.a.jcc(Cc::Ae, slow);
+                self.a
+                    .mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRY_FLAGS_PTR_OFF);
+                self.a.movzx_rm8_sib(Reg::Rdx, Reg::R10, Reg::R9, 1, 0);
+                self.a.test32_ri(
+                    Reg::Rdx,
+                    (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i32,
+                );
+                self.a.jcc(Cc::Ne, slow);
+                if is_method {
+                    let mega_this_ok = self.a.create_label();
+                    self.a.test32_ri(
+                        Reg::Rdx,
+                        (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+                    );
+                    self.a.jcc(Cc::Ne, mega_this_ok);
+                    self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a.bind_label(mega_this_ok);
+                } else {
+                    self.a.test32_ri(
+                        Reg::Rdx,
+                        (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+                    );
+                    self.a.jcc(Cc::E, slow);
+                }
+                self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+                self.a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
+                self.a.test_rr(Reg::R10, Reg::R10);
+                self.a.jcc(Cc::E, slow);
+                self.a.jmp(direct_dispatch);
+
                 self.a.bind_label(check_sentinel);
                 self.a.mov_r_imm64(SCRATCH_GPR1, JIT_BAILOUT_BITS);
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
@@ -4127,32 +4748,184 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
             Op::CallDirectChunk {
+                chunk_idx,
                 callee_bits,
                 this_val,
                 args,
-                ..
             } => {
                 let avals = self.func.value_list(args).to_vec();
                 if avals.len() > MAX_STAGED_ARGS {
                     return Err("CallDirectChunk exceeds MAX_STAGED_ARGS".to_string());
                 }
-                self.emit_c_call_raw(
-                    iid,
-                    res,
-                    jit_helpers::jit_call as *const () as usize,
-                    true,
-                    |e, mask| {
-                        for (i, &av) in avals.iter().enumerate() {
-                            e.load_arg_from_saved(SCRATCH_GPR0, av, mask);
-                            e.a.mov_mr64(Reg::Rsp, OFF_CALL_ARGS + (i as i32) * 8, SCRATCH_GPR0);
-                        }
-                        e.load_arg_from_saved(Reg::Rdx, this_val, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        e.a.mov_r_imm64(Reg::Rsi, callee_bits);
-                        e.a.lea(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS);
-                        e.a.mov_r_imm32(Reg::R8, avals.len() as u32);
-                    },
+                let argc = avals.len() as u32;
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                let slow = self.a.create_label();
+                let done = self.a.create_label();
+                let check_sentinel = self.a.create_label();
+                let cold_int_watch = self.a.create_label();
+                let int_ok = self.a.create_label();
+
+                self.save_caller_saved(mask);
+                for (i, &av) in avals.iter().enumerate() {
+                    self.load_arg_from_saved(SCRATCH_GPR0, av, mask);
+                    self.a
+                        .mov_mr64(Reg::Rsp, OFF_CALL_ARGS + (i as i32) * 8, SCRATCH_GPR0);
+                }
+                self.load_arg_from_saved(Reg::Rsi, this_val, mask);
+
+                // Direct dispatch via `vm.jit_entries_ptr[chunk_idx]` (zero C-ABI `jit_call`!).
+                self.a.mov_r_imm32(Reg::R9, chunk_idx);
+                self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+                self.a.jcc(Cc::Ae, slow);
+                self.a
+                    .mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRY_FLAGS_PTR_OFF);
+                self.a.movzx_rm8_sib(Reg::Rdx, Reg::R10, Reg::R9, 1, 0);
+                self.a.test32_ri(
+                    Reg::Rdx,
+                    (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i32,
                 );
+                self.a.jcc(Cc::Ne, slow);
+                let direct_this_ok = self.a.create_label();
+                self.a.test32_ri(
+                    Reg::Rdx,
+                    (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+                );
+                self.a.jcc(Cc::Ne, direct_this_ok);
+                self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.bind_label(direct_this_ok);
+
+                // Validate pinned closure header & read its live `uv_ptr`.
+                if (callee_bits >> 48) as i32 != TAG_OBJ_HI {
+                    self.a.jmp(slow);
+                } else {
+                    let closure_oid = callee_bits as u32;
+                    self.a.mov_r_imm32(Reg::R8, closure_oid);
+                    self.a.mov_rr(Reg::R10, Reg::R8);
+                    self.a.shl_ri(Reg::R10, 6);
+                    self.a.add_rr(Reg::R10, Reg::R12);
+                    self.a.test_m8_i(Reg::R10, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a
+                        .cmp_m8_i(Reg::R10, OBJ_KIND_OFF, ObjKind::Closure as u8);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a.mov_rm32(Reg::Rcx, Reg::R10, OBJ_EXTRA_OFF);
+                    self.a
+                        .mov_rm64(Reg::R10, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+                    self.a.shl_ri(Reg::Rcx, 4);
+                    self.a.add_rr(Reg::R10, Reg::Rcx);
+                    self.a
+                        .cmp_m32_i(Reg::R10, CHDR_CHUNK_IDX_OFF, chunk_idx as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a.mov_rm64(Reg::R11, Reg::R10, CHDR_UV_PTR_OFF);
+                    let direct_has_uv = self.a.create_label();
+                    self.a.cmp_m32_i(Reg::R10, CHDR_UV_LEN_OFF, 0);
+                    self.a.jcc(Cc::Ne, direct_has_uv);
+                    self.a.xor32_rr(Reg::R11, Reg::R11);
+                    self.a.bind_label(direct_has_uv);
+
+                    self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+                    self.a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
+                    self.a.test_rr(Reg::R10, Reg::R10);
+                    self.a.jcc(Cc::E, slow);
+
+                    self.a
+                        .mov_rm64(Reg::Rcx, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+                    self.a.cmp_m32_i(Reg::Rcx, 0, 0);
+                    self.a.jcc(Cc::Ne, cold_int_watch);
+                    self.a.bind_label(int_ok);
+
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_DEPTH_OFF);
+                    self.a
+                        .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
+                    self.a.jcc(Cc::Ae, slow);
+                    self.a.cmp_ri(Reg::Rcx, 64);
+                    self.a.jcc(Cc::Ae, slow);
+
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+                    self.a.mov_mr32(Reg::Rsp, OFF_SAVE_COBJ, Reg::Rdx);
+                    self.a
+                        .mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+                    self.a.mov_mr64(Reg::Rsp, OFF_SAVE_UV, Reg::Rdx);
+                    self.a.mov_mr64(Reg::Rsp, OFF_SAVE_DEPTH, Reg::Rcx);
+
+                    self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::R8);
+                    self.a
+                        .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::R11);
+                    self.a.add_ri(Reg::Rcx, 1);
+                    self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.lea(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                    self.a.mov_r_imm32(Reg::Rcx, argc);
+                    self.a.call_r(Reg::R10);
+
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, OFF_SAVE_DEPTH);
+                    self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+                    self.a.mov_rm32(Reg::Rdx, Reg::Rsp, OFF_SAVE_COBJ);
+                    self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_SAVE_UV);
+                    self.a
+                        .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rdx);
+                    self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+
+                    self.a.mov_r_imm64(SCRATCH_GPR1, 0xFFFF_0000_0000_0000);
+                    self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                    self.a.jcc(Cc::Ae, check_sentinel);
+                }
+
+                self.a.bind_label(done);
+                if res.is_valid() {
+                    self.a.mov_rr(SCRATCH_GPR1, Reg::Rax);
+                }
+                self.restore_caller_saved(mask);
+                if res.is_valid() {
+                    self.store_gpr(res, SCRATCH_GPR1);
+                }
+
+                self.a.enter_cold();
+                self.a.bind_label(cold_int_watch);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP0, Reg::R10);
+                self.a.mov_mr64(Reg::Rsp, OFF_TMP1, Reg::R11);
+                self.a.mov_mr32(Reg::Rsp, OFF_SAVE_COBJ, Reg::R8);
+                self.a.mov_mr64(Reg::Rsp, OFF_SAVE_UV, Reg::Rsi);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rsi, 1);
+                self.a
+                    .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ne, self.epilogue_exc_lbl);
+                self.a.mov_rm64(Reg::R10, Reg::Rsp, OFF_TMP0);
+                self.a.mov_rm64(Reg::R11, Reg::Rsp, OFF_TMP1);
+                self.a.mov_rm32(Reg::R8, Reg::Rsp, OFF_SAVE_COBJ);
+                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, OFF_SAVE_UV);
+                self.a.jmp(int_ok);
+
+                self.a.bind_label(check_sentinel);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_BAILOUT_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::Ne, self.epilogue_lbl);
+                self.a.bind_label(slow);
+                self.load_arg_from_saved(Reg::Rdx, this_val, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rsi, callee_bits);
+                self.a.lea(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS);
+                self.a.mov_r_imm32(Reg::R8, argc);
+                self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_lbl);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::CallFastNative {
                 callee,
@@ -4275,18 +5048,49 @@ impl<'a> Emitter<'a> {
             }
             Op::GcSafepoint { deopt } => {
                 let dlbl = self.deopt_label(deopt);
+                let cold_int = self.a.create_label();
+                let int_ok = self.a.create_label();
+                let cold_gc = self.a.create_label();
+                let no_gc = self.a.create_label();
+
+                // Hot path (unrestricted): 2 loads + 2 cmps + 2 predicted-not-taken branches.
                 self.a
                     .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
                 self.a.cmp_m32_i(SCRATCH_GPR0, 0, 0);
-                self.a.jcc(Cc::Ne, dlbl);
-                // Only unwind for GC when we are the outermost JIT frame (`jit_depth == 1`),
-                // matching Tier-2 so inner loops never bail spuriously when GC is blocked anyway!
-                let no_gc = self.a.create_label();
+                self.a.jcc(Cc::Ne, cold_int);
+                self.a.bind_label(int_ok);
                 self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
-                self.a.jcc(Cc::E, no_gc);
+                self.a.jcc(Cc::Ne, cold_gc);
+                self.a.bind_label(no_gc);
+
+                self.a.enter_cold();
+                // Only unwind for GC when we are the outermost JIT frame (`jit_depth == 1`).
+                self.a.bind_label(cold_gc);
                 self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
                 self.a.jcc(Cc::E, dlbl);
-                self.a.bind_label(no_gc);
+                self.a.jmp(no_gc);
+
+                // Sandbox interrupt / timeout / fuel poll WITHOUT deopting or incrementing
+                // `jit_deopt_counts`! Keeps Turbo alive indefinitely under `convex_default()`
+                // (`INTERRUPT_BUDGET_WATCH` set) while enforcing termination in < 10 ms!
+                self.a.bind_label(cold_int);
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.save_caller_saved(mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm32(Reg::Rsi, 1);
+                self.a
+                    .call_abs(jit_helpers::jit_check_interrupt as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ne, self.epilogue_exc_lbl);
+                self.restore_caller_saved(mask);
+                self.a.jmp(int_ok);
+                self.a.leave_cold();
             }
 
             // ---- Terminators ----
@@ -4587,10 +5391,19 @@ extern "C" fn turbo_set_callee_upvalue(
 }
 
 #[inline]
-fn turbo_ic_insert(ic: &mut TurboPropIc, slot: TurboPropIcSlot) {
-    // Preserve site metadata packed in `s0.meta` (`chunk_idx`) and `s1.meta` (`ic_idx`)!
-    let cidx = ic.s0.meta;
-    let iidx = ic.s1.meta;
+fn turbo_ic_insert(ic: &mut TurboPropIc, slot: TurboPropIcSlot, slot_epoch: u64) {
+    // Preserve site metadata stored on `s0` (`flags`, `ic_idx`, `chunk_idx`).
+    let (flags, ic_idx, chunk_idx) = (ic.s0.flags, ic.s0.ic_idx, ic.s0.chunk_idx);
+    if slot.kind >= 3 && ic.ic_epoch != slot_epoch {
+        // Any previously cached prototype/absent slot belonged to an older `ic_valid_epoch`.
+        if ic.s0.kind >= 3 {
+            ic.s0 = TurboPropIcSlot::EMPTY;
+        }
+        if ic.s1.kind >= 3 {
+            ic.s1 = TurboPropIcSlot::EMPTY;
+        }
+        ic.ic_epoch = slot_epoch;
+    }
     if ic.s0.shape_and_kind == slot.shape_and_kind {
         ic.s0 = slot;
     } else if ic.s1.shape_and_kind == slot.shape_and_kind {
@@ -4601,8 +5414,9 @@ fn turbo_ic_insert(ic: &mut TurboPropIc, slot: TurboPropIcSlot) {
         ic.s1 = ic.s0;
         ic.s0 = slot;
     }
-    ic.s0.meta = cidx;
-    ic.s1.meta = iidx;
+    ic.s0.flags = flags;
+    ic.s0.ic_idx = ic_idx;
+    ic.s0.chunk_idx = chunk_idx;
 }
 
 extern "C" fn turbo_get_prop_ic_fill(
@@ -4650,22 +5464,22 @@ extern "C" fn turbo_get_prop_ic_fill(
                             if idx < INLINE_SLOTS {
                                 Some(TurboPropIcSlot {
                                     shape_and_kind: key,
-                                    ic_epoch: 0,
                                     offset_or_idx: (16 + idx * 8) as u32,
                                     proto_oid: 0,
                                     kind: 1,
-                                    _pad: [0; 3],
-                                    meta: 0,
+                                    flags: 0,
+                                    ic_idx: 0,
+                                    chunk_idx: 0,
                                 })
                             } else {
                                 Some(TurboPropIcSlot {
                                     shape_and_kind: key,
-                                    ic_epoch: 0,
                                     offset_or_idx: (idx - INLINE_SLOTS) as u32,
                                     proto_oid: 0,
                                     kind: 2,
-                                    _pad: [0; 3],
-                                    meta: 0,
+                                    flags: 0,
+                                    ic_idx: 0,
+                                    chunk_idx: 0,
                                 })
                             }
                         } else {
@@ -4700,22 +5514,22 @@ extern "C" fn turbo_get_prop_ic_fill(
                                     found = Some(if idx < INLINE_SLOTS {
                                         TurboPropIcSlot {
                                             shape_and_kind: key,
-                                            ic_epoch: vm.ic_valid_epoch,
                                             offset_or_idx: (16 + idx * 8) as u32,
                                             proto_oid: cur_proto,
                                             kind: 3,
-                                            _pad: [0; 3],
-                                            meta: 0,
+                                            flags: 0,
+                                            ic_idx: 0,
+                                            chunk_idx: 0,
                                         }
                                     } else {
                                         TurboPropIcSlot {
                                             shape_and_kind: key,
-                                            ic_epoch: vm.ic_valid_epoch,
                                             offset_or_idx: (idx - INLINE_SLOTS) as u32,
                                             proto_oid: cur_proto,
                                             kind: 4,
-                                            _pad: [0; 3],
-                                            meta: 0,
+                                            flags: 0,
+                                            ic_idx: 0,
+                                            chunk_idx: 0,
                                         }
                                     });
                                     break;
@@ -4727,12 +5541,12 @@ extern "C" fn turbo_get_prop_ic_fill(
                             } else if clean_end && cur_proto == kodra_vm::shape::INVALID_OBJ {
                                 Some(TurboPropIcSlot {
                                     shape_and_kind: key,
-                                    ic_epoch: vm.ic_valid_epoch,
                                     offset_or_idx: 0,
                                     proto_oid: 0,
                                     kind: 5,
-                                    _pad: [0; 3],
-                                    meta: 0,
+                                    flags: 0,
+                                    ic_idx: 0,
+                                    chunk_idx: 0,
                                 })
                             } else {
                                 None
@@ -4740,7 +5554,7 @@ extern "C" fn turbo_get_prop_ic_fill(
                         };
                         if let Some(slot) = new_slot {
                             unsafe {
-                                turbo_ic_insert(&mut *ic_ptr, slot);
+                                turbo_ic_insert(&mut *ic_ptr, slot, vm.ic_valid_epoch);
                             }
                         }
                     }
@@ -4806,26 +5620,26 @@ extern "C" fn turbo_set_prop_ic_fill(
                                     let slot = if idx < INLINE_SLOTS {
                                         TurboPropIcSlot {
                                             shape_and_kind: key,
-                                            ic_epoch: 0,
                                             offset_or_idx: (16 + idx * 8) as u32,
                                             proto_oid: 0,
                                             kind: 1,
-                                            _pad: [0; 3],
-                                            meta: 0,
+                                            flags: 0,
+                                            ic_idx: 0,
+                                            chunk_idx: 0,
                                         }
                                     } else {
                                         TurboPropIcSlot {
                                             shape_and_kind: key,
-                                            ic_epoch: 0,
                                             offset_or_idx: (idx - INLINE_SLOTS) as u32,
                                             proto_oid: 0,
                                             kind: 2,
-                                            _pad: [0; 3],
-                                            meta: 0,
+                                            flags: 0,
+                                            ic_idx: 0,
+                                            chunk_idx: 0,
                                         }
                                     };
                                     unsafe {
-                                        turbo_ic_insert(&mut *ic_ptr, slot);
+                                        turbo_ic_insert(&mut *ic_ptr, slot, 0);
                                     }
                                 }
                             }
@@ -4836,11 +5650,6 @@ extern "C" fn turbo_set_prop_ic_fill(
         }
     }
     0
-}
-
-extern "C" fn turbo_not(vm: *mut Vm, val_bits: u64) -> u64 {
-    let truthy = jit_helpers::jit_is_truthy(vm, val_bits) != 0;
-    Value::from_bool(!truthy).bits()
 }
 
 /// Run a comparison and box its result. Converting an object (or building the error) runs code
@@ -4989,6 +5798,93 @@ extern "C" fn turbo_call_js_ic_fill(
                 }
             }
         }
+        ObjKind::NativeFn => {
+            use kodra_vm::jit_fastpaths as fp;
+            let hit: Option<(u32, usize)> = if is_method && oid == vm_ref.orig_fn_call_oid {
+                Some((5, fp::jit_fn_call_fast as *const () as usize))
+            } else if real_argc == 1 {
+                if oid == vm_ref.orig_array_is_array_oid {
+                    Some((3, fp::jit_array_is_array_fast as *const () as usize))
+                } else if oid == vm_ref.orig_object_keys_oid {
+                    Some((3, fp::jit_object_keys_fast as *const () as usize))
+                } else if oid == vm_ref.orig_object_values_oid {
+                    Some((3, fp::jit_object_values_fast as *const () as usize))
+                } else if oid == vm_ref.orig_object_entries_oid {
+                    Some((3, fp::jit_object_entries_fast as *const () as usize))
+                } else if is_method {
+                    if oid == vm_ref.orig_array_push_oid {
+                        Some((1, fp::jit_array_push1_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_char_code_at_oid {
+                        Some((1, fp::jit_str_char_code_at_method_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_slice_oid {
+                        Some((4, fp::jit_str_slice2_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_regexp_test_oid {
+                        Some((1, fp::jit_regexp_test_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_regexp_exec_oid {
+                        Some((1, fp::jit_regexp_exec_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_map_get_oid {
+                        Some((1, fp::jit_map_get_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_map_has_oid {
+                        Some((1, fp::jit_map_has_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_set_has_oid {
+                        Some((1, fp::jit_set_has_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_set_add_oid {
+                        Some((1, fp::jit_set_add_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_index_of_oid {
+                        Some((1, fp::jit_str_index_of_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_starts_with_oid {
+                        Some((1, fp::jit_str_starts_with_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_ends_with_oid {
+                        Some((1, fp::jit_str_ends_with_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_match_oid {
+                        Some((1, fp::jit_str_match_fast as *const () as usize))
+                    } else if oid == vm_ref.orig_str_split_oid {
+                        Some((1, fp::jit_str_split1_fast as *const () as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if is_method && real_argc == 0 {
+                if oid == vm_ref.orig_array_pop_oid {
+                    Some((0, fp::jit_array_pop_fast as *const () as usize))
+                } else if oid == vm_ref.orig_str_to_lower_oid {
+                    Some((0, fp::jit_str_to_lower_fast as *const () as usize))
+                } else if oid == vm_ref.orig_str_trim_oid {
+                    Some((0, fp::jit_str_trim_fast as *const () as usize))
+                } else {
+                    None
+                }
+            } else if is_method && real_argc == 2 {
+                if oid == vm_ref.orig_str_slice_oid {
+                    Some((2, fp::jit_str_slice2_fast as *const () as usize))
+                } else if oid == vm_ref.orig_map_set_oid {
+                    Some((2, fp::jit_map_set_fast as *const () as usize))
+                } else if oid == vm_ref.orig_str_index_of_oid {
+                    Some((2, fp::jit_str_index_of_from_fast as *const () as usize))
+                } else if oid == vm_ref.orig_str_starts_with_oid {
+                    Some((2, fp::jit_str_starts_with_pos_fast as *const () as usize))
+                } else if oid == vm_ref.orig_str_replace_oid {
+                    Some((2, fp::jit_str_replace_fast as *const () as usize))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((fast_kind, fn_addr)) = hit {
+                slot = Some(TurboCallIcSlot {
+                    callee_bits: callee,
+                    uv_ptr: fn_addr as u64,
+                    bound_this: 0,
+                    chunk_idx: fast_kind,
+                    closure_oid: oid,
+                    flags: CALL_SLOT_FLAG_NATIVE,
+                    _pad: 0,
+                });
+            }
+        }
         _ => {}
     }
     if let Some(new_slot) = slot {
@@ -4996,13 +5892,17 @@ extern "C" fn turbo_call_js_ic_fill(
         let cur_gc = vm_ref.heap.total_gc_runs as u64;
         if cell.gc_runs != cur_gc {
             cell.gc_runs = cur_gc;
-            cell.s0 = new_slot;
-            cell.s1 = TurboCallIcSlot::EMPTY;
-        } else if cell.s0.callee_bits == new_slot.callee_bits {
-            cell.s0 = new_slot;
+            cell.slots = [TurboCallIcSlot::EMPTY; CALL_IC_WAYS];
+            cell.slots[0] = new_slot;
+        } else if let Some(pos) = cell
+            .slots
+            .iter()
+            .position(|s| s.callee_bits == new_slot.callee_bits)
+        {
+            cell.slots[pos] = new_slot;
         } else {
-            cell.s1 = cell.s0;
-            cell.s0 = new_slot;
+            cell.slots.copy_within(0..(CALL_IC_WAYS - 1), 1);
+            cell.slots[0] = new_slot;
         }
     }
     res
@@ -5078,7 +5978,8 @@ extern "C" fn turbo_get_elem_ic_fill(
 
 /// Cold-stub 2-phase lazy materializer for scalar-replaced objects & arrays (`DeoptMatPlan`).
 /// Runs strictly inside the cold deopt stub (while `jit_depth > 0`, so ZERO GC can interleave
-/// between Phase 1 allocation and Phase 2 field/element population!). Returns updated `this_bits`.
+/// between Phase 1 allocation and Phase 2 field/element population!). Returns updated `this_bits`,
+/// or `JIT_EXCEPTION_BITS` cleanly on OOM/exception (NEVER clobbering `oid == 0`!).
 extern "C" fn turbo_deopt_materialize(
     vm: *mut Vm,
     plan_ptr: *const CompiledDeoptMatPlan,
@@ -5086,6 +5987,32 @@ extern "C" fn turbo_deopt_materialize(
     num_regs: u32,
     ssa_and_this_ptr: *const u64,
 ) -> u64 {
+    #[inline]
+    fn check_oom_or_term(vm_mut: &mut Vm) -> bool {
+        if vm_mut.is_sandbox_terminated() {
+            if vm_mut.pending_exception_bits == 0 {
+                let _ = jit_helpers::jit_check_interrupt(vm_mut as *mut Vm, 0);
+            }
+            vm_mut.sync_jit_ptrs();
+            return true;
+        }
+        if vm_mut.heap.oom_triggered {
+            let exc = vm_mut.trigger_termination(TerminationReason::OutOfMemory {
+                used_bytes: vm_mut.heap.allocated_bytes,
+                limit_bytes: vm_mut.heap.max_heap_bytes,
+            });
+            vm_mut.pending_exception_bits = exc.bits();
+            vm_mut.sync_jit_ptrs();
+            return true;
+        }
+        false
+    }
+
+    let vm_pre = unsafe { &mut *vm };
+    if check_oom_or_term(vm_pre) {
+        return JIT_EXCEPTION_BITS;
+    }
+
     let plan = unsafe { &*plan_ptr };
     let scalars = unsafe { std::slice::from_raw_parts(ssa_and_this_ptr, plan.total_scalars + 1) };
     let mut this_bits = scalars[plan.total_scalars];
@@ -5098,7 +6025,11 @@ extern "C" fn turbo_deopt_materialize(
         let oid = match &obj.kind {
             CompiledMatKind::PlainObject => {
                 let vm_mut = unsafe { &mut *vm };
-                vm_mut.heap.alloc_plain_obj()
+                let id = vm_mut.heap.alloc_plain_obj();
+                if check_oom_or_term(vm_mut) {
+                    return JIT_EXCEPTION_BITS;
+                }
+                id
             }
             CompiledMatKind::ObjectLiteral {
                 chunk_idx,
@@ -5113,11 +6044,34 @@ extern "C" fn turbo_deopt_materialize(
                     undefs.as_ptr(),
                     undefs.len() as u32,
                 );
-                Value::from_bits(bits).as_obj_id().unwrap_or(0)
+                let vm_mut = unsafe { &mut *vm };
+                if bits == JIT_EXCEPTION_BITS {
+                    vm_mut.sync_jit_ptrs();
+                    return JIT_EXCEPTION_BITS;
+                }
+                let Some(id) = Value::from_bits(bits).as_obj_id() else {
+                    if !check_oom_or_term(vm_mut) {
+                        let exc = vm_mut.trigger_termination(TerminationReason::OutOfMemory {
+                            used_bytes: vm_mut.heap.allocated_bytes,
+                            limit_bytes: vm_mut.heap.max_heap_bytes,
+                        });
+                        vm_mut.pending_exception_bits = exc.bits();
+                        vm_mut.sync_jit_ptrs();
+                    }
+                    return JIT_EXCEPTION_BITS;
+                };
+                if check_oom_or_term(vm_mut) {
+                    return JIT_EXCEPTION_BITS;
+                }
+                id
             }
             CompiledMatKind::DenseArray { elems } => {
                 let vm_mut = unsafe { &mut *vm };
-                vm_mut.heap.alloc_array_with_len(elems.len(), Value::UNDEFINED)
+                let id = vm_mut.heap.alloc_array_with_len(elems.len(), Value::UNDEFINED);
+                if check_oom_or_term(vm_mut) {
+                    return JIT_EXCEPTION_BITS;
+                }
+                id
             }
         };
         mat_oids.push(oid);
@@ -5165,6 +6119,3 @@ extern "C" fn turbo_deopt_materialize(
     }
     this_bits
 }
-
-#[allow(dead_code)]
-const _UNUSED_OFFS: [i32; 1] = [CHDR_UV_LEN_OFF];

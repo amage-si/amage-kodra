@@ -38,25 +38,31 @@ pub struct TurboStats {
     pub total_code_bytes: usize,
 }
 
-/// Complete compiled Tier-3 chunk metadata.
+/// Complete compiled Tier-3 chunk metadata for sound watermark & `proto_epoch` eviction.
 #[derive(Clone, Copy)]
 pub struct TurboCompiledChunk {
     pub func: JitFn,
     pub code_bytes: usize,
     pub max_obj_id: Option<u32>,
     pub max_str_id: Option<u32>,
+    pub max_uv_id: Option<u32>,
+    pub after_gc: bool,
+    pub compiled_proto_epoch: Option<u64>,
 }
 
 /// Top-level Tier-3 whole-function CFG-SSA compiler engine (owns compiled entries, shared
-/// register-preserving IC stubs, pinned self-warming `TurboPropIc` arenas, and telemetry stats).
+/// register-preserving IC stubs, per-chunk pinned IC arenas freed once `Vm` drains evicted chunk
+/// indices via `take_evicted_jit_chunks`, and telemetry).
 #[derive(Default)]
 pub struct TurboEngine {
     compiled: FxHashMap<usize, TurboCompiledChunk>,
     shared_stubs: Option<codegen::TurboSharedStubs>,
-    prop_ic_arenas: Vec<Box<[codegen::TurboPropIc]>>,
-    call_ic_arenas: Vec<Box<[codegen::TurboCallIc]>>,
-    str_elem_ic_arenas: Vec<Box<[codegen::TurboStrElemIc]>>,
-    deopt_mat_plans: Vec<Box<codegen::CompiledDeoptMatPlan>>,
+    chunk_arenas: FxHashMap<usize, codegen::TurboChunkArenas>,
+    /// Arenas belonging to chunks evicted during checkpoint restore / `proto_epoch` bump.
+    /// Kept alive & scrubbed until `reclaim_evicted_arenas()` is called once `Vm` takes
+    /// `evicted_jit_chunks` and clears `vm.jit_entries[cidx]`, preventing UAF if a caller
+    /// does not drain `take_evicted_jit_chunks()`.
+    pending_evicted_arenas: Vec<codegen::TurboChunkArenas>,
     pub stats: TurboStats,
 }
 
@@ -82,7 +88,7 @@ impl TurboEngine {
             return Err("unsupported_arch");
         }
         let t0 = Instant::now();
-        let (mut func, roots) = match builder::SsaBuilder::build(vm, chunk_idx) {
+        let (mut func, mut roots) = match builder::SsaBuilder::build(vm, chunk_idx) {
             Ok(v) => v,
             Err(why) => {
                 self.stats.rejected_chunks += 1;
@@ -116,16 +122,7 @@ impl TurboEngine {
                 s
             }
         };
-        let compiled = match codegen::compile_to_x64(
-            exec_mem,
-            stubs,
-            &mut self.prop_ic_arenas,
-            &mut self.call_ic_arenas,
-            &mut self.str_elem_ic_arenas,
-            &mut self.deopt_mat_plans,
-            &func,
-            &ra,
-        ) {
+        let compiled = match codegen::compile_to_x64(exec_mem, stubs, vm, &func, &ra) {
             Ok(c) => c,
             Err(e) => {
                 if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
@@ -183,8 +180,12 @@ impl TurboEngine {
             }
         }
 
+        // Scan final live IR + builder roots to capture EVERY embedded object, string, upvalue,
+        // and `proto_epoch` assumption for sound GC rooting & `RequestCheckpoint` eviction!
         let mut max_oid: Option<u32> = None;
         let mut max_sid: Option<u32> = None;
+        let mut max_uv: Option<u32> = None;
+        let mut compiled_proto_epoch: Option<u64> = None;
         for &r in &roots {
             if let Some(o) = r.as_obj_id() {
                 max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
@@ -192,6 +193,56 @@ impl TurboEngine {
                 max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
             }
         }
+        for &bb in &ra.block_order {
+            for &iid in &func.blocks[bb.idx()].insts {
+                match func.insts[iid.idx()].op {
+                    ir::Op::ConstTagged(bits)
+                    | ir::Op::GuardExactBits { expected: bits, .. }
+                    | ir::Op::CallDirectChunk {
+                        callee_bits: bits, ..
+                    } => {
+                        let v = Value::from_bits(bits);
+                        if let Some(o) = v.as_obj_id() {
+                            max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
+                            if !roots.contains(&v) {
+                                roots.push(v);
+                            }
+                        } else if let Some(s) = v.as_str_id() {
+                            max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
+                            if !roots.contains(&v) {
+                                roots.push(v);
+                            }
+                        }
+                    }
+                    ir::Op::CallFastNative { expected_oid, .. } => {
+                        max_oid = Some(max_oid.map_or(expected_oid, |m| m.max(expected_oid)));
+                        let v = Value::from_obj_id(expected_oid);
+                        if !roots.contains(&v) {
+                            roots.push(v);
+                        }
+                    }
+                    ir::Op::LoadProtoInline { proto_oid, .. }
+                    | ir::Op::LoadProtoOverflow { proto_oid, .. } => {
+                        max_oid = Some(max_oid.map_or(proto_oid, |m| m.max(proto_oid)));
+                        let v = Value::from_obj_id(proto_oid);
+                        if !roots.contains(&v) {
+                            roots.push(v);
+                        }
+                    }
+                    ir::Op::LoadClosedUpvalue { uv_id } => {
+                        max_uv = Some(max_uv.map_or(uv_id, |m| m.max(uv_id)));
+                    }
+                    ir::Op::GuardProtoEpoch { expected, .. } => {
+                        compiled_proto_epoch = Some(expected);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.chunk_arenas
+            .entry(chunk_idx)
+            .or_default()
+            .extend(compiled.arenas);
         self.compiled.insert(
             chunk_idx,
             TurboCompiledChunk {
@@ -199,51 +250,153 @@ impl TurboEngine {
                 code_bytes: compiled.code_bytes,
                 max_obj_id: max_oid,
                 max_str_id: max_sid,
+                max_uv_id: max_uv,
+                after_gc: vm.gc_ran_since_checkpoint(),
+                compiled_proto_epoch,
             },
         );
         Ok((compiled.func, roots))
     }
 
-    /// Forget code compiled for chunks `>= chunks_len`, whose indices now belong to other sources.
+    /// Forget code compiled for chunks `>= chunks_len`, freeing their pinned IC arenas.
     pub fn forget_chunks_from(&mut self, chunks_len: usize) {
         self.compiled.retain(|&c, _| c < chunks_len);
+        self.chunk_arenas.retain(|&c, _| c < chunks_len);
+        if self.chunk_arenas.capacity() > 64 && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity() {
+            self.chunk_arenas.shrink_to_fit();
+        }
     }
 
-    /// Evict compiled Tier-3 entries that reference post-checkpoint heap objects/strings while
-    /// preserving monotonic own-property `TurboPropIc` hits (`OwnInline`/`OwnOverflow`) 100% HOT!
-    pub fn evict_above_watermarks(&mut self, obj_wm: usize, str_wm: usize) {
-        self.compiled.retain(|_, e| {
-            let stale = e.max_obj_id.is_some_and(|o| (o as usize) >= obj_wm)
-                || e.max_str_id.is_some_and(|s| (s as usize) >= str_wm);
-            !stale
-        });
-        // `Heap::shapes` is strictly monotonic across `RequestCheckpoint::restore`, so own-property
-        // slots (`kind == 1 | 2`) NEVER go stale; only scrub prototype slots referencing post-wm
-        // prototypes (`proto_oid >= obj_wm`). (`kind == 5` Absent checks `vm.ic_valid_epoch`.)
-        let clear_stale_proto = |slot: &mut codegen::TurboPropIcSlot| {
-            if matches!(slot.kind, 3 | 4) && (slot.proto_oid as usize) >= obj_wm {
+    /// Scrub an arena's mutable IC slots (keeping monotonic own-property `TurboPropIc` slots hot
+    /// when `scrub_all == false`, or resetting every IC slot when a chunk is being evicted).
+    fn scrub_arena(
+        arenas: &mut codegen::TurboChunkArenas,
+        obj_wm: usize,
+        prefix_intact: bool,
+        scrub_all: bool,
+    ) {
+        let clear_proto = |slot: &mut codegen::TurboPropIcSlot| {
+            if scrub_all
+                || (matches!(slot.kind, 3 | 4)
+                    && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
+            {
                 slot.shape_and_kind = u64::MAX;
                 slot.kind = 0;
             }
         };
-        for arena in &mut self.prop_ic_arenas {
+        for arena in &mut arenas.prop_ics {
             for cell in arena.iter_mut() {
-                clear_stale_proto(&mut cell.s0);
-                clear_stale_proto(&mut cell.s1);
+                clear_proto(&mut cell.s0);
+                clear_proto(&mut cell.s1);
             }
         }
-        for arena in &mut self.call_ic_arenas {
+        for arena in &mut arenas.call_ics {
             for cell in arena.iter_mut() {
-                cell.gc_runs = u64::MAX;
-                cell.s0 = codegen::TurboCallIcSlot::EMPTY;
-                cell.s1 = codegen::TurboCallIcSlot::EMPTY;
+                *cell = codegen::TurboCallIc::EMPTY;
             }
         }
-        for arena in &mut self.str_elem_ic_arenas {
+        for arena in &mut arenas.str_elem_ics {
             for cell in arena.iter_mut() {
                 *cell = codegen::TurboStrElemIc::EMPTY;
             }
         }
+        for arena in &mut arenas.instanceof_ics {
+            for cell in arena.iter_mut() {
+                *cell = kodra_vm::InstanceofIcCell::EMPTY;
+            }
+        }
+    }
+
+    /// Free arenas queued by previous evictions once `Vm` has drained `take_evicted_jit_chunks()`
+    /// and is clearing `vm.jit_entries[cidx]` with `jit_depth == 0`.
+    pub fn reclaim_evicted_arenas(&mut self) {
+        self.pending_evicted_arenas.clear();
+        if self.pending_evicted_arenas.capacity() > 64 {
+            self.pending_evicted_arenas.shrink_to_fit();
+        }
+    }
+
+    /// Evict compiled Tier-3 entries that reference post-checkpoint heap objects/strings/upvalues
+    /// (or post-GC recycled IDs when `!prefix_intact || after_gc`), scrubbing & staging their IC
+    /// arenas for reclamation once `Vm` clears `jit_entries` via `take_evicted_jit_chunks()`!
+    pub fn evict_above_watermarks_ex(
+        &mut self,
+        obj_wm: usize,
+        str_wm: usize,
+        uv_wm: usize,
+        prefix_intact: bool,
+    ) -> Vec<usize> {
+        let mut evicted = Vec::new();
+        self.compiled.retain(|&cidx, e| {
+            let embeds_any_id =
+                e.max_obj_id.is_some() || e.max_str_id.is_some() || e.max_uv_id.is_some();
+            let stale = ((e.after_gc || !prefix_intact) && embeds_any_id)
+                || e.max_obj_id.is_some_and(|o| (o as usize) >= obj_wm)
+                || e.max_str_id.is_some_and(|s| (s as usize) >= str_wm)
+                || e.max_uv_id.is_some_and(|u| (u as usize) >= uv_wm);
+            if stale {
+                evicted.push(cidx);
+                false
+            } else {
+                true
+            }
+        });
+        for &cidx in &evicted {
+            if let Some(mut arena) = self.chunk_arenas.remove(&cidx) {
+                Self::scrub_arena(&mut arena, 0, false, true);
+                self.pending_evicted_arenas.push(arena);
+            }
+        }
+        if self.chunk_arenas.capacity() > 64
+            && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity()
+        {
+            self.chunk_arenas.shrink_to_fit();
+        }
+        for arenas in self.chunk_arenas.values_mut() {
+            Self::scrub_arena(arenas, obj_wm, prefix_intact, false);
+        }
+        for arenas in &mut self.pending_evicted_arenas {
+            Self::scrub_arena(arenas, 0, false, true);
+        }
+        evicted
+    }
+
+    /// Legacy 2-watermark eviction wrapper.
+    pub fn evict_above_watermarks(&mut self, obj_wm: usize, str_wm: usize) -> Vec<usize> {
+        let prefix_intact = !(obj_wm == 0 && str_wm == 0);
+        let uv_wm = if prefix_intact { usize::MAX } else { 0 };
+        self.evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact)
+    }
+
+    /// Evict compiled Tier-3 chunks guarded by a stale `proto_epoch != epoch`, staging their arenas
+    /// for reclamation once `Vm` clears `jit_entries[cidx]`.
+    pub fn evict_stale_epoch(&mut self, epoch: u64) -> Vec<usize> {
+        let mut evicted = Vec::new();
+        self.compiled.retain(|&cidx, e| {
+            if e.compiled_proto_epoch.is_some_and(|ep| ep != epoch) {
+                evicted.push(cidx);
+                false
+            } else {
+                true
+            }
+        });
+        for &cidx in &evicted {
+            if let Some(mut arena) = self.chunk_arenas.remove(&cidx) {
+                Self::scrub_arena(&mut arena, 0, false, true);
+                self.pending_evicted_arenas.push(arena);
+            }
+        }
+        if self.chunk_arenas.capacity() > 64
+            && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity()
+        {
+            self.chunk_arenas.shrink_to_fit();
+        }
+        evicted
+    }
+
+    /// Number of chunk arena buckets currently allocated (telemetry / leak testing).
+    pub fn chunk_arena_count(&self) -> usize {
+        self.chunk_arenas.len()
     }
 }
 

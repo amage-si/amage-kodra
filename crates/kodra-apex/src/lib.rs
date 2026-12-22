@@ -131,12 +131,22 @@ impl ApexEngine {
 
     /// Compile `chunk_idx` using Tier-3 whole-function CFG-SSA (`kodra-turbo`, zero Cranelift!).
     pub fn compile_turbo_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
+        self.compile_turbo_chunk_with_roots(vm, chunk_idx)
+            .map(|(f, _)| f)
+    }
+
+    /// Compile `chunk_idx` using Tier-3 whole-function CFG-SSA, returning both the native entry
+    /// and all embedded heap roots so `Vm` roots them across GC!
+    pub fn compile_turbo_chunk_with_roots(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+    ) -> Option<(JitFn, Vec<Value>)> {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             self.turbo
                 .compile_chunk(&mut self.exec_mem, vm, chunk_idx)
                 .ok()
-                .map(|(f, _)| f)
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
@@ -561,13 +571,29 @@ impl ApexEngine {
     /// `>= str_wm` after [`Vm::restore_request_checkpoint`], keeping all pre-checkpoint traces
     /// (such as `jsonToConvex` / `convexToJson`) 100% hot across requests!
     pub fn evict_above_watermarks(&mut self, obj_wm: usize, str_wm: usize) {
+        let prefix_intact = !(obj_wm == 0 && str_wm == 0);
+        let uv_wm = if prefix_intact { usize::MAX } else { 0 };
+        let _ = self.evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact);
+    }
+
+    /// Extended watermark eviction passing upvalue watermark `uv_wm` and `prefix_intact`, returning
+    /// all evicted Tier-3 Turbo chunk indices so `Vm` clears stale `jit_entries[cidx]`.
+    pub fn evict_above_watermarks_ex(
+        &mut self,
+        obj_wm: usize,
+        str_wm: usize,
+        uv_wm: usize,
+        prefix_intact: bool,
+    ) -> Vec<usize> {
+        let eff_obj_wm = if prefix_intact { obj_wm } else { 0 };
+        let eff_str_wm = if prefix_intact { str_wm } else { 0 };
         let entry_deps = &mut self.entry_deps;
         for (&chunk_idx, tbl) in self.tables.iter_mut() {
             Self::retain_entries(tbl, |e| {
                 let key = (chunk_idx, e.key_lo, e.key_hi);
                 let live = entry_deps
                     .get(&key)
-                    .is_none_or(|d| d.survives_restore(obj_wm, str_wm));
+                    .is_none_or(|d| d.survives_restore(eff_obj_wm, eff_str_wm));
                 if !live {
                     entry_deps.remove(&key);
                 }
@@ -580,18 +606,19 @@ impl ApexEngine {
             for g in &tbl.prim_guards {
                 for_each_guard_const(g, &mut |v| prim_deps.record(v));
             }
-            if !prim_deps.survives_restore(obj_wm, str_wm) {
+            if !prim_deps.survives_restore(eff_obj_wm, eff_str_wm) {
                 tbl.forget_prim_identity();
             }
         }
-        self.loop_compiler.evict_above_watermarks(obj_wm, str_wm);
-        self.turbo.evict_above_watermarks(obj_wm, str_wm);
+        self.loop_compiler
+            .evict_above_watermarks(eff_obj_wm, eff_str_wm);
+        self.turbo
+            .evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact)
     }
 
-    /// Drop every trace: each one checks `ProtoEpoch` in its prologue, so none can run again once
-    /// a restore moved the epoch, and its shapes would stay on the fallback for good. A chunk that
-    /// keeps losing its traces this way goes to `loop_compiler`, whose caches re-warm by themselves.
-    pub fn evict_stale_epoch(&mut self, epoch: u64) {
+    /// Drop every trace and stale Tier-3 chunk whose `GuardProtoEpoch` no longer matches `epoch`,
+    /// returning evicted Turbo chunk indices so `Vm` clears `jit_entries[cidx]`.
+    pub fn evict_stale_epoch(&mut self, epoch: u64) -> Vec<usize> {
         const MAX_EPOCH_EVICTIONS: u16 = 4;
         self.entry_deps.clear();
         for tbl in self.tables.values_mut() {
@@ -607,6 +634,7 @@ impl ApexEngine {
                 tbl.forget_prim_identity();
             }
         }
+        self.turbo.evict_stale_epoch(epoch)
     }
 
     /// Forget everything keyed by a chunk index `>= chunks_len`: the next request compiles other
@@ -726,6 +754,8 @@ pub struct ApexBackend {
     last_compiled_osr: Option<JitOsrFn>,
     last_osr_turbo: Option<JitFn>,
     last_was_turbo: bool,
+    last_jit_roots: Vec<Value>,
+    evicted_jit_chunks: Vec<usize>,
 }
 
 impl Default for ApexBackend {
@@ -744,6 +774,8 @@ impl ApexBackend {
             last_compiled_osr: None,
             last_osr_turbo: None,
             last_was_turbo: false,
+            last_jit_roots: Vec::new(),
+            evicted_jit_chunks: Vec::new(),
         }
     }
 }
@@ -764,6 +796,7 @@ impl JitBackend for ApexBackend {
         self.last_fn1 = None;
         self.last_cmp2 = None;
         self.last_compiled_osr = None;
+        self.last_jit_roots.clear();
         self.baseline.compile_chunk(vm, chunk_idx)
     }
 
@@ -774,6 +807,7 @@ impl JitBackend for ApexBackend {
     fn compile_chunk_opt(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         self.last_compiled_osr = None;
         self.last_was_turbo = false;
+        self.last_jit_roots.clear();
         let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
         if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
             // Single static scan & zero double-compilation: install the lightweight Apex
@@ -793,11 +827,12 @@ impl JitBackend for ApexBackend {
             }
         }
         if should_use_turbo(vm, chunk_idx) {
-            if let Some(func) = self.apex.compile_turbo_chunk(vm, chunk_idx) {
+            if let Some((func, roots)) = self.apex.compile_turbo_chunk_with_roots(vm, chunk_idx) {
                 self.last_fn1 = None;
                 self.last_cmp2 = None;
                 self.last_compiled_osr = None;
                 self.last_was_turbo = true;
+                self.last_jit_roots = roots;
                 return JitCompileOutcome::Compiled {
                     func,
                     tier: JitTier::BoxedOpt,
@@ -819,12 +854,14 @@ impl JitBackend for ApexBackend {
         self.last_fn1 = None;
         self.last_cmp2 = None;
         self.last_compiled_osr = None;
+        self.last_jit_roots.clear();
         if !should_upgrade_to_turbo_steady(vm, chunk_idx) && !should_use_turbo(vm, chunk_idx) {
             return JitCompileOutcome::Ineligible("turbo_policy");
         }
-        match self.apex.compile_turbo_chunk(vm, chunk_idx) {
-            Some(func) => {
+        match self.apex.compile_turbo_chunk_with_roots(vm, chunk_idx) {
+            Some((func, roots)) => {
                 self.last_was_turbo = true;
+                self.last_jit_roots = roots;
                 JitCompileOutcome::Compiled {
                     func,
                     tier: JitTier::BoxedOpt,
@@ -842,6 +879,15 @@ impl JitBackend for ApexBackend {
         std::mem::replace(&mut self.last_was_turbo, false)
     }
 
+    fn take_last_jit_roots(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.last_jit_roots)
+    }
+
+    fn take_evicted_jit_chunks(&mut self) -> Vec<usize> {
+        self.apex.turbo.reclaim_evicted_arenas();
+        std::mem::take(&mut self.evicted_jit_chunks)
+    }
+
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
         (self.last_fn1.take(), self.last_cmp2.take())
     }
@@ -853,13 +899,16 @@ impl JitBackend for ApexBackend {
     fn compile_chunk_osr(&mut self, vm: &Vm, chunk_idx: usize, osr_pc: usize) -> Option<JitOsrFn> {
         self.last_osr_turbo = None;
         self.last_was_turbo = false;
+        self.last_jit_roots.clear();
         let osr = self.apex.compile_loop_osr(vm, chunk_idx, osr_pc);
         if osr.is_some() && should_use_turbo(vm, chunk_idx) {
             // Finish the current mid-loop OSR via `loop_compiler`, while installing Tier-3
             // `kodra-turbo` as the full-function entry for Call #2+!
-            if let Some(turbo_fn) = self.apex.compile_turbo_chunk(vm, chunk_idx) {
+            if let Some((turbo_fn, roots)) = self.apex.compile_turbo_chunk_with_roots(vm, chunk_idx)
+            {
                 self.last_osr_turbo = Some(turbo_fn);
                 self.last_was_turbo = true;
+                self.last_jit_roots = roots;
             }
         }
         osr
@@ -881,16 +930,33 @@ impl JitBackend for ApexBackend {
     }
 
     fn on_request_checkpoint_restore(&mut self, obj_wm: usize, str_wm: usize) {
-        self.apex.evict_above_watermarks(obj_wm, str_wm);
+        let prefix_intact = !(obj_wm == 0 && str_wm == 0);
+        let uv_wm = if prefix_intact { usize::MAX } else { 0 };
+        self.on_request_checkpoint_restore_ex(obj_wm, str_wm, uv_wm, prefix_intact);
+    }
+
+    fn on_request_checkpoint_restore_ex(
+        &mut self,
+        obj_wm: usize,
+        str_wm: usize,
+        uv_wm: usize,
+        prefix_intact: bool,
+    ) {
+        let evicted = self
+            .apex
+            .evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact);
+        self.evicted_jit_chunks.extend(evicted);
     }
 
     fn on_chunks_truncated(&mut self, chunks_len: usize) {
         self.apex.forget_chunks_from(chunks_len);
         self.baseline.forget_chunks_from(chunks_len);
+        self.evicted_jit_chunks.retain(|&c| c < chunks_len);
     }
 
     fn on_proto_epoch_bumped(&mut self, epoch: u64) {
-        self.apex.evict_stale_epoch(epoch);
+        let evicted = self.apex.evict_stale_epoch(epoch);
+        self.evicted_jit_chunks.extend(evicted);
     }
 
     fn fast_tier2_promotion(&self) -> bool {
@@ -1057,26 +1123,50 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
 }
 
 /// The `KODRA_TURBO=auto` half of [`should_use_turbo`].
+///
+/// Tightly targets chunks where Tier-3 CFG-SSA + `ShapeSwitch` + whole-function unboxing/inlining
+/// beats Tier-2 decisively (`06_shapes`, `04_resumo`, `11_closures`, `20_ts_svc`, `L3_acorn`
+/// `evalTree`/`buildExprTree`/`transformTree`/`analyzeAst`, Convex comparators), while keeping
+/// high-spill outer harnesses and megamorphic dispatchers (`R1_zod`/`L5_zod`/`R2_marked`/
+/// `R3_acorn`/`R4_superjson`/`R6_yaml`) on Tier-2!
 fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
-    // Immediate Tier-3 for:
-    // 1. Compact polymorphic compute loops without `this` (`06_shapes_polymorphic` `56` ops,
-    //    `analyzeAst` `L3_acorn`: `< 600 µs` compile, `~2×` faster than Tier-2, zero bloated
-    //    `this.*` parser-loop or outer-harness compiles in `R1..R6`!),
-    // 2. Compact self-recursive property-dispatch tree/AST walkers without `this` (`evalAst` in
-    //    `14_tree_ast`, `evalTree` in `L3_acorn`, `<= 60` ops, `< 150 µs` compile, 0 spills —
-    //    catches them even when Tier-1 Baseline's inline `PropStubCache` satisfied the 2nd shape
-    //    without promoting `ch.prop_ics[i].state` to `4`, without touching non-recursive 1-call
-    //    ESM helpers in `R1_zod` / `R2_marked` / `R5_jose`!).
-    if ch.code.is_empty() || ch.code.len() > 110 || uses_regexp_or_virtual_match(vm, ch) {
+    if ch.code.is_empty()
+        || ch.code.len() > 110
+        || ch.max_regs > 32
+        || uses_regexp_or_virtual_match(vm, ch)
+    {
         return false;
     }
     let has_poly_ic = ch
         .prop_ics
         .iter()
         .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
+    let mega_prop_ics = ch.prop_ics.iter().filter(|ic| ic.state == 2).count();
+    let has_mega_call = vm
+        .call_feedback
+        .get(chunk_idx)
+        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state >= 2));
+    let has_inlinable_small_callee = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+        fbs.iter().any(|fb| {
+            fb.state == 1
+                && fb.entries[0].callee_chunk != u32::MAX
+                && vm
+                    .program
+                    .chunks
+                    .get(fb.entries[0].callee_chunk as usize)
+                    .is_some_and(|callee| !callee.code.is_empty() && callee.code.len() <= 40)
+        })
+    });
+    let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+        fbs.iter().any(|fb| {
+            fb.entries[..(fb.len as usize).min(4)]
+                .iter()
+                .any(|e| e.callee_chunk == chunk_idx as u32)
+        })
+    });
     let mut has_loop = false;
     let mut call_count = 0u32;
     let mut call_this_count = 0u32;
@@ -1117,92 +1207,86 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
             _ => {}
         }
     }
-    // Compact TypedTS service loops (e.g. `summarize` in `20_typescript_real_service.ts`):
-    // whole-function inlining (`computeFee`), 4-way `TurboStrElemIc` (`out[cfg.plan]`),
-    // inline `JsStr` `===` and unboxed F64 fields beat both Tier-2 and V8/Bun!
-    if ch.type_hints.is_some() && has_loop && ch.prop_ics.len() >= 8 {
+    let is_self_recursive = calls_self_name || self_recursive_fb;
+
+    // 1. Compact TypedTS service loops (e.g. `summarize` in `20_typescript_real_service.ts`):
+    //    whole-function inlining (`computeFee`), 4-way `TurboStrElemIc` (`out[cfg.plan]`),
+    //    inline `JsStr` `===` and unboxed F64 fields beat both Tier-2 and V8/Bun!
+    if ch.type_hints.is_some() && has_loop && ch.prop_ics.len() >= 8 && !has_mega_call {
         return true;
     }
-    if uses_this {
+    if uses_this || has_mega_call {
         return false;
     }
-    if has_poly_ic && (has_loop || (ch.code.len() <= 80 && call_count >= 1)) {
-        return true;
+
+    // 2. Compact polymorphic compute loops (`06_shapes_polymorphic`, `analyzeAst` in `L3_acorn`):
+    //    reject high-call outer harnesses and megamorphic library dispatchers!
+    if has_poly_ic && mega_prop_ics <= 1 {
+        if has_loop && (call_count + call_this_count <= 2 || is_self_recursive) {
+            return true;
+        }
+        if !has_loop
+            && ch.code.len() <= 80
+            && call_count >= 1
+            && (is_self_recursive || (mega_prop_ics == 0 && has_inlinable_small_callee))
+        {
+            return true;
+        }
     }
-    // Compact monomorphic compute loops with ZERO calls (`Call` or `CallThis`, e.g.
-    // `resumoCobranca` in `04_resumo_cobranca`: 42 ops, 6 PropICs — unboxed XMM/GPR accumulators
-    // beat both Tier-2 and Bun, without capturing string-validation loops like Convex `ge`!).
+
+    // 3. Compact monomorphic compute loops with ZERO calls (`04_resumo_cobranca`: 42 ops, 6 PropICs).
     if has_loop
         && call_count == 0
         && call_this_count == 0
+        && mega_prop_ics == 0
         && ch.code.len() <= 60
         && ch.prop_ics.len() >= 4
     {
         return true;
     }
-    // Compact 2-arg object-property sort comparators (e.g. Convex catalog sort `(a, b) =>
-    // (b.score - a.score) || tieBreak(...)`): unboxed overflow/inline field loads + F64 sub cut
-    // `S1_full_catalog_page` by ~20% while leaving native-only wrappers (`Intl.Collator`) on Tier-2
-    // `JitCmp2Fn`!
+
+    // 4. Compact 2-arg object-property sort comparators (e.g. Convex catalog sort).
     let warm_mono_prop_ics = ch
         .prop_ics
         .iter()
-        .filter(|ic| matches!(ic.state, 1 | 3))
+        .filter(|ic| matches!(ic.state, 1 | 3 | 5))
         .count();
     if !has_loop
         && ch.param_count == 2
         && ch.code.len() <= 25
         && call_this_count == 0
+        && mega_prop_ics == 0
         && warm_mono_prop_ics >= 2
     {
         return true;
     }
-    // Compact higher-order closure composition callbacks (e.g. `(x) => calc(x)` + `calc` in
-    // `11_closures`): ONLY promote when `call_feedback` proves at least one monomorphic small JS
-    // closure callee (`<= 40` ops) that `kodra-turbo` can actually inline via `LoadCalleeUpvalue`!
-    // Prevents hijacking native/big-callee wrappers (`Intl.Collator`, `convexToJson` `Be`).
+
+    // 5. Compact higher-order closure composition callbacks (`11_closures`): ONLY promote when
+    //    `call_feedback` proves at least one monomorphic small JS closure callee (`<= 40` ops)!
     if !has_loop
         && !ch.upvalues.is_empty()
         && call_this_count == 0
+        && mega_prop_ics == 0
+        && has_inlinable_small_callee
         && ((ch.code.len() <= 35 && call_count >= 2)
             || (ch.code.len() <= 10 && call_count == 1 && ch.prop_ics.is_empty()))
     {
-        let has_inlinable_small_callee = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
-            fbs.iter().any(|fb| {
-                fb.state == 1
-                    && fb.entries[0].callee_chunk != u32::MAX
-                    && vm
-                        .program
-                        .chunks
-                        .get(fb.entries[0].callee_chunk as usize)
-                        .is_some_and(|callee| !callee.code.is_empty() && callee.code.len() <= 40)
-            })
-        });
-        if has_inlinable_small_callee {
-            return true;
-        }
+        return true;
     }
-    let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
-        fbs.iter().any(|fb| {
-            fb.entries[..(fb.len as usize).min(4)]
-                .iter()
-                .any(|e| e.callee_chunk == chunk_idx as u32)
-        })
-    });
-    // Compact provably self-recursive AST/tree walkers (`evalAst`, `evalTree`, `cloneInvert`,
-    // `transformTree`) that dispatch on node properties (2+ prop ICs) and recurse via `Call`.
-    // Note: keep `ch.prop_ics.len() >= 2` so pure-integer recursive math (`fib(n)`) stays on
-    // Tier-2's raw-register i32 direct-call fast path!
+
+    // 6. Compact provably self-recursive AST/tree walkers & builders (`evalAst`, `evalTree`,
+    //    `transformTree`, `buildExprTree`) without grabbing pure-integer `fib(n)`!
     ch.code.len() <= 60
-        && ch.prop_ics.len() >= 2
+        && (ch.prop_ics.len() >= 2 || !ch.obj_sites.is_empty())
+        && mega_prop_ics <= 1
         && call_count >= 1
         && !has_loop
-        && (calls_self_name || self_recursive_fb)
+        && is_self_recursive
 }
 
 /// Steady-state Tier-2 -> Tier-3 upgrade candidate (`KODRA_TURBO=auto`, fires after 4,000 Tier-2
-/// calls): reserved for medium (`81..=180` ops) polymorphic recursive tree/AST walkers without
-/// `this` (`0` bytes of prologue tax on all `R1..R6` / `marked` / `acorn` / `zod` Tier-2 chunks).
+/// calls): strictly reserved for medium (`81..=180` ops), low-spill (`max_regs <= 32`) polymorphic
+/// self-recursive tree/AST walkers without `this` or megamorphic call sites!
 fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
     if turbo_mode() != TurboMode::Auto {
         return false;
@@ -1213,7 +1297,7 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
-    if ch.code.len() <= 80 || ch.code.len() > 180 || ch.prop_ics.is_empty() {
+    if ch.code.len() <= 80 || ch.code.len() > 180 || ch.max_regs > 32 || ch.prop_ics.is_empty() {
         return false;
     }
     if uses_regexp_or_virtual_match(vm, ch) {
@@ -1223,19 +1307,45 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         .prop_ics
         .iter()
         .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
-    if !has_poly_ic {
+    let mega_prop_ics = ch.prop_ics.iter().filter(|ic| ic.state == 2).count();
+    if !has_poly_ic || mega_prop_ics > 1 {
         return false;
     }
+    let has_mega_call = vm
+        .call_feedback
+        .get(chunk_idx)
+        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state >= 2));
+    if has_mega_call {
+        return false;
+    }
+    let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+        fbs.iter().any(|fb| {
+            fb.entries[..(fb.len as usize).min(4)]
+                .iter()
+                .any(|e| e.callee_chunk == chunk_idx as u32)
+        })
+    });
     let mut has_call = false;
     let mut uses_this = false;
+    let mut has_handler = false;
+    let mut calls_self_name = false;
+    let self_name = ch.name;
     for ins in &ch.code {
         match ins.op {
             kodra_bytecode::Op::Call => has_call = true,
             kodra_bytecode::Op::LoadThis => uses_this = true,
+            kodra_bytecode::Op::PushHandler => has_handler = true,
+            kodra_bytecode::Op::GetGlobal => {
+                if let Some(name) = self_name {
+                    if ins.get_u32() == name.0 {
+                        calls_self_name = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
-    has_call && !uses_this
+    has_call && !uses_this && !has_handler && (calls_self_name || self_recursive_fb)
 }
 
 #[cfg(test)]
@@ -1265,5 +1375,112 @@ mod turbo_policy_tests {
         assert!(!picks_turbo(&format!(
             "{rows} const byCode = (a, b) => a.code.localeCompare(b.code); rows.sort(byCode);"
         )));
+    }
+
+    #[test]
+    fn policy_preserves_ast_walkers_and_rejects_megamorphic_dispatchers() {
+        let src = r#"
+function buildExprTree(depth, seed) {
+  if (depth === 0) return { tag: 0, val: seed };
+  return { tag: 1, op: depth & 3, left: buildExprTree(depth - 1, seed + 1), right: buildExprTree(depth - 1, seed + 2) };
+}
+function evalTree(node) {
+  if (node.tag === 0) return node.val;
+  const l = evalTree(node.left);
+  const r = evalTree(node.right);
+  return node.op === 0 ? (l + r) | 0 : (l - r) | 0;
+}
+function megaDispatch(arr, fns) {
+  let s = 0;
+  for (let i = 0; i < arr.length; i++) {
+    s += fns[i % fns.length](arr[i].v);
+  }
+  return s;
+}
+const t = buildExprTree(5, 1);
+evalTree(t);
+const fns = [x => x + 1, x => x + 2, x => x + 3, x => x + 4];
+const items = [{ v: 1 }, { a: 1, v: 2 }, { b: 1, v: 3 }, { c: 1, v: 4 }, { d: 1, v: 5 }];
+for (let i = 0; i < 20; i++) megaDispatch(items, fns);
+"#;
+        let mut vm = Vm::new();
+        vm.eval(src).expect("warmup");
+        let idx_of = |name: &str| {
+            vm.program
+                .chunks
+                .iter()
+                .position(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == name))
+                .unwrap()
+        };
+        assert!(
+            auto_policy_picks_turbo(&vm, idx_of("buildExprTree")),
+            "buildExprTree must pick Tier-3"
+        );
+        assert!(
+            auto_policy_picks_turbo(&vm, idx_of("evalTree")),
+            "evalTree must pick Tier-3"
+        );
+        assert!(
+            !auto_policy_picks_turbo(&vm, idx_of("megaDispatch")),
+            "megamorphic dispatcher must stay in Tier-2"
+        );
+    }
+
+    #[test]
+    fn apex_recursive_trace_and_map_respect_sandbox_fuel_and_heap_headroom() {
+        // 1. Recursive Apex trace terminates cleanly under `max_fuel`!
+        let src = r#"
+function cloneObj(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(x => cloneObj(x));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = cloneObj(val);
+  return out;
+}
+const sample = { a: 1, b: { c: 2, d: [1, 2, 3] } };
+for (let i = 0; i < 400; i++) cloneObj(sample);
+"#;
+        let mut vm = Vm::new();
+        vm.jit_enabled = true;
+        vm.jit_threshold = 1;
+        vm.set_jit_backend(Box::new(ApexBackend::new()));
+        vm.eval(src).expect("warmup");
+
+        // Build a large dense array that would exceed a tight fuel limit inside `apex_map_dense_array_self_n`.
+        vm.eval("globalThis.bigArr = new Array(50000).fill(1);").expect("bigArr");
+        vm.configure_sandbox(kodra_vm::SandboxConfig {
+            max_fuel: Some(3_000),
+            ..kodra_vm::SandboxConfig::unrestricted()
+        });
+        let err = vm
+            .eval("cloneObj(bigArr)")
+            .expect_err("apex_map_dense_array_self_n must stop on max_fuel");
+        assert_eq!(err.code, Some(kodra_diag::codes::E8002_FUEL_EXHAUSTED));
+        assert_eq!(vm.jit_depth, 0);
+
+        // 2. `ApexBackend` exposes Turbo GC roots & evicted chunks cleanly!
+        let mut vm2 = Vm::new();
+        vm2.eval(
+            "class C {} C.prototype.tag = { n: 42 }; function run(c) { return c.tag; } for (let i = 0; i < 20; i++) run(new C());",
+        )
+        .expect("warmup");
+        let run_idx = vm2
+            .program
+            .chunks
+            .iter()
+            .position(|c| c.name.is_some_and(|a| vm2.interner.resolve(a) == "run"))
+            .unwrap();
+        let mut backend = ApexBackend::new();
+        let (_, roots) = backend
+            .apex
+            .compile_turbo_chunk_with_roots(&vm2, run_idx)
+            .expect("compile turbo");
+        assert!(
+            !roots.is_empty(),
+            "embedded prototype oid must produce live GC root"
+        );
+        backend.on_proto_epoch_bumped(vm2.proto_epoch + 1);
+        let evicted = backend.take_evicted_jit_chunks();
+        assert_eq!(evicted, vec![run_idx]);
     }
 }
