@@ -715,7 +715,6 @@
         let n_regs = frame_regs.max(1);
 
         // ---- Scan 1: Eligibility, loop spans, jump targets, handler/iter discovery & read counts ----
-        let mut loop_diff = vec![0i32; code_len + 1];
         let mut is_jump_target = vec![false; code_len];
         let mut loop_spans: Vec<(usize, usize)> = Vec::new();
         let mut reg_read_count = vec![0u32; n_regs];
@@ -729,10 +728,58 @@
         let mut is_handler_err_reg = vec![false; n_regs];
         let mut has_sync_iter_init = false;
         let mut uses_this = false;
+        let mut has_bit_or = false;
+        let mut has_bit_op = false;
+        let mut has_const_rhs_op = false;
+        let mut has_get_elem = false;
+        let mut has_set_elem = false;
+        let mut has_load_undef = false;
+        let mut has_float_const = false;
+        let mut has_div = false;
+        let mut has_div_or_mul = false;
+        let mut has_call = false;
+        let mut has_call_this = false;
+        let mut has_new_obj_lit = false;
+        let mut get_prop_count: usize = 0;
+        let mut set_prop_count: usize = 0;
 
         for (pc, &ins) in chunk.code.iter().enumerate() {
             count_instr_reads(ins, &mut reg_read_count);
             match ins.op {
+                Op::LoadUndefined => {
+                    has_load_undef = true;
+                }
+                Op::BitOr => {
+                    has_bit_or = true;
+                    has_bit_op = true;
+                    has_const_rhs_op = true;
+                }
+                Op::BitAnd | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr | Op::BitNot => {
+                    has_bit_op = true;
+                    has_const_rhs_op = true;
+                }
+                Op::Mod | Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse => {
+                    has_const_rhs_op = true;
+                }
+                Op::GetElem => {
+                    has_get_elem = true;
+                }
+                Op::SetElem => {
+                    has_set_elem = true;
+                }
+                Op::Div => {
+                    has_div = true;
+                    has_div_or_mul = true;
+                }
+                Op::Mul => {
+                    has_div_or_mul = true;
+                }
+                Op::Call => {
+                    has_call = true;
+                }
+                Op::CallThis => {
+                    has_call_this = true;
+                }
                 Op::LoadThis => {
                     uses_this = true;
                 }
@@ -813,8 +860,12 @@
                 }
                 Op::ConstructSpread => return Err("spread_op"),
                 Op::LoadConst => {
-                    if (ins.get_u32() as usize) >= chunk.consts.len() {
+                    let ci = ins.get_u32() as usize;
+                    let Some(c) = chunk.consts.get(ci) else {
                         return Err("bad_const_idx");
+                    };
+                    if matches!(c, Constant::Float(_)) {
+                        has_float_const = true;
                     }
                 }
                 Op::GetUpvalue => {
@@ -831,11 +882,17 @@
                     if (ins.b as usize) >= chunk.prop_ics.len() {
                         return Err("bad_prop_ic");
                     }
+                    if ins.op == Op::GetProp {
+                        get_prop_count += 1;
+                    } else if ins.op == Op::SetProp {
+                        set_prop_count += 1;
+                    }
                 }
                 Op::NewObjectLiteral => {
                     if (ins.a as usize) >= chunk.obj_sites.len() {
                         return Err("bad_obj_site");
                     }
+                    has_new_obj_lit = true;
                 }
                 Op::CreateClosure => {
                     let target = ins.get_u32() as usize;
@@ -875,8 +932,6 @@
                     first_branch = pc;
                 }
                 if target <= pc {
-                    loop_diff[target] += 1;
-                    loop_diff[pc + 1] -= 1;
                     loop_spans.push((target, pc));
                 }
             }
@@ -887,16 +942,25 @@
         }
 
         let has_loops = !loop_spans.is_empty();
-        let mut osr_headers: Vec<usize> = loop_spans.iter().map(|&(h, _)| h).collect();
-        osr_headers.sort_unstable();
-        osr_headers.dedup();
-
-        let mut loop_depth = vec![0u32; code_len];
-        let mut cur_depth = 0i32;
-        for pc in 0..code_len {
-            cur_depth += loop_diff[pc];
-            loop_depth[pc] = cur_depth.max(0) as u32;
-        }
+        let (osr_headers, loop_depth) = if has_loops {
+            let mut hdrs: Vec<usize> = loop_spans.iter().map(|&(h, _)| h).collect();
+            hdrs.sort_unstable();
+            hdrs.dedup();
+            let mut loop_diff = vec![0i32; code_len + 1];
+            for &(target, back) in &loop_spans {
+                loop_diff[target] += 1;
+                loop_diff[back + 1] -= 1;
+            }
+            let mut depth = vec![0u32; code_len];
+            let mut cur_depth = 0i32;
+            for pc in 0..code_len {
+                cur_depth += loop_diff[pc];
+                depth[pc] = cur_depth.max(0) as u32;
+            }
+            (hdrs, depth)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         // ---- Zero-alloc CFG reaching-definitions stack-iterator analysis (`Array` + `Set` + 1-deep `Generator`) ----
         let stack_iter_plan = if has_sync_iter_init {
@@ -922,9 +986,9 @@
         }
 
         // ---- Peephole Fusion: `Add tmp, a, b` + `LoadInt z, 0` + `BitOr out, tmp, z` ----
-        let mut fused_add_bitor: Vec<Option<FusedAddBitOr>> = vec![None; code_len];
+        let mut fused_add_bitor: Vec<Option<FusedAddBitOr>> = Vec::new();
         let mut skip_pc = vec![false; code_len];
-        {
+        if has_bit_or && code_len >= 3 {
             let mut pc = 0usize;
             while pc + 2 < code_len {
                 let i0 = chunk.code[pc];
@@ -947,6 +1011,9 @@
                         && reg_read_count[tmp as usize] == 1
                         && reg_read_count[z as usize] == 1
                     {
+                        if fused_add_bitor.is_empty() {
+                            fused_add_bitor.resize(code_len, None);
+                        }
                         fused_add_bitor[pc] = Some(FusedAddBitOr {
                             dst: i2.dst,
                             a: i0.a,
@@ -965,37 +1032,42 @@
 
         // ---- Entry-block dead `LoadUndefined` detection (e.g. `LoadUndefined r1; LoadInt r1, 0`) ----
         let entry_end = first_target.min(first_branch.saturating_add(1)).min(code_len);
-        let mut dead_undef_pc = vec![false; code_len];
-        let mut read_probe = vec![0u32; n_regs];
-        for pc in 0..entry_end {
-            let ins = chunk.code[pc];
-            if ins.op == Op::LoadUndefined {
-                let d = ins.dst;
-                let di = d as usize;
-                let mut dead = false;
-                for k in (pc + 1)..entry_end {
-                    let next = chunk.code[k];
-                    read_probe[di] = 0;
-                    count_instr_reads(next, &mut read_probe);
-                    if read_probe[di] > 0 {
-                        break;
+        let mut dead_undef_pc = Vec::new();
+        if has_load_undef && entry_end > 1 {
+            let mut read_probe = vec![0u32; n_regs];
+            for pc in 0..entry_end {
+                let ins = chunk.code[pc];
+                if ins.op == Op::LoadUndefined {
+                    let d = ins.dst;
+                    let di = d as usize;
+                    let mut dead = false;
+                    for k in (pc + 1)..entry_end {
+                        let next = chunk.code[k];
+                        read_probe[di] = 0;
+                        count_instr_reads(next, &mut read_probe);
+                        if read_probe[di] > 0 {
+                            break;
+                        }
+                        let writes_d = matches!(
+                            next.op,
+                            Op::LoadInt
+                                | Op::LoadConst
+                                | Op::LoadNull
+                                | Op::LoadBool
+                                | Op::LoadUndefined
+                                | Op::Move
+                        ) && next.dst == d;
+                        if writes_d {
+                            dead = true;
+                            break;
+                        }
                     }
-                    let writes_d = matches!(
-                        next.op,
-                        Op::LoadInt
-                            | Op::LoadConst
-                            | Op::LoadNull
-                            | Op::LoadBool
-                            | Op::LoadUndefined
-                            | Op::Move
-                    ) && next.dst == d;
-                    if writes_d {
-                        dead = true;
-                        break;
+                    if dead {
+                        if dead_undef_pc.is_empty() {
+                            dead_undef_pc.resize(code_len, false);
+                        }
+                        dead_undef_pc[pc] = true;
                     }
-                }
-                if dead {
-                    dead_undef_pc[pc] = true;
                 }
             }
         }
@@ -1036,8 +1108,16 @@
         let mut def_in_block = vec![false; n_regs];
         let mut may_read_undef = vec![false; n_regs];
         let mut cur_const_i32: Vec<Option<i32>> = vec![None; n_regs];
-        let mut lhs_const_i32: Vec<Option<i32>> = vec![None; code_len];
-        let mut rhs_const_i32: Vec<Option<i32>> = vec![None; code_len];
+        let mut lhs_const_i32: Vec<Option<i32>> = if has_const_rhs_op {
+            vec![None; code_len]
+        } else {
+            Vec::new()
+        };
+        let mut rhs_const_i32: Vec<Option<i32>> = if has_const_rhs_op {
+            vec![None; code_len]
+        } else {
+            Vec::new()
+        };
 
         #[inline(always)]
         fn touch_read(
@@ -1092,14 +1172,18 @@
             if skip_pc[pc] {
                 continue;
             }
-            let w: u32 = match loop_depth[pc] {
-                0 => 1,
-                1 => 16,
-                _ => 64,
+            let w: u32 = if has_loops {
+                match loop_depth[pc] {
+                    0 => 1,
+                    1 => 16,
+                    _ => 64,
+                }
+            } else {
+                1
             };
             let in_entry = pc < entry_end;
 
-            if let Some(fused) = fused_add_bitor[pc] {
+            if let Some(fused) = fused_add_bitor.get(pc).copied().flatten() {
                 touch_read(
                     fused.a,
                     w,
@@ -1139,20 +1223,22 @@
                 continue;
             }
 
-            if matches!(
-                ins.op,
-                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr | Op::Mod
-            ) {
-                if (ins.a as usize) < n_regs {
-                    lhs_const_i32[pc] = cur_const_i32[ins.a as usize];
+            if has_const_rhs_op {
+                if matches!(
+                    ins.op,
+                    Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr | Op::Mod
+                ) {
+                    if (ins.a as usize) < n_regs {
+                        lhs_const_i32[pc] = cur_const_i32[ins.a as usize];
+                    }
+                    if (ins.b as usize) < n_regs {
+                        rhs_const_i32[pc] = cur_const_i32[ins.b as usize];
+                    }
+                } else if matches!(ins.op, Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse)
+                    && (ins.a as usize) < n_regs
+                {
+                    rhs_const_i32[pc] = cur_const_i32[ins.a as usize];
                 }
-                if (ins.b as usize) < n_regs {
-                    rhs_const_i32[pc] = cur_const_i32[ins.b as usize];
-                }
-            } else if matches!(ins.op, Op::StrictEqJumpFalse | Op::StrictNeqJumpFalse)
-                && (ins.a as usize) < n_regs
-            {
-                rhs_const_i32[pc] = cur_const_i32[ins.a as usize];
             }
 
             // Check reads FIRST (before writes in same instruction, e.g. `Add r, r, i` or `Inc r`)
@@ -1584,7 +1670,7 @@
                 if di >= n_regs {
                     return Err("reg_out_of_bounds");
                 }
-                if dead_undef_pc[pc] {
+                if dead_undef_pc.get(pc).copied().unwrap_or(false) {
                     continue;
                 }
                 if ins.op == Op::LoadSuperCtor && ins.flags == 5 {
@@ -1705,7 +1791,7 @@
             if n_step_kinds == 0 {
                 continue;
             }
-            if n_step_kinds > 1 {
+            if n_step_kinds > 1 || !has_loops {
                 always_i32[r] = false;
                 continue;
             }
@@ -1726,10 +1812,10 @@
                 let mut found_bound: Option<(u16, i32)> = None;
                 let mut only_init_and_step = true;
                 for (pc, &ins) in chunk.code.iter().enumerate() {
-                    if skip_pc[pc] || dead_undef_pc[pc] {
+                    if skip_pc[pc] || dead_undef_pc.get(pc).copied().unwrap_or(false) {
                         continue;
                     }
-                    if let Some(f) = fused_add_bitor[pc] {
+                    if let Some(f) = fused_add_bitor.get(pc).copied().flatten() {
                         if f.dst as usize == r {
                             only_init_and_step = false;
                         }
@@ -1810,10 +1896,10 @@
                 let mut found_bound: Option<(u16, bool)> = None;
                 let mut only_init_and_dec = true;
                 for (pc, &ins) in chunk.code.iter().enumerate() {
-                    if skip_pc[pc] || dead_undef_pc[pc] {
+                    if skip_pc[pc] || dead_undef_pc.get(pc).copied().unwrap_or(false) {
                         continue;
                     }
-                    if let Some(f) = fused_add_bitor[pc] {
+                    if let Some(f) = fused_add_bitor.get(pc).copied().flatten() {
                         if f.dst as usize == r {
                             only_init_and_dec = false;
                         }
@@ -1877,13 +1963,14 @@
             }
         }
 
+        if always_i32.iter().any(|&b| b) {
         for _ in 0..4 {
             let mut changed = false;
             for (pc, &ins) in chunk.code.iter().enumerate() {
-                if skip_pc[pc] || dead_undef_pc[pc] {
+                if skip_pc[pc] || dead_undef_pc.get(pc).copied().unwrap_or(false) {
                     continue;
                 }
-                if fused_add_bitor[pc].is_some() {
+                if fused_add_bitor.get(pc).copied().flatten().is_some() {
                     // `(a + b) | 0` always yields `i32` or throws!
                     continue;
                 }
@@ -1897,16 +1984,20 @@
                     Op::Move => (ins.a as usize) < n_regs && is_pure_i32_src[ins.a as usize],
                     Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
                         let a_ok = ((ins.a as usize) < n_regs && is_pure_i32_src[ins.a as usize])
-                            || lhs_const_i32[pc].is_some();
+                            || lhs_const_i32.get(pc).copied().flatten().is_some();
                         let b_ok = ((ins.b as usize) < n_regs && is_pure_i32_src[ins.b as usize])
-                            || rhs_const_i32[pc].is_some();
+                            || rhs_const_i32.get(pc).copied().flatten().is_some();
                         a_ok || b_ok
                     }
                     Op::BitNot => (ins.a as usize) < n_regs && is_pure_i32_src[ins.a as usize],
                     Op::Ushr => {
                         let a_ok = ((ins.a as usize) < n_regs && is_pure_i32_src[ins.a as usize])
-                            || lhs_const_i32[pc].is_some();
-                        let b_shift_pos = rhs_const_i32[pc].is_some_and(|k| (k & 31) >= 1)
+                            || lhs_const_i32.get(pc).copied().flatten().is_some();
+                        let b_shift_pos = rhs_const_i32
+                            .get(pc)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|k| (k & 31) >= 1)
                             || ((ins.b as usize) < n_regs
                                 && const_i32[ins.b as usize].is_some_and(|k| (k & 31) >= 1));
                         a_ok && b_shift_pos
@@ -1926,6 +2017,7 @@
             if !changed {
                 break;
             }
+        }
         }
 
         // ---- Pick top 3 hottest registers to pin into `Rbp`, `R14`, `R15` ----
@@ -1979,10 +2071,11 @@
         }
 
         // ---- Sound `may_be_u48` propagation (only enabled when loops exist!) ----
-        let mut may_be_u48 = vec![false; n_regs];
-        if has_loops {
+        let mut may_be_u48 = Vec::new();
+        let any_u48 = if has_loops {
+            may_be_u48.resize(n_regs, false);
             for (pc, &ins) in chunk.code.iter().enumerate() {
-                if skip_pc[pc] || fused_add_bitor[pc].is_some() {
+                if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
                     continue;
                 }
                 if matches!(ins.op, Op::Add | Op::Inc | Op::AddIntImm) {
@@ -1998,7 +2091,7 @@
             for _ in 0..4 {
                 let mut changed = false;
                 for (pc, &ins) in chunk.code.iter().enumerate() {
-                    if skip_pc[pc] || fused_add_bitor[pc].is_some() {
+                    if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
                         continue;
                     }
                     let propagates = matches!(ins.op, Op::Move | Op::ToNumber)
@@ -2022,19 +2115,23 @@
                     break;
                 }
             }
-        }
-        let any_u48 = may_be_u48.iter().any(|&b| b);
+            may_be_u48.iter().any(|&b| b)
+        } else {
+            false
+        };
 
         // ---- Intra-block float-likelihood propagation for hot inline SSE2 `Add`/`Sub`/`Mul` ----
-        let mut float_known_pc = vec![0u8; code_len];
-        let mut call_arg_f64_mask = vec![0u8; code_len];
-        {
+        let mut float_known_pc = Vec::new();
+        let mut call_arg_f64_mask = Vec::new();
+        if has_float_const || has_div {
+            float_known_pc.resize(code_len, 0u8);
+            call_arg_f64_mask.resize(code_len, 0u8);
             let mut reg_f64 = vec![false; n_regs];
             for (pc, &ins) in chunk.code.iter().enumerate() {
                 if is_jump_target[pc] {
                     reg_f64.fill(false);
                 }
-                if skip_pc[pc] || fused_add_bitor[pc].is_some() {
+                if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
                     continue;
                 }
                 if matches!(ins.op, Op::Call | Op::CallThis) {
@@ -2135,112 +2232,113 @@
             }
         }
 
-        // ---- Detect guarded tight unboxed-i32 `(acc + i) | 0` loops (`01_sum_loop`!) ----
-        let mut fast_i32_add_loops: Vec<Option<FastI32AddLoop>> = vec![None; code_len];
-        for &(hdr, back) in &loop_spans {
-            if back == hdr + 5 && !(hdr + 1..=back).any(|k| is_jump_target[k]) {
-                let h0 = chunk.code[hdr];
-                let h4 = chunk.code[hdr + 4];
-                let h5 = chunk.code[hdr + 5];
-                if h0.op == Op::LtJumpFalse
-                    && (h0.b as usize) > back
-                    && h4.op == Op::Inc
-                    && h4.dst == h0.dst
-                    && h5.op == Op::Jump
-                    && (h5.get_u32() as usize) == hdr
-                {
-                    if let Some(fused) = fused_add_bitor[hdr + 1] {
-                        let i_reg = h0.dst;
-                        let bound_reg = h0.a;
-                        let acc_reg = fused.dst;
-                        if fused.skip_count == 2
-                            && i_reg != bound_reg
-                            && acc_reg != i_reg
-                            && acc_reg != bound_reg
-                            && !captured_locals[i_reg as usize]
-                            && !captured_locals[bound_reg as usize]
-                            && !captured_locals[acc_reg as usize]
-                            && ((fused.a == acc_reg && fused.b == i_reg)
-                                || (fused.a == i_reg && fused.b == acc_reg))
-                        {
-                            fast_i32_add_loops[hdr] = Some(FastI32AddLoop {
-                                hdr_pc: hdr,
-                                exit_pc: h0.b as usize,
-                                i_reg,
-                                bound_reg,
-                                acc_reg,
-                            });
+        // ---- Loop-only specialized kernels (`fast_i32_add`, `fast_ta_bit`, `fast_ta_f64`, `fast_int_array`) ----
+        // Skipped immediately with ZERO allocations when `!has_loops` (cuts Tier-2 compile time on
+        // OO/recursive-descent chunks like `acorn`, `marked`, `yaml`, `zod`!).
+        let mut fast_i32_add_loops: Vec<Option<FastI32AddLoop>> = Vec::new();
+        let mut fast_ta_bit_loops: Vec<Option<FastTaBitLoop>> = Vec::new();
+        let mut fast_ta_f64_loops: Vec<Option<FastTaF64Loop>> = Vec::new();
+        let mut fast_int_array_loops: Vec<Option<FastIntArrayLoop>> = Vec::new();
+        if has_loops {
+            fast_i32_add_loops.resize(code_len, None);
+            for &(hdr, back) in &loop_spans {
+                if back == hdr + 5 && !(hdr + 1..=back).any(|k| is_jump_target[k]) {
+                    let h0 = chunk.code[hdr];
+                    let h4 = chunk.code[hdr + 4];
+                    let h5 = chunk.code[hdr + 5];
+                    if h0.op == Op::LtJumpFalse
+                        && (h0.b as usize) > back
+                        && h4.op == Op::Inc
+                        && h4.dst == h0.dst
+                        && h5.op == Op::Jump
+                        && (h5.get_u32() as usize) == hdr
+                    {
+                        if let Some(fused) = fused_add_bitor.get(hdr + 1).copied().flatten() {
+                            let i_reg = h0.dst;
+                            let bound_reg = h0.a;
+                            let acc_reg = fused.dst;
+                            if fused.skip_count == 2
+                                && i_reg != bound_reg
+                                && acc_reg != i_reg
+                                && acc_reg != bound_reg
+                                && !captured_locals[i_reg as usize]
+                                && !captured_locals[bound_reg as usize]
+                                && !captured_locals[acc_reg as usize]
+                                && ((fused.a == acc_reg && fused.b == i_reg)
+                                    || (fused.a == i_reg && fused.b == acc_reg))
+                            {
+                                fast_i32_add_loops[hdr] = Some(FastI32AddLoop {
+                                    hdr_pc: hdr,
+                                    exit_pc: h0.b as usize,
+                                    i_reg,
+                                    bound_reg,
+                                    acc_reg,
+                                });
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // ---- Detect guarded strip-mined unboxed `TypedArray` bitwise loops (`crc32`, LUTs, hashes!) ----
-        let mut fast_ta_bit_loops: Vec<Option<FastTaBitLoop>> = vec![None; code_len];
-        if has_loops && !has_captured_locals && n_regs <= 64 {
-            for &(hdr, back) in &loop_spans {
-                if fast_i32_add_loops[hdr].is_some() {
-                    continue;
+            if !has_captured_locals && n_regs <= 64 {
+                fast_ta_bit_loops.resize(code_len, None);
+                for &(hdr, back) in &loop_spans {
+                    if fast_i32_add_loops[hdr].is_some() {
+                        continue;
+                    }
+                    if let Some(plan) = analyze_fast_ta_bit_loop(
+                        chunk,
+                        hdr,
+                        back,
+                        n_regs,
+                        &is_jump_target,
+                        &skip_pc,
+                        &captured_locals,
+                        &pin_map,
+                    ) {
+                        fast_ta_bit_loops[hdr] = Some(plan);
+                    }
                 }
-                if let Some(plan) = analyze_fast_ta_bit_loop(
-                    chunk,
-                    hdr,
-                    back,
-                    n_regs,
-                    &is_jump_target,
-                    &skip_pc,
-                    &captured_locals,
-                    &pin_map,
-                ) {
-                    fast_ta_bit_loops[hdr] = Some(plan);
-                }
-            }
-        }
 
-        // ---- Detect guarded strip-mined unboxed `Float64Array` stencil/reduction loops! ----
-        let mut fast_ta_f64_loops: Vec<Option<FastTaF64Loop>> = vec![None; code_len];
-        if has_loops && !has_captured_locals && n_regs <= 64 {
-            for &(hdr, back) in &loop_spans {
-                if fast_i32_add_loops[hdr].is_some() || fast_ta_bit_loops[hdr].is_some() {
-                    continue;
+                fast_ta_f64_loops.resize(code_len, None);
+                for &(hdr, back) in &loop_spans {
+                    if fast_i32_add_loops[hdr].is_some() || fast_ta_bit_loops[hdr].is_some() {
+                        continue;
+                    }
+                    if let Some(plan) = analyze_fast_ta_f64_loop(
+                        chunk,
+                        hdr,
+                        back,
+                        n_regs,
+                        &is_jump_target,
+                        &skip_pc,
+                        &captured_locals,
+                        &pin_map,
+                    ) {
+                        fast_ta_f64_loops[hdr] = Some(plan);
+                    }
                 }
-                if let Some(plan) = analyze_fast_ta_f64_loop(
-                    chunk,
-                    hdr,
-                    back,
-                    n_regs,
-                    &is_jump_target,
-                    &skip_pc,
-                    &captured_locals,
-                    &pin_map,
-                ) {
-                    fast_ta_f64_loops[hdr] = Some(plan);
-                }
-            }
-        }
 
-        // ---- Detect guarded strip-mined dense integer `Array` fill/mark/sum loops (`03_sieve`!) ----
-        let mut fast_int_array_loops: Vec<Option<FastIntArrayLoop>> = vec![None; code_len];
-        if has_loops && !has_captured_locals && n_regs <= 64 {
-            for &(hdr, back) in &loop_spans {
-                if fast_i32_add_loops[hdr].is_some()
-                    || fast_ta_bit_loops[hdr].is_some()
-                    || fast_ta_f64_loops[hdr].is_some()
-                {
-                    continue;
-                }
-                if let Some(plan) = analyze_fast_int_array_loop(
-                    chunk,
-                    hdr,
-                    back,
-                    n_regs,
-                    &is_jump_target,
-                    &skip_pc,
-                    &captured_locals,
-                    &pin_map,
-                ) {
-                    fast_int_array_loops[hdr] = Some(plan);
+                fast_int_array_loops.resize(code_len, None);
+                for &(hdr, back) in &loop_spans {
+                    if fast_i32_add_loops[hdr].is_some()
+                        || fast_ta_bit_loops[hdr].is_some()
+                        || fast_ta_f64_loops[hdr].is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(plan) = analyze_fast_int_array_loop(
+                        chunk,
+                        hdr,
+                        back,
+                        n_regs,
+                        &is_jump_target,
+                        &skip_pc,
+                        &captured_locals,
+                        &pin_map,
+                    ) {
+                        fast_int_array_loops[hdr] = Some(plan);
+                    }
                 }
             }
         }
@@ -2248,50 +2346,61 @@
         // ---- Per-PC `GetElem` bitwise-only consumer analysis (`CRC_TABLE[idx] ^ ...`) ----
         // If EVERY instruction in the chunk that reads `d` is a bitwise op (`ToInt32`/`ToUint32`),
         // `Uint32Array` reads >= 2^31 can be boxed directly as `TAG_INT | raw_u32` (zero 50/50 branch!).
-        let mut all_reads_are_bitops = vec![true; n_regs];
-        for (pc, &ins) in chunk.code.iter().enumerate() {
-            if skip_pc[pc] {
-                continue;
-            }
-            if matches!(
-                ins.op,
-                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr | Op::BitNot
-            ) {
-                continue;
-            }
+        let mut get_elem_bitop_only = Vec::new();
+        if has_get_elem && has_bit_op {
+            let mut all_reads_are_bitops = vec![true; n_regs];
             let mut tmp_rc = vec![0u32; n_regs];
-            count_instr_reads(ins, &mut tmp_rc);
-            for (r, &cnt) in tmp_rc.iter().enumerate() {
-                if cnt > 0 {
-                    all_reads_are_bitops[r] = false;
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if skip_pc[pc] {
+                    continue;
+                }
+                if matches!(
+                    ins.op,
+                    Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr | Op::BitNot
+                ) {
+                    continue;
+                }
+                tmp_rc.fill(0);
+                count_instr_reads(ins, &mut tmp_rc);
+                for (r, &cnt) in tmp_rc.iter().enumerate() {
+                    if cnt > 0 {
+                        all_reads_are_bitops[r] = false;
+                    }
                 }
             }
-        }
-        let mut get_elem_bitop_only = vec![false; code_len];
-        for (pc, &ins) in chunk.code.iter().enumerate() {
-            if skip_pc[pc] || fused_add_bitor[pc].is_some() || ins.op != Op::GetElem {
-                continue;
-            }
-            let di = ins.dst as usize;
-            if di < n_regs && !captured_locals[di] && all_reads_are_bitops[di] {
-                get_elem_bitop_only[pc] = true;
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if skip_pc[pc]
+                    || fused_add_bitor.get(pc).copied().flatten().is_some()
+                    || ins.op != Op::GetElem
+                {
+                    continue;
+                }
+                let di = ins.dst as usize;
+                if di < n_regs && !captured_locals[di] && all_reads_are_bitops[di] {
+                    if get_elem_bitop_only.is_empty() {
+                        get_elem_bitop_only.resize(code_len, false);
+                    }
+                    get_elem_bitop_only[pc] = true;
+                }
             }
         }
 
         // ---- Unified Loop-Invariant `Array` + `TypedArray` Data-Pointer Hoisting ----
         let mut ta_hoist_slots: Vec<TaHoistSlot> = Vec::new();
-        let mut ta_hoist_pc: Vec<Option<u8>> = vec![None; code_len];
-        let mut ta_hoist_hdr_mask: Vec<u8> = vec![0u8; code_len];
-        if has_loops && !has_captured_locals {
+        let mut ta_hoist_pc: Vec<Option<u8>> = Vec::new();
+        let mut ta_hoist_hdr_mask: Vec<u8> = Vec::new();
+        if has_loops && !has_captured_locals && (has_get_elem || has_set_elem) {
+            ta_hoist_pc.resize(code_len, None);
+            ta_hoist_hdr_mask.resize(code_len, 0u8);
             // Sort spans shortest-first so innermost loops win hoist slots first!
             let mut sorted_spans = loop_spans.clone();
             sorted_spans.sort_unstable_by_key(|&(h, b)| b.saturating_sub(h));
             for (hdr, back) in sorted_spans {
                 if ta_hoist_slots.len() >= MAX_TA_HOIST_SLOTS
-                    || fast_i32_add_loops[hdr].is_some()
-                    || fast_int_array_loops[hdr].is_some()
-                    || fast_ta_bit_loops[hdr].is_some()
-                    || fast_ta_f64_loops[hdr].is_some()
+                    || fast_i32_add_loops.get(hdr).copied().flatten().is_some()
+                    || fast_int_array_loops.get(hdr).copied().flatten().is_some()
+                    || fast_ta_bit_loops.get(hdr).and_then(|o| o.as_ref()).is_some()
+                    || fast_ta_f64_loops.get(hdr).and_then(|o| o.as_ref()).is_some()
                 {
                     continue;
                 }
@@ -2563,7 +2672,8 @@
         // ---- 1..3-Way Polymorphic Depth-2 Micro-Inlining Planner (`micro_inline` v1.0!) ----
         // Raised caller cap to `MAX_CALLER_OPS_V10` (`800` ops, `320`-op expanded budget) so
         // `$ZodObjectJIT`'s ~712-op generated validators inline hot leaf helpers cleanly!
-        let inline_plan = if !chunk.is_class_ctor
+        let inline_plan = if (has_call || has_call_this)
+            && !chunk.is_class_ctor
             && !has_captured_locals
             && frame_regs < MAX_LOOP_REGS
             && code_len <= micro_inline::MAX_CALLER_OPS_V10
@@ -2587,7 +2697,7 @@
                 if site.call_pc >= code_len {
                     continue;
                 }
-                let arg_mask = call_arg_f64_mask[site.call_pc];
+                let arg_mask = call_arg_f64_mask.get(site.call_pc).copied().unwrap_or(0);
                 let all_f64_ret = !site.branches.is_empty()
                     && site.branches.iter().all(|br| {
                         let cch = &vm.program.chunks[br.callee_chunk_idx];
@@ -2599,12 +2709,15 @@
                 }
             }
             if inlined_ret_f64.iter().any(|&b| b) {
+                if float_known_pc.is_empty() {
+                    float_known_pc.resize(code_len, 0u8);
+                }
                 let mut reg_f64 = vec![false; n_regs];
                 for (pc, &ins) in chunk.code.iter().enumerate() {
                     if is_jump_target[pc] {
                         reg_f64.fill(false);
                     }
-                    if skip_pc[pc] || fused_add_bitor[pc].is_some() {
+                    if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
                         continue;
                     }
                     if inlined_ret_f64[pc] {
@@ -2669,13 +2782,15 @@
 
         // Helper: collect all fast-loop PC ranges `[hdr..=back]` so downstream passes never overlap them.
         let mut fast_loop_ranges: Vec<(usize, usize)> = Vec::new();
-        for &(hdr, back) in &loop_spans {
-            if fast_i32_add_loops[hdr].is_some()
-                || fast_int_array_loops[hdr].is_some()
-                || fast_ta_bit_loops[hdr].is_some()
-                || fast_ta_f64_loops[hdr].is_some()
-            {
-                fast_loop_ranges.push((hdr, back));
+        if has_loops {
+            for &(hdr, back) in &loop_spans {
+                if fast_i32_add_loops.get(hdr).copied().flatten().is_some()
+                    || fast_int_array_loops.get(hdr).copied().flatten().is_some()
+                    || fast_ta_bit_loops.get(hdr).and_then(|o| o.as_ref()).is_some()
+                    || fast_ta_f64_loops.get(hdr).and_then(|o| o.as_ref()).is_some()
+                {
+                    fast_loop_ranges.push((hdr, back));
+                }
             }
         }
         let in_fast_loop = |pc: usize| -> bool {
@@ -2708,7 +2823,7 @@
                         return false;
                     }
                     for pc in r.start_pc..r.end_pc {
-                        if ta_hoist_hdr_mask[pc] != 0
+                        if ta_hoist_hdr_mask.get(pc).copied().unwrap_or(0) != 0
                             || matches!(
                                 chunk.code[pc].op,
                                 Op::IterInit | Op::IterNext | Op::IterClose
@@ -2754,11 +2869,14 @@
 
         // ---- Local SROA Planner (`micro_inline::plan_local_sroa_for_chunk`: `{ value, issues }`) ----
         let mut sroa_slots: Vec<SroaSlotInfo> = Vec::new();
-        let mut sroa_pc_actions: Vec<SroaPcAction> = vec![SroaPcAction::None; code_len];
+        let mut sroa_pc_actions: Vec<SroaPcAction> = Vec::new();
         let mut sroa_extra_regs: usize = 0;
         let inline_end_reg = frame_regs + inline_plan.extra_frame_regs;
-        if !has_captured_locals && !has_handlers && !chunk.is_class_ctor {
+        if has_new_obj_lit && !has_captured_locals && !has_handlers && !chunk.is_class_ctor {
             let sroa_plan = micro_inline::plan_local_sroa_for_chunk(vm, chunk, &inline_plan);
+            if !sroa_plan.candidates.is_empty() {
+                sroa_pc_actions.resize(code_len, SroaPcAction::None);
+            }
             for cand in &sroa_plan.candidates {
                 let SroaAllocKind::LocalLiteral {
                     site_idx,
@@ -2811,7 +2929,7 @@
                 };
                 // Verify zero conflicts with existing fusions, splits, fast loops, or prior SROAs.
                 let mut conflict = skip_pc[cand.alloc_pc]
-                    || fused_add_bitor[cand.alloc_pc].is_some()
+                    || fused_add_bitor.get(cand.alloc_pc).copied().flatten().is_some()
                     || in_fast_loop(cand.alloc_pc)
                     || in_shape_split(cand.alloc_pc)
                     || !matches!(sroa_pc_actions[cand.alloc_pc], SroaPcAction::None);
@@ -2915,8 +3033,8 @@
         };
 
         // ---- Unboxed `Math.floor(x / C)` & `Math.floor(x * C)` Fusion (`20_typescript_real_service`) ----
-        let mut fused_math_floor: Vec<Option<FusedMathFloor>> = vec![None; code_len];
-        if vm.orig_math_floor_oid != INVALID_OBJ {
+        let mut fused_math_floor: Vec<Option<FusedMathFloor>> = Vec::new();
+        if has_call_this && has_div_or_mul && vm.orig_math_floor_oid != INVALID_OBJ {
             let mut pc = 0usize;
             while pc + 1 < code_len {
                 let i0 = chunk.code[pc];
@@ -2928,13 +3046,19 @@
                     && i0.dst == i1.b.wrapping_add(1)
                     && !skip_pc[pc]
                     && !skip_pc[pc + 1]
-                    && fused_add_bitor[pc].is_none()
+                    && fused_add_bitor.get(pc).copied().flatten().is_none()
                     && !in_fast_loop(pc)
                     && !in_fast_loop(pc + 1)
                     && !in_shape_split(pc)
                     && !in_shape_split(pc + 1)
-                    && matches!(sroa_pc_actions[pc], SroaPcAction::None)
-                    && matches!(sroa_pc_actions[pc + 1], SroaPcAction::None)
+                    && matches!(
+                        sroa_pc_actions.get(pc).copied().unwrap_or(SroaPcAction::None),
+                        SroaPcAction::None
+                    )
+                    && matches!(
+                        sroa_pc_actions.get(pc + 1).copied().unwrap_or(SroaPcAction::None),
+                        SroaPcAction::None
+                    )
                     && inline_plan.site_at_pc(pc + 1).is_none()
                     && virtual_match.as_ref().is_none_or(|vm_p| {
                         vm_p.exec_pc != pc + 1
@@ -2960,6 +3084,9 @@
                             1,
                         ) == Some(InlineMathKind::Floor)
                     {
+                        if fused_math_floor.is_empty() {
+                            fused_math_floor.resize(code_len, None);
+                        }
                         fused_math_floor[pc] = Some(FusedMathFloor {
                             arith_op: i0.op,
                             a: i0.a,
@@ -2982,7 +3109,9 @@
         // ---- Finalize `total_frame_regs`, extend `pin_map` / `may_be_u48`, & pin unused HW regs to hot inlined temps ----
         let total_frame_regs = frame_regs + inline_plan.extra_frame_regs + sroa_extra_regs;
         pin_map.resize(total_frame_regs.max(1), None);
-        may_be_u48.resize(total_frame_regs.max(1), false);
+        if any_u48 {
+            may_be_u48.resize(total_frame_regs.max(1), false);
+        }
         if pinned_len < 3 && !inline_plan.is_empty() && !has_captured_locals {
             let mut inl_weights = vec![0u32; inline_end_reg];
             let mut inl_forbidden = vec![false; inline_end_reg];
@@ -3065,83 +3194,109 @@
         }
 
         // ---- Basic-Block & Forward Single-Pred `else` Shape-CSE Planner with Pure-Native Preservation (`bb_cse`) ----
-        let mut pure_native_expected_oid = vec![u32::MAX; code_len];
-        let cse_plan = if !has_captured_locals {
-            let mut call_purity = vec![CallPurity::Impure; code_len];
-            for site in &inline_plan.sites {
-                if site.call_pc < code_len
-                    && site
-                        .branches
-                        .iter()
-                        .all(|b| is_inline_branch_pure_for_cse(vm, b))
-                {
-                    call_purity[site.call_pc] = CallPurity::PureInlined;
-                }
-            }
-            let pure_native_flags = bb_cse::detect_pure_native_calls(vm, chunk, &is_jump_target);
-            for pc in 0..code_len {
-                if pure_native_flags[pc] && call_purity[pc] == CallPurity::Impure {
-                    if let Some(exp_oid) =
-                        resolve_pure_native_expected_oid(vm, chunk, &is_jump_target, pc)
-                    {
-                        call_purity[pc] = CallPurity::PureNative;
-                        pure_native_expected_oid[pc] = exp_oid;
-                    }
-                }
-            }
-            let mut skip_get_props = vec![false; code_len];
+        let mut pure_native_expected_oid = Vec::new();
+        let can_have_cse = get_prop_count >= 2
+            || (get_prop_count >= 1 && (set_prop_count >= 1 || has_call_this));
+        let cse_plan = if !has_captured_locals && can_have_cse {
+            let mut skip_get_props = Vec::new();
             let mut any_skip_gp = false;
-            for &gpc in &inline_plan.fused_get_prop_pcs {
-                if gpc < code_len {
-                    skip_get_props[gpc] = true;
-                    any_skip_gp = true;
-                }
-            }
-            for r in &shape_split_regions {
-                for pc in r.start_pc..r.end_pc {
-                    let ins = chunk.code[pc];
-                    if ins.op == Op::GetProp && ins.a == r.recv_reg {
-                        skip_get_props[pc] = true;
+            if !inline_plan.fused_get_prop_pcs.is_empty()
+                || !shape_split_regions.is_empty()
+                || !sroa_slots.is_empty()
+            {
+                skip_get_props.resize(code_len, false);
+                for &gpc in &inline_plan.fused_get_prop_pcs {
+                    if gpc < code_len {
+                        skip_get_props[gpc] = true;
                         any_skip_gp = true;
                     }
                 }
-            }
-            for pc in 0..code_len {
-                if !matches!(sroa_pc_actions[pc], SroaPcAction::None)
-                    && chunk.code[pc].op == Op::GetProp
-                {
-                    skip_get_props[pc] = true;
-                    any_skip_gp = true;
+                for r in &shape_split_regions {
+                    for pc in r.start_pc..r.end_pc {
+                        let ins = chunk.code[pc];
+                        if ins.op == Op::GetProp && ins.a == r.recv_reg {
+                            skip_get_props[pc] = true;
+                            any_skip_gp = true;
+                        }
+                    }
+                }
+                if !sroa_pc_actions.is_empty() {
+                    for pc in 0..code_len {
+                        if !matches!(sroa_pc_actions[pc], SroaPcAction::None)
+                            && chunk.code[pc].op == Op::GetProp
+                        {
+                            skip_get_props[pc] = true;
+                            any_skip_gp = true;
+                        }
+                    }
                 }
             }
-            bb_cse::plan_bb_cse_with_call_purity(
-                vm,
-                chunk,
-                &is_jump_target,
-                &call_purity,
-                any_skip_gp.then_some(skip_get_props.as_slice()),
-                true,
-            )
+            if has_call || has_call_this {
+                let mut call_purity = vec![CallPurity::Impure; code_len];
+                for site in &inline_plan.sites {
+                    if site.call_pc < code_len
+                        && site
+                            .branches
+                            .iter()
+                            .all(|b| is_inline_branch_pure_for_cse(vm, b))
+                    {
+                        call_purity[site.call_pc] = CallPurity::PureInlined;
+                    }
+                }
+                let pure_native_flags =
+                    bb_cse::detect_pure_native_calls(vm, chunk, &is_jump_target);
+                for pc in 0..code_len {
+                    if pure_native_flags[pc] && call_purity[pc] == CallPurity::Impure {
+                        if let Some(exp_oid) =
+                            resolve_pure_native_expected_oid(vm, chunk, &is_jump_target, pc)
+                        {
+                            call_purity[pc] = CallPurity::PureNative;
+                            if pure_native_expected_oid.is_empty() {
+                                pure_native_expected_oid.resize(code_len, u32::MAX);
+                            }
+                            pure_native_expected_oid[pc] = exp_oid;
+                        }
+                    }
+                }
+                bb_cse::plan_bb_cse_with_call_purity(
+                    vm,
+                    chunk,
+                    &is_jump_target,
+                    &call_purity,
+                    any_skip_gp.then_some(skip_get_props.as_slice()),
+                    true,
+                )
+            } else {
+                bb_cse::analyze_chunk_cse_slots_extended(
+                    vm,
+                    chunk,
+                    &is_jump_target,
+                    None,
+                    any_skip_gp.then_some(skip_get_props.as_slice()),
+                    true,
+                )
+            }
         } else {
             CseSlotPlan::default()
         };
 
         // ---- Detect pure self-recursive `i32` functions (`SelfIntKernel`: `fib`, `ack`, `tak`, ...) ----
-        let self_int_kernel = if inline_plan.is_empty() && sroa_slots.is_empty() {
-            analyze_self_int_kernel(
-                chunk,
-                frame_regs,
-                has_handlers,
-                has_captured_locals,
-                uses_this,
-                has_loops,
-                &is_jump_target,
-                &dead_undef_pc,
-                &may_read_undef,
-            )
-        } else {
-            None
-        };
+        let self_int_kernel =
+            if !has_loops && has_call && inline_plan.is_empty() && sroa_slots.is_empty() {
+                analyze_self_int_kernel(
+                    chunk,
+                    frame_regs,
+                    has_handlers,
+                    has_captured_locals,
+                    uses_this,
+                    has_loops,
+                    &is_jump_target,
+                    &dead_undef_pc,
+                    &may_read_undef,
+                )
+            } else {
+                None
+            };
 
         let snapshot_proto_epoch = vm.proto_epoch;
         let snapshot_ic_valid_epoch = vm.ic_valid_epoch;
@@ -3866,8 +4021,11 @@
 
         let is_blocked_pc = |pc: usize| -> bool {
             skip_pc[pc]
-                || fused_add_bitor[pc].is_some()
-                || !matches!(sroa_pc_actions[pc], SroaPcAction::None)
+                || fused_add_bitor.get(pc).copied().flatten().is_some()
+                || !matches!(
+                    sroa_pc_actions.get(pc).copied().unwrap_or(SroaPcAction::None),
+                    SroaPcAction::None
+                )
                 || inline_plan.site_at_pc(pc).is_some()
                 || inline_plan.is_fused_get_prop(pc)
                 || shape_split_regions
@@ -4899,7 +5057,7 @@
                     reg_holds_self[d] = false;
                 }
                 Op::LoadUndefined => {
-                    if !dead_undef_pc[pc] {
+                    if !dead_undef_pc.get(pc).copied().unwrap_or(false) {
                         return None;
                     }
                     let d = ins.dst as usize;
@@ -6375,7 +6533,11 @@
                 ins.a = ins.a.wrapping_add(base);
                 ins.b = ins.b.wrapping_add(base);
             }
-            Op::Return | Op::SetUpvalue | Op::RequireObjectCoercible | Op::CloseUpvalues => {
+            Op::Return
+            | Op::Throw
+            | Op::SetUpvalue
+            | Op::RequireObjectCoercible
+            | Op::CloseUpvalues => {
                 ins.a = ins.a.wrapping_add(base);
             }
             Op::Jump | Op::ReturnUndefined => {}

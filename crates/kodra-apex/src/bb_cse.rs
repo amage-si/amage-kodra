@@ -955,8 +955,10 @@ pub enum CseSlotOp {
     Normal,
     /// Monomorphic `GetProp` #1 starting a `ShapeGroup` in stack slot `slot` (`0..4`).
     /// - Fast path (`shape == shape_id`): stores verified `&objects[oid]` (`RDX`) into
-    ///   `[Rsp + CSE_PTR_OFF + slot * 8]`.
-    /// - Cold slow path (`shape != shape_id`): stores `0` into `[Rsp + CSE_PTR_OFF + slot * 8]`.
+    ///   `[Rsp + CSE_PTR_OFF + slot * 16]`. When `cache_ov_max_idx` is `Some(max_ov)`, also
+    ///   resolves `ov_data_ptr` and checks `hdr.len > max_ov` ONCE, caching `ov_data_ptr` at
+    ///   `[Rsp + CSE_PTR_OFF + slot * 16 + 8]`.
+    /// - Cold slow path (`shape != shape_id`): stores `0` into BOTH `+0` and `+8`.
     /// - If `require_plain_kind` is `true`, the fast path MUST check `obj.kind == ObjKind::Plain`
     ///   (because at least one access in the group touches a special prop like `length`/`name`/`size`).
     StartGroup {
@@ -965,17 +967,19 @@ pub enum CseSlotOp {
         kind: KnownSlotKind,
         needs_proto_epoch: bool,
         require_plain_kind: bool,
+        cache_ov_max_idx: Option<u32>,
     },
     /// Subsequent `GetProp` #2..#K on the same object & shape in the same basic block!
     /// Emits 3-instruction fast path:
     ///   `mov rdx, [rsp + CSE_PTR_OFF + slot * 16]`
     ///   `test rdx, rdx; jz slow_ic`
-    ///   `mov rax, [rdx + byte_off]` (or overflow / `proto_epoch`-guarded proto load).
+    ///   `mov rax, [rdx + byte_off]` (or direct `[ov_data_ptr + byte_off]` when `ov_ptr_cached`!).
     UseGroup {
         slot: u8,
         shape_id: u32,
         kind: KnownSlotKind,
         needs_proto_epoch: bool,
+        ov_ptr_cached: bool,
     },
     /// Polymorphic 2..3-way clean own-slot `GetProp` #1 starting a `PolyTableCSE` group
     /// in stack slot `slot` (`0..4`, 16B: `ptr @ +0`, `way ∈ {0,1,2} @ +8`).
@@ -1005,12 +1009,15 @@ pub enum CseSlotOp {
         src_reg: u16,
     },
     /// Monomorphic clean writable in-place `SetProp` (`ic.state == 1`, zero shape transition!).
-    /// - Fast path preserves all active CSE slots at ZERO extra cost.
+    /// - Fast path preserves all active CSE slots at ZERO extra cost; when `ov_ptr_cached` is
+    ///   `true`, stores straight into `[ov_data_ptr + byte_off]` using cached `cse_slot`.
     /// - Cold slow path zeroes every slot bit set in `clear_mask_on_slow`.
     SetPropFastPreserve {
         shape_id: u32,
         kind: KnownSlotKind,
         clear_mask_on_slow: u8,
+        cse_slot: Option<u8>,
+        ov_ptr_cached: bool,
     },
     /// Register overwrite that killed the last live alias of `slot`.
     InvalidateSlot(u8),
@@ -1168,6 +1175,10 @@ struct GroupRecord {
     slot: u8,
     use_count: usize,
     require_plain_kind: bool,
+    ov_access_count: usize,
+    max_ov_idx: Option<u32>,
+    set_prop_ov_uses: usize,
+    last_set_prop_ov_pc: usize,
 }
 
 /// Analyze `chunk` in `O(N)` (`< 3 µs`) and assign up to [`MAX_CSE_SLOTS`] (`4`) concurrent
@@ -1690,6 +1701,7 @@ pub fn plan_bb_cse_with_purity(
 ) -> CseSlotPlan {
     let code_len = chunk.code.len();
     let mut ops = vec![CseSlotOp::Normal; code_len];
+    let mut op_group_id = vec![usize::MAX; code_len];
     let mut active: [Option<ActiveCseSlot>; MAX_CSE_SLOTS] = [None; MAX_CSE_SLOTS];
     let mut groups: Vec<GroupRecord> = Vec::new();
     let mut call_recv_cse: Vec<(usize, CallRecvCse)> = Vec::new();
@@ -1873,11 +1885,19 @@ pub fn plan_bb_cse_with_purity(
                                     if is_special_prop(atom) {
                                         g.require_plain_kind = true;
                                     }
+                                    if let KnownSlotKind::OwnOverflow { ov_idx, .. } = kind {
+                                        g.ov_access_count += 1;
+                                        g.max_ov_idx = Some(
+                                            g.max_ov_idx.map_or(ov_idx, |m| m.max(ov_idx)),
+                                        );
+                                    }
+                                    op_group_id[pc] = st.group_id;
                                     ops[pc] = CseSlotOp::UseGroup {
                                         slot: s as u8,
                                         shape_id: slot_shape,
                                         kind,
                                         needs_proto_epoch: kind.needs_proto_epoch(),
+                                        ov_ptr_cached: false,
                                     };
                                     total_reuses += 1;
                                     if !kind.needs_proto_epoch() {
@@ -1941,12 +1961,20 @@ pub fn plan_bb_cse_with_purity(
                             let chosen = pick_slot(&mut active);
                             let req_plain = is_special_prop(atom);
                             let group_id = groups.len();
+                            let (init_ov_count, init_max_ov) = match kind {
+                                KnownSlotKind::OwnOverflow { ov_idx, .. } => (1usize, Some(ov_idx)),
+                                _ => (0usize, None),
+                            };
                             groups.push(GroupRecord {
                                 start_pc: pc,
                                 last_use_pc: pc,
                                 slot: chosen as u8,
                                 use_count: 0,
                                 require_plain_kind: req_plain,
+                                ov_access_count: init_ov_count,
+                                max_ov_idx: init_max_ov,
+                                set_prop_ov_uses: 0,
+                                last_set_prop_ov_pc: pc,
                             });
                             active[chosen] = Some(ActiveCseSlot {
                                 group_id,
@@ -1957,12 +1985,14 @@ pub fn plan_bb_cse_with_purity(
                                 cached_props: [None; 4],
                                 last_touch: tick,
                             });
+                            op_group_id[pc] = group_id;
                             ops[pc] = CseSlotOp::StartGroup {
                                 slot: chosen as u8,
                                 shape_id,
                                 kind,
                                 needs_proto_epoch: kind.needs_proto_epoch(),
                                 require_plain_kind: req_plain,
+                                cache_ov_max_idx: None,
                             };
                             if !kind.needs_proto_epoch() {
                                 record_prop_slot = Some(chosen);
@@ -1980,6 +2010,10 @@ pub fn plan_bb_cse_with_purity(
                                     slot: chosen as u8,
                                     use_count: 0,
                                     require_plain_kind: req_plain,
+                                    ov_access_count: 0,
+                                    max_ov_idx: None,
+                                    set_prop_ov_uses: 0,
+                                    last_set_prop_ov_pc: pc,
                                 });
                                 active[chosen] = Some(ActiveCseSlot {
                                     group_id,
@@ -2036,10 +2070,35 @@ pub fn plan_bb_cse_with_purity(
                 }
                 if let Some((shape_id, kind)) = inspect_mono_writable_set_prop_ic(vm, chunk, ic_idx)
                 {
+                    let mut matched_slot: Option<u8> = None;
+                    if let KnownSlotKind::OwnOverflow { ov_idx, .. } = kind {
+                        let obj_reg = ins.dst;
+                        for (s, st_opt) in active.iter_mut().enumerate() {
+                            if let Some(st) = st_opt.as_mut() {
+                                if st.poly_count == 0
+                                    && st.shape_id == shape_id
+                                    && st.contains_reg(obj_reg)
+                                {
+                                    st.last_touch = tick;
+                                    let g = &mut groups[st.group_id];
+                                    g.ov_access_count += 1;
+                                    g.max_ov_idx =
+                                        Some(g.max_ov_idx.map_or(ov_idx, |m| m.max(ov_idx)));
+                                    g.set_prop_ov_uses += 1;
+                                    g.last_set_prop_ov_pc = g.last_set_prop_ov_pc.max(pc);
+                                    op_group_id[pc] = st.group_id;
+                                    matched_slot = Some(s as u8);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     ops[pc] = CseSlotOp::SetPropFastPreserve {
                         shape_id,
                         kind,
                         clear_mask_on_slow: 0,
+                        cse_slot: matched_slot,
+                        ov_ptr_cached: false,
                     };
                 } else {
                     active = [None; MAX_CSE_SLOTS];
@@ -2147,33 +2206,62 @@ pub fn plan_bb_cse_with_purity(
         }
     }
 
-    // Finalize: revert unused tentative `StartGroup`s, patch `require_plain_kind` on committed
-    // `StartGroup`s, compact slot count, and compute exact `slow_clear_mask[pc]` for every PC
-    // strictly inside `(start_pc..last_use_pc)`.
+    // Finalize: revert unused tentative `StartGroup`s, patch `require_plain_kind` and
+    // overflow-pointer caching (`cache_ov_max_idx` / `ov_ptr_cached`) on committed groups,
+    // compact slot count, and compute exact `slow_clear_mask[pc]` strictly inside
+    // `(start_pc..eff_last_use_pc)`.
     let mut slow_clear_mask = vec![0u8; code_len];
     let mut num_slots = 0u8;
+    let mut any_ov_cached = false;
+    let mut any_set_prop_ov = false;
+    let mut group_ov_cached: Vec<bool> = Vec::new();
 
-    for g in &groups {
-        if g.use_count == 0 {
+    for (gid, g) in groups.iter().enumerate() {
+        if g.set_prop_ov_uses > 0 {
+            any_set_prop_ov = true;
+        }
+        let ov_cached = g.ov_access_count >= 2 && g.max_ov_idx.is_some();
+        let committed = g.use_count > 0 || (ov_cached && g.set_prop_ov_uses > 0);
+        if !committed {
             ops[g.start_pc] = CseSlotOp::Normal;
             continue;
+        }
+        if ov_cached {
+            if group_ov_cached.is_empty() {
+                group_ov_cached.resize(groups.len(), false);
+            }
+            group_ov_cached[gid] = true;
+            any_ov_cached = true;
+            total_reuses += g.set_prop_ov_uses;
         }
         if g.slot + 1 > num_slots {
             num_slots = g.slot + 1;
         }
         match &mut ops[g.start_pc] {
             CseSlotOp::StartGroup {
-                require_plain_kind, ..
+                require_plain_kind,
+                cache_ov_max_idx,
+                ..
+            } => {
+                *require_plain_kind = g.require_plain_kind;
+                if ov_cached {
+                    *cache_ov_max_idx = g.max_ov_idx;
+                }
             }
-            | CseSlotOp::StartPolyGroup {
+            CseSlotOp::StartPolyGroup {
                 require_plain_kind, ..
             } => {
                 *require_plain_kind = g.require_plain_kind;
             }
             _ => {}
         }
+        let eff_last_use = if ov_cached {
+            g.last_use_pc.max(g.last_set_prop_ov_pc)
+        } else {
+            g.last_use_pc
+        };
         let bit = 1u8 << g.slot;
-        for p in (g.start_pc + 1)..g.last_use_pc {
+        for p in (g.start_pc + 1)..eff_last_use {
             if instr_may_run_js_on_slow_path(chunk, chunk.code[p]) {
                 slow_clear_mask[p] |= bit;
                 if let CseSlotOp::SetPropFastPreserve {
@@ -2183,6 +2271,38 @@ pub fn plan_bb_cse_with_purity(
                 {
                     *clear_mask_on_slow |= bit;
                 }
+            }
+        }
+    }
+
+    if any_ov_cached || any_set_prop_ov {
+        for (pc, op) in ops.iter_mut().enumerate() {
+            let gid = op_group_id[pc];
+            if gid == usize::MAX {
+                continue;
+            }
+            let ov_cached = group_ov_cached.get(gid).copied().unwrap_or(false);
+            match op {
+                CseSlotOp::UseGroup {
+                    kind,
+                    ov_ptr_cached,
+                    ..
+                } if ov_cached && matches!(kind, KnownSlotKind::OwnOverflow { .. }) => {
+                    *ov_ptr_cached = true;
+                }
+                CseSlotOp::SetPropFastPreserve {
+                    kind,
+                    cse_slot,
+                    ov_ptr_cached,
+                    ..
+                } => {
+                    if ov_cached && matches!(kind, KnownSlotKind::OwnOverflow { .. }) {
+                        *ov_ptr_cached = true;
+                    } else {
+                        *cse_slot = None;
+                    }
+                }
+                _ => {}
             }
         }
     }

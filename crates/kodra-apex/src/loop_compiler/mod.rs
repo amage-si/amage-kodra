@@ -456,6 +456,9 @@ mod x64_impl {
     const VM_TYPEOF_STR_BITS_OFF: i32 = std::mem::offset_of!(Vm, typeof_str_bits) as i32;
     const VM_STRINGS_PTR_OFF: i32 = std::mem::offset_of!(Vm, strings_ptr) as i32;
     const VM_HAS_SPARSE_ARRAYS_OFF: i32 = std::mem::offset_of!(Vm, has_sparse_arrays) as i32;
+    const VM_ARRAY_OR_OBJ_PROTO_HAS_ACCESSOR_OFF: i32 =
+        std::mem::offset_of!(Vm, array_or_obj_proto_has_accessor) as i32;
+    const _: () = assert!(std::mem::size_of::<bool>() == 1);
     const VM_IC_VALID_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
     const VM_PROP_STUB_CACHE_PTR_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_cache_ptr) as i32;
     const VM_PROP_STUB_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_epoch) as i32;
@@ -718,7 +721,9 @@ mod x64_impl {
         }
     }
 
-    /// 4-way MRU `Op::In` IC cell (exact 64-byte cache line), guarded by `vm.ic_valid_epoch`.
+    /// 4-way MRU `Op::In` IC cell (exact 64-byte cache line), guarded by
+    /// `vm.ic_valid_epoch.wrapping_add((vm.heap.total_gc_runs as u64) << 32)` so Minor GC
+    /// `str_id` recycling (which skips bumping `ic_valid_epoch`) can never poison cached keys.
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(super) struct LoopInIcCell {
@@ -1381,13 +1386,16 @@ mod x64_impl {
 
             let mut counts = IcCounts::default();
             for (pc, &ins) in chunk.code.iter().enumerate() {
-                if plan.skip_pc[pc] || plan.fused_add_bitor[pc].is_some() {
+                if plan.skip_pc[pc] || plan.fused_add_bitor.get(pc).copied().flatten().is_some() {
                     continue;
                 }
-                if plan.fused_math_floor[pc].is_some() {
+                if plan.fused_math_floor.get(pc).copied().flatten().is_some() {
                     continue;
                 }
-                if !matches!(plan.sroa_pc_actions[pc], SroaPcAction::None) {
+                if !matches!(
+                    plan.sroa_pc_actions.get(pc).copied().unwrap_or(SroaPcAction::None),
+                    SroaPcAction::None
+                ) {
                     continue;
                 }
                 if let Some(ref vm_plan) = plan.virtual_match {

@@ -29,8 +29,13 @@ use kodra_vm::heap::UpvalueState;
 use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{ObjKind, Value, Vm, FLAG_GC_FREE};
 
-/// Maximum bytecode instruction count of a single inlineable callee.
+/// Maximum bytecode instruction count of a single inlineable callee (legacy v0.10 cap).
 pub const MAX_INLINE_CALLEE_OPS: usize = 56;
+
+/// v1.0 maximum bytecode instruction count of a single inlineable callee (unlocking hot
+/// real-world validators/parsers such as Zod `._zod.run` at 53–88 ops while staying acyclic
+/// and bounded by `MAX_CALLER_INLINE_EXPANDED_OPS`).
+pub const MAX_INLINE_CALLEE_OPS_V10: usize = 96;
 
 /// Maximum nesting depth of recursive micro-inlining (`depth 1` + `depth 2`).
 pub const MAX_INLINE_DEPTH: usize = 2;
@@ -309,7 +314,12 @@ fn is_callee_inlineable_inner(vm: &Vm, chunk_idx: usize, allow_closed_upvalues: 
         return false;
     }
     let code_len = ch.code.len();
-    if code_len == 0 || code_len > MAX_INLINE_CALLEE_OPS {
+    let max_callee_ops = if allow_closed_upvalues {
+        MAX_INLINE_CALLEE_OPS_V10
+    } else {
+        MAX_INLINE_CALLEE_OPS
+    };
+    if code_len == 0 || code_len > max_callee_ops {
         return false;
     }
     let regs = (ch.max_regs as usize).max(ch.param_count as usize);
@@ -325,10 +335,16 @@ fn is_callee_inlineable_inner(vm: &Vm, chunk_idx: usize, allow_closed_upvalues: 
             }
         }
         match ins.op {
+            Op::Throw => {
+                // v1.0 inliner routes `Op::Throw` cleanly to the caller's exception landing pad
+                // (`exc_lbl`), unlocking cold error branches like Zod's `if (c instanceof Promise) throw new ue;`.
+                if !allow_closed_upvalues {
+                    return false;
+                }
+            }
             Op::PushHandler
             | Op::PopHandler
             | Op::EndFinally
-            | Op::Throw
             | Op::CreateClosure
             | Op::CloseUpvalues
             | Op::LoadArguments
