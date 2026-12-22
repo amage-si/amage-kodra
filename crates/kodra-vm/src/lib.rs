@@ -4,6 +4,7 @@ pub mod diag;
 pub mod gc;
 pub mod heap;
 pub mod intl;
+pub mod iterator_helpers;
 pub mod jit_fastpaths;
 pub mod jit_v06_helpers;
 pub mod json;

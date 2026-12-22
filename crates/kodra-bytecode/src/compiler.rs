@@ -2103,6 +2103,34 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    fn collect_binding_names(pat: &BindingPattern, out: &mut Vec<Atom>) {
+        match pat {
+            BindingPattern::Ident(a, _) => {
+                if !out.contains(a) {
+                    out.push(*a);
+                }
+            }
+            BindingPattern::Array { elems, rest, .. } => {
+                for el in elems.iter().flatten() {
+                    Self::collect_binding_names(&el.pattern, out);
+                }
+                if let Some(r) = rest {
+                    Self::collect_binding_names(r, out);
+                }
+            }
+            BindingPattern::Object { props, rest, .. } => {
+                for p in props {
+                    Self::collect_binding_names(&p.pattern, out);
+                }
+                if let Some(r) = rest {
+                    if !out.contains(r) {
+                        out.push(*r);
+                    }
+                }
+            }
+        }
+    }
+
     fn compile_for_in(
         &mut self,
         label: Option<Atom>,
@@ -2111,9 +2139,37 @@ impl<'a> Compiler<'a> {
         body: &Stmt,
         script_result: Option<u16>,
     ) -> Result<(), CompileError> {
+        let prev_floor = self.cur().temp_floor;
         self.cur_mut().begin_scope();
         let obj_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(rhs, obj_reg)?;
+        self.cur_mut().temp_floor = self.cur().next_reg.max(prev_floor);
+
+        // ECMA-262 §14.7.5.6 ForIn/OfHeadEvaluation: for `let`/`const` declarations, evaluate
+        // `rhs` inside a TDZ environment containing the loop's bound names so accesses or closures
+        // referencing them during head evaluation throw ReferenceError!
+        let lex_decl = match lhs {
+            ForLhs::VarDecl(kind @ (VarKind::Let | VarKind::Const), pat) => {
+                Some((*kind == VarKind::Const, pat))
+            }
+            _ => None,
+        };
+        if let Some((is_const, pat)) = lex_decl {
+            let mut head_names = Vec::new();
+            Self::collect_binding_names(pat, &mut head_names);
+            self.cur_mut().begin_scope();
+            for name in head_names {
+                let reg = self.cur_mut().declare_local_kind(name, u8::from(is_const));
+                if let Some(loc) = self.cur_mut().locals.last_mut() {
+                    loc.is_tdz_checked = true;
+                }
+                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
+            }
+            self.compile_expr_into(rhs, obj_reg)?;
+            self.cur_mut().end_scope();
+        } else {
+            self.compile_expr_into(rhs, obj_reg)?;
+        }
+
         let keys_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::new(Op::ForInKeys, keys_reg, obj_reg, 0));
         let idx_reg = self.cur_mut().alloc_reg();
@@ -2128,8 +2184,14 @@ impl<'a> Compiler<'a> {
             self.cur_mut().emit(Instr::new(Op::LoadUndefined, lv, 0, 0));
             (lv, ir)
         });
+        let cmp_reg = self.cur_mut().alloc_reg();
+        self.cur_mut().temp_floor = self.cur().next_reg.max(prev_floor);
 
         let cond_pc = self.cur().current_pc();
+        let iter_locals_mark = self.cur().locals.len();
+        if lex_decl.is_some() {
+            self.cur_mut().begin_scope();
+        }
         let scope_depth = self.cur().scope_depth;
         let with_depth = self.cur().with_depth;
         let cslen = self.cur().completion_stack.len();
@@ -2145,7 +2207,6 @@ impl<'a> Compiler<'a> {
             completion_stack_len: cslen,
         });
 
-        let cmp_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::new(Op::Lt, cmp_reg, idx_reg, len_reg));
         let exit_jump = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, cmp_reg, 0));
         self.cur_mut().emit(Instr::new(Op::GetElem, key_reg, keys_reg, idx_reg));
@@ -2162,6 +2223,16 @@ impl<'a> Compiler<'a> {
         }
 
         let upd_pc = self.cur().current_pc();
+        if lex_decl.is_some() {
+            let lowest_cap = self.cur().locals[iter_locals_mark..]
+                .iter()
+                .filter(|l| l.captured)
+                .map(|l| l.reg)
+                .min();
+            if let Some(from_reg) = lowest_cap {
+                self.cur_mut().emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
+            }
+        }
         self.cur_mut().emit(Instr::new(Op::Inc, idx_reg, 0, 0));
         self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, cond_pc as u32));
         let exit_pc = self.cur().current_pc();
@@ -2170,9 +2241,13 @@ impl<'a> Compiler<'a> {
         let lctx = self.cur_mut().loops.pop().unwrap();
         for cp in lctx.continue_patches { self.cur_mut().patch_jump(cp, upd_pc); }
         for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, exit_pc); }
+        if lex_decl.is_some() {
+            self.cur_mut().end_scope();
+        }
         if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
             self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
         }
+        self.cur_mut().temp_floor = prev_floor;
         self.cur_mut().end_scope();
         Ok(())
     }
@@ -3170,6 +3245,7 @@ impl<'a> Compiler<'a> {
                 // Fast path: static-key plain object literal -> single shape-cached allocation!
                 let all_static_kv = !props.is_empty()
                     && props.len() <= 64
+                    && proto_kv_count == 0
                     && props.iter().all(|p| {
                         matches!(
                             p,
@@ -3213,16 +3289,30 @@ impl<'a> Compiler<'a> {
                         ));
                     } else {
                         self.cur_mut().emit(Instr::new(Op::NewObject, dst, 0, 0));
-                        for (i, atom) in keys.into_iter().enumerate() {
+                        for (i, (p, atom)) in props.iter().zip(keys.into_iter()).enumerate() {
+                            let is_proto_setter = matches!(
+                                p,
+                                ObjProp::KeyValue { shorthand: false, .. }
+                            ) && atom == atoms::PROTO;
                             let ic = self.cur_mut().add_prop_ic(atom);
-                            self.cur_mut().emit(Instr::new(Op::DefineProp, dst, base + i as u16, ic));
+                            if is_proto_setter {
+                                self.cur_mut().emit(Instr::new(Op::SetProp, dst, base + i as u16, ic));
+                            } else {
+                                self.cur_mut().emit(Instr::new(Op::DefineProp, dst, base + i as u16, ic));
+                            }
                         }
                     }
                 } else {
                     self.cur_mut().emit(Instr::new(Op::NewObject, dst, 0, 0));
                     for p in props {
                         match p {
-                            ObjProp::KeyValue { key, value, .. } => {
+                            ObjProp::KeyValue { key, value, shorthand } => {
+                                let is_proto_setter = !*shorthand
+                                    && match key {
+                                        PropKey::Ident(a) => *a == atoms::PROTO,
+                                        PropKey::Str(s) => &**s == "__proto__",
+                                        _ => false,
+                                    };
                                 let inferred = match key {
                                     PropKey::Ident(a) if *a != atoms::PROTO => Some(*a),
                                     PropKey::Str(s) if &**s != "__proto__" => Some(self.interner.intern(s)),
@@ -3235,7 +3325,12 @@ impl<'a> Compiler<'a> {
                                 } else {
                                     self.compile_expr_ref(value)?
                                 };
-                                self.emit_define_prop(dst, key, v)?;
+                                if is_proto_setter {
+                                    let ic = self.cur_mut().add_prop_ic(atoms::PROTO);
+                                    self.cur_mut().emit(Instr::new(Op::SetProp, dst, v, ic));
+                                } else {
+                                    self.emit_define_prop(dst, key, v)?;
+                                }
                             }
                             ObjProp::CoverInit { span, .. } => {
                                 return Err(CompileError::new(
