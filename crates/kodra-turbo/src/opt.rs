@@ -12,7 +12,7 @@
 //! 6. **Dead Code Elimination (DCE)** (`dce`)
 
 use crate::ir::{
-    BlockId, FloatCc, InstId, IntCc, Op, Repr, SideEffect, TurboFunc, ValueId, ValueRange,
+    BlockId, DeoptId, FloatCc, InstId, IntCc, Op, Repr, SideEffect, TurboFunc, ValueId, ValueRange,
     ValueType,
 };
 use crate::verify::{block_succs, compute_domtree, dominates};
@@ -1062,7 +1062,7 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
             match inst.op {
                 // 1a. GenericAdd demanded as Int32 (e.g. `(depth + seed) % 3` in `buildAst`!) ->
                 //     keep in `Int32` (`AddI32Checked + BoxI32`) instead of widening to `BoxF64`!
-                Op::GenericAdd { a, b, deopt }
+                Op::GenericAdd { a, b, deopt, .. }
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
@@ -1085,7 +1085,7 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
                 }
                 // 1b. GenericAdd -> unboxed AddF64 when both sides are numeric, result is demanded
                 // numeric, inside a hot numeric loop, or F64 + captured numeric upvalue (`amt + fee`)!
-                Op::GenericAdd { a, b, deopt }
+                Op::GenericAdd { a, b, deopt, .. }
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
@@ -1106,10 +1106,10 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
                 }
                 // 2. GenericLt/Lte/Gt/Gte -> CmpI32 or CmpF64 when both sides are numeric, inside
                 // a hot numeric loop, or numeric vs captured upvalue (`amt >= discountThreshold`)!
-                Op::GenericLt { a, b, deopt }
-                | Op::GenericLte { a, b, deopt }
-                | Op::GenericGt { a, b, deopt }
-                | Op::GenericGte { a, b, deopt }
+                Op::GenericLt { a, b, deopt, .. }
+                | Op::GenericLte { a, b, deopt, .. }
+                | Op::GenericGt { a, b, deopt, .. }
+                | Op::GenericGte { a, b, deopt, .. }
                     if deopt.is_some()
                         && !str_vals.contains(&a)
                         && !str_vals.contains(&b)
@@ -1232,6 +1232,7 @@ enum GvnKey {
     GuardI32(ValueId),
     GuardNumberAsF64(ValueId),
     GuardObjPtr(ValueId),
+    TruncToI32(ValueId),
     I32ToF64(ValueId),
     BoxI32(ValueId),
     BoxF64(ValueId),
@@ -1336,6 +1337,7 @@ fn op_may_mutate_existing_shapes(func: &TurboFunc, op: Op) -> bool {
         | Op::NewObjectLiteral { .. }
         | Op::NewEmptyArray
         | Op::NewArray { .. }
+        | Op::NewRegExp { .. }
         | Op::StoreOwnInline { .. }
         | Op::StoreOwnOverflow { .. }
         | Op::StoreArrayElem { .. }
@@ -1524,23 +1526,66 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                     facts.pure_gvn.insert(GvnKey::GuardI32(val), res);
                 }
-                Op::TruncToI32 { val } => {
+                Op::TruncToI32 { val, deopt } => {
                     if let Some(Op::BoxI32 { val: inner }) = def_op(func, val) {
                         subst.insert(res, resolve_subst(&subst, inner));
                         continue;
                     }
-                    // If `val` is NOT statically known numeric (`BoxF64`/numeric ops), its cold
-                    // `jit_to_i32` helper could call `valueOf`, so conservatively clear heap facts.
-                    let known_prim_num = matches!(
-                        def_op(func, val),
-                        Some(Op::BoxF64 { .. } | Op::BoxBool { .. } | Op::ConstTagged(_))
-                    );
-                    if !known_prim_num {
-                        facts.heap_gvn.clear();
-                        facts.known_shapes.clear();
-                        facts.known_dense_arrays.clear();
-                        facts.proto_epoch_checked = None;
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::TruncToI32(val)) {
+                        subst.insert(res, prev);
+                        continue;
                     }
+                    facts.pure_gvn.insert(GvnKey::TruncToI32(val), res);
+                    if deopt.is_some() {
+                        let nothing_else = FxHashSet::default();
+                        if crate::effects::is_known_coercible_prim(func, val, &nothing_else) {
+                            func.insts[iid.idx()].op = Op::TruncToI32 {
+                                val,
+                                deopt: DeoptId::NONE,
+                            };
+                        } else {
+                            facts.known_prims.insert(val);
+                        }
+                    }
+                }
+                Op::GuardCoerciblePrim { val, .. } => {
+                    if crate::effects::is_known_coercible_prim(func, val, &facts.known_prims) {
+                        continue;
+                    }
+                    facts.known_prims.insert(val);
+                }
+                Op::GenericAdd {
+                    a,
+                    b,
+                    prims_only: true,
+                    ..
+                }
+                | Op::GenericLt {
+                    a,
+                    b,
+                    prims_only: true,
+                    ..
+                }
+                | Op::GenericLte {
+                    a,
+                    b,
+                    prims_only: true,
+                    ..
+                }
+                | Op::GenericGt {
+                    a,
+                    b,
+                    prims_only: true,
+                    ..
+                }
+                | Op::GenericGte {
+                    a,
+                    b,
+                    prims_only: true,
+                    ..
+                } => {
+                    facts.known_prims.insert(a);
+                    facts.known_prims.insert(b);
                 }
                 Op::BitOrI32 { a, b } | Op::BitXorI32 { a, b } => {
                     if matches!(def_op(func, b), Some(Op::ConstI32(0))) {
@@ -1702,7 +1747,6 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     chunk_idx,
                     const_idx,
                 } => {
-                    facts.known_prims.insert(res);
                     let k = GvnKey::LoadConstStr(chunk_idx, const_idx);
                     if let Some(&prev) = facts.pure_gvn.get(&k) {
                         subst.insert(res, prev);
@@ -2011,7 +2055,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     );
                     if eff.writes.preserves_all_existing_heap() {
                         // Proven read-only native, fresh allocation, `GenericEq(x, null)`, or
-                        // primitive-only `GenericAdd`/`ConcatStr`/`TruncToI32`: preserves ALL
+                        // primitive-only `GenericAdd`/`ConcatStr`: preserves ALL
                         // existing heap GVN, shapes, dense arrays & proto_epoch!
                     } else if dense_push {
                         facts

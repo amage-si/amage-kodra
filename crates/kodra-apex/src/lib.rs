@@ -24,7 +24,7 @@ pub mod specializer;
 use helpers::{
     apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, ApexTraceFn, CompileMissOutcome,
     DispatchEntry, ShapeDispatchTable, DISPATCH_SLOTS, KEY_ARGC_N_BASE, KEY_ARRAY_SENTINEL,
-    TBL_FLAG_LOOP_FALLBACK_TRIED, TBL_FLAG_PRIM_PROBED,
+    TBL_FLAG_LOOP_FALLBACK_TRIED, TBL_FLAG_PRIM_AFTER_GC, TBL_FLAG_PRIM_PROBED,
 };
 use ir::{
     ApexTrace, EntryKey, IrOp, PrologueGuard, APEX_DEOPT_BITS, PRIM_ID_JSON, PRIM_ID_NONE,
@@ -64,11 +64,44 @@ pub struct ApexEngine {
     pub turbo: kodra_turbo::TurboEngine,
     /// Compiled `JitFn` trampolines per chunk.
     trampolines: FxHashMap<u32, (JitFn, Option<JitFn1>)>,
-    /// Per-compiled-entry `(max_obj_id, max_str_id)` referenced by live IR ops/guards so
-    /// `evict_above_watermarks` keeps all pre-checkpoint traces (`jsonToConvex`, etc.) hot forever
-    /// while dropping any trace referencing post-checkpoint objects/strings.
-    entry_watermarks: FxHashMap<(u32, u32, u32), (Option<u32>, Option<u32>)>,
+    /// What each compiled entry (`(chunk_idx, key_lo, key_hi)`) embeds, so `evict_above_watermarks`
+    /// keeps all pre-checkpoint traces (`jsonToConvex`, etc.) hot while dropping any trace that
+    /// names a value of the finished request.
+    entry_deps: FxHashMap<(u32, u32, u32), TraceDeps>,
     pub stats: ApexStats,
+}
+
+/// Heap ids embedded in a trace or in a table's `prim_guards`.
+#[derive(Clone, Copy, Default)]
+struct TraceDeps {
+    max_obj_id: Option<u32>,
+    max_str_id: Option<u32>,
+    /// Compiled after a GC inside a request: an id below the watermarks may name a slot the
+    /// request reused, and the restore puts the checkpoint value back into it.
+    after_gc: bool,
+}
+
+impl TraceDeps {
+    fn record(&mut self, v: Value) {
+        if let Some(o) = v.as_obj_id() {
+            self.max_obj_id = self.max_obj_id.max(Some(o));
+        } else if let Some(s) = v.as_str_id() {
+            self.max_str_id = self.max_str_id.max(Some(s));
+        }
+    }
+
+    fn survives_restore(&self, obj_wm: usize, str_wm: usize) -> bool {
+        let embeds_ids = self.max_obj_id.is_some() || self.max_str_id.is_some();
+        !(self.after_gc && embeds_ids)
+            && self.max_obj_id.is_none_or(|o| (o as usize) < obj_wm)
+            && self.max_str_id.is_none_or(|s| (s as usize) < str_wm)
+    }
+}
+
+#[inline]
+fn apex_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KODRA_APEX_DEBUG").is_some())
 }
 
 impl Default for ApexEngine {
@@ -86,7 +119,7 @@ impl ApexEngine {
             loop_compiler: loop_compiler::LoopCompilerState::new(),
             turbo: kodra_turbo::TurboEngine::new(),
             trampolines: FxHashMap::default(),
-            entry_watermarks: FxHashMap::default(),
+            entry_deps: FxHashMap::default(),
             stats: ApexStats::default(),
         }
     }
@@ -245,7 +278,7 @@ impl ApexEngine {
             ) {
                 Ok(t) => t,
                 Err(why) => {
-                    if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+                    if apex_debug() {
                         eprintln!(
                             "[APEX] specialize_chunk({chunk_idx}, {key:?}) rejected: {why}"
                         );
@@ -275,9 +308,14 @@ impl ApexEngine {
             }
             // Compute ONLY the actually live heap constants remaining AFTER DCE (ignoring dead
             // compile-time `Object.entries` key strings that vanished during specialization!).
-            let (max_oid, max_sid, live_roots) = collect_live_const_bounds(&trace);
-            for root in live_roots {
-                vm.push_host_root(root);
+            let after_gc = vm.gc_ran_since_checkpoint();
+            let mut deps = TraceDeps {
+                after_gc,
+                ..TraceDeps::default()
+            };
+            for root in collect_live_consts(&trace) {
+                deps.record(root);
+                vm.push_jit_trace_root(root);
             }
             let prim_mode = trace.prim_identity_mode;
             let obs_mask = trace.observed_args_mask;
@@ -309,7 +347,7 @@ impl ApexEngine {
             let elapsed_us = t0.elapsed().as_micros() as u64;
             match compiled {
                 Ok((func, code_bytes)) => {
-                    if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+                    if apex_debug() {
                         eprintln!(
                             "[APEX] COMPILED chunk={chunk_idx} key={key:?} ops={} guards={} code={}B time={}us prim_mode={} obs={:#x} erased={:#x}",
                             trace.ops.len(),
@@ -327,8 +365,7 @@ impl ApexEngine {
                     self.stats.total_compile_us += elapsed_us;
                     self.stats.total_code_bytes += code_bytes;
                     let (klo, khi) = entry_key_to_pair(key);
-                    self.entry_watermarks
-                        .insert((chunk_idx, klo, khi), (max_oid, max_sid));
+                    self.entry_deps.insert((chunk_idx, klo, khi), deps);
                     let safe_guards = if prim_mode == PRIM_ID_SAFE_JSON
                         && cached_prim.as_ref().is_none_or(|(m, _)| *m != PRIM_ID_SAFE_JSON)
                     {
@@ -349,6 +386,9 @@ impl ApexEngine {
                             tbl.is_prim_identity = PRIM_ID_SAFE_JSON;
                             if let Some(gs) = safe_guards {
                                 tbl.prim_guards = gs;
+                                if after_gc {
+                                    tbl.flags |= TBL_FLAG_PRIM_AFTER_GC;
+                                }
                             }
                         }
                     }
@@ -442,6 +482,9 @@ impl ApexEngine {
                 (*tbl_ptr).is_prim_identity = prim_mode;
                 (*tbl_ptr).prim_guards = prim_guards.clone();
                 (*tbl_ptr).flags |= TBL_FLAG_PRIM_PROBED;
+                if vm.gc_ran_since_checkpoint() {
+                    (*tbl_ptr).flags |= TBL_FLAG_PRIM_AFTER_GC;
+                }
             }
             let param_count = vm
                 .program
@@ -518,33 +561,88 @@ impl ApexEngine {
     /// `>= str_wm` after [`Vm::restore_request_checkpoint`], keeping all pre-checkpoint traces
     /// (such as `jsonToConvex` / `convexToJson`) 100% hot across requests!
     pub fn evict_above_watermarks(&mut self, obj_wm: usize, str_wm: usize) {
+        let entry_deps = &mut self.entry_deps;
         for (&chunk_idx, tbl) in self.tables.iter_mut() {
-            let n = (tbl.len as usize).min(DISPATCH_SLOTS);
-            let mut keep = 0usize;
-            for i in 0..n {
-                let e = tbl.entries[i];
-                let stale = self
-                    .entry_watermarks
-                    .get(&(chunk_idx, e.key_lo, e.key_hi))
-                    .is_some_and(|&(mo, ms)| {
-                        mo.is_some_and(|o| (o as usize) >= obj_wm)
-                            || ms.is_some_and(|s| (s as usize) >= str_wm)
-                    });
-                if !stale {
-                    tbl.entries[keep] = e;
-                    keep += 1;
-                } else {
-                    self.entry_watermarks
-                        .remove(&(chunk_idx, e.key_lo, e.key_hi));
+            Self::retain_entries(tbl, |e| {
+                let key = (chunk_idx, e.key_lo, e.key_hi);
+                let live = entry_deps
+                    .get(&key)
+                    .is_none_or(|d| d.survives_restore(obj_wm, str_wm));
+                if !live {
+                    entry_deps.remove(&key);
                 }
+                live
+            });
+            let mut prim_deps = TraceDeps {
+                after_gc: (tbl.flags & TBL_FLAG_PRIM_AFTER_GC) != 0,
+                ..TraceDeps::default()
+            };
+            for g in &tbl.prim_guards {
+                for_each_guard_const(g, &mut |v| prim_deps.record(v));
             }
-            for i in keep..n {
-                tbl.entries[i] = DispatchEntry::EMPTY;
+            if !prim_deps.survives_restore(obj_wm, str_wm) {
+                tbl.forget_prim_identity();
             }
-            tbl.len = keep as u32;
         }
         self.loop_compiler.evict_above_watermarks(obj_wm, str_wm);
         self.turbo.evict_above_watermarks(obj_wm, str_wm);
+    }
+
+    /// Drop every trace: each one checks `ProtoEpoch` in its prologue, so none can run again once
+    /// a restore moved the epoch, and its shapes would stay on the fallback for good. A chunk that
+    /// keeps losing its traces this way goes to `loop_compiler`, whose caches re-warm by themselves.
+    pub fn evict_stale_epoch(&mut self, epoch: u64) {
+        const MAX_EPOCH_EVICTIONS: u16 = 4;
+        self.entry_deps.clear();
+        for tbl in self.tables.values_mut() {
+            if tbl.has_compiled_entries() {
+                tbl.epoch_evictions += 1;
+                let give_up = tbl.epoch_evictions >= MAX_EPOCH_EVICTIONS;
+                tbl.blacklisted |= give_up as u8;
+                Self::retain_entries(tbl, |e| e.func.is_none() && !give_up);
+            }
+            let stale =
+                |g: &PrologueGuard| matches!(*g, PrologueGuard::ProtoEpoch(e) if e != epoch);
+            if tbl.prim_guards.iter().any(stale) {
+                tbl.forget_prim_identity();
+            }
+        }
+    }
+
+    /// Forget everything keyed by a chunk index `>= chunks_len`: the next request compiles other
+    /// source code under those indices.
+    pub fn forget_chunks_from(&mut self, chunks_len: usize) {
+        let live = |chunk_idx: u32| (chunk_idx as usize) < chunks_len;
+        self.trampolines.retain(|&c, _| live(c));
+        self.entry_deps.retain(|&(c, _, _), _| live(c));
+        for (&chunk_idx, tbl) in self.tables.iter_mut() {
+            if !live(chunk_idx) {
+                // Reset in place: machine code embeds the address of the table.
+                let mut fresh = ShapeDispatchTable::new(
+                    chunk_idx,
+                    tbl.engine_ptr,
+                    Self::compile_miss_trampoline,
+                );
+                fresh.compile_loop_fallback = tbl.compile_loop_fallback;
+                **tbl = fresh;
+            }
+        }
+        self.loop_compiler.forget_chunks_from(chunks_len);
+        self.turbo.forget_chunks_from(chunks_len);
+    }
+
+    fn retain_entries(tbl: &mut ShapeDispatchTable, mut keep: impl FnMut(&DispatchEntry) -> bool) {
+        let n = (tbl.len as usize).min(DISPATCH_SLOTS);
+        let mut kept = 0usize;
+        for i in 0..n {
+            let e = tbl.entries[i];
+            if keep(&e) {
+                tbl.entries[kept] = e;
+                kept += 1;
+            }
+        }
+        tbl.entries[kept..n].fill(DispatchEntry::EMPTY);
+        tbl.len = kept as u32;
     }
 }
 
@@ -571,53 +669,49 @@ fn entry_key_to_pair(key: EntryKey) -> (u32, u32) {
     }
 }
 
-fn collect_live_const_bounds(trace: &ApexTrace) -> (Option<u32>, Option<u32>, Vec<Value>) {
-    let mut max_oid: Option<u32> = None;
-    let mut max_sid: Option<u32> = None;
+fn for_each_guard_const(g: &PrologueGuard, f: &mut impl FnMut(Value)) {
+    match *g {
+        PrologueGuard::GlobalEq { expected_bits, .. }
+        | PrologueGuard::UpvalueEq { expected_bits, .. }
+        | PrologueGuard::ThisExactBits(expected_bits)
+        | PrologueGuard::ArgExactBits { expected_bits, .. } => f(Value::from_bits(expected_bits)),
+        PrologueGuard::ObjSlotEq {
+            obj_oid,
+            expected_bits,
+            ..
+        } => {
+            f(Value::from_obj_id(obj_oid));
+            f(Value::from_bits(expected_bits));
+        }
+        PrologueGuard::ProtoEpoch(_)
+        | PrologueGuard::ArgPlainShape { .. }
+        | PrologueGuard::ArgDenseArray { .. } => {}
+    }
+}
+
+/// Heap values embedded in the guards and live ops of `trace`.
+fn collect_live_consts(trace: &ApexTrace) -> Vec<Value> {
     let mut roots: Vec<Value> = Vec::new();
-    let mut record = |bits: u64| {
-        let v = Value::from_bits(bits);
-        if let Some(o) = v.as_obj_id() {
-            max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
-            if !roots.contains(&v) {
-                roots.push(v);
-            }
-        } else if let Some(s) = v.as_str_id() {
-            max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
-            if !roots.contains(&v) {
-                roots.push(v);
-            }
-        } else if bits >= kodra_vm::value::TAG_STR && !roots.contains(&v) {
+    let mut record = |v: Value| {
+        if v.bits() >= kodra_vm::value::TAG_STR && !roots.contains(&v) {
             roots.push(v);
         }
     };
     for g in &trace.guards {
-        match *g {
-            PrologueGuard::GlobalEq { expected_bits, .. }
-            | PrologueGuard::UpvalueEq { expected_bits, .. }
-            | PrologueGuard::ThisExactBits(expected_bits)
-            | PrologueGuard::ArgExactBits { expected_bits, .. } => record(expected_bits),
-            PrologueGuard::ObjSlotEq {
-                obj_oid,
-                expected_bits,
-                ..
-            } => {
-                record(Value::from_obj_id(obj_oid).bits());
-                record(expected_bits);
-            }
-            PrologueGuard::ProtoEpoch(_)
-            | PrologueGuard::ArgPlainShape { .. }
-            | PrologueGuard::ArgDenseArray { .. } => {}
-        }
+        for_each_guard_const(g, &mut record);
     }
     for op in &trace.ops {
         match *op {
-            IrOp::Const(bits) | IrOp::GuardEqBits { expected_bits: bits, .. } => record(bits),
-            IrOp::GuardRegExpTest { re_oid, .. } => record(Value::from_obj_id(re_oid).bits()),
+            IrOp::Const(bits)
+            | IrOp::GuardEqBits {
+                expected_bits: bits,
+                ..
+            } => record(Value::from_bits(bits)),
+            IrOp::GuardRegExpTest { re_oid, .. } => record(Value::from_obj_id(re_oid)),
             _ => {}
         }
     }
-    (max_oid, max_sid, roots)
+    roots
 }
 
 /// Complete Zero-Cranelift JIT Backend pairing `BaselineJit` (Tier-1) + `ApexEngine` (Tier-2).
@@ -790,6 +884,15 @@ impl JitBackend for ApexBackend {
         self.apex.evict_above_watermarks(obj_wm, str_wm);
     }
 
+    fn on_chunks_truncated(&mut self, chunks_len: usize) {
+        self.apex.forget_chunks_from(chunks_len);
+        self.baseline.forget_chunks_from(chunks_len);
+    }
+
+    fn on_proto_epoch_bumped(&mut self, epoch: u64) {
+        self.apex.evict_stale_epoch(epoch);
+    }
+
     fn fast_tier2_promotion(&self) -> bool {
         true
     }
@@ -869,6 +972,16 @@ impl<B: JitBackend> JitBackend for HybridApexBackend<B> {
         self.apex.evict_above_watermarks(obj_wm, str_wm);
         self.inner.on_request_checkpoint_restore(obj_wm, str_wm);
     }
+
+    fn on_chunks_truncated(&mut self, chunks_len: usize) {
+        self.apex.forget_chunks_from(chunks_len);
+        self.inner.on_chunks_truncated(chunks_len);
+    }
+
+    fn on_proto_epoch_bumped(&mut self, epoch: u64) {
+        self.apex.evict_stale_epoch(epoch);
+        self.inner.on_proto_epoch_bumped(epoch);
+    }
 }
 
 /// Helper C-ABI entry invoked by the `JitFn` dispatch trampoline when the inline fast lookup misses.
@@ -899,7 +1012,7 @@ pub unsafe extern "C" fn apex_trampoline_slow(
     if res != APEX_DEOPT_BITS {
         return res;
     }
-    if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+    if apex_debug() {
         static CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let c = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if c < 10 {
@@ -1026,6 +1139,11 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         }
         return true;
     }
+    auto_policy_picks_turbo(vm, chunk_idx)
+}
+
+/// The `KODRA_TURBO=auto` half of [`should_use_turbo`].
+fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
@@ -1047,6 +1165,7 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
     let mut has_loop = false;
     let mut call_count = 0u32;
+    let mut call_this_count = 0u32;
     let mut uses_this = false;
     let mut calls_self_name = false;
     let self_name = ch.name;
@@ -1079,6 +1198,7 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
                 }
             }
             kodra_bytecode::Op::Call => call_count += 1,
+            kodra_bytecode::Op::CallThis => call_this_count += 1,
             kodra_bytecode::Op::LoadThis => uses_this = true,
             _ => {}
         }
@@ -1095,20 +1215,58 @@ fn should_use_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     if has_poly_ic && (has_loop || (ch.code.len() <= 80 && call_count >= 1)) {
         return true;
     }
-    // Compact monomorphic compute loops (e.g. `resumoCobranca` in `04_resumo_cobranca`: 42 ops,
-    // 6 PropICs, 0 calls — unboxed XMM/GPR accumulators beat both Tier-2 and Bun!).
-    if has_loop && call_count == 0 && ch.code.len() <= 60 && ch.prop_ics.len() >= 4 {
+    // Compact monomorphic compute loops with ZERO calls (`Call` or `CallThis`, e.g.
+    // `resumoCobranca` in `04_resumo_cobranca`: 42 ops, 6 PropICs — unboxed XMM/GPR accumulators
+    // beat both Tier-2 and Bun, without capturing string-validation loops like Convex `ge`!).
+    if has_loop
+        && call_count == 0
+        && call_this_count == 0
+        && ch.code.len() <= 60
+        && ch.prop_ics.len() >= 4
+    {
+        return true;
+    }
+    // Compact 2-arg object-property sort comparators (e.g. Convex catalog sort `(a, b) =>
+    // (b.score - a.score) || tieBreak(...)`): unboxed overflow/inline field loads + F64 sub cut
+    // `S1_full_catalog_page` by ~20% while leaving native-only wrappers (`Intl.Collator`) on Tier-2
+    // `JitCmp2Fn`!
+    let warm_mono_prop_ics = ch
+        .prop_ics
+        .iter()
+        .filter(|ic| matches!(ic.state, 1 | 3))
+        .count();
+    if !has_loop
+        && ch.param_count == 2
+        && ch.code.len() <= 25
+        && call_this_count == 0
+        && warm_mono_prop_ics >= 2
+    {
         return true;
     }
     // Compact higher-order closure composition callbacks (e.g. `(x) => calc(x)` + `calc` in
-    // `11_closures`: inlines the entire nested closure chain via `GuardClosureChunk` +
-    // `LoadCalleeUpvalue` into a single 0-call, 0-spill function!).
+    // `11_closures`): ONLY promote when `call_feedback` proves at least one monomorphic small JS
+    // closure callee (`<= 40` ops) that `kodra-turbo` can actually inline via `LoadCalleeUpvalue`!
+    // Prevents hijacking native/big-callee wrappers (`Intl.Collator`, `convexToJson` `Be`).
     if !has_loop
         && !ch.upvalues.is_empty()
+        && call_this_count == 0
         && ((ch.code.len() <= 35 && call_count >= 2)
             || (ch.code.len() <= 10 && call_count == 1 && ch.prop_ics.is_empty()))
     {
-        return true;
+        let has_inlinable_small_callee = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+            fbs.iter().any(|fb| {
+                fb.state == 1
+                    && fb.entries[0].callee_chunk != u32::MAX
+                    && vm
+                        .program
+                        .chunks
+                        .get(fb.entries[0].callee_chunk as usize)
+                        .is_some_and(|callee| !callee.code.is_empty() && callee.code.len() <= 40)
+            })
+        });
+        if has_inlinable_small_callee {
+            return true;
+        }
     }
     let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
         fbs.iter().any(|fb| {
@@ -1164,4 +1322,34 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         }
     }
     has_call && !uses_this
+}
+
+#[cfg(test)]
+mod turbo_policy_tests {
+    use super::*;
+
+    /// Runs `src` in the interpreter and asks the policy about its only 2-parameter function.
+    fn picks_turbo(src: &str) -> bool {
+        let mut vm = Vm::new();
+        vm.eval(src).expect("the source runs");
+        let mut two_params = (0..vm.program.chunks.len())
+            .filter(|&i| vm.program.chunks[i].param_count == 2 && !vm.program.chunks[i].code.is_empty());
+        let chunk = two_params.next().expect("a 2-parameter function");
+        assert_eq!(two_params.next(), None);
+        auto_policy_picks_turbo(&vm, chunk)
+    }
+
+    #[test]
+    fn comparators_of_own_fields_go_to_tier3() {
+        let rows = "const rows = []; for (let i = 0; i < 9; i++) rows.push({ code: 'c' + i, price: i * 7 % 5 });";
+        assert!(picks_turbo(&format!(
+            "{rows} rows.sort((a, b) => a.price - b.price || a.code.length - b.code.length);"
+        )));
+        // Cold caches say nothing about the fields yet.
+        assert!(!picks_turbo("const cmp = (a, b) => a.price - b.price || a.code - b.code;"));
+        // A thin wrapper over a native keeps the register-passed Tier-2 entry.
+        assert!(!picks_turbo(&format!(
+            "{rows} const byCode = (a, b) => a.code.localeCompare(b.code); rows.sort(byCode);"
+        )));
+    }
 }

@@ -2,11 +2,11 @@
 
 **`amage-kodra v0.12.0`** introduces **`crates/kodra-turbo`** (**27,273 LOC**, 100% Zero-Cranelift Whole-Function CFG-SSA Optimizing Compiler over `kodra-x64`, PEA v6 `DeoptMatPlan` + Escape Min-Cut + Diamond Threading, Effect Lattice & Constant Folder v3) paired with **`HBT-64` Hierarchical Card Table GC + `L2-TDM` Flat SSE2 Shapes + Single-Pass Zero-Read Sweep + Pooled Closures** in `kodra-vm`, turning **`amage-kodra`** into a true **4-Tier Zero-Cranelift Engine** (`Interpreter → Tier-1 Baseline → Tier-2 loop_compiler / Apex → Tier-3 kodra-turbo`).
 
-The workspace now spans **15 Rust crates (~367,488 LOC)** with **0 circular dependencies**, **0 compiler warnings**, **782 / 782 workspace tests green** (including **85 / 85 `kodra-turbo`** tests with **160 deterministic fuzz programs** and live x86-64 **0-allocation** Zod proof), and **ZERO TC39 Test262 regressions** across all **38,909** official tests in both `KODRA_TURBO=auto` and `KODRA_TURBO=all`.
+The workspace now spans **15 Rust crates (~370,000 LOC)** with **0 circular dependencies**, **0 compiler warnings**, **830 / 830 workspace tests green** (including **105 / 105 `kodra-turbo`** tests with **160 deterministic fuzz programs**, **14** cross-request isolation tests across all 5 execution tiers, and live x86-64 **0-allocation** Zod proof), and **+6 NEW TC39 Test262 passes (`38,138 / 38,909 = 98.02%`)** with **ZERO regressions** across all **38,909** official tests in both `KODRA_TURBO=auto` and `KODRA_TURBO=all`.
 
 ---
 
-## Executive Highlights (All Verified on Real Hardware — 2026-12-21 16:30 -03)
+## Executive Highlights (All Verified on Real Hardware — 2026-12-21 22:27 -03)
 
 - **DOUBLE `20 / 20` CLEAN SWEEP OVER V8 (`40 / 40` WINS, ZERO LOSSES ON BOTH VPS AND DESKTOP!):**
   - **Production VPS (`amage-ci`, AMD EPYC 32 vCPU, Linux 7.0.14):**
@@ -24,13 +24,13 @@ The workspace now spans **15 Rust crates (~367,488 LOC)** with **0 circular depe
 - **Real-World npm Libraries & Steady-State (`12 / 12` Parity OK on both VPS & Desktop):**
   - **Desktop All-Time Record:** Combined **`0.70×` V8 / `0.74×` Bun** · **`L1..L6` geomean `0.91×` V8 / `0.88×` Bun** (`L3_acorn` jumped `0.54× →` **`0.71×` V8 & `0.71×` Bun** at `2,537.68 ms`, `L2_join` **`1.03×` V8 / `1.19×` Bun**, `L6_crypto` **`11.01×` V8 / `9.29×` Bun**, `R1_zod` **`0.60×` V8 / `0.80×` Bun**, `R2_marked` **`0.56×` V8 / `0.74×` Bun**, `R5_jose` **`3.69×` V8 / `3.24×` Bun**)!
   - **Production VPS:** Combined **`0.65×` V8 / `0.65×` Bun** (`L3_acorn` cut **`-2.54 s`** from `9,016 → 6,477 ms` = `0.36×` V8 / `0.54×` Bun, `R2_marked` **`0.61×` V8 / `0.78×` Bun**, `L1_json` **`1.24×` V8**, `L6_crypto` **`7.88×` V8 / `4.89×` Bun**)!
-- **Official TC39 Test262 (`0` skipped, `0` timeouts, `0` panics, `0` crashes, `0` regressions):**
-  - Default (`KODRA_TURBO=auto`): **`38,132 / 38,909` (`98.00%`)** — Core 18: `33,626 / 34,362` (`97.86%`) · Pillars 13: `4,506 / 4,547` (`99.10%`).
-  - Full-Stress (`KODRA_TURBO=all`, every eligible function compiled through Tier-3 CFG-SSA + PEA v6): **`38,132 / 38,909` (`98.00%`) — ZERO regressions across all 38,909 official tests!**
-- **Convex C15 Full-Stack 6-Way Matrix (`c15-kodra` recompiled with `v0.12.0`, `28/28` isolate tests green, `30/30` exact SHA-256 parity, `0` V8 isolates/fallbacks):**
-  - **`Postgres 17 + Kodra` (#1 at 50u):** **`1,170.4 req/s`** (**`1.94×` PG17+V8 `602.8` / `2.12×` SQLite+V8 `551.3`**), `20u = 1,165.3 req/s` (`2.07×`), Warm 10q tab **`22.48 ms`** vs `51.75 ms` (**`2.30×`**), 50u Read p95 **`159.2 ms` (`-51.8%`)**, 50u Tab p95 **`182.2 ms` (`-53.0%`)**, Cold 10q tab `124.1 ms` vs `178.3 ms` (`-30.4%`), `11/11` 1u sweep!
-  - **`Turso + Kodra` (#1 at 20u):** **`1,267.1 req/s`** (**`2.07×` Turso+V8 `611.3`**), `50u = 1,122.2 req/s` (`1.92×` Turso+V8 / `2.04×` SQLite+V8), `S1_full_catalog_page` cut **`-16.3%`** (`10.60 → 8.87 ms`), 50u Read p95 **`182.7 ms` (`-45.6%`)**! Back-to-back A/B on Turso confirmed `KODRA_TURBO=auto` beats `KODRA_TURBO=off` at both `20u` (`1,231.6` vs `1,212.6 req/s`) and `50u` (`1,211.4` vs `1,203.9 req/s`).
-  - **`SQLite + Kodra`:** **`988.4 req/s`** at 50u (**`1.79×` SQLite+V8 `551.3`**, up from `1.54×` in v0.11.0!), `20u = 1,060.2 req/s` (**`1.88×`**), Warm 10q tab **`21.62 ms`** vs `53.04 ms` (**`2.45×`**), `11/11` 1u sweep, RSS `2,053.3 MiB` (`<` V8 `2,104.8 MiB`)!
+- **Official TC39 Test262 (`0` skipped, `0` timeouts, `0` panics, `0` crashes, `+6` new passes, `0` regressions):**
+  - Default (`KODRA_TURBO=auto`): **`38,138 / 38,909` (`98.02%`, `+6` vs v0.11.0)** — Core 18: `33,632 / 34,362` (`97.88%`) · Pillars 13: `4,506 / 4,547` (`99.10%`).
+  - Full-Stress (`KODRA_TURBO=all`, every eligible function compiled through Tier-3 CFG-SSA + PEA v6): **`38,138 / 38,909` (`98.02%`) — ZERO regressions across all 38,909 official tests!**
+- **Convex C15 Full-Stack 6-Way Matrix — ALL-TIME RECORD ACROSS ALL 3 DATABASES (`c15-kodra` recompiled with `v0.12.0` + Delta Checkpoint + Outbound Zero-JSON Return, `28/28` isolate tests green, `30/30` exact SHA-256 parity, `33/33` 1u CLEAN SWEEP, `0` V8 isolates/fallbacks):**
+  - **`Turso + Kodra v0.12.0` (#1 OVERALL — ALL-TIME RECORD):** **`1,573.1 req/s`** at 50u (**`2.39×` Turso+V8 `658.4` / `2.66×` SQLite+V8 `591.8`** — beating v0.11.0 by **`+120 req/s`**!), `20u = 1,592.9 req/s` (`2.39×`), Cold 10q tab **`58.0 ms`** vs `72.2 ms`, Warm 10q tab **`21.39 ms`** vs `46.77 ms` (**`2.19×`**), `S4` (400 profiles) **`10.08 ms`** vs `19.39 ms` (**`1.92×`**, `-25%` vs v0.11.0!), 50u Read p95 **`116.7 ms` (`-61.3%`)**, 50u Tab p95 **`135.7 ms` (`-60.3%`)**, error rate **`0.02%` (`4/19,156`)**, `11/11` 1u sweep!
+  - **`Postgres 17 + Kodra v0.12.0` (#2 OVERALL):** **`1,385.7 req/s`** at 50u (**`2.20×` PG17+V8 `630.3` / `2.34×` SQLite+V8 `591.8`**), `20u = 1,363.8 req/s` (`2.13×`), Cold 10q tab **`130.3 ms`** vs `184.5 ms` (`-29.4%`), Warm 10q tab **`21.66 ms`** vs `46.22 ms` (**`2.13×`**), `S4` **`10.79 ms`** (`1.91×`), 50u Read p95 **`127.7 ms` (`-60.6%`)**, 50u Tab p95 **`150.3 ms` (`-60.1%`)**, `11/11` 1u sweep!
+  - **`SQLite + Kodra v0.12.0`:** **`973.1 req/s`** at 50u (**`1.64×` SQLite+V8 `591.8`**, up from `935.3` in v0.11.0!), `20u = 1,073.8 req/s` (**`1.76×`**), Boot **`51.8 ms`** vs `77.8 ms`, Cold 10q tab **`72.8 ms`** vs `80.8 ms`, Warm 10q tab **`21.11 ms`** vs `47.36 ms` (**`2.24×`**), `S4` **`11.00 ms`** (`1.78×`), `11/11` 1u sweep!
 
 ---
 
@@ -164,19 +164,19 @@ The workspace now spans **15 Rust crates (~367,488 LOC)** with **0 circular depe
 
 ---
 
-## 4. Convex C15 Full-Stack 6-Way Matrix (`v012-turbo-results.json`, 2026-12-21 16:26 -03)
+## 4. Convex C15 Full-Stack 6-Way Matrix (`v012-turbo-results.json`, 2026-12-21 22:27 -03)
 
-Full-scale self-hosted Convex C15 server (`convex-local-backend`, `amage/c15-kodra`, `28/28` Kodra isolate tests green, `12k` SKUs / `2.5k` profiles / `4k` demands / `1.5k` threads) comparing **V8 14.9** vs **Kodra v0.12.0 4-Tier Turbo (0% Cranelift)** across **SQLite, Turso, and Postgres 17**:
+Full-scale self-hosted Convex C15 server (`convex-local-backend`, `amage/c15-kodra`, `28/28` Kodra isolate tests green, `12k` SKUs / `2.5k` profiles / `4k` demands / `1.5k` threads) comparing **V8 14.9** vs **Kodra v0.12.0 4-Tier Turbo (0% Cranelift + Delta RequestCheckpoint + Direct Outbound Zero-JSON Return)** across **SQLite, Turso, and Postgres 17**:
 
-> **Exact SHA-256 Parity:** **`30 / 30` (`100% IDÊNTICO`)** · **V8 Fallbacks:** **`0`** (`isolates=0`, `contexts=0`, `modules=0`, `v8Heap=0 MiB`) · **1u Scenarios:** **`31 / 33` wins** (`11/11` SQLite, `11/11` Postgres 17, `9/11` Turso).
+> **Exact SHA-256 Parity:** **`30 / 30` (`100% IDÊNTICO`)** · **V8 Fallbacks:** **`0`** (`isolates=0`, `contexts=0`, `modules=0`, `v8Heap=0 MiB`) · **1u Scenarios:** **`33 / 33` CLEAN SWEEP** (`11/11` SQLite, `11/11` Turso, `11/11` Postgres 17) · **Cold 10q Tab:** **`3 / 3` wins** · **10u / 20u / 50u Throughput:** **`9 / 9` wins**!
 
 | Mode | Cold 10q Tab | 1u Geo (11) | Warm 10q Tab (`S9`) | 10u req/s | 20u req/s | **50u req/s** | 50u Read p95 | 50u Write p95 | 50u Tab p95 | 50u Peak RSS | V8 Isolates |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SQLite + V8 14.9` | 96.2 ms | 12.9 ms | 53.04 ms | 537.0 | 562.5 | 551.3 | 367.5 ms | 295.9 ms | 442.6 ms | 2,104.8 MiB | 275 |
-| **`SQLite + Kodra v0.12`** | **95.0 ms** | **7.3 ms** | **21.62 ms** (`2.45×`) | **1,008.5** | **1,060.2** (`1.88×`) | **988.4** (`1.79×`) | **173.9 ms** | 422.2 ms | **195.9 ms** | **2,053.3 MiB** | **0** |
-| `Turso + V8 14.9` | 72.1 ms | 11.9 ms | 44.67 ms | 634.5 | 611.3 | 583.6 | 336.1 ms | 180.1 ms | 391.9 ms | 2,281.4 MiB | 297 |
-| **`Turso + Kodra v0.12`** | 78.4 ms | **8.3 ms** | **23.20 ms** (`1.93×`) | **1,132.1** | **1,267.1** (`2.07×`) | **1,122.2** (`1.92×`) | **182.7 ms** | 199.4 ms | **213.2 ms** | 2,422.2 MiB | **0** |
-| `Postgres 17 + V8 14.9` | 178.3 ms | 15.0 ms | 51.75 ms | 541.4 | 563.2 | 602.8 | 330.0 ms | 162.3 ms | 387.5 ms | 2,003.3 MiB | 282 |
-| **`Postgres 17 + Kodra v0.12` (#1)** | **124.1 ms** | **9.1 ms** | **22.48 ms** (`2.30×`) | **1,069.8** | **1,165.3** (`2.07×`) | **1,170.4** (`1.94×`) | **159.2 ms** | 220.4 ms | **182.2 ms** | 2,129.7 MiB | **0** |
+| `SQLite + V8 14.9` | 80.8 ms | 12.2 ms | 47.36 ms | 611.1 | 610.8 | 591.8 | 326.5 ms | 263.5 ms | 387.2 ms | 2,027.4 MiB | 301 |
+| **`SQLite + Kodra v0.12`** | **72.8 ms** | **6.5 ms** | **21.11 ms** (`2.24×`) | **1,073.9** | **1,073.8** (`1.76×`) | **973.1** (`1.64×`) | **154.1 ms** | 541.0 ms | **179.9 ms** | 2,086.3 MiB | **0** |
+| `Turso + V8 14.9` | 72.2 ms | 12.2 ms | 46.77 ms | 635.3 | 665.6 | 658.4 | 302.0 ms | 168.1 ms | 341.8 ms | 2,307.4 MiB | 318 |
+| **`Turso + Kodra v0.12` (#1)** | **58.0 ms** | **6.6 ms** | **21.39 ms** (`2.19×`) | **1,305.4** | **1,592.9** (`2.39×`) | **1,573.1** (`2.39×`) | **116.7 ms** | 214.9 ms | **135.7 ms** | 2,550.4 MiB | **0** |
+| `Postgres 17 + V8 14.9` | 184.5 ms | 13.6 ms | 46.22 ms | 632.0 | 638.8 | 630.3 | 324.1 ms | 160.3 ms | 377.0 ms | 2,085.1 MiB | 311 |
+| **`Postgres 17 + Kodra v0.12` (#2)** | **130.3 ms** | **7.3 ms** | **21.66 ms** (`2.13×`) | **1,218.0** | **1,363.8** (`2.13×`) | **1,385.7** (`2.20×`) | **127.7 ms** | 240.5 ms | **150.3 ms** | 2,198.7 MiB | **0** |
 
 *Note: Afternoon thermal envelope ran ~15% lower absolute clocks for BOTH V8 (`Turso+V8 685 → 584 req/s`, `SQLite+V8 606 → 551 req/s`) and Kodra vs the 05:23 BRT `v0.11.0` run. Back-to-back A/B on `Turso` confirmed `KODRA_TURBO=auto` beats `KODRA_TURBO=off` at both 20u (`1,231.6` vs `1,212.6 req/s`) and 50u (`1,211.4` vs `1,203.9 req/s`), `S1_full_catalog_page` dropped `-16%` to `-18%` across all 3 DBs (`8.87–9.85 ms`), and `SQLite 50u` jumped from `1.54×` to **`1.79×`** V8.*

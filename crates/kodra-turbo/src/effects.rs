@@ -196,8 +196,8 @@ pub fn is_known_coercible_prim(
             Op::BoxI32 { .. }
             | Op::BoxF64 { .. }
             | Op::BoxBool { .. }
-            | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
+            | Op::GenericAdd { prims_only: true, .. }
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
             | Op::GenericEq { .. }
@@ -275,6 +275,7 @@ pub fn op_effects(
         | Op::GuardObjPtr { .. }
         | Op::GuardExactBits { .. }
         | Op::GuardClosureChunk { .. }
+        | Op::GuardCoerciblePrim { .. }
         | Op::AddI32Checked { .. }
         | Op::SubI32Checked { .. }
         | Op::MulI32Checked { .. }
@@ -292,13 +293,31 @@ pub fn op_effects(
         }
 
         // ---- Coercible-Primitive-Aware Generic Operations ----
-        Op::TruncToI32 { val } => {
-            if is_known_coercible_prim(func, val, known_prims) {
-                EffectSummary::PURE
+        Op::TruncToI32 { deopt, .. } => {
+            if deopt.is_some() {
+                EffectSummary::new(EffectMask::NONE, EffectMask::THROW_OR_DEOPT)
             } else {
-                EffectSummary::new(EffectMask::ALL_MUTABLE_HEAP, EffectMask::ALL)
+                EffectSummary::PURE
             }
         }
+        Op::GenericAdd {
+            prims_only: true, ..
+        } => EffectSummary::new(
+            EffectMask::NONE,
+            EffectMask::ALLOC.union(EffectMask::THROW_OR_DEOPT),
+        ),
+        Op::GenericLt {
+            prims_only: true, ..
+        }
+        | Op::GenericLte {
+            prims_only: true, ..
+        }
+        | Op::GenericGt {
+            prims_only: true, ..
+        }
+        | Op::GenericGte {
+            prims_only: true, ..
+        } => EffectSummary::new(EffectMask::NONE, EffectMask::THROW_OR_DEOPT),
         Op::GenericEq { a, b } | Op::GenericNeq { a, b } => {
             // ECMA-262 §7.2.14: `x == null` / `x == undefined` NEVER invokes `ToPrimitive` or throws!
             if is_null_or_undefined(func, a)
@@ -355,7 +374,7 @@ pub fn op_effects(
                 EffectSummary::new(EffectMask::ALL_MUTABLE_HEAP, EffectMask::ALL)
             }
         }
-        Op::GenericNeg { val } | Op::GenericBitNot { val } => {
+        Op::GenericNeg { val } | Op::GenericBitNot { val } | Op::GenericIncDec { val, .. } => {
             if is_known_coercible_prim(func, val, known_prims) {
                 EffectSummary::PURE
             } else {
@@ -371,6 +390,9 @@ pub fn op_effects(
             EffectSummary::new(EffectMask::PROTO.union(EffectMask::OWN_PROP), EffectMask::NONE)
         }
         Op::LoadArrayLen { .. } => EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::NONE),
+        Op::LoadLength { .. } => {
+            EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::THROW_OR_DEOPT)
+        }
         Op::LoadArrayElem { .. } => {
             EffectSummary::new(EffectMask::ARRAY_ELEM, EffectMask::THROW_OR_DEOPT)
         }
@@ -414,7 +436,8 @@ pub fn op_effects(
         | Op::NewObjectLiteral { .. }
         | Op::NewEmptyArray
         | Op::NewArray { .. }
-        | Op::CreateClosure { .. } => EffectSummary::new(EffectMask::NONE, EffectMask::ALLOC),
+        | Op::CreateClosure { .. }
+        | Op::NewRegExp { .. } => EffectSummary::new(EffectMask::NONE, EffectMask::ALLOC),
 
         // ---- Fast Natives ----
         Op::CallFastNative { .. } => {
@@ -538,6 +561,7 @@ mod tests {
                 a: c_str,
                 b: arg0,
                 deopt: DeoptId::NONE,
+                prims_only: false,
             },
             &known_prims,
             false,
@@ -555,6 +579,21 @@ mod tests {
         );
         assert_eq!(eq_null, EffectSummary::PURE);
 
+        // ...unless it deopts on anything that could run user code.
+        let add_prims_only = op_effects(
+            &f,
+            Op::GenericAdd {
+                a: c_str,
+                b: arg0,
+                deopt: DeoptId(0),
+                prims_only: true,
+            },
+            &known_prims,
+            false,
+            false,
+        );
+        assert!(add_prims_only.writes.preserves_all_existing_heap());
+
         // Once `arg0` is guarded `<u TAG_OBJ`, `GenericAdd(c_str, arg0)` & `ConcatStr` preserve ALL shapes!
         known_prims.insert(arg0);
         let add_prim = op_effects(
@@ -563,6 +602,7 @@ mod tests {
                 a: c_str,
                 b: arg0,
                 deopt: DeoptId::NONE,
+                prims_only: false,
             },
             &known_prims,
             false,

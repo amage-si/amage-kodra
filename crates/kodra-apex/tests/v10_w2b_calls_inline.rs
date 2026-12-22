@@ -833,3 +833,31 @@ fn v10_w2b_construct_nursery_and_regexp_exec_spans_bool() {
     "#;
     assert_parity(code, "construct_nursery_and_regexp_exec_spans_bool");
 }
+
+/// Natives are recognized by object ID, so a native that a script removed has to keep its ID:
+/// whoever inherited the one of `Math.floor` would run as `Math.floor`.
+#[test]
+fn a_user_function_never_runs_as_a_removed_native() {
+    let mut vm = make_vm_apex();
+    eval_str(
+        &mut vm,
+        r#"
+        function call(f, x) { return f(x); }
+        for (let i = 0; i < 20000; i++) call(function (x) { return x }, i);
+        const names = Object.getOwnPropertyNames;
+        for (const holder of [Math, Number, Object, Reflect, Date, Array.prototype, String.prototype,
+                              Date.prototype, Function.prototype]) {
+            for (const name of names(holder)) if (name !== "constructor") delete holder[name];
+        }
+        globalThis.fns = [];
+        typeof Math.floor
+        "#,
+    );
+    for _ in 0..3 {
+        vm.collect_garbage();
+    }
+    for i in 0..4000 {
+        let got = eval_str(&mut vm, &format!("call(fns[{i}] = function (x) {{ return 'mine' + x }}, 2.5)"));
+        assert_eq!(got, "mine2.5", "function {i}");
+    }
+}

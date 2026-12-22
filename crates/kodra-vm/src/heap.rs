@@ -2385,6 +2385,12 @@ pub struct Heap {
     pub clean_spread_shapes: FxHashSet<ShapeId>,
     /// Reusable mark-sweep scratch buffers (empty on `Heap::new()` -> zero cold startup cost).
     pub(crate) gc_scratch: crate::gc::GcScratch,
+    /// Object watermark of the active `RequestCheckpoint` (`0` = none).
+    pub(crate) ckpt_obj_wm: usize,
+    /// Objects below `ckpt_obj_wm` that received `FLAG_IS_PROTO` since the last capture/restore.
+    /// The restore copies the checkpoint's object headers back, which would silently drop the flag
+    /// while caches that rely on it (mutation bumps `Vm::proto_epoch`) stay warm.
+    pub(crate) ckpt_proto_journal: Vec<u32>,
 }
 
 impl Default for Heap {
@@ -2568,6 +2574,8 @@ impl Heap {
             ascii_char_sids: [0u32; 128],
             clean_spread_shapes: FxHashSet::default(),
             gc_scratch: crate::gc::GcScratch::default(),
+            ckpt_obj_wm: 0,
+            ckpt_proto_journal: Vec::new(),
         };
         // String 0 is always empty string ""
         heap.strings.push(JsStr::EMPTY);
@@ -3093,6 +3101,10 @@ impl Heap {
     /// Allocate a string directly into `heap.strings` without probing or inserting into `str_intern`.
     /// Strings `<= 23` UTF-8 bytes (and `24` bytes ending in ASCII) are stored inline with ZERO `malloc`;
     /// `25..=512B` strings use `StringBumpArena` (`0xFD`) with ZERO `malloc`.
+    ///
+    /// A string of up to `STR_INTERN_MAX_LEN` bytes that JS can see must go through
+    /// [`Self::alloc_str`] instead: `Map`/`Set` keys and the short-string caches rely on it having
+    /// a single ID.
     #[inline]
     pub fn alloc_str_uninterned(&mut self, s: &str) -> u32 {
         if s.is_empty() {
@@ -3229,6 +3241,7 @@ impl Heap {
         if slen == 0 {
             return 0;
         }
+        debug_assert!(slen > STR_INTERN_MAX_LEN);
         let src = &self.strings[src_sid as usize];
         if slen == src.len() {
             return src_sid;
@@ -4196,6 +4209,9 @@ impl Heap {
             if (obj.flags & FLAG_IS_PROTO) == 0 {
                 obj.flags |= FLAG_IS_PROTO;
                 self.proto_oids.push(obj_id);
+                if (obj_id as usize) < self.ckpt_obj_wm {
+                    self.ckpt_proto_journal.push(obj_id);
+                }
             }
         }
     }
@@ -4223,7 +4239,7 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    fn rebuild_accessor_bloom_ext(&mut self) {
+    pub(crate) fn rebuild_accessor_bloom_ext(&mut self) {
         let mut ext = [0u64; 32];
         for &(_, atom) in self.accessors.keys() {
             let (w1, m1, w2, m2) = Self::accessor_bloom_ext_bits(atom);

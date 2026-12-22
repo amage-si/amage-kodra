@@ -1017,15 +1017,43 @@ impl<'a> SsaBuilder<'a> {
             .1
     }
 
-    /// Zero-deopt exact JS `ToInt32(val)` (unwraps `BoxI32` directly, else `Op::TruncToI32`).
-    fn to_trunc_i32_val(&mut self, bb: BlockId, val: ValueId, pc: u32) -> ValueId {
+    /// Zero-deopt exact JS `ToInt32(val)` for primitives; deopts on objects, symbols and BigInts
+    /// when `deopt.is_some()` (and skips `deopt` when `val` is already a proven coercible primitive!).
+    fn to_trunc_i32_val(&mut self, bb: BlockId, val: ValueId, deopt: DeoptId, pc: u32) -> ValueId {
         let vi = self.func.values[val.idx()];
         if vi.def_inst != crate::ir::InstId::INVALID {
             if let Op::BoxI32 { val: inner } = self.func.insts[vi.def_inst.idx()].op {
                 return inner;
             }
         }
-        self.func.push_inst(bb, Op::TruncToI32 { val }, pc).1
+        let eff_deopt = if deopt.is_some() && self.is_coercible_prim(val) {
+            DeoptId::NONE
+        } else {
+            deopt
+        };
+        self.func
+            .push_inst(
+                bb,
+                Op::TruncToI32 {
+                    val,
+                    deopt: eff_deopt,
+                },
+                pc,
+            )
+            .1
+    }
+
+    #[inline]
+    fn is_coercible_prim(&self, val: ValueId) -> bool {
+        let empty = rustc_hash::FxHashSet::default();
+        crate::effects::is_known_coercible_prim(&self.func, val, &empty)
+    }
+
+    #[inline]
+    fn invalidate_env_after_arbitrary_js(env: &mut LowerEnv) {
+        env.known_shapes.clear();
+        env.known_dense_arrays.clear();
+        env.proto_epoch_checked = false;
     }
 
     /// Lower `Math.{imul, floor, ceil, trunc, abs, sqrt}` directly into native x64/SSE4.1 ops
@@ -1068,8 +1096,8 @@ impl<'a> SsaBuilder<'a> {
             pc_u32,
         );
         if name == "imul" {
-            let ai = self.to_trunc_i32_val(bb, args[0], pc_u32);
-            let bi = self.to_trunc_i32_val(bb, args[1], pc_u32);
+            let ai = self.to_trunc_i32_val(bb, args[0], deopt, pc_u32);
+            let bi = self.to_trunc_i32_val(bb, args[1], deopt, pc_u32);
             let (_, prod) = self
                 .func
                 .push_inst(bb, Op::MulI32Wrap { a: ai, b: bi }, pc_u32);
@@ -1456,7 +1484,19 @@ impl<'a> SsaBuilder<'a> {
                             }
                             v
                         }
-                        Some(Constant::RegExp(_, _) | Constant::BigInt(_)) => {
+                        Some(Constant::RegExp(_, _)) => {
+                            self.func
+                                .push_inst(
+                                    cur_bb,
+                                    Op::NewRegExp {
+                                        chunk_idx: chunk_idx as u32,
+                                        const_idx: idx as u32,
+                                    },
+                                    pc_u32,
+                                )
+                                .1
+                        }
+                        Some(Constant::BigInt(_)) => {
                             self.func
                                 .push_inst(
                                     cur_bb,
@@ -1560,18 +1600,12 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Number;
                         boxed
                     } else {
-                        let (_, c1) = self.func.push_inst(cur_bb, Op::ConstI32(delta), pc_u32);
-                        let (_, c1b) = self.func.push_inst(cur_bb, Op::BoxI32 { val: c1 }, pc_u32);
+                        if !self.is_coercible_prim(a) {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         self.func
-                            .push_inst(
-                                cur_bb,
-                                Op::GenericAdd {
-                                    a,
-                                    b: c1b,
-                                    deopt: DeoptId::NONE,
-                                },
-                                pc_u32,
-                            )
+                            .push_inst(cur_bb, Op::GenericIncDec { val: a, delta }, pc_u32)
                             .1
                     };
                     env.vregs[ins.dst as usize] = res;
@@ -1606,6 +1640,10 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Int32;
                         boxed
                     } else {
+                        if !self.is_coercible_prim(a) {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         let (_, ci) = self.func.push_inst(cur_bb, Op::ConstI32(imm), pc_u32);
                         let (_, cib) = self.func.push_inst(cur_bb, Op::BoxI32 { val: ci }, pc_u32);
                         self.func
@@ -1615,6 +1653,7 @@ impl<'a> SsaBuilder<'a> {
                                     a,
                                     b: cib,
                                     deopt: DeoptId::NONE,
+                                    prims_only: false,
                                 },
                                 pc_u32,
                             )
@@ -1650,13 +1689,28 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Number;
                         boxed
                     } else {
-                        let deopt = if self.can_speculate() {
+                        let both_prims = self.is_coercible_prim(a) && self.is_coercible_prim(b);
+                        let prims_only = self.can_speculate() && !self.is_recompile && !both_prims;
+                        let deopt = if self.can_speculate() && !self.is_recompile {
                             self.make_deopt(ch, bc_bb, pc, env)
                         } else {
                             DeoptId::NONE
                         };
+                        if !both_prims && !prims_only {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         self.func
-                            .push_inst(cur_bb, Op::GenericAdd { a, b, deopt }, pc_u32)
+                            .push_inst(
+                                cur_bb,
+                                Op::GenericAdd {
+                                    a,
+                                    b,
+                                    deopt,
+                                    prims_only,
+                                },
+                                pc_u32,
+                            )
                             .1
                     };
                     env.vregs[ins.dst as usize] = res;
@@ -1696,6 +1750,10 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Number;
                         boxed
                     } else {
+                        if !(self.is_coercible_prim(a) && self.is_coercible_prim(b)) {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         let op = match ins.op {
                             BcOp::Sub => Op::GenericSub { a, b },
                             BcOp::Mul => Op::GenericMul { a, b },
@@ -1722,6 +1780,21 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Int32;
                         boxed
                     } else {
+                        let both_prims = self.is_coercible_prim(a) && self.is_coercible_prim(b);
+                        if !both_prims && self.can_speculate() && !self.is_recompile {
+                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                            if !self.is_coercible_prim(a) {
+                                self.func
+                                    .push_inst(cur_bb, Op::GuardCoerciblePrim { val: a, deopt }, pc_u32);
+                            }
+                            if !self.is_coercible_prim(b) {
+                                self.func
+                                    .push_inst(cur_bb, Op::GuardCoerciblePrim { val: b, deopt }, pc_u32);
+                            }
+                        } else if !both_prims {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         self.func
                             .push_inst(cur_bb, Op::GenericMod { a, b }, pc_u32)
                             .1
@@ -1739,6 +1812,10 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Number;
                         boxed
                     } else {
+                        if !self.is_coercible_prim(a) {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                         self.func
                             .push_inst(cur_bb, Op::GenericNeg { val: a }, pc_u32)
                             .1
@@ -1755,11 +1832,23 @@ impl<'a> SsaBuilder<'a> {
                         self.func.values[boxed.idx()].ty = ValueType::Number;
                         boxed
                     } else {
-                        let (_, c0) = self.func.push_inst(cur_bb, Op::ConstI32(0), pc_u32);
-                        let (_, c0b) = self.func.push_inst(cur_bb, Op::BoxI32 { val: c0 }, pc_u32);
-                        self.func
-                            .push_inst(cur_bb, Op::GenericSub { a, b: c0b }, pc_u32)
-                            .1
+                        if !self.is_coercible_prim(a) {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
+                        if ins.flags != 0 {
+                            // `ToNumeric` (postfix `t++` / `t--`): BigInts stay BigInts!
+                            self.func
+                                .push_inst(cur_bb, Op::GenericIncDec { val: a, delta: 0 }, pc_u32)
+                                .1
+                        } else {
+                            // Unary `+x` (`ToNumber`): BigInts throw TypeError!
+                            let (_, c0) = self.func.push_inst(cur_bb, Op::ConstI32(0), pc_u32);
+                            let (_, c0b) = self.func.push_inst(cur_bb, Op::BoxI32 { val: c0 }, pc_u32);
+                            self.func
+                                .push_inst(cur_bb, Op::GenericSub { a, b: c0b }, pc_u32)
+                                .1
+                        }
                     };
                     env.vregs[ins.dst as usize] = res;
                     env.linked_get_prop.remove(&ins.dst);
@@ -1807,50 +1896,88 @@ impl<'a> SsaBuilder<'a> {
                 | BcOp::Ushr => {
                     let a = env.vregs[ins.a as usize];
                     let b = env.vregs[ins.b as usize];
-                    // Zero-deopt exact JS `ToInt32` (`Op::TruncToI32`) so `(l + r) | 0` and
-                    // `(l - r) | 0` NEVER deopt on f64 or 32-bit overflow!
-                    let ai = self.to_trunc_i32_val(cur_bb, a, pc_u32);
-                    let bi = self.to_trunc_i32_val(cur_bb, b, pc_u32);
-                    let res = if ins.op == BcOp::Ushr {
-                        if self.can_speculate() {
-                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
-                            let (_, r) = self.func.push_inst(
-                                cur_bb,
-                                Op::UshrI32Checked { a: ai, b: bi, deopt },
-                                pc_u32,
-                            );
+                    let both_prims = self.is_coercible_prim(a) && self.is_coercible_prim(b);
+                    let use_spec = (self.can_speculate() && !self.is_recompile)
+                        || (both_prims && ins.op != BcOp::Ushr);
+                    let res = if use_spec {
+                        let deopt = if self.can_speculate() && (!both_prims || ins.op == BcOp::Ushr) {
+                            self.make_deopt(ch, bc_bb, pc, env)
+                        } else {
+                            DeoptId::NONE
+                        };
+                        let ai = self.to_trunc_i32_val(cur_bb, a, deopt, pc_u32);
+                        let bi = self.to_trunc_i32_val(cur_bb, b, deopt, pc_u32);
+                        if ins.op == BcOp::Ushr {
+                            if self.can_speculate() {
+                                let (_, r) = self.func.push_inst(
+                                    cur_bb,
+                                    Op::UshrI32Checked { a: ai, b: bi, deopt },
+                                    pc_u32,
+                                );
+                                let (_, boxed) =
+                                    self.func.push_inst(cur_bb, Op::BoxI32 { val: r }, pc_u32);
+                                self.func.values[boxed.idx()].ty = ValueType::Int32;
+                                boxed
+                            } else {
+                                self.func
+                                    .push_inst(cur_bb, Op::GenericUshr { a, b }, pc_u32)
+                                    .1
+                            }
+                        } else {
+                            let op = match ins.op {
+                                BcOp::BitAnd => Op::BitAndI32 { a: ai, b: bi },
+                                BcOp::BitOr => Op::BitOrI32 { a: ai, b: bi },
+                                BcOp::BitXor => Op::BitXorI32 { a: ai, b: bi },
+                                BcOp::Shl => Op::ShlI32 { a: ai, b: bi },
+                                _ => Op::ShrI32 { a: ai, b: bi },
+                            };
+                            let (_, r) = self.func.push_inst(cur_bb, op, pc_u32);
                             let (_, boxed) =
                                 self.func.push_inst(cur_bb, Op::BoxI32 { val: r }, pc_u32);
                             self.func.values[boxed.idx()].ty = ValueType::Int32;
                             boxed
-                        } else {
-                            self.func
-                                .push_inst(cur_bb, Op::GenericUshr { a, b }, pc_u32)
-                                .1
                         }
                     } else {
-                        let op = match ins.op {
-                            BcOp::BitAnd => Op::BitAndI32 { a: ai, b: bi },
-                            BcOp::BitOr => Op::BitOrI32 { a: ai, b: bi },
-                            BcOp::BitXor => Op::BitXorI32 { a: ai, b: bi },
-                            BcOp::Shl => Op::ShlI32 { a: ai, b: bi },
-                            _ => Op::ShrI32 { a: ai, b: bi },
+                        if !both_prims {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
+                        let gop = match ins.op {
+                            BcOp::BitAnd => Op::GenericBitAnd { a, b },
+                            BcOp::BitOr => Op::GenericBitOr { a, b },
+                            BcOp::BitXor => Op::GenericBitXor { a, b },
+                            BcOp::Shl => Op::GenericShl { a, b },
+                            BcOp::Shr => Op::GenericShr { a, b },
+                            _ => Op::GenericUshr { a, b },
                         };
-                        let (_, r) = self.func.push_inst(cur_bb, op, pc_u32);
-                        let (_, boxed) = self.func.push_inst(cur_bb, Op::BoxI32 { val: r }, pc_u32);
-                        self.func.values[boxed.idx()].ty = ValueType::Int32;
-                        boxed
+                        self.func.push_inst(cur_bb, gop, pc_u32).1
                     };
                     env.vregs[ins.dst as usize] = res;
                     env.linked_get_prop.remove(&ins.dst);
                 }
                 BcOp::BitNot => {
                     let a = env.vregs[ins.a as usize];
-                    let ai = self.to_trunc_i32_val(cur_bb, a, pc_u32);
-                    let (_, r) = self.func.push_inst(cur_bb, Op::BitNotI32 { val: ai }, pc_u32);
-                    let (_, boxed) = self.func.push_inst(cur_bb, Op::BoxI32 { val: r }, pc_u32);
-                    self.func.values[boxed.idx()].ty = ValueType::Int32;
-                    env.vregs[ins.dst as usize] = boxed;
+                    let is_prim = self.is_coercible_prim(a);
+                    let res = if (self.can_speculate() && !self.is_recompile) || is_prim {
+                        let deopt = if self.can_speculate() && !is_prim {
+                            self.make_deopt(ch, bc_bb, pc, env)
+                        } else {
+                            DeoptId::NONE
+                        };
+                        let ai = self.to_trunc_i32_val(cur_bb, a, deopt, pc_u32);
+                        let (_, r) =
+                            self.func.push_inst(cur_bb, Op::BitNotI32 { val: ai }, pc_u32);
+                        let (_, boxed) = self.func.push_inst(cur_bb, Op::BoxI32 { val: r }, pc_u32);
+                        self.func.values[boxed.idx()].ty = ValueType::Int32;
+                        boxed
+                    } else {
+                        self.note_side_effect();
+                        Self::invalidate_env_after_arbitrary_js(env);
+                        self.func
+                            .push_inst(cur_bb, Op::GenericBitNot { val: a }, pc_u32)
+                            .1
+                    };
+                    env.vregs[ins.dst as usize] = res;
                     env.linked_get_prop.remove(&ins.dst);
                 }
                 BcOp::Eq
@@ -1943,10 +2070,13 @@ impl<'a> SsaBuilder<'a> {
                     }
                     let v = match folded {
                         Some(v) => v,
-                        None => self
-                            .func
-                            .push_inst(cur_bb, Op::GenericIn { key, obj }, pc_u32)
-                            .1,
+                        None => {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                            self.func
+                                .push_inst(cur_bb, Op::GenericIn { key, obj }, pc_u32)
+                                .1
+                        }
                     };
                     env.vregs[ins.dst as usize] = v;
                     env.linked_get_prop.remove(&ins.dst);
@@ -1954,6 +2084,8 @@ impl<'a> SsaBuilder<'a> {
                 BcOp::Instanceof => {
                     let lhs = env.vregs[ins.a as usize];
                     let rhs = env.vregs[ins.b as usize];
+                    self.note_side_effect();
+                    Self::invalidate_env_after_arbitrary_js(env);
                     let (_, v) = self
                         .func
                         .push_inst(cur_bb, Op::GenericInstanceof { lhs, rhs }, pc_u32);
@@ -2049,7 +2181,10 @@ impl<'a> SsaBuilder<'a> {
 
                                 // Lower the remainder `[pc..end_pc)` into each specialized shape arm!
                                 self.split_depth += 1;
+                                let saved_can_deopt = self.can_deopt_inline;
+                                let mut arms_can_deopt = saved_can_deopt;
                                 for (sh, arm_bb) in arm_bbs {
+                                    self.can_deopt_inline = saved_can_deopt;
                                     let mut arm_env = env.clone();
                                     arm_env.known_shapes.insert(obj_val, sh);
                                     arm_env.known_ptrs.insert(obj_val, obj_ptr);
@@ -2064,7 +2199,9 @@ impl<'a> SsaBuilder<'a> {
                                         &mut arm_env,
                                         inline_ctx,
                                     )?;
+                                    arms_can_deopt &= self.can_deopt_inline;
                                 }
+                                self.can_deopt_inline = arms_can_deopt;
                                 self.split_depth -= 1;
                                 return Ok(());
                             }
@@ -2295,7 +2432,11 @@ impl<'a> SsaBuilder<'a> {
                             }
                         }
 
-                        // Fallback: Generic property IC call.
+                        // Fallback: Generic property IC call (may invoke a getter or Proxy trap!).
+                        // Do NOT link `linked_get_prop` here: `Source 1` method inlining assumes
+                        // the preceding `GetProp` already proved the prototype/method binding!
+                        self.note_side_effect();
+                        Self::invalidate_env_after_arbitrary_js(env);
                         let (_, v) = self.func.push_inst(
                             cur_bb,
                             Op::GetPropGeneric {
@@ -2307,7 +2448,7 @@ impl<'a> SsaBuilder<'a> {
                             pc_u32,
                         );
                         env.vregs[ins.dst as usize] = v;
-                        env.linked_get_prop.insert(ins.dst, (obj_val, ic.atom, ic_idx));
+                        env.linked_get_prop.remove(&ins.dst);
                     } else {
                         return Err("missing_prop_ic");
                     }
@@ -2397,8 +2538,8 @@ impl<'a> SsaBuilder<'a> {
                             },
                             pc_u32,
                         );
-                        // Generic SetProp may transition `obj_val`'s shape!
-                        env.known_shapes.remove(&obj_val);
+                        // Generic SetProp may transition any alias's shape or run a setter!
+                        Self::invalidate_env_after_arbitrary_js(env);
                     }
                     self.note_side_effect();
                 }
@@ -2406,13 +2547,15 @@ impl<'a> SsaBuilder<'a> {
                     let obj = env.vregs[ins.a as usize];
                     let res = if self.can_speculate() {
                         // Look ahead: if `obj` is used in `GetElem` with an int index inside this
-                        // function or already known dense array, guard dense array & load i32 len!
+                        // function or already known dense array (and NOT used as a String via
+                        // `startsWith`/`charCodeAt`/etc.!), guard dense array & load i32 len!
                         let already_arr = env
                             .known_ptrs
                             .get(&obj)
                             .is_some_and(|p| env.known_dense_arrays.contains(p));
                         let used_as_array = already_arr
-                            || ch.code.iter().any(|i| i.op == BcOp::GetElem && i.a == ins.a);
+                            || (!vreg_used_as_string(self.vm, ch, ins.a)
+                                && ch.code.iter().any(|i| i.op == BcOp::GetElem && i.a == ins.a));
                         if used_as_array {
                             let deopt = self.make_deopt(ch, bc_bb, pc, env);
                             let ptr = self.ensure_obj_ptr(cur_bb, obj, deopt, pc_u32, env);
@@ -2437,12 +2580,30 @@ impl<'a> SsaBuilder<'a> {
                             );
                             self.func.values[boxed.idx()].ty = ValueType::Int32;
                             boxed
+                        } else if !self.is_recompile {
+                            // Handles dense arrays AND strings without C-ABI, and deopts on
+                            // objects/getters BEFORE invoking any `get length()` side effect!
+                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                            let (_, len_i32) = self
+                                .func
+                                .push_inst(cur_bb, Op::LoadLength { obj, deopt }, pc_u32);
+                            let (_, boxed) = self.func.push_inst(
+                                cur_bb,
+                                Op::BoxI32 { val: len_i32 },
+                                pc_u32,
+                            );
+                            self.func.values[boxed.idx()].ty = ValueType::Int32;
+                            boxed
                         } else {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
                             self.func
                                 .push_inst(cur_bb, Op::GetLengthGeneric { obj }, pc_u32)
                                 .1
                         }
                     } else {
+                        self.note_side_effect();
+                        Self::invalidate_env_after_arbitrary_js(env);
                         self.func
                             .push_inst(cur_bb, Op::GetLengthGeneric { obj }, pc_u32)
                             .1
@@ -2453,7 +2614,15 @@ impl<'a> SsaBuilder<'a> {
                 BcOp::GetElem => {
                     let obj = env.vregs[ins.a as usize];
                     let key = env.vregs[ins.b as usize];
-                    let res = if self.can_speculate() && (self.is_known_i32(key) || env.known_ptrs.get(&obj).is_some_and(|p| env.known_dense_arrays.contains(p))) {
+                    let known_arr = env
+                        .known_ptrs
+                        .get(&obj)
+                        .is_some_and(|p| env.known_dense_arrays.contains(p));
+                    let res = if self.can_speculate()
+                        && (known_arr
+                            || (self.is_known_i32(key)
+                                && !vreg_used_as_string(self.vm, ch, ins.a)))
+                    {
                         let deopt = self.make_deopt(ch, bc_bb, pc, env);
                         let ptr = self.ensure_obj_ptr(cur_bb, obj, deopt, pc_u32, env);
                         if !env.known_dense_arrays.contains(&ptr) {
@@ -2480,13 +2649,18 @@ impl<'a> SsaBuilder<'a> {
                             )
                             .1
                     } else {
-                        let deopt = if self.can_speculate() {
-                            self.make_deopt(ch, bc_bb, pc, env)
-                        } else {
-                            DeoptId::NONE
-                        };
+                        self.note_side_effect();
+                        Self::invalidate_env_after_arbitrary_js(env);
                         self.func
-                            .push_inst(cur_bb, Op::GetElemGeneric { obj, key, deopt }, pc_u32)
+                            .push_inst(
+                                cur_bb,
+                                Op::GetElemGeneric {
+                                    obj,
+                                    key,
+                                    deopt: DeoptId::NONE,
+                                },
+                                pc_u32,
+                            )
                             .1
                     };
                     env.vregs[ins.dst as usize] = res;
@@ -2527,6 +2701,9 @@ impl<'a> SsaBuilder<'a> {
                             Op::SetElemGeneric { obj, key, val },
                             pc_u32,
                         );
+                        // Dynamic `obj[key] = val` can add an own property shadowing a prototype
+                        // or invoke a setter on any alias!
+                        Self::invalidate_env_after_arbitrary_js(env);
                     }
                     self.note_side_effect();
                 }
@@ -2636,8 +2813,30 @@ impl<'a> SsaBuilder<'a> {
                 BcOp::ConcatStr => {
                     let count = ins.b as usize;
                     let mut parts = Vec::with_capacity(count);
+                    let mut all_prims = true;
                     for i in 0..count {
-                        parts.push(env.vregs[ins.a as usize + i]);
+                        let pv = env.vregs[ins.a as usize + i];
+                        if !self.is_coercible_prim(pv) {
+                            all_prims = false;
+                        }
+                        parts.push(pv);
+                    }
+                    if !all_prims {
+                        if self.can_speculate() && !self.is_recompile {
+                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                            for &pv in &parts {
+                                if !self.is_coercible_prim(pv) {
+                                    self.func.push_inst(
+                                        cur_bb,
+                                        Op::GuardCoerciblePrim { val: pv, deopt },
+                                        pc_u32,
+                                    );
+                                }
+                            }
+                        } else {
+                            self.note_side_effect();
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                     }
                     let prng = self.func.push_value_list(&parts);
                     let (_, v) = self
@@ -2783,8 +2982,7 @@ impl<'a> SsaBuilder<'a> {
                     }
                     let (_, ret) = self.func.push_inst(cur_bb, call_op, pc_u32);
                     if !guarded_pure {
-                        env.known_shapes.clear();
-                        env.proto_epoch_checked = false;
+                        Self::invalidate_env_after_arbitrary_js(env);
                     }
                     env.vregs[ins.dst as usize] = ret;
                     env.linked_get_prop.remove(&ins.dst);
@@ -2803,8 +3001,7 @@ impl<'a> SsaBuilder<'a> {
                         Op::ConstructJs { callee, args: arng },
                         pc_u32,
                     );
-                    env.known_shapes.clear();
-                    env.proto_epoch_checked = false;
+                    Self::invalidate_env_after_arbitrary_js(env);
                     env.vregs[ins.dst as usize] = ret;
                     env.linked_get_prop.remove(&ins.dst);
                 }
@@ -3013,7 +3210,7 @@ impl<'a> SsaBuilder<'a> {
         op: BcOp,
         lhs: ValueId,
         rhs: ValueId,
-        env: &LowerEnv,
+        env: &mut LowerEnv,
     ) -> ValueId {
         let pc_u32 = pc as u32;
         if self.can_speculate() {
@@ -3061,20 +3258,55 @@ impl<'a> SsaBuilder<'a> {
                 _ => {}
             }
         }
-        let deopt = if self.can_speculate() {
+        let both_prims = self.is_coercible_prim(lhs) && self.is_coercible_prim(rhs);
+        let is_rel = matches!(
+            op,
+            BcOp::Lt
+                | BcOp::Lte
+                | BcOp::Gt
+                | BcOp::Gte
+                | BcOp::LtJumpFalse
+                | BcOp::LteJumpFalse
+                | BcOp::GtJumpFalse
+                | BcOp::GteJumpFalse
+        );
+        let is_loose_eq = matches!(op, BcOp::Eq | BcOp::Neq);
+        let loose_pure_nullish = is_loose_eq
+            && (crate::effects::is_null_or_undefined(&self.func, lhs)
+                || crate::effects::is_null_or_undefined(&self.func, rhs));
+        let rel_prims_only = is_rel && self.can_speculate() && !self.is_recompile && !both_prims;
+        let deopt = if self.can_speculate() && !self.is_recompile {
             self.make_deopt(ch, bc_bb, pc, env)
         } else {
             DeoptId::NONE
         };
+        if is_loose_eq && !loose_pure_nullish && !both_prims {
+            if self.can_speculate() && !self.is_recompile {
+                if !self.is_coercible_prim(lhs) {
+                    self.func
+                        .push_inst(bb, Op::GuardCoerciblePrim { val: lhs, deopt }, pc_u32);
+                }
+                if !self.is_coercible_prim(rhs) {
+                    self.func
+                        .push_inst(bb, Op::GuardCoerciblePrim { val: rhs, deopt }, pc_u32);
+                }
+            } else {
+                self.note_side_effect();
+                Self::invalidate_env_after_arbitrary_js(env);
+            }
+        } else if is_rel && !both_prims && !rel_prims_only {
+            self.note_side_effect();
+            Self::invalidate_env_after_arbitrary_js(env);
+        }
         let gop = match op {
             BcOp::Eq => Op::GenericEq { a: lhs, b: rhs },
             BcOp::Neq => Op::GenericNeq { a: lhs, b: rhs },
             BcOp::StrictEq | BcOp::StrictEqJumpFalse => Op::GenericStrictEq { a: lhs, b: rhs, deopt },
             BcOp::StrictNeq | BcOp::StrictNeqJumpFalse => Op::GenericStrictNeq { a: lhs, b: rhs, deopt },
-            BcOp::Lt | BcOp::LtJumpFalse => Op::GenericLt { a: lhs, b: rhs, deopt },
-            BcOp::Lte | BcOp::LteJumpFalse => Op::GenericLte { a: lhs, b: rhs, deopt },
-            BcOp::Gt | BcOp::GtJumpFalse => Op::GenericGt { a: lhs, b: rhs, deopt },
-            BcOp::Gte | BcOp::GteJumpFalse => Op::GenericGte { a: lhs, b: rhs, deopt },
+            BcOp::Lt | BcOp::LtJumpFalse => Op::GenericLt { a: lhs, b: rhs, deopt, prims_only: rel_prims_only },
+            BcOp::Lte | BcOp::LteJumpFalse => Op::GenericLte { a: lhs, b: rhs, deopt, prims_only: rel_prims_only },
+            BcOp::Gt | BcOp::GtJumpFalse => Op::GenericGt { a: lhs, b: rhs, deopt, prims_only: rel_prims_only },
+            BcOp::Gte | BcOp::GteJumpFalse => Op::GenericGte { a: lhs, b: rhs, deopt, prims_only: rel_prims_only },
             _ => unreachable!(),
         };
         let (_, tagged) = self.func.push_inst(bb, gop, pc_u32);
@@ -3090,7 +3322,7 @@ impl<'a> SsaBuilder<'a> {
         op: BcOp,
         lhs: ValueId,
         rhs: ValueId,
-        env: &LowerEnv,
+        env: &mut LowerEnv,
     ) -> ValueId {
         let b = self.emit_compare_bool(ch, bc_bb, pc, bb, op, lhs, rhs, env);
         let (_, boxed) = self.func.push_inst(bb, Op::BoxBool { val: b }, pc as u32);
@@ -3213,6 +3445,10 @@ impl<'a> SsaBuilder<'a> {
         };
         // Avoid self-recursion explosion.
         if callee_idx == caller_chunk_idx || callee_idx == self.root_chunk_idx {
+            return Ok(None);
+        }
+        // `GuardClosureChunk` identifies the callee by chunk index, which a restore reassigns.
+        if self.vm.is_request_chunk(callee_idx) {
             return Ok(None);
         }
         let Some(callee_ch) = self.vm.program.chunks.get(callee_idx) else {
@@ -3390,9 +3626,39 @@ impl<'a> SsaBuilder<'a> {
                 if let Some(ptr) = ptr_opt {
                     base_known_ptrs.insert(av, ptr);
                 }
-                // Soundness check: verify param register `p` is never overwritten, never mutated by
-                // SetProp/SetElem/ObjectSpread/DeleteProp, and never passed as an argument/this to a call.
+                // Soundness check: verify param register `p` (and EVERY `BcOp::Move` alias of it!)
+                // is never overwritten, never mutated by SetProp/SetElem/ObjectSpread/DeleteProp,
+                // never stored into another object/array/global/upvalue, and never passed into a call.
+                // Also, if `av` is NOT a fresh unescaped `NewObjectLiteral` allocated in this function,
+                // any arbitrary call/SetProp/SetElem inside `callee_ch` could mutate an external alias!
                 let pr = p as u16;
+                let mut aliases = RegSet256::default();
+                aliases.insert(pr);
+                loop {
+                    let mut grown = false;
+                    for &ci in &callee_ch.code {
+                        if ci.op == BcOp::Move {
+                            let si = ci.a as usize;
+                            let di = ci.dst as usize;
+                            if si < 256
+                                && di < 256
+                                && (aliases.0[si >> 6] & (1u64 << (si & 63))) != 0
+                                && (aliases.0[di >> 6] & (1u64 << (di & 63))) == 0
+                            {
+                                aliases.insert(ci.dst);
+                                grown = true;
+                            }
+                        }
+                    }
+                    if !grown {
+                        break;
+                    }
+                }
+                let is_alias = |r: u16| -> bool {
+                    let i = r as usize;
+                    i < 256 && (aliases.0[i >> 6] & (1u64 << (i & 63))) != 0
+                };
+                let is_fresh_lit = self.lit_shapes.contains_key(&av);
                 let mut rbuf = Vec::with_capacity(6);
                 let mut wbuf = Vec::with_capacity(2);
                 let mut immutable_shape = true;
@@ -3402,6 +3668,7 @@ impl<'a> SsaBuilder<'a> {
                         immutable_shape = false;
                         break;
                     }
+                    let reads_alias = rbuf.iter().any(|&r| is_alias(r));
                     let mutates_or_escapes = match ci.op {
                         BcOp::SetProp
                         | BcOp::SetElem
@@ -3409,11 +3676,32 @@ impl<'a> SsaBuilder<'a> {
                         | BcOp::DeleteProp
                         | BcOp::DeleteElem
                         | BcOp::ObjectSpread
+                        | BcOp::ArraySpread
+                        | BcOp::ArrayPush
+                        | BcOp::NewObjectLiteral
+                        | BcOp::NewArray
+                        | BcOp::SetGlobal
+                        | BcOp::DefineGlobal
+                        | BcOp::SetUpvalue
+                        | BcOp::Throw
                         | BcOp::Call
                         | BcOp::CallThis
                         | BcOp::CallSpread
                         | BcOp::Construct
-                        | BcOp::ConstructSpread => rbuf.contains(&pr),
+                        | BcOp::ConstructSpread => {
+                            reads_alias
+                                || (!is_fresh_lit
+                                    && matches!(
+                                        ci.op,
+                                        BcOp::Call
+                                            | BcOp::CallThis
+                                            | BcOp::CallSpread
+                                            | BcOp::Construct
+                                            | BcOp::ConstructSpread
+                                            | BcOp::SetProp
+                                            | BcOp::SetElem
+                                    ))
+                        }
                         _ => false,
                     };
                     if mutates_or_escapes {
@@ -3435,10 +3723,46 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
-        for bi in 0..inb {
+        // Compute topological DAG order of `icfg` (guaranteed acyclic: callees with loops are
+        // rejected above!) so per-path `can_deopt_inline` and shape-preservation propagate
+        // accurately along edges without a side-effect early exit poisoning sibling paths!
+        let mut reachable = vec![false; inb];
+        let mut postorder = Vec::with_capacity(inb);
+        if inb > 0 {
+            let mut dfs_stk: Vec<(usize, usize)> = vec![(0, 0)];
+            reachable[0] = true;
+            while let Some((u, si)) = dfs_stk.pop() {
+                if si < icfg.succs[u].len() {
+                    dfs_stk.push((u, si + 1));
+                    let s = icfg.succs[u][si];
+                    if !reachable[s] {
+                        reachable[s] = true;
+                        dfs_stk.push((s, 0));
+                    }
+                } else {
+                    postorder.push(u);
+                }
+            }
+        }
+        postorder.reverse();
+        let entry_can_deopt = if prev_depth == 0 { true } else { prev_can_deopt };
+        let mut can_deopt_in = vec![entry_can_deopt; inb];
+        let mut keep_shapes_in = vec![true; inb];
+        let mut proto_checked_in = vec![env.proto_epoch_checked; inb];
+        let mut cont_can_deopt = entry_can_deopt;
+        let mut cont_keep_shapes = true;
+
+        for &bi in &postorder {
             let bb = iblocks[bi];
-            let mut blk_shapes = base_known_shapes.clone();
-            let mut blk_ptrs = base_known_ptrs.clone();
+            self.can_deopt_inline = can_deopt_in[bi];
+            let (mut blk_shapes, mut blk_ptrs) = if bi == 0 || keep_shapes_in[bi] {
+                (base_known_shapes.clone(), base_known_ptrs.clone())
+            } else {
+                // Earlier block on a reaching path may have mutated shapes (e.g. `this.cached = 42`):
+                // do NOT re-seed stale `this` / argument shapes, only keep `ro_param_shape` (proven
+                // unaliased/unmutated) and already-validated `ObjPtr`s!
+                (FxHashMap::default(), base_known_ptrs.clone())
+            };
             let vregs = if bi == 0 {
                 callee_entry_vregs.clone()
             } else {
@@ -3462,11 +3786,12 @@ impl<'a> SsaBuilder<'a> {
                 known_ptrs: blk_ptrs,
                 known_const_atoms: FxHashMap::default(),
                 known_dense_arrays: Vec::new(),
-                proto_epoch_checked: env.proto_epoch_checked,
+                proto_epoch_checked: proto_checked_in[bi],
                 linked_get_prop: FxHashMap::default(),
             };
             let start = icfg.leaders[bi];
             let end = icfg.block_ends[bi];
+            let shapes_before = cenv.known_shapes.len();
             self.lower_bc_range(
                 callee_ch,
                 callee_idx,
@@ -3478,15 +3803,35 @@ impl<'a> SsaBuilder<'a> {
                 &mut cenv,
                 Some((&icfg, &iblocks, cont_bb, inline_uvs)),
             )?;
+            let blk_can_deopt_out = self.can_deopt_inline;
+            let blk_keep_shapes_out = keep_shapes_in[bi]
+                && (shapes_before == 0 || !cenv.known_shapes.is_empty())
+                && (cenv.proto_epoch_checked || !proto_checked_in[bi]);
+            let blk_proto_out = cenv.proto_epoch_checked;
+            for &s in &icfg.succs[bi] {
+                can_deopt_in[s] &= blk_can_deopt_out;
+                keep_shapes_in[s] &= blk_keep_shapes_out;
+                proto_checked_in[s] &= blk_proto_out;
+            }
+            let exits_to_cont = end > start
+                && matches!(
+                    callee_ch.code[end - 1].op,
+                    BcOp::Return | BcOp::ReturnUndefined
+                )
+                || (end == callee_ch.code.len()
+                    && (end == start || !bc_is_uncond_term(callee_ch.code[end - 1].op)));
+            if exits_to_cont {
+                cont_can_deopt &= blk_can_deopt_out;
+                cont_keep_shapes &= blk_keep_shapes_out;
+            }
         }
 
-        let side_effected = !self.can_deopt_inline;
+        let side_effected = !cont_can_deopt;
         self.inline_depth = prev_depth;
         self.inline_deopt_id = prev_deopt;
         self.can_deopt_inline = prev_can_deopt && !side_effected;
-        if side_effected {
-            env.known_shapes.clear();
-            env.proto_epoch_checked = false;
+        if side_effected || !cont_keep_shapes {
+            Self::invalidate_env_after_arbitrary_js(env);
         }
         // If every reachable return edge into `cont_bb` returns a value with the exact same
         // known read-only shape & ObjPtr (e.g. Zod's `return payload;` — ignoring any unreachable
@@ -3569,6 +3914,95 @@ impl<'a> SsaBuilder<'a> {
 
         Ok(Some((cont_bb, ret_param)))
     }
+}
+
+/// Returns `true` if virtual register `reg` (or any `BcOp::Move` copy of it, as emitted before
+/// `CallThis` method calls like `s.startsWith("$")` or `s.charCodeAt(i)`) is used in `ch` with a
+/// String-only method, preventing `BcOp::GetLength` and `BcOp::GetElem` from wrongly speculating
+/// `GuardObjPtr + GuardDenseArray` on String values (e.g. Convex's `validateObjectField(k)`).
+fn vreg_used_as_string(vm: &Vm, ch: &kodra_bytecode::Chunk, reg: u16) -> bool {
+    let mut aliases = [false; 256];
+    if (reg as usize) < aliases.len() {
+        aliases[reg as usize] = true;
+    }
+    for i in &ch.code {
+        match i.op {
+            BcOp::Move => {
+                let src = i.a as usize;
+                let dst = i.dst as usize;
+                if src < aliases.len() && dst < aliases.len() {
+                    aliases[dst] = aliases[src];
+                }
+            }
+            BcOp::GetProp => {
+                let obj = i.a as usize;
+                if obj < aliases.len()
+                    && aliases[obj]
+                    && ch.prop_ics.get(i.b as usize).is_some_and(|ic| {
+                        matches!(
+                            vm.interner.resolve(ic.atom),
+                            "charCodeAt"
+                                | "codePointAt"
+                                | "charAt"
+                                | "startsWith"
+                                | "endsWith"
+                                | "substring"
+                                | "substr"
+                                | "trim"
+                                | "trimStart"
+                                | "trimEnd"
+                                | "toLowerCase"
+                                | "toUpperCase"
+                                | "normalize"
+                                | "split"
+                                | "replace"
+                                | "replaceAll"
+                                | "match"
+                                | "matchAll"
+                                | "search"
+                                | "padStart"
+                                | "padEnd"
+                                | "repeat"
+                                | "localeCompare"
+                        )
+                    })
+                {
+                    return true;
+                }
+                let dst = i.dst as usize;
+                if dst < aliases.len() && dst != reg as usize {
+                    aliases[dst] = false;
+                }
+            }
+            _ => {
+                let dst = i.dst as usize;
+                if dst < aliases.len() && dst != reg as usize && !matches!(
+                    i.op,
+                    BcOp::Jump
+                        | BcOp::JumpIfFalse
+                        | BcOp::JumpIfTrue
+                        | BcOp::JumpIfNullish
+                        | BcOp::JumpIfNotNullish
+                        | BcOp::LtJumpFalse
+                        | BcOp::LteJumpFalse
+                        | BcOp::GtJumpFalse
+                        | BcOp::GteJumpFalse
+                        | BcOp::StrictEqJumpFalse
+                        | BcOp::StrictNeqJumpFalse
+                        | BcOp::Return
+                        | BcOp::ReturnUndefined
+                        | BcOp::Throw
+                        | BcOp::SetProp
+                        | BcOp::SetElem
+                        | BcOp::SetGlobal
+                        | BcOp::SetUpvalue
+                ) {
+                    aliases[dst] = false;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Silence unused helper warning if `PicEntry` / `PropIc` are inspected externally.

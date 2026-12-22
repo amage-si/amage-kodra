@@ -2090,6 +2090,10 @@ impl Vm {
         for &v in &self.host_roots {
             ms.mark_value(v);
         }
+        // Values embedded in compiled JIT traces
+        for &v in &self.jit_trace_roots {
+            ms.mark_value(v);
+        }
         if self.async_resume_fn_oid != INVALID_OBJ {
             ms.mark_obj(self.async_resume_fn_oid);
         }
@@ -2178,11 +2182,20 @@ impl Vm {
             self.orig_dv_set_int32_oid,
             self.orig_dv_get_float64_oid,
             self.orig_dv_set_float64_oid,
+            self.orig_fn_call_oid,
+            self.orig_str_substr_oid,
             self.error_ctor_oid,
             self.callsite_proto,
         ] {
             if oid != INVALID_OBJ {
                 ms.mark_obj(oid);
+            }
+        }
+        // `jit_call_at` recognizes these natives by OID alone, so the OID must stay theirs even
+        // after a script removed the function from its holder.
+        for (oid, &tag) in self.fast_native_tags.iter().enumerate() {
+            if tag != 0 {
+                ms.mark_obj(oid as u32);
             }
         }
         for v in [

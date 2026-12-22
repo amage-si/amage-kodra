@@ -13,8 +13,8 @@
   <img src="https://img.shields.io/badge/version-v0.12.0-1F2937?style=flat-square" alt="v0.12.0" />
   <img src="https://img.shields.io/badge/Double%2020%2F20%20Clean%20Sweep-2.31%C3%97%20VPS%20%C2%B7%201.91%C3%97%20PC%20vs%20V8-FF2E4D?style=flat-square" alt="Double 20/20 Clean Sweep: 2.31x VPS · 1.91x PC vs V8" />
   <img src="https://img.shields.io/badge/vs%20Bun%201.4.5-16%2F20%20%C2%B7%201.61%C3%97%20VPS%20%C2%B7%201.45%C3%97%20PC-FF7A18?style=flat-square" alt="16/20 · 1.61x VPS · 1.45x PC vs Bun" />
-  <img src="https://img.shields.io/badge/Test262-98.00%25%20(38%2C132%2F38%2C909)-2EA043?style=flat-square" alt="Test262 98.00%" />
-  <img src="https://img.shields.io/badge/Convex%20C15-2.12%C3%97%20V8%20%C2%B7%2030%2F30%20Parity%20%C2%B7%200%20V8-0EA5E9?style=flat-square" alt="Convex C15 2.12x V8 · 30/30 Parity · 0 V8" />
+  <img src="https://img.shields.io/badge/Test262-98.02%25%20(38%2C138%2F38%2C909)-2EA043?style=flat-square" alt="Test262 98.02%" />
+  <img src="https://img.shields.io/badge/Convex%20C15-2.66%C3%97%20V8%20%C2%B7%2033%2F33%201u%20%C2%B7%200%20V8-0EA5E9?style=flat-square" alt="Convex C15 2.66x V8 · 33/33 1u · 0 V8" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
 
@@ -41,14 +41,14 @@
 
 Built from first principles by **AMAGE Systems Infrastructure (`amage-si`)** in Tapejara, RS (Brazil) for multi-tenant serverless isolates, embedded Convex backends, AI coding-agent workflows, and WebAssembly runtimes:
 
-- **100% from scratch in Rust — True 4-Tier Zero-Cranelift Engine (`Interpreter → Tier-1 Baseline → Tier-2 Apex / loop_compiler → Tier-3 kodra-turbo`).** Zero V8, Zero SpiderMonkey, Zero JSC, Zero QuickJS, and Zero Cranelift by default. A clean **15-crate workspace** (~367k LOC, including **`kodra-turbo`** 27k LOC and shared **`kodra-x64`**, 0 circular dependencies, 0 compiler warnings, **782 / 782 tests green**, including **85 / 85 `kodra-turbo`** tests & **160** deterministic fuzz programs).
+- **100% from scratch in Rust — True 4-Tier Zero-Cranelift Engine (`Interpreter → Tier-1 Baseline → Tier-2 Apex / loop_compiler → Tier-3 kodra-turbo`).** Zero V8, Zero SpiderMonkey, Zero JSC, Zero QuickJS, and Zero Cranelift by default. A clean **15-crate workspace** (~370k LOC, including **`kodra-turbo`** 28k LOC and shared **`kodra-x64`**, 0 circular dependencies, 0 compiler warnings, **830 / 830 tests green**, including **105 / 105 `kodra-turbo`** tests, **14** cross-request isolation tier tests, and **160** deterministic fuzz programs).
 - **Double `20 / 20` Clean Sweep Over Node 26 LTS (V8 14.6) (`40 / 40` Wins, Zero Losses!) & `16 / 20` (`1.61×`) Over Bun 1.4.5:**
   - **Production VPS (`amage-ci`, AMD EPYC 32 vCPU, 0% Cranelift):** **`20 / 20` wins vs Node 26** at **`2.31×` overall geomean** (Core **`6/6` at `3.33×`**, Real-World **`14/14` at `1.98×`**, slowest win `1.16×`!) and **`16 / 20` wins vs Bun 1.4.5** at **`1.61×` overall geomean** (`03_sieve` **`11.89×`**, `15_sort` **`9.45×`**, `02_fib` **`4.78×`**, `18_date` **`3.81×`**, `01_sum` **`3.30×`**, `08_regexp` **`3.28×`**, `10_async` **`2.93×`**, `04_resumo` **`2.56×`**, `05_convex` **`2.36×`**, `06_shapes` **`1.21×` V8 / `1.90×` Bun**, `20_ts_svc` **`1.30×` V8 / `1.17×` Bun**, cold TS startup **`5.41 ms = 12.60×` V8**).
   - **Desktop (`Intel Core Ultra 9 290HX Plus`, 0% Cranelift):** **`20 / 20` wins vs Node 26** at **`1.91×` overall geomean** (Core **`6/6` at `2.44×`**, Real-World **`14/14` at `1.71×`**, slowest win `1.13×`!) and **`15 / 20` wins vs Bun 1.4.5** at **`1.45×`** (`06_shapes` **`2.38 ms = 1.28×` V8 / `2.18×` Bun**, `20_ts_svc` **`2.86 ms = 1.33×` V8 / `1.40×` Bun**, `11_closures` **`1.62×` V8 / `1.08×` Bun**, cold TS startup **`2.76 ms = 13.11×` V8**).
 - **Whole-Function CFG-SSA Tier-3 (`kodra-turbo`) + `HBT-64` GC + `L2-TDM` SSE2 Shapes:** SSA `BlockParam` IR with dominator-tree GVN, global guard/shape elimination, polymorphic `ShapeSwitch`, closure-chain upvalue inlining (`LoadCalleeUpvalue`), read-only `GuardShape`, inline 24B `JsStr` `===`, **`PEA v6`** (Partial Escape Analysis + Escape Min-Cut Multi-Sink + **`DeoptMatPlan`** cold-stub materialization + Zod Diamond Jump-Threading — proven **0 objects / 0 strings** across 1,000 live x86-64 calls!), paired with **`HBT-64`** 2-level dirty-card bitmaps, single-pass zero-read sweep, pooled closures, and **`L2-TDM`** flat SSE2 hidden-class lookups (`shape.rs`).
 - **Real-World Unmodified npm Libraries & Sustained Steady-State (`12/12` Parity OK — Desktop All-Time Record):** Desktop combined geomean hit **`0.70×` V8 / `0.74×` Bun** with **`L1..L6` at `0.91×` V8 / `0.88×` Bun** (`L3_acorn` `0.54× →` **`0.71×` V8 & `0.71×` Bun**, `L2_join` **`1.03×` V8 / `1.19×` Bun**, `L6_crypto` **`11.01×` V8 / `9.29×` Bun**, `R1_zod` **`0.60×` V8 / `0.80×` Bun**, `R5_jose` **`3.69×` V8 / `3.24×` Bun**); VPS **`0.65×` V8 / `0.65×` Bun** (`L3_acorn` cut **`-2.54 s`**, `R2_marked` **`0.61×` V8 / `0.78×` Bun**, `L1_json` **`1.24×` V8**, `L6_crypto` **`7.88×` V8 / `4.89×` Bun**).
-- **Full-Stack Convex C15 Dominance Over V8 14.9:** Embedded inside a real full-scale Convex server (`12k` SKUs, `2.5k` profiles, `4k` demands) with **0% Cranelift** and **0 V8 isolates/fallbacks (`isolates = 0`, `v8Heap = 0 MiB`)**: **`30 / 30` exact SHA-256 parity**, **`Postgres 17 + Kodra` #1 at 50u (`1,170.4 req/s` = `1.94×` PG17+V8 / `2.12×` SQLite+V8, `-51.8%` read p95)**, **`Turso + Kodra` #1 at 20u (`1,267.1 req/s` = `2.07×` Turso+V8)**, **`SQLite + Kodra` `988.4 req/s` at 50u (`1.79×` SQLite+V8, up from `1.54×`)**, and **Warm 10q tab `2.30×–2.45×` faster than V8 (`21.6–22.5 ms`)** (`KODRA_TURBO=auto` beats `off` in back-to-back A/B at both 20u & 50u).
-- **98.00% Official TC39 Test262 Conformance — ZERO Regressions in BOTH `auto` & `all`:** **38,132 / 38,909** across 31 ES2025/2026 suites (**7 suites at `100.00%`**, 13 ES2025/2026 pillar suites at **`99.10%`**, `TypedArray` **`99.72%`**, `Object` **`99.50%`**, `RegExp` **`99.26%`**, `GeneratorPrototype` **`61/61 = 100.00%`**, **`0` skipped, `0` timeouts, `0` panics, `0` crashes**) — identical `38,132 / 38,909` even with `KODRA_TURBO=all` forcing every eligible function through Tier-3 CFG-SSA + PEA v6 — plus **860 / 1,033** on pure-Rust ECMA-402 `intl402`.
+- **Full-Stack Convex C15 Dominance Over V8 14.9 — ALL-TIME RECORD:** Embedded inside a real full-scale Convex server (`12k` SKUs, `2.5k` profiles, `4k` demands) with **0% Cranelift**, **Delta `RequestCheckpoint`**, **Direct Outbound Zero-JSON Return**, and **0 V8 isolates/fallbacks (`isolates = 0`, `v8Heap = 0 MiB`)**: **`30 / 30` exact SHA-256 parity**, **`33 / 33` 1u CLEAN SWEEP**, **`Turso + Kodra` #1 overall (`1,573.1 req/s` at 50u / `1,592.9 req/s` at 20u = `2.39×` Turso+V8 / `2.66×` SQLite+V8, `-61.3%` read p95, `S4` 400 profiles in `10.08 ms`)**, **`Postgres 17 + Kodra` #2 (`1,385.7 req/s` at 50u = `2.20×` PG17+V8, `-60.6%` read p95)**, **`SQLite + Kodra` `973.1 req/s` at 50u / `1,073.8 req/s` at 20u (`1.76×` SQLite+V8)**, and **Warm 10q tab `2.13×–2.24×` faster than V8 (`21.1–21.7 ms`)**.
+- **98.02% Official TC39 Test262 Conformance (`+6` New Passes) — ZERO Regressions in BOTH `auto` & `all`:** **38,138 / 38,909** across 31 ES2025/2026 suites (**7 suites at `100.00%`**, 13 ES2025/2026 pillar suites at **`99.10%`**, `TypedArray` **`99.72%`**, `Object` **`99.50%`**, `RegExp` **`99.26%`**, `GeneratorPrototype` **`61/61 = 100.00%`**, **`0` skipped, `0` timeouts, `0` panics, `0` crashes**) — identical `38,138 / 38,909` even with `KODRA_TURBO=all` forcing every eligible function through Tier-3 CFG-SSA + PEA v6 — plus **860 / 1,033** on pure-Rust ECMA-402 `intl402`.
 
 ---
 
@@ -127,37 +127,37 @@ Evaluated across **20 workloads** (`01..06` Core + `07..20` Real-World JS/TS) co
 
 Tested on a real self-hosted Convex C15 backend (`convex-local-backend`, `amage/c15-kodra`, 28/28 Kodra isolate tests green) running a full-scale multi-module TypeScript app (**12,000 catalog SKUs, 12,000 aliases, 2,500 profiles, 10,000 profile activities, 4,000 demands, 8,000 activities, 1,500 inbox threads, 500 clients**), comparing **V8 14.9** vs **Kodra v0.12.0 4-Tier Turbo (0% Cranelift Default)** across **SQLite, Turso, and Postgres 17**:
 
-> **Exact SHA-256 Parity:** **`30 / 30`** (`10/10` per DB) · **V8 Fallbacks:** **`0`** (`isolates = 0`, `v8Heap = 0 MiB`) · **1-User Everyday Scenarios:** **`31 / 33` wins** (`11/11` SQLite, `11/11` Postgres 17, `S1` catalog page `-16%` to `-18%` faster than v0.11.0)!
+> **Exact SHA-256 Parity:** **`30 / 30`** (`10/10` per DB) · **V8 Fallbacks:** **`0`** (`isolates = 0`, `v8Heap = 0 MiB`) · **1-User Everyday Scenarios:** **`33 / 33` CLEAN SWEEP** (`11/11` SQLite, `11/11` Turso, `11/11` Postgres 17) · **Cold 10q Tab:** **`3 / 3` wins** · **10u / 20u / 50u:** **`9 / 9` wins**!
 
 | Mode | Cold 10q Tab | 1u Geomean (11) | Warm 10q Tab (`S9`) | 10u req/s | 20u req/s | **50u req/s** | 50u Read p95 | 50u Write p95 | 50u Tab p95 | 50u Peak RSS | V8 Isolates |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SQLite + V8 14.9` | 96.2 ms | 12.9 ms | 53.04 ms | 537.0 | 562.5 | 551.3 | 367.5 ms | 295.9 ms | 442.6 ms | 2,104.8 MiB | 275 |
-| **`SQLite + Kodra v0.12`** | **95.0 ms** | **7.3 ms** | **21.62 ms** (`2.45×`) | **1,008.5** | **1,060.2** | **988.4** (`1.79×`) | **173.9 ms** | 422.2 ms | **195.9 ms** | **2,053.3 MiB** | **0** |
-| `Turso + V8 14.9` | 72.1 ms | 11.9 ms | 44.67 ms | 634.5 | 611.3 | 583.6 | 336.1 ms | 180.1 ms | 391.9 ms | 2,281.4 MiB | 297 |
-| **`Turso + Kodra v0.12`** | 78.4 ms | **8.3 ms** | **23.20 ms** (`1.93×`) | **1,132.1** | **1,267.1** (`2.07×`) | **1,122.2** (`1.92×`) | **182.7 ms** | 199.4 ms | **213.2 ms** | 2,422.2 MiB | **0** |
-| `Postgres 17 + V8 14.9` | 178.3 ms | 15.0 ms | 51.75 ms | 541.4 | 563.2 | 602.8 | 330.0 ms | 162.3 ms | 387.5 ms | 2,003.3 MiB | 282 |
-| **`Postgres 17 + Kodra v0.12` (#1)** | **124.1 ms** | **9.1 ms** | **22.48 ms** (`2.30×`) | **1,069.8** | **1,165.3** (`2.07×`) | **1,170.4** (`1.94×`) | **159.2 ms** | 220.4 ms | **182.2 ms** | 2,129.7 MiB | **0** |
+| `SQLite + V8 14.9` | 80.8 ms | 12.2 ms | 47.36 ms | 611.1 | 610.8 | 591.8 | 326.5 ms | 263.5 ms | 387.2 ms | 2,027.4 MiB | 301 |
+| **`SQLite + Kodra v0.12`** | **72.8 ms** | **6.5 ms** | **21.11 ms** (`2.24×`) | **1,073.9** | **1,073.8** (`1.76×`) | **973.1** (`1.64×`) | **154.1 ms** | 541.0 ms | **179.9 ms** | 2,086.3 MiB | **0** |
+| `Turso + V8 14.9` | 72.2 ms | 12.2 ms | 46.77 ms | 635.3 | 665.6 | 658.4 | 302.0 ms | 168.1 ms | 341.8 ms | 2,307.4 MiB | 318 |
+| **`Turso + Kodra v0.12` (#1)** | **58.0 ms** | **6.6 ms** | **21.39 ms** (`2.19×`) | **1,305.4** | **1,592.9** (`2.39×`) | **1,573.1** (`2.39×`) | **116.7 ms** | 214.9 ms | **135.7 ms** | 2,550.4 MiB | **0** |
+| `Postgres 17 + V8 14.9` | 184.5 ms | 13.6 ms | 46.22 ms | 632.0 | 638.8 | 630.3 | 324.1 ms | 160.3 ms | 377.0 ms | 2,085.1 MiB | 311 |
+| **`Postgres 17 + Kodra v0.12` (#2)** | **130.3 ms** | **7.3 ms** | **21.66 ms** (`2.13×`) | **1,218.0** | **1,363.8** (`2.13×`) | **1,385.7** (`2.20×`) | **127.7 ms** | 240.5 ms | **150.3 ms** | 2,198.7 MiB | **0** |
 
-*50u error rate: `0.04%` on `Turso+Kodra` (`5 / 13,716`), `0.08%` on `Postgres+Kodra` (`11 / 14,430`), `0.16%` on `SQLite+Kodra` (`19 / 12,124` under single-writer contention). Back-to-back Turso A/B confirmed `KODRA_TURBO=auto` beats `KODRA_TURBO=off` at both 20u (`1,231.6` vs `1,212.6 req/s`) and 50u (`1,211.4` vs `1,203.9 req/s`). Full details in [`benchmarks/RESULTS_V012.md`](benchmarks/RESULTS_V012.md).*
+*50u error rate: `0.02%` on `Turso+Kodra` (`4 / 19,156`), `0.05%` on `Postgres+Kodra` (`8 / 17,496`), `0.29%` on `SQLite+Kodra` (`35 / 12,139` under single-writer contention). Full details in [`benchmarks/RESULTS_V012.md`](benchmarks/RESULTS_V012.md).*
 
 <details>
-<summary><strong>View all 11 everyday 1-user scenarios (p50 ms) — 31 / 33 wins over V8 14.9 (11/11 SQLite, 11/11 Postgres 17)</strong></summary>
+<summary><strong>View all 11 everyday 1-user scenarios (p50 ms) — 33 / 33 CLEAN SWEEP over V8 14.9 (11/11 SQLite, 11/11 Turso, 11/11 Postgres 17)</strong></summary>
 
 <br/>
 
-| Scenario | SQLite+V8 | **SQLite+Kodra** | Turso+V8 | **Turso+Kodra** | PG17+V8 | **PG17+Kodra** | SQLite vs V8 |
+| Scenario | SQLite+V8 | **SQLite+Kodra** | Turso+V8 | **Turso+Kodra** | PG17+V8 | **PG17+Kodra** | Turso vs V8 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `S1_full_catalog_page` (140 KB page) | 17.33 | **8.89** | 16.58 | **8.87** | 18.63 | **9.85** | **1.95×** |
-| `S2_exact_code_lookup` (indexed SKU) | 3.83 | **1.75** | 3.61 | **1.87** | 4.09 | **2.17** | **2.19×** |
-| `S3_giant_table_search` (12k SKU scan+sort) | 35.39 | **24.31** | 38.50 | **23.36** | 69.75 | **60.14** | **1.46×** |
-| `S4_heavy_400_profiles` (198 KB directory) | 20.04 | **16.32** | 19.95 | **18.77** | 24.51 | **18.74** | **1.23×** |
-| `S5_explore_spotlight` (PT-BR normalize) | 8.63 | **3.65** | 7.63 | **4.51** | 9.10 | **4.26** | **2.36×** |
-| `S6_ops_dashboard_joins` (multi-table join) | 8.91 | **5.16** | 8.79 | **6.61** | 10.92 | **5.97** | **1.73×** |
-| `S7_finance_2k_rollup` (2,000-row rollup) | 43.71 | **19.15** | 40.05 | **20.96** | 50.05 | **20.82** | **2.28×** |
-| `S8_inbox_paginated` (paginated threads) | 5.17 | **4.56** | 5.07 | **4.67** | 6.14 | **4.92** | **1.13×** |
-| `S9_warm_tab_open_10q` (10 parallel queries) | 53.04 | **21.62** | 44.67 | **23.20** | 51.75 | **22.48** | **2.45×** |
-| `S10_checkout_mutation` (transactional order) | 6.59 | **4.09** | 5.70 | 5.91 | 7.35 | **5.88** | **1.61×** |
-| `S11_warehouse_scan_mutation` (stock scan) | 5.51 | **3.38** | 4.29 | 4.37 | 5.72 | **4.12** | **1.63×** |
+| `S1_full_catalog_page` (140 KB page) | 17.83 | **8.21** | 16.51 | **7.86** | 18.30 | **8.24** | **2.10×** |
+| `S2_exact_code_lookup` (indexed SKU) | 3.91 | **1.54** | 3.63 | **1.66** | 4.18 | **1.76** | **2.19×** |
+| `S3_giant_table_search` (12k SKU scan+sort) | 32.81 | **29.29** | 29.92 | **22.20** | 66.90 | **48.07** | **1.35×** |
+| `S4_heavy_400_profiles` (198 KB directory) | 19.59 | **11.00** | 19.39 | **10.08** | 20.56 | **10.79** | **1.92×** |
+| `S5_explore_spotlight` (PT-BR normalize) | 7.81 | **3.50** | 8.04 | **3.11** | 7.79 | **3.77** | **2.59×** |
+| `S6_ops_dashboard_joins` (multi-table join) | 8.79 | **3.88** | 8.44 | **4.43** | 8.69 | **4.28** | **1.91×** |
+| `S7_finance_2k_rollup` (2,000-row rollup) | 41.77 | **18.78** | 41.42 | **19.05** | 43.14 | **19.23** | **2.17×** |
+| `S8_inbox_paginated` (paginated threads) | 5.26 | **2.57** | 5.20 | **2.89** | 6.12 | **3.18** | **1.80×** |
+| `S9_warm_tab_open_10q` (10 parallel queries) | 47.36 | **21.11** | 46.77 | **21.39** | 46.22 | **21.66** | **2.19×** |
+| `S10_checkout_mutation` (transactional order) | 5.75 | **4.42** | 7.81 | **5.45** | 6.75 | **4.87** | **1.43×** |
+| `S11_warehouse_scan_mutation` (stock scan) | 4.69 | **3.34** | 4.81 | **3.85** | 5.22 | **3.77** | **1.25×** |
 
 </details>
 
@@ -253,15 +253,15 @@ Evaluated against upstream `tc39/test262` with **Kodra Apex Pure (Zero Cranelift
 
 | Test Set | Suites | Passed / Total | Pass Rate | Wall Time |
 |---|---:|---:|---:|---:|
-| Core ES2025/2026 Language & Built-ins | 18 | **33,626 / 34,362** | **97.86%** | 3.34 s |
-| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,506 / 4,547** | **99.10%** | 1.23 s |
-| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,132 / 38,909** | **98.00%** | **4.56 s** |
+| Core ES2025/2026 Language & Built-ins | 18 | **33,632 / 34,362** | **97.88%** | 2.80 s |
+| ES2025/2026 Pillars (`TypedArray`, `BigInt`, `Proxy`, `Weak*`, ESM) | 13 | **4,506 / 4,547** | **99.10%** | 1.30 s |
+| **Total Official TC39 Test262 (31 ES Suites)** | **31** | **38,138 / 38,909** | **98.02%** | **4.10 s** |
 | Pure-Rust ECMA-402 `intl402` (8 Suites) | 8 | **860 / 1,033** | **83.25%** (`89.4%` ex-Temporal) | 0.12 s |
 
 - Async (`$DONE`) conformance: **5,181 / 5,234 (`98.99%`)**.
 - **7 suites at `100.00%`**: `Boolean`, `Math`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `Uint8Array`, `Reflect` (plus `GeneratorPrototype` **`61/61 = 100.00%`**).
-- **Tier-3 Stress Parity (`KODRA_TURBO=all`):** **38,132 / 38,909 (`98.00%`)** — **ZERO regressions** even when forcing every eligible function through `kodra-turbo` CFG-SSA + PEA v6!
-- Workspace test suite (`cargo nextest run --release --workspace`): **782 / 782 PASS** across all **15 crates** (**0 compiler warnings**, including **85 / 85 `kodra-turbo`** tests & **160** deterministic fuzz programs).
+- **Tier-3 Stress Parity (`KODRA_TURBO=all`):** **38,138 / 38,909 (`98.02%`)** — **+6 new passes & ZERO regressions** even when forcing every eligible function through `kodra-turbo` CFG-SSA + PEA v6!
+- Workspace test suite (`cargo nextest run --release --workspace`): **830 / 830 PASS** across all **15 crates** (**0 compiler warnings**, including **105 / 105 `kodra-turbo`** tests, **14** cross-request isolation tests, and **160** deterministic fuzz programs).
 
 <details>
 <summary><strong>View per-suite breakdown (all 39 TC39 Test262 suites on v0.12.0 4-Tier Turbo Zero-Cranelift)</strong></summary>
@@ -373,7 +373,7 @@ Evaluated against upstream `tc39/test262` with **Kodra Apex Pure (Zero Cranelift
 ## Reproducing Benchmarks & Tests
 
 ```bash
-# Run all 782 workspace tests across all 15 crates (0 warnings)
+# Run all 830 workspace tests across all 15 crates (0 warnings)
 cargo nextest run --release --workspace
 
 # Run the 20-benchmark suite against Node (V8) & Bun (JSC) on 4-Tier Zero-Cranelift

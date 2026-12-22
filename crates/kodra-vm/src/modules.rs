@@ -388,6 +388,23 @@ pub struct ModuleState {
     helpers: Option<ModuleNativeHelpers>,
 }
 
+/// Everything [`ModuleState`] owns except the embedder's loader. Object ids and cell indices in it
+/// are only meaningful next to the heap they were captured with, so `BaseRuntimeImage` and
+/// `RequestCheckpoint` always store and restore the whole set together.
+#[derive(Clone)]
+pub(crate) struct ModuleStateSnapshot {
+    cache: FxHashMap<String, u32>,
+    active_stack: Vec<String>,
+    meta_cache: FxHashMap<String, u32>,
+    env_roots: Vec<u32>,
+    records: FxHashMap<String, ModuleRecord>,
+    cells: Vec<BindingCell>,
+    ns_cells: FxHashMap<u32, usize>,
+    error_holder_oid: Option<u32>,
+    helpers: Option<ModuleNativeHelpers>,
+    all_evaluated: bool,
+}
+
 impl ModuleState {
     pub fn gc_root_objects(&self) -> impl Iterator<Item = u32> + '_ {
         self.cache
@@ -396,6 +413,68 @@ impl ModuleState {
             .chain(self.meta_cache.values().copied())
             .chain(self.env_roots.iter().copied())
             .chain(self.error_holder_oid.into_iter())
+    }
+
+    pub(crate) fn snapshot(&self) -> ModuleStateSnapshot {
+        ModuleStateSnapshot {
+            cache: self.cache.clone(),
+            active_stack: self.active_stack.clone(),
+            meta_cache: self.meta_cache.clone(),
+            env_roots: self.env_roots.clone(),
+            records: self.records.clone(),
+            cells: self.cells.clone(),
+            ns_cells: self.ns_cells.clone(),
+            error_holder_oid: self.error_holder_oid,
+            helpers: self.helpers,
+            all_evaluated: self
+                .records
+                .values()
+                .all(|r| r.state == ModuleEvalState::Evaluated),
+        }
+    }
+
+    /// Roll back to `snap`, copying only the tables that moved.
+    ///
+    /// `graph_touched` must be `true` when a module was linked or evaluated since `snap` was last
+    /// current (`Vm::module_graph_dirty`), or when `snap` is not the state this VM last captured or
+    /// restored: equal lengths prove nothing in either case.
+    pub(crate) fn restore(&mut self, snap: &ModuleStateSnapshot, graph_touched: bool) {
+        if graph_touched || self.cache.len() != snap.cache.len() {
+            self.cache.clone_from(&snap.cache);
+        }
+        if graph_touched || self.meta_cache.len() != snap.meta_cache.len() {
+            self.meta_cache.clone_from(&snap.meta_cache);
+        }
+        if self.env_roots != snap.env_roots {
+            self.env_roots.clone_from(&snap.env_roots);
+        }
+        if graph_touched || !snap.all_evaluated || self.records.len() != snap.records.len() {
+            self.records.clone_from(&snap.records);
+        }
+        if graph_touched || self.ns_cells.len() != snap.ns_cells.len() {
+            self.ns_cells.clone_from(&snap.ns_cells);
+        }
+        if self.active_stack != snap.active_stack {
+            self.active_stack.clone_from(&snap.active_stack);
+        }
+        self.error_holder_oid = snap.error_holder_oid;
+        self.helpers = snap.helpers;
+
+        let n = snap.cells.len();
+        if graph_touched || self.cells.len() < n {
+            self.cells.clone_from(&snap.cells);
+            return;
+        }
+        self.cells.truncate(n);
+        for (cur, saved) in self.cells.iter_mut().zip(&snap.cells) {
+            if cur.initialized != saved.initialized
+                || cur.materialized != saved.materialized
+                || cur.ns_targets.len() != saved.ns_targets.len()
+                || cur.imp_targets.len() != saved.imp_targets.len()
+            {
+                cur.clone_from(saved);
+            }
+        }
     }
 }
 
@@ -1376,6 +1455,7 @@ fn link_batch(
     batch: &[ParsedModule],
     helpers: ModuleNativeHelpers,
 ) -> Result<Vec<ModuleLinkInfo>, Value> {
+    vm.module_graph_dirty = true;
     let default_slot_atom = vm.interner.intern("\x01default");
     let eval_atom = vm.interner.intern("eval");
     let mut infos: Vec<ModuleLinkInfo> = Vec::with_capacity(batch.len());
@@ -2221,6 +2301,7 @@ struct TarjanEvalState {
 }
 
 fn evaluate_module_entry(vm: &mut Vm, mod_id: &str) -> Result<(), Value> {
+    vm.module_graph_dirty = true;
     let mut state = TarjanEvalState {
         next_index: 0,
         dfs_index: FxHashMap::default(),

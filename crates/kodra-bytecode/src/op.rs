@@ -224,7 +224,8 @@ impl PicEntry {
 /// States:
 /// - `0`: uninitialized
 /// - `1`: monomorphic own property (`shape_id`, `slot`)
-/// - `2`: monomorphic shape transition (`shape_id -> target_shape_id`, `slot`)
+/// - `2`: monomorphic shape transition (`shape_id -> target_shape_id`, `slot`), valid only while
+///   `transition_epoch` is current
 /// - `3`: monomorphic prototype property (`shape_id`, `proto_obj`, `slot`)
 /// - `4`: polymorphic 2..=4 entries (`entries[0..pic_len]`)
 /// - `255`: megamorphic (> 4 shapes)
@@ -237,6 +238,9 @@ pub struct PropIc {
     pub state: u8,
     pub pic_len: u8,
     pub proto_obj: u32,
+    /// `Vm::proto_epoch` under which every transition in this cache was recorded (`0` = none).
+    /// A prototype that gains a setter or a read-only property makes the plain store wrong.
+    pub transition_epoch: u32,
     pub entries: [PicEntry; PIC_MAX],
 }
 
@@ -251,6 +255,7 @@ impl PropIc {
             state: 0,
             pic_len: 0,
             proto_obj: u32::MAX,
+            transition_epoch: 0,
             entries: [PicEntry::EMPTY; PIC_MAX],
         }
     }

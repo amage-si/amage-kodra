@@ -1910,3 +1910,517 @@ globalThis.__poly = poly;
         call_global(&mut vm_ref, "resumoCobranca", &[poly_ref])
     );
 }
+
+#[test]
+fn e2e_string_length_and_char_code_at_validate_field_zero_deopt() {
+    // Regression test for Convex `validateObjectField(fieldName)`:
+    // A string with `.length` + `.startsWith` + `.charCodeAt` + indexed `s[0]` MUST NOT speculate
+    // `GuardObjPtr + GuardDenseArray` (which caused 100% deopt storms on every document field!).
+    let src = r#"
+function validateField(s) {
+  if (s.length > 1024) return -1;
+  if (s.startsWith("$")) return -2;
+  let sum = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 32 || c >= 127) return -3;
+    sum += c;
+  }
+  return s[0] === "_" ? sum + 1 : sum;
+}
+validateField("_id");
+validateField("catalogSku");
+validateField("priceCents");
+"#;
+
+    let mut vm_ref = run_interp_vm(src);
+    let mut vm_t3 = build_turbo_vm(src, &["validateField"]);
+    let deopts_before = vm_t3.jit_stats.jit_deopts;
+
+    for sample in ["_id", "catalogSku", "priceCents", "$bad", "ok_123", "a\x01b"] {
+        let s_t3 = vm_t3.heap.alloc_string(sample.to_owned());
+        let s_ref = vm_ref.heap.alloc_string(sample.to_owned());
+        assert_eq!(
+            call_global(&mut vm_t3, "validateField", &[Value::from_str_id(s_t3)]),
+            call_global(&mut vm_ref, "validateField", &[Value::from_str_id(s_ref)]),
+            "mismatch on validateField({sample:?})"
+        );
+    }
+    assert_eq!(
+        vm_t3.jit_stats.jit_deopts - deopts_before,
+        0,
+        "validateField on strings must run with 0 deopts!"
+    );
+}
+
+/// Run `probe()` with `fns` compiled in Tier-3 and in the pure interpreter: both must return
+/// `expected`. `setup` runs between warm-up and compilation (e.g. to age an inline cache).
+fn assert_probe_with_setup(
+    src: &str,
+    fns: &[&str],
+    expected: &str,
+    setup: impl FnOnce(&mut Vm),
+) -> Vm {
+    let want = Ok(OwnedVal::Str(expected.to_string()));
+    let mut vm_ref = run_interp_vm(src);
+    assert_eq!(call_global(&mut vm_ref, "probe", &[]), want, "interpreter");
+    let mut vm_t3 = build_turbo_vm_with_setup(src, fns, setup);
+    assert_eq!(call_global(&mut vm_t3, "probe", &[]), want, "tier-3");
+    vm_t3
+}
+
+fn assert_probe(src: &str, fns: &[&str], expected: &str) -> Vm {
+    assert_probe_with_setup(src, fns, expected, |_| {})
+}
+
+// ---- Shapes proven before a write that can change them ----
+
+#[test]
+fn e2e_element_store_by_name_forgets_the_shape_proven_before_it() {
+    // `o[k] = 7` with `k === "extra"` adds an own property that shadows the prototype's.
+    let src = r#"
+class P { constructor() { this.tag = 1; } }
+P.prototype.extra = 0;
+function f(o, k) { const t = o.tag; o[k] = 7; return o.extra + t; }
+for (let i = 0; i < 20; i++) f(new P(), "zzz");
+function probe() { return f(new P(), "zzz") + "|" + f(new P(), "extra"); }
+"#;
+    assert_probe(src, &["f"], "1|8");
+}
+
+#[test]
+fn e2e_property_store_forgets_the_shape_of_every_alias() {
+    let src = r#"
+class P { constructor() { this.tag = 1; } }
+P.prototype.extra = 0;
+function f(a, b) { const t = a.tag; b.extra = 1; return a.extra + t; }
+for (let i = 0; i < 20; i++) f(new P(), new P());
+function probe() { const o = new P(); return f(new P(), new P()) + "|" + f(o, o); }
+"#;
+    assert_probe(src, &["f"], "1|2");
+}
+
+#[test]
+fn e2e_inlined_method_sees_the_property_it_just_added_to_this() {
+    // The block after the `if` is reached both with and without the store.
+    let src = r#"
+class Lazy {
+  get2() { if (!this.cached) this.cached = 42; return this.cached; }
+}
+Lazy.prototype.cached = null;
+function run(o) { return o.get2(); }
+for (let i = 0; i < 20; i++) run(new Lazy());
+function probe() { const o = new Lazy(); return run(o) + "|" + run(o); }
+"#;
+    assert_probe(src, &["run"], "42|42");
+}
+
+#[test]
+fn e2e_inlined_callee_forgets_a_parameter_that_escapes_through_a_copy() {
+    // The register of `b` is never written nor passed on: only its copy `c` is.
+    let src = r#"
+class Box { constructor() { this.tag = 1; } }
+Box.prototype.extra = 0;
+function grow(b) { b.extra = 5; }
+class Worker {
+  use(b, g) { const t = b.tag; const c = b; g(c); return b.extra + t; }
+}
+function run(w, b, g) { return b.tag + w.use(b, g); }
+const w = new Worker();
+const nop = (x) => x;
+for (let i = 0; i < 20; i++) run(w, new Box(), nop);
+function probe() { return run(w, new Box(), nop) + "|" + run(w, new Box(), grow); }
+"#;
+    assert_probe(src, &["run"], "2|7");
+}
+
+#[test]
+fn e2e_coercion_in_an_addition_can_change_a_proven_shape() {
+    let src = r#"
+class P { constructor() { this.tag = 1; } }
+P.prototype.extra = 0;
+function f(o, v) { const t = o.tag; const s = t + v; return o.extra + s; }
+for (let i = 0; i < 20; i++) f(new P(), i);
+function probe() {
+  const o = new P();
+  return f(new P(), 1) + "|" + f(o, { valueOf() { o.extra = 5; return 1; } });
+}
+"#;
+    assert_probe(src, &["f"], "2|7");
+}
+
+#[test]
+fn e2e_inlined_method_comes_from_a_load_that_checked_the_prototype() {
+    // `o.m` is loaded through the generic cache (site aged to megamorphic), then `o.x` proves the
+    // shape of `o`: that says nothing about which `m` was loaded.
+    let src = r#"
+class A { constructor() { this.x = 1; } m(v) { return "old" + v; } }
+function run(o) { return o.m(o.x); }
+for (let i = 0; i < 20; i++) run(new A());
+function probe() {
+  const before = run(new A());
+  A.prototype.m = function (v) { return "new" + v; };
+  return before + "|" + run(new A());
+}
+"#;
+    assert_probe_with_setup(src, &["run"], "old1|new1", |vm| {
+        let idx = find_chunk_by_name(vm, "run");
+        let m = vm.interner.intern("m");
+        for ic in &mut vm.program.chunks[idx].prop_ics {
+            if ic.atom == m {
+                ic.state = 255;
+            }
+        }
+    });
+}
+
+// ---- User code inside an inlined callee runs exactly once ----
+
+#[test]
+fn e2e_getter_in_an_inlined_method_runs_once_when_a_later_guard_fails() {
+    let src = r#"
+class Counter { constructor() { this.n = 0; } get next() { return ++this.n; } }
+class Reader { read(c, o) { const v = c.next; return v + o.x; } }
+function run(r, c, o) { return r.read(c, o); }
+const r = new Reader();
+const warm = new Counter();
+for (let i = 0; i < 20; i++) run(r, warm, { x: 1 });
+function probe() {
+  const c = new Counter();
+  const got = run(r, c, { y: 0, x: 1 });
+  return got + "|" + c.n;
+}
+"#;
+    assert_probe(src, &["run"], "2|1");
+}
+
+#[test]
+fn e2e_coercions_in_an_inlined_method_run_once_when_a_later_guard_fails() {
+    let src = r#"
+class Ops {
+  add(a, b, o) { const v = a + b; return v + o.x; }
+  less(a, b, o) { const r = a < b; return (r ? 10 : 0) + o.x; }
+  loose(a, b, o) { const r = a == b; return (r ? 10 : 0) + o.x; }
+  text(a, b, o) { const s = `<${a}${b}>`; return s + o.x; }
+  mod(a, b, o) { const v = a % b; return v + o.x; }
+  bits(a, b, o) { const v = a & b; return v + o.x; }
+}
+const ops = new Ops();
+function add(a, b, o) { return ops.add(a, b, o); }
+function less(a, b, o) { return ops.less(a, b, o); }
+function loose(a, b, o) { return ops.loose(a, b, o); }
+function text(a, b, o) { return ops.text(a, b, o); }
+function mod(a, b, o) { return ops.mod(a, b, o); }
+function bits(a, b, o) { return ops.bits(a, b, o); }
+const all = [add, less, loose, text, mod, bits];
+for (let i = 1; i < 20; i++) for (const f of all) f(i, 3, { x: 1 });
+function probe() {
+  let out = "";
+  for (const f of all) {
+    let runs = 0;
+    const v = { valueOf() { runs++; return 5; }, toString() { runs++; return "T"; } };
+    out += f(v, 3, { y: 0, x: 1 }) + "," + runs + "|";
+  }
+  return out;
+}
+"#;
+    assert_probe(
+        src,
+        &["add", "less", "loose", "text", "mod", "bits"],
+        "9,1|1,1|1,1|<T3>1,1|3,1|2,1|",
+    );
+}
+
+#[test]
+fn e2e_generic_reads_in_an_inlined_method_run_once_when_a_later_guard_fails() {
+    let src = r#"
+class Ops {
+  elem(a, k, o) { const v = a[k]; return v + o.x; }
+  len(a, k, o) { const v = a.length; return v + o.x; }
+  has(a, k, o) { const v = k in a; return (v ? 10 : 0) + o.x; }
+  inst(a, k, o) { const v = a instanceof k; return (v ? 10 : 0) + o.x; }
+}
+const ops = new Ops();
+function elem(a, k, o) { return ops.elem(a, k, o); }
+function len(a, k, o) { return ops.len(a, k, o); }
+function has(a, k, o) { return ops.has(a, k, o); }
+function inst(a, k, o) { return ops.inst(a, k, o); }
+for (let i = 0; i < 20; i++) {
+  elem({ a: 1 }, "a", { x: 1 });
+  len("abc", 0, { x: 1 });
+  has({ a: 1 }, "a", { x: 1 });
+  inst({}, Object, { x: 1 });
+}
+function probe() {
+  let runs = 0;
+  const odd = { y: 0, x: 1 };
+  const spy = { get a() { runs++; return 5; }, get length() { runs++; return 7; } };
+  const trap = new Proxy({}, { has() { runs++; return true; } });
+  const kind = { [Symbol.hasInstance]() { runs++; return true; } };
+  let out = "";
+  out += elem(spy, "a", odd) + "," + runs + "|"; runs = 0;
+  out += len(spy, 0, odd) + "," + runs + "|"; runs = 0;
+  out += has(trap, "a", odd) + "," + runs + "|"; runs = 0;
+  out += inst({}, kind, odd) + "," + runs + "|";
+  return out;
+}
+"#;
+    assert_probe(
+        src,
+        &["elem", "len", "has", "inst"],
+        "6,1|8,1|11,1|11,1|",
+    );
+}
+
+#[test]
+fn e2e_early_exit_with_a_side_effect_leaves_the_other_path_speculative() {
+    // Only the path that logged may not deopt any more; the other one still can, and must.
+    let src = r#"
+class Checker {
+  constructor() { this.log = []; }
+  check(v, o) {
+    if (v < 0) { this.log.push(v); return -1; }
+    return v + o.x;
+  }
+}
+function run(c, v, o) { return c.check(v, o); }
+const warm = new Checker();
+for (let i = 0; i < 20; i++) run(warm, i - 3, { x: 1 });
+function probe() {
+  const c = new Checker();
+  return [run(c, -5, { x: 1 }), run(c, 5, { x: 1 }), run(c, 5, { y: 0, x: 2 }), run(c, -7, { y: 0, x: 2 })]
+    .join() + "|" + c.log.join();
+}
+"#;
+    assert_probe(src, &["run"], "-1,6,7,-1|-5,-7");
+}
+
+// ---- Element stores into arrays that refuse them ----
+
+#[test]
+fn e2e_element_store_respects_frozen_and_redefined_elements() {
+    let src = r#"
+"use strict";
+function put(arr, v) { arr[0] = v; return arr[0]; }
+function putTwice(arr, v, between) { arr[0] = v; between(arr); arr[0] = v + 1; return arr[0]; }
+const nop = (x) => x;
+for (let i = 0; i < 20; i++) { put([1, 2, 3], i); putTwice([1, 2, 3], i, nop); }
+function attempt(f, arr) {
+  let how = "ok";
+  try { f(arr); } catch (e) { how = e.name; }
+  return how + ":" + arr[0];
+}
+function probe() {
+  let sets = 0;
+  const readOnly = Object.defineProperty([1, 2, 3], 0, { value: 1, writable: false });
+  const accessor = Object.defineProperty([1, 2, 3], 0, { get() { return 5; }, set(v) { sets += v; } });
+  return [
+    attempt((a) => put(a, 99), [1, 2, 3]),
+    attempt((a) => put(a, 99), Object.freeze([1, 2, 3])),
+    attempt((a) => put(a, 99), readOnly),
+    attempt((a) => put(a, 99), accessor) + ":" + sets,
+    attempt((a) => put(a, 99), Object.seal([1, 2, 3])),
+    attempt((a) => put(a, 99), Object.preventExtensions([1, 2, 3])),
+    attempt((a) => putTwice(a, 50, nop), [1, 2, 3]),
+    attempt((a) => putTwice(a, 50, Object.freeze), [1, 2, 3]),
+  ].join("|");
+}
+"#;
+    assert_probe(
+        src,
+        &["put", "putTwice"],
+        "ok:99|TypeError:1|TypeError:1|ok:5:99|ok:99|ok:99|ok:51|TypeError:50",
+    );
+}
+
+#[test]
+fn e2e_coercion_between_element_stores_can_freeze_the_array() {
+    let src = r#"
+"use strict";
+function put(arr, v) { arr[0] = 1; const s = v + 1; arr[1] = s; return s; }
+for (let i = 0; i < 20; i++) put([0, 0], i);
+function probe() {
+  const a = [0, 0];
+  let how = "ok";
+  try { put(a, { valueOf() { Object.freeze(a); return 1; } }); } catch (e) { how = e.name; }
+  return how + ":" + a.join();
+}
+"#;
+    assert_probe(src, &["put"], "TypeError:1,0");
+}
+
+// ---- Operators that Tier-3 used to run on numbers only ----
+
+#[test]
+fn e2e_bitwise_ops_on_bigints_and_objects_match_the_interpreter() {
+    let src = r#"
+function and(a, b) { return a & b; }
+function or(a, b) { return a | b; }
+function xor(a, b) { return a ^ b; }
+function shl(a, b) { return a << b; }
+function shr(a, b) { return a >> b; }
+function ushr(a, b) { return a >>> b; }
+function not(a, b) { return ~a; }
+const all = [and, or, xor, shl, shr, ushr, not];
+for (let i = 0; i < 20; i++) for (const f of all) f(i, 3);
+function show(f, a, b) {
+  try { const r = f(a, b); return typeof r + " " + r; } catch (e) { return e.name; }
+}
+function probe() {
+  let runs = 0;
+  const minusOne = { valueOf() { runs++; return -1; } };
+  const big = all.map((f) => show(f, 6n, 1n)).join();
+  const mixed = all.slice(0, 6).map((f) => show(f, 6n, 1)).join();
+  const object = all.map((f) => show(f, minusOne, 0)).join();
+  const text = all.map((f) => show(f, "6", undefined)).join();
+  return [big, mixed, object, runs, text, show(and, Symbol(), 1)].join("|");
+}
+"#;
+    assert_probe(
+        src,
+        &["and", "or", "xor", "shl", "shr", "ushr", "not"],
+        "bigint 0,bigint 7,bigint 7,bigint 12,bigint 3,TypeError,bigint -7\
+         |TypeError,TypeError,TypeError,TypeError,TypeError,TypeError\
+         |number 0,number -1,number -1,number -1,number -1,number 4294967295,number 0|7\
+         |number 0,number 6,number 6,number 6,number 6,number 6,number -7\
+         |TypeError",
+    );
+}
+
+#[test]
+fn e2e_updates_after_a_side_effect_convert_text_and_keep_bigints() {
+    // After `this.z = 1` the inlined code can no longer deopt and uses the generic helpers.
+    let src = r#"
+class Box {
+  constructor(v) { this.v = v; this.z = 0; }
+  inc() { this.z = 1; let t = this.v; t++; return t; }
+  dec() { this.z = 1; let t = this.v; t--; return t; }
+  post() { this.z = 1; let t = this.v; const old = t++; return old; }
+  plus() { this.z = 1; return +this.v; }
+}
+function inc(o) { return o.inc(); }
+function dec(o) { return o.dec(); }
+function post(o) { return o.post(); }
+function plus(o) { return o.plus(); }
+const all = [inc, dec, post, plus];
+for (let i = 0; i < 20; i++) for (const f of all) f(new Box(i));
+function show(f, v) {
+  try { const r = f(new Box(v)); return typeof r + " " + r; } catch (e) { return e.name; }
+}
+function probe() {
+  return ["5", 5n, undefined, 1.5, 2147483647, { valueOf() { return "7"; } }]
+    .map((v) => all.map((f) => show(f, v)).join()).join("|");
+}
+"#;
+    assert_probe(
+        src,
+        &["inc", "dec", "post", "plus"],
+        "number 6,number 4,number 5,number 5\
+         |bigint 6,bigint 4,bigint 5,TypeError\
+         |number NaN,number NaN,number NaN,number NaN\
+         |number 2.5,number 0.5,number 1.5,number 1.5\
+         |number 2147483648,number 2147483646,number 2147483647,number 2147483647\
+         |number 8,number 6,number 7,number 7",
+    );
+}
+
+#[test]
+fn e2e_loose_equality_converts_objects_once_and_can_throw() {
+    let src = r#"
+function eq(a, b) { return a == b; }
+function neq(a, b) { return a != b; }
+for (let i = 0; i < 20; i++) { eq(i, 3); neq("a", "b"); }
+function probe() {
+  let runs = 0;
+  const five = { valueOf() { runs++; return 5; } };
+  let how = "ok";
+  try { eq({ valueOf() { throw new RangeError("no"); } }, 1); } catch (e) { how = e.name; }
+  return [eq(five, 5), eq("5", five), neq(five, 5), eq(five, five), eq(five, null), runs, how].join();
+}
+"#;
+    assert_probe(src, &["eq", "neq"], "true,true,false,true,false,3,RangeError");
+}
+
+#[test]
+fn e2e_regexp_literal_is_a_new_object_every_time_it_runs() {
+    let src = r#"
+class Rx { make() { return /a/g; } }
+const rx = new Rx();
+function two(r) { const a = r.make(); const b = r.make(); return a === b; }
+function loop(n) { let c = 0; for (let i = 0; i < n; i++) { const r = /a/g; if (r.test("a")) c++; } return c; }
+for (let i = 0; i < 20; i++) { two(rx); loop(4); }
+function probe() { return two(rx) + "|" + loop(10); }
+"#;
+    assert_probe(src, &["two", "loop"], "false|10");
+}
+
+#[test]
+fn e2e_site_that_deopted_stays_in_tier3_without_repeating_the_bet() {
+    // The first BigInt deopts; the recompiled code takes the generic helper at that site.
+    let src = r#"
+function mask(a, b) { return a & b; }
+for (let i = 0; i < 20; i++) mask(i, 3);
+function probe() { return String(mask(6n, 3n)) + "|" + mask(6, 3); }
+"#;
+    let mut vm = assert_probe(src, &["mask"], "2|2");
+    let deopts = vm.jit_stats.jit_deopts;
+    assert_eq!(deopts, 1);
+    let idx = find_chunk_by_name(&vm, "mask");
+    let mut exec_mem = ExecMem::new();
+    let mut turbo = TurboEngine::new();
+    let (jit_fn, _roots) = turbo.compile_chunk(&mut exec_mem, &vm, idx).expect("recompile");
+    vm.jit_entries[idx] = Some(jit_fn);
+    vm.jit_tiers[idx] = JIT_TIER_TURBO;
+    let want = Ok(OwnedVal::Str("2|2".to_string()));
+    for _ in 0..3 {
+        assert_eq!(call_global(&mut vm, "probe", &[]), want);
+    }
+    assert_eq!(vm.jit_stats.jit_deopts, deopts);
+    assert_eq!(vm.jit_tiers[idx], JIT_TIER_TURBO);
+}
+
+// ---- Facts that must survive, or the optimizations above them are lost ----
+
+#[test]
+fn e2e_missing_property_reads_as_undefined_until_someone_defines_it() {
+    let src = r#"
+class Def { constructor(id) { this.id = id; } }
+function read(d) { const c = d.coerce; return (c === undefined ? "none" : c) + ":" + d.id; }
+for (let i = 0; i < 20; i++) read(new Def(i));
+function probe() {
+  const plain = read(new Def(1));
+  const own = new Def(2);
+  own.coerce = "own";
+  const withOwn = read(own);
+  Def.prototype.coerce = "proto";
+  const withProto = read(new Def(3));
+  delete Def.prototype.coerce;
+  return [plain, withOwn, withProto, read(new Def(4))].join("|");
+}
+"#;
+    assert_probe(src, &["read"], "none:1|own:2|proto:3|none:4");
+}
+
+#[test]
+fn e2e_private_literal_keeps_its_shape_across_calls_and_loses_it_when_published() {
+    let src = r#"
+class Step {
+  run(p, log) { log("a"); p.n = p.n + 1; log("b"); return p; }
+  leak(p, keep) { keep(p); p.n = p.n + 1; return p; }
+}
+const step = new Step();
+function quiet(v, log) { const p = { n: v, tag: 1 }; const q = step.run(p, log); return q.n + q.tag; }
+function loud(v, keep) { const p = { n: v, tag: 1 }; const q = step.leak(p, keep); return q.n + ":" + q.late; }
+const nop = () => {};
+for (let i = 0; i < 20; i++) { quiet(i, nop); loud(i, nop); }
+function probe() {
+  let seen = "";
+  const a = quiet(1, (s) => { seen += s; });
+  const b = loud(1, nop);
+  const c = loud(1, (p) => { p.late = "L"; p.n = 10; });
+  const d = loud(1, (p) => { Object.defineProperty(p, "late", { get() { return "G"; } }); });
+  return [a, seen, b, c, d].join("|");
+}
+"#;
+    assert_probe(src, &["quiet", "loud"], "3|ab|2:undefined|11:L|2:G");
+}

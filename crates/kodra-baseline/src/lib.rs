@@ -85,6 +85,16 @@ impl BaselineJit {
         }
     }
 
+    /// Unregister generators compiled for chunks `>= chunks_len`. The registry is keyed by the
+    /// address of the bytecode, which the allocator hands to the next chunk of the same size.
+    pub fn forget_chunks_from(&mut self, chunks_len: usize) {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.obj_lit_ics
+            .retain(|c| c.gen_reg_token == 0 || (c.gen_chunk_idx as usize) < chunks_len);
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        let _ = chunks_len;
+    }
+
     /// Compile synchronous generator `chunk_idx` into Tier-1 native machine code (`BaselineGenFn` ABI).
     ///
     /// Executes directly in-place on `GeneratorData.saved_regs` (zero register copy!) with an O(1)

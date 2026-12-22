@@ -40,10 +40,10 @@
 
   <!-- Card 2: Convex C15 -->
   <rect x="28" y="180" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="202" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">CONVEX C15 · 20u–50u (ZERO V8)</text>
-  <text x="44" y="232" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="800">2.12×</text>
-  <text x="128" y="226" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">PG17 1,170 · Turso 1,267</text>
-  <text x="128" y="243" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">SQLite 1.79× · 30/30 · 0 V8</text>
+  <text x="44" y="202" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">CONVEX C15 · 50u (ZERO V8)</text>
+  <text x="44" y="232" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="800">2.66×</text>
+  <text x="128" y="226" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Turso 1,573 · PG17 1,386</text>
+  <text x="128" y="243" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">33/33 1u · 30/30 SHA · 0 V8</text>
 
   <!-- Card 3: Real-World npm Libs -->
   <rect x="28" y="268" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
@@ -54,10 +54,10 @@
 
   <!-- Card 4: Test262 -->
   <rect x="28" y="356" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="378" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">TC39 TEST262 (AUTO + ALL 0 REGR.)</text>
-  <text x="44" y="408" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" font-weight="800">98.00%</text>
-  <text x="140" y="402" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">38,132 / 38,909 (0 diff)</text>
-  <text x="140" y="419" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">782/782 tests · 85 Turbo</text>
+  <text x="44" y="378" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">TC39 TEST262 (AUTO + ALL +6 NEW)</text>
+  <text x="44" y="408" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" font-weight="800">98.02%</text>
+  <text x="140" y="402" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">38,138 / 38,909 (0 diff)</text>
+  <text x="140" y="419" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">830/830 tests · 105 Turbo</text>
 
   <!-- Right Panel: Horizontal Speedup Bar Chart -->
   <rect x="312" y="92" width="580" height="340" rx="10" fill="#161B22" stroke="#262C36"/>
@@ -114,22 +114,22 @@
   <!-- Divider -->
   <line x1="330" y1="302" x2="874" y2="302" stroke="#262C36" stroke-width="1"/>
 
-  <!-- Convex C15 Full-Stack Highlights (v0.12.0) -->
-  <!-- Row 7: C15 Warm 10q Tab SQLite = 2.45x (53.9px) -->
-  <text x="486" y="325" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">C15 · Warm 10q Tab (S9) vs V8</text>
-  <rect x="496" y="312" width="53.9" height="16" rx="4" fill="url(#geomeanGrad)"/>
-  <text x="557" y="325" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.45× SQLite (21.6ms) · 2.30× PG17</text>
+  <!-- Convex C15 Full-Stack Highlights (v0.12.0 AC Clean) -->
+  <!-- Row 7: C15 50u Turso vs SQLite+V8 = 2.66x (58.5px) -->
+  <text x="486" y="325" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">C15 · 50u Turso + Kodra (#1)</text>
+  <rect x="496" y="312" width="58.5" height="16" rx="4" fill="url(#geomeanGrad)"/>
+  <text x="561" y="325" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.66× SQLite+V8 (1,573/s · 2.39× Turso)</text>
 
-  <!-- Row 8: C15 50u PG17 vs SQLite+V8 = 2.12x (46.6px) -->
+  <!-- Row 8: C15 50u PG17 vs PG17+V8 = 2.20x (48.4px) -->
   <text x="486" y="353" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · 50u Postgres 17 + Kodra</text>
-  <rect x="496" y="340" width="46.6" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="550" y="353" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.12× SQLite+V8 (1,170 req/s · -51.8% p95)</text>
+  <rect x="496" y="340" width="48.4" height="16" rx="4" fill="url(#kodraGrad)"/>
+  <text x="551" y="353" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.20× PG17+V8 (1,386/s · -60.6% p95)</text>
 
-  <!-- Row 9: C15 20u Turso vs Turso+V8 = 2.07x (45.5px) -->
-  <text x="486" y="381" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · 20u Turso / 50u SQLite</text>
-  <rect x="496" y="368" width="45.5" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="549" y="381" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.07× Turso (1,267/s) · 1.79× SQLite (988/s)</text>
+  <!-- Row 9: C15 Warm 10q Tab SQLite = 2.24x (49.3px) -->
+  <text x="486" y="381" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · Warm 10q Tab / S4 (400p)</text>
+  <rect x="496" y="368" width="49.3" height="16" rx="4" fill="url(#kodraGrad)"/>
+  <text x="552" y="381" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.24× Tab (21.1ms) · S4 10.1ms (33/33)</text>
 
   <!-- Footer -->
-  <text x="28" y="468" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">15 Rust crates (~367k LOC · 27k kodra-turbo) · 0% Cranelift default · 13.11× cold TS · 782/782 tests · 0 warnings · Apache-2.0</text>
+  <text x="28" y="468" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">15 Rust crates (~370k LOC · 28k kodra-turbo) · 0% Cranelift default · 13.11× cold TS · 830/830 tests · 0 warnings · Apache-2.0</text>
 </svg>

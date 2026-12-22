@@ -490,7 +490,7 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                     Some(Op::I32ToF64 { val: inner }) => FoldAction::ReplaceWith(inner),
                     _ => FoldAction::None,
                 },
-                Op::TruncToI32 { val } => match def_op(func, val) {
+                Op::TruncToI32 { val, .. } => match def_op(func, val) {
                     Some(Op::BoxI32 { val: inner }) => FoldAction::ReplaceWith(inner),
                     Some(Op::BoxF64 { val: inner }) => match const_f64(func, inner) {
                         Some(f) => FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f))),
@@ -1087,7 +1087,7 @@ fn fold_round(func: &mut TurboFunc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{DeoptState, ValueRange};
+    use crate::ir::{DeoptId, DeoptState, ValueRange};
     use crate::verify::verify_func;
 
     fn count_op(func: &TurboFunc, pred: impl Fn(&Op) -> bool) -> usize {
@@ -1232,7 +1232,14 @@ mod tests {
         let (_, c_f) = f.push_inst(entry, Op::ConstF64(4.75f64.to_bits()), 8);
         let (_, fl) = f.push_inst(entry, Op::FloorF64 { val: c_f }, 9);
         let (_, bfl) = f.push_inst(entry, Op::BoxF64 { val: fl }, 10);
-        let (_, tr) = f.push_inst(entry, Op::TruncToI32 { val: bfl }, 11);
+        let (_, tr) = f.push_inst(
+            entry,
+            Op::TruncToI32 {
+                val: bfl,
+                deopt: DeoptId::NONE,
+            },
+            11,
+        );
         let (_, out) = f.push_inst(entry, Op::BoxI32 { val: tr }, 12);
         let _ = (eq_true, eq_null, eq_neg0);
         f.push_inst(entry, Op::Return { val: out }, 13);

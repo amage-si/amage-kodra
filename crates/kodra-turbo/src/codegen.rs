@@ -7,6 +7,7 @@
 //! - 1-instruction direct slot loads (`mov dst, [obj_ptr + off]`) and SSE2 math (`addsd`/`mulsd`).
 //! - Deduplicated cold speculative deopt stubs calling `jit_v06_helpers::jit_deopt_resume`.
 
+use crate::effects::is_known_coercible_prim;
 use crate::ir::{
     BlockId, DeoptId, DeoptMatVal, FloatCc, InstId, IntCc, Op, Repr, TurboFunc, ValueId,
     ValueRange, VirtualDeoptKind,
@@ -1696,6 +1697,18 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Jump to `dlbl` unless `val` is a primitive that coerces without user code
+    /// (`val < TAG_OBJ`). Emits nothing when that is already proven. Clobbers `SCRATCH_GPR1`.
+    fn emit_coercible_prim_check(&mut self, val: ValueId, dlbl: Label) {
+        if is_known_coercible_prim(self.func, val, &FxHashSet::default()) {
+            return;
+        }
+        self.load_gpr(SCRATCH_GPR1, val);
+        self.a.shr_ri(SCRATCH_GPR1, 48);
+        self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+        self.a.jcc(Cc::Ae, dlbl);
+    }
+
     /// Emit one SSA instruction.
     fn emit_inst(&mut self, iid: InstId, next_bb: Option<BlockId>) -> Result<(), String> {
         let inst = self.func.insts[iid.idx()];
@@ -1762,6 +1775,10 @@ impl<'a> Emitter<'a> {
                 }
             }
             Op::LoadConstStr {
+                chunk_idx,
+                const_idx,
+            }
+            | Op::NewRegExp {
                 chunk_idx,
                 const_idx,
             } => {
@@ -2174,6 +2191,10 @@ impl<'a> Emitter<'a> {
                     .cmp_m32_i(SCRATCH_GPR1, CHDR_CHUNK_IDX_OFF, chunk_idx as i32);
                 self.a.jcc(Cc::Ne, dlbl);
             }
+            Op::GuardCoerciblePrim { val, deopt } => {
+                let dlbl = self.deopt_label(deopt);
+                self.emit_coercible_prim_check(val, dlbl);
+            }
             Op::ToBool { val } => {
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -2253,11 +2274,12 @@ impl<'a> Emitter<'a> {
                     self.store_gpr32(res, dst);
                 }
             }
-            Op::TruncToI32 { val } => {
-                // Zero-deopt exact JS `ToInt32(val)`:
+            Op::TruncToI32 { val, deopt } => {
+                // Exact JS `ToInt32(val)`:
                 // 1. TAG_INT -> 2 instructions (`mov32`)
                 // 2. Finite in-range `f64` (`< TAG_INT`, cvttsd2si != 0x8000_0000) -> 4 SSE2 insns
-                // 3. Out-of-range `f64` (>= 2^31) / NaN / non-number -> cold `jit_to_i32`!
+                // 3. Out-of-range `f64` (>= 2^31) / NaN / other primitive -> cold `jit_to_i32`!
+                // 4. Object, symbol, BigInt -> deopt (checked only on the cold path).
                 let try_f64 = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -2288,6 +2310,10 @@ impl<'a> Emitter<'a> {
 
                 self.a.enter_cold();
                 self.a.bind_label(slow);
+                if deopt.is_some() {
+                    let dlbl = self.deopt_label(deopt);
+                    self.emit_coercible_prim_check(val, dlbl);
+                }
                 let mask = self
                     .ra
                     .live_across_inst
@@ -2299,14 +2325,6 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
                     .call_abs(jit_helpers::jit_to_i32 as *const () as usize);
-                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
-                // Check pending exception (e.g. `valueOf()` threw!).
-                self.a.cmp_m64_i(Reg::Rbx, std::mem::offset_of!(Vm, pending_exception_bits) as i32, 0);
-                let no_exc = self.a.create_label();
-                self.a.jcc(Cc::E, no_exc);
-                self.a.mov_r_imm64(Reg::Rax, JIT_EXCEPTION_BITS);
-                self.a.jmp(self.epilogue_lbl);
-                self.a.bind_label(no_exc);
                 self.a.mov32_rr(SCRATCH_GPR0, Reg::Rax);
                 self.restore_caller_saved(mask);
                 if dst != SCRATCH_GPR0 {
@@ -2798,7 +2816,12 @@ impl<'a> Emitter<'a> {
             }
 
             // ---- Generic Tagged JS Ops (Inline Fast Path + Cold Helper) ----
-            Op::GenericAdd { a, b, .. } => {
+            Op::GenericAdd {
+                a,
+                b,
+                deopt,
+                prims_only,
+            } => {
                 // Fast inline path for i32+i32 -> i32 (no overflow); cold C-ABI `jit_add` otherwise!
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -2827,6 +2850,11 @@ impl<'a> Emitter<'a> {
 
                 self.a.enter_cold();
                 self.a.bind_label(slow);
+                if prims_only {
+                    let dlbl = self.deopt_label(deopt);
+                    self.emit_coercible_prim_check(a, dlbl);
+                    self.emit_coercible_prim_check(b, dlbl);
+                }
                 let mask = self
                     .ra
                     .live_across_inst
@@ -2916,7 +2944,7 @@ impl<'a> Emitter<'a> {
                 self.emit_c_call_raw(
                     iid,
                     res,
-                    turbo_bitop as *const () as usize,
+                    jit_helpers::jit_bit_op as *const () as usize,
                     true,
                     |e, mask| {
                         e.load_arg_from_saved(Reg::Rsi, a, mask);
@@ -2930,13 +2958,25 @@ impl<'a> Emitter<'a> {
                 self.emit_c_call_raw(
                     iid,
                     res,
-                    turbo_bitnot as *const () as usize,
+                    jit_helpers::jit_bit_not as *const () as usize,
                     true,
                     |e, mask| {
                         e.load_arg_from_saved(Reg::Rsi, val, mask);
                         e.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     },
                 );
+            }
+            Op::GenericIncDec { val, delta } => {
+                let addr = if delta == 0 {
+                    jit_helpers::jit_to_numeric as *const () as usize
+                } else {
+                    jit_helpers::jit_inc_dec as *const () as usize
+                };
+                self.emit_c_call_raw(iid, res, addr, true, |e, mask| {
+                    e.load_arg_from_saved(Reg::Rsi, val, mask);
+                    e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    e.a.mov_r_imm32(Reg::Rdx, delta as u32);
+                });
             }
             Op::GenericStrictEq { a, b, .. } | Op::GenericStrictNeq { a, b, .. } => {
                 let is_neq = matches!(inst.op, Op::GenericStrictNeq { .. });
@@ -3115,10 +3155,35 @@ impl<'a> Emitter<'a> {
                     );
                 }
             }
-            Op::GenericLt { a, b, .. }
-            | Op::GenericLte { a, b, .. }
-            | Op::GenericGt { a, b, .. }
-            | Op::GenericGte { a, b, .. } => {
+            Op::GenericLt {
+                a,
+                b,
+                deopt,
+                prims_only,
+            }
+            | Op::GenericLte {
+                a,
+                b,
+                deopt,
+                prims_only,
+            }
+            | Op::GenericGt {
+                a,
+                b,
+                deopt,
+                prims_only,
+            }
+            | Op::GenericGte {
+                a,
+                b,
+                deopt,
+                prims_only,
+            } => {
+                if prims_only {
+                    let dlbl = self.deopt_label(deopt);
+                    self.emit_coercible_prim_check(a, dlbl);
+                    self.emit_coercible_prim_check(b, dlbl);
+                }
                 let (swap, is_lte) = match inst.op {
                     Op::GenericLt { .. } => (false, false),
                     Op::GenericLte { .. } => (false, true),
@@ -3308,6 +3373,11 @@ impl<'a> Emitter<'a> {
             } => {
                 let dlbl = self.deopt_label(deopt);
                 let pr = self.ensure_gpr(obj_ptr, SCRATCH_GPR0);
+                // Frozen arrays or arrays with own element metadata (`writable: false` / accessors)
+                // MUST deopt to `SetElemGeneric`; sealed/non-extensible writable arrays stay fast!
+                self.a
+                    .test_m8_i(pr, OBJ_FLAGS_OFF, FLAG_FROZEN | FLAG_HAS_OWN_META);
+                self.a.jcc(Cc::Ne, dlbl);
                 self.a.mov_rm32(SCRATCH_GPR1, pr, OBJ_EXTRA_OFF);
                 // CoW empty array (`extra == 0`) -> deopt to grow cleanly!
                 self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
@@ -3529,6 +3599,55 @@ impl<'a> Emitter<'a> {
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
                 self.a.jcc(Cc::E, self.epilogue_lbl);
                 self.a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+                self.restore_caller_saved(mask);
+                self.a.jmp(done);
+                self.a.leave_cold();
+            }
+
+            Op::LoadLength { obj, deopt } => {
+                let dlbl = self.deopt_label(deopt);
+                let not_obj = self.a.create_label();
+                let done = self.a.create_label();
+                let vr = self.ensure_gpr(obj, SCRATCH_GPR0);
+                self.a.mov_rr(SCRATCH_GPR1, vr);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, not_obj);
+                self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+                self.a.jcc(Cc::Ne, dlbl);
+                self.a.mov32_rr(SCRATCH_GPR1, vr);
+                self.a.shl_ri(SCRATCH_GPR1, 6);
+                self.a.add_rr(SCRATCH_GPR1, Reg::R12);
+                self.a
+                    .cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Array as u8);
+                self.a.jcc(Cc::Ne, dlbl);
+                self.a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+                self.a.jcc(Cc::Ne, dlbl);
+                self.a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_EXTRA_OFF);
+                self.a.shl_ri(SCRATCH_GPR1, 4); // * 16 (sizeof ArrayHeader)
+                self.a
+                    .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+                self.a.bind_label(done);
+                self.store_gpr32(res, SCRATCH_GPR0);
+
+                self.a.enter_cold();
+                self.a.bind_label(not_obj);
+                self.a.cmp32_ri(SCRATCH_GPR1, TAG_STR_HI);
+                self.a.jcc(Cc::Ne, dlbl);
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.save_caller_saved(mask);
+                self.load_arg_from_saved(Reg::Rsi, obj, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(jit_fastpaths::jit_str_length_fast as *const () as usize);
+                self.a.mov32_rr(SCRATCH_GPR0, Reg::Rax);
                 self.restore_caller_saved(mask);
                 self.a.jmp(done);
                 self.a.leave_cold();
@@ -4724,63 +4843,42 @@ extern "C" fn turbo_not(vm: *mut Vm, val_bits: u64) -> u64 {
     Value::from_bool(!truthy).bits()
 }
 
-extern "C" fn turbo_eq(vm: *mut Vm, a: u64, b: u64, is_neq: u32) -> u64 {
-    let eq = jit_helpers::jit_abstract_eq(vm, a, b) != 0;
-    let vm_ref = unsafe { &*vm };
-    if vm_ref.pending_exception_bits != 0 {
-        return JIT_EXCEPTION_BITS;
+/// Run a comparison and box its result. Converting an object (or building the error) runs code
+/// that can move the VM's tables, so the pointers cached for JIT code are refreshed.
+#[inline]
+fn turbo_compare(
+    vm: *mut Vm,
+    a: u64,
+    b: u64,
+    compare: impl FnOnce(&mut Vm, Value, Value) -> Result<bool, Value>,
+) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let (a, b) = (Value::from_bits(a), Value::from_bits(b));
+    let res = compare(vm, a, b);
+    if a.is_obj() || b.is_obj() || res.is_err() {
+        vm.sync_jit_ptrs();
     }
-    Value::from_bool(if is_neq != 0 { !eq } else { eq }).bits()
+    match res {
+        Ok(r) => Value::from_bool(r).bits(),
+        Err(e) => {
+            vm.pending_exception_bits = e.bits();
+            JIT_EXCEPTION_BITS
+        }
+    }
+}
+
+extern "C" fn turbo_eq(vm: *mut Vm, a: u64, b: u64, is_neq: u32) -> u64 {
+    turbo_compare(vm, a, b, |vm, a, b| {
+        vm.try_abstract_eq(a, b).map(|eq| eq != (is_neq != 0))
+    })
 }
 
 extern "C" fn turbo_lt(vm: *mut Vm, a: u64, b: u64) -> u64 {
-    let vm = unsafe { &mut *vm };
-    match vm.try_lt_values(Value::from_bits(a), Value::from_bits(b)) {
-        Ok(r) => Value::from_bool(r).bits(),
-        Err(e) => {
-            vm.pending_exception_bits = e.bits();
-            JIT_EXCEPTION_BITS
-        }
-    }
+    turbo_compare(vm, a, b, Vm::try_lt_values)
 }
 
 extern "C" fn turbo_lte(vm: *mut Vm, a: u64, b: u64) -> u64 {
-    let vm = unsafe { &mut *vm };
-    match vm.try_lte_values(Value::from_bits(a), Value::from_bits(b)) {
-        Ok(r) => Value::from_bool(r).bits(),
-        Err(e) => {
-            vm.pending_exception_bits = e.bits();
-            JIT_EXCEPTION_BITS
-        }
-    }
-}
-
-extern "C" fn turbo_bitop(vm: *mut Vm, a: u64, b: u64, kind: u32) -> u64 {
-    let ai = jit_helpers::jit_to_i32(vm, a);
-    let vm_ref = unsafe { &*vm };
-    if vm_ref.pending_exception_bits != 0 {
-        return JIT_EXCEPTION_BITS;
-    }
-    let bi = jit_helpers::jit_to_i32(vm, b);
-    if vm_ref.pending_exception_bits != 0 {
-        return JIT_EXCEPTION_BITS;
-    }
-    let res = match kind {
-        0 => Value::from_int(ai & bi),
-        1 => Value::from_int(ai | bi),
-        2 => Value::from_int(ai ^ bi),
-        3 => Value::from_int(ai.wrapping_shl((bi as u32) & 31)),
-        4 => Value::from_int(ai.wrapping_shr((bi as u32) & 31)),
-        _ => {
-            let u = (ai as u32).wrapping_shr((bi as u32) & 31);
-            if u <= i32::MAX as u32 {
-                Value::from_int(u as i32)
-            } else {
-                Value::from_f64(u as f64)
-            }
-        }
-    };
-    res.bits()
+    turbo_compare(vm, a, b, Vm::try_lte_values)
 }
 
 extern "C" fn turbo_create_closure_parent_uvs(vm: *mut Vm, target_chunk: u32) -> u64 {
@@ -4800,15 +4898,6 @@ extern "C" fn turbo_create_closure_parent_uvs(vm: *mut Vm, target_chunk: u32) ->
     vm.init_closure_proto(oid, target_chunk as usize);
     vm.sync_jit_ptrs();
     Value::from_obj_id(oid).bits()
-}
-
-extern "C" fn turbo_bitnot(vm: *mut Vm, a: u64) -> u64 {
-    let ai = jit_helpers::jit_to_i32(vm, a);
-    let vm_ref = unsafe { &*vm };
-    if vm_ref.pending_exception_bits != 0 {
-        return JIT_EXCEPTION_BITS;
-    }
-    Value::from_int(!ai).bits()
 }
 
 extern "C" fn turbo_call_js_ic_fill(

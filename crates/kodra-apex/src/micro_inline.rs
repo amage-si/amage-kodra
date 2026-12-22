@@ -1227,6 +1227,10 @@ fn plan_sites_recursive(
         let mut next_active = Vec::with_capacity(active_chunks.len() + 1);
 
         for cand in &cands {
+            // The guards identify a callee by chunk index, which a restore reassigns.
+            if vm.is_request_chunk(cand.callee_chunk_idx) {
+                continue;
+            }
             let Some(callee_ch) = vm.program.chunks.get(cand.callee_chunk_idx) else {
                 continue;
             };

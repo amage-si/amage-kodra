@@ -21720,6 +21720,11 @@ impl JitBackend for LazyCraneliftJit {
             .ok()
             .map(|c| (c.func, c.num_regs))
     }
+
+    fn on_chunks_truncated(&mut self, chunks_len: usize) {
+        self.defer_counts.retain(|&c, _| c < chunks_len);
+        self.baseline.forget_chunks_from(chunks_len);
+    }
 }
 
 impl JitBackend for CraneliftJit {

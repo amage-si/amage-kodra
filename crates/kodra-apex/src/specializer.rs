@@ -5564,7 +5564,7 @@ impl<'a> Specializer<'a> {
                     sample: None,
                 });
             }
-            if std::env::var_os("KODRA_APEX_DEBUG").is_some() {
+            if crate::apex_debug() {
                 if let AVal::VirtualClosure(vcid) = cb {
                     let cc = self.vclosures[vcid as usize].chunk_idx;
                     let ch = &self.vm.program.chunks[cc as usize];

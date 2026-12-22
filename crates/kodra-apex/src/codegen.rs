@@ -9,7 +9,7 @@ use crate::helpers::{
     apex_dispatch_1, apex_dispatch_2, apex_dispatch_n, apex_map_dense_array_self_n,
     apex_materialize_array, apex_materialize_obj, apex_num_binop_f64, apex_num_cmp_f64,
     apex_str_len, ApexTraceFn, DispatchEntry, ShapeDispatchTable, KEY_ARGC_N_BASE,
-    KEY_ARRAY_SENTINEL, PINNED_THIS_OID_LIMIT,
+    KEY_ARRAY_SENTINEL, PINNED_THIS_OID_LIMIT, TBL_FLAG_PRIM_TRAMP_STALE,
 };
 use crate::ir::{
     ApexTrace, IrId, IrOp, NumCmpOp, PrologueGuard, ValueType, APEX_DEOPT_BITS, PRIM_ID_JSON,
@@ -52,6 +52,7 @@ const VM_MAX_HEAP_BYTES_OFF: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, max_heap_bytes)) as i32;
 
 const TBL_LEN_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, len) as i32;
+const TBL_FLAGS_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, flags) as i32;
 const TBL_FALLBACK_JIT_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, fallback_jit) as i32;
 const TBL_ENTRIES_OFF: i32 = std::mem::offset_of!(ShapeDispatchTable, entries) as i32;
 
@@ -1747,6 +1748,9 @@ pub fn emit_dispatch_trampoline_v2(
 
         if prim_mode == PRIM_ID_SAFE_JSON {
             a.bind_label(safe_prim_ret);
+            a.mov_r_imm64(Reg::R11, table_ptr as u64);
+            a.test_m8_i(Reg::R11, TBL_FLAGS_OFF, TBL_FLAG_PRIM_TRAMP_STALE);
+            a.jcc(Cc::Ne, slow);
             // Verify all `prim_guards` using ONLY Rax/R9/R10/R11 (keeping Rdi/Rsi/Rdx/Rcx/R8 intact!).
             for g in prim_guards {
                 match *g {

@@ -450,6 +450,12 @@ pub struct ShapeTable {
     clean_variants: FxHashMap<ShapeId, ShapeId>,
     attr_add_transitions: FxHashMap<(ShapeId, Atom, u8), ShapeId>,
     attr_mod_transitions: FxHashMap<(ShapeId, u16, u8), ShapeId>,
+    /// First object id that does not belong to the active `RequestCheckpoint` (`u32::MAX` = none).
+    local_proto_wm: u32,
+    /// `true` once a shape hanging off a request-local prototype (`proto >= local_proto_wm`) was
+    /// requested. Shapes outlive the request while that prototype's object id is recycled, so
+    /// every `proto_epoch`-guarded cache has to be invalidated when the request is rolled back.
+    local_proto_linked: bool,
 }
 
 impl Default for ShapeTable {
@@ -469,6 +475,8 @@ impl ShapeTable {
             clean_variants: FxHashMap::default(),
             attr_add_transitions: FxHashMap::default(),
             attr_mod_transitions: FxHashMap::default(),
+            local_proto_wm: u32::MAX,
+            local_proto_linked: false,
         };
         // Shape 0: empty object with null prototype (patched/replaced once Object.prototype exists)
         table.root_for_proto(INVALID_OBJ);
@@ -487,8 +495,30 @@ impl ShapeTable {
         self.root_by_proto.keys().copied()
     }
 
+    /// Start tracking prototypes allocated from object id `wm` onwards as request-local.
+    pub(crate) fn set_local_proto_watermark(&mut self, wm: u32) {
+        self.local_proto_wm = wm;
+        self.local_proto_linked = false;
+    }
+
+    /// `true` iff any shape was linked to a request-local prototype since the watermark was set.
+    #[inline]
+    pub(crate) fn local_proto_linked(&self) -> bool {
+        self.local_proto_linked
+    }
+
+    /// Every way of obtaining a shape for a *new* `(proto, layout)` pair goes through
+    /// `root_for_proto` or `with_proto`, so noting the link in both is exhaustive.
+    #[inline(always)]
+    fn note_proto_link(&mut self, proto: u32) {
+        if proto >= self.local_proto_wm && proto != INVALID_OBJ {
+            self.local_proto_linked = true;
+        }
+    }
+
     #[inline]
     pub fn root_for_proto(&mut self, proto: u32) -> ShapeId {
+        self.note_proto_link(proto);
         if let Some(&id) = self.root_by_proto.get(&proto) {
             return id;
         }
@@ -798,6 +828,7 @@ impl ShapeTable {
         if self.shapes[from as usize].proto == new_proto {
             return from;
         }
+        self.note_proto_link(new_proto);
         if let Some(ref rare) = self.shapes[from as usize].rare {
             if let Some(ref map) = rare.proto_transitions {
                 if let Some(&cached) = map.get(&new_proto) {

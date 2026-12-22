@@ -287,7 +287,8 @@ pub enum Op {
     LoadArg { index: u16 },
     /// Load root `this_bits`.
     LoadThis,
-    /// GC-safe constant pool load (`jit_load_const(vm, chunk_idx, const_idx)`).
+    /// GC-safe constant pool load of a string (`ValueType::String`) or BigInt
+    /// (`jit_load_const(vm, chunk_idx, const_idx)`).
     LoadConstStr { chunk_idx: u32, const_idx: u32 },
     /// Load VM global variable by `Atom` (`deopt.is_some()` => 5-insn inline `global_slots_ptr`
     /// fast path with `SideEffect::ReadHeap` and zero C-ABI calls; `DeoptId::NONE` => full `jit_get_global`).
@@ -328,9 +329,13 @@ pub enum Op {
     I32ToF64 { val: ValueId },
     /// Truncate raw `Float64` -> raw `Int32` (JS `ToInt32`).
     F64ToI32 { val: ValueId },
-    /// Exact zero-deopt JS `ToInt32(val)` (2 instructions for `Int32`, 4 SSE2 instructions for
-    /// in-range `Float64`, cold `jit_to_i32` for out-of-range `f64`/objects!).
-    TruncToI32 { val: ValueId },
+    /// Exact JS `ToInt32(val)` for primitives (2 instructions for `Int32`, 4 SSE2 instructions for
+    /// in-range `Float64`, cold `jit_to_i32` for out-of-range `f64`, strings, bools and nullish).
+    /// Deopts on objects, symbols and BigInts; `DeoptId::NONE` => `val` is a proven primitive.
+    TruncToI32 { val: ValueId, deopt: DeoptId },
+    /// Deopts on objects, symbols and BigInts (`val >= TAG_OBJ`): past it, coercing `val` cannot
+    /// run user code or throw.
+    GuardCoerciblePrim { val: ValueId, deopt: DeoptId },
     /// Box raw `Int32` -> `TAG_INT` `Tagged`.
     BoxI32 { val: ValueId },
     /// Box raw `Float64` -> canonical IEEE-754 `Tagged`.
@@ -376,7 +381,9 @@ pub enum Op {
     CmpF64 { cc: FloatCc, a: ValueId, b: ValueId },
 
     // ---- Generic Tagged JS Operations (Fast Inline + Cold C-ABI Helper) ----
-    GenericAdd { a: ValueId, b: ValueId, deopt: DeoptId },
+    // `prims_only` (requires `deopt`): deopt on objects, symbols and BigInts instead of running
+    // `valueOf`/`toString`, so the instruction has no side effect.
+    GenericAdd { a: ValueId, b: ValueId, deopt: DeoptId, prims_only: bool },
     GenericSub { a: ValueId, b: ValueId },
     GenericMul { a: ValueId, b: ValueId },
     GenericDiv { a: ValueId, b: ValueId },
@@ -391,14 +398,17 @@ pub enum Op {
     GenericShr { a: ValueId, b: ValueId },
     GenericUshr { a: ValueId, b: ValueId },
     GenericBitNot { val: ValueId },
+    /// `++val` / `--val` (`delta` = 1 / -1) or `ToNumeric(val)`, the result of a postfix update
+    /// (`delta` = 0). BigInts stay BigInts and strings become numbers.
+    GenericIncDec { val: ValueId, delta: i32 },
     GenericEq { a: ValueId, b: ValueId },
     GenericNeq { a: ValueId, b: ValueId },
     GenericStrictEq { a: ValueId, b: ValueId, deopt: DeoptId },
     GenericStrictNeq { a: ValueId, b: ValueId, deopt: DeoptId },
-    GenericLt { a: ValueId, b: ValueId, deopt: DeoptId },
-    GenericLte { a: ValueId, b: ValueId, deopt: DeoptId },
-    GenericGt { a: ValueId, b: ValueId, deopt: DeoptId },
-    GenericGte { a: ValueId, b: ValueId, deopt: DeoptId },
+    GenericLt { a: ValueId, b: ValueId, deopt: DeoptId, prims_only: bool },
+    GenericLte { a: ValueId, b: ValueId, deopt: DeoptId, prims_only: bool },
+    GenericGt { a: ValueId, b: ValueId, deopt: DeoptId, prims_only: bool },
+    GenericGte { a: ValueId, b: ValueId, deopt: DeoptId, prims_only: bool },
     GenericIn { key: ValueId, obj: ValueId },
     GenericInstanceof { lhs: ValueId, rhs: ValueId },
 
@@ -431,6 +441,8 @@ pub enum Op {
     SetElemGeneric { obj: ValueId, key: ValueId, val: ValueId },
     /// Generic `.length` read.
     GetLengthGeneric { obj: ValueId },
+    /// `.length` of a dense array or a string -> `Int32`; deopts on anything else (never runs a getter).
+    LoadLength { obj: ValueId, deopt: DeoptId },
 
     // ---- Allocations (Immix Bump Nursery + PEA Candidates) ----
     /// Inline bump-pointer plain object literal with pre-resolved `shape_id` and `fields` (`<= 6` inline slots).
@@ -453,6 +465,8 @@ pub enum Op {
     ConcatStr { parts: ValueRange },
     /// Closure allocation for `target_chunk` (supports 0-upvalue and parent-upvalue closures!).
     CreateClosure { target_chunk: u32 },
+    /// Regular-expression literal: a new object with its own `lastIndex` every time it runs.
+    NewRegExp { chunk_idx: u32, const_idx: u32 },
 
     // ---- Calls & Safepoints ----
     /// General JS call (uses inline direct JIT->JIT dispatch + cold `jit_call_at`).
@@ -534,6 +548,7 @@ impl Op {
             | Op::GenericShr { .. }
             | Op::GenericUshr { .. }
             | Op::GenericBitNot { .. }
+            | Op::GenericIncDec { .. }
             | Op::GenericEq { .. }
             | Op::GenericNeq { .. }
             | Op::GenericStrictEq { .. }
@@ -558,6 +573,7 @@ impl Op {
             | Op::NewArray { .. }
             | Op::ConcatStr { .. }
             | Op::CreateClosure { .. }
+            | Op::NewRegExp { .. }
             | Op::CallJs { .. }
             | Op::CallDirectChunk { .. }
             | Op::CallFastNative { .. }
@@ -582,7 +598,8 @@ impl Op {
             | Op::ShrI32 { .. }
             | Op::UshrI32Checked { .. }
             | Op::BitNotI32 { .. }
-            | Op::LoadArrayLen { .. } => Repr::Int32,
+            | Op::LoadArrayLen { .. }
+            | Op::LoadLength { .. } => Repr::Int32,
 
             Op::ConstF64(_)
             | Op::GuardNumberAsF64 { .. }
@@ -615,6 +632,7 @@ impl Op {
             | Op::GuardProtoEpoch { .. }
             | Op::GuardExactBits { .. }
             | Op::GuardClosureChunk { .. }
+            | Op::GuardCoerciblePrim { .. }
             | Op::StoreOwnInline { .. }
             | Op::StoreOwnOverflow { .. }
             | Op::StoreArrayElem { .. }
@@ -703,12 +721,27 @@ impl Op {
             | Op::GuardProtoEpoch { .. }
             | Op::GuardExactBits { .. }
             | Op::GuardClosureChunk { .. }
+            | Op::GuardCoerciblePrim { .. }
+            | Op::LoadLength { .. }
+            | Op::GenericAdd { prims_only: true, .. }
+            | Op::GenericLt { prims_only: true, .. }
+            | Op::GenericLte { prims_only: true, .. }
+            | Op::GenericGt { prims_only: true, .. }
+            | Op::GenericGte { prims_only: true, .. }
             | Op::AddI32Checked { .. }
             | Op::SubI32Checked { .. }
             | Op::MulI32Checked { .. }
             | Op::ModI32Checked { .. }
             | Op::NegI32Checked { .. }
             | Op::UshrI32Checked { .. } => SideEffect::Guard,
+
+            Op::TruncToI32 { deopt, .. } => {
+                if deopt.is_some() {
+                    SideEffect::Guard
+                } else {
+                    SideEffect::Pure
+                }
+            }
 
             Op::LoadOwnInline { .. }
             | Op::LoadOwnOverflow { .. }
@@ -755,6 +788,7 @@ impl Op {
                 | Op::GenericShr { .. }
                 | Op::GenericUshr { .. }
                 | Op::GenericBitNot { .. }
+                | Op::GenericIncDec { .. }
                 | Op::GenericEq { .. }
                 | Op::GenericNeq { .. }
                 | Op::GenericLt { .. }
@@ -770,6 +804,7 @@ impl Op {
                 | Op::ObjectSpread { .. }
                 | Op::ConcatStr { .. }
                 | Op::CreateClosure { .. }
+                | Op::NewRegExp { .. }
                 | Op::CallJs { .. }
                 | Op::CallDirectChunk { .. }
                 | Op::CallFastNative { .. }
@@ -790,6 +825,9 @@ impl Op {
             | Op::GuardProtoEpoch { deopt, .. }
             | Op::GuardExactBits { deopt, .. }
             | Op::GuardClosureChunk { deopt, .. }
+            | Op::GuardCoerciblePrim { deopt, .. }
+            | Op::TruncToI32 { deopt, .. }
+            | Op::LoadLength { deopt, .. }
             | Op::AddI32Checked { deopt, .. }
             | Op::SubI32Checked { deopt, .. }
             | Op::MulI32Checked { deopt, .. }
@@ -1078,6 +1116,7 @@ impl TurboFunc {
             | Op::NewObject
             | Op::NewEmptyArray
             | Op::CreateClosure { .. }
+            | Op::NewRegExp { .. }
             | Op::GcSafepoint { .. }
             | Op::ReturnUndefined
             | Op::Deopt { .. } => {}
@@ -1088,10 +1127,11 @@ impl TurboFunc {
             | Op::GuardNumberAsF64 { val, .. }
             | Op::GuardObjPtr { val, .. }
             | Op::GuardExactBits { val, .. }
+            | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
             | Op::I32ToF64 { val }
             | Op::F64ToI32 { val }
-            | Op::TruncToI32 { val }
+            | Op::TruncToI32 { val, .. }
             | Op::BoxI32 { val }
             | Op::BoxF64 { val }
             | Op::BoxBool { val }
@@ -1107,6 +1147,7 @@ impl TurboFunc {
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
             | Op::GenericBitNot { val }
+            | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
             | Op::Return { val }
@@ -1125,7 +1166,9 @@ impl TurboFunc {
                 ..
             } => emit(obj_ptr),
 
-            Op::GetPropGeneric { obj, .. } | Op::GetLengthGeneric { obj } => emit(obj),
+            Op::GetPropGeneric { obj, .. }
+            | Op::GetLengthGeneric { obj }
+            | Op::LoadLength { obj, .. } => emit(obj),
 
             Op::AddI32Checked { a, b, .. }
             | Op::SubI32Checked { a, b, .. }
@@ -1361,6 +1404,7 @@ impl TurboFunc {
             | Op::NewObject
             | Op::NewEmptyArray
             | Op::CreateClosure { .. }
+            | Op::NewRegExp { .. }
             | Op::GcSafepoint { .. }
             | Op::ReturnUndefined
             | Op::Deopt { .. } => {}
@@ -1371,10 +1415,11 @@ impl TurboFunc {
             | Op::GuardNumberAsF64 { val, .. }
             | Op::GuardObjPtr { val, .. }
             | Op::GuardExactBits { val, .. }
+            | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
             | Op::I32ToF64 { val }
             | Op::F64ToI32 { val }
-            | Op::TruncToI32 { val }
+            | Op::TruncToI32 { val, .. }
             | Op::BoxI32 { val }
             | Op::BoxF64 { val }
             | Op::BoxBool { val }
@@ -1390,6 +1435,7 @@ impl TurboFunc {
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
             | Op::GenericBitNot { val }
+            | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
             | Op::Return { val }
@@ -1408,7 +1454,9 @@ impl TurboFunc {
                 ..
             } => r(obj_ptr),
 
-            Op::GetPropGeneric { obj, .. } | Op::GetLengthGeneric { obj } => r(obj),
+            Op::GetPropGeneric { obj, .. }
+            | Op::GetLengthGeneric { obj }
+            | Op::LoadLength { obj, .. } => r(obj),
 
             Op::AddI32Checked { a, b, .. }
             | Op::SubI32Checked { a, b, .. }

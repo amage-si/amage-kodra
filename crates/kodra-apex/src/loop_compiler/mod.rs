@@ -272,6 +272,19 @@ impl LoopCompilerState {
         }
     }
 
+    /// Forget code compiled for chunks `>= chunks_len`, whose indices now belong to other sources.
+    pub fn forget_chunks_from(&mut self, chunks_len: usize) {
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = chunks_len;
+        }
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.compiled_chunks.retain(|&c, _| c < chunks_len);
+            self.osr_entries.retain(|&(c, _), _| c < chunks_len);
+        }
+    }
+
     /// Scrub any IC entries referencing objects `>= obj_wm` or strings `>= str_wm` after
     /// `Vm::restore_request_checkpoint`, keeping all compiled x86-64 code and pre-checkpoint
     /// ICs 100% hot across requests.

@@ -567,7 +567,7 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                         }
                     }
                 }
-                Op::GetLengthGeneric { obj } => {
+                Op::GetLengthGeneric { obj } | Op::LoadLength { obj, .. } => {
                     if let Some(&cid) = alias_of.get(&obj) {
                         if !cands[cid].kind.is_array() {
                             block_escapes[bb.idx()].insert(cid);
@@ -1118,7 +1118,7 @@ fn run_pea_round(func: &mut TurboFunc) -> PeaStats {
                         forced_materialize[cid] = true;
                     }
                 }
-                Op::LoadArrayLen { obj_ptr } => {
+                Op::LoadArrayLen { obj_ptr } | Op::LoadLength { obj: obj_ptr, .. } => {
                     if let Some(&cid) = alias_of.get(&obj_ptr) {
                         if cands[cid].kind.is_array() {
                             if let Some(st) = states.get(&cid) {
@@ -2147,6 +2147,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GuardProtoEpoch { .. }
             | Op::GuardExactBits { .. }
             | Op::GuardClosureChunk { .. }
+            | Op::GuardCoerciblePrim { .. }
             | Op::ToBool { .. }
             | Op::I32ToF64 { .. }
             | Op::F64ToI32 { .. }
@@ -2198,6 +2199,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GenericShr { .. }
             | Op::GenericUshr { .. }
             | Op::GenericBitNot { .. }
+            | Op::GenericIncDec { .. }
             | Op::GenericEq { .. }
             | Op::GenericNeq { .. }
             | Op::GenericStrictEq { .. }
@@ -2217,6 +2219,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GetPropGeneric { .. }
             | Op::GetElemGeneric { .. }
             | Op::GetLengthGeneric { .. }
+            | Op::LoadLength { .. }
     )
 }
 
@@ -2232,6 +2235,9 @@ fn with_deopt_id(mut op: Op, new_deopt: DeoptId) -> Op {
         | Op::GuardProtoEpoch { deopt, .. }
         | Op::GuardExactBits { deopt, .. }
         | Op::GuardClosureChunk { deopt, .. }
+        | Op::GuardCoerciblePrim { deopt, .. }
+        | Op::TruncToI32 { deopt, .. }
+        | Op::LoadLength { deopt, .. }
         | Op::AddI32Checked { deopt, .. }
         | Op::SubI32Checked { deopt, .. }
         | Op::MulI32Checked { deopt, .. }
@@ -2885,7 +2891,7 @@ fn eval_join_branch_under_state(
                     }
                 }
             }
-            Op::LoadArrayLen { obj_ptr } => {
+            Op::LoadArrayLen { obj_ptr } | Op::LoadLength { obj: obj_ptr, .. } => {
                 if let Some(cid) = get_cid(obj_ptr, &sim_alias) {
                     if !sim_invalid.contains(&cid) && cands[cid].kind.is_array() {
                         if let Some(st) = pred_exit.get(&cid) {
@@ -2941,7 +2947,7 @@ fn eval_join_branch_under_state(
                     sim_tagged_i32.insert(res, k);
                 }
             }
-            Op::GuardI32 { val, .. } | Op::TruncToI32 { val } => {
+            Op::GuardI32 { val, .. } | Op::TruncToI32 { val, .. } => {
                 if let Some(k) = get_tagged_i32(val, &sim_alias, &sim_tagged_i32) {
                     sim_i32.insert(res, k);
                 }

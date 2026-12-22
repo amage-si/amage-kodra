@@ -203,6 +203,7 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::GetPropGeneric { .. }
                     | Op::SetPropGeneric { .. }
                     | Op::GetLengthGeneric { .. }
+                    | Op::LoadLength { .. }
                     | Op::NewObjectLiteral { .. }
                     | Op::NewObject
                     | Op::NewEmptyArray

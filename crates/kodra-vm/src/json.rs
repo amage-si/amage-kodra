@@ -283,11 +283,10 @@ impl StrCacheEntry {
 struct JsonParsePool {
     /// Cross-call 4-way tagged L1 cache of canonical `5..=32B` interned `str_id`s (128 KB).
     /// Every hit validates `(id as usize) < heap.strings.len() && eq_short_bytes(strings[id], sb)`
-    /// (`gc.rs` clears swept slots to `""`, so surviving strings stay hot across GC cycles without
-    /// wiping the table!) and resets on `heap_ptr` change or `strings_len` shrink.
+    /// against the live table (`gc.rs` clears swept slots to `""`), where a string of up to
+    /// `STR_INTERN_MAX_LEN` bytes has a single ID, so the table is never cleared: an entry left by
+    /// a GC, a restored checkpoint or another heap either misses or names the right string.
     short_l1: Vec<[u64; 4]>,
-    l1_heap_ptr: usize,
-    l1_last_strings_len: usize,
     escaped_buf: Vec<u8>,
 }
 
@@ -295,8 +294,6 @@ impl JsonParsePool {
     const fn new() -> Self {
         Self {
             short_l1: Vec::new(),
-            l1_heap_ptr: 0,
-            l1_last_strings_len: 0,
             escaped_buf: Vec::new(),
         }
     }
@@ -483,19 +480,13 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         }
     }
     let use_short_l1 = src.len() >= 1024;
-    let heap_ptr = heap as *const Heap as usize;
-    let strings_len = heap.strings.len();
     let (short_l1, escaped_buf) = JSON_PARSE_POOL.with(|cell| {
         let mut pool = cell.borrow_mut();
         let l1 = if use_short_l1 {
             let mut v = std::mem::take(&mut pool.short_l1);
             if v.len() != JSON_STR_L1_MASK + 1 {
                 v = vec![[0u64; 4]; JSON_STR_L1_MASK + 1];
-            } else if pool.l1_heap_ptr != heap_ptr || strings_len < pool.l1_last_strings_len {
-                v.fill([0u64; 4]);
             }
-            pool.l1_heap_ptr = heap_ptr;
-            pool.l1_last_strings_len = strings_len;
             v
         } else {
             Vec::new()
@@ -531,7 +522,6 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         }
         Err(e) => Err(e),
     };
-    let final_strings_len = p.heap.strings.len();
     // Return pooled buffers (preserves warm `short_l1` across `JSON.parse` calls!)
     let JsonParser {
         short_l1,
@@ -542,8 +532,6 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         let mut pool = cell.borrow_mut();
         if short_l1.len() == JSON_STR_L1_MASK + 1 && pool.short_l1.is_empty() {
             pool.short_l1 = short_l1;
-            pool.l1_heap_ptr = heap_ptr;
-            pool.l1_last_strings_len = final_strings_len;
         }
         if escaped_buf.capacity() <= 65536 && escaped_buf.capacity() > pool.escaped_buf.capacity() {
             escaped_buf.clear();

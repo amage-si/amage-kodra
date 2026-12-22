@@ -4314,6 +4314,8 @@ fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
     let v = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let Some(oid) = v.as_obj_id() {
         vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
+        // Objects inheriting from a frozen prototype can no longer shadow its properties.
+        vm.note_proto_mutation(oid);
     }
     Ok(v)
 }
@@ -13830,12 +13832,10 @@ fn str_split_inner(
                         let mut miss_tags = MaybeUninit::<[u32; 32]>::uninit();
                         let mt_ptr = miss_tags.as_mut_ptr() as *mut u32;
                         let mut miss_mask = 0u32;
-                        let vm_ptr = vm as *const Vm as usize;
                         STR_INTERN_L1.with(|cell| {
-                            let mut l1 = cell.borrow_mut();
+                            let l1 = cell.borrow();
                             let strings = &vm.heap.strings;
                             let strings_len = strings.len();
-                            l1.ensure_vm(vm_ptr, strings_len);
                             let src_bytes = unsafe { strings.get_unchecked(s_id as usize) }.as_bytes();
                             for i in 0..rcount {
                                 let (a, b) = unsafe { *ranges.get_unchecked(i) };
@@ -22278,32 +22278,20 @@ fn hash_short_str_32(bytes: &[u8]) -> u64 {
 
 const SHORT_INTERN_L1_MASK: usize = 2047; // 2048 4-way buckets = 8192 canonical intern entries (64 KB, L2 resident!)
 
-/// Multi-VM-safe, GC-safe 4-way tagged L1 cache of canonical `<= 32B` interned string IDs.
-/// Every lookup validates `(id as usize) < strings_len && eq_short_bytes_32(strings[id], sb)`
-/// (`gc.rs` clears swept slots to `""` so surviving strings stay hot across GC pauses with ZERO
-/// full-table `memset`!) and ONLY caches canonical IDs returned by `heap.alloc_str`.
+/// 4-way tagged L1 cache of `<= 32B` string IDs returned by `heap.alloc_str`, shared by every VM of
+/// the thread and never cleared. Every lookup validates `(id as usize) < strings_len &&
+/// eq_short_bytes_32(strings[id], sb)` against the live table, where a string of up to
+/// `STR_INTERN_MAX_LEN` bytes has a single ID (`gc.rs` clears swept slots to `""`), so an entry
+/// left by a GC, a restored checkpoint or another VM either misses or names the right string.
 struct ShortStrInternL1 {
-    vm_ptr: usize,
-    last_strings_len: usize,
     buckets: Box<[[u64; 4]; SHORT_INTERN_L1_MASK + 1]>,
 }
 
 impl ShortStrInternL1 {
     fn new() -> Self {
         Self {
-            vm_ptr: 0,
-            last_strings_len: 0,
             buckets: Box::new([[0u64; 4]; SHORT_INTERN_L1_MASK + 1]),
         }
-    }
-
-    #[inline(always)]
-    fn ensure_vm(&mut self, vm_ptr: usize, strings_len: usize) {
-        if self.vm_ptr != vm_ptr || strings_len < self.last_strings_len {
-            self.buckets.fill([0u64; 4]);
-            self.vm_ptr = vm_ptr;
-        }
-        self.last_strings_len = strings_len;
     }
 
     #[inline(always)]
@@ -22397,11 +22385,9 @@ fn alloc_short_str_l1(vm: &mut Vm, s: &str) -> u32 {
     }
     debug_assert!(sb.len() <= 32);
     let (slot, tag) = short_intern_slot_tag(sb);
-    let vm_ptr = vm as *const Vm as usize;
     STR_INTERN_L1.with(|cell| {
         let mut l1 = cell.borrow_mut();
         let strings_len = vm.heap.strings.len();
-        l1.ensure_vm(vm_ptr, strings_len);
         if let Some(id) = l1.lookup(&vm.heap.strings, strings_len, slot, tag, sb) {
             return id;
         }
@@ -22420,13 +22406,11 @@ fn alloc_short_slice_l1(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
         return 0;
     }
     debug_assert!(slen <= 32);
-    let vm_ptr = vm as *const Vm as usize;
     STR_INTERN_L1.with(|cell| {
         let mut l1 = cell.borrow_mut();
         let (slot, tag, hit) = {
             let strings = &vm.heap.strings;
             let strings_len = strings.len();
-            l1.ensure_vm(vm_ptr, strings_len);
             let sb = unsafe { strings.get_unchecked(src_sid as usize).as_bytes().get_unchecked(start..end) };
             let (slot, tag) = short_intern_slot_tag(sb);
             (slot, tag, l1.lookup(strings, strings_len, slot, tag, sb))
@@ -22450,32 +22434,20 @@ fn alloc_short_slice_l1(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
 const REGEXP_STR_L1_MASK: usize = 16383; // 16384 4-way buckets = 65536 tagged entries (512 KB, L2 friendly!)
 
 struct RegExpVmCache {
-    vm_ptr: usize,
-    last_strings_len: usize,
     /// Reusable stack-free `AsciiMatch` scratch buffer (keeps hot 176B struct in L1D,
     /// avoiding repeated 128B init & copy on every `RegExp.prototype.exec`!).
     match_buf: regexp_engine::AsciiMatch,
-    /// Multi-VM-safe, GC-safe 4-way set-associative tagged cache of canonical `1..=32B` `str_id`s.
+    /// 4-way set-associative tagged cache of `1..=32B` `str_id`s, validated on every hit like
+    /// [`ShortStrInternL1`] and never cleared.
     str_l1: Box<[[u64; 4]; REGEXP_STR_L1_MASK + 1]>,
 }
 
 impl RegExpVmCache {
     fn new() -> Self {
         Self {
-            vm_ptr: 0,
-            last_strings_len: 0,
             match_buf: regexp_engine::AsciiMatch::empty(),
             str_l1: Box::new([[0u64; 4]; REGEXP_STR_L1_MASK + 1]),
         }
-    }
-
-    #[inline(always)]
-    fn ensure_vm(&mut self, vm_ptr: usize, strings_len: usize) {
-        if self.vm_ptr != vm_ptr || strings_len < self.last_strings_len {
-            self.str_l1.fill([0u64; 4]);
-            self.vm_ptr = vm_ptr;
-        }
-        self.last_strings_len = strings_len;
     }
 }
 
@@ -22678,11 +22650,8 @@ fn alloc_str_slice_from_sid(
     if slen > crate::heap::STR_INTERN_MAX_LEN {
         return Value::from_str_id(vm.heap.alloc_str_slice_uninterned(input_sid, cs, ce));
     }
-    let vm_ptr = vm as *const Vm as usize;
-    let strings_len = vm.heap.strings.len();
     REGEXP_VM_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        cache.ensure_vm(vm_ptr, strings_len);
         alloc_str_slice_from_sid_l1(&mut vm.heap, &mut cache.str_l1, input_sid, input_len, cs, ce)
     })
 }
@@ -23358,12 +23327,9 @@ fn build_regexp_match_array_ascii_fast(
     groups_val: Value,
     m: &regexp_engine::AsciiMatch,
 ) -> Value {
-    let vm_ptr = vm as *const Vm as usize;
-    let strings_len = vm.heap.strings.len();
     let match_shape = get_regexp_match_array_shape(vm);
     REGEXP_VM_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        cache.ensure_vm(vm_ptr, strings_len);
         build_regexp_match_array_ascii_in_cache(
             vm,
             match_shape,
@@ -23711,9 +23677,6 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
         if update_li {
             vm.heap.regexps[ex].last_index = cache.match_buf.end;
         }
-        let vm_ptr = vm as *const Vm as usize;
-        let strings_len = vm.heap.strings.len();
-        cache.ensure_vm(vm_ptr, strings_len);
         let match_shape = get_regexp_match_array_shape(vm);
         let RegExpVmCache {
             match_buf, str_l1, ..
@@ -23796,9 +23759,6 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
                     if update_li {
                         vm.heap.regexps[ex].last_index = cache.match_buf.end;
                     }
-                    let vm_ptr = vm as *const Vm as usize;
-                    let strings_len = vm.heap.strings.len();
-                    cache.ensure_vm(vm_ptr, strings_len);
                     let match_shape = get_regexp_match_array_shape(vm);
                     let RegExpVmCache {
                         match_buf, str_l1, ..
@@ -24085,9 +24045,6 @@ fn regexp_sym_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
                         if !matched {
                             return Ok(Value::NULL);
                         }
-                        let vm_ptr = vm as *const Vm as usize;
-                        let strings_len = vm.heap.strings.len();
-                        cache.ensure_vm(vm_ptr, strings_len);
                         let match_shape = get_regexp_match_array_shape(vm);
                         let RegExpVmCache {
                             match_buf, str_l1, ..
@@ -25536,12 +25493,10 @@ pub(crate) fn str_split_ascii_byte_fast_jit(vm: &mut Vm, s_sid: u32, sep_b: u8) 
         let mut miss_tags = MaybeUninit::<[u32; 32]>::uninit();
         let mt_ptr = miss_tags.as_mut_ptr() as *mut u32;
         let mut miss_mask = 0u32;
-        let vm_ptr = vm as *const Vm as usize;
         STR_INTERN_L1.with(|cell| {
-            let mut l1 = cell.borrow_mut();
+            let l1 = cell.borrow();
             let strings = &vm.heap.strings;
             let strings_len = strings.len();
-            l1.ensure_vm(vm_ptr, strings_len);
             let src_bytes = unsafe { strings.get_unchecked(s_sid as usize) }.as_bytes();
             for i in 0..rcount {
                 let (a, b) = unsafe { *ranges.get_unchecked(i) };

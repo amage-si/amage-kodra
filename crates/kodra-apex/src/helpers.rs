@@ -107,14 +107,14 @@ pub struct ShapeDispatchTable {
     pub observed_args_mask: u8,
     /// Bitmask of formal args `1..4` erased to `""` on recursive self-calls (dead error context).
     pub erased_str_args_mask: u8,
-    /// Bit 0 (`0x1`): `prim_identity` already probed & cached; Bit 1 (`0x2`): lazy `loop_compiler`
-    /// fallback already attempted.
+    /// `TBL_FLAG_*` bits.
     pub flags: u8,
     pub miss_failures: u16,
     /// Consecutive non-keyable slow-path calls while `len == 0` (prevents eternal trampoline
     /// ping-pong on chunks always called with primitive/non-plain `arg0`).
     pub non_key_misses: u16,
-    pub _pad2: u16,
+    /// Times a checkpoint restore dropped this table's traces because `proto_epoch` moved.
+    pub epoch_evictions: u16,
     /// Total number of `specialize_chunk` attempts executed for this chunk (telemetry / testing).
     pub spec_attempts: u32,
     /// Last rejected `(key_lo, key_hi)` while `len == 0` so identical failing shapes never trigger
@@ -132,8 +132,15 @@ pub struct ShapeDispatchTable {
     pub prim_guards: Vec<PrologueGuard>,
 }
 
+/// `is_prim_identity` / `prim_guards` hold a cached `probe_prim_identity_with_guards` result.
 pub const TBL_FLAG_PRIM_PROBED: u8 = 1 << 0;
+/// The lazy `loop_compiler` fallback was already attempted.
 pub const TBL_FLAG_LOOP_FALLBACK_TRIED: u8 = 1 << 1;
+/// The guards baked into the chunk's trampoline name values of a finished request, so its inline
+/// primitive bypass must not be taken.
+pub const TBL_FLAG_PRIM_TRAMP_STALE: u8 = 1 << 2;
+/// `prim_guards` were probed after a GC inside a request (see `TraceDeps::after_gc`).
+pub const TBL_FLAG_PRIM_AFTER_GC: u8 = 1 << 3;
 
 impl ShapeDispatchTable {
     pub fn new(
@@ -152,7 +159,7 @@ impl ShapeDispatchTable {
             flags: 0,
             miss_failures: 0,
             non_key_misses: 0,
-            _pad2: 0,
+            epoch_evictions: 0,
             spec_attempts: 0,
             last_rej_key_lo: u32::MAX,
             last_rej_key_hi: u32::MAX,
@@ -163,6 +170,15 @@ impl ShapeDispatchTable {
             entries: [DispatchEntry::EMPTY; DISPATCH_SLOTS],
             prim_guards: Vec::new(),
         }
+    }
+
+    /// Forget a primitive identity whose guards can no longer be trusted. The next specialization
+    /// probes it again.
+    pub fn forget_prim_identity(&mut self) {
+        self.is_prim_identity = PRIM_ID_NONE;
+        self.prim_guards.clear();
+        self.flags &= !(TBL_FLAG_PRIM_PROBED | TBL_FLAG_PRIM_AFTER_GC);
+        self.flags |= TBL_FLAG_PRIM_TRAMP_STALE;
     }
 
     /// Verify all `prim_guards` hold against live `vm` state (used for sound `PRIM_ID_SAFE_JSON` bypass).

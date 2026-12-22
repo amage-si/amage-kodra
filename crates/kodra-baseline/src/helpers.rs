@@ -997,7 +997,8 @@ impl SetStrElemIcCell {
 #[repr(C)]
 pub struct ObjLitIcCell {
     pub shape: u32,
-    pub _pad: u32,
+    /// Generator chunk registered under `gen_reg_token`.
+    pub(crate) gen_chunk_idx: u32,
     pub(crate) gen_reg_token: u64,
 }
 
@@ -1009,7 +1010,7 @@ impl ObjLitIcCell {
     pub const fn new(shape: u32) -> Self {
         Self {
             shape,
-            _pad: 0,
+            gen_chunk_idx: 0,
             gen_reg_token: 0,
         }
     }
@@ -1328,7 +1329,7 @@ pub(crate) fn register_gen_entry(
     });
     Box::new(ObjLitIcCell {
         shape: u32::MAX,
-        _pad: 0,
+        gen_chunk_idx: chunk_idx as u32,
         gen_reg_token: token,
     })
 }

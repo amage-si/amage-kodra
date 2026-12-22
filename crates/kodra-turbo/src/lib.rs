@@ -204,17 +204,32 @@ impl TurboEngine {
         Ok((compiled.func, roots))
     }
 
-    /// Evict compiled Tier-3 entries that reference post-checkpoint heap objects/strings.
+    /// Forget code compiled for chunks `>= chunks_len`, whose indices now belong to other sources.
+    pub fn forget_chunks_from(&mut self, chunks_len: usize) {
+        self.compiled.retain(|&c, _| c < chunks_len);
+    }
+
+    /// Evict compiled Tier-3 entries that reference post-checkpoint heap objects/strings while
+    /// preserving monotonic own-property `TurboPropIc` hits (`OwnInline`/`OwnOverflow`) 100% HOT!
     pub fn evict_above_watermarks(&mut self, obj_wm: usize, str_wm: usize) {
         self.compiled.retain(|_, e| {
             let stale = e.max_obj_id.is_some_and(|o| (o as usize) >= obj_wm)
                 || e.max_str_id.is_some_and(|s| (s as usize) >= str_wm);
             !stale
         });
+        // `Heap::shapes` is strictly monotonic across `RequestCheckpoint::restore`, so own-property
+        // slots (`kind == 1 | 2`) NEVER go stale; only scrub prototype slots referencing post-wm
+        // prototypes (`proto_oid >= obj_wm`). (`kind == 5` Absent checks `vm.ic_valid_epoch`.)
+        let clear_stale_proto = |slot: &mut codegen::TurboPropIcSlot| {
+            if matches!(slot.kind, 3 | 4) && (slot.proto_oid as usize) >= obj_wm {
+                slot.shape_and_kind = u64::MAX;
+                slot.kind = 0;
+            }
+        };
         for arena in &mut self.prop_ic_arenas {
             for cell in arena.iter_mut() {
-                cell.s0.shape_and_kind = u64::MAX;
-                cell.s1.shape_and_kind = u64::MAX;
+                clear_stale_proto(&mut cell.s0);
+                clear_stale_proto(&mut cell.s1);
             }
         }
         for arena in &mut self.call_ic_arenas {
