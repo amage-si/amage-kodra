@@ -3048,7 +3048,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.mov_r_imm32(Reg::R8, argc as u32);
             self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
             self.a
-                .call_abs(jit_construct_fill_ic as *const () as usize);
+                .call_abs(jit_construct_fill_ic_with_uv as *const () as usize);
             self.reload_objs_ptr();
             self.check_exc(Reg::Rax);
             self.a.jmp(done);

@@ -2131,6 +2131,98 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn expr_may_reference_names(expr: &Expr, names: &[Atom], interner: &Interner) -> bool {
+        match &expr.kind {
+            ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Str(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::NewTarget
+            | ExprKind::ImportMeta => false,
+            ExprKind::Ident(a) => names.contains(a),
+            ExprKind::Paren(e) | ExprKind::Unary { arg: e, .. } | ExprKind::Await(e) => {
+                Self::expr_may_reference_names(e, names, interner)
+            }
+            ExprKind::Member { object, .. } | ExprKind::PrivateMember { object, .. } => {
+                Self::expr_may_reference_names(object, names, interner)
+            }
+            ExprKind::PrivateIn { rhs, .. } => {
+                Self::expr_may_reference_names(rhs, names, interner)
+            }
+            ExprKind::Index { object, index, .. } => {
+                Self::expr_may_reference_names(object, names, interner)
+                    || Self::expr_may_reference_names(index, names, interner)
+            }
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Logical { lhs, rhs, .. } => {
+                Self::expr_may_reference_names(lhs, names, interner)
+                    || Self::expr_may_reference_names(rhs, names, interner)
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                Self::expr_may_reference_names(test, names, interner)
+                    || Self::expr_may_reference_names(consequent, names, interner)
+                    || Self::expr_may_reference_names(alternate, names, interner)
+            }
+            ExprKind::Sequence(es) => es
+                .iter()
+                .any(|e| Self::expr_may_reference_names(e, names, interner)),
+            ExprKind::Array(elems) => elems.iter().any(|el| match el {
+                ArrayElem::Hole => false,
+                ArrayElem::Expr(e) | ArrayElem::Spread(e, _) => {
+                    Self::expr_may_reference_names(e, names, interner)
+                }
+            }),
+            ExprKind::Template { exprs, .. } => exprs
+                .iter()
+                .any(|e| Self::expr_may_reference_names(e, names, interner)),
+            ExprKind::Call { callee, args, .. } => {
+                if matches!(callee.kind, ExprKind::Ident(a) if interner.resolve(a) == "eval") {
+                    return true;
+                }
+                Self::expr_may_reference_names(callee, names, interner)
+                    || args.iter().any(|a| match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => {
+                            Self::expr_may_reference_names(e, names, interner)
+                        }
+                    })
+            }
+            ExprKind::New { callee, args } => {
+                Self::expr_may_reference_names(callee, names, interner)
+                    || args.iter().any(|a| match a {
+                        CallArg::Expr(e) | CallArg::Spread(e) => {
+                            Self::expr_may_reference_names(e, names, interner)
+                        }
+                    })
+            }
+            ExprKind::Yield { arg, .. } => arg
+                .as_deref()
+                .is_some_and(|e| Self::expr_may_reference_names(e, names, interner)),
+            ExprKind::DynamicImport {
+                specifier, options, ..
+            } => {
+                Self::expr_may_reference_names(specifier, names, interner)
+                    || options
+                        .as_deref()
+                        .is_some_and(|e| Self::expr_may_reference_names(e, names, interner))
+            }
+            // Conservatively preserve TDZ head scope for closures, objects, classes, assignments.
+            ExprKind::Object(_)
+            | ExprKind::FnExpr(_)
+            | ExprKind::Arrow(_)
+            | ExprKind::ClassExpr(_)
+            | ExprKind::Update { .. }
+            | ExprKind::Assign { .. } => true,
+        }
+    }
+
     fn compile_for_in(
         &mut self,
         label: Option<Atom>,
@@ -2146,7 +2238,9 @@ impl<'a> Compiler<'a> {
 
         // ECMA-262 §14.7.5.6 ForIn/OfHeadEvaluation: for `let`/`const` declarations, evaluate
         // `rhs` inside a TDZ environment containing the loop's bound names so accesses or closures
-        // referencing them during head evaluation throw ReferenceError!
+        // referencing them during head evaluation throw ReferenceError! Skip emitting TDZ sentinels
+        // when `rhs` statically cannot reference any bound name (keeps `for (const k in obj)` clean
+        // for Wasm AOT & JIT without `Op::LoadSuperCtor`).
         let lex_decl = match lhs {
             ForLhs::VarDecl(kind @ (VarKind::Let | VarKind::Const), pat) => {
                 Some((*kind == VarKind::Const, pat))
@@ -2156,16 +2250,22 @@ impl<'a> Compiler<'a> {
         if let Some((is_const, pat)) = lex_decl {
             let mut head_names = Vec::new();
             Self::collect_binding_names(pat, &mut head_names);
-            self.cur_mut().begin_scope();
-            for name in head_names {
-                let reg = self.cur_mut().declare_local_kind(name, u8::from(is_const));
-                if let Some(loc) = self.cur_mut().locals.last_mut() {
-                    loc.is_tdz_checked = true;
+            if !head_names.is_empty()
+                && Self::expr_may_reference_names(rhs, &head_names, self.interner)
+            {
+                self.cur_mut().begin_scope();
+                for name in head_names {
+                    let reg = self.cur_mut().declare_local_kind(name, u8::from(is_const));
+                    if let Some(loc) = self.cur_mut().locals.last_mut() {
+                        loc.is_tdz_checked = true;
+                    }
+                    self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
                 }
-                self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, reg, 0, 0));
+                self.compile_expr_into(rhs, obj_reg)?;
+                self.cur_mut().end_scope();
+            } else {
+                self.compile_expr_into(rhs, obj_reg)?;
             }
-            self.compile_expr_into(rhs, obj_reg)?;
-            self.cur_mut().end_scope();
         } else {
             self.compile_expr_into(rhs, obj_reg)?;
         }

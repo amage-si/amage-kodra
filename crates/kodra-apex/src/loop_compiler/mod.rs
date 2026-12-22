@@ -53,7 +53,7 @@ use kodra_vm::heap::{
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_vm::jit_fastpaths::{
     jit_arr_join_fast, jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast,
-    jit_construct_fill_ic, jit_dv_get_float64_fast, jit_dv_get_int32_fast, jit_dv_get_uint16_fast,
+    jit_construct_fill_ic_with_uv, jit_dv_get_float64_fast, jit_dv_get_int32_fast, jit_dv_get_uint16_fast,
     jit_dv_get_uint32_fast, jit_dv_set_float64_fast, jit_dv_set_int32_fast, jit_dv_set_uint16_fast,
     jit_dv_set_uint32_fast, jit_gc_safepoint_prepare, jit_map_get_fast, jit_map_has_fast,
     jit_map_set_fast, jit_materialize_array_iter, jit_new_array_fast, jit_object_entries_fast,
