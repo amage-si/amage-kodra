@@ -520,14 +520,34 @@ impl<'a> TraceCompiler<'a> {
         self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
         self.a.jcc(Cc::Ne, self.deopt_lbl);
 
-        // Sandbox termination check (Convex C15 critical!):
-        // Mask ONLY INTERRUPT_TERMINATE_MASK (0x0F), NOT != 0, so INTERRUPT_BUDGET_WATCH (1<<8)
-        // never triggers spurious deopts!
+        // Sandbox interrupt / timeout / fuel check (Convex C15 critical!):
+        // Unrestricted hot path: 1 load + 1 cmp + 1 predicted-not-taken branch (zero overhead).
+        // When `INTERRUPT_TERMINATE_MASK` is already set -> `deopt_lbl` (`APEX_DEOPT_BITS`).
+        // When only `INTERRUPT_BUDGET_WATCH` is active, poll `jit_check_interrupt(vm, 1)`
+        // out-of-line so Convex stays in native Apex traces with zero spurious deopts while
+        // recursive traces still terminate on timeout/fuel in < 10 ms!
+        let cold_int = self.a.create_label();
+        let int_ok = self.a.create_label();
         self.a
             .mov_rm64(Reg::Rax, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+        self.a.cmp_m32_i(Reg::Rax, 0, 0);
+        self.a.jcc(Cc::Ne, cold_int);
+        self.a.bind_label(int_ok);
+
+        self.a.enter_cold();
+        self.a.bind_label(cold_int);
         self.a.mov_rm32(Reg::Rax, Reg::Rax, 0);
         self.a.test32_ri(Reg::Rax, INTERRUPT_TERMINATE_MASK as i32);
         self.a.jcc(Cc::Ne, self.deopt_lbl);
+        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+        self.a.mov_r_imm32(Reg::Rsi, 1);
+        self.a
+            .call_abs(kodra_vm::jit_helpers::jit_check_interrupt as *const () as usize);
+        self.reload_objects_ptr();
+        self.a.test32_rr(Reg::Rax, Reg::Rax);
+        self.a.jcc(Cc::Ne, self.exc_lbl);
+        self.a.jmp(int_ok);
+        self.a.leave_cold();
 
         // Emit all PrologueGuards.
         for guard in &self.trace.guards {

@@ -247,9 +247,7 @@ fn bc_reads_writes(ins: Instr, reads: &mut Vec<u16>, writes: &mut Vec<u16>) {
         BcOp::Return | BcOp::Throw | BcOp::RequireObjectCoercible => {
             reads.push(ins.a);
         }
-        BcOp::PushHandler => {
-            writes.push(ins.dst);
-        }
+        BcOp::PushHandler => {}
         BcOp::IterNext => {
             reads.push(ins.a);
             writes.push(ins.dst);
@@ -326,7 +324,16 @@ fn bc_is_cond_branch(op: BcOp) -> bool {
     )
 }
 
-/// Hard-reject bytecode ops that alter exception/generator/upvalue scope or are unsupported in loops.
+/// Handler opcodes that can be frontier-cut when confined to cold non-entry blocks.
+#[inline]
+fn is_handler_op(op: BcOp) -> bool {
+    matches!(
+        op,
+        BcOp::PushHandler | BcOp::PopHandler | BcOp::EndFinally
+    )
+}
+
+/// Hard-reject bytecode ops that alter generator/upvalue scope or are unsupported in loops.
 fn is_hard_unsupported_op(op: BcOp) -> bool {
     matches!(
         op,
@@ -359,6 +366,68 @@ fn is_hard_unsupported_op(op: BcOp) -> bool {
     )
 }
 
+/// Compute cold non-entry `PushHandler` frontier-cut blocks (`cut_bb[bi] == true`) and reachable
+/// blocks (`reachable[bi] == true`) when a root chunk contains `try/catch/finally` handlers.
+///
+/// Returns `Some((cut_bb, reachable))` iff:
+/// 1. Entry block `bi == 0` contains NO `PushHandler`/`PopHandler`/`EndFinally`.
+/// 2. Every block containing `PushHandler` is non-entry and NOT a loop header (`!is_loop_header[bi]`),
+///    so it can be cut at its entry (`start_pc`) straight to `Op::Deopt { resume_pc: start_pc }`.
+/// 3. No block reachable from `bi == 0` without traversing a cut block contains `PopHandler` or
+///    `EndFinally`.
+fn compute_handler_frontier_cuts(ch: &Chunk, cfg: &BcCfg) -> Option<(Vec<bool>, Vec<bool>)> {
+    let nb = cfg.leaders.len();
+    let mut cut_bb = vec![false; nb];
+    let mut has_pop_or_end = vec![false; nb];
+    let mut any_handler = false;
+
+    for bi in 0..nb {
+        for pc in cfg.leaders[bi]..cfg.block_ends[bi] {
+            match ch.code[pc].op {
+                BcOp::PushHandler => {
+                    any_handler = true;
+                    if bi == 0 || cfg.is_loop_header[bi] {
+                        return None;
+                    }
+                    cut_bb[bi] = true;
+                }
+                BcOp::PopHandler | BcOp::EndFinally => {
+                    any_handler = true;
+                    if bi == 0 {
+                        return None;
+                    }
+                    has_pop_or_end[bi] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_handler {
+        return Some((cut_bb, vec![true; nb]));
+    }
+
+    // Forward BFS from entry block `bi == 0`, treating cut `PushHandler` blocks as sinks.
+    let mut reachable = vec![false; nb];
+    let mut work = Vec::with_capacity(nb);
+    reachable[0] = true;
+    work.push(0usize);
+    while let Some(u) = work.pop() {
+        if cut_bb[u] {
+            continue;
+        }
+        if has_pop_or_end[u] {
+            return None;
+        }
+        for &v in &cfg.succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                work.push(v);
+            }
+        }
+    }
+    Some((cut_bb, reachable))
+}
+
 /// Fast eligibility check for Tier-3 SSA compilation.
 pub fn is_chunk_eligible(vm: &Vm, chunk_idx: usize) -> Result<(), &'static str> {
     if !vm.heap.objects.is_fixed_mmap() {
@@ -386,8 +455,23 @@ pub fn is_chunk_eligible(vm: &Vm, chunk_idx: usize) -> Result<(), &'static str> 
     {
         return Err("unsupported_chunk_kind");
     }
-    // Check unsupported ops (note: `Op::Throw` IS supported as cold deopt!).
+    let is_recompile = vm
+        .jit_deopt_counts
+        .get(chunk_idx)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    let mut has_handler = false;
+    // Check unsupported ops (note: `Op::Throw` and cold non-entry `PushHandler`/`PopHandler`
+    // blocks are supported via cold FrontierCut deopt on first compile!).
     for &ins in &ch.code {
+        if is_handler_op(ins.op) {
+            if is_recompile {
+                return Err("unsupported_op");
+            }
+            has_handler = true;
+            continue;
+        }
         if is_hard_unsupported_op(ins.op) {
             return Err("unsupported_op");
         }
@@ -412,6 +496,12 @@ pub fn is_chunk_eligible(vm: &Vm, chunk_idx: usize) -> Result<(), &'static str> 
         }
         if ins.op == BcOp::ConcatStr && ins.b > 32 {
             return Err("concat_too_large");
+        }
+    }
+    if has_handler {
+        let cfg = analyze_bc_cfg(ch);
+        if compute_handler_frontier_cuts(ch, &cfg).is_none() {
+            return Err("unsupported_op");
         }
     }
     Ok(())
@@ -441,6 +531,14 @@ fn analyze_bc_cfg(ch: &Chunk) -> BcCfg {
         if let Some(tgt) = bc_jump_target(ins) {
             if tgt < n {
                 is_leader[tgt] = true;
+            }
+        }
+        if ins.op == BcOp::PushHandler {
+            if ins.a != 0xFFFF && (ins.a as usize) < n {
+                is_leader[ins.a as usize] = true;
+            }
+            if ins.b != 0xFFFF && (ins.b as usize) < n {
+                is_leader[ins.b as usize] = true;
             }
         }
         if (bc_is_cond_branch(ins.op) || bc_is_uncond_term(ins.op)) && pc + 1 < n {
@@ -489,6 +587,25 @@ fn analyze_bc_cfg(ch: &Chunk) -> BcCfg {
             let fall = bi + 1;
             if !succs[bi].contains(&fall) {
                 succs[bi].push(fall);
+            }
+        }
+        // Propagate liveness from `catch`/`finally` handlers into any block installing a handler,
+        // so FrontierCut `Op::Deopt` snapshots preserve every register live inside catch/finally!
+        for pc in start..end {
+            let ins = ch.code[pc];
+            if ins.op == BcOp::PushHandler {
+                if ins.a != 0xFFFF && (ins.a as usize) < n {
+                    let hbb = pc_to_bc_bb[ins.a as usize] as usize;
+                    if !succs[bi].contains(&hbb) {
+                        succs[bi].push(hbb);
+                    }
+                }
+                if ins.b != 0xFFFF && (ins.b as usize) < n {
+                    let fbb = pc_to_bc_bb[ins.b as usize] as usize;
+                    if !succs[bi].contains(&fbb) {
+                        succs[bi].push(fbb);
+                    }
+                }
             }
         }
     }
@@ -577,6 +694,15 @@ enum ResolvedProp {
     OwnOverflow { ov_idx: u32 },
     ProtoInline { proto_oid: u32, byte_off: i32 },
     ProtoOverflow { proto_oid: u32, ov_idx: u32 },
+    Absent,
+}
+
+#[inline]
+fn is_virtual_or_index_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "length" | "name" | "size" | "lastIndex" | "prototype" | "__proto__"
+    ) || name.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
 }
 
 /// Resolve `(shape_id, atom)` on `vm.heap.shapes` when guaranteed clean (no own/proto accessors).
@@ -600,13 +726,16 @@ fn resolve_shape_prop(vm: &Vm, shape_id: u32, atom: Atom) -> Option<ResolvedProp
             })
         };
     }
-    // Walk prototype chain for clean inherited data property / method.
+    // Walk prototype chain for clean inherited data property / method (or provably Absent!).
     let mut cur_proto = sh.proto;
     let mut depth = 0usize;
     while cur_proto != INVALID_OBJ && depth < 16 {
         depth += 1;
         let pobj = vm.heap.objects.get(cur_proto as usize)?;
-        if (pobj.flags & FLAG_GC_FREE) != 0 || (pobj.flags & FLAG_IS_PROTO) == 0 {
+        if (pobj.flags & FLAG_GC_FREE) != 0
+            || (pobj.flags & FLAG_IS_PROTO) == 0
+            || (pobj.kind as u8) >= (ObjKind::Proxy as u8)
+        {
             return None;
         }
         let psh = vm.heap.shapes.get(pobj.shape);
@@ -631,6 +760,9 @@ fn resolve_shape_prop(vm: &Vm, shape_id: u32, atom: Atom) -> Option<ResolvedProp
             };
         }
         cur_proto = psh.proto;
+    }
+    if cur_proto == INVALID_OBJ && !is_virtual_or_index_prop(vm.interner.resolve(atom)) {
+        return Some(ResolvedProp::Absent);
     }
     None
 }
@@ -825,10 +957,21 @@ impl<'a> SsaBuilder<'a> {
         };
 
         // Lower every reachable bytecode block.
+        let (handler_cut_bb, handler_reachable) =
+            compute_handler_frontier_cuts(ch, &b.root_cfg).ok_or("unsupported_op")?;
         let nb = b.root_cfg.leaders.len();
         let root_live_in_vecs = b.root_cfg.live_in_vecs.clone();
         for bi in 0..nb {
             let bb = b.root_blocks[bi];
+            let start = b.root_cfg.leaders[bi];
+            let end = b.root_cfg.block_ends[bi];
+            // Unreachable try/catch/finally interior blocks behind a FrontierCut `PushHandler`
+            // are pruned by `opt::simplify_block_params`; terminate them trivially for valid IR.
+            if !handler_reachable[bi] {
+                b.func.blocks[bb.idx()].is_cold = true;
+                b.func.push_inst(bb, Op::ReturnUndefined, start as u32);
+                continue;
+            }
             let mut env = LowerEnv {
                 vregs: if bi == 0 && !bi0_has_backedge {
                     entry_vregs.clone()
@@ -847,8 +990,14 @@ impl<'a> SsaBuilder<'a> {
                 proto_epoch_checked: false,
                 linked_get_prop: FxHashMap::default(),
             };
-            let start = b.root_cfg.leaders[bi];
-            let end = b.root_cfg.block_ends[bi];
+            // Cold non-entry `PushHandler` FrontierCut (e.g. `if (r.coerce) try { ... } catch {}`):
+            // deopt cleanly at `start` BEFORE installing any exception handler!
+            if handler_cut_bb[bi] {
+                let deopt = b.make_deopt(ch, bi, start, &env);
+                b.func.blocks[bb.idx()].is_cold = true;
+                b.func.push_inst(bb, Op::Deopt { deopt }, start as u32);
+                continue;
+            }
             // FrontierCut: never spend compile time, IR nodes, or register pressure lowering
             // cold multi-op error-formatting + `BcOp::Throw` tails (`new TypeError("..." + x)`).
             // Cut straight to a single cold `Op::Deopt { resume_pc: start }` on first compile!
@@ -1000,6 +1149,10 @@ impl<'a> SsaBuilder<'a> {
                 self.func
                     .push_inst(bb, Op::LoadProtoOverflow { proto_oid, ov_idx }, pc)
                     .1
+            }
+            ResolvedProp::Absent => {
+                self.ensure_proto_epoch(bb, deopt, pc, env);
+                self.undef_val
             }
         }
     }
@@ -2105,7 +2258,9 @@ impl<'a> SsaBuilder<'a> {
                         if let Some(prop) = resolve_shape_prop(self.vm, known_shape, ic.atom) {
                             let is_proto = matches!(
                                 prop,
-                                ResolvedProp::ProtoInline { .. } | ResolvedProp::ProtoOverflow { .. }
+                                ResolvedProp::ProtoInline { .. }
+                                    | ResolvedProp::ProtoOverflow { .. }
+                                    | ResolvedProp::Absent
                             );
                             let can_emit = (env.known_ptrs.contains_key(&obj_val) || self.can_speculate())
                                 && (!is_proto || env.proto_epoch_checked || self.can_speculate());
@@ -2322,7 +2477,7 @@ impl<'a> SsaBuilder<'a> {
                         };
                         let spec_shape = if let Some(sh) = ssa_lit_shape {
                             Some(sh)
-                        } else if ic.state == 1 || ic.state == 3 {
+                        } else if matches!(ic.state, 1 | 3 | 5) {
                             Some(ic.shape_id)
                         } else {
                             cold_lit_shape
@@ -2649,18 +2804,15 @@ impl<'a> SsaBuilder<'a> {
                             )
                             .1
                     } else {
+                        let deopt = if self.can_speculate() {
+                            self.make_deopt(ch, bc_bb, pc, env)
+                        } else {
+                            DeoptId::NONE
+                        };
                         self.note_side_effect();
                         Self::invalidate_env_after_arbitrary_js(env);
                         self.func
-                            .push_inst(
-                                cur_bb,
-                                Op::GetElemGeneric {
-                                    obj,
-                                    key,
-                                    deopt: DeoptId::NONE,
-                                },
-                                pc_u32,
-                            )
+                            .push_inst(cur_bb, Op::GetElemGeneric { obj, key, deopt }, pc_u32)
                             .1
                     };
                     env.vregs[ins.dst as usize] = res;
@@ -3050,6 +3202,10 @@ impl<'a> SsaBuilder<'a> {
                     let val = env.vregs[ins.dst as usize];
                     let tgt_pc = ins.get_u32() as usize;
                     let fall_pc = pc + 1;
+                    if tgt_pc <= pc && self.inline_depth == 0 {
+                        let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                        self.func.push_inst(cur_bb, Op::GcSafepoint { deopt }, pc_u32);
+                    }
                     let (_, c_null) =
                         self.func
                             .push_inst(cur_bb, Op::ConstTagged(Value::NULL.bits()), pc_u32);
@@ -3090,6 +3246,10 @@ impl<'a> SsaBuilder<'a> {
                     let rhs = env.vregs[ins.a as usize];
                     let tgt_pc = ins.b as usize;
                     let fall_pc = pc + 1;
+                    if tgt_pc <= pc && self.inline_depth == 0 {
+                        let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                        self.func.push_inst(cur_bb, Op::GcSafepoint { deopt }, pc_u32);
+                    }
                     let cond_b = self.emit_compare_bool(ch, bc_bb, pc, cur_bb, ins.op, lhs, rhs, env);
                     let (tgt_bb, tgt_args) = self.resolve_jump_target(tgt_pc, env, inline_ctx);
                     let (fall_bb, fall_args) = self.resolve_jump_target(fall_pc, env, inline_ctx);

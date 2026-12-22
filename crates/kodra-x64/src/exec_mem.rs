@@ -9,6 +9,10 @@ const SLAB_SIZE: usize = 2 * 1024 * 1024;
 const PAGE_SIZE: usize = 4096;
 const FN_ALIGN: usize = 16;
 
+/// Hard per-VM cap on mapped executable memory (32 MiB) preventing unbounded RWX slab growth
+/// under repeated `eval` / `new Function` or polymorphic compilation.
+pub const MAX_EXEC_MEM_BYTES: usize = 32 * 1024 * 1024;
+
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
@@ -41,6 +45,7 @@ struct Slab {
 /// Bump-allocating executable code buffer backed by `mmap` slabs.
 pub struct ExecMem {
     slabs: Vec<Slab>,
+    max_bytes: usize,
 }
 
 impl Default for ExecMem {
@@ -51,7 +56,21 @@ impl Default for ExecMem {
 
 impl ExecMem {
     pub fn new() -> Self {
-        Self { slabs: Vec::new() }
+        Self::with_max_bytes(MAX_EXEC_MEM_BYTES)
+    }
+
+    /// Create an `ExecMem` allocator with a custom hard byte cap (rounded down to page multiples).
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            slabs: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    /// Total mapped executable bytes across all slabs.
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        self.slabs.iter().map(|s| s.len).sum()
     }
 
     /// Returns `(base_ptr, remaining_bytes)` of the active executable slab, if any.
@@ -78,11 +97,16 @@ impl ExecMem {
             }
         }
 
-        let slab_len = if len <= SLAB_SIZE {
-            SLAB_SIZE
-        } else {
-            align_up(len, PAGE_SIZE)
-        };
+        let mapped_now = self.mapped_bytes();
+        let remaining_pages = self.max_bytes.saturating_sub(mapped_now) & !(PAGE_SIZE - 1);
+        let min_slab = align_up(len, PAGE_SIZE);
+        if min_slab > remaining_pages {
+            return Err(format!(
+                "ExecMem hard byte cap exceeded ({mapped_now} + {min_slab} > {})",
+                self.max_bytes
+            ));
+        }
+        let slab_len = SLAB_SIZE.min(remaining_pages).max(min_slab);
         let mapped = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -127,4 +151,23 @@ impl Drop for ExecMem {
 #[inline(always)]
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_mem_enforces_hard_byte_cap_cleanly() {
+        let mut mem = ExecMem::with_max_bytes(16 * 1024);
+        let chunk = vec![0x90u8; 4096];
+        // Four 4 KiB chunks fit within 16 KiB cap (first slab maps 16 KiB directly).
+        for _ in 0..4 {
+            assert!(mem.emit_code(&chunk).is_ok());
+        }
+        assert_eq!(mem.mapped_bytes(), 16 * 1024);
+        // Next allocation must fail cleanly with Err rather than panicking or growing unbounded.
+        let err = mem.emit_code(&chunk).expect_err("cap must reject overflow");
+        assert!(err.contains("cap exceeded"), "unexpected err: {err}");
+    }
 }

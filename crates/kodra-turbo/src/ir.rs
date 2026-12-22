@@ -780,7 +780,6 @@ impl Op {
                 | Op::GenericDiv { .. }
                 | Op::GenericMod { .. }
                 | Op::GenericNeg { .. }
-                | Op::GenericTypeof { .. }
                 | Op::GenericBitAnd { .. }
                 | Op::GenericBitOr { .. }
                 | Op::GenericBitXor { .. }
@@ -796,7 +795,6 @@ impl Op {
                 | Op::GenericGt { .. }
                 | Op::GenericGte { .. }
                 | Op::GenericIn { .. }
-                | Op::GenericInstanceof { .. }
                 | Op::SetElemGeneric { .. }
                 | Op::NewArray { .. }
                 | Op::ArrayPush { .. }

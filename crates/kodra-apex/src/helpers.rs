@@ -664,6 +664,16 @@ pub unsafe extern "C" fn apex_map_dense_array_self_n(
     }
     let aid = obj.extra as usize;
     let len = unsafe { vm_ref.heap.array_headers.get_unchecked(aid).len };
+    // Sandbox heap headroom guard: refuse the bulk-buffered fast path if staging `src` + `dst`
+    // (`len * 16` bytes) would exceed the remaining `max_heap_bytes` budget!
+    let lim = vm_ref.heap.max_heap_bytes;
+    if lim != 0 {
+        let est_bytes = len.saturating_mul(16);
+        let headroom = lim.saturating_sub(vm_ref.heap.allocated_bytes);
+        if est_bytes > headroom {
+            return APEX_DEOPT_BITS;
+        }
+    }
     if len == 0 {
         let out_oid = vm_ref.heap.alloc_array_from_slice(&[]);
         vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
@@ -725,6 +735,9 @@ pub unsafe extern "C" fn apex_map_dense_array_self_n(
         vm_mut.objects_len = vm_mut.heap.objects.len();
         vm_mut.array_headers_ptr = vm_mut.heap.array_headers.as_ptr();
         vm_mut.poll_jit_gc_request();
+        if vm_mut.heap.oom_triggered && kodra_vm::jit_helpers::jit_check_interrupt(vm, 0) != 0 {
+            return JIT_EXCEPTION_BITS;
+        }
         return Value::from_obj_id(out_oid).bits();
     }
 
@@ -745,7 +758,19 @@ pub unsafe extern "C" fn apex_map_dense_array_self_n(
         v
     };
     let mut dst_vals = Vec::with_capacity(len);
-    for b in src_vals {
+    for (i, b) in src_vals.into_iter().enumerate() {
+        if (i & 1023) == 1023 {
+            let vm_chk = unsafe { &mut *vm };
+            let word = unsafe {
+                (*vm_chk.interrupt_word_ptr).load(std::sync::atomic::Ordering::Relaxed)
+            };
+            if word != 0 && kodra_vm::jit_helpers::jit_check_interrupt(vm, 1024) != 0 {
+                return JIT_EXCEPTION_BITS;
+            }
+            if under_heap_pressure(vm_chk) {
+                return APEX_DEOPT_BITS;
+            }
+        }
         if is_fast_prim(prim_mode, b) {
             dst_vals.push(Value::from_bits(b));
         } else {
@@ -765,6 +790,9 @@ pub unsafe extern "C" fn apex_map_dense_array_self_n(
     vm_mut.objects_len = vm_mut.heap.objects.len();
     vm_mut.array_headers_ptr = vm_mut.heap.array_headers.as_ptr();
     vm_mut.poll_jit_gc_request();
+    if vm_mut.heap.oom_triggered && kodra_vm::jit_helpers::jit_check_interrupt(vm, 0) != 0 {
+        return JIT_EXCEPTION_BITS;
+    }
     Value::from_obj_id(out_oid).bits()
 }
 

@@ -195,6 +195,9 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::ToBool { .. }
                     | Op::TruncToI32 { .. }
                     | Op::GenericNot { .. }
+                    | Op::GenericTypeof { .. }
+                    | Op::GenericInstanceof { .. }
+                    | Op::GcSafepoint { .. }
                     | Op::LoadUpvalue { .. }
                     | Op::StoreUpvalue { .. }
                     | Op::LoadClosedUpvalue { .. }
