@@ -4121,10 +4121,13 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
 
-            // ---- Allocations (Immix Bump-Pointer Nursery Fast Paths!) ----
+            // ---- Allocations (Immix Bump-Pointer Nursery Fast Paths + Refill!) ----
             Op::NewObject => {
+                let retry_alloc = self.a.create_label();
                 let slow = self.a.create_label();
+                let fallback_alloc = self.a.create_label();
                 let done = self.a.create_label();
+                self.a.bind_label(retry_alloc);
                 self.a.mov_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_CUR_OFF as i32);
                 self.a.cmp_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_END_OFF as i32);
                 self.a.jcc(Cc::Ae, slow);
@@ -4157,6 +4160,15 @@ impl<'a> Emitter<'a> {
                 self.save_caller_saved(mask);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
+                    .call_abs(Vm::refill_nursery_span as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::E, fallback_alloc);
+                self.restore_caller_saved(mask);
+                self.a.jmp(retry_alloc);
+                self.a.bind_label(fallback_alloc);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
                     .call_abs(jit_helpers::jit_new_object as *const () as usize);
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
                 self.a.mov_rr(SCRATCH_GPR0, Reg::Rax);
@@ -4173,8 +4185,11 @@ impl<'a> Emitter<'a> {
                 let fvals = self.func.value_list(fields).to_vec();
                 let count = fvals.len();
                 if shape_id != u32::MAX && count <= INLINE_SLOTS {
+                    let retry_alloc = self.a.create_label();
                     let slow = self.a.create_label();
+                    let fallback_alloc = self.a.create_label();
                     let done = self.a.create_label();
+                    self.a.bind_label(retry_alloc);
                     self.a.mov_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_CUR_OFF as i32);
                     self.a.cmp_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_END_OFF as i32);
                     self.a.jcc(Cc::Ae, slow);
@@ -4212,9 +4227,25 @@ impl<'a> Emitter<'a> {
                         .get(&iid)
                         .copied()
                         .unwrap_or_default();
-                    self.save_caller_saved(mask);
+                    // `fvals` may die at this instruction and live in caller-saved GPRs/XMMs
+                    // outside `live_across_inst`, so save/restore all caller-saved regs around
+                    // the 1-per-4096-allocs `refill_nursery_span` retry!
+                    let full_mask = LiveRegMask {
+                        gpr_mask: 0xFFFF,
+                        xmm_mask: 0x3FFF,
+                    };
+                    self.save_caller_saved(full_mask);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(Vm::refill_nursery_span as *const () as usize);
+                    self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::E, fallback_alloc);
+                    self.restore_caller_saved(full_mask);
+                    self.a.jmp(retry_alloc);
+                    self.a.bind_label(fallback_alloc);
                     for (i, &fv) in fvals.iter().enumerate() {
-                        self.load_arg_from_saved(SCRATCH_GPR0, fv, mask);
+                        self.load_arg_from_saved(SCRATCH_GPR0, fv, full_mask);
                         self.a.mov_mr64(Reg::Rsp, OFF_CALL_ARGS + (i as i32) * 8, SCRATCH_GPR0);
                     }
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -4257,8 +4288,11 @@ impl<'a> Emitter<'a> {
                 }
             }
             Op::NewEmptyArray => {
+                let retry_alloc = self.a.create_label();
                 let slow = self.a.create_label();
+                let fallback_alloc = self.a.create_label();
                 let done = self.a.create_label();
+                self.a.bind_label(retry_alloc);
                 self.a.mov_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_CUR_OFF as i32);
                 self.a.cmp_rm32(SCRATCH_GPR0, Reg::Rbx, VM_NURSERY_END_OFF as i32);
                 self.a.jcc(Cc::Ae, slow);
@@ -4294,6 +4328,15 @@ impl<'a> Emitter<'a> {
                     .copied()
                     .unwrap_or_default();
                 self.save_caller_saved(mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(Vm::refill_nursery_span as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::E, fallback_alloc);
+                self.restore_caller_saved(mask);
+                self.a.jmp(retry_alloc);
+                self.a.bind_label(fallback_alloc);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.xor32_rr(Reg::Rsi, Reg::Rsi);
                 self.a.xor32_rr(Reg::Rdx, Reg::Rdx);

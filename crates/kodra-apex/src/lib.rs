@@ -1274,10 +1274,11 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         return true;
     }
 
-    // 6. Compact provably self-recursive AST/tree walkers & builders (`evalAst`, `evalTree`,
-    //    `transformTree`, `buildExprTree`) without grabbing pure-integer `fib(n)`!
+    // 6. Compact provably self-recursive property-dispatch AST/tree walkers (`evalAst`, `evalTree`,
+    //    `transformTree`) without grabbing pure-integer `fib(n)` or 0-PropIC alloc-only builders
+    //    (`buildAst`, `buildExprTree`) which run faster on Tier-2's `jit_free_buf` + self-call!
     ch.code.len() <= 60
-        && (ch.prop_ics.len() >= 2 || !ch.obj_sites.is_empty())
+        && ch.prop_ics.len() >= 2
         && mega_prop_ics <= 1
         && call_count >= 1
         && !has_loop
@@ -1413,8 +1414,8 @@ for (let i = 0; i < 20; i++) megaDispatch(items, fns);
                 .unwrap()
         };
         assert!(
-            auto_policy_picks_turbo(&vm, idx_of("buildExprTree")),
-            "buildExprTree must pick Tier-3"
+            !auto_policy_picks_turbo(&vm, idx_of("buildExprTree")),
+            "0-PropIC alloc-only builder stays in Tier-2"
         );
         assert!(
             auto_policy_picks_turbo(&vm, idx_of("evalTree")),
