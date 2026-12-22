@@ -2935,10 +2935,10 @@ impl<'a> LoopEmitter<'a> {
             self.a.mov_rm32(Reg::Rax, Reg::R8, 4);
             self.a.mov_mr64(Reg::R11, 0, Reg::Rax);
             self.a.mov_mi64_sext(Reg::R11, 8, -1);
+            // Zero dead `UNDEFINED` stores: write ONLY `inline_slots[0]` (`slot_len == 0`,
+            // matching `emit_new_object` and preserving `guard_const_obj_shape` slot-0 invariant!).
             self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-            for slot_i in 0..INLINE_SLOTS {
-                self.a.mov_mr64(Reg::R11, (16 + slot_i * 8) as i32, Reg::Rax);
-            }
+            self.a.mov_mr64(Reg::R11, 16, Reg::Rax);
 
             self.a.mov_r_imm64(Reg::R11, TAG_OBJ);
             self.a.or_rr(Reg::Rsi, Reg::R11);
@@ -2952,10 +2952,21 @@ impl<'a> LoopEmitter<'a> {
             self.a.mov_mr32(Reg::Rsp, SAVE_COBJ_OFF, Reg::R11);
             self.a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
 
+            // Load `uv_ptr` dynamically from `vm.closure_headers_ptr[objects[ctor_oid].extra].uv_ptr`
+            // (works for BOTH zero-upvalue and upvalue-capturing ESM constructors, GC-safe!).
+            self.a.mov_rr(Reg::R9, Reg::Rdx);
+            self.a.shl_ri(Reg::R9, 6);
+            self.a.add_rr(Reg::R9, Reg::R12);
+            self.a.mov_rm32(Reg::R9, Reg::R9, 8);
+            self.a.shl_ri(Reg::R9, 4);
+            self.a
+                .mov_rm64(Reg::Rax, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+            self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::R9, 1, 8);
             self.a
                 .mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
             self.a.mov_mr64(Reg::Rsp, SAVE_UVP_OFF, Reg::R11);
-            self.a.mov_mi64_sext(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, 0);
+            self.a
+                .mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rax);
 
             self.a
                 .mov_rm64(Reg::R11, Reg::Rbx, VM_CURRENT_NEW_TARGET_OFF);
@@ -3025,6 +3036,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.jmp(retry_alloc);
 
             self.a.bind_label(slow);
+            self.emit_clear_cse_and_inline_on_slow(pc);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
             self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);

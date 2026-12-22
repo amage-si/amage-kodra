@@ -1321,11 +1321,14 @@
             mark_cur = vm_ref.heap.shapes.get(co_shape).proto;
             mark_depth += 1;
         }
+        let combined_epoch = vm_ref
+            .ic_valid_epoch
+            .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
         unsafe { &mut *cell_ptr }.insert_mru(
             kv,
             hdr.shape,
             res == Value::TRUE.bits(),
-            vm_ref.ic_valid_epoch,
+            combined_epoch,
         );
         res
     }
@@ -1751,6 +1754,49 @@
             }
         }
         Value::EMPTY.bits()
+    }
+
+    /// Sound `SetElem` slow-path helper for `loop_compiler`:
+    /// When `vm.array_or_obj_proto_has_accessor` is set and the target is a dense `Array`
+    /// with a hole (`Value::EMPTY`) at integer index `idx`, route directly to `vm.set_elem`
+    /// so inherited `Array.prototype`/`Object.prototype` numeric setters are ALWAYS invoked
+    /// (bypassing `jit_helpers::jit_set_elem`'s fast dense-array overwrite).
+    /// Otherwise delegate straight to `jit_helpers::jit_set_elem`.
+    extern "C" fn loop_set_elem_slow(vm: *mut Vm, obj: u64, key: u64, val: u64) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        if vm_ref.array_or_obj_proto_has_accessor {
+            let obj_val = Value::from_bits(obj);
+            let key_val = Value::from_bits(key);
+            if let Some(oid) = obj_val.as_obj_id() {
+                if let Some(&o) = vm_ref.heap.objects.get(oid as usize) {
+                    if o.kind == ObjKind::Array {
+                        if let Some(idx) = key_val.as_int() {
+                            if idx >= 0 {
+                                let arr = &vm_ref.heap.arrays[o.extra as usize];
+                                if (idx as usize) < arr.len()
+                                    && arr[idx as usize] == Value::EMPTY
+                                {
+                                    let res = vm_ref.set_elem(
+                                        obj_val,
+                                        key_val,
+                                        Value::from_bits(val),
+                                    );
+                                    vm_ref.sync_jit_ptrs();
+                                    return match res {
+                                        Ok(()) => 0,
+                                        Err(exc) => {
+                                            vm_ref.pending_exception_bits = exc.bits();
+                                            JIT_EXCEPTION_BITS
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        jit_helpers::jit_set_elem(vm, obj, key, val)
     }
 
     extern "C" fn loop_set_str_elem_fill_ic(

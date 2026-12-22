@@ -1635,7 +1635,7 @@ impl<'a> LoopEmitter<'a> {
                 let arr_flag_mask = if slot_is_written {
                     SET_ELEM_FORBIDDEN_FLAGS | FLAG_IS_ITERATOR
                 } else {
-                    FLAG_IS_ITERATOR
+                    FLAG_HAS_OWN_META | FLAG_IS_ITERATOR
                 };
                 self.a.movzx_rm8(Reg::R8, Reg::Rcx, 5);
                 self.a.test32_ri(Reg::R8, arr_flag_mask as i32);
@@ -2359,6 +2359,8 @@ impl<'a> LoopEmitter<'a> {
                 let slot_off = self.ta_hoist_off + (hslot as i32) * 16;
                 let hoist_retry = self.a.create_label();
                 let hoist_miss = self.a.create_label();
+                let hoist_proto_acc_check = self.a.create_label();
+                let hoist_arr_do_store = self.a.create_label();
                 let hoist_ta_hot = self.a.create_label();
                 let hoist_u8_hot = self.a.create_label();
                 let hoist_f64_int_cold = self.a.create_label();
@@ -2390,6 +2392,12 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jcc(Cc::Ae, slow_reload);
                 self.a.cmp_m8_i(Reg::Rsp, slot_off + 12, 0x80);
                 self.a.jcc(Cc::Ne, hoist_ta_hot);
+                // If Array.prototype/Object.prototype has an accessor, check for a hole (`Value::EMPTY`)
+                // in the cold section so inherited numeric index setters are respected!
+                self.a
+                    .cmp_m8_i(Reg::Rbx, VM_ARRAY_OR_OBJ_PROTO_HAS_ACCESSOR_OFF, 0);
+                self.a.jcc(Cc::Ne, hoist_proto_acc_check);
+                self.a.bind_label(hoist_arr_do_store);
                 self.a.mov_mr64_sib(Reg::R8, ta_idx, 8, 0, Reg::Rcx);
                 if !skip_arr_wb {
                     // Branchless L1 dirty_cards write barrier using precomputed `card_idx` at `slot_off + 14`!
@@ -2427,6 +2435,13 @@ impl<'a> LoopEmitter<'a> {
 
                 // ---- Cold section for hoisted SetElem ----
                 self.a.enter_cold();
+
+                self.a.bind_label(hoist_proto_acc_check);
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, ta_idx, 8, 0);
+                self.a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, Reg::R9);
+                self.a.jcc(Cc::E, slow_reload);
+                self.a.jmp(hoist_arr_do_store);
 
                 self.a.bind_label(hoist_f64_int_cold);
                 self.a.cvtsi2sd_xmm_r32(Xmm::Xmm0, Reg::Rcx);
@@ -2584,6 +2599,7 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jmp(done);
 
                     self.a.bind_label(str_miss);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_rr(Reg::R8, Reg::R10);
                     self.a
@@ -2610,17 +2626,12 @@ impl<'a> LoopEmitter<'a> {
                 }
                 self.a.bind_label(slow);
                 self.emit_clear_cse_and_inline_on_slow(pc);
-                // Invalidate ALL hoist slots on any SetElem slow path (OOB growth / coercion could mutate aliased buffers!)
-                for s in 0..self.plan.ta_hoist_slots.len() {
-                    self.a
-                        .mov_mi64_sext(Reg::Rsp, self.ta_hoist_off + (s as i32) * 16, 0);
-                }
                 if let Some(pk) = pkey {
                     self.box_int_zext(Reg::Rdx, pk);
                 }
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
-                    .call_abs(jit_helpers::jit_set_elem as *const () as usize);
+                    .call_abs(loop_set_elem_slow as *const () as usize);
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
@@ -2629,6 +2640,8 @@ impl<'a> LoopEmitter<'a> {
             }
 
             let int_key_cold = self.a.create_label();
+            let proto_acc_check = self.a.create_label();
+            let arr_do_store = self.a.create_label();
 
             self.load_reg_canon(Reg::Rsi, obj_reg, Reg::R8);
             let idx_reg = if let Some(pk) = pkey {
@@ -2700,6 +2713,10 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jcc(Cc::Ae, slow);
 
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0);
+                self.a
+                    .cmp_m8_i(Reg::Rbx, VM_ARRAY_OR_OBJ_PROTO_HAS_ACCESSOR_OFF, 0);
+                self.a.jcc(Cc::Ne, proto_acc_check);
+                self.a.bind_label(arr_do_store);
                 self.a.mov_mr64_sib(Reg::R8, idx_u64, 8, 0, Reg::Rcx);
                 if skip_arr_wb {
                     if pkey.is_none() {
@@ -2716,6 +2733,16 @@ impl<'a> LoopEmitter<'a> {
 
             // ---- Cold section ----
             self.a.enter_cold();
+
+            if key_hint == ElemKeyHint::IntFirst {
+                let idx_u64_cold = pkey.unwrap_or(Reg::R9);
+                self.a.bind_label(proto_acc_check);
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, idx_u64_cold, 8, 0);
+                self.a.mov_r_imm64(Reg::R10, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, Reg::R10);
+                self.a.jcc(Cc::E, slow);
+                self.a.jmp(arr_do_store);
+            }
 
             if key_hint == ElemKeyHint::StrFirst {
                 self.a.bind_label(int_key_cold);
@@ -2743,6 +2770,14 @@ impl<'a> LoopEmitter<'a> {
                 self.a.cmp_rm64(Reg::R9, Reg::R8, 8);
                 self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0);
+                self.a
+                    .cmp_m8_i(Reg::Rbx, VM_ARRAY_OR_OBJ_PROTO_HAS_ACCESSOR_OFF, 0);
+                self.a.jcc(Cc::E, arr_do_store);
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::R9, 8, 0);
+                self.a.mov_r_imm64(Reg::R10, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, Reg::R10);
+                self.a.jcc(Cc::E, slow);
+                self.a.bind_label(arr_do_store);
                 self.a.mov_mr64_sib(Reg::R8, Reg::R9, 8, 0, Reg::Rcx);
                 self.a.jmp(if skip_arr_wb { done } else { wb_done });
             }
@@ -2825,6 +2860,7 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jmp(wb_done);
 
                 self.a.bind_label(str_miss);
+                self.emit_clear_cse_and_inline_on_slow(pc);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_rr(Reg::R8, Reg::R10);
                 self.a
@@ -2836,16 +2872,12 @@ impl<'a> LoopEmitter<'a> {
 
             self.a.bind_label(slow);
             self.emit_clear_cse_and_inline_on_slow(pc);
-            for s in 0..self.plan.ta_hoist_slots.len() {
-                self.a
-                    .mov_mi64_sext(Reg::Rsp, self.ta_hoist_off + (s as i32) * 16, 0);
-            }
             if let Some(pk) = pkey {
                 self.box_int_zext(Reg::Rdx, pk);
             }
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             self.a
-                .call_abs(jit_helpers::jit_set_elem as *const () as usize);
+                .call_abs(loop_set_elem_slow as *const () as usize);
             self.reload_objs_ptr();
             self.check_exc(Reg::Rax);
             self.a.jmp(done);

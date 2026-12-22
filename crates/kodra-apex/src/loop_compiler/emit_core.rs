@@ -500,8 +500,8 @@ impl<'a> LoopEmitter<'a> {
             )
         }
 
-        /// Zero every stack-cached CSE pointer slot whose bit is set in `mask`.
-        /// Emits 0 bytes when `mask == 0`! (Each CSE slot is 16B: `ptr @ +0`, `way_shift @ +8`.)
+        /// Zero every stack-cached CSE pointer slot (both `obj_ptr @ +0` and `ov_ptr/way @ +8`)
+        /// whose bit is set in `mask`. Emits 0 bytes when `mask == 0`!
         #[inline]
         fn emit_clear_cse_mask(&mut self, mask: u8) {
             if mask == 0 {
@@ -509,19 +509,25 @@ impl<'a> LoopEmitter<'a> {
             }
             for s in 0..bb_cse::MAX_CSE_SLOTS {
                 if (mask & (1u8 << s)) != 0 {
-                    self.a
-                        .mov_mi64_sext(Reg::Rsp, self.cse_off + (s as i32) * 16, 0);
+                    let off = self.cse_off + (s as i32) * 16;
+                    self.a.mov_mi64_sext(Reg::Rsp, off, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, off + 8, 0);
                 }
             }
         }
 
-        /// Clear active CSE pointer slots AND any enclosing inline frames' `this_ptr_off`
-        /// on a cold C-ABI slow path that may invoke user JS (`valueOf`, getters, Proxy) or GC.
-        /// Emits 0 bytes on normal chunks with no live CSE slots and no active inline frame!
+        /// Clear active CSE pointer slots, ALL loop-hoisted `Array`/`TypedArray` data pointers
+        /// (`ta_hoist_slots`), AND any enclosing inline frames' `this_ptr_off` on a cold C-ABI
+        /// slow path that may invoke user JS (`valueOf`, getters, Proxy, `ab.transfer()`,
+        /// `arr.length = 0`) or GC. Emits 0 bytes on normal chunks with no live slots!
         #[inline]
         fn emit_clear_cse_and_inline_on_slow(&mut self, pc: usize) {
             let mask = self.active_slow_clear_mask(pc);
             self.emit_clear_cse_mask(mask);
+            for s in 0..self.plan.ta_hoist_slots.len() {
+                self.a
+                    .mov_mi64_sext(Reg::Rsp, self.ta_hoist_off + (s as i32) * 16, 0);
+            }
             for depth in 0..self.inline_stack.len() {
                 if self.inline_stack[depth].known_this_shape.is_some() {
                     let ptr_off = self.inline_stack[depth].this_ptr_off;
@@ -2398,6 +2404,19 @@ impl<'a> LoopEmitter<'a> {
                     .call_abs(jit_v06_helpers::jit_take_pending_exception as *const () as usize);
                 self.reload_objs_ptr();
 
+                // Exception unwind may resume in a `catch`/`finally` block inside a loop after
+                // arbitrary JS ran (getters, inlined `Op::Throw` after mutations, GC). Invalidate
+                // all cached CSE slots and `ta_hoist_slots` (zero hot-path cost!).
+                for s in 0..self.plan.cse_plan.num_slots {
+                    let off = self.cse_off + (s as i32) * 16;
+                    self.a.mov_mi64_sext(Reg::Rsp, off, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, off + 8, 0);
+                }
+                for s in 0..self.plan.ta_hoist_slots.len() {
+                    let off = self.ta_hoist_off + (s as i32) * 16;
+                    self.a.mov_mi64_sext(Reg::Rsp, off, 0);
+                }
+
                 let handle_finally_only = self.a.create_label();
                 let jump_catch = self.a.create_label();
 
@@ -2999,7 +3018,7 @@ impl<'a> LoopEmitter<'a> {
                     pc += 1;
                     continue;
                 }
-                let clear_mask = self.plan.ta_hoist_hdr_mask[pc];
+                let clear_mask = self.plan.ta_hoist_hdr_mask.get(pc).copied().unwrap_or(0);
                 if clear_mask != 0 {
                     for s in 0..self.plan.ta_hoist_slots.len() {
                         if (clear_mask & (1u8 << s)) != 0 {
@@ -3033,7 +3052,12 @@ impl<'a> LoopEmitter<'a> {
                 }
 
                 // Local SROA (`{ value, issues }` in `L5_zod`)
-                let sroa_act = self.plan.sroa_pc_actions[pc];
+                let sroa_act = self
+                    .plan
+                    .sroa_pc_actions
+                    .get(pc)
+                    .copied()
+                    .unwrap_or(SroaPcAction::None);
                 if !matches!(sroa_act, SroaPcAction::None) {
                     self.last_rax_vreg = None;
                     self.emit_sroa_action(sroa_act);
@@ -3063,7 +3087,7 @@ impl<'a> LoopEmitter<'a> {
                 }
 
                 // Unboxed `Math.floor(x / C)` & `Math.floor(x * C)` Fusion (`20_typescript_real_service`)
-                if let Some(fused_mf) = self.plan.fused_math_floor[pc] {
+                if let Some(fused_mf) = self.plan.fused_math_floor.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
                     self.emit_fused_math_floor(fused_mf);
                     pc += 1;
@@ -3075,25 +3099,37 @@ impl<'a> LoopEmitter<'a> {
                     pc += 1;
                     continue;
                 }
-                if let Some(fast) = self.plan.fast_i32_add_loops[pc] {
+                if let Some(fast) = self.plan.fast_i32_add_loops.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
                     self.emit_fast_i32_add_loop(fast);
                 }
-                if let Some(fast_arr) = self.plan.fast_int_array_loops[pc] {
+                if let Some(fast_arr) = self.plan.fast_int_array_loops.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
                     self.emit_fast_int_array_loop(fast_arr);
                 }
-                if let Some(fast_ta) = self.plan.fast_ta_bit_loops[pc].clone() {
+                if let Some(fast_ta) = self
+                    .plan
+                    .fast_ta_bit_loops
+                    .get(pc)
+                    .and_then(|o| o.as_ref())
+                    .cloned()
+                {
                     self.last_rax_vreg = None;
                     self.emit_fast_ta_bit_loop(&fast_ta);
                 }
-                if let Some(fast_f64) = self.plan.fast_ta_f64_loops[pc].clone() {
+                if let Some(fast_f64) = self
+                    .plan
+                    .fast_ta_f64_loops
+                    .get(pc)
+                    .and_then(|o| o.as_ref())
+                    .cloned()
+                {
                     self.last_rax_vreg = None;
                     self.emit_fast_ta_f64_loop(&fast_f64);
                 }
-                if let Some(fused) = self.plan.fused_add_bitor[pc] {
+                if let Some(fused) = self.plan.fused_add_bitor.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
-                    self.emit_fused_add_bitor(fused);
+                    self.emit_fused_add_bitor(pc, fused);
                     pc += 1;
                     continue;
                 }
@@ -3243,9 +3279,9 @@ impl<'a> LoopEmitter<'a> {
                     self.last_rax_vreg = None;
                     continue;
                 }
-                if let Some(fused) = self.plan.fused_add_bitor[p] {
+                if let Some(fused) = self.plan.fused_add_bitor.get(p).copied().flatten() {
                     self.last_rax_vreg = None;
-                    self.emit_fused_add_bitor(fused);
+                    self.emit_fused_add_bitor(p, fused);
                     continue;
                 }
                 if let Some(site) = self.plan.inline_plan.site_at_pc(p).cloned() {
@@ -3470,7 +3506,10 @@ impl<'a> LoopEmitter<'a> {
             let inner_lbl = self.a.create_label();
             let int_bail_lbl = self.a.create_label();
 
-            // 1. Entry interrupt / GC check
+            // 1. Entry interrupt / GC / sparse / prototype-accessor check:
+            //    `word != 0` catches BOTH `INTERRUPT_TERMINATE_MASK` (cancel/timeout/fuel/OOM)
+            //    and `INTERRUPT_BUDGET_WATCH` so active fuel/timeout sandboxes fall back cleanly
+            //    to the per-iteration interrupt check instead of strip-mining past budget!
             self.a
                 .mov_rm64(Reg::R10, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
             self.a.cmp_m32_i(Reg::R10, 0, 0);
@@ -3478,6 +3517,9 @@ impl<'a> LoopEmitter<'a> {
             self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
             self.a.jcc(Cc::Ne, fallback_lbl);
             self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+            self.a.jcc(Cc::Ne, fallback_lbl);
+            self.a
+                .cmp_m8_i(Reg::Rbx, VM_ARRAY_OR_OBJ_PROTO_HAS_ACCESSOR_OFF, 0);
             self.a.jcc(Cc::Ne, fallback_lbl);
 
             // 2. Guard `arr_reg` is clean dense `ObjKind::Array`
@@ -4332,7 +4374,7 @@ impl<'a> LoopEmitter<'a> {
         }
 
         /// Fused `(a + b) | 0` -> wrapping 32-bit `add32` with ZERO overflow check & ZERO temp spills!
-        fn emit_fused_add_bitor(&mut self, fused: FusedAddBitOr) {
+        fn emit_fused_add_bitor(&mut self, pc: usize, fused: FusedAddBitOr) {
             let pa = self.is_unboxed_i32(fused.a);
             let pb = self.is_unboxed_i32(fused.b);
             let pdst = self.is_unboxed_i32(fused.dst);
@@ -4410,6 +4452,7 @@ impl<'a> LoopEmitter<'a> {
             // Cold slow path: exact JS `Add(a, b)` followed by `BitOr(sum, 0)`!
             self.a.enter_cold();
             self.a.bind_label(slow);
+            self.emit_clear_cse_and_inline_on_slow(pc);
             self.load_reg_raw(Reg::Rsi, fused.a);
             self.load_reg_raw(Reg::Rdx, fused.b);
             if self.may_be_u48(fused.a) {
@@ -5515,8 +5558,13 @@ impl<'a> LoopEmitter<'a> {
                     self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Plain as u8);
                     self.a.jcc(Cc::Ne, slow);
 
-                    // Guard vm.ic_valid_epoch == cell.epoch
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                    // Guard ic_valid_epoch.wrapping_add((total_gc_runs as u64) << 32) == cell.epoch
+                    // (Minor GC skips bumping ic_valid_epoch when only strings are freed, so
+                    // total_gc_runs prevents recycled str_id poisoning!)
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+                    self.a.shl_ri(Reg::Rcx, 32);
+                    self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                    self.a.add_rr(Reg::Rcx, Reg::R10);
                     self.a.cmp_rm64(Reg::Rcx, Reg::R8, 56);
                     self.a.jcc(Cc::Ne, slow);
 
