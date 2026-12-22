@@ -24,12 +24,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 const JIT_COMPILE_THRESHOLD: u8 = 4;
 
 const MAX_BACKTRACK_STEPS: usize = 20_000_000;
 const MAX_BACKTRACK_POPS: usize = 500_000;
+/// Safe fallback per-match step cap enforced when `SandboxConfig::timeout_ms.is_some()` and
+/// `max_regexp_steps.is_none()`, preventing catastrophic backtracking from hanging past `timeout_ms`.
+pub const DEFAULT_TIMEOUT_REGEXP_STEPS: u64 = 1_000_000;
 const MAX_REGEXP_PATTERN_CHARS: usize = 256 * 1024;
 const MAX_REGEXP_NESTING: usize = 256;
 const MAX_REGEXP_CAPTURES: usize = 4096;
@@ -46,6 +51,12 @@ thread_local! {
     static ACTIVE_MAX_REGEXP_STEPS: Cell<u64> = const { Cell::new(0) };
     /// Non-zero (`configured_limit`) when a RegExp execution aborted due to `ACTIVE_MAX_REGEXP_STEPS`.
     static REGEXP_STEP_LIMIT_HIT: Cell<u64> = const { Cell::new(0) };
+    /// Optional wall-clock deadline installed when `SandboxConfig::timeout_ms.is_some()`.
+    static ACTIVE_REGEXP_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Optional raw pointer to the active VM's `InterruptHandle` word (`null` when outside VM).
+    static ACTIVE_REGEXP_INTERRUPT: Cell<*const AtomicU32> = const { Cell::new(std::ptr::null()) };
+    /// Latched `true` when RegExp matching aborted early due to timeout deadline or host interrupt.
+    static REGEXP_TIMEOUT_OR_INTERRUPT_HIT: Cell<bool> = const { Cell::new(false) };
     /// Memoized ASCII 0..128 bitmasks for `UnicodeProp` items (`\p{P}`, `\p{S}`, `\p{L}`, etc.).
     static UNICODE_PROP_ASCII_CACHE: RefCell<FxHashMap<(u8, u32, u8), AsciiSet>> =
         RefCell::new(FxHashMap::default());
@@ -61,6 +72,60 @@ pub fn set_active_regexp_step_limit(limit: u64) -> u64 {
         c.set(limit);
         prev
     })
+}
+
+/// Set the active thread-local RegExp wall-clock deadline and interrupt word pointer.
+/// Clears any prior timeout/interrupt latch and returns the previous `(deadline, interrupt_ptr)`.
+#[inline]
+pub fn set_active_regexp_deadline(
+    deadline: Option<Instant>,
+    interrupt_ptr: *const AtomicU32,
+) -> (Option<Instant>, *const AtomicU32) {
+    REGEXP_TIMEOUT_OR_INTERRUPT_HIT.with(|c| c.set(false));
+    let prev_deadline = ACTIVE_REGEXP_DEADLINE.with(|c| {
+        let p = c.get();
+        c.set(deadline);
+        p
+    });
+    let prev_ptr = ACTIVE_REGEXP_INTERRUPT.with(|c| {
+        let p = c.get();
+        c.set(interrupt_ptr);
+        p
+    });
+    (prev_deadline, prev_ptr)
+}
+
+/// Consume and return `true` if the most recent RegExp execution aborted due to timeout or interrupt.
+#[inline]
+pub fn take_regexp_timeout_or_interrupt() -> bool {
+    REGEXP_TIMEOUT_OR_INTERRUPT_HIT.with(|c| {
+        let v = c.get();
+        if v {
+            c.set(false);
+        }
+        v
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn check_regexp_deadline_or_interrupt() -> bool {
+    let ptr = ACTIVE_REGEXP_INTERRUPT.with(|c| c.get());
+    if !ptr.is_null() {
+        // SAFETY: `ptr` points to `Vm::sandbox.interrupt`'s `Arc<AtomicU32>` kept alive by `RegexpLimitGuard`.
+        let word = unsafe { (*ptr).load(Ordering::Relaxed) };
+        if (word & crate::sandbox::INTERRUPT_TERMINATE_MASK) != 0 {
+            REGEXP_TIMEOUT_OR_INTERRUPT_HIT.with(|c| c.set(true));
+            return true;
+        }
+    }
+    if let Some(deadline) = ACTIVE_REGEXP_DEADLINE.with(|c| c.get()) {
+        if Instant::now() >= deadline {
+            REGEXP_TIMEOUT_OR_INTERRUPT_HIT.with(|c| c.set(true));
+            return true;
+        }
+    }
+    false
 }
 
 /// Read the active thread-local anti-ReDoS RegExp step limit (`0` = unrestricted).
@@ -11165,6 +11230,8 @@ pub struct CompiledRegexInner {
     /// Lazy native x86-64 RegExp JIT (`kodra-x64`) compiled once hot (`JIT_COMPILE_THRESHOLD`).
     jit_hits: Cell<u8>,
     jit_compiled: OnceCell<Option<Arc<crate::regexp_jit::CompiledJitRegex>>>,
+    /// Optional `(pattern, semantic_flags_bits)` key for process-wide RegExp JIT deduplication.
+    pub(crate) source_key: Option<(Box<str>, u8)>,
 }
 
 #[derive(Clone)]
@@ -11528,6 +11595,17 @@ impl CompiledRegex {
             None
         };
 
+        let source_key = if pattern.len() <= MAX_CACHEABLE_PATTERN_BYTES {
+            let sem_flags = (flags.ignore_case as u8)
+                | ((flags.multiline as u8) << 1)
+                | ((flags.dot_all as u8) << 2)
+                | ((flags.unicode as u8) << 3)
+                | ((flags.unicode_sets as u8) << 4);
+            Some((pattern.into(), sem_flags))
+        } else {
+            None
+        };
+
         Ok(Self(Rc::new(CompiledRegexInner {
             flags,
             num_captures,
@@ -11567,6 +11645,7 @@ impl CompiledRegex {
             resharp,
             jit_hits: Cell::new(0),
             jit_compiled: OnceCell::new(),
+            source_key,
         })))
     }
 }
@@ -13892,6 +13971,9 @@ impl CompiledRegexInner {
                 if *steps > step_limit {
                     return None;
                 }
+                if (*steps & 4095) == 0 && check_regexp_deadline_or_interrupt() {
+                    return None;
+                }
             }
             match code[pc] {
                 AsciiInst::SwarTemplate {
@@ -14841,6 +14923,9 @@ impl CompiledRegexInner {
             if TRACKED {
                 *steps = steps.saturating_add(1);
                 if *steps > step_limit {
+                    return None;
+                }
+                if (*steps & 4095) == 0 && check_regexp_deadline_or_interrupt() {
                     return None;
                 }
             }
@@ -16178,6 +16263,9 @@ impl CompiledRegexInner {
                 mark_regexp_step_limit_exceeded(enforced_limit);
                 return None;
             }
+            if (*steps & 4095) == 0 && check_regexp_deadline_or_interrupt() {
+                return None;
+            }
 
             // SAFETY: `AsciiCompiler` guarantees every jump target and sequential fallthrough stays
             // within `code` (terminated by `Match` / `Fail`).
@@ -16899,8 +16987,9 @@ impl CompiledRegexInner {
                 AsciiInst::Backref { group, ic } => {
                     let slot = ((group - 1) as usize) * 2;
                     let cs = caps[slot];
-                    if cs != u32::MAX {
-                        let ce = caps[slot + 1] as usize;
+                    let ce = caps[slot + 1];
+                    if cs != u32::MAX && ce != u32::MAX && ce >= cs {
+                        let ce = ce as usize;
                         let cs = cs as usize;
                         let blen = ce - cs;
                         if pos + blen <= len {
@@ -17961,6 +18050,9 @@ impl CompiledRegexInner {
             *steps += 1;
             if *steps > step_limit {
                 mark_regexp_step_limit_exceeded(enforced_limit);
+                return None;
+            }
+            if (*steps & 4095) == 0 && check_regexp_deadline_or_interrupt() {
                 return None;
             }
 

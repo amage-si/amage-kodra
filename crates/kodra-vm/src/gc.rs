@@ -268,6 +268,16 @@ impl BitSet {
             }
         }
     }
+
+    /// Shrink bloated backing `Vec<u64>` capacity after a checkpoint restore from a spike request.
+    fn shrink_if_bloated(&mut self, expected_bits: usize) {
+        let target_words = expected_bits.div_ceil(64).saturating_mul(2).max(64);
+        if self.words.capacity() > target_words.saturating_mul(2) {
+            self.words.clear();
+            self.len = 0;
+            self.words.shrink_to(target_words);
+        }
+    }
 }
 
 /// Reusable mark-sweep & non-moving sticky-mark GC scratch state owned by `Heap`
@@ -520,6 +530,48 @@ impl GcScratch {
     #[inline(always)]
     pub(crate) fn clear_old_object(&mut self, oid: u32) {
         self.old_marked_objects.clear_bit(oid as usize);
+    }
+
+    /// Reclaim bloated GC mark bitsets & scratch worklists after a spike request restores back to
+    /// a smaller checkpoint watermark.
+    pub(crate) fn shrink_after_checkpoint(&mut self, obj_len: usize, str_len: usize) {
+        #[inline]
+        fn shrink_scratch_vec<T>(v: &mut Vec<T>, min_keep: usize) {
+            if v.capacity() > min_keep.saturating_mul(4) {
+                v.clear();
+                v.shrink_to(min_keep);
+            }
+        }
+        shrink_scratch_vec(&mut self.obj_worklist, 1024);
+        shrink_scratch_vec(&mut self.promise_worklist, 256);
+        shrink_scratch_vec(&mut self.live_weak_maps, 64);
+        shrink_scratch_vec(&mut self.mod_roots_tmp, 128);
+        shrink_scratch_vec(&mut self.pending_accessors_tmp, 128);
+        shrink_scratch_vec(&mut self.arena_slice_fixups, 64);
+        shrink_scratch_vec(&mut self.recent_accessors, 128);
+
+        self.marked_objects.shrink_if_bloated(obj_len);
+        self.old_marked_objects.shrink_if_bloated(obj_len);
+        self.was_free_tmp.shrink_if_bloated(obj_len);
+        self.marked_strings.shrink_if_bloated(str_len);
+        self.old_marked_strings.shrink_if_bloated(str_len);
+        self.marked_arrays.shrink_if_bloated(obj_len / 2);
+        self.old_marked_arrays.shrink_if_bloated(obj_len / 2);
+        self.marked_overflow.shrink_if_bloated(obj_len / 2);
+        self.old_marked_overflow.shrink_if_bloated(obj_len / 2);
+        self.marked_closures.shrink_if_bloated(obj_len / 4);
+        self.old_marked_closures.shrink_if_bloated(obj_len / 4);
+        self.marked_upvalues.shrink_if_bloated(obj_len / 4);
+        self.old_marked_upvalues.shrink_if_bloated(obj_len / 4);
+
+        let dirty_target = obj_len.div_ceil(4096).saturating_mul(2).max(64);
+        if self.rust_dirty_words.capacity() > dirty_target.saturating_mul(2) {
+            self.rust_dirty_words.clear();
+            self.rust_dirty_words.shrink_to(dirty_target);
+            self.rust_dirty_l2.clear();
+            self.rust_dirty_l2.shrink_to(dirty_target.div_ceil(64).max(8));
+            self.rust_dirty_word_bits = 0;
+        }
     }
 
     pub(crate) fn invalidate_sticky(&mut self) {
@@ -1823,9 +1875,21 @@ impl Vm {
         }
         live_bytes = live_bytes.saturating_add(sym_bytes);
 
+        // 10. ShapeTable & Interner growth above sandbox baseline (prevents uncharged O(N^2) shape OOM)
+        let shape_raw = heap.shapes.total_bytes();
+        let shape_total = heap.shapes.total_bytes_with_prop_indices();
+        let shape_growth = shape_total.saturating_sub(heap.base_shape_bytes);
+        let interner_total = self.interner.approx_bytes();
+        let interner_growth = interner_total.saturating_sub(heap.base_interner_bytes);
+        live_bytes = live_bytes
+            .saturating_add(shape_growth)
+            .saturating_add(interner_growth);
+
         // Apply exact reconciled live usage and adapt proactive GC watermark.
         let limit = self.heap.max_heap_bytes;
         self.heap.tracked_collection_bytes = coll_bytes;
+        self.heap.tracked_shape_bytes = shape_raw;
+        self.heap.tracked_interner_bytes = interner_total;
         self.heap.allocated_bytes = live_bytes;
         if live_bytes > self.heap.peak_allocated_bytes {
             self.heap.peak_allocated_bytes = live_bytes;

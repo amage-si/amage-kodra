@@ -214,7 +214,7 @@ impl SandboxConfig {
 
     /// Production multi-tenant serverless preset modeled on Convex isolate limits:
     /// 64 MiB heap, 1000 ms CPU timeout, anti-ReDoS RegExp cap, 1 Mbit BigInt cap,
-    /// 16 MiB string cap, captured console (1 MiB), deterministic hooks ready.
+    /// 16 MiB string cap, captured console (1 MiB), `eval`/`new Function` disabled, deterministic hooks ready.
     pub fn convex_default() -> Self {
         Self {
             max_fuel: None,
@@ -227,7 +227,7 @@ impl SandboxConfig {
             rng_seed: None,
             capture_console: true,
             max_output_bytes: 1024 * 1024,
-            allow_eval: true,
+            allow_eval: false,
             max_call_depth: Some(1024),
         }
     }
