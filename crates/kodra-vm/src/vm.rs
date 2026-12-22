@@ -142,6 +142,32 @@ pub trait JitBackend {
     /// while keeping all pre-checkpoint compiled machine code hot.
     fn on_request_checkpoint_restore(&mut self, _obj_wm: usize, _str_wm: usize) {}
 
+    /// Extended checkpoint restore hook passing upvalue watermark `uv_wm` and whether the
+    /// pre-checkpoint prefix stayed intact (`!gc_ran_since_checkpoint`), enabling exact eviction of
+    /// Tier-3 chunks that embed closed upvalue IDs or post-GC slot assumptions.
+    fn on_request_checkpoint_restore_ex(
+        &mut self,
+        obj_wm: usize,
+        str_wm: usize,
+        _uv_wm: usize,
+        _prefix_intact: bool,
+    ) {
+        self.on_request_checkpoint_restore(obj_wm, str_wm);
+    }
+
+    /// Optional heap roots embedded in the most recently compiled Tier-2/Tier-3 chunk
+    /// (e.g. `kodra-turbo` pinned closures whose closed upvalue IDs are hardcoded in machine code).
+    fn take_last_jit_roots(&mut self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Optional chunk indices whose compiled Tier-2/Tier-3 entries were evicted during the most
+    /// recent checkpoint restore or `proto_epoch` bump, so `Vm` clears `jit_entries[cidx]`,
+    /// `jit_tiers[cidx]`, and `jit_attempted[cidx]`.
+    fn take_evicted_jit_chunks(&mut self) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// Hook invoked when a checkpoint restore drops every chunk `>= chunks_len` (`eval`/`new
     /// Function`): the next request reuses those indices for other source code, so backends must
     /// forget anything keyed by them.
