@@ -1960,6 +1960,93 @@ impl BigIntVal {
             return unsafe { String::from_utf8_unchecked(out) };
         }
 
+        if radix == 10 {
+            const DEC_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+            #[inline(always)]
+            fn fmt_u64_rev(mut v: u64, buf: &mut [u8], mut pos: usize) -> usize {
+                while v >= 100 {
+                    let rem = ((v % 100) as usize) * 2;
+                    v /= 100;
+                    pos -= 2;
+                    buf[pos] = DEC_PAIRS[rem];
+                    buf[pos + 1] = DEC_PAIRS[rem + 1];
+                }
+                if v >= 10 {
+                    let rem = (v as usize) * 2;
+                    pos -= 2;
+                    buf[pos] = DEC_PAIRS[rem];
+                    buf[pos + 1] = DEC_PAIRS[rem + 1];
+                } else {
+                    pos -= 1;
+                    buf[pos] = b'0' + (v as u8);
+                }
+                pos
+            }
+            #[inline(always)]
+            fn fmt_u64_fixed19_rev(mut v: u64, buf: &mut [u8], mut pos: usize) -> usize {
+                for _ in 0..9 {
+                    let rem = ((v % 100) as usize) * 2;
+                    v /= 100;
+                    pos -= 2;
+                    buf[pos] = DEC_PAIRS[rem];
+                    buf[pos + 1] = DEC_PAIRS[rem + 1];
+                }
+                pos -= 1;
+                buf[pos] = b'0' + (v as u8);
+                pos
+            }
+
+            let sl = self.limbs.as_slice();
+            if sl.len() <= 2 {
+                let lo = sl[0] as u64;
+                let hi = if sl.len() == 2 { sl[1] as u64 } else { 0 };
+                let val = lo | (hi << 32);
+                let mut buf = [0u8; 24];
+                let mut pos = fmt_u64_rev(val, &mut buf, 24);
+                if self.neg {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                // SAFETY: all written bytes are ASCII digits or '-'.
+                return unsafe { String::from_utf8_unchecked(buf[pos..].to_vec()) };
+            }
+            if sl.len() <= 4 {
+                let mut val = (sl[0] as u128) | ((sl[1] as u128) << 32) | ((sl[2] as u128) << 64);
+                if sl.len() == 4 {
+                    val |= (sl[3] as u128) << 96;
+                }
+                const P19: u128 = 10_000_000_000_000_000_000;
+                let mut buf = [0u8; 40];
+                let mut pos = buf.len();
+                let lo19 = (val % P19) as u64;
+                let hi = val / P19;
+                if hi == 0 {
+                    pos = fmt_u64_rev(lo19, &mut buf, pos);
+                } else {
+                    pos = fmt_u64_fixed19_rev(lo19, &mut buf, pos);
+                    let mid19 = (hi % P19) as u64;
+                    let top = (hi / P19) as u64;
+                    if top == 0 {
+                        pos = fmt_u64_rev(mid19, &mut buf, pos);
+                    } else {
+                        pos = fmt_u64_fixed19_rev(mid19, &mut buf, pos);
+                        pos = fmt_u64_rev(top, &mut buf, pos);
+                    }
+                }
+                if self.neg {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                // SAFETY: all written bytes are ASCII digits or '-'.
+                return unsafe { String::from_utf8_unchecked(buf[pos..].to_vec()) };
+            }
+        }
+
         // Largest power `radix^chunk_digits <= u32::MAX` (strictly < 2^32 so u64 div never overflows)
         let r64 = radix as u64;
         let mut base = r64;

@@ -391,6 +391,11 @@ pub(crate) struct GcScratch {
     /// Lazily pre-warmed reusable pool of small `Vec<Value>` buffers (cap 10) for `alloc_regexp_match_array`.
     pub(crate) match_array_pool: Vec<Vec<Value>>,
     pub(crate) match_array_pool_warmed: bool,
+    /// Stash of small cleared `Vec<Value>` buffers displaced when `alloc_array(owned_vec)` reuses a
+    /// `free_arrays` slot, avoiding `libc::free` + subsequent `libc::malloc` on `alloc_array_from_slice`.
+    pub(crate) pooled_array_vecs: Vec<Vec<Value>>,
+    /// Stash of small cleared `Vec<u32>` upvalue buffers displaced by `alloc_closure`.
+    pub(crate) pooled_uv_vecs: Vec<Vec<u32>>,
     /// 2048-bit (`[u64; 32]`, 256 B) L1-resident extended accessor-atom bloom filter synchronized with `accessors_gen`.
     pub(crate) accessor_atoms_bloom_ext: [u64; 32],
     /// `Heap::accessors_gen` matching `accessor_atoms_bloom_ext` (`u64::MAX` = unsynced / post-hydrate).
@@ -483,6 +488,8 @@ impl Default for GcScratch {
             arena_slice_fixups: Vec::new(),
             match_array_pool: Vec::new(),
             match_array_pool_warmed: false,
+            pooled_array_vecs: Vec::new(),
+            pooled_uv_vecs: Vec::new(),
             accessor_atoms_bloom_ext: [0u64; 32],
             accessor_bloom_ext_gen: u64::MAX,
             recent_accessors: Vec::new(),
@@ -1966,10 +1973,18 @@ impl Vm {
         let high_heap_pressure = self.heap.max_heap_bytes != 0
             && (self.heap.oom_triggered
                 || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes);
+        let effective_major_interval = if self.heap.max_heap_bytes == 0
+            && ms.churn_streak >= 4
+            && ms.prev_live_objects >= 4_000
+        {
+            if ms.churn_streak >= 8 { 24 } else { 16 }
+        } else {
+            MAJOR_GC_INTERVAL
+        };
         let is_major = force_major
             || !sticky_valid
             || high_heap_pressure
-            || ms.minor_gc_streak >= MAJOR_GC_INTERVAL
+            || ms.minor_gc_streak >= effective_major_interval
             || ms.prev_live_objects
                 > ms.last_major_live_objects
                     .saturating_mul(8)
@@ -3501,6 +3516,10 @@ impl Vm {
             ms.match_array_pool.clear();
             ms.match_array_pool.shrink_to_fit();
             ms.match_array_pool_warmed = false;
+            ms.pooled_array_vecs.clear();
+            ms.pooled_array_vecs.shrink_to_fit();
+            ms.pooled_uv_vecs.clear();
+            ms.pooled_uv_vecs.shrink_to_fit();
         }
 
         // 3c. Dense arrays & ArrayHeaders (pool small Vec<Value> buffers <= 64 cap -> ZERO malloc/free!)
@@ -3674,9 +3693,30 @@ impl Vm {
         // 3o. Iterators (pure POD -> zero-touch bitset rebuild, skips 12,500+ writes/GC on Zod!)
         sweep_pod_arena!(self.heap.iters.len(), ms.marked_iters, self.heap.free_iters);
 
-        // 3p. Generators
+        // 3p. Generators (pool small `saved_regs` <= 64 cap -> ZERO malloc/free on generator churn!)
         for_each_dead_slot!(self.heap.generators.len(), ms.marked_generators, self.heap.free_generators, |i| {
-            self.heap.generators[i] = GeneratorData::empty_completed();
+            let g = &mut self.heap.generators[i];
+            if !under_oom_pressure && g.saved_regs.capacity() <= MAX_POOLED_VEC_CAP {
+                g.clear_state();
+                g.closure_obj = INVALID_OBJ;
+                g.this_val = Value::UNDEFINED;
+                g.cached_clean_shape = u32::MAX;
+                g.cached_clean_epoch = 0;
+                if g.saved_handlers.capacity() > MAX_POOLED_VEC_CAP {
+                    g.saved_handlers = Vec::new();
+                }
+                if g.saved_upvalues.capacity() > MAX_POOLED_VEC_CAP {
+                    g.saved_upvalues = Vec::new();
+                }
+                if g.saved_args.capacity() > MAX_POOLED_VEC_CAP {
+                    g.saved_args = Vec::new();
+                }
+                if g.pending_finally_stack.capacity() > MAX_POOLED_VEC_CAP {
+                    g.pending_finally_stack = Vec::new();
+                }
+            } else {
+                *g = GeneratorData::empty_completed();
+            }
             self.heap.free_generators.push(i as u32);
         });
 
@@ -3849,16 +3889,26 @@ impl Vm {
 
         let total_live = live_objects + live_strings;
         let total_freed = freed_objects + freed_strings;
+        let flat_live = live_objects
+            <= ms.prev_live_objects
+                .saturating_add(ms.prev_live_objects / 4)
+                .saturating_add(1024);
         // Track sustained high-reclamation churn (`total_freed >= total_live`) so long-running
-        // allocation-heavy workloads ramp their nursery smoothly (2x-4x fewer GC pauses & IC flushes!)
-        // while short scripts stay at `INITIAL_GC_THRESHOLD` (65,536) and tiny-live loops stay <= 114k.
+        // allocation-heavy workloads ramp their nursery smoothly (fewer GC pauses & IC flushes!)
+        // while short scripts stay at `INITIAL_GC_THRESHOLD` (65,536) and sandboxed isolates
+        // (`max_heap_bytes != 0`) strictly preserve the conservative 262k nursery ceiling.
         if total_freed >= total_live {
             ms.churn_streak = ms.churn_streak.saturating_add(1);
         } else {
             ms.churn_streak = 0;
         }
+        let unconstrained_high_churn =
+            self.heap.max_heap_bytes == 0 && ms.churn_streak >= 4 && flat_live && total_live >= 6_000;
         let churn_nursery = if ms.churn_streak >= 2 {
-            if total_live >= 6_000 {
+            if unconstrained_high_churn {
+                let shift = (ms.churn_streak - 1).min(4);
+                (INITIAL_GC_THRESHOLD << shift).min(1_048_576)
+            } else if total_live >= 6_000 {
                 let shift = (ms.churn_streak - 1).min(2);
                 (INITIAL_GC_THRESHOLD << shift).min(262_144)
             } else {
@@ -3906,7 +3956,12 @@ impl Vm {
         self.heap.total_freed_objects += freed_objects;
         self.heap.total_freed_strings += freed_strings;
         let growth_mult = if total_freed * 4 < total_live { 4 } else { 3 };
-        let free_reuse_budget = (self.heap.total_free_objects() * 7 / 8).min(262_144);
+        let free_reuse_cap = if unconstrained_high_churn {
+            1_048_576
+        } else {
+            262_144
+        };
+        let free_reuse_budget = (self.heap.total_free_objects() * 7 / 8).min(free_reuse_cap);
         self.gc_threshold = (total_live * growth_mult)
             .max(churn_nursery)
             .max(free_reuse_budget)

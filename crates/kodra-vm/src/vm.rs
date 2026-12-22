@@ -1008,6 +1008,18 @@ pub struct Vm {
     /// Per-VM lifetime RegExp JIT compilation byte budget (prevents one tenant from exhausting the
     /// 32 MiB process-global `REGEXP_JIT_MEM` pool while allowing identical patterns to hit cache).
     pub(crate) regexp_jit_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    // p2-vm-core generic perf caches (strictly at VERY END of Vm; offsets 0..=72 NEVER move!).
+    /// 64-bit bloom filter + exact set of `Atom`s observed in any prototype-chain or negative
+    /// property lookup/IC. Lets `note_proto_own_data_overwrite` skip `bump_proto_epoch()` when
+    /// mutating an existing own non-object data slot on a `FLAG_IS_PROTO` object (e.g.
+    /// `Error.stackTraceLimit = 0` when `class Sub extends Error` set `FLAG_IS_PROTO` on `Error`).
+    pub(crate) watched_proto_bloom: u64,
+    pub(crate) watched_proto_atoms: FxHashSet<Atom>,
+    /// O(1) user-Symbol property key atom cache (`sym_id -> Atom`, `Atom(u32::MAX)` = uncached).
+    pub(crate) sym_key_atoms: Vec<Atom>,
+    /// Per-`(chunk_idx, const_idx)` cache of compiled `Constant::RegExp` engines (cheap `Rc::clone`
+    /// while each literal evaluation still allocates a fresh `ObjKind::RegExp` with `last_index = 0`).
+    pub(crate) const_regexp_cache: Vec<Vec<Option<crate::regexp::CompiledRegex>>>,
 }
 
 struct SavedRegexpGuard {
@@ -1625,6 +1637,10 @@ impl Vm {
             regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
             )),
+            watched_proto_bloom: 0,
+            watched_proto_atoms: FxHashSet::default(),
+            sym_key_atoms: Vec::new(),
+            const_regexp_cache: Vec::new(),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -1963,6 +1979,7 @@ impl Vm {
         }
         vm.rebuild_fast_native_tags();
         vm.hydrate_builtin_protos();
+        vm.seed_watched_proto_atoms();
         vm.init_generator_protos();
         vm.install_array_oom_guards();
         for p in [
@@ -3145,6 +3162,85 @@ impl Vm {
     }
 
     #[inline(always)]
+    pub(crate) fn watch_proto_atom(&mut self, atom: Atom) {
+        self.watched_proto_bloom |= 1u64 << (atom.0 & 63);
+        self.watched_proto_atoms.insert(atom);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_watched_proto_atom(&self, atom: Atom) -> bool {
+        (self.watched_proto_bloom & (1u64 << (atom.0 & 63))) != 0
+            && self.watched_proto_atoms.contains(&atom)
+    }
+
+    fn seed_watched_proto_atoms(&mut self) {
+        let base_atoms = [
+            atoms::NEXT,
+            atoms::PROTOTYPE,
+            atoms::CONSTRUCTOR,
+            atoms::TO_STRING,
+            atoms::VALUE_OF,
+            atoms::THEN,
+            atoms::LENGTH,
+            atoms::NAME,
+            atoms::SIZE,
+            atoms::LAST_INDEX,
+            atoms::EXEC,
+            atoms::TEST,
+            atoms::SLICE,
+            atoms::CHAR_CODE_AT,
+            atoms::INDEX_OF,
+            atoms::STARTS_WITH,
+            atoms::KEYS,
+            atoms::GET,
+            atoms::HAS,
+            atoms::PUSH,
+            atoms::POP,
+            atoms::SET_FN,
+            self.cached_atoms.ret,
+            self.cached_atoms.throw,
+        ];
+        for a in base_atoms {
+            self.watch_proto_atom(a);
+        }
+        if let Some(a) = self.sym_iter_atom {
+            self.watch_proto_atom(a);
+        }
+        let wk = self.cached_atoms.well_known_sym_keys;
+        for a in wk {
+            self.watch_proto_atom(a);
+        }
+        for name in [
+            "done",
+            "value",
+            "apply",
+            "call",
+            "bind",
+            "toJSON",
+            "message",
+            "stack",
+            "cause",
+            "prepareStackTrace",
+            "get",
+            "set",
+            "has",
+            "deleteProperty",
+            "ownKeys",
+            "getOwnPropertyDescriptor",
+            "defineProperty",
+            "getPrototypeOf",
+            "setPrototypeOf",
+            "isExtensible",
+            "preventExtensions",
+            "construct",
+        ] {
+            if let Some(a) = self.interner.lookup(name) {
+                self.watch_proto_atom(a);
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn note_proto_mutation(&mut self, oid: u32) {
         if self.heap.accessors.len() != self.heap.accessors_tracked_len {
             self.heap.sync_accessor_tracking();
@@ -3152,6 +3248,34 @@ impl Vm {
         if self.heap.is_proto(oid) {
             self.bump_proto_epoch();
         }
+    }
+
+    /// Sound watched-atom guard for overwriting an existing own writable data slot (`old_shape ==
+    /// new_shape`) on `oid`. Skips `bump_proto_epoch()` when `atom` has never been observed in any
+    /// prototype-chain or negative lookup/IC, is not an internal/Symbol key, and neither the old
+    /// nor new value is an object/callable (e.g. `Error.stackTraceLimit = 0`).
+    #[inline(always)]
+    pub(crate) fn note_proto_own_data_overwrite(
+        &mut self,
+        oid: u32,
+        atom: Atom,
+        old_val: Value,
+        new_val: Value,
+    ) {
+        if self.heap.accessors.len() != self.heap.accessors_tracked_len {
+            self.heap.sync_accessor_tracking();
+        }
+        if !self.heap.is_proto(oid) {
+            return;
+        }
+        if !self.is_watched_proto_atom(atom)
+            && !old_val.is_obj()
+            && !new_val.is_obj()
+            && !self.interner.resolve(atom).starts_with('\x01')
+        {
+            return;
+        }
+        self.bump_proto_epoch();
     }
 
     /// Re-verify whether `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next`
@@ -3294,7 +3418,12 @@ impl Vm {
             cur = sh.proto;
             depth += 1;
         }
-        cur == INVALID_OBJ
+        if cur == INVALID_OBJ {
+            self.watch_proto_atom(atom);
+            true
+        } else {
+            false
+        }
     }
 
     /// 2-way set-associative lookup in the VM-wide `PropStubCache` (Way 0 = `idx`, Way 1 = `idx | 1`).
@@ -3382,6 +3511,7 @@ impl Vm {
             }
             self.prop_stub_epoch = self.proto_epoch;
         }
+        self.watch_proto_atom(atom);
         self.insert_prop_stub(PropStubEntry {
             shape_id,
             atom_id: atom.0,
@@ -3575,6 +3705,7 @@ impl Vm {
             if !self.mark_proto_chain_to_owner(oid, owner) {
                 return;
             }
+            self.watch_proto_atom(atom);
             if (owner as usize)
                 >= self
                     .checkpoint_obj_wm
@@ -3661,7 +3792,39 @@ impl Vm {
             Constant::RegExp(pat, flags) => {
                 let p = pat.clone();
                 let f = flags.clone();
-                (Value::from_obj_id(self.heap.alloc_regexp(p, f)), false)
+                let cached_compiled = self
+                    .const_regexp_cache
+                    .get(chunk_idx)
+                    .and_then(|v| v.get(ci))
+                    .and_then(|o| o.as_ref())
+                    .cloned();
+                let compiled = match cached_compiled {
+                    Some(c) => Some(c),
+                    None => {
+                        if let Ok(c) = crate::regexp::CompiledRegex::compile(&p, &f) {
+                            if chunk_idx >= self.const_regexp_cache.len() {
+                                self.const_regexp_cache
+                                    .resize_with(self.program.chunks.len(), Vec::new);
+                            }
+                            let row = &mut self.const_regexp_cache[chunk_idx];
+                            if ci >= row.len() {
+                                row.resize(self.program.chunks[chunk_idx].consts.len(), None);
+                            }
+                            row[ci] = Some(c.clone());
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let shape = self.heap.regexp_root_shape;
+                (
+                    Value::from_obj_id(
+                        self.heap
+                            .alloc_regexp_with_compiled(p, f, compiled, shape),
+                    ),
+                    false,
+                )
             }
             Constant::Func(fidx) => (Value::from_int(*fidx as i32), true),
         };
@@ -4566,12 +4729,32 @@ impl Vm {
     /// Shared convention with `builtins.rs` (DO NOT CHANGE THIS FORMAT).
     #[inline]
     pub fn symbol_key_atom(&mut self, sym_id: u32) -> Atom {
-        if (sym_id as usize) < self.cached_atoms.well_known_sym_keys.len() {
-            return self.cached_atoms.well_known_sym_keys[sym_id as usize];
+        let idx = sym_id as usize;
+        if idx < self.cached_atoms.well_known_sym_keys.len() {
+            return self.cached_atoms.well_known_sym_keys[idx];
         }
+        if let Some(&cached) = self.sym_key_atoms.get(idx) {
+            if cached != Atom(u32::MAX) {
+                return cached;
+            }
+        }
+        self.symbol_key_atom_slow(sym_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn symbol_key_atom_slow(&mut self, sym_id: u32) -> Atom {
         let mut buf = [0u8; 24];
         let s = format_sym_key_stack(sym_id, &mut buf);
-        self.interner.intern(s)
+        let atom = self.interner.intern(s);
+        let idx = sym_id as usize;
+        if idx < 65_536 {
+            if idx >= self.sym_key_atoms.len() {
+                self.sym_key_atoms.resize(idx + 1, Atom(u32::MAX));
+            }
+            self.sym_key_atoms[idx] = atom;
+        }
+        atom
     }
 
     /// Lookup a well-known Symbol ID on the global `Symbol` constructor (e.g. `"iterator"`).
@@ -5619,6 +5802,9 @@ impl Vm {
                     depth += 1;
                 }
                 if let Some(acc) = hit_acc {
+                    if cur != oid {
+                        self.watch_proto_atom(atom);
+                    }
                     if let Some(getter) = acc.getter {
                         if op_pc != PC_UNKNOWN {
                             self.set_top_frame_pc(op_pc);
@@ -5636,6 +5822,9 @@ impl Vm {
             };
             // IC populate (mono -> 4-way PIC -> mega)
             if let Some((val, owner, slot)) = found_prop {
+                if owner != oid {
+                    self.watch_proto_atom(atom);
+                }
                 // Never cache Function.prototype.{length,name} on Closure/BoundFn shape (virtual own props!)
                 if (atom == atoms::LENGTH || atom == atoms::NAME)
                     && matches!(obj_kind, ObjKind::Closure | ObjKind::BoundFn)
@@ -5935,30 +6124,40 @@ impl Vm {
 
     #[inline]
     fn is_prop_non_writable(&self, oid: u32, atom: Atom) -> bool {
-        let has_own = self.heap.get_own_prop(oid, atom).is_some()
-            || self.heap.accessors.contains_key(&(oid, atom));
+        let obj = self.heap.objects[oid as usize];
+        let own_sh = self.heap.shapes.get(obj.shape);
+        let own_slot = own_sh.lookup(atom);
+        let has_own = own_slot.is_some() || self.heap.accessors.contains_key(&(oid, atom));
         if has_own {
-            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+            if let Some(slot) = own_slot {
+                if !own_sh.is_writable(slot) {
+                    return true;
+                }
+            }
+            if (obj.flags & FLAG_HAS_OWN_META) != 0 {
                 if let Some((writable, _, _)) = builtins::get_prop_attrs(self, oid, atom) {
                     return !writable;
                 }
             }
             return false;
         }
-        let mut cur = self.heap.get_proto(oid);
+        let mut cur = own_sh.proto;
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
-            if (self.heap.objects[cur as usize].flags & FLAG_HAS_OWN_META) != 0 {
-                if self.heap.get_own_prop(cur, atom).is_some() {
+            let co = self.heap.objects[cur as usize];
+            let sh = self.heap.shapes.get(co.shape);
+            if let Some(slot) = sh.lookup(atom) {
+                if !sh.is_writable(slot) {
+                    return true;
+                }
+                if (co.flags & FLAG_HAS_OWN_META) != 0 {
                     if let Some((writable, _, _)) = builtins::get_prop_attrs(self, cur, atom) {
                         return !writable;
                     }
-                    return false;
                 }
-            } else if self.heap.get_own_prop(cur, atom).is_some() {
                 return false;
             }
-            cur = self.heap.get_proto(cur);
+            cur = sh.proto;
             depth += 1;
         }
         false
@@ -5977,12 +6176,14 @@ impl Vm {
         let mut cur = self.heap.get_proto(oid);
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
-            let flags = self.heap.objects[cur as usize].flags;
+            let co = self.heap.objects[cur as usize];
+            let flags = co.flags;
             if self.heap.accessors.contains_key(&(cur, atom)) {
                 return false;
             }
-            if self.heap.get_own_prop(cur, atom).is_some() {
-                if (flags & FLAG_FROZEN) != 0 {
+            let sh = self.heap.shapes.get(co.shape);
+            if let Some(slot) = sh.lookup(atom) {
+                if (flags & FLAG_FROZEN) != 0 || !sh.is_writable(slot) {
                     return true;
                 }
                 if (flags & FLAG_HAS_OWN_META) != 0 {
@@ -5992,7 +6193,7 @@ impl Vm {
                 }
                 return false;
             }
-            cur = self.heap.get_proto(cur);
+            cur = sh.proto;
             depth += 1;
         }
         false
@@ -6100,8 +6301,14 @@ impl Vm {
                 // Monomorphic overwrite IC HIT! (ZERO touch to active_frames, ZERO 96B copy!)
                 if ic.state == 1 && ic.shape_id == obj_shape {
                     let slot = ic.slot;
-                    self.heap.set_slot(oid, slot, val);
-                    self.note_proto_mutation(oid);
+                    let atom = ic.atom;
+                    if (obj_flags & FLAG_IS_PROTO) != 0 {
+                        let old_val = self.heap.get_slot(oid, slot);
+                        self.heap.set_slot(oid, slot, val);
+                        self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+                    } else {
+                        self.heap.set_slot(oid, slot, val);
+                    }
                     return Ok(());
                 }
                 // Monomorphic shape-transition IC HIT!
@@ -6117,14 +6324,21 @@ impl Vm {
                 // 4-way Polymorphic SetProp IC HIT!
                 if ic.state == 4 {
                     let n = ic.pic_len as usize;
+                    let atom = ic.atom;
                     for i in 0..n {
                         let e = ic.entries[i];
                         if e.shape_id == obj_shape && (e.kind != 2 || transitions_valid) {
                             if e.kind == 2 {
                                 self.heap.objects[oid as usize].shape = e.target_shape_id;
+                                self.heap.set_slot(oid, e.slot, val);
+                                self.note_proto_mutation(oid);
+                            } else if (obj_flags & FLAG_IS_PROTO) != 0 {
+                                let old_val = self.heap.get_slot(oid, e.slot);
+                                self.heap.set_slot(oid, e.slot, val);
+                                self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+                            } else {
+                                self.heap.set_slot(oid, e.slot, val);
                             }
-                            self.heap.set_slot(oid, e.slot, val);
-                            self.note_proto_mutation(oid);
                             return Ok(());
                         }
                     }
@@ -6241,11 +6455,18 @@ impl Vm {
 
         if (obj_flags & FLAG_NON_EXTENSIBLE) != 0 {
             if let Some(slot) = self.heap.shapes.get(obj_shape).lookup(atom) {
+                let old_val = if (obj_flags & FLAG_IS_PROTO) != 0 {
+                    self.heap.get_slot(oid, slot)
+                } else {
+                    Value::UNDEFINED
+                };
                 self.heap.set_slot(oid, slot, val);
                 if oid == self.global_obj {
                     self.set_global(atom, val);
                 }
-                self.note_proto_mutation(oid);
+                if (obj_flags & FLAG_IS_PROTO) != 0 {
+                    self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+                }
                 return Ok(());
             }
             if is_strict {
@@ -6262,6 +6483,15 @@ impl Vm {
         {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
+        let prev_val_if_proto_own = if (obj_flags & FLAG_IS_PROTO) != 0 {
+            self.heap
+                .shapes
+                .get(self.heap.objects[oid as usize].shape)
+                .lookup(atom)
+                .map(|s| self.heap.get_slot(oid, s))
+        } else {
+            None
+        };
         let Ok((old_shape, new_shape, slot)) = self.heap.try_set_own_prop(oid, atom, val) else {
             return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
         };
@@ -6271,8 +6501,20 @@ impl Vm {
         if oid == self.global_obj {
             self.set_global(atom, val);
         }
-        self.note_proto_mutation(oid);
+        if old_shape == new_shape {
+            if let Some(old_val) = prev_val_if_proto_own {
+                self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+            } else {
+                self.note_proto_mutation(oid);
+            }
+        } else {
+            self.note_proto_mutation(oid);
+        }
         let kind = if old_shape == new_shape { 1u8 } else { 2u8 };
+        // Defense-in-depth: never populate a SetProp overwrite IC for a non-writable shape slot.
+        if kind == 1 && !self.heap.shapes.get(old_shape).is_writable(slot) {
+            return Ok(());
+        }
         if kind == 2 && !self.watch_proto_chain(old_shape) {
             return Ok(());
         }
@@ -6925,11 +7167,17 @@ impl Vm {
                     found
                 };
                 if let Some(slot) = slot_opt {
-                    self.heap.set_slot(oid, slot, val);
-                    if (flags & FLAG_IS_PROTO) != 0 {
-                        self.bump_proto_epoch();
+                    if self.heap.shapes.get(shape).is_writable(slot) {
+                        if (flags & FLAG_IS_PROTO) != 0 {
+                            let old_val = self.heap.get_slot(oid, slot);
+                            let atom = self.heap.shapes.get(shape).prop_order[slot as usize];
+                            self.heap.set_slot(oid, slot, val);
+                            self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+                        } else {
+                            self.heap.set_slot(oid, slot, val);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -7034,9 +7282,18 @@ impl Vm {
         {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
-        if self.heap.try_set_own_prop(oid, atom, val).is_err() {
+        let prev_val_if_proto_own = if (flags & FLAG_IS_PROTO) != 0 {
+            self.heap
+                .shapes
+                .get(self.heap.objects[oid as usize].shape)
+                .lookup(atom)
+                .map(|s| self.heap.get_slot(oid, s))
+        } else {
+            None
+        };
+        let Ok((old_shape, new_shape, _)) = self.heap.try_set_own_prop(oid, atom, val) else {
             return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
-        }
+        };
         self.sync_interner_and_shape_bytes();
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
@@ -7044,7 +7301,15 @@ impl Vm {
         if oid == self.global_obj {
             self.set_global(atom, val);
         }
-        self.note_proto_mutation(oid);
+        if old_shape == new_shape {
+            if let Some(old_val) = prev_val_if_proto_own {
+                self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+            } else {
+                self.note_proto_mutation(oid);
+            }
+        } else {
+            self.note_proto_mutation(oid);
+        }
         Ok(())
     }
 
@@ -7076,7 +7341,10 @@ impl Vm {
             if self.heap.oom_triggered {
                 self.check_oom_with_rescue()?;
             }
-            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+            let cur_obj = self.heap.objects[oid as usize];
+            if (cur_obj.flags & FLAG_HAS_OWN_META) != 0
+                || self.heap.shapes.get(cur_obj.shape).has_non_default_attrs()
+            {
                 builtins::set_prop_attrs(self, oid, atom, true, true, true);
             }
             self.note_proto_mutation(oid);
@@ -7097,7 +7365,10 @@ impl Vm {
             if self.heap.oom_triggered {
                 self.check_oom_with_rescue()?;
             }
-            if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+            let cur_obj = self.heap.objects[oid as usize];
+            if (cur_obj.flags & FLAG_HAS_OWN_META) != 0
+                || self.heap.shapes.get(cur_obj.shape).has_non_default_attrs()
+            {
                 builtins::set_prop_attrs(self, oid, atom, true, true, true);
             }
             self.note_proto_mutation(oid);
@@ -7150,7 +7421,10 @@ impl Vm {
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
         }
-        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+        let cur_obj = self.heap.objects[oid as usize];
+        if (cur_obj.flags & FLAG_HAS_OWN_META) != 0
+            || self.heap.shapes.get(cur_obj.shape).has_non_default_attrs()
+        {
             builtins::set_prop_attrs(self, oid, atom, true, true, true);
         }
         self.note_proto_mutation(oid);
@@ -9011,12 +9285,11 @@ impl Vm {
             self.regs[base + copy_n..base + frame_regs].fill(Value::UNDEFINED);
         }
         if has_rest {
-            let rest_elems = if args.len() > param_count {
-                args[param_count..].to_vec()
+            let rest_arr = if args.len() > param_count {
+                self.heap.alloc_array_from_slice(&args[param_count..])
             } else {
-                Vec::new()
+                self.heap.alloc_empty_array()
             };
-            let rest_arr = self.heap.alloc_array(rest_elems);
             self.regs[base + param_count] = Value::from_obj_id(rest_arr);
         }
 
@@ -10280,8 +10553,7 @@ impl Vm {
                         self.heap.alloc_empty_array()
                     } else {
                         let start = base + ins.a as usize;
-                        let elems = self.regs[start..start + len].to_vec();
-                        self.heap.alloc_array(elems)
+                        self.heap.alloc_array_from_slice(&self.regs[start..start + len])
                     };
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(id);
                 }
@@ -10377,10 +10649,14 @@ impl Vm {
                             let ic = &self.program.chunks[chunk_idx].prop_ics[ic_idx];
                             if ic.state == 1 && ic.shape_id == o.shape {
                                 let slot = ic.slot;
+                                let atom = ic.atom;
                                 let is_proto = (o.flags & FLAG_IS_PROTO) != 0;
-                                self.heap.set_slot(oid, slot, val);
                                 if is_proto {
-                                    self.bump_proto_epoch();
+                                    let old_val = self.heap.get_slot(oid, slot);
+                                    self.heap.set_slot(oid, slot, val);
+                                    self.note_proto_own_data_overwrite(oid, atom, old_val, val);
+                                } else {
+                                    self.heap.set_slot(oid, slot, val);
                                 }
                                 continue;
                             }
@@ -10424,10 +10700,16 @@ impl Vm {
                                 );
                                 try_or_throw!(Err(err));
                             }
-                            let o_flags = self.heap.objects[oid as usize].flags;
-                            if (o_flags & FLAG_HAS_OWN_META) != 0
-                                && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
-                            {
+                            let o_cur = self.heap.objects[oid as usize];
+                            let o_sh = self.heap.shapes.get(o_cur.shape);
+                            let non_cfg = (o_sh.has_non_configurable()
+                                && o_sh.lookup(atom).is_some_and(|s| !o_sh.is_configurable(s)))
+                                || ((o_cur.flags & FLAG_HAS_OWN_META) != 0
+                                    && matches!(
+                                        builtins::get_prop_attrs(self, oid, atom),
+                                        Some((_, _, false))
+                                    ));
+                            if non_cfg {
                                 let name = self.interner.resolve(atom).to_owned();
                                 let err = self.throw_type_error(format!("Cannot redefine property: {name}"));
                                 try_or_throw!(Err(err));
@@ -10447,7 +10729,10 @@ impl Vm {
                         if self.heap.oom_triggered {
                             try_or_throw!(self.check_oom_with_rescue());
                         }
-                        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                        let cur_obj = self.heap.objects[oid as usize];
+                        if (cur_obj.flags & FLAG_HAS_OWN_META) != 0
+                            || self.heap.shapes.get(cur_obj.shape).has_non_default_attrs()
+                        {
                             builtins::set_prop_attrs(self, oid, atom, true, true, true);
                         }
                     }
@@ -11451,9 +11736,12 @@ impl Vm {
             Ok(!has_virtual
                 && self.heap.get_own_prop(oid, atom).is_none()
                 && !self.heap.accessors.contains_key(&(oid, atom)))
-        } else if (o_flags & FLAG_HAS_OWN_META) != 0
-            && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
-        {
+        } else if {
+            let sh = self.heap.shapes.get(self.heap.objects[oid as usize].shape);
+            (sh.has_non_configurable() && sh.lookup(atom).is_some_and(|s| !sh.is_configurable(s)))
+                || ((o_flags & FLAG_HAS_OWN_META) != 0
+                    && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false))))
+        } {
             Ok(false)
         } else {
             if self.heap.remove_accessor(oid, atom).is_some() {
@@ -11506,14 +11794,20 @@ impl Vm {
         }
         let sealed = (o_flags & (FLAG_SEALED | FLAG_FROZEN)) != 0;
         let has_meta = (o_flags & FLAG_HAS_OWN_META) != 0;
+        let o_shape = self.heap.objects[oid as usize].shape;
         if let Some(sym_id) = key.as_sym_id() {
             let atom = self.symbol_key_atom(sym_id);
+            let non_cfg = {
+                let sh = self.heap.shapes.get(o_shape);
+                (sh.has_non_configurable()
+                    && sh.lookup(atom).is_some_and(|s| !sh.is_configurable(s)))
+                    || (has_meta
+                        && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false))))
+            };
             if sealed {
                 Ok(self.heap.get_own_prop(oid, atom).is_none()
                     && !self.heap.accessors.contains_key(&(oid, atom)))
-            } else if has_meta
-                && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
-            {
+            } else if non_cfg {
                 Ok(false)
             } else {
                 if self.heap.remove_accessor(oid, atom).is_some() {
@@ -11589,6 +11883,16 @@ impl Vm {
                 } else {
                     self.interner.intern(k)
                 };
+                let non_cfg = {
+                    let sh = self.heap.shapes.get(o_shape);
+                    (sh.has_non_configurable()
+                        && sh.lookup(atom).is_some_and(|s| !sh.is_configurable(s)))
+                        || (has_meta
+                            && matches!(
+                                builtins::get_prop_attrs(self, oid, atom),
+                                Some((_, _, false))
+                            ))
+                };
                 if sealed {
                     let has_virtual = (atom == atoms::LENGTH || atom == atoms::NAME)
                         && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn)
@@ -11596,9 +11900,7 @@ impl Vm {
                     Ok(!has_virtual
                         && self.heap.get_own_prop(oid, atom).is_none()
                         && !self.heap.accessors.contains_key(&(oid, atom)))
-                } else if has_meta
-                    && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
-                {
+                } else if non_cfg {
                     Ok(false)
                 } else {
                     if self.heap.remove_accessor(oid, atom).is_some() {
@@ -13159,7 +13461,6 @@ impl Vm {
             self.heap.generator_proto
         };
         let gen_proto = proto_val.as_obj_id().unwrap_or(default_proto);
-        let saved_regs = self.regs[base..base + frame_regs].to_vec();
         let saved_handlers = self.snapshot_frame_handlers(self.call_depth);
         let mut saved_upvalues = Vec::new();
         self.snapshot_open_upvalues(base, &mut saved_upvalues);
@@ -13179,7 +13480,7 @@ impl Vm {
             this_val,
             pc,
             yield_dst: 0,
-            saved_regs,
+            saved_regs: Vec::new(),
             saved_handlers,
             saved_upvalues,
             args_obj: cached_arguments,
@@ -13196,7 +13497,11 @@ impl Vm {
             cached_clean_epoch: 0,
             async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
         };
-        Ok(self.heap.alloc_generator(gen_proto, gen_data))
+        Ok(self.heap.alloc_generator_with_regs_slice(
+            gen_proto,
+            gen_data,
+            &self.regs[base..base + frame_regs],
+        ))
     }
 
     #[inline(never)]
@@ -13920,7 +14225,10 @@ impl Vm {
                         if self.heap.oom_triggered {
                             self.check_oom_with_rescue()?;
                         }
-                        if (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0 {
+                        let cur_obj = self.heap.objects[oid as usize];
+                        if (cur_obj.flags & FLAG_HAS_OWN_META) != 0
+                            || self.heap.shapes.get(cur_obj.shape).has_non_default_attrs()
+                        {
                             builtins::set_prop_attrs(self, oid, atom, true, true, true);
                         }
                     }
@@ -14252,8 +14560,8 @@ impl Vm {
         let oid = if len == 0 {
             self.heap.alloc_empty_array()
         } else {
-            let elems = unsafe { std::slice::from_raw_parts(regs_ptr.add(a as usize), len) }.to_vec();
-            self.heap.alloc_array(elems)
+            let elems = unsafe { std::slice::from_raw_parts(regs_ptr.add(a as usize), len) };
+            self.heap.alloc_array_from_slice(elems)
         };
         Value::from_obj_id(oid)
     }
@@ -14474,12 +14782,11 @@ impl Vm {
             regs_slice[i] = args[i].bits();
         }
         if has_rest {
-            let rest_elems = if args.len() > param_count {
-                args[param_count..].to_vec()
+            let rest_arr = if args.len() > param_count {
+                self.heap.alloc_array_from_slice(&args[param_count..])
             } else {
-                Vec::new()
+                self.heap.alloc_empty_array()
             };
-            let rest_arr = self.heap.alloc_array(rest_elems);
             regs_slice[param_count] = Value::from_obj_id(rest_arr).bits();
         }
 
@@ -14550,17 +14857,16 @@ impl Vm {
                 // GEN_STATUS_AWAIT: allocate `GeneratorData` suspension frame & attach resume reaction!
                 let awaited_oid = Value::from_bits(ret_bits).as_obj_id().unwrap();
                 let saved_upvalues = std::mem::take(&mut self.jit_flushed_upvalues);
-                let mut saved_regs = Vec::with_capacity(frame_regs);
-                for &bits in regs_slice.iter() {
-                    saved_regs.push(Value::from_bits(bits));
-                }
+                let val_slice: &[Value] = unsafe {
+                    std::slice::from_raw_parts(regs_slice.as_ptr() as *const Value, regs_slice.len())
+                };
                 let gen_data = GeneratorData {
                     closure_obj,
                     chunk_idx: chunk_idx as u32,
                     this_val,
                     pc: out_pc as usize,
                     yield_dst: out_dst,
-                    saved_regs,
+                    saved_regs: Vec::new(),
                     saved_handlers: Vec::new(),
                     saved_upvalues,
                     args_obj: None,
@@ -14578,7 +14884,9 @@ impl Vm {
                     async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
                 };
                 let proto = self.heap.async_generator_proto;
-                let gen_oid = self.heap.alloc_generator(proto, gen_data);
+                let gen_oid = self
+                    .heap
+                    .alloc_generator_with_regs_slice(proto, gen_data, val_slice);
                 let out_prom = self.finish_suspended_async(gen_oid, awaited_oid);
                 if self.jit_depth == 0 && self.gc_requested != 0 {
                     let rm = self.temp_roots.len();
@@ -14744,9 +15052,19 @@ impl Vm {
             || self.jit_depth >= self.effective_max_call_depth
             || self.call_depth >= self.effective_max_call_depth
             || self.is_sandbox_terminated()
-            || self.gc_requested != 0
         {
             return None;
+        }
+        // When `jit_depth == 0` and a GC safepoint is pending, collect safely BEFORE entering
+        // generator JIT (clearing `gc_requested`) rather than kicking generators into the
+        // interpreter! When `jit_depth > 0`, GC cannot run until the outer JIT exits anyway, so
+        // let straight-line/yield generator steps keep running natively.
+        if self.gc_requested != 0 && self.jit_depth == 0 {
+            let rm = self.temp_roots.len();
+            self.temp_roots.push(Value::from_obj_id(gen_oid));
+            self.temp_roots.push(sent_val);
+            self.maybe_collect_garbage_safe();
+            self.temp_roots.truncate(rm);
         }
         let (chunk_idx, closure_obj, this_val, state, is_async) = {
             let g = unsafe { self.heap.generators.get_unchecked(gid) };
@@ -14997,9 +15315,14 @@ impl Vm {
             || self.jit_depth >= self.effective_max_call_depth
             || self.call_depth >= self.effective_max_call_depth
             || self.is_sandbox_terminated()
-            || self.gc_requested != 0
         {
             return None;
+        }
+        if self.gc_requested != 0 && self.jit_depth == 0 {
+            let rm = self.temp_roots.len();
+            self.temp_roots.push(Value::from_obj_id(gen_oid));
+            self.maybe_collect_garbage_safe();
+            self.temp_roots.truncate(rm);
         }
         let root_gid = self.is_native_sync_generator_next(gen_oid)?;
         match self.heap.generators[root_gid].state {
@@ -16682,9 +17005,12 @@ impl Vm {
         {
             return Err(self.throw_type_error("Cannot redefine property: prototype"));
         }
-        if (o_flags & FLAG_HAS_OWN_META) != 0
-            && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false)))
-        {
+        let o_sh = self.heap.shapes.get(self.heap.objects[oid as usize].shape);
+        let non_cfg = (o_sh.has_non_configurable()
+            && o_sh.lookup(atom).is_some_and(|s| !o_sh.is_configurable(s)))
+            || ((o_flags & FLAG_HAS_OWN_META) != 0
+                && matches!(builtins::get_prop_attrs(self, oid, atom), Some((_, _, false))));
+        if non_cfg {
             let name = self.interner.resolve(atom).to_owned();
             return Err(self.throw_type_error(format!("Cannot redefine property: {name}")));
         }
@@ -16715,7 +17041,9 @@ impl Vm {
         }
         match kind {
             0 => {
-                let has_meta = (self.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
+                let cur_obj = self.heap.objects[oid as usize];
+                let has_meta = (cur_obj.flags & FLAG_HAS_OWN_META) != 0;
+                let has_non_default = self.heap.shapes.get(cur_obj.shape).has_non_default_attrs();
                 if has_meta && self.heap.remove_accessor(oid, atom).is_some() {
                     self.heap.maybe_clear_obj_accessor(oid);
                 }
@@ -16724,7 +17052,7 @@ impl Vm {
                     builtins::set_prop_attrs(self, oid, atom, false, false, true);
                 } else if non_enum {
                     builtins::set_prop_attrs(self, oid, atom, true, false, true);
-                } else if has_meta {
+                } else if has_meta || has_non_default {
                     builtins::set_prop_attrs(self, oid, atom, true, true, true);
                 }
             }
@@ -17935,7 +18263,6 @@ impl Vm {
         yield_dst: u16,
         cached_arguments: Option<u32>,
     ) -> u32 {
-        let saved_regs = self.regs[base..base + frame_regs].to_vec();
         let saved_handlers = self.snapshot_frame_handlers(self.call_depth);
         let mut saved_upvalues = Vec::new();
         self.snapshot_open_upvalues(base, &mut saved_upvalues);
@@ -17957,7 +18284,7 @@ impl Vm {
             this_val,
             pc: next_pc,
             yield_dst,
-            saved_regs,
+            saved_regs: Vec::new(),
             saved_handlers,
             saved_upvalues,
             args_obj: cached_arguments,
@@ -17975,7 +18302,11 @@ impl Vm {
             async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
         };
         let proto = self.heap.async_generator_proto;
-        self.heap.alloc_generator(proto, gen_data)
+        self.heap.alloc_generator_with_regs_slice(
+            proto,
+            gen_data,
+            &self.regs[base..base + frame_regs],
+        )
     }
 
     #[inline(never)]
@@ -18976,12 +19307,19 @@ pub mod jit_helpers {
                         found
                     };
                     if let Some(slot) = slot_opt {
-                        vm.heap.set_slot(oid, slot, val_v);
-                        vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
-                        if (o_flags & FLAG_IS_PROTO) != 0 {
-                            vm.bump_proto_epoch();
+                        if vm.heap.shapes.get(o_shape).is_writable(slot) {
+                            if (o_flags & FLAG_IS_PROTO) != 0 {
+                                let old_val = vm.heap.get_slot(oid, slot);
+                                let atom = vm.heap.shapes.get(o_shape).prop_order[slot as usize];
+                                vm.heap.set_slot(oid, slot, val_v);
+                                vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                                vm.note_proto_own_data_overwrite(oid, atom, old_val, val_v);
+                            } else {
+                                vm.heap.set_slot(oid, slot, val_v);
+                                vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                            }
+                            return 0;
                         }
-                        return 0;
                     }
                 }
             }
@@ -19149,9 +19487,8 @@ pub mod jit_helpers {
             vm.heap.alloc_empty_array()
         } else {
             let elems =
-                unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) }
-                    .to_vec();
-            vm.heap.alloc_array(elems)
+                unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, len as usize) };
+            vm.heap.alloc_array_from_slice(elems)
         };
         vm.sync_jit_ptrs();
         Value::from_obj_id(id).bits()
@@ -20483,9 +20820,8 @@ fn arguments_values_iter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Va
             }
         }
     }
-    let elems = vm.temp_roots[root_mark..].to_vec();
+    let tmp_arr = vm.heap.alloc_array_from_slice(&vm.temp_roots[root_mark..]);
     vm.temp_roots.truncate(root_mark);
-    let tmp_arr = vm.heap.alloc_array(elems);
     let aid = vm.heap.objects[tmp_arr as usize].extra;
     let iter = vm.heap.alloc_iter(IterKind::Array { aid, oid: tmp_arr });
     Ok(Value::from_obj_id(iter))
@@ -20622,7 +20958,7 @@ fn guarded_array_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
     if let Some(orig) = vm.orig_array_ctor {
         return orig(vm, this, args);
     }
-    Ok(Value::from_obj_id(vm.heap.alloc_array(args.to_vec())))
+    Ok(Value::from_obj_id(vm.heap.alloc_array_from_slice(args)))
 }
 
 // ============================================================================
@@ -20904,6 +21240,8 @@ pub struct BaseRuntimeImage {
     module_state: crate::modules::ModuleStateSnapshot,
     internal_store_atoms: [Atom; INTERNAL_STORE_COUNT],
     cached_atoms: CachedCommonAtoms,
+    watched_proto_bloom: u64,
+    watched_proto_atoms: FxHashSet<Atom>,
 }
 
 const _: fn() = || {
@@ -21425,6 +21763,8 @@ impl Vm {
             module_state: self.module_state.snapshot(),
             internal_store_atoms: self.internal_store_atoms,
             cached_atoms: self.cached_atoms,
+            watched_proto_bloom: self.watched_proto_bloom,
+            watched_proto_atoms: self.watched_proto_atoms.clone(),
         }
     }
 
@@ -21920,6 +22260,10 @@ impl Vm {
             regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
             )),
+            watched_proto_bloom: img.watched_proto_bloom,
+            watched_proto_atoms: img.watched_proto_atoms.clone(),
+            sym_key_atoms: Vec::new(),
+            const_regexp_cache: Vec::new(),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -22688,6 +23032,9 @@ impl Vm {
         }
         self.recent_atom_str_slots.clear();
         self.recent_const_cache_chunks.clear();
+        if self.const_regexp_cache.len() > self.program.chunks.len() {
+            self.const_regexp_cache.truncate(self.program.chunks.len());
+        }
         self.cached_atoms.legacy_sym_checked_len = 0;
 
         // 4. Restore globals, module cells/state, web platform side tables, and reset transient stacks.

@@ -3383,6 +3383,22 @@ impl Heap {
         self.alloc_string_slot(js)
     }
 
+    /// Pop a recycled `String` buffer from `str_buf_pool` when `new_cap <= 512`, avoiding
+    /// `libc::malloc`/`free` churn on promoted `0xFF` append buffers.
+    #[inline]
+    fn alloc_append_string_buf(&mut self, new_cap: usize) -> String {
+        if let Some(b) = str_pool_bucket_for_len(new_cap) {
+            self.str_pool_demand_mask |= 1u8 << b;
+            if let Some(mut recycled) = self.str_buf_pool[b].pop() {
+                debug_assert!(recycled.capacity() >= new_cap);
+                recycled.clear();
+                return recycled;
+            }
+            return String::with_capacity(STR_POOL_CAPS[b]);
+        }
+        String::with_capacity(new_cap)
+    }
+
     /// Compute geometric `2×` capacity for a new prefix-sharing append buffer, respecting
     /// `max_heap_bytes` headroom so tight sandboxes never OOM prematurely from over-allocation.
     #[inline]
@@ -3481,9 +3497,9 @@ impl Heap {
                     }
                     // Either promoting a regular `0xFF` string into an append chain or old capacity
                     // exhausted: freeze old buffer (existing slices stay valid forever!) and allocate
-                    // a fresh 2x geometric `0xFF` append buffer.
+                    // a fresh 2x geometric `0xFF` append buffer (reusing `str_buf_pool` when <= 512B).
                     let new_cap = self.append_grow_cap(total);
-                    let mut out = String::with_capacity(new_cap);
+                    let mut out = self.alloc_append_string_buf(new_cap);
                     unsafe {
                         let v = out.as_mut_vec();
                         let dst = v.as_mut_ptr();
@@ -3499,11 +3515,13 @@ impl Heap {
                 }
             }
         }
-        // Second step on a `0xFD` arena string (e.g. `out += chunk` loop): promote immediately to a
-        // 2x geometric `0xFF` prefix-sharing append buffer so loop concatenation stays O(N)!
-        if lhs_tag == JS_STR_ARENA_TAG {
+        // On a `0xFD` arena string: keep short multi-part concats (`<= 128B`, e.g. HTML tags,
+        // SuperJSON/YAML paths) inside `StringBumpArena` with ZERO `malloc`/`free`, and promote
+        // to a pooled 2x geometric `0xFF` prefix-sharing append buffer once `total > 128` so
+        // long loop concatenation stays O(N)!
+        if lhs_tag == JS_STR_ARENA_TAG && total > 128 {
             let new_cap = self.append_grow_cap(total);
-            let mut out = String::with_capacity(new_cap);
+            let mut out = self.alloc_append_string_buf(new_cap);
             unsafe {
                 let v = out.as_mut_vec();
                 let dst = v.as_mut_ptr();
@@ -3616,7 +3634,7 @@ impl Heap {
                         return self.alloc_string_slot(slice_js);
                     }
                     let new_cap = self.append_grow_cap(total);
-                    let mut out = String::with_capacity(new_cap);
+                    let mut out = self.alloc_append_string_buf(new_cap);
                     unsafe {
                         let v = out.as_mut_vec();
                         let dst = v.as_mut_ptr();
@@ -3632,9 +3650,9 @@ impl Heap {
                 }
             }
         }
-        if lhs_tag == JS_STR_ARENA_TAG {
+        if lhs_tag == JS_STR_ARENA_TAG && total > 128 {
             let new_cap = self.append_grow_cap(total);
-            let mut out = String::with_capacity(new_cap);
+            let mut out = self.alloc_append_string_buf(new_cap);
             unsafe {
                 let v = out.as_mut_vec();
                 let dst = v.as_mut_ptr();
@@ -4632,7 +4650,16 @@ impl Heap {
                     ptr: elems.as_mut_ptr(),
                     len: elems.len(),
                 };
-                self.arrays[idx] = elems;
+                let old = std::mem::replace(&mut self.arrays[idx], elems);
+                if old.capacity() >= 4
+                    && old.capacity() <= 64
+                    && self.gc_scratch.pooled_array_vecs.len() < 256
+                    && !(self.max_heap_bytes != 0 && self.oom_triggered)
+                {
+                    let mut recycled = old;
+                    recycled.clear();
+                    self.gc_scratch.pooled_array_vecs.push(recycled);
+                }
                 self.array_headers[idx] = hdr;
             }
             id
@@ -4692,7 +4719,13 @@ impl Heap {
             }
             id
         } else {
-            let mut v = elems.to_vec();
+            let mut v = if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
+                pooled.clear();
+                pooled.extend_from_slice(elems);
+                pooled
+            } else {
+                elems.to_vec()
+            };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
                 len: n,
@@ -4857,7 +4890,13 @@ impl Heap {
             };
             id
         } else {
-            let mut v = vec![fill; len];
+            let mut v = if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
+                pooled.clear();
+                pooled.resize(len, fill);
+                pooled
+            } else {
+                vec![fill; len]
+            };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
                 len: v.len(),
@@ -4892,7 +4931,15 @@ impl Heap {
             };
             id
         } else {
-            let mut v = Vec::with_capacity(cap);
+            let mut v = if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
+                pooled.clear();
+                if pooled.capacity() < cap {
+                    pooled.reserve(cap);
+                }
+                pooled
+            } else {
+                Vec::with_capacity(cap)
+            };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
                 len: 0,
@@ -5019,10 +5066,17 @@ impl Heap {
             };
             id
         } else {
-            let mut upvalues = Vec::with_capacity(uvs.len());
-            if !uvs.is_empty() {
-                upvalues.extend_from_slice(uvs);
-            }
+            let upvalues = if !uvs.is_empty() {
+                if let Some(mut pooled) = self.gc_scratch.pooled_uv_vecs.pop() {
+                    pooled.clear();
+                    pooled.extend_from_slice(uvs);
+                    pooled
+                } else {
+                    uvs.to_vec()
+                }
+            } else {
+                Vec::new()
+            };
             if self.max_heap_bytes != 0 {
                 self.charge_bytes_cold(
                     std::mem::size_of::<ClosureData>()
@@ -5072,7 +5126,17 @@ impl Heap {
         };
         let cid = if let Some(id) = self.free_closures.pop() {
             let idx = id as usize;
-            self.closures[idx] = data;
+            let old = std::mem::replace(&mut self.closures[idx], data);
+            if !old.upvalues.is_empty() || old.upvalues.capacity() > 0 {
+                if old.upvalues.capacity() <= 16
+                    && self.gc_scratch.pooled_uv_vecs.len() < 128
+                    && !(self.max_heap_bytes != 0 && self.oom_triggered)
+                {
+                    let mut recycled = old.upvalues;
+                    recycled.clear();
+                    self.gc_scratch.pooled_uv_vecs.push(recycled);
+                }
+            }
             self.closure_headers[idx] = hdr;
             id
         } else {
@@ -5387,9 +5451,68 @@ impl Heap {
             );
         }
         let gid = if let Some(id) = self.free_generators.pop() {
-            self.generators[id as usize] = data;
+            let idx = id as usize;
+            if data.saved_regs.is_empty() && data.saved_regs.capacity() == 0 {
+                let mut recycled_regs = std::mem::take(&mut self.generators[idx].saved_regs);
+                recycled_regs.clear();
+                self.generators[idx] = data;
+                self.generators[idx].saved_regs = recycled_regs;
+            } else {
+                self.generators[idx] = data;
+            }
             id
         } else {
+            let id = self.generators.len() as u32;
+            self.generators.push(data);
+            id
+        };
+        let shape = if proto == self.generator_proto && self.generator_root_shape != 0 {
+            self.generator_root_shape
+        } else if proto == self.async_generator_proto && self.async_generator_root_shape != 0 {
+            self.async_generator_root_shape
+        } else if proto != INVALID_OBJ {
+            self.mark_as_proto(proto);
+            self.shapes.root_for_proto(proto)
+        } else if self.generator_root_shape != 0 {
+            self.generator_root_shape
+        } else {
+            self.plain_root_shape
+        };
+        self.alloc_obj(shape, ObjKind::Generator, gid)
+    }
+
+    /// Allocate a `GeneratorData` copying `regs_slice` directly into a pooled `free_generators`
+    /// slot's `saved_regs` buffer (ZERO `malloc`/`free` on steady-state generator & async churn!).
+    #[inline]
+    pub fn alloc_generator_with_regs_slice(
+        &mut self,
+        proto: u32,
+        mut data: GeneratorData,
+        regs_slice: &[Value],
+    ) -> u32 {
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(
+                std::mem::size_of::<GeneratorData>()
+                    .saturating_add(regs_slice.len().saturating_mul(std::mem::size_of::<Value>()))
+                    .saturating_add(
+                        data.saved_args
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Value>()),
+                    )
+                    .saturating_add(data.saved_handlers.capacity().saturating_mul(6))
+                    .saturating_add(data.saved_upvalues.capacity().saturating_mul(16)),
+            );
+        }
+        let gid = if let Some(id) = self.free_generators.pop() {
+            let idx = id as usize;
+            let mut recycled_regs = std::mem::take(&mut self.generators[idx].saved_regs);
+            recycled_regs.clear();
+            recycled_regs.extend_from_slice(regs_slice);
+            data.saved_regs = recycled_regs;
+            self.generators[idx] = data;
+            id
+        } else {
+            data.saved_regs = regs_slice.to_vec();
             let id = self.generators.len() as u32;
             self.generators.push(data);
             id
@@ -6266,6 +6389,14 @@ impl Heap {
             self.gc_scratch.match_array_pool.truncate(32);
         }
         shrink_vec(&mut self.gc_scratch.match_array_pool, 32);
+        if self.gc_scratch.pooled_array_vecs.len() > 32 {
+            self.gc_scratch.pooled_array_vecs.truncate(32);
+        }
+        shrink_vec(&mut self.gc_scratch.pooled_array_vecs, 32);
+        if self.gc_scratch.pooled_uv_vecs.len() > 32 {
+            self.gc_scratch.pooled_uv_vecs.truncate(32);
+        }
+        shrink_vec(&mut self.gc_scratch.pooled_uv_vecs, 32);
         self.gc_scratch.free_spans.clear();
         shrink_vec(&mut self.gc_scratch.free_spans, 32);
 

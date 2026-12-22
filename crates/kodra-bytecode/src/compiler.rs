@@ -1351,7 +1351,6 @@ impl<'a> Compiler<'a> {
                     && !stmts_declare_top_lex(&func.body, self_name)
                 {
                     let r = fc.declare_local_kind(self_name, 2);
-                    fc.chunk.skip_jit = true;
                     fc.emit(Instr::with_flags(Op::LoadSuperCtor, 2, r, 0, 0));
                 }
             }
@@ -4258,8 +4257,33 @@ impl<'a> Compiler<'a> {
                 ExprKind::Member { .. } | ExprKind::PrivateMember { .. } | ExprKind::Index { .. }
             ) {
                 // Evaluate LHS reference (object and computed key) BEFORE RHS per ECMA-262!
+                // When ESM lowering rewrote a module binding assignment `f = function() {}` into
+                // `\x01mod_{env,live,init,imp}.f = function() {}`, pass the binding name through
+                // `compile_expr_with_name` (name_override only, NO lexical self-binding!).
+                let esm_inferred = match &lhs.kind {
+                    ExprKind::Member { object, prop, .. } => match &object.kind {
+                        ExprKind::Ident(obj_atom)
+                            if matches!(
+                                self.interner.resolve(*obj_atom),
+                                "\x01mod_env" | "\x01mod_live" | "\x01mod_init" | "\x01mod_imp"
+                            ) =>
+                        {
+                            Some(if self.interner.resolve(*prop) == "\x01default" {
+                                atoms::DEFAULT
+                            } else {
+                                *prop
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let prep = self.prepare_assign_target(lhs)?;
-                self.compile_expr_into(rhs, dst)?;
+                if let Some(name) = esm_inferred {
+                    self.compile_expr_with_name(rhs, dst, Some(name))?;
+                } else {
+                    self.compile_expr_into(rhs, dst)?;
+                }
                 self.store_prepared_target(prep, dst)?;
                 return Ok(());
             }
@@ -4393,6 +4417,21 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Member { object, prop, .. } => {
+                let esm_inferred = match &object.kind {
+                    ExprKind::Ident(obj_atom)
+                        if matches!(
+                            self.interner.resolve(*obj_atom),
+                            "\x01mod_env" | "\x01mod_live" | "\x01mod_init" | "\x01mod_imp"
+                        ) =>
+                    {
+                        Some(if self.interner.resolve(*prop) == "\x01default" {
+                            atoms::DEFAULT
+                        } else {
+                            *prop
+                        })
+                    }
+                    _ => None,
+                };
                 let obj = self.compile_expr_ref(object)?;
                 let get_ic = self.cur_mut().add_prop_ic(*prop);
                 let set_ic = self.cur_mut().add_prop_ic(*prop);
@@ -4408,7 +4447,11 @@ impl<'a> Compiler<'a> {
                         AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
                         _ => unreachable!(),
                     };
-                    self.compile_expr_into(rhs, dst)?;
+                    if let Some(name) = esm_inferred {
+                        self.compile_expr_with_name(rhs, dst, Some(name))?;
+                    } else {
+                        self.compile_expr_into(rhs, dst)?;
+                    }
                     self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
@@ -4596,9 +4639,13 @@ impl<'a> Compiler<'a> {
             ExprKind::Index { object, index, .. } => {
                 let obj_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(object, obj_reg)?;
-                let idx_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(index, idx_reg)?;
-                Ok(PreparedTarget::Index { obj_reg, idx_reg })
+                if let Some(prop) = self.static_prop_index_atom(index) {
+                    Ok(PreparedTarget::Member { obj_reg, prop })
+                } else {
+                    let idx_reg = self.cur_mut().alloc_reg();
+                    self.compile_expr_into(index, idx_reg)?;
+                    Ok(PreparedTarget::Index { obj_reg, idx_reg })
+                }
             }
             ExprKind::Array(_) | ExprKind::Object(_) => Ok(PreparedTarget::Nested(target)),
             _ => Err(CompileError::new("Invalid assignment target", target.span)),

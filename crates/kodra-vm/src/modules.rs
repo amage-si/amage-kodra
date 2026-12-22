@@ -342,6 +342,7 @@ pub(crate) struct ModuleRecord {
     pub state: ModuleEvalState,
     pub ns_oid: u32,
     pub env_oid: u32,
+    #[allow(dead_code)]
     pub env_has_const: bool,
     pub eval_materialize_cells: Vec<usize>,
     pub deps: Vec<String>,
@@ -612,17 +613,14 @@ fn native_cell_init(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
 }
 
 /// Materialize all `ExportedOnEval` bindings once a module's SCC completes evaluation cleanly,
-/// and clear `FLAG_HAS_OWN_META` on `env_oid` when zero accessors and zero `const` bindings remain.
+/// and clear `FLAG_HAS_OWN_META` on `env_oid` whenever zero own accessors remain
+/// (non-writable/non-configurable `const` attributes are already enforced directly from `Shape`).
 fn finalize_evaluated_module(vm: &mut Vm, mod_id: &str) {
-    let (env_oid, env_has_const, cells_to_mat) = {
+    let (env_oid, cells_to_mat) = {
         let Some(rec) = vm.module_state.records.get_mut(mod_id) else {
             return;
         };
-        (
-            rec.env_oid,
-            rec.env_has_const,
-            std::mem::take(&mut rec.eval_materialize_cells),
-        )
+        (rec.env_oid, std::mem::take(&mut rec.eval_materialize_cells))
     };
     for cell_idx in cells_to_mat {
         let (c_env, local_atom, initialized, materialized) = {
@@ -650,7 +648,7 @@ fn finalize_evaluated_module(vm: &mut Vm, mod_id: &str) {
     if env_oid != INVALID_OBJ {
         vm.heap.maybe_clear_obj_accessor(env_oid);
         let sh = vm.heap.objects[env_oid as usize].shape;
-        if !env_has_const && !vm.heap.shapes.get(sh).has_own_accessor {
+        if !vm.heap.shapes.get(sh).has_own_accessor {
             vm.heap.objects[env_oid as usize].flags &= !FLAG_HAS_OWN_META;
         }
     }
@@ -1657,10 +1655,13 @@ fn link_batch(
         };
 
         let mut hoisted_vars: Vec<Atom> = Vec::new();
+        let mut hoisted_var_set: FxHashSet<Atom> = FxHashSet::default();
+        let mut hoisted_fn_set: FxHashSet<Atom> = FxHashSet::default();
         for stmt in &pm.program.body {
             collect_module_hoisted_vars_stmt(stmt, &mut hoisted_vars);
         }
         for atom in hoisted_vars {
+            hoisted_var_set.insert(atom);
             record_local(atom, false);
         }
 
@@ -1726,6 +1727,7 @@ fn link_batch(
                 }
                 StmtKind::FnDecl(func) => {
                     if let Some(name) = func.name {
+                        hoisted_fn_set.insert(name);
                         record_local(name, false);
                     }
                 }
@@ -1847,7 +1849,6 @@ fn link_batch(
         let imp_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
         let ns_oid = vm.heap.alloc_module_namespace(ModuleNamespaceData::default());
 
-        vm.heap.objects[env_oid as usize].flags |= FLAG_HAS_OWN_META;
         vm.heap.objects[init_oid as usize].flags |= FLAG_HAS_OWN_META;
         vm.heap.objects[imp_oid as usize].flags |= FLAG_HAS_OWN_META;
         vm.module_state
@@ -1856,6 +1857,7 @@ fn link_batch(
 
         let mut live_env_oid = INVALID_OBJ;
         let mut env_has_const = false;
+        let mut env_has_tdz_accessor = false;
         let mut eval_materialize_cells: Vec<usize> = Vec::new();
         let mut local_env_names: FxHashSet<Atom> = FxHashSet::default();
         let mut live_env_names: FxHashSet<Atom> = FxHashSet::default();
@@ -1893,8 +1895,10 @@ fn link_batch(
 
             let skip_tdz = !mut_info.has_direct_eval
                 && mode != BindingMaterializeMode::Live
-                && top_lex_decl_idx.contains_key(&name)
-                && !mut_info.tdz_observable.contains(&name);
+                && ((mode == BindingMaterializeMode::PrivateOnInit
+                    && (hoisted_var_set.contains(&name) || hoisted_fn_set.contains(&name)))
+                    || (top_lex_decl_idx.contains_key(&name)
+                        && !mut_info.tdz_observable.contains(&name)));
 
             let cell_idx = vm.module_state.cells.len();
             vm.module_state.cells.push(BindingCell {
@@ -1912,11 +1916,15 @@ fn link_batch(
             }
             let init_fn = alloc_bound_cell_fn(vm, helpers.init_fn_oid, cell_idx);
             if skip_tdz {
-                // Proven unreachable before its top-level declaration: pre-reserve plain slot on
-                // `env_oid` WITHOUT installing a TDZ accessor so `env_oid` reaches `has_own_accessor
-                // == false` before long-running top-level entry statements execute!
+                // Proven unreachable before its top-level declaration (or hoisted non-exported
+                // `var`/`function` with zero TDZ): pre-reserve plain slot on `env_oid` WITHOUT
+                // installing a TDZ accessor so `env_oid` reaches `has_own_accessor == false`
+                // before long-running top-level entry statements execute!
                 vm.heap.set_own_prop(target_env_oid, name, Value::UNDEFINED);
             } else {
+                if target_env_oid == env_oid {
+                    env_has_tdz_accessor = true;
+                }
                 vm.heap.set_own_prop(target_env_oid, name, Value::EMPTY);
                 let get_fn = alloc_bound_cell_fn(vm, helpers.get_fn_oid, cell_idx);
                 let set_fn = alloc_bound_cell_fn(vm, helpers.set_fn_oid, cell_idx);
@@ -1938,6 +1946,9 @@ fn link_batch(
                 },
             );
             local_cells.insert(name, cell_idx);
+        }
+        if env_has_tdz_accessor {
+            vm.heap.objects[env_oid as usize].flags |= FLAG_HAS_OWN_META;
         }
 
         let mut direct_exports: FxHashMap<Atom, usize> = FxHashMap::default();
@@ -3517,18 +3528,10 @@ fn make_member_assign_stmt(obj_atom: Atom, prop: Atom, rhs: Expr, span: Span) ->
     }
 }
 
-fn infer_anon_name(expr: &mut Expr, name: Atom) {
-    match &mut expr.kind {
-        ExprKind::Paren(inner) => infer_anon_name(inner, name),
-        ExprKind::FnExpr(f) | ExprKind::Arrow(f) if f.name.is_none() => {
-            f.name = Some(name);
-        }
-        ExprKind::ClassExpr(c) if c.name.is_none() => {
-            c.name = Some(name);
-        }
-        _ => {}
-    }
-}
+// Anonymous function/arrow/class name inference for lowered ESM binding assignments is handled
+// cleanly in `kodra-bytecode`'s `compile_assign` via `compile_expr_with_name` (`name_override`
+// only, avoiding bogus lexical self-bindings & `LoadSuperCtor(flags=2)` on anonymous `FnExpr`s).
+fn infer_anon_name(_expr: &mut Expr, _name: Atom) {}
 
 impl<'a> AstLowerer<'a> {
     fn is_shadowed(&self, atom: Atom) -> bool {
