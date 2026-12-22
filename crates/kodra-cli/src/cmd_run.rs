@@ -1,5 +1,5 @@
 //! `kodra run`, `kodra eval`, `kodra disasm`, and `kodra explain` subcommands
-//! wired end-to-end into Pilar 1 (`kodra-diag`, `LazyCraneliftJit`, `LoadedModule`,
+//! wired end-to-end into Pilar 1 (`kodra-diag`, `ApexBackend`, `LoadedModule`,
 //! `EvalSource`, `VmStats`, `TraceBuffer`, and `disassemble_program_with_sources`).
 
 use crate::args::{
@@ -20,7 +20,6 @@ use kodra_diag::json::{
     write_value_summary_json, write_vm_stats_json, JsonWriter, SCHEMA_VERSION,
 };
 use kodra_diag::{Diagnostic, SourceTable};
-use kodra_jit::LazyCraneliftJit;
 use kodra_ts::{is_dts_path, is_ts_path, is_tsx_path, strip_typescript_with_options, StripOptions};
 use kodra_vm::{EvalSource, LoadedModule, SandboxConfig, TerminationReason, Vm};
 use std::env;
@@ -41,22 +40,7 @@ pub fn make_vm(use_jit: bool, capture_output: bool) -> Vm {
         vm.max_output_bytes = DEFAULT_JSON_OUTPUT_BUDGET;
     }
     if use_jit {
-        match env::var("KODRA_APEX").ok().as_deref() {
-            Some("cranelift") | Some("0") => {
-                // Opt-in Cranelift Tier-2 fallback for head-to-head comparisons.
-                vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
-            }
-            Some("hybrid") => {
-                vm.set_jit_backend(Box::new(kodra_apex::HybridApexBackend::new(
-                    LazyCraneliftJit::new(),
-                )));
-            }
-            _ => {
-                // Default in v0.9.0: 100% Zero-Cranelift Kodra Apex
-                // (Baseline + Shape-Supercompiler v2 + O(N) Register-Pinned Loop Compiler + OSR).
-                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
-            }
-        }
+        vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
     }
     vm
 }

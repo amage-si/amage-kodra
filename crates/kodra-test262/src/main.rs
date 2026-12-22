@@ -51,7 +51,7 @@ fn usage() -> ! {
          Options:\n  \
          --root <path>           Path to tc39/test262 checkout (default: {DEFAULT_ROOT})\n  \
          --suite <subpath>       Suite subpath (repeatable or comma-separated; 'core' or 'all'; default: core)\n  \
-         --jit                   Enable Cranelift JIT (default)\n  \
+         --jit                   Enable 4-Tier Apex JIT (default)\n  \
          --no-jit                Run interpreter only (disable JIT)\n  \
          --timeout-ms <ms>       Per-test timeout in milliseconds (default: 1500)\n  \
          --top-failures <N>      Number of top failure clusters to display (default: 25)\n  \

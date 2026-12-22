@@ -1,4 +1,4 @@
-use kodra_jit::CraneliftJit;
+use kodra_apex::ApexBackend;
 use kodra_vm::Vm;
 
 fn run_both(src: &str) -> String {
@@ -13,7 +13,7 @@ fn eval_once(src: &str, use_jit: bool) -> Result<String, String> {
     vm.capture_output = true;
     vm.jit_enabled = use_jit;
     if use_jit {
-        vm.set_jit_backend(Box::new(CraneliftJit::new().expect("CraneliftJit init")));
+        vm.set_jit_backend(Box::new(ApexBackend::new()));
     }
     let val = vm.eval(src).map_err(|e| format!("{e}"))?;
     if vm.output_lines.is_empty() {

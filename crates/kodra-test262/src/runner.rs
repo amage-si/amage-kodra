@@ -1,7 +1,6 @@
 use crate::frontmatter::Frontmatter;
 use kodra_ast::{atoms, Interner};
-use kodra_jit::CraneliftJit;
-use kodra_vm::{JitBackend, JitFn, ObjKind, RuntimeError, Value, Vm};
+use kodra_vm::{ObjKind, RuntimeError, Value, Vm};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -48,41 +47,6 @@ pub struct DiscoveredTest {
     pub suite: String,
     pub skip_reason: Option<String>,
     pub is_async: bool,
-}
-
-/// Lazily initializes `CraneliftJit` only if a test actually warms up a function past `jit_threshold`.
-/// Runtime semantics are 100% identical to eager `CraneliftJit::new()`, without allocating two
-/// Cranelift `JITModule`s for short scripts that never trigger JIT compilation.
-struct LazyJit {
-    inner: Option<CraneliftJit>,
-    failed: bool,
-}
-
-impl LazyJit {
-    fn new() -> Self {
-        Self {
-            inner: None,
-            failed: false,
-        }
-    }
-}
-
-impl JitBackend for LazyJit {
-    fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
-        if self.failed {
-            return None;
-        }
-        if self.inner.is_none() {
-            match CraneliftJit::new() {
-                Ok(jit) => self.inner = Some(jit),
-                Err(_) => {
-                    self.failed = true;
-                    return None;
-                }
-            }
-        }
-        self.inner.as_mut().unwrap().compile_chunk(vm, chunk_idx)
-    }
 }
 
 pub fn read_file_lossy(path: &Path) -> Result<String, std::io::Error> {
@@ -476,15 +440,7 @@ fn execute_inner(
     vm.capture_output = true;
     vm.jit_enabled = use_jit;
     if use_jit {
-        match std::env::var("KODRA_APEX").ok().as_deref() {
-            Some("cranelift") | Some("0") => {
-                vm.set_jit_backend(Box::new(LazyJit::new()));
-            }
-            _ => {
-                // Default in v0.9.0: 100% Zero-Cranelift Kodra Apex (Baseline + Sync Gen + Apex v2 + Loop Compiler + OSR).
-                vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
-            }
-        }
+        vm.set_jit_backend(Box::new(kodra_apex::ApexBackend::new()));
     }
     let test_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
     vm.module_state.loader = Some(Box::new(kodra_vm::FileSystemModuleLoader::new(test_dir)));

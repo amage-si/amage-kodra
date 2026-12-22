@@ -1452,7 +1452,6 @@ pub fn print_version(json: bool) {
                 "deegen-baseline",
                 "kodra-apex",
                 "kodra-turbo",
-                "cranelift-jit",
                 "resharp-simd",
                 "wasm-aot",
                 "esm",
@@ -1551,7 +1550,7 @@ pub fn print_help(topic: Option<&str>, json: bool) {
              --module, --esm          Evaluate as an ES module\n  \
              --stdin, -               Read code from stdin\n  \
              --stdin-filename <path>  Virtual filename for diagnostics & relative imports\n  \
-             --no-jit                 Disable Cranelift JIT\n  \
+             --no-jit                 Run in interpreter-only mode\n  \
              --sandbox                Enable production Convex-default sandbox limits\n  \
              --timeout-ms <N>         CPU execution timeout in milliseconds (KODRA_E8001)\n  \
              --max-fuel <N>           Deterministic fuel tick budget (KODRA_E8002)\n  \

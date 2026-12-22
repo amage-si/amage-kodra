@@ -1,4 +1,4 @@
-use kodra_jit::CraneliftJit;
+use kodra_apex::ApexBackend;
 use kodra_vm::{ObjKind, Vm};
 use std::process::Command;
 
@@ -7,7 +7,7 @@ fn run_kodra(src: &str, use_jit: bool) -> String {
     vm.capture_output = true;
     vm.jit_enabled = use_jit;
     if use_jit {
-        vm.set_jit_backend(Box::new(CraneliftJit::new().expect("CraneliftJit init")));
+        vm.set_jit_backend(Box::new(ApexBackend::new()));
     }
     vm.eval(src)
         .unwrap_or_else(|e| panic!("kodra(jit={use_jit}) failed: {e}\nsource:\n{src}"));
@@ -945,7 +945,7 @@ fn test262_host_and_multi_realm_conformance() {
         vm.capture_output = true;
         vm.jit_enabled = use_jit;
         if use_jit {
-            vm.set_jit_backend(Box::new(CraneliftJit::new().expect("CraneliftJit init")));
+            vm.set_jit_backend(Box::new(ApexBackend::new()));
         }
         kodra_vm::proxy_reflect::install_test262_host_object(&mut vm);
         vm.eval(src)

@@ -17,4 +17,3 @@ rustc-hash = { workspace = true }
 
 [dev-dependencies]
 kodra-parser = { workspace = true }
-kodra-jit = { workspace = true }

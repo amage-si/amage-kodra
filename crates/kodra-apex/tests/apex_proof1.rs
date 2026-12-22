@@ -1,8 +1,7 @@
 //! Prova #1 — End-to-End Correctness, Adversarial Soundness & Head-to-Head Benchmark:
-//! **Kodra Apex (Zero Cranelift!) vs Kodra Cranelift vs Kodra Interpreter**.
+//! **Kodra Apex (Zero Cranelift!) vs Kodra Interpreter**.
 
 use kodra_apex::ApexBackend;
-use kodra_jit::LazyCraneliftJit;
 use kodra_vm::Vm;
 use std::time::{Duration, Instant};
 
@@ -70,12 +69,6 @@ function parseObj(schema, input) {
 fn make_vm_interp() -> Vm {
     let mut vm = Vm::new();
     vm.jit_enabled = false;
-    vm
-}
-
-fn make_vm_cranelift() -> Vm {
-    let mut vm = Vm::new();
-    vm.set_jit_backend(Box::new(LazyCraneliftJit::new()));
     vm
 }
 
@@ -217,18 +210,14 @@ fn apex_soundness_and_adversarial_edge_cases_parity() {
     );
 
     let mut vm_i = make_vm_interp();
-    let mut vm_c = make_vm_cranelift();
     let mut vm_a = make_vm_apex();
     vm_i.effective_max_call_depth = 256;
-    vm_c.effective_max_call_depth = 256;
     vm_a.effective_max_call_depth = 256;
 
     let out_i = eval_str(&mut vm_i, &script);
-    let out_c = eval_str(&mut vm_c, &script);
     let out_a = eval_str(&mut vm_a, &script);
 
     assert_eq!(out_a, out_i, "Apex must match Interpreter bit-for-bit");
-    assert_eq!(out_a, out_c, "Apex must match Cranelift bit-for-bit");
 }
 
 #[test]
@@ -372,15 +361,15 @@ fn apex_proof1_head_to_head_benchmark() {
         (m_j2c, m_zod, r1, r2)
     };
 
-    let (cl_j2c, cl_zod, cl_r1, cl_r2) = run_engine("Cranelift", make_vm_cranelift());
+    let (in_j2c, in_zod, in_r1, in_r2) = run_engine("Interpreter", make_vm_interp());
     let (ap_j2c, ap_zod, ap_r1, ap_r2) = run_engine("KodraApex", make_vm_apex());
 
-    assert_eq!(ap_r1, cl_r1, "jsonToConvex(2000) exact sum mismatch");
-    assert_eq!(ap_r2, cl_r2, "parseObj_zod(5000) exact sum mismatch");
+    assert_eq!(ap_r1, in_r1, "jsonToConvex(2000) exact sum mismatch");
+    assert_eq!(ap_r2, in_r2, "parseObj_zod(5000) exact sum mismatch");
     eprintln!(
-        "[APEX PROOF #1 SPEEDUP] vs Cranelift: jsonToConvex={:.2}x | parseObj_zod={:.2}x",
-        cl_j2c.as_secs_f64() / ap_j2c.as_secs_f64(),
-        cl_zod.as_secs_f64() / ap_zod.as_secs_f64(),
+        "[APEX PROOF #1 SPEEDUP] vs Interpreter: jsonToConvex={:.2}x | parseObj_zod={:.2}x",
+        in_j2c.as_secs_f64() / ap_j2c.as_secs_f64(),
+        in_zod.as_secs_f64() / ap_zod.as_secs_f64(),
     );
 }
 
@@ -782,15 +771,12 @@ fn convex_to_json_internal_full_real_convex_parity_and_speedup() {
     );
 
     let mut vm_i = make_vm_interp();
-    let mut vm_c = make_vm_cranelift();
     let mut vm_a = make_vm_apex();
 
     let out_i = eval_str(&mut vm_i, &parity_script);
-    let out_c = eval_str(&mut vm_c, &parity_script);
     let out_a = eval_str(&mut vm_a, &parity_script);
 
     assert_eq!(out_a, out_i, "Apex convexToJson must match Interpreter bit-for-bit");
-    assert_eq!(out_a, out_c, "Apex convexToJson must match Cranelift bit-for-bit");
     assert!(
         out_a.contains("present at path .a.b[1]"),
         "must preserve exact nested error path .a.b[1], got: {out_a}"
@@ -859,12 +845,12 @@ fn convex_to_json_internal_full_real_convex_parity_and_speedup() {
         (med, r)
     };
 
-    let (cl_t, cl_r) = run_bench("Cranelift", make_vm_cranelift());
+    let (in_t, in_r) = run_bench("Interp", make_vm_interp());
     let (ap_t, ap_r) = run_bench("KodraApex", make_vm_apex());
-    assert_eq!(ap_r, cl_r, "convexToJson(400 profiles) checksum mismatch");
+    assert_eq!(ap_r, in_r, "convexToJson(400 profiles) checksum mismatch");
     eprintln!(
-        "[APEX v2 SPEEDUP] convexToJson(400 profiles) vs Cranelift: {:.2}x",
-        cl_t.as_secs_f64() / ap_t.as_secs_f64()
+        "[APEX v2 SPEEDUP] convexToJson(400 profiles) vs Interp: {:.2}x",
+        in_t.as_secs_f64() / ap_t.as_secs_f64()
     );
 }
 
@@ -964,13 +950,10 @@ fn apex_v2_pinned_this_zod_class_methods_and_soundness() {
     "#;
 
     let mut vm_i = make_vm_interp();
-    let mut vm_c = make_vm_cranelift();
     let mut vm_a = make_vm_apex();
 
     let out_i = eval_str(&mut vm_i, script);
-    let out_c = eval_str(&mut vm_c, script);
     let out_a = eval_str(&mut vm_a, script);
 
     assert_eq!(out_a, out_i, "Pinned-this Zod class must match Interpreter");
-    assert_eq!(out_a, out_c, "Pinned-this Zod class must match Cranelift");
 }

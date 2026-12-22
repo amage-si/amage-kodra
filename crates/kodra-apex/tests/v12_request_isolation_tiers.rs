@@ -2,8 +2,7 @@
 //! requests left behind in inline caches, traces and machine code. Every scenario runs on every
 //! compiler, and the reference is always a fresh interpreter that never saw another request.
 
-use kodra_apex::{ApexBackend, HybridApexBackend};
-use kodra_jit::LazyCraneliftJit;
+use kodra_apex::ApexBackend;
 use kodra_vm::{
     GenJitFn, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1, JitOsrFn, Vm,
 };
@@ -19,18 +18,14 @@ enum Tier {
     Turbo,
     /// The shipping policy.
     Apex,
-    Cranelift,
-    Hybrid,
 }
 
-const TIERS: [Tier; 7] = [
+const TIERS: [Tier; 5] = [
     Tier::Interpreter,
     Tier::Baseline,
     Tier::Loop,
     Tier::Turbo,
     Tier::Apex,
-    Tier::Cranelift,
-    Tier::Hybrid,
 ];
 
 /// [`ApexBackend`] with the choice of optimizing compiler pinned.
@@ -103,10 +98,6 @@ fn make_vm(tier: Tier, setup: &str) -> Vm {
             tier,
         })),
         Tier::Apex => vm.set_jit_backend(Box::new(ApexBackend::new())),
-        Tier::Cranelift => vm.set_jit_backend(Box::new(LazyCraneliftJit::new())),
-        Tier::Hybrid => {
-            vm.set_jit_backend(Box::new(HybridApexBackend::new(LazyCraneliftJit::new())))
-        }
     }
     vm.eval(setup).expect("setup");
     vm
@@ -537,19 +528,14 @@ fn random_request(rng: &mut Rng) -> String {
 
 fn fuzz(tier: Tier) {
     const SEEDS: u64 = 24;
-    // The opt-in Cranelift tier looks up `super` in an inherited method from the receiver, not from
-    // the class that defines the method, and gets even a lone request wrong.
-    let setup = match tier {
-        Tier::Cranelift | Tier::Hybrid => FUZZ_SETUP.replace("super.m(v)", "(this.a + v)"),
-        _ => FUZZ_SETUP.to_owned(),
-    };
+    let setup = FUZZ_SETUP;
     for seed in 1..=SEEDS {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let requests: Vec<String> = (0..6).map(|_| random_request(&mut rng)).collect();
-        let expected = reference(&setup, &requests);
-        serve(tier, &setup, &requests, &expected, 3);
+        let expected = reference(setup, &requests);
+        serve(tier, setup, &requests, &expected, 3);
         for pair in 0..requests.len() - 1 {
-            serve(tier, &setup, &requests[pair..pair + 2], &expected[pair..pair + 2], 1);
+            serve(tier, setup, &requests[pair..pair + 2], &expected[pair..pair + 2], 1);
         }
     }
 }
@@ -569,6 +555,4 @@ fuzz_tiers! {
     random_requests_loop_compiler: Loop,
     random_requests_turbo: Turbo,
     random_requests_apex: Apex,
-    random_requests_cranelift: Cranelift,
-    random_requests_hybrid: Hybrid,
 }

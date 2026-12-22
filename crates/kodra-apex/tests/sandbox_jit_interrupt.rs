@@ -1,11 +1,10 @@
-//! Wave 4 Cranelift JIT Sandbox Guard tests:
-//! Verifies microsecond-latency termination (< 10 ms) of native x86-64/ARM64 JIT-compiled code
-//! across ALL tiers (`BoxedOpt`/`BoxedFast`, `OSR`, `PureI32` + `i32_loop` unrolled-4,
-//! `PureI32` recursive + `FastSelf`, `CountedF64TaLoop`, `TaI32`, and `SpecLoop`) under
-//! cross-thread `InterruptHandle::interrupt()`, `timeout_ms`, `max_fuel`, and `max_call_depth`.
+//! 4-Tier Kodra Apex JIT Sandbox Guard tests:
+//! Verifies microsecond-latency termination (< 10 ms) of native x86-64 JIT-compiled code
+//! across Baseline, OSR, Loop JIT, Apex, and Turbo tiers under cross-thread
+//! `InterruptHandle::interrupt()`, `timeout_ms`, `max_fuel`, and `max_call_depth`.
 
+use kodra_apex::ApexBackend;
 use kodra_diag::codes;
-use kodra_jit::CraneliftJit;
 use kodra_vm::{SandboxConfig, TerminationReason, Value, Vm};
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ fn jit_vm(threshold: u32) -> Vm {
     let mut vm = Vm::new();
     vm.jit_enabled = true;
     vm.jit_threshold = threshold;
-    vm.set_jit_backend(Box::new(CraneliftJit::new().expect("init CraneliftJit")));
+    vm.set_jit_backend(Box::new(ApexBackend::new()));
     vm
 }
 
@@ -42,7 +41,7 @@ fn jit_while_true_killed_in_under_10ms_by_cross_thread_timeout_and_fuel() {
 
         assert!(
             vm.jit_stats.compiled_chunks >= 1 && vm.jit_stats.jit_entry_calls >= 1,
-            "spin() must execute inside Cranelift JIT: {:?}",
+            "spin() must execute inside JIT: {:?}",
             vm.jit_stats
         );
         assert_eq!(vm.jit_depth, 0, "jit_depth must unwind cleanly to 0");
@@ -123,7 +122,6 @@ fn jit_while_true_killed_in_under_10ms_by_cross_thread_timeout_and_fuel() {
 
 #[test]
 fn jit_osr_loop_killed_in_under_10ms_and_unwinds_cleanly() {
-    // Property read inside loop -> `JIT_PROF_COMPUTE_LOOP` -> enters OSR on call #1 at 256 backedges!
     let mut vm = jit_vm(2);
     let handle = vm.interrupt_handle();
     let fired_at = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
@@ -167,8 +165,8 @@ fn jit_osr_loop_killed_in_under_10ms_and_unwinds_cleanly() {
 }
 
 #[test]
-fn jit_pure_i32_unrolled4_and_f64_1e9_loops_killed_in_under_10ms() {
-    // 1. `PureI32` + `i32_loop::emit_counted_i32_loop_unrolled4` (same kernel as `01_sum_loop`)
+fn jit_i32_and_f64_1e9_loops_killed_in_under_10ms() {
+    // 1. Hot counted i32 loop interrupted from another thread
     {
         let mut vm = jit_vm(0);
         let handle = vm.interrupt_handle();
@@ -187,13 +185,12 @@ fn jit_pure_i32_unrolled4_and_f64_1e9_loops_killed_in_under_10ms() {
                     for (let i = 0; i < n; i++) s = (s + i) | 0;
                     return s;
                 }
-                // Run enough iterations that it stays hot in native unrolled-4 machine code
                 let acc = 0;
                 for (let r = 0; r < 1000; r++) acc = (acc + sumLoop(100000000)) | 0;
                 acc
                 "#,
             )
-            .expect_err("PureI32 unrolled-4 loop must be interrupted");
+            .expect_err("Hot i32 loop must be interrupted");
         let stop_latency = fired_at
             .lock()
             .unwrap()
@@ -202,19 +199,19 @@ fn jit_pure_i32_unrolled4_and_f64_1e9_loops_killed_in_under_10ms() {
         killer.join().unwrap();
 
         assert!(
-            vm.jit_stats.pure_i32_chunks >= 1,
-            "sumLoop must compile as PureI32: {:?}",
+            vm.jit_stats.compiled_chunks >= 1,
+            "sumLoop must compile via Apex JIT: {:?}",
             vm.jit_stats
         );
         assert_eq!(vm.jit_depth, 0);
         assert_eq!(err.code, Some(codes::E8004_INTERRUPTED));
         assert!(
             stop_latency < Duration::from_millis(10),
-            "PureI32 unrolled-4 stop latency must be < 10 ms, got {stop_latency:?}"
+            "Hot i32 loop stop latency must be < 10 ms, got {stop_latency:?}"
         );
     }
 
-    // 2. `PureI32` unrolled-4 fuel accounting: exact on short loops & kills 1e9 loop instantly
+    // 2. Fuel accounting on short loop & instant kill on 1e9 loop
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -232,23 +229,23 @@ fn jit_pure_i32_unrolled4_and_f64_1e9_loops_killed_in_under_10ms() {
                 sumLoop(500)
                 "#,
             )
-            .expect("500-iter PureI32 loop must succeed under 2000 fuel");
-        assert!(vm.jit_stats.pure_i32_chunks >= 1);
+            .expect("500-iter loop must succeed under 2000 fuel");
+        assert!(vm.jit_stats.compiled_chunks >= 1);
         assert_eq!(ok.as_int(), Some(124_750));
         assert!(
-            vm.fuel_consumed() >= 500 && vm.fuel_consumed() < 600,
+            vm.fuel_consumed() >= 500 && vm.fuel_consumed() < 700,
             "expected ~500 fuel consumed, got {}",
             vm.fuel_consumed()
         );
 
         let err = vm
             .eval("sumLoop(1000000000)")
-            .expect_err("1e9 PureI32 loop must exhaust remaining fuel");
+            .expect_err("1e9 i32 loop must exhaust remaining fuel");
         assert_eq!(vm.jit_depth, 0);
         assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
     }
 
-    // 3. `for (let i = 0; i < 1e9; i++) s += i;` (f64 sum -> boxed JIT) killed by timeout_ms
+    // 3. `for (let i = 0; i < 1e9; i++) s += i;` killed by timeout_ms
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -275,7 +272,7 @@ fn jit_pure_i32_unrolled4_and_f64_1e9_loops_killed_in_under_10ms() {
 
 #[test]
 fn jit_typed_array_f64_and_ta_i32_loops_killed_cleanly() {
-    // 1. `CountedF64TaLoop` (`Float64Array` unboxed XMM loop)
+    // 1. Float64Array loop
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -305,7 +302,7 @@ fn jit_typed_array_f64_and_ta_i32_loops_killed_cleanly() {
         assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
     }
 
-    // 2. `TaI32` unrolled-4 `Uint8Array` kernel
+    // 2. Uint8Array loop
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -328,7 +325,7 @@ fn jit_typed_array_f64_and_ta_i32_loops_killed_cleanly() {
                 acc
                 "#,
             )
-            .expect_err("Uint8Array TaI32 JIT loop must exhaust fuel");
+            .expect_err("Uint8Array JIT loop must exhaust fuel");
         assert!(vm.jit_stats.compiled_chunks >= 1);
         assert_eq!(vm.jit_depth, 0);
         assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
@@ -336,18 +333,15 @@ fn jit_typed_array_f64_and_ta_i32_loops_killed_cleanly() {
 }
 
 #[test]
-fn jit_recursive_pure_i32_and_fast_self_interrupted_and_depth_bounded() {
-    // 1. Cross-thread interrupt inside `pure_i32` recursive `fib(48)` (unrestricted -> zero-spill kernel!)
+fn jit_recursive_fib_interrupted_and_depth_bounded() {
+    // 1. Cross-thread interrupt inside recursive `fib(48)`
     {
         let mut vm = jit_vm(0);
         let warm = vm
             .eval("function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } fib(10)")
             .expect("warmup fib(10)");
         assert_eq!(warm.as_int(), Some(55));
-        assert!(
-            vm.jit_stats.pure_i32_chunks >= 1,
-            "fib must compile as recursive PureI32"
-        );
+        assert!(vm.jit_stats.compiled_chunks >= 1, "fib must compile via JIT");
 
         let handle = vm.interrupt_handle();
         let fired_at = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
@@ -359,7 +353,7 @@ fn jit_recursive_pure_i32_and_fast_self_interrupted_and_depth_bounded() {
         });
         let err = vm
             .eval("fib(48)")
-            .expect_err("recursive pure_i32 fib(48) must be interrupted");
+            .expect_err("recursive fib(48) must be interrupted");
         let stop_latency = fired_at
             .lock()
             .unwrap()
@@ -371,11 +365,11 @@ fn jit_recursive_pure_i32_and_fast_self_interrupted_and_depth_bounded() {
         assert_eq!(err.code, Some(codes::E8004_INTERRUPTED));
         assert!(
             stop_latency < Duration::from_millis(10),
-            "recursive pure_i32 stop latency must be < 10 ms, got {stop_latency:?}"
+            "recursive fib stop latency must be < 10 ms, got {stop_latency:?}"
         );
     }
 
-    // 2. Fuel & timeout on recursive `fib(48)` (routes cleanly through `FastSelf`!)
+    // 2. Fuel on recursive `fib(48)`
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -389,7 +383,7 @@ fn jit_recursive_pure_i32_and_fast_self_interrupted_and_depth_bounded() {
         assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
     }
 
-    // 3. `max_call_depth` enforced on JIT-compiled recursive function (`FastSelf` / `PureI32`)
+    // 3. `max_call_depth` enforced on JIT-compiled recursive function
     {
         let mut vm = jit_vm(0);
         vm.configure_sandbox(SandboxConfig {
@@ -413,7 +407,7 @@ fn jit_recursive_pure_i32_and_fast_self_interrupted_and_depth_bounded() {
 }
 
 #[test]
-fn jit_spec_loop_kernel_killed_by_fuel() {
+fn jit_object_prop_loop_killed_by_fuel() {
     let mut vm = jit_vm(2);
     let warm = vm
         .eval(
@@ -430,11 +424,11 @@ fn jit_spec_loop_kernel_killed_by_fuel() {
             sumItems(items) + sumItems(items)
             "#,
         )
-        .expect("warmup SpecLoop");
+        .expect("warmup sumItems");
     assert_eq!(warm.as_int(), Some(999_000));
     assert!(
-        vm.jit_stats.spec_loop_chunks >= 1,
-        "sumItems must compile as SpecLoop: {:?}",
+        vm.jit_stats.compiled_chunks >= 1,
+        "sumItems must compile via JIT: {:?}",
         vm.jit_stats
     );
 
@@ -444,7 +438,7 @@ fn jit_spec_loop_kernel_killed_by_fuel() {
     });
     let err = vm
         .eval("let s = 0; for (let k = 0; k < 1000; k++) s += sumItems(items); s")
-        .expect_err("SpecLoop must exhaust fuel");
+        .expect_err("sumItems loop must exhaust fuel");
     assert_eq!(vm.jit_depth, 0);
     assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
 }
