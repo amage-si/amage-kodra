@@ -29,7 +29,7 @@ use kodra_vm::jit_fastpaths::{
 use kodra_vm::{
     jit_helpers, ConstructIcCell, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META,
     FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS,
-    MAX_DENSE_ARRAY_LEN, PROP_STUB_MISSING,
+    MAX_DENSE_ARRAY_LEN, PROP_STUB_MISSING, SHAPE_ATTR_DEFAULT, SHAPE_ATTR_WRITABLE,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -65,8 +65,10 @@ pub const SET_PROP_FORBIDDEN_FLAGS: u8 =
 /// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `SetProp` IC.
 pub const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 8) | 0x00FF;
 
-/// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `GetProp` IC.
-pub const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_HAS_OWN_META as u32) << 8) | 0x00FF;
+/// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `GetProp`/`GetElem` IC.
+/// Rejects non-`Plain` kinds and `FLAG_ARGUMENTS`, while allowing `FLAG_HAS_OWN_META` (read-only IC
+/// fill verifies `!sh.may_have_own_accessor(atom)` and `slot_val != Value::EMPTY`).
+pub const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_ARGUMENTS as u32) << 8) | 0x00FF;
 
 /// `CallIcCell.flags0` / `flags1` dispatch tags:
 /// - `0`: strict/arrow/safe-sloppy JS closure (any `this` ok -> falls straight through!)
@@ -724,7 +726,7 @@ pub extern "C" fn baseline_call_ic_resolve_native(
 /// arena pointers (`objects_ptr`, `objects_len`, `closure_headers_ptr`).
 pub extern "C" fn baseline_create_closure_arrow_no_uv(vm: *mut Vm, target_chunk: u32) -> u64 {
     let vm_ref = unsafe { &mut *vm };
-    let oid = vm_ref.heap.alloc_closure(target_chunk, Vec::new());
+    let oid = vm_ref.heap.alloc_closure_from_slice(target_chunk, &[]);
     vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
     vm_ref.objects_len = vm_ref.heap.objects.len();
     vm_ref.closure_headers_ptr = vm_ref.heap.closure_headers.as_ptr();
@@ -1091,6 +1093,7 @@ struct FusedCalleeSlot {
     callee_shape: u32,
     child_chunk: u32,
     child_gen_proto: u32,
+    child_gen_shape: u32,
     proto_slot: u16,
     req: u16,
     init_pc: u16,
@@ -1113,6 +1116,7 @@ impl FusedCalleeSlot {
         callee_shape: u32::MAX,
         child_chunk: 0,
         child_gen_proto: INVALID_OBJ,
+        child_gen_shape: u32::MAX,
         proto_slot: u16::MAX,
         req: 0,
         init_pc: 0,
@@ -1161,6 +1165,137 @@ const GEN_REGS_CACHE_LEN: usize = 1024;
 const GEN_REGS_CACHE_MASK: usize = GEN_REGS_CACHE_LEN - 1;
 const PARENT_GEN_MRU_LEN: usize = 8;
 const ACTIVE_GEN_STACK_LEN: usize = 64;
+const INTERNAL_YS_POOL_LEN: usize = 32;
+const INTERNAL_YS_TAG_LEN: usize = 64;
+const INTERNAL_YS_TAG_MASK: usize = INTERNAL_YS_TAG_LEN - 1;
+const GEN_REGS_POOL_CAP: usize = 32;
+const GEN_REGS_MAX_RETAIN_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct IdleYsEntry {
+    owner_root_oid: u32,
+    oid: u32,
+    gid: u32,
+}
+
+impl IdleYsEntry {
+    const EMPTY: Self = Self {
+        owner_root_oid: INVALID_OBJ,
+        oid: INVALID_OBJ,
+        gid: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct ActiveYsTag {
+    oid: u32,
+    gid: u32,
+    owner_root_oid: u32,
+    stamp: u64,
+}
+
+impl ActiveYsTag {
+    const EMPTY: Self = Self {
+        oid: INVALID_OBJ,
+        gid: 0,
+        owner_root_oid: INVALID_OBJ,
+        stamp: 0,
+    };
+}
+
+/// Zero-malloc per-VM recycler for non-escaping internal `yield*` child generators AND cleared
+/// `saved_regs` `Vec<Value>` buffers:
+/// - Eliminates per-token `Vec<Value>` `malloc`/`free` AND per-token `JsObject`/`GeneratorData`
+///   allocation in chained `yield*` pipelines (e.g. Lexer -> Parser -> Composer).
+/// - 100% GC- & `RequestCheckpoint`-sound: every `idle` entry is scoped to `(vm_key, gc_gen,
+///   proto_epoch, owner_root_oid)`, verified live/Completed/unmodified before reuse, flushed when
+///   `owner_root_oid` completes, and marks dirty cards on in-place reuse.
+struct InternalYsPool {
+    vm_key: usize,
+    gc_gen: u64,
+    proto_epoch: u64,
+    idle_len: usize,
+    idle: [IdleYsEntry; INTERNAL_YS_POOL_LEN],
+    active_tags: [ActiveYsTag; INTERNAL_YS_TAG_LEN],
+    regs_pool: Vec<Vec<Value>>,
+}
+
+impl InternalYsPool {
+    const fn new() -> Self {
+        Self {
+            vm_key: 0,
+            gc_gen: u64::MAX,
+            proto_epoch: u64::MAX,
+            idle_len: 0,
+            idle: [IdleYsEntry::EMPTY; INTERNAL_YS_POOL_LEN],
+            active_tags: [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN],
+            regs_pool: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn stamp(vm_key: usize, gc_gen: u64, proto_epoch: u64) -> u64 {
+        (vm_key as u64)
+            ^ gc_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ proto_epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    }
+
+    #[inline(always)]
+    fn sync_epoch(&mut self, vm_key: usize, gc_gen: u64, proto_epoch: u64) {
+        if self.vm_key != vm_key || self.gc_gen != gc_gen || self.proto_epoch != proto_epoch {
+            self.vm_key = vm_key;
+            self.gc_gen = gc_gen;
+            self.proto_epoch = proto_epoch;
+            self.idle_len = 0;
+            self.active_tags = [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN];
+        }
+    }
+
+    #[inline]
+    fn take_regs_buf(&mut self, req: usize) -> Vec<Value> {
+        if let Some(mut v) = self.regs_pool.pop() {
+            v.clear();
+            if v.capacity() < req {
+                v.reserve(req);
+            }
+            v
+        } else {
+            Vec::with_capacity(req)
+        }
+    }
+
+    #[inline]
+    fn return_regs_buf(&mut self, mut v: Vec<Value>) {
+        v.clear();
+        let cap = v.capacity();
+        if cap > 0 && cap <= GEN_REGS_MAX_RETAIN_CAP && self.regs_pool.len() < GEN_REGS_POOL_CAP {
+            self.regs_pool.push(v);
+        }
+    }
+}
+
+struct ActiveGenRootGuard {
+    prev: u32,
+}
+
+impl ActiveGenRootGuard {
+    #[inline(always)]
+    fn enter(root_oid: u32) -> Self {
+        let prev = ACTIVE_GEN_ROOT_OID.with(|c| {
+            let p = c.get();
+            c.set(root_oid);
+            p
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveGenRootGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        ACTIVE_GEN_ROOT_OID.with(|c| c.set(self.prev));
+    }
+}
 
 thread_local! {
     static GEN_TL_CACHE: [Cell<GenTlCacheSlot>; GEN_TL_CACHE_LEN] =
@@ -1176,7 +1311,384 @@ thread_local! {
     static ACTIVE_GEN_STACK: [Cell<ActiveGenFrame>; ACTIVE_GEN_STACK_LEN] =
         const { [const { Cell::new(ActiveGenFrame::EMPTY) }; ACTIVE_GEN_STACK_LEN] };
     static ACTIVE_GEN_SP: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_GEN_ROOT_OID: Cell<u32> = const { Cell::new(INVALID_OBJ) };
+    static INTERNAL_YS_POOL: RefCell<InternalYsPool> = const { RefCell::new(InternalYsPool::new()) };
     static LAZY_PENDING_UPVALUES: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Only bail out of native generator execution on `vm.gc_requested != 0` when unwinding can
+/// actually reach `jit_depth == 0` for `maybe_collect_garbage_safe()` (or when sandbox OOM
+/// was triggered). When an outer JIT caller holds `jit_depth > 1`, bailing out cannot trigger
+/// GC and would permanently trap inner generators on the slow interpreter path.
+#[inline(always)]
+fn should_bail_gen_for_gc(vm: &Vm, max_depth_to_bail: usize) -> bool {
+    vm.gc_requested != 0 && (vm.jit_depth <= max_depth_to_bail || vm.heap.oom_triggered)
+}
+
+#[inline]
+fn resolve_sync_gen_shape(vm_ref: &mut Vm, proto: u32) -> u32 {
+    if proto == vm_ref.heap.generator_proto && vm_ref.heap.generator_root_shape != 0 {
+        vm_ref.heap.generator_root_shape
+    } else if proto == vm_ref.heap.async_generator_proto
+        && vm_ref.heap.async_generator_root_shape != 0
+    {
+        vm_ref.heap.async_generator_root_shape
+    } else if proto != INVALID_OBJ {
+        vm_ref.heap.mark_as_proto(proto);
+        vm_ref.heap.shapes.root_for_proto(proto)
+    } else if vm_ref.heap.generator_root_shape != 0 {
+        vm_ref.heap.generator_root_shape
+    } else {
+        vm_ref.heap.plain_root_shape
+    }
+}
+
+#[inline(always)]
+fn copy_bits_into_saved_regs(dst: &mut Vec<Value>, src: &[u64]) {
+    const _: () = assert!(
+        std::mem::size_of::<Value>() == std::mem::size_of::<u64>()
+            && std::mem::align_of::<Value>() == std::mem::align_of::<u64>()
+    );
+    let n = src.len();
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr() as *const Value, dst.as_mut_ptr(), n);
+        dst.set_len(n);
+    }
+}
+
+/// Allocate (or recycle in-place!) a suspended sync child generator for `baseline_gen_call_yield_star`.
+/// Returns `(child_oid, did_alloc_obj)`:
+/// - Fast path 1 (zero alloc, zero malloc/free): reuses ANY idle internal `(oid, gid)` from
+///   `INTERNAL_YS_POOL` owned by `ACTIVE_GEN_ROOT_OID` when `is_yield_internal && max_heap_bytes == 0`,
+///   updating its root generator `shape` in-place (zero-slot, zero-flag, zero-ref object).
+/// - Fast path 2 (zero malloc/free): pops from `vm.heap.free_generators` and reuses `saved_regs`
+///   capacity in-place (or takes a pre-allocated buffer from `regs_pool`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn alloc_sync_gen_for_yield_star(
+    vm_ref: &mut Vm,
+    child_gen_proto: u32,
+    child_gen_shape: u32,
+    callee_oid: u32,
+    child_chunk: u32,
+    eff_this: u64,
+    out_pc: usize,
+    out_dst: u16,
+    init_slice: &[u64],
+    saved_upvalues: Vec<(usize, u32)>,
+    yield_star_iter: Option<Value>,
+    is_yield_internal: bool,
+) -> (u32, bool) {
+    let is_simple = saved_upvalues.is_empty() && yield_star_iter.is_none();
+    let vm_key = vm_ref.prop_stub_cache_ptr as usize;
+    let gc_gen = vm_ref.heap.total_gc_runs as u64;
+    let proto_epoch = vm_ref.proto_epoch;
+
+    if vm_ref.heap.max_heap_bytes == 0 {
+        let shape = child_gen_shape;
+        let root_oid = if is_yield_internal && saved_upvalues.is_empty() {
+            ACTIVE_GEN_ROOT_OID.with(|c| c.get())
+        } else {
+            INVALID_OBJ
+        };
+
+        // Fast path 1: zero-allocation O(1) in-place reuse of ANY completed internal `yield*` child!
+        if root_oid != INVALID_OBJ {
+            let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
+            let reused = INTERNAL_YS_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
+                let mut found: Option<(u32, u32)> = None;
+                for i in (0..pool.idle_len).rev() {
+                    let e = pool.idle[i];
+                    if e.owner_root_oid == root_oid {
+                        pool.idle_len -= 1;
+                        pool.idle[i] = pool.idle[pool.idle_len];
+                        let oid_u = e.oid as usize;
+                        let gid_u = e.gid as usize;
+                        if oid_u < vm_ref.heap.objects.len()
+                            && gid_u < vm_ref.heap.generators.len()
+                        {
+                            let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
+                            let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
+                            if obj.kind == ObjKind::Generator
+                                && obj.extra == e.gid
+                                && obj.slot_len == 0
+                                && obj.overflow == NO_OVERFLOW
+                                && obj.flags == 0
+                                && g.state == GeneratorState::Completed
+                                && g.saved_regs.is_empty()
+                            {
+                                pool.active_tags[oid_u & INTERNAL_YS_TAG_MASK] = ActiveYsTag {
+                                    oid: e.oid,
+                                    gid: e.gid,
+                                    owner_root_oid: root_oid,
+                                    stamp,
+                                };
+                                found = Some((e.oid, e.gid));
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            });
+
+            if let Some((oid, gid)) = reused {
+                unsafe {
+                    vm_ref.heap.objects.get_unchecked_mut(oid as usize).shape = shape;
+                }
+                let g = unsafe { vm_ref.heap.generators.get_unchecked_mut(gid as usize) };
+                g.closure_obj = callee_oid;
+                g.chunk_idx = child_chunk;
+                g.this_val = Value::from_bits(eff_this);
+                g.pc = out_pc;
+                g.yield_dst = out_dst;
+                if g.saved_regs.capacity() > GEN_REGS_MAX_RETAIN_CAP
+                    && init_slice.len() <= GEN_REGS_MAX_RETAIN_CAP
+                {
+                    g.saved_regs.clear();
+                    g.saved_regs.shrink_to(GEN_REGS_MAX_RETAIN_CAP);
+                }
+                copy_bits_into_saved_regs(&mut g.saved_regs, init_slice);
+                g.saved_handlers.clear();
+                g.saved_upvalues = saved_upvalues;
+                g.args_obj = None;
+                g.saved_args.clear();
+                g.yield_star_iter = yield_star_iter;
+                g.yield_star_next = None;
+                g.yield_star_async = false;
+                g.yield_star_sync_wrap = false;
+                g.pending_finally_stack.clear();
+                g.is_async = false;
+                g.state = GeneratorState::SuspendedYield;
+                g.is_simple = is_simple;
+                g.cached_clean_shape = shape;
+                g.cached_clean_epoch = proto_epoch;
+                g.async_iter_done_reg = u16::MAX;
+                // Generational GC write barrier: mark card dirty in case `oid` is old-gen!
+                if !vm_ref.dirty_cards_ptr.is_null() {
+                    unsafe {
+                        *vm_ref.dirty_cards_ptr.add(((oid >> 9) & 8191) as usize) = 1;
+                    }
+                }
+                cache_gen_regs_ptr(g.saved_regs.as_ptr() as usize, gid as usize);
+                return (oid, false);
+            }
+        }
+
+        // Fast path 2: pop `free_generators` & reuse its `saved_regs` heap capacity in-place,
+        // or take a recycled empty `Vec<Value>` from `regs_pool` (zero `malloc`/`free`!).
+        let gid = if let Some(id) = vm_ref.heap.free_generators.pop() {
+            let g = unsafe { vm_ref.heap.generators.get_unchecked_mut(id as usize) };
+            g.closure_obj = callee_oid;
+            g.chunk_idx = child_chunk;
+            g.this_val = Value::from_bits(eff_this);
+            g.pc = out_pc;
+            g.yield_dst = out_dst;
+            if g.saved_regs.capacity() > GEN_REGS_MAX_RETAIN_CAP
+                && init_slice.len() <= GEN_REGS_MAX_RETAIN_CAP
+            {
+                g.saved_regs.clear();
+                g.saved_regs.shrink_to(GEN_REGS_MAX_RETAIN_CAP);
+            }
+            copy_bits_into_saved_regs(&mut g.saved_regs, init_slice);
+            g.saved_handlers.clear();
+            g.saved_upvalues = saved_upvalues;
+            g.args_obj = None;
+            g.saved_args.clear();
+            g.yield_star_iter = yield_star_iter;
+            g.yield_star_next = None;
+            g.yield_star_async = false;
+            g.yield_star_sync_wrap = false;
+            g.pending_finally_stack.clear();
+            g.is_async = false;
+            g.state = GeneratorState::SuspendedYield;
+            g.is_simple = is_simple;
+            g.cached_clean_shape = shape;
+            g.cached_clean_epoch = proto_epoch;
+            g.async_iter_done_reg = u16::MAX;
+            id
+        } else {
+            let mut saved_regs = INTERNAL_YS_POOL
+                .with(|cell| cell.borrow_mut().take_regs_buf(init_slice.len()));
+            copy_bits_into_saved_regs(&mut saved_regs, init_slice);
+            let id = vm_ref.heap.generators.len() as u32;
+            vm_ref.heap.generators.push(GeneratorData {
+                closure_obj: callee_oid,
+                chunk_idx: child_chunk,
+                this_val: Value::from_bits(eff_this),
+                pc: out_pc,
+                yield_dst: out_dst,
+                saved_regs,
+                saved_handlers: Vec::new(),
+                saved_upvalues,
+                args_obj: None,
+                saved_args: Vec::new(),
+                yield_star_iter,
+                yield_star_next: None,
+                yield_star_async: false,
+                yield_star_sync_wrap: false,
+                pending_finally_stack: Vec::new(),
+                is_async: false,
+                state: GeneratorState::SuspendedYield,
+                is_simple,
+                cached_clean_shape: shape,
+                cached_clean_epoch: proto_epoch,
+                async_iter_done_reg: u16::MAX,
+            });
+            id
+        };
+        let child_oid = vm_ref.heap.alloc_obj(shape, ObjKind::Generator, gid);
+        let regs_ptr = vm_ref.heap.generators[gid as usize].saved_regs.as_ptr() as usize;
+        cache_gen_regs_ptr(regs_ptr, gid as usize);
+        if root_oid != INVALID_OBJ {
+            let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
+            INTERNAL_YS_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
+                pool.active_tags[(child_oid as usize) & INTERNAL_YS_TAG_MASK] = ActiveYsTag {
+                    oid: child_oid,
+                    gid,
+                    owner_root_oid: root_oid,
+                    stamp,
+                };
+            });
+        }
+        return (child_oid, true);
+    }
+
+    // Sandbox `max_heap_bytes != 0`: route through `Heap::alloc_generator` for exact byte charging
+    // while still reusing pre-allocated `Vec<Value>` buffers from `regs_pool`.
+    let mut saved_regs =
+        INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().take_regs_buf(init_slice.len()));
+    saved_regs.extend(init_slice.iter().map(|&b| Value::from_bits(b)));
+    let child_oid = vm_ref.heap.alloc_generator(
+        child_gen_proto,
+        GeneratorData {
+            closure_obj: callee_oid,
+            chunk_idx: child_chunk,
+            this_val: Value::from_bits(eff_this),
+            pc: out_pc,
+            yield_dst: out_dst,
+            saved_regs,
+            saved_handlers: Vec::new(),
+            saved_upvalues,
+            args_obj: None,
+            saved_args: Vec::new(),
+            yield_star_iter,
+            yield_star_next: None,
+            yield_star_async: false,
+            yield_star_sync_wrap: false,
+            pending_finally_stack: Vec::new(),
+            is_async: false,
+            state: GeneratorState::SuspendedYield,
+            is_simple,
+            cached_clean_shape: u32::MAX,
+            cached_clean_epoch: 0,
+            async_iter_done_reg: u16::MAX,
+        },
+    );
+    {
+        let cobj = &vm_ref.heap.objects[child_oid as usize];
+        let cshape = cobj.shape;
+        let cgid = cobj.extra as usize;
+        let cg = &mut vm_ref.heap.generators[cgid];
+        cg.cached_clean_shape = cshape;
+        cg.cached_clean_epoch = proto_epoch;
+        cache_gen_regs_ptr(cg.saved_regs.as_ptr() as usize, cgid);
+    }
+    (child_oid, true)
+}
+
+/// Immediately recycle a completed non-escaping internal `yield*` child generator after its parent
+/// has cleared `yield_star_iter = None` (zero references anywhere in VM!).
+#[inline]
+fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_gid: usize) {
+    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let gc_gen = vm.heap.total_gc_runs as u64;
+    let proto_epoch = vm.proto_epoch;
+    let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
+
+    let pooled_in_place = if vm.heap.max_heap_bytes == 0 {
+        let obj = unsafe { *vm.heap.objects.get_unchecked(child_oid as usize) };
+        if obj.kind == ObjKind::Generator
+            && obj.extra == child_gid as u32
+            && obj.slot_len == 0
+            && obj.overflow == NO_OVERFLOW
+            && obj.flags == 0
+        {
+            INTERNAL_YS_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
+                let slot = &mut pool.active_tags[(child_oid as usize) & INTERNAL_YS_TAG_MASK];
+                if slot.oid == child_oid
+                    && slot.gid == child_gid as u32
+                    && slot.owner_root_oid == root_oid
+                    && slot.stamp == stamp
+                {
+                    *slot = ActiveYsTag::EMPTY;
+                    if pool.idle_len < INTERNAL_YS_POOL_LEN {
+                        let idx = pool.idle_len;
+                        pool.idle[idx] = IdleYsEntry {
+                            owner_root_oid: root_oid,
+                            oid: child_oid,
+                            gid: child_gid as u32,
+                        };
+                        pool.idle_len = idx + 1;
+                        return true;
+                    }
+                }
+                false
+            })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !pooled_in_place {
+        let buf = std::mem::take(&mut vm.heap.generators[child_gid].saved_regs);
+        INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
+    }
+}
+
+/// Flush all idle internal `yield*` children owned by `root_oid` when `root_oid` completes/throws,
+/// rescuing their cleared `saved_regs` buffers into `regs_pool` so zero OIDs ever outlive the loop.
+#[inline]
+fn flush_internal_ys_pool_for_root(vm: &mut Vm, root_oid: u32) {
+    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let gc_gen = vm.heap.total_gc_runs as u64;
+    let proto_epoch = vm.proto_epoch;
+    INTERNAL_YS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if pool.vm_key != vm_key || pool.gc_gen != gc_gen || pool.proto_epoch != proto_epoch {
+            pool.idle_len = 0;
+            pool.active_tags = [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN];
+            return;
+        }
+        let mut i = 0usize;
+        while i < pool.idle_len {
+            if pool.idle[i].owner_root_oid == root_oid {
+                let e = pool.idle[i];
+                pool.idle_len -= 1;
+                pool.idle[i] = pool.idle[pool.idle_len];
+                if (e.gid as usize) < vm.heap.generators.len()
+                    && vm.heap.generators[e.gid as usize].state == GeneratorState::Completed
+                {
+                    let buf = std::mem::take(&mut vm.heap.generators[e.gid as usize].saved_regs);
+                    pool.return_regs_buf(buf);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    });
 }
 
 #[inline(always)]
@@ -2072,6 +2584,7 @@ fn resolve_fused_callee_cold(
         Some(_) => (u16::MAX, 0u64, false),
     };
 
+    let child_gen_shape = resolve_sync_gen_shape(vm_ref, child_gen_proto);
     let entry = FusedCalleeSlot {
         vm_key,
         ic_valid_epoch,
@@ -2086,6 +2599,7 @@ fn resolve_fused_callee_cold(
         callee_shape,
         child_chunk: child_chunk as u32,
         child_gen_proto,
+        child_gen_shape,
         proto_slot,
         req: req as u16,
         init_pc: init_pc as u16,
@@ -2118,7 +2632,7 @@ pub extern "C" fn baseline_gen_call_yield_star(
     let has_live_cells = (packed >> 32) as u32;
 
     let int_word = unsafe { (*vm_ref.interrupt_word_ptr).load(Ordering::Relaxed) };
-    if vm_ref.gc_requested == 0
+    if !should_bail_gen_for_gc(vm_ref, 1)
         && int_word == 0
         && vm_ref.jit_depth < vm_ref.effective_max_call_depth
         && vm_ref.jit_depth < MAX_DIRECT_GEN_DEPTH
@@ -2187,6 +2701,7 @@ pub extern "C" fn baseline_gen_call_yield_star(
                         let init_pc = slot.init_pc as usize;
                         let child_chunk = slot.child_chunk as usize;
                         let child_gen_proto = slot.child_gen_proto;
+                        let child_gen_shape = slot.child_gen_shape;
                         let child_fn: BaselineGenFn = unsafe {
                             std::mem::transmute::<usize, BaselineGenFn>(slot.fn_addr)
                         };
@@ -2194,15 +2709,19 @@ pub extern "C" fn baseline_gen_call_yield_star(
                         let mut stack_buf = std::mem::MaybeUninit::<[u64; STACK_GEN_MAX_REGS]>::uninit();
                         let child_regs_ptr = stack_buf.as_mut_ptr() as *mut u64;
                         let copy_n = argc.min(slot.param_count as usize).min(req);
-                        for i in 0..copy_n {
+                        if copy_n > 0 {
                             unsafe {
-                                *child_regs_ptr.add(i) = *args_ptr.add(i);
+                                std::ptr::copy_nonoverlapping(args_ptr, child_regs_ptr, copy_n);
                             }
                         }
                         let undef_bits = Value::UNDEFINED.bits();
-                        for i in copy_n..req {
+                        if copy_n < req {
                             unsafe {
-                                *child_regs_ptr.add(i) = undef_bits;
+                                std::slice::from_raw_parts_mut(
+                                    child_regs_ptr.add(copy_n),
+                                    req - copy_n,
+                                )
+                                .fill(undef_bits);
                             }
                         }
                         // Precomputed prologue bitmasks: ZERO bytecode scanning on hot `yield*`!
@@ -2301,8 +2820,6 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 let init_slice = unsafe {
                                     std::slice::from_raw_parts(child_regs_ptr, req)
                                 };
-                                let saved_regs: Vec<Value> =
-                                    init_slice.iter().map(|&b| Value::from_bits(b)).collect();
                                 let saved_upvalues = if needs_active_stack {
                                     drain_lazy_pending_upvalues(child_regs_ptr)
                                 } else {
@@ -2313,44 +2830,27 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 } else {
                                     None
                                 };
-                                let is_simple =
-                                    saved_upvalues.is_empty() && yield_star_iter.is_none();
-                                let child_oid = vm_ref.heap.alloc_generator(
+                                let (child_oid, did_alloc) = alloc_sync_gen_for_yield_star(
+                                    vm_ref,
                                     child_gen_proto,
-                                    GeneratorData {
-                                        closure_obj: callee_oid,
-                                        chunk_idx: child_chunk as u32,
-                                        this_val: Value::from_bits(eff_this),
-                                        pc: out_pc as usize,
-                                        yield_dst: out_dst,
-                                        saved_regs,
-                                        saved_handlers: Vec::new(),
-                                        saved_upvalues,
-                                        args_obj: None,
-                                        saved_args: Vec::new(),
-                                        yield_star_iter,
-                                        yield_star_next: None,
-                                        yield_star_async: false,
-                                        yield_star_sync_wrap: false,
-                                        pending_finally_stack: Vec::new(),
-                                        is_async: false,
-                                        state: GeneratorState::SuspendedYield,
-                                        is_simple,
-                                        cached_clean_shape: u32::MAX,
-                                        cached_clean_epoch: 0,
-                                        async_iter_done_reg: u16::MAX,
-                                    },
+                                    child_gen_shape,
+                                    callee_oid,
+                                    child_chunk as u32,
+                                    eff_this,
+                                    out_pc as usize,
+                                    out_dst,
+                                    init_slice,
+                                    saved_upvalues,
+                                    yield_star_iter,
+                                    true,
                                 );
+                                if did_alloc
+                                    || vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
+                                    || vm_ref.objects_len != vm_ref.heap.objects.len()
+                                    || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
                                 {
-                                    let cobj = &vm_ref.heap.objects[child_oid as usize];
-                                    let cshape = cobj.shape;
-                                    let cgid = cobj.extra as usize;
-                                    let cg = &mut vm_ref.heap.generators[cgid];
-                                    cg.cached_clean_shape = cshape;
-                                    cg.cached_clean_epoch = vm_ref.proto_epoch;
-                                    cache_gen_regs_ptr(cg.saved_regs.as_ptr() as usize, cgid);
+                                    vm_ref.sync_jit_ptrs();
                                 }
-                                vm_ref.sync_jit_ptrs();
                                 attach_parent_yield_star(
                                     vm_ref,
                                     parent_regs_ptr,
@@ -2365,49 +2865,25 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 let init_slice = unsafe {
                                     std::slice::from_raw_parts(child_regs_ptr, req)
                                 };
-                                let saved_regs: Vec<Value> =
-                                    init_slice.iter().map(|&b| Value::from_bits(b)).collect();
                                 let saved_upvalues = if needs_active_stack {
                                     drain_lazy_pending_upvalues(child_regs_ptr)
                                 } else {
                                     Vec::new()
                                 };
-                                let is_simple = saved_upvalues.is_empty();
-                                let child_oid = vm_ref.heap.alloc_generator(
+                                let (child_oid, _) = alloc_sync_gen_for_yield_star(
+                                    vm_ref,
                                     child_gen_proto,
-                                    GeneratorData {
-                                        closure_obj: callee_oid,
-                                        chunk_idx: child_chunk as u32,
-                                        this_val: Value::from_bits(eff_this),
-                                        pc: out_pc as usize,
-                                        yield_dst: u16::MAX,
-                                        saved_regs,
-                                        saved_handlers: Vec::new(),
-                                        saved_upvalues,
-                                        args_obj: None,
-                                        saved_args: Vec::new(),
-                                        yield_star_iter: None,
-                                        yield_star_next: None,
-                                        yield_star_async: false,
-                                        yield_star_sync_wrap: false,
-                                        pending_finally_stack: Vec::new(),
-                                        is_async: false,
-                                        state: GeneratorState::SuspendedYield,
-                                        is_simple,
-                                        cached_clean_shape: u32::MAX,
-                                        cached_clean_epoch: 0,
-                                        async_iter_done_reg: u16::MAX,
-                                    },
+                                    child_gen_shape,
+                                    callee_oid,
+                                    child_chunk as u32,
+                                    eff_this,
+                                    out_pc as usize,
+                                    u16::MAX,
+                                    init_slice,
+                                    saved_upvalues,
+                                    None,
+                                    false,
                                 );
-                                {
-                                    let cobj = &vm_ref.heap.objects[child_oid as usize];
-                                    let cshape = cobj.shape;
-                                    let cgid = cobj.extra as usize;
-                                    let cg = &mut vm_ref.heap.generators[cgid];
-                                    cg.cached_clean_shape = cshape;
-                                    cg.cached_clean_epoch = vm_ref.proto_epoch;
-                                    cache_gen_regs_ptr(cg.saved_regs.as_ptr() as usize, cgid);
-                                }
                                 vm_ref.sync_jit_ptrs();
                                 let child_val = Value::from_obj_id(child_oid);
                                 if has_live_cells != 0 {
@@ -2469,7 +2945,7 @@ pub extern "C" fn baseline_gen_yield_star(
 ) -> u64 {
     let vm_ref = unsafe { &mut *vm };
     let int_word = unsafe { (*vm_ref.interrupt_word_ptr).load(Ordering::Relaxed) };
-    if vm_ref.gc_requested == 0
+    if !should_bail_gen_for_gc(vm_ref, 1)
         && int_word == 0
         && vm_ref.jit_depth < vm_ref.effective_max_call_depth
         && vm_ref.jit_depth < MAX_DIRECT_GEN_DEPTH
@@ -2790,7 +3266,7 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
         return None;
     }
     let int_word = unsafe { (*vm.interrupt_word_ptr).load(Ordering::Relaxed) };
-    if vm.gc_requested != 0
+    if should_bail_gen_for_gc(vm, 0)
         || int_word != 0
         || vm.jit_depth >= vm.effective_max_call_depth
         || vm.jit_depth >= MAX_DIRECT_GEN_DEPTH
@@ -2876,6 +3352,7 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
     vm.jit_depth += 1;
     vm.jit_stats.jit_entry_calls += 1;
 
+    let _root_guard = ActiveGenRootGuard::enter(root_oid);
     let mut out_pc: u32 = resume_pc;
     let mut out_dst: u16 = u16::MAX;
     let mut out_status: u32 = GEN_STATUS_BAILOUT;
@@ -2912,6 +3389,9 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
         }
         GEN_STATUS_RETURN => {
             unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
+            flush_internal_ys_pool_for_root(vm, root_oid);
+            let buf = std::mem::take(&mut vm.heap.generators[root_gid].saved_regs);
+            INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
             if vm.objects_ptr != vm.heap.objects.as_ptr()
                 || vm.objects_len != vm.heap.objects.len()
                 || vm.strings_ptr != vm.heap.strings.as_ptr()
@@ -2929,6 +3409,7 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
         }
         _ => {
             unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
+            flush_internal_ys_pool_for_root(vm, root_oid);
             vm.sync_jit_ptrs();
             Some(GenChainIterOut::Exception)
         }
@@ -2942,6 +3423,7 @@ fn try_step_gen_chain_multi(
     no_acc: bool,
 ) -> Option<GenChainIterOut> {
     const MAX_CHAIN: usize = 16;
+    let mut chain_oid: [u32; MAX_CHAIN] = [0; MAX_CHAIN];
     let mut chain_gid: [usize; MAX_CHAIN] = [0; MAX_CHAIN];
     let mut chain_fn: [usize; MAX_CHAIN] = [0; MAX_CHAIN];
     let mut chain_regs: [u16; MAX_CHAIN] = [0; MAX_CHAIN];
@@ -2978,6 +3460,7 @@ fn try_step_gen_chain_multi(
         let (func, num_regs) = lookup_gen_entry_fast(vm, g.chunk_idx as usize)?;
         let next_ys = g.yield_star_iter;
         let is_yield = g.state == GeneratorState::SuspendedYield;
+        chain_oid[depth] = cur_oid;
         chain_gid[depth] = gid;
         chain_fn[depth] = func as usize;
         chain_regs[depth] = num_regs;
@@ -2998,9 +3481,11 @@ fn try_step_gen_chain_multi(
         vm.heap.generators[pgid].state = GeneratorState::Executing;
     }
 
+    let _root_guard = ActiveGenRootGuard::enter(root_oid);
     let mut cur_was_yield = leaf_was_yield;
     let mut sent_val = Value::UNDEFINED;
     loop {
+        let cur_oid = chain_oid[depth - 1];
         let cur_gid = chain_gid[depth - 1];
         let cur_fn: BaselineGenFn =
             unsafe { std::mem::transmute::<usize, BaselineGenFn>(chain_fn[depth - 1]) };
@@ -3078,6 +3563,9 @@ fn try_step_gen_chain_multi(
                 vm.heap.generators[cur_gid].clear_state();
                 depth -= 1;
                 if depth == 0 {
+                    flush_internal_ys_pool_for_root(vm, root_oid);
+                    let buf = std::mem::take(&mut vm.heap.generators[cur_gid].saved_regs);
+                    INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
                     if vm.objects_ptr != vm.heap.objects.as_ptr()
                         || vm.objects_len != vm.heap.objects.len()
                         || vm.strings_ptr != vm.heap.strings.as_ptr()
@@ -3100,8 +3588,11 @@ fn try_step_gen_chain_multi(
                         pg.yield_dst = u16::MAX;
                     }
                 }
+                // `parent.yield_star_iter` is now `None`: `cur_oid` has zero remaining references
+                // if it was an internal non-escaping `yield*` child -> recycle immediately!
+                recycle_completed_ys_child(vm, root_oid, cur_oid, cur_gid);
                 let int_now = unsafe { (*vm.interrupt_word_ptr).load(Ordering::Relaxed) };
-                if vm.gc_requested != 0 || int_now != 0 {
+                if should_bail_gen_for_gc(vm, 0) || int_now != 0 {
                     for &pgid in &chain_gid[..depth] {
                         vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
                     }
@@ -3128,6 +3619,7 @@ fn try_step_gen_chain_multi(
                 for &gid_i in &chain_gid[..depth] {
                     vm.heap.generators[gid_i].clear_state();
                 }
+                flush_internal_ys_pool_for_root(vm, root_oid);
                 vm.sync_jit_ptrs();
                 return Some(GenChainIterOut::Exception);
             }
@@ -3211,11 +3703,13 @@ pub extern "C" fn baseline_get_prop_fill_ic(
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     if let Some(oid) = Value::from_bits(obj).as_obj_id() {
         let hdr = vm_ref.heap.objects[oid as usize];
-        if (hdr.kind as u8) < (ObjKind::Proxy as u8)
-            && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-        {
+        if (hdr.kind as u8) < (ObjKind::Proxy as u8) {
             let chunk_idx = (site >> 32) as usize;
             let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+            let sh = vm_ref.heap.shapes.get(hdr.shape);
+            if sh.may_have_own_accessor(atom) {
+                return res;
+            }
             let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
             if !vm_ref.heap.accessors.is_empty()
                 && vm_ref.heap.accessors.contains_key(&(oid, atom))
@@ -3223,15 +3717,29 @@ pub extern "C" fn baseline_get_prop_fill_ic(
                 return res;
             }
             let cell = unsafe { &mut *cell_ptr };
-            if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
+            if let Some(slot) = sh.lookup(atom) {
                 if !is_special || hdr.kind == ObjKind::Plain {
-                    let enc = if (slot as usize) < INLINE_SLOTS {
-                        16u32 + (slot as u32) * 8
+                    let slot_valid = if (slot as usize) < INLINE_SLOTS {
+                        hdr.inline_slots[slot as usize] != Value::EMPTY
+                    } else if hdr.overflow != NO_OVERFLOW {
+                        vm_ref
+                            .heap
+                            .overflow_slots
+                            .get(hdr.overflow as usize)
+                            .and_then(|ov| ov.get((slot as usize) - INLINE_SLOTS))
+                            .is_some_and(|&v| v != Value::EMPTY)
                     } else {
-                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        false
                     };
-                    cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
-                    vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, oid, oid);
+                    if slot_valid {
+                        let enc = if (slot as usize) < INLINE_SLOTS {
+                            16u32 + (slot as u32) * 8
+                        } else {
+                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        };
+                        cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
+                        vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, oid, oid);
+                    }
                 }
             } else if !is_special {
                 if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom) {
@@ -3300,18 +3808,27 @@ pub extern "C" fn baseline_set_prop_fill_ic(
     }
     let cell = unsafe { &mut *cell_ptr };
     if hdr.shape == old_shape {
-        if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-            let enc = if (slot as usize) < INLINE_SLOTS {
-                16u32 + (slot as u32) * 8
-            } else {
-                0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-            };
-            cell.insert_mru(old_shape, old_shape, enc, 0);
+        let sh = vm_ref.heap.shapes.get(hdr.shape);
+        if !sh.may_have_own_accessor(atom) {
+            if let Some(slot) = sh.lookup(atom) {
+                // Soundness guard for shape-embedded data attributes: NEVER cache writes to a
+                // non-writable slot even when `FLAG_HAS_OWN_META` is clear!
+                if (sh.slot_attrs(slot) & SHAPE_ATTR_WRITABLE) != 0 {
+                    let enc = if (slot as usize) < INLINE_SLOTS {
+                        16u32 + (slot as u32) * 8
+                    } else {
+                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                    };
+                    cell.insert_mru(old_shape, old_shape, enc, 0);
+                }
+            }
         }
-    } else {
+    } else if (hdr.flags & FLAG_NON_EXTENSIBLE) == 0 {
         let old_sh = vm_ref.heap.shapes.get(old_shape);
         let new_sh = vm_ref.heap.shapes.get(hdr.shape);
         if old_sh.proto == new_sh.proto
+            && !old_sh.may_have_own_accessor(atom)
+            && !new_sh.may_have_own_accessor(atom)
             && old_sh.lookup(atom).is_none()
             && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
         {
@@ -3319,6 +3836,7 @@ pub extern "C" fn baseline_set_prop_fill_ic(
                 if (slot as usize) < INLINE_SLOTS
                     && (slot as usize) == old_sh.prop_order.len()
                     && hdr.slot_len == (slot as u16) + 1
+                    && new_sh.slot_attrs(slot) == SHAPE_ATTR_DEFAULT
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
@@ -3362,23 +3880,28 @@ pub extern "C" fn baseline_get_str_elem_fill_ic(
         return Value::EMPTY.bits();
     };
     let hdr = vm_ref.heap.objects[oid as usize];
-    if hdr.kind != ObjKind::Plain
-        || (hdr.flags & FLAG_HAS_OWN_META) != 0
-        || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-    {
+    if hdr.kind != ObjKind::Plain || (hdr.flags & FLAG_ARGUMENTS) != 0 {
         return Value::EMPTY.bits();
     }
     let s = vm_ref.heap.str_ref(sid);
     let Some(atom) = vm_ref.interner.lookup(s) else {
         return Value::EMPTY.bits();
     };
+    let sh = vm_ref.heap.shapes.get(hdr.shape);
+    if sh.may_have_own_accessor(atom) {
+        return Value::EMPTY.bits();
+    }
     if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
         return Value::EMPTY.bits();
     }
-    let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) else {
+    let Some(slot) = sh.lookup(atom) else {
         return Value::EMPTY.bits();
     };
     if (slot as usize) < INLINE_SLOTS {
+        let v = hdr.inline_slots[slot as usize];
+        if v == Value::EMPTY {
+            return Value::EMPTY.bits();
+        }
         let cell = unsafe { &mut *cell_ptr };
         let cur_gc = vm_ref.heap.total_gc_runs as u64;
         if cell.gc_gen != cur_gc {
@@ -3393,12 +3916,15 @@ pub extern "C" fn baseline_get_str_elem_fill_ic(
             byte_off: 16u32 + (slot as u32) * 8,
             _pad: 0,
         };
-        return hdr.inline_slots[slot as usize].bits();
+        return v.bits();
     }
     let ov_idx = (slot as usize) - INLINE_SLOTS;
     if hdr.overflow != NO_OVERFLOW {
         if let Some(ov) = vm_ref.heap.overflow_slots.get(hdr.overflow as usize) {
             if let Some(&v) = ov.get(ov_idx) {
+                if v == Value::EMPTY {
+                    return Value::EMPTY.bits();
+                }
                 let cell = unsafe { &mut *cell_ptr };
                 let cur_gc = vm_ref.heap.total_gc_runs as u64;
                 if cell.gc_gen != cur_gc {
@@ -3456,9 +3982,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
         Value::from_bits(obj_bits).as_obj_id().and_then(|oid| {
             let sid = Value::from_bits(key_bits).as_str_id()?;
             let hdr = vm_ref.heap.objects.get(oid as usize)?;
-            (hdr.kind == ObjKind::Plain
-                && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0
-                && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor)
+            (hdr.kind == ObjKind::Plain && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0)
                 .then_some((oid, hdr.shape, sid))
         })
     };
@@ -3479,10 +4003,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
         return res;
     };
     let hdr = vm_ref.heap.objects[oid as usize];
-    if hdr.kind != ObjKind::Plain
-        || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
-        || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-    {
+    if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
         return res;
     }
     let s = vm_ref.heap.str_ref(sid);
@@ -3500,18 +4021,25 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
         .proto_epoch
         .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
     if hdr.shape == old_shape {
-        if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-            let enc = if (slot as usize) < INLINE_SLOTS {
-                16u32 + (slot as u32) * 8
-            } else {
-                0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-            };
-            cell.insert_mru(cur_ep, old_shape, sid, enc, old_shape);
+        let sh = vm_ref.heap.shapes.get(hdr.shape);
+        if !sh.may_have_own_accessor(atom) {
+            if let Some(slot) = sh.lookup(atom) {
+                if (sh.slot_attrs(slot) & SHAPE_ATTR_WRITABLE) != 0 {
+                    let enc = if (slot as usize) < INLINE_SLOTS {
+                        16u32 + (slot as u32) * 8
+                    } else {
+                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                    };
+                    cell.insert_mru(cur_ep, old_shape, sid, enc, old_shape);
+                }
+            }
         }
-    } else {
+    } else if (hdr.flags & FLAG_NON_EXTENSIBLE) == 0 {
         let old_sh = vm_ref.heap.shapes.get(old_shape);
         let new_sh = vm_ref.heap.shapes.get(hdr.shape);
         if old_sh.proto == new_sh.proto
+            && !old_sh.may_have_own_accessor(atom)
+            && !new_sh.may_have_own_accessor(atom)
             && old_sh.lookup(atom).is_none()
             && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
         {
@@ -3519,6 +4047,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
                 if (slot as usize) < INLINE_SLOTS
                     && (slot as usize) == old_sh.prop_order.len()
                     && hdr.slot_len == (slot as u16) + 1
+                    && new_sh.slot_attrs(slot) == SHAPE_ATTR_DEFAULT
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
@@ -3935,8 +4464,14 @@ pub extern "C" fn baseline_create_closure_with_cells(
         && !tch.is_async
         && tch.fn_length == tch.param_count;
     let max_r = max_regs as usize;
-    let mut uvs = Vec::with_capacity(tch.upvalues.len());
-    for &d in &tch.upvalues {
+    let uv_len = tch.upvalues.len();
+    let mut uvs_stack = [0u32; 16];
+    let mut uvs_heap: Vec<u32> = if uv_len > uvs_stack.len() {
+        Vec::with_capacity(uv_len)
+    } else {
+        Vec::new()
+    };
+    for (i, &d) in tch.upvalues.iter().enumerate() {
         let uv_id = if d.is_local {
             let r = d.index as usize;
             debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
@@ -3955,9 +4490,18 @@ pub extern "C" fn baseline_create_closure_with_cells(
             debug_assert!(!vm_ref.jit_closure_uv_ptr.is_null());
             unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) }
         };
-        uvs.push(uv_id);
+        if uv_len <= uvs_stack.len() {
+            uvs_stack[i] = uv_id;
+        } else {
+            uvs_heap.push(uv_id);
+        }
     }
-    let oid = vm_ref.heap.alloc_closure(target_chunk, uvs);
+    let uvs_slice = if uv_len <= uvs_stack.len() {
+        &uvs_stack[..uv_len]
+    } else {
+        uvs_heap.as_slice()
+    };
+    let oid = vm_ref.heap.alloc_closure_from_slice(target_chunk, uvs_slice);
     if no_proto_init {
         vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
         vm_ref.objects_len = vm_ref.heap.objects.len();
@@ -4060,8 +4604,11 @@ pub extern "C" fn baseline_iter_close(
         return 0;
     }
     let iter_val = Value::from_bits(iter_bits);
-    if !iter_val.is_obj() {
+    let Some(iter_oid) = iter_val.as_obj_id() else {
         return 0;
+    };
+    if vm.heap.objects[iter_oid as usize].kind == ObjKind::Generator {
+        flush_internal_ys_pool_for_root(vm, iter_oid);
     }
     let is_abrupt = (flags & 1) != 0;
     let ret_key = Value::from_str_id(vm.heap.alloc_str("return"));
@@ -4847,5 +5394,123 @@ mod tests {
                 "SetStrElemIcCell transition caching mismatch for {name}"
             );
         }
+    }
+
+    #[test]
+    fn p2_set_ic_rejects_shape_non_writable_even_without_own_meta_flag() {
+        let mut vm = Vm::new();
+        vm.jit_enabled = false;
+        vm.eval(
+            r#"
+            globalThis.__roTarget = { rw: 10 };
+            Object.defineProperty(globalThis.__roTarget, "ro", {
+                value: 42,
+                writable: false,
+                configurable: false,
+                enumerable: true,
+            });
+            function touch(o) { o.ro = 1; o.rw = 2; }
+            "#,
+        )
+        .expect("setup failed");
+
+        let target_atom = vm.interner.lookup("__roTarget").unwrap();
+        let target_oid = vm
+            .heap
+            .get_own_prop(vm.global_obj, target_atom)
+            .and_then(Value::as_obj_id)
+            .expect("__roTarget oid");
+        // Simulate post-merge `builtins.rs` where data-only non-writable props keep `FLAG_HAS_OWN_META == 0`.
+        vm.heap.objects[target_oid as usize].flags &= !FLAG_HAS_OWN_META;
+
+        let touch_atom = vm.interner.lookup("touch");
+        let touch_chunk = vm
+            .program
+            .chunks
+            .iter()
+            .position(|c| c.name == touch_atom)
+            .expect("touch chunk");
+        let ro_atom = vm.interner.lookup("ro").unwrap();
+        let rw_atom = vm.interner.lookup("rw").unwrap();
+        let ro_ic_idx = vm.program.chunks[touch_chunk]
+            .prop_ics
+            .iter()
+            .position(|ic| ic.atom == ro_atom)
+            .expect("ro ic_idx") as u32;
+        let rw_ic_idx = vm.program.chunks[touch_chunk]
+            .prop_ics
+            .iter()
+            .position(|ic| ic.atom == rw_atom)
+            .expect("rw ic_idx") as u32;
+        let site = (touch_chunk as u64) << 32;
+        let target_bits = Value::from_obj_id(target_oid).bits();
+
+        let mut ro_prop_cell = SetPropIcCell::EMPTY;
+        let mut rw_prop_cell = SetPropIcCell::EMPTY;
+        baseline_set_prop_fill_ic(
+            &mut vm as *mut Vm,
+            target_bits,
+            Value::from_int(777).bits(),
+            ro_ic_idx,
+            site,
+            &mut ro_prop_cell,
+        );
+        baseline_set_prop_fill_ic(
+            &mut vm as *mut Vm,
+            target_bits,
+            Value::from_int(123).bits(),
+            rw_ic_idx,
+            site,
+            &mut rw_prop_cell,
+        );
+        assert_eq!(
+            ro_prop_cell.shape0,
+            u32::MAX,
+            "SetPropIcCell MUST NOT cache shape-embedded non-writable slot when FLAG_HAS_OWN_META is clear"
+        );
+        assert_ne!(
+            rw_prop_cell.shape0,
+            u32::MAX,
+            "SetPropIcCell SHOULD cache writable sibling slot"
+        );
+
+        let ro_sid = vm.heap.alloc_str("ro");
+        let rw_sid = vm.heap.alloc_str("rw");
+        let mut ro_elem_cell = SetStrElemIcCell::EMPTY;
+        let mut rw_elem_cell = SetStrElemIcCell::EMPTY;
+        baseline_set_str_elem_fill_ic(
+            &mut vm as *mut Vm,
+            target_bits,
+            Value::from_str_id(ro_sid).bits(),
+            Value::from_int(888).bits(),
+            &mut ro_elem_cell,
+        );
+        baseline_set_str_elem_fill_ic(
+            &mut vm as *mut Vm,
+            target_bits,
+            Value::from_str_id(rw_sid).bits(),
+            Value::from_int(456).bits(),
+            &mut rw_elem_cell,
+        );
+        assert_eq!(
+            ro_elem_cell.entries[0].shape_id,
+            u32::MAX,
+            "SetStrElemIcCell MUST NOT cache shape-embedded non-writable slot when FLAG_HAS_OWN_META is clear"
+        );
+        assert_ne!(
+            rw_elem_cell.entries[0].shape_id,
+            u32::MAX,
+            "SetStrElemIcCell SHOULD cache writable sibling slot"
+        );
+        // Verify shape-embedded metadata itself was the exact guard (independent of vm.rs):
+        let sh = vm.heap.shapes.get(vm.heap.objects[target_oid as usize].shape);
+        let ro_slot = sh.lookup(ro_atom).expect("ro slot");
+        let rw_slot = sh.lookup(rw_atom).expect("rw slot");
+        assert_eq!(sh.slot_attrs(ro_slot) & SHAPE_ATTR_WRITABLE, 0);
+        assert_ne!(sh.slot_attrs(rw_slot) & SHAPE_ATTR_WRITABLE, 0);
+        assert_eq!(
+            vm.heap.get_own_prop(target_oid, rw_atom).and_then(Value::as_int),
+            Some(456)
+        );
     }
 }
