@@ -21,7 +21,8 @@
 
 use crate::bb_cse::{
     compute_jump_targets, instr_reads_reg, instr_written_regs, instr_writes_reg, jump_target,
-    resolve_proto_slot_clean, resolve_unconditional_shape_prop_with_proto_val,
+    resolve_proto_slot_clean, resolve_unconditional_shape_prop,
+    resolve_unconditional_shape_prop_with_proto_val,
 };
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Constant, Instr, Op};
@@ -134,6 +135,19 @@ pub enum InlineGuard {
     },
 }
 
+/// Early-exit guard metadata for partial inlining of medium/large callees (`97..=512` ops)
+/// whose straight-line side-effect-free entry prefix (`<= 16` ops) branches to a `1..=3`-op
+/// pure return block; the non-early-exit path falls through directly to the call's `miss_lbl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyExitInfo {
+    /// Exclusive end PC of the straight-line side-effect-free entry prefix (`1..=16`).
+    pub prefix_end_pc: usize,
+    /// Start PC of the early-exit return block (`prefix_end_pc <= exit_block_pc < code.len()`).
+    pub exit_block_pc: usize,
+    /// Length (`1..=3`) of the early-exit block ending in `Op::Return` or `Op::ReturnUndefined`.
+    pub exit_block_len: usize,
+}
+
 /// One guarded inline target branch (up to 3 branches per [`InlineSitePlan`]).
 #[derive(Debug, Clone)]
 pub struct InlineBranch {
@@ -155,6 +169,8 @@ pub struct InlineBranch {
     /// and reads `chdr.uv_ptr` dynamically at call time (supporting ALL factory closure instances
     /// sharing `callee_chunk_idx` — e.g. `11_closures` & `L5_zod` — with 0 misses on instance #2+!).
     pub dynamic_uv: bool,
+    /// Optional partial early-exit guard info for `97..=512`-op callees.
+    pub early_exit: Option<EarlyExitInfo>,
     /// Depth-2 nested inlined call sites `(callee_pc, InlineSitePlan)` inside this branch.
     pub nested_inlines: Vec<(usize, InlineSitePlan)>,
 }
@@ -162,6 +178,9 @@ pub struct InlineBranch {
 impl InlineBranch {
     /// Total inlined bytecode ops inside this branch (self + depth-2 nested branches).
     pub fn total_ops(&self, vm: &Vm) -> usize {
+        if let Some(ee) = self.early_exit {
+            return ee.prefix_end_pc + ee.exit_block_len;
+        }
         let self_ops = vm
             .program
             .chunks
@@ -429,14 +448,193 @@ pub fn extract_closed_upvalue_ids(vm: &Vm, val: Value) -> Option<Vec<u32>> {
     Some(cd.upvalues.clone())
 }
 
-/// Extract an inlineable closure `(chunk_idx, closed_uv_ids)` from a live `Value`.
+/// Maximum callee bytecode length eligible for Early-Exit Guard Partial Inlining.
+const MAX_EARLY_EXIT_CALLEE_OPS: usize = 512;
+
+/// Maximum straight-line pure entry prefix length for Early-Exit Guard Partial Inlining.
+const MAX_EARLY_EXIT_PREFIX_OPS: usize = 16;
+
+/// Analyze whether a medium/large callee (`97..=512` ops) has a strictly side-effect-free entry
+/// prefix (`<= 16` ops) ending in a conditional branch whose taken OR fallthrough arm is a `1..=3`-op
+/// pure return block (guaranteeing ZERO observable side effects if the non-early-exit path bails
+/// cleanly to `miss_lbl`!).
+fn analyze_early_exit_prefix(
+    vm: &Vm,
+    chunk_idx: usize,
+    allow_closed_upvalues: bool,
+    known_this_shape: Option<u32>,
+) -> Option<EarlyExitInfo> {
+    let ch = vm.program.chunks.get(chunk_idx)?;
+    if ch.is_async
+        || ch.is_generator
+        || ch.is_class_ctor
+        || ch.is_derived_ctor
+        || ch.has_rest_param
+        || ch.uses_arguments
+        || ch.skip_jit
+    {
+        return None;
+    }
+    if !allow_closed_upvalues && !ch.upvalues.is_empty() {
+        return None;
+    }
+    if ch.upvalues.len() > MAX_INLINE_CLOSED_UPVALUES {
+        return None;
+    }
+    let max_callee_ops = if allow_closed_upvalues {
+        MAX_INLINE_CALLEE_OPS_V10
+    } else {
+        MAX_INLINE_CALLEE_OPS
+    };
+    let code_len = ch.code.len();
+    if code_len <= max_callee_ops || code_len > MAX_EARLY_EXIT_CALLEE_OPS {
+        return None;
+    }
+    let regs = (ch.max_regs as usize).max(ch.param_count as usize);
+    if regs > MAX_INLINE_CALLEE_REGS {
+        return None;
+    }
+
+    let is_pure_exit_block = |start_pc: usize, end_limit: usize| -> Option<usize> {
+        let max_end = (start_pc + 3).min(end_limit).min(code_len);
+        for k in start_pc..max_end {
+            let ins = ch.code[k];
+            match ins.op {
+                Op::Return | Op::ReturnUndefined => return Some(k - start_pc + 1),
+                Op::Move
+                | Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadThis => {}
+                Op::GetUpvalue => {
+                    if !allow_closed_upvalues || (ins.a as usize) >= ch.upvalues.len() {
+                        return None;
+                    }
+                }
+                Op::LoadConst => {
+                    if !matches!(
+                        ch.consts.get(ins.get_u32() as usize),
+                        Some(Constant::Float(_) | Constant::Str(_))
+                    ) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut this_regs: u64 = 0;
+    let limit = code_len.min(MAX_EARLY_EXIT_PREFIX_OPS);
+    for pc in 0..limit {
+        let ins = ch.code[pc];
+        match ins.op {
+            Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse => {
+                let tgt = jump_target(ins)?;
+                if tgt <= pc || tgt >= code_len {
+                    return None;
+                }
+                if let Some(len) = is_pure_exit_block(tgt, code_len) {
+                    return Some(EarlyExitInfo {
+                        prefix_end_pc: pc + 1,
+                        exit_block_pc: tgt,
+                        exit_block_len: len,
+                    });
+                }
+                if let Some(len) = is_pure_exit_block(pc + 1, tgt) {
+                    return Some(EarlyExitInfo {
+                        prefix_end_pc: pc + 1,
+                        exit_block_pc: pc + 1,
+                        exit_block_len: len,
+                    });
+                }
+                return None;
+            }
+            Op::LoadThis => {
+                if ins.dst < 64 {
+                    this_regs |= 1u64 << ins.dst;
+                }
+            }
+            Op::Move => {
+                let src_is_this = ins.a < 64 && (this_regs & (1u64 << ins.a)) != 0;
+                if ins.dst < 64 {
+                    if src_is_this {
+                        this_regs |= 1u64 << ins.dst;
+                    } else {
+                        this_regs &= !(1u64 << ins.dst);
+                    }
+                }
+            }
+            Op::GetProp => {
+                let sh_id = known_this_shape?;
+                if ins.a >= 64 || (this_regs & (1u64 << ins.a)) == 0 {
+                    return None;
+                }
+                let ic = ch.prop_ics.get(ins.b as usize)?;
+                // Must resolve unconditionally on `known_this_shape` (zero getters possible!).
+                resolve_unconditional_shape_prop(vm, sh_id, ic.atom)?;
+                if ins.dst < 64 {
+                    this_regs &= !(1u64 << ins.dst);
+                }
+            }
+            Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadBool
+            | Op::LoadInt
+            | Op::StrictEq
+            | Op::StrictNeq
+            | Op::Not
+            | Op::Typeof => {
+                if ins.dst < 64 {
+                    this_regs &= !(1u64 << ins.dst);
+                }
+            }
+            Op::LoadConst => {
+                if !matches!(
+                    ch.consts.get(ins.get_u32() as usize),
+                    Some(Constant::Float(_) | Constant::Str(_))
+                ) {
+                    return None;
+                }
+                if ins.dst < 64 {
+                    this_regs &= !(1u64 << ins.dst);
+                }
+            }
+            Op::GetUpvalue => {
+                if !allow_closed_upvalues || (ins.a as usize) >= ch.upvalues.len() {
+                    return None;
+                }
+                if ins.dst < 64 {
+                    this_regs &= !(1u64 << ins.dst);
+                }
+            }
+            Op::LoadSuperCtor if matches!(ins.flags, 5 | 13 | 20) => {
+                if ins.dst < 64 {
+                    this_regs &= !(1u64 << ins.dst);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extract an inlineable closure `(chunk_idx, closed_uv_ids, early_exit)` from a live `Value`.
 #[inline]
-fn extract_inlineable_closure(
+fn extract_inlineable_closure_ex(
     vm: &Vm,
     val: Value,
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
-) -> Option<(usize, Vec<u32>)> {
+    known_this_shape: Option<u32>,
+) -> Option<(usize, Vec<u32>, Option<EarlyExitInfo>)> {
     let oid = val.as_obj_id()?;
     let obj = vm.heap.objects.get(oid as usize)?;
     if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind != ObjKind::Closure {
@@ -450,15 +648,34 @@ fn extract_inlineable_closure(
     if active_chunks.contains(&cidx) {
         return None;
     }
-    if !is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
+    let early_exit = if is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
+        None
+    } else if let Some(ee) =
+        analyze_early_exit_prefix(vm, cidx, allow_closed_upvalues, known_this_shape)
+    {
+        Some(ee)
+    } else {
         return None;
-    }
+    };
     let closed_uv_ids = if cd.upvalues.is_empty() {
         Vec::new()
     } else {
         extract_closed_upvalue_ids(vm, val)?
     };
-    Some((cidx, closed_uv_ids))
+    Some((cidx, closed_uv_ids, early_exit))
+}
+
+/// Extract an inlineable closure `(chunk_idx, closed_uv_ids)` from a live `Value`.
+#[inline]
+fn extract_inlineable_closure(
+    vm: &Vm,
+    val: Value,
+    active_chunks: &[usize],
+    allow_closed_upvalues: bool,
+) -> Option<(usize, Vec<u32>)> {
+    let (cidx, uvs, ee) =
+        extract_inlineable_closure_ex(vm, val, active_chunks, allow_closed_upvalues, None)?;
+    ee.is_none().then_some((cidx, uvs))
 }
 
 /// Resolve the live closure OID for `chunk_idx` in O(1) via explicit override, active
@@ -749,6 +966,57 @@ fn find_linked_upvalue_callee(
     None
 }
 
+/// Find the preceding `GetUpvalue(env_reg, uv_idx) -> GetProp(fn_reg, env_reg, ic_idx)` chain
+/// in the same basic block for ESM namespace/module-env `Op::Call` (e.g. `const fn = mod.helper; fn(...)`).
+fn find_linked_esm_env_callee(
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    call_pc: usize,
+    fn_reg: u16,
+) -> Option<(u16, Atom)> {
+    let start = call_pc.saturating_sub(MAX_GET_TO_CALL_WINDOW);
+    let mut pc = call_pc;
+    let mut found_gp = None;
+    while pc > start {
+        if is_jump_target.get(pc).copied().unwrap_or(false) {
+            return None;
+        }
+        pc -= 1;
+        let ins = chunk.code[pc];
+        if ins.op == Op::GetProp && ins.dst == fn_reg {
+            let atom = chunk.prop_ics.get(ins.b as usize)?.atom;
+            found_gp = Some((pc, ins.a, atom));
+            break;
+        }
+        if jump_target(ins).is_some() || instr_writes_reg(ins, fn_reg) {
+            return None;
+        }
+    }
+    let (gp_pc, env_reg, atom) = found_gp?;
+    let uv_idx = find_linked_upvalue_callee(chunk, is_jump_target, gp_pc, env_reg)?;
+    Some((uv_idx, atom))
+}
+
+/// Resolve an ESM namespace/module-env object held in closed upvalue `uv_idx` to its own property `atom`.
+fn resolve_esm_env_callee(
+    vm: &Vm,
+    caller_closure_oid: Option<u32>,
+    uv_idx: u16,
+    atom: Atom,
+) -> Option<Value> {
+    let env_val = resolve_caller_closed_upvalue(vm, caller_closure_oid, uv_idx)?;
+    let env_oid = env_val.as_obj_id()?;
+    let env_obj = vm.heap.objects.get(env_oid as usize)?;
+    if (env_obj.flags & FLAG_GC_FREE) != 0 || env_obj.kind != ObjKind::Plain {
+        return None;
+    }
+    let sh = vm.heap.shapes.get(env_obj.shape);
+    if sh.may_have_own_accessor(atom) {
+        return None;
+    }
+    vm.heap.get_own_prop(env_oid, atom)
+}
+
 /// Resolve a caller's closed upvalue index `uv_idx` to its current `Value` (when closed).
 fn resolve_caller_closed_upvalue(
     vm: &Vm,
@@ -825,6 +1093,7 @@ struct CandidateBranch {
     method_atom: Option<Atom>,
     from_clean_proto: bool,
     closed_uv_ids: Vec<u32>,
+    early_exit: Option<EarlyExitInfo>,
     /// Real runtime hit count from `vm.call_feedback` (0 when discovered only from `PropIc`).
     feedback_hits: u32,
     /// MRU tie-breaker priority from `PropIc` order when `feedback_hits == 0`.
@@ -836,6 +1105,7 @@ fn push_candidate(cands: &mut Vec<CandidateBranch>, cand: CandidateBranch) {
     if let Some(existing) = cands.iter_mut().find(|c| {
         c.callee_chunk_idx == cand.callee_chunk_idx
             && c.recv_shape == cand.recv_shape
+            && c.early_exit == cand.early_exit
             && (c.closed_uv_ids.is_empty()
                 && cand.closed_uv_ids.is_empty()
                 || c.expected_callee_bits == cand.expected_callee_bits)
@@ -860,9 +1130,10 @@ fn push_candidate(cands: &mut Vec<CandidateBranch>, cand: CandidateBranch) {
 /// Discover inline target candidates for a single `Op::Call` or `Op::CallThis` at `call_pc`
 /// combining:
 /// - Known-`this`-shape compile-time resolution (depth-2 `this.method()`!),
-/// - `vm.call_feedback` polymorphic samples,
+/// - `vm.call_feedback` polymorphic samples (both prototype methods AND own-property `ic.state == 1` closures!),
 /// - Linked `GetProp` `chunk.prop_ics[ic_idx]` monomorphic/polymorphic prototype methods,
-/// - Linked `GetGlobal` & ESM `GetUpvalue` closure lookups (supporting verified closed upvalues!).
+/// - Linked `GetGlobal`, ESM `GetUpvalue`, & ESM namespace `GetUpvalue -> GetProp` closure lookups,
+/// - Early-Exit Guard Partial Inlining for `97..=512`-op callees with pure fast-return prefixes!
 #[allow(clippy::too_many_arguments)]
 fn discover_call_candidates(
     vm: &Vm,
@@ -874,18 +1145,24 @@ fn discover_call_candidates(
     linked_get: Option<LinkedMethodGet>,
     linked_global: Option<Atom>,
     linked_upvalue: Option<u16>,
+    linked_esm_env: Option<(u16, Atom)>,
     known_recv_shape: Option<u32>,
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
+    allow_early_exit: bool,
 ) -> Vec<CandidateBranch> {
     let mut cands: Vec<CandidateBranch> = Vec::new();
-    let linked_atom = linked_get
-        .and_then(|lg| caller_chunk.prop_ics.get(lg.ic_idx as usize))
-        .map(|ic| ic.atom);
+    let linked_ic = linked_get.and_then(|lg| caller_chunk.prop_ics.get(lg.ic_idx as usize));
+    let linked_atom = linked_ic.map(|ic| ic.atom);
 
     let linked_uv_val = if !is_method && allow_closed_upvalues {
         linked_upvalue
             .and_then(|uv_idx| resolve_caller_closed_upvalue(vm, caller_closure_oid, uv_idx))
+            .or_else(|| {
+                linked_esm_env.and_then(|(uv_idx, atom)| {
+                    resolve_esm_env_callee(vm, caller_closure_oid, uv_idx, atom)
+                })
+            })
     } else {
         None
     };
@@ -912,6 +1189,7 @@ fn discover_call_candidates(
                                 method_atom: Some(atom),
                                 from_clean_proto: true,
                                 closed_uv_ids,
+                                early_exit: None,
                                 feedback_hits: u32::MAX,
                                 mru_priority: u8::MAX,
                             },
@@ -934,47 +1212,135 @@ fn discover_call_candidates(
                         continue;
                     }
                     let cidx = e.callee_chunk as usize;
-                    if active_chunks.contains(&cidx)
-                        || !is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues)
-                    {
+                    if active_chunks.contains(&cidx) {
                         continue;
                     }
+                    let recv_sh_opt = (e.recv_shape != u32::MAX).then_some(e.recv_shape);
+                    let early_exit = if is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
+                        None
+                    } else if allow_early_exit {
+                        match analyze_early_exit_prefix(
+                            vm,
+                            cidx,
+                            allow_closed_upvalues,
+                            if is_method { recv_sh_opt } else { None },
+                        ) {
+                            Some(ee) => Some(ee),
+                            None => continue,
+                        }
+                    } else {
+                        continue;
+                    };
                     if is_method {
-                        if e.recv_shape != u32::MAX {
+                        if let Some(recv_sh) = recv_sh_opt {
+                            let mut added_proto = false;
                             if let Some(atom) = linked_atom {
                                 if let Some((poid, slot)) =
-                                    resolve_proto_slot_clean(vm, e.recv_shape, atom)
+                                    resolve_proto_slot_clean(vm, recv_sh, atom)
                                 {
                                     let val = vm.heap.get_slot(poid, slot);
-                                    if let Some((found_cidx, closed_uv_ids)) =
-                                        extract_inlineable_closure(
+                                    if let Some((found_cidx, closed_uv_ids, found_ee)) =
+                                        extract_inlineable_closure_ex(
                                             vm,
                                             val,
                                             active_chunks,
                                             allow_closed_upvalues,
+                                            Some(recv_sh),
                                         )
                                     {
-                                        if found_cidx == cidx {
+                                        if found_cidx == cidx && (allow_early_exit || found_ee.is_none()) {
                                             push_candidate(
                                                 &mut cands,
                                                 CandidateBranch {
                                                     callee_chunk_idx: cidx,
-                                                    recv_shape: Some(e.recv_shape),
+                                                    recv_shape: Some(recv_sh),
                                                     expected_callee_bits: Some(val.bits()),
                                                     method_atom: Some(atom),
                                                     from_clean_proto: true,
                                                     closed_uv_ids,
+                                                    early_exit: found_ee,
                                                     feedback_hits: e.hits,
                                                     mru_priority: 0,
                                                 },
                                             );
+                                            added_proto = true;
                                         }
+                                    }
+                                }
+                            }
+                            // Own-property method closure (`ic.state == 1` or own data slot on `recv_sh`,
+                            // e.g. `schema._zod.run(payload)`): NOT fused with `GetProp`, guarded by
+                            // `CalleeChunkAndRecvShape` (or `CalleeExact`) via `ClosureHeader.chunk_idx`!
+                            if !added_proto && early_exit.is_none() {
+                                let own_prop_ok = linked_ic.is_some_and(|ic| ic.state == 1)
+                                    || linked_atom.is_some_and(|atom| {
+                                        vm.heap.shapes.shapes.get(recv_sh as usize).is_some_and(
+                                            |sh| {
+                                                !sh.may_have_own_accessor(atom)
+                                                    && sh.lookup(atom).is_some()
+                                            },
+                                        )
+                                    });
+                                if own_prop_ok {
+                                    let resolved_own = if allow_closed_upvalues {
+                                        resolve_unique_live_closure_oid(vm, cidx, None)
+                                            .map(Value::from_obj_id)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(val) = resolved_own {
+                                        if let Some((found_cidx, closed_uv_ids)) =
+                                            extract_inlineable_closure(
+                                                vm,
+                                                val,
+                                                active_chunks,
+                                                allow_closed_upvalues,
+                                            )
+                                        {
+                                            if found_cidx == cidx {
+                                                push_candidate(
+                                                    &mut cands,
+                                                    CandidateBranch {
+                                                        callee_chunk_idx: cidx,
+                                                        recv_shape: Some(recv_sh),
+                                                        expected_callee_bits: Some(val.bits()),
+                                                        method_atom: linked_atom,
+                                                        from_clean_proto: false,
+                                                        closed_uv_ids,
+                                                        early_exit: None,
+                                                        feedback_hits: e.hits,
+                                                        mru_priority: 0,
+                                                    },
+                                                );
+                                                added_proto = true;
+                                            }
+                                        }
+                                    }
+                                    if !added_proto
+                                        && allow_closed_upvalues
+                                        && vm.program.chunks[cidx].upvalues.len()
+                                            <= MAX_INLINE_CLOSED_UPVALUES
+                                    {
+                                        push_candidate(
+                                            &mut cands,
+                                            CandidateBranch {
+                                                callee_chunk_idx: cidx,
+                                                recv_shape: Some(recv_sh),
+                                                expected_callee_bits: Some(Value::UNDEFINED.bits()),
+                                                method_atom: linked_atom,
+                                                from_clean_proto: false,
+                                                closed_uv_ids: Vec::new(),
+                                                early_exit: None,
+                                                feedback_hits: e.hits,
+                                                mru_priority: 0,
+                                            },
+                                        );
                                     }
                                 }
                             }
                         }
                     } else {
-                        // Resolve concrete live closure value via GetGlobal, ESM GetUpvalue,
+                        // Resolve concrete live closure value via GetGlobal, ESM GetUpvalue / env,
                         // or unique live closure instance (guarded by exact `CalleeExact` OID!).
                         let resolved_val = linked_global
                             .and_then(|atom| vm.get_global(atom))
@@ -988,13 +1354,16 @@ fn discover_call_candidates(
                                 }
                             });
                         if let Some(val) = resolved_val {
-                            if let Some((found_cidx, closed_uv_ids)) = extract_inlineable_closure(
-                                vm,
-                                val,
-                                active_chunks,
-                                allow_closed_upvalues,
-                            ) {
-                                if found_cidx == cidx {
+                            if let Some((found_cidx, closed_uv_ids, found_ee)) =
+                                extract_inlineable_closure_ex(
+                                    vm,
+                                    val,
+                                    active_chunks,
+                                    allow_closed_upvalues,
+                                    None,
+                                )
+                            {
+                                if found_cidx == cidx && (allow_early_exit || found_ee.is_none()) {
                                     push_candidate(
                                         &mut cands,
                                         CandidateBranch {
@@ -1004,6 +1373,7 @@ fn discover_call_candidates(
                                             method_atom: None,
                                             from_clean_proto: false,
                                             closed_uv_ids,
+                                            early_exit: found_ee,
                                             feedback_hits: e.hits,
                                             mru_priority: 0,
                                         },
@@ -1024,6 +1394,7 @@ fn discover_call_candidates(
                                     method_atom: None,
                                     from_clean_proto: false,
                                     closed_uv_ids: Vec::new(),
+                                    early_exit,
                                     feedback_hits: e.hits,
                                     mru_priority: 0,
                                 },
@@ -1043,25 +1414,31 @@ fn discover_call_candidates(
                     if let Some((poid, slot)) = resolve_proto_slot_clean(vm, ic.shape_id, ic.atom) {
                         if poid == ic.proto_obj && slot == ic.slot {
                             let val = vm.heap.get_slot(poid, slot);
-                            if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
-                                vm,
-                                val,
-                                active_chunks,
-                                allow_closed_upvalues,
-                            ) {
-                                push_candidate(
-                                    &mut cands,
-                                    CandidateBranch {
-                                        callee_chunk_idx: cidx,
-                                        recv_shape: Some(ic.shape_id),
-                                        expected_callee_bits: Some(val.bits()),
-                                        method_atom: Some(ic.atom),
-                                        from_clean_proto: true,
-                                        closed_uv_ids,
-                                        feedback_hits: 0,
-                                        mru_priority: 4,
-                                    },
-                                );
+                            if let Some((cidx, closed_uv_ids, found_ee)) =
+                                extract_inlineable_closure_ex(
+                                    vm,
+                                    val,
+                                    active_chunks,
+                                    allow_closed_upvalues,
+                                    Some(ic.shape_id),
+                                )
+                            {
+                                if allow_early_exit || found_ee.is_none() {
+                                    push_candidate(
+                                        &mut cands,
+                                        CandidateBranch {
+                                            callee_chunk_idx: cidx,
+                                            recv_shape: Some(ic.shape_id),
+                                            expected_callee_bits: Some(val.bits()),
+                                            method_atom: Some(ic.atom),
+                                            from_clean_proto: true,
+                                            closed_uv_ids,
+                                            early_exit: found_ee,
+                                            feedback_hits: 0,
+                                            mru_priority: 4,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1078,25 +1455,31 @@ fn discover_call_candidates(
                         {
                             if poid == e.proto_obj && slot == e.slot {
                                 let val = vm.heap.get_slot(poid, slot);
-                                if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
-                                    vm,
-                                    val,
-                                    active_chunks,
-                                    allow_closed_upvalues,
-                                ) {
-                                    push_candidate(
-                                        &mut cands,
-                                        CandidateBranch {
-                                            callee_chunk_idx: cidx,
-                                            recv_shape: Some(e.shape_id),
-                                            expected_callee_bits: Some(val.bits()),
-                                            method_atom: Some(ic.atom),
-                                            from_clean_proto: true,
-                                            closed_uv_ids,
-                                            feedback_hits: 0,
-                                            mru_priority: (n - rank) as u8,
-                                        },
-                                    );
+                                if let Some((cidx, closed_uv_ids, found_ee)) =
+                                    extract_inlineable_closure_ex(
+                                        vm,
+                                        val,
+                                        active_chunks,
+                                        allow_closed_upvalues,
+                                        Some(e.shape_id),
+                                    )
+                                {
+                                    if allow_early_exit || found_ee.is_none() {
+                                        push_candidate(
+                                            &mut cands,
+                                            CandidateBranch {
+                                                callee_chunk_idx: cidx,
+                                                recv_shape: Some(e.shape_id),
+                                                expected_callee_bits: Some(val.bits()),
+                                                method_atom: Some(ic.atom),
+                                                from_clean_proto: true,
+                                                closed_uv_ids,
+                                                early_exit: found_ee,
+                                                feedback_hits: 0,
+                                                mru_priority: (n - rank) as u8,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1105,27 +1488,34 @@ fn discover_call_candidates(
             }
         }
     } else if cands.is_empty() {
-        // Cold `Op::Call` via `GetGlobal` or ESM `GetUpvalue`: guard exact live closure bits!
+        // Cold `Op::Call` via `GetGlobal` or ESM `GetUpvalue` / ESM env: guard exact live closure bits!
         let direct_val = linked_global
             .and_then(|atom| vm.get_global(atom))
             .or(linked_uv_val);
         if let Some(val) = direct_val {
-            if let Some((cidx, closed_uv_ids)) =
-                extract_inlineable_closure(vm, val, active_chunks, allow_closed_upvalues)
-            {
-                push_candidate(
-                    &mut cands,
-                    CandidateBranch {
-                        callee_chunk_idx: cidx,
-                        recv_shape: None,
-                        expected_callee_bits: Some(val.bits()),
-                        method_atom: None,
-                        from_clean_proto: false,
-                        closed_uv_ids,
-                        feedback_hits: 0,
-                        mru_priority: 1,
-                    },
-                );
+            if let Some((cidx, closed_uv_ids, found_ee)) = extract_inlineable_closure_ex(
+                vm,
+                val,
+                active_chunks,
+                allow_closed_upvalues,
+                None,
+            ) {
+                if allow_early_exit || found_ee.is_none() {
+                    push_candidate(
+                        &mut cands,
+                        CandidateBranch {
+                            callee_chunk_idx: cidx,
+                            recv_shape: None,
+                            expected_callee_bits: Some(val.bits()),
+                            method_atom: None,
+                            from_clean_proto: false,
+                            closed_uv_ids,
+                            early_exit: found_ee,
+                            feedback_hits: 0,
+                            mru_priority: 1,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1198,6 +1588,11 @@ fn plan_sites_recursive(
         } else {
             None
         };
+        let linked_esm_env = if !is_method && allow_closed_upvalues && linked_upvalue.is_none() {
+            find_linked_esm_env_callee(chunk, &is_jump_target, pc, fn_reg)
+        } else {
+            None
+        };
 
         let known_recv_shape = if is_method {
             match (&is_this_at_pc, known_this_shape) {
@@ -1222,9 +1617,11 @@ fn plan_sites_recursive(
             linked_get,
             linked_global,
             linked_upvalue,
+            linked_esm_env,
             known_recv_shape,
             active_chunks,
             allow_closed_upvalues,
+            depth == 0,
         );
         if cands.is_empty() {
             continue;
@@ -1262,7 +1659,10 @@ fn plan_sites_recursive(
             if branch_end_reg > MAX_TOTAL_FRAME_REGS || reg_window_base > u16::MAX as usize {
                 continue;
             }
-            let callee_ops = callee_ch.code.len();
+            let callee_ops = match cand.early_exit {
+                Some(ee) => ee.prefix_end_pc + ee.exit_block_len,
+                None => callee_ch.code.len(),
+            };
             if callee_ops > trial_budget {
                 continue;
             }
@@ -1302,15 +1702,19 @@ fn plan_sites_recursive(
 
             // Recursively plan depth-2 nested inlines inside this branch, propagating
             // `branch_known_this_shape` AND the pinned callee closure OID (for nested ESM upvalues!).
-            next_active.clear();
-            next_active.extend_from_slice(active_chunks);
-            next_active.push(cand.callee_chunk_idx);
+            // Early-exit partial branches never recurse.
+            let nested_sites = if cand.early_exit.is_none()
+                && depth + 1 < MAX_INLINE_DEPTH
+                && trial_budget > 0
+            {
+                next_active.clear();
+                next_active.extend_from_slice(active_chunks);
+                next_active.push(cand.callee_chunk_idx);
 
-            let callee_closure_oid = cand
-                .expected_callee_bits
-                .and_then(|b| Value::from_bits(b).as_obj_id());
+                let callee_closure_oid = cand
+                    .expected_callee_bits
+                    .and_then(|b| Value::from_bits(b).as_obj_id());
 
-            let nested_sites = if depth + 1 < MAX_INLINE_DEPTH && trial_budget > 0 {
                 plan_sites_recursive(
                     vm,
                     cand.callee_chunk_idx,
@@ -1343,6 +1747,7 @@ fn plan_sites_recursive(
                 uses_this,
                 closed_uv_ids: cand.closed_uv_ids.clone(),
                 dynamic_uv,
+                early_exit: cand.early_exit,
                 nested_inlines,
             });
         }
@@ -1666,6 +2071,15 @@ pub struct SroaColdEscape {
     pub obj_reg: u16,
 }
 
+/// Single-branch inlined call site receiving a scalar-replaced virtual object as `param_idx`
+/// where the callee only reads/writes known `literal_keys` on `param_idx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SroaInlinedCallArg {
+    pub call_pc: usize,
+    pub param_idx: u16,
+    pub callee_chunk_idx: usize,
+}
+
 /// One scalar-replaceable short-lived `NewObjectLiteral` (<= 4 fields) candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SroaCandidate {
@@ -1680,6 +2094,8 @@ pub struct SroaCandidate {
     pub prop_ops: Vec<SroaPropOp>,
     /// Cold branch escape points requiring lazy materialization (empty => 0 heap allocs!).
     pub cold_escapes: Vec<SroaColdEscape>,
+    /// Single-branch inlined calls whose parameter `param_idx` receives this virtual object.
+    pub inlined_calls: Vec<SroaInlinedCallArg>,
 }
 
 /// Complete block/inline scalar-replacement plan produced by [`plan_local_sroa`].
@@ -1912,7 +2328,9 @@ fn plan_local_sroa_inner(
     for (alloc_pc, obj_reg, kind, literal_keys) in allocs {
         if let Some(cand) = analyze_single_sroa_alloc(
             code,
+            vm_opt,
             chunk_opt,
+            inline_plan,
             &has_handler_pad,
             alloc_pc,
             obj_reg,
@@ -1924,6 +2342,57 @@ fn plan_local_sroa_inner(
     }
 
     SroaPlan { candidates }
+}
+
+/// Returns `true` iff `callee_ch` never writes `param_idx` and EVERY read of `param_idx` inside
+/// `callee_ch` is strictly `Op::GetProp`/`Op::SetProp` on a key in `keys` (zero escapes/aliases).
+fn callee_uses_param_only_as_known_props(
+    callee_ch: &Chunk,
+    param_idx: u16,
+    keys: &[Atom],
+) -> bool {
+    if callee_ch.code.is_empty() || callee_ch.code.len() > MAX_INLINE_CALLEE_OPS_V10 {
+        return false;
+    }
+    let mut saw_use = false;
+    for (pc, &ins) in callee_ch.code.iter().enumerate() {
+        if matches!(ins.op, Op::PushHandler | Op::PopHandler | Op::EndFinally) {
+            return false;
+        }
+        if let Some(tgt) = jump_target(ins) {
+            if tgt <= pc {
+                return false;
+            }
+        }
+        if instr_writes_reg(ins, param_idx) {
+            return false;
+        }
+        if !instr_reads_reg(ins, param_idx) {
+            continue;
+        }
+        match ins.op {
+            Op::GetProp if ins.a == param_idx && ins.dst != param_idx => {
+                let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) else {
+                    return false;
+                };
+                if !keys.contains(&ic.atom) {
+                    return false;
+                }
+                saw_use = true;
+            }
+            Op::SetProp if ins.dst == param_idx && ins.a != param_idx => {
+                let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) else {
+                    return false;
+                };
+                if !keys.contains(&ic.atom) {
+                    return false;
+                }
+                saw_use = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_use
 }
 
 /// Exact forward liveness check: returns `true` iff `reg` is NEVER read along any path starting
@@ -1990,9 +2459,12 @@ fn is_reg_dead_at_pc(code: &[Instr], start_pc: usize, reg: u16) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_single_sroa_alloc(
     code: &[Instr],
+    vm_opt: Option<&Vm>,
     chunk_opt: Option<&Chunk>,
+    inline_plan: &MicroInlinePlan,
     has_handler_pad: &[bool],
     alloc_pc: usize,
     obj_reg: u16,
@@ -2047,35 +2519,23 @@ fn analyze_single_sroa_alloc(
         }
     }
 
-    // Forward DFS over reachable acyclic CFG paths starting at `alloc_pc + 1`,
-    // tracking `(pc, aliases, passed_cond_branch)`.
-    // Soundness invariants verified across ALL reachable paths:
-    // 1. No backward jump while any alias is live.
-    // 2. No exception handler landing pad entered while any alias is live.
-    // 3. Every read/write of an alias is EITHER:
-    //    - `Op::Move(dst, alias)` (alias copy),
-    //    - `Op::GetProp(dst, alias, ic_idx)` (known field slot if `literal_keys` provided),
-    //    - `Op::SetProp(alias, val, ic_idx)` (known field slot, `val` must NOT be an alias!),
-    //    - OR a **cold-branch escape** (`passed_cond_branch == true` AND `Op::Return(alias)` /
-    //      `Op::Throw(alias)` — terminates the branch immediately without merging back!).
-    // 4. At least ONE non-escaping path exists (where all aliases die or function returns
-    //    without escaping the virtual object), AND at least 1 `GetProp`/`SetProp` occurs!
     let mut prop_ops: Vec<SroaPropOp> = Vec::new();
     let mut cold_escapes: Vec<SroaColdEscape> = Vec::new();
+    let mut inlined_calls: Vec<SroaInlinedCallArg> = Vec::new();
     let mut has_non_escaping_path = false;
     let mut last_pc = alloc_pc + 1;
 
-    // Bounded state-space memoization `(pc, passed_cond_branch) -> AliasSet` (guarantees O(N)).
-    let mut visited_states: Vec<(usize, bool, AliasSet)> = Vec::new();
-    let mut stack: Vec<(usize, bool, AliasSet)> = Vec::new();
+    // Bounded state-space memoization `(pc, passed_cond, seen_inlined_call, aliases)` (guarantees O(N)).
+    let mut visited_states: Vec<(usize, bool, bool, AliasSet)> = Vec::new();
+    let mut stack: Vec<(usize, bool, bool, AliasSet)> = Vec::new();
     if alloc_pc + 1 < code_len {
-        stack.push((alloc_pc + 1, false, AliasSet::single(obj_reg)));
+        stack.push((alloc_pc + 1, false, false, AliasSet::single(obj_reg)));
     } else {
         return None;
     }
 
     let mut steps = 0usize;
-    while let Some((pc, passed_cond, mut aliases)) = stack.pop() {
+    while let Some((pc, passed_cond, mut seen_inlined_call, mut aliases)) = stack.pop() {
         steps += 1;
         if steps > MAX_SROA_WINDOW_OPS * 8 || pc >= max_pc || has_handler_pad[pc] {
             return None;
@@ -2084,10 +2544,10 @@ fn analyze_single_sroa_alloc(
             has_non_escaping_path = true;
             continue;
         }
-        if visited_states.contains(&(pc, passed_cond, aliases)) {
+        if visited_states.contains(&(pc, passed_cond, seen_inlined_call, aliases)) {
             continue;
         }
-        visited_states.push((pc, passed_cond, aliases));
+        visited_states.push((pc, passed_cond, seen_inlined_call, aliases));
 
         let ins = code[pc];
         if matches!(
@@ -2111,11 +2571,9 @@ fn analyze_single_sroa_alloc(
                     has_non_escaping_path = true;
                     continue;
                 }
-                // Conditional backedge: fallthrough continues analyzing post-loop uses, while
-                // the taken backedge dies cleanly.
                 has_non_escaping_path = true;
                 if pc + 1 < code_len {
-                    stack.push((pc + 1, true, aliases));
+                    stack.push((pc + 1, true, seen_inlined_call, aliases));
                 }
                 continue;
             }
@@ -2155,10 +2613,14 @@ fn analyze_single_sroa_alloc(
                     if !prop_ops.iter().any(|p| p.pc == pc) {
                         prop_ops.push(op_rec);
                     }
-                    // Overwriting `ins.dst` kills it if `ins.dst` was an alias.
                     aliases.remove(ins.dst);
                 }
                 Op::SetProp if ins.dst == used_reg && !aliases.contains(ins.a) => {
+                    // Soundness: reject caller `SetProp` after an inlined call so cold `miss_lbl`
+                    // lazy materialization + sync-back can never diverge from any escaped reference!
+                    if seen_inlined_call {
+                        return None;
+                    }
                     let field_slot = if let (Some(ch), Some(keys)) = (chunk_opt, literal_keys) {
                         let ic = ch.prop_ics.get(ins.b as usize)?;
                         let pos = keys.iter().position(|&k| k == ic.atom)?;
@@ -2177,9 +2639,61 @@ fn analyze_single_sroa_alloc(
                         prop_ops.push(op_rec);
                     }
                 }
+                Op::Call | Op::CallThis
+                    if matches!(kind, SroaAllocKind::LocalLiteral { .. }) =>
+                {
+                    let (Some(vm), Some(keys), Some(site)) =
+                        (vm_opt, literal_keys, inline_plan.site_at_pc(pc))
+                    else {
+                        return None;
+                    };
+                    if site.branches.len() != 1 {
+                        return None;
+                    }
+                    let br = &site.branches[0];
+                    if br.early_exit.is_some() || !br.nested_inlines.is_empty() {
+                        return None;
+                    }
+                    if aliases.contains(site.fn_reg)
+                        || (site.is_method && aliases.contains(site.arg_base))
+                    {
+                        return None;
+                    }
+                    let first_arg = if site.is_method {
+                        site.arg_base.wrapping_add(1)
+                    } else {
+                        site.arg_base
+                    };
+                    let mut matched_param: Option<u16> = None;
+                    for k in 0..(site.argc as u16) {
+                        let r = first_arg.wrapping_add(k);
+                        if aliases.contains(r) {
+                            if matched_param.is_some() {
+                                return None; // Passed twice as two args -> reject
+                            }
+                            matched_param = Some(k);
+                        }
+                    }
+                    let param_idx = matched_param?;
+                    if param_idx >= br.param_count {
+                        return None;
+                    }
+                    let callee_ch = vm.program.chunks.get(br.callee_chunk_idx)?;
+                    if !callee_uses_param_only_as_known_props(callee_ch, param_idx, keys) {
+                        return None;
+                    }
+                    if !inlined_calls.iter().any(|c| c.call_pc == pc) {
+                        inlined_calls.push(SroaInlinedCallArg {
+                            call_pc: pc,
+                            param_idx,
+                            callee_chunk_idx: br.callee_chunk_idx,
+                        });
+                    }
+                    aliases.remove(ins.dst);
+                    seen_inlined_call = true;
+                }
                 Op::Return | Op::Throw if ins.a == used_reg => {
                     if !passed_cond {
-                        // Unconditional escape on the hot path -> NOT scalar replaceable!
                         return None;
                     }
                     if !cold_escapes.iter().any(|e| e.pc == pc) {
@@ -2188,16 +2702,13 @@ fn analyze_single_sroa_alloc(
                             obj_reg: used_reg,
                         });
                     }
-                    // Terminating escape branch: never merges back!
                     continue;
                 }
                 _ => {
-                    // Any other escape (Call arg, SetElem, Store into another object, etc.) -> reject!
                     return None;
                 }
             }
         } else {
-            // Instruction does not read any alias; kill any overwritten alias register.
             for idx in (0..aliases.len as usize).rev() {
                 let r = aliases.regs[idx];
                 if instr_writes_reg(ins, r) {
@@ -2218,7 +2729,7 @@ fn analyze_single_sroa_alloc(
                 if tgt >= code_len {
                     return None;
                 }
-                stack.push((tgt, next_cond, aliases));
+                stack.push((tgt, next_cond, seen_inlined_call, aliases));
             }
             Op::JumpIfFalse
             | Op::JumpIfTrue
@@ -2228,8 +2739,8 @@ fn analyze_single_sroa_alloc(
                 if tgt >= code_len || pc + 1 >= code_len {
                     return None;
                 }
-                stack.push((tgt, true, aliases));
-                stack.push((pc + 1, true, aliases));
+                stack.push((tgt, true, seen_inlined_call, aliases));
+                stack.push((pc + 1, true, seen_inlined_call, aliases));
             }
             Op::LtJumpFalse
             | Op::LteJumpFalse
@@ -2241,16 +2752,15 @@ fn analyze_single_sroa_alloc(
                 if tgt >= code_len || pc + 1 >= code_len {
                     return None;
                 }
-                stack.push((tgt, true, aliases));
-                stack.push((pc + 1, true, aliases));
+                stack.push((tgt, true, seen_inlined_call, aliases));
+                stack.push((pc + 1, true, seen_inlined_call, aliases));
             }
             Op::Return | Op::ReturnUndefined | Op::Throw => {
-                // Exited function cleanly without escaping the virtual object!
                 has_non_escaping_path = true;
             }
             _ => {
                 if pc + 1 < code_len {
-                    stack.push((pc + 1, next_cond, aliases));
+                    stack.push((pc + 1, next_cond, seen_inlined_call, aliases));
                 } else {
                     has_non_escaping_path = true;
                 }
@@ -2258,12 +2768,13 @@ fn analyze_single_sroa_alloc(
         }
     }
 
-    if !has_non_escaping_path || prop_ops.is_empty() {
+    if !has_non_escaping_path || (prop_ops.is_empty() && inlined_calls.is_empty()) {
         return None;
     }
 
     prop_ops.sort_by_key(|p| p.pc);
     cold_escapes.sort_by_key(|e| e.pc);
+    inlined_calls.sort_by_key(|c| c.call_pc);
 
     Some(SroaCandidate {
         alloc_pc,
@@ -2272,5 +2783,6 @@ fn analyze_single_sroa_alloc(
         kind,
         prop_ops,
         cold_escapes,
+        inlined_calls,
     })
 }

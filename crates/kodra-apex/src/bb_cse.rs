@@ -133,7 +133,7 @@ pub fn is_special_prop(atom: Atom) -> bool {
 #[inline]
 pub fn resolve_proto_slot_clean(vm: &Vm, shape_id: u32, atom: Atom) -> Option<(u32, u16)> {
     let sh = vm.heap.shapes.shapes.get(shape_id as usize)?;
-    if sh.has_own_accessor || sh.lookup(atom).is_some() {
+    if sh.may_have_own_accessor(atom) || sh.lookup(atom).is_some() {
         return None;
     }
     let mut cur = sh.proto;
@@ -506,9 +506,9 @@ pub fn instr_written_regs(ins: Instr) -> (Option<u16>, Option<u16>) {
         | Op::DynamicImport
         | Op::LoadImportMeta => (Some(ins.dst), None),
 
-        // `LoadSuperCtor` writes `dst` on every sub-op except flag 6 (TDZ check only).
+        // `LoadSuperCtor` writes `dst` on every sub-op except flags 4 (CheckSuperNotCalled) and 6 (ThrowConstAssign).
         Op::LoadSuperCtor => {
-            if ins.flags == 6 {
+            if matches!(ins.flags, 4 | 6) {
                 (None, None)
             } else {
                 (Some(ins.dst), None)
@@ -818,12 +818,11 @@ fn inspect_mono_get_prop_ic(vm: &Vm, chunk: &Chunk, ic_idx: usize) -> Option<(u3
     }
     let sh = vm.heap.shapes.shapes.get(ic.shape_id as usize)?;
     if ic.state == 1 {
-        if (!sh.has_own_accessor || sh.proto != INVALID_OBJ) && sh.lookup(ic.atom) == Some(ic.slot)
-        {
+        if !sh.has_own_accessor && sh.lookup(ic.atom) == Some(ic.slot) {
             return Some((ic.shape_id, KnownSlotKind::from_own_slot(ic.slot)));
         }
     } else if ic.state == 3
-        && !sh.may_have_own_accessor(ic.atom)
+        && !sh.has_own_accessor
         && !is_special_prop(ic.atom)
         && ic.proto_obj != u32::MAX
     {
@@ -837,7 +836,7 @@ fn inspect_mono_get_prop_ic(vm: &Vm, chunk: &Chunk, ic_idx: usize) -> Option<(u3
 }
 
 /// Verify whether `SetProp` at `ic_idx` is a warm monomorphic clean own writable overwrite
-/// (`ic.state == 1`, `!sh.has_own_accessor`, `sh.is_writable(slot)` — zero shape transition!).
+/// (`ic.state == 1`, `!sh.may_have_own_accessor(ic.atom)`, `sh.is_writable(slot)` — zero shape transition!).
 #[inline]
 fn inspect_mono_writable_set_prop_ic(
     vm: &Vm,
@@ -1243,7 +1242,7 @@ fn inspect_poly_get_prop_ic(
             return None;
         }
         let sh = vm.heap.shapes.shapes.get(e.shape_id as usize)?;
-        if sh.has_own_accessor || sh.lookup(ic.atom) != Some(e.slot) {
+        if sh.may_have_own_accessor(ic.atom) || sh.lookup(ic.atom) != Some(e.slot) {
             return None;
         }
         let val = if (e.slot as usize) < INLINE_SLOTS {
@@ -1699,6 +1698,38 @@ pub fn plan_bb_cse_with_purity(
     skip_get_props: Option<&[bool]>,
     propagate_single_pred_fwd: bool,
 ) -> CseSlotPlan {
+    plan_bb_cse_with_purity_and_captured(
+        vm,
+        chunk,
+        is_jump_target,
+        pure_inlined_calls,
+        pure_native_calls,
+        skip_get_props,
+        None,
+        propagate_single_pred_fwd,
+    )
+}
+
+/// Full-featured CSE slot planner with per-register `captured_locals` gating so functions with
+/// cold closures still run `BB-ShapeCSE` on every non-captured register (`this`, `this.tokenizer`,
+/// `options`, temps)!
+#[allow(clippy::too_many_arguments)]
+pub fn plan_bb_cse_with_purity_and_captured(
+    vm: &Vm,
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+    pure_inlined_calls: Option<&[bool]>,
+    pure_native_calls: Option<&[bool]>,
+    skip_get_props: Option<&[bool]>,
+    captured_locals: Option<&[bool]>,
+    propagate_single_pred_fwd: bool,
+) -> CseSlotPlan {
+    let is_captured = |r: u16| -> bool {
+        captured_locals
+            .and_then(|c| c.get(r as usize))
+            .copied()
+            .unwrap_or(false)
+    };
     let code_len = chunk.code.len();
     let mut ops = vec![CseSlotOp::Normal; code_len];
     let mut op_group_id = vec![usize::MAX; code_len];
@@ -1811,12 +1842,14 @@ pub fn plan_bb_cse_with_purity(
                     if let Some(killed) = on_write_reg(dst, &mut active, &groups) {
                         ops[pc] = CseSlotOp::InvalidateSlot(killed);
                     }
-                    for s in 0..MAX_CSE_SLOTS {
-                        if let Some(st) = active[s].as_mut() {
-                            if st.contains_reg(src) {
-                                st.add_reg(dst);
-                                st.last_touch = tick;
-                                break;
+                    if !is_captured(dst) {
+                        for s in 0..MAX_CSE_SLOTS {
+                            if let Some(st) = active[s].as_mut() {
+                                if st.contains_reg(src) {
+                                    st.add_reg(dst);
+                                    st.last_touch = tick;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1936,7 +1969,7 @@ pub fn plan_bb_cse_with_purity(
 
                     // 2. Otherwise, if this `GetProp` has a warm clean monomorphic or 2..3-way
                     //    polymorphic IC snapshot, tentatively start a new group (reverted if unused!).
-                    if !handled && dst != obj_reg {
+                    if !handled && dst != obj_reg && !is_captured(obj_reg) {
                         let pick_slot = |active: &mut [Option<ActiveCseSlot>; MAX_CSE_SLOTS]| -> usize {
                             active
                                 .iter()
@@ -2041,7 +2074,7 @@ pub fn plan_bb_cse_with_purity(
                 // Always invalidate `dst` AFTER processing the read of `obj_reg`!
                 let _ = on_write_reg(dst, &mut active, &groups);
                 if let Some(src_r) = alias_from_reg {
-                    if dst != src_r {
+                    if dst != src_r && !is_captured(dst) {
                         for s in 0..MAX_CSE_SLOTS {
                             if let Some(st) = active[s].as_mut() {
                                 if st.contains_reg(src_r) {
@@ -2053,7 +2086,7 @@ pub fn plan_bb_cse_with_purity(
                         }
                     }
                 } else if let Some(s) = record_prop_slot {
-                    if dst != obj_reg {
+                    if dst != obj_reg && !is_captured(dst) {
                         if let Some(ic) = chunk.prop_ics.get(ic_idx) {
                             if let Some(st) = active[s].as_mut() {
                                 st.record_cached_prop(ic.atom, dst);

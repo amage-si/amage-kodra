@@ -314,9 +314,7 @@
             let mut mono_fast = MonoGetFast::None;
             if prop_ic.state == 1 && prop_ic.shape_id != u32::MAX {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
-                if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
-                    && sh.lookup(atom) == Some(prop_ic.slot)
-                {
+                if !sh.may_have_own_accessor(atom) && sh.lookup(atom) == Some(prop_ic.slot) {
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         mono_fast = MonoGetFast::OwnInline {
@@ -408,7 +406,7 @@
                     }
                     let sh = self.vm.heap.shapes.get(e.shape_id);
                     if e.kind == 1
-                        && (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                        && !sh.may_have_own_accessor(atom)
                         && sh.lookup(atom) == Some(e.slot)
                     {
                         let (enc, is_ov, ov_idx, byte_off) = if (e.slot as usize) < INLINE_SLOTS {
@@ -723,6 +721,54 @@
                 self.a.mov32_rr(Reg::Rdx, Reg::Rsi);
                 self.a.shl_ri(Reg::Rdx, 6);
                 self.a.add_rr(Reg::Rdx, Reg::R12); // RDX = &objects[oid]
+                // Fast path for `m.size` / `s.size` on clean `ObjKind::Map`/`Set` (zero `get_prop_ic_at`!)
+                if atom == atoms::SIZE
+                    && start_group_slot.is_none()
+                    && start_poly_info.is_none()
+                {
+                    let (map_clean, set_clean) = check_map_set_size_clean(self.vm);
+                    if map_clean || set_clean {
+                        let not_ms = self.a.create_label();
+                        let try_set = self.a.create_label();
+                        let do_ms_size = self.a.create_label();
+                        if map_clean {
+                            self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Map as u8);
+                            self.a.jcc(Cc::Ne, if set_clean { try_set } else { not_ms });
+                            self.a
+                                .cmp_m32_i(Reg::Rdx, 0, self.vm.heap.map_root_shape as i32);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.test_m8_i(Reg::Rdx, 5, FLAG_HAS_OWN_META);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.jmp(do_ms_size);
+                        }
+                        if set_clean {
+                            self.a.bind_label(try_set);
+                            self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Set as u8);
+                            self.a.jcc(Cc::Ne, not_ms);
+                            self.a
+                                .cmp_m32_i(Reg::Rdx, 0, self.vm.heap.set_root_shape as i32);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.test_m8_i(Reg::Rdx, 5, FLAG_HAS_OWN_META);
+                            self.a.jcc(Cc::Ne, cold_miss);
+                        }
+                        self.a.bind_label(do_ms_size);
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                        self.a
+                            .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
+                        self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                        self.a.jcc(Cc::Ne, cold_miss);
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov32_rr(Reg::Rsi, Reg::Rsi); // arg2: oid
+                        self.a
+                            .call_abs(loop_get_map_set_size_unchecked as *const () as usize);
+                        self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                        self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                        self.a.jcc(Cc::Ne, done);
+                        self.load_reg_canon(Reg::Rsi, obj_reg, Reg::Rcx);
+                        self.a.jmp(cold_miss);
+                        self.a.bind_label(not_ms);
+                    }
+                }
                 let need_plain = is_special_prop || start_group_slot.is_some_and(|(_, rp, _)| rp);
                 if need_plain {
                     self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Plain as u8);
@@ -999,7 +1045,9 @@
                             self.store_reg_raw(dst, Reg::Rax);
                         }
                         MonoGetFast::None => {
-                            // Standard 4-way IC Way 0 hot path (straight-line fallthrough!)
+                            // Standard compact 4-way IC Way 0 inline hot path (overflow/proto/way1..3
+                            // dispatch through shared `get_prop_thunk`, keeping per-site code tiny!
+                            // Warmed overflow sites compile directly into `MonoGetFast::OwnOverflow`.)
                             self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                             self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                             self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
@@ -1092,14 +1140,28 @@
             #[derive(Clone, Copy)]
             enum MonoSetFast {
                 None,
-                OwnInline { shape: u32, byte_off: i32 },
-                OwnOverflow { shape: u32, ov_idx: u32, byte_off: i32 },
+                OwnInline {
+                    shape: u32,
+                    byte_off: i32,
+                },
+                OwnOverflow {
+                    shape: u32,
+                    ov_idx: u32,
+                    byte_off: i32,
+                },
+                TransitionInline {
+                    old_shape: u32,
+                    new_shape: u32,
+                    slot: u16,
+                    byte_off: i32,
+                },
             }
             let mut mono_set = MonoSetFast::None;
             if prop_ic.state == 1 && prop_ic.shape_id != u32::MAX {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
-                if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                if !sh.may_have_own_accessor(atom)
                     && sh.lookup(atom) == Some(prop_ic.slot)
+                    && sh.is_writable(prop_ic.slot)
                 {
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
@@ -1125,6 +1187,48 @@
                         cell_ref.insert_mru(prop_ic.shape_id, prop_ic.shape_id, enc, 0);
                     }
                 }
+            } else if prop_ic.state == 2
+                && prop_ic.shape_id != u32::MAX
+                && prop_ic.target_shape_id != u32::MAX
+            {
+                let old_sh = self.vm.heap.shapes.get(prop_ic.shape_id);
+                let new_sh = self.vm.heap.shapes.get(prop_ic.target_shape_id);
+                if !old_sh.may_have_own_accessor(atom)
+                    && !new_sh.may_have_own_accessor(atom)
+                    && old_sh.proto == new_sh.proto
+                    && old_sh.lookup(atom).is_none()
+                    && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
+                    && new_sh.lookup(atom) == Some(prop_ic.slot)
+                    && (prop_ic.slot as usize) == old_sh.prop_order.len()
+                    && new_sh.is_writable(prop_ic.slot)
+                    && proto_chain_clean_for_transition(self.vm, prop_ic.shape_id, atom)
+                {
+                    if (prop_ic.slot as usize) < INLINE_SLOTS {
+                        let byte_off = 16 + (prop_ic.slot as i32) * 8;
+                        let enc = 0x4000_0000 | (byte_off as u32);
+                        cell_ref.insert_mru(
+                            prop_ic.shape_id,
+                            prop_ic.target_shape_id,
+                            enc,
+                            self.vm.proto_epoch,
+                        );
+                        mono_set = MonoSetFast::TransitionInline {
+                            old_shape: prop_ic.shape_id,
+                            new_shape: prop_ic.target_shape_id,
+                            slot: prop_ic.slot,
+                            byte_off,
+                        };
+                    } else {
+                        let ov_idx = (prop_ic.slot as usize - INLINE_SLOTS) as u32;
+                        let enc = 0xC000_0000 | (ov_idx * 8);
+                        cell_ref.insert_mru(
+                            prop_ic.shape_id,
+                            prop_ic.target_shape_id,
+                            enc,
+                            self.vm.proto_epoch,
+                        );
+                    }
+                }
             } else if prop_ic.state == 4 {
                 let n = (prop_ic.pic_len as usize).min(4);
                 for e in prop_ic.entries[..n].iter().rev() {
@@ -1132,8 +1236,9 @@
                         continue;
                     }
                     let sh = self.vm.heap.shapes.get(e.shape_id);
-                    if (!sh.has_own_accessor || sh.proto != INVALID_OBJ)
+                    if !sh.may_have_own_accessor(atom)
                         && sh.lookup(atom) == Some(e.slot)
+                        && sh.is_writable(e.slot)
                     {
                         let enc = if (e.slot as usize) < INLINE_SLOTS {
                             16u32 + (e.slot as u32) * 8
@@ -1174,6 +1279,34 @@
             self.a.mov32_rr(Reg::Rax, Reg::Rsi);
             self.a.shl_ri(Reg::Rax, 6);
             self.a.add_rr(Reg::Rax, Reg::R12);
+            // Fast path for `re.lastIndex = i32 >= 0` on clean `ObjKind::RegExp` (zero `set_prop_ic_at`!)
+            if atom == atoms::LAST_INDEX {
+                let not_re = self.a.create_label();
+                self.a.cmp_m8_i(Reg::Rax, 4, ObjKind::RegExp as u8);
+                self.a.jcc(Cc::Ne, not_re);
+                self.a
+                    .cmp_m32_i(Reg::Rax, 0, self.vm.heap.regexp_root_shape as i32);
+                self.a.jcc(Cc::Ne, cold_miss);
+                self.a.test_m8_i(Reg::Rax, 5, FLAG_FROZEN | FLAG_HAS_OWN_META);
+                self.a.jcc(Cc::Ne, cold_miss);
+                self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, cold_miss);
+                self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                self.a.jcc(Cc::S, cold_miss);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov32_rr(Reg::Rsi, Reg::Rsi); // arg2: oid
+                // arg3: Rdx already holds val_bits!
+                self.a
+                    .call_abs(loop_set_regexp_last_index as *const () as usize);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::E, done);
+                self.load_reg_canon(Reg::Rsi, obj_reg, Reg::Rcx);
+                self.load_reg_canon(Reg::Rdx, val_reg, Reg::Rcx);
+                self.a.jmp(cold_miss);
+                self.a.bind_label(not_re);
+            }
             self.a.movzx_rm16(Reg::Rcx, Reg::Rax, 4);
             self.a.test32_ri(Reg::Rcx, SET_PROP_KIND_FLAGS_MASK as i32);
             self.a.jcc(Cc::Ne, cold_miss);
@@ -1208,8 +1341,32 @@
                     self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
                     self.a.bind_label(done);
                 }
+                MonoSetFast::TransitionInline {
+                    old_shape,
+                    new_shape,
+                    slot,
+                    byte_off,
+                } => {
+                    // Ultra-fast straight-line monomorphic inline shape transition on hot page!
+                    self.a.cmp_m32_i(Reg::Rax, 0, old_shape as i32);
+                    self.a.jcc(Cc::Ne, cold_miss);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                    self.a
+                        .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
+                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.a.jcc(Cc::Ne, cold_miss);
+                    self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
+                    self.a.mov_mi32(Reg::Rax, 0, new_shape as i32);
+                    self.a.mov_r_imm32(Reg::Rcx, (slot as u32) + 1);
+                    self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
+                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.a.bind_label(done);
+                }
                 MonoSetFast::None => {
-                    // 4-way LoopSetPropIcCell Way 0 hot inline overwrite (no shape transition on Way 0 hot!)
+                    // Compact 4-way LoopSetPropIcCell Way 0 inline overwrite (transitions, overflow,
+                    // and way 1..3 dispatch through shared `set_prop_thunk`; warmed overflow &
+                    // inline-transition sites compile straight into `MonoSetFast::OwnOverflow` /
+                    // `TransitionInline`!).
                     self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
@@ -1230,7 +1387,8 @@
             self.emit_clear_cse_mask(set_slow_clear);
             self.emit_clear_cse_and_inline_on_slow(pc);
             // RSI = obj_bits, RDX = val_bits ALREADY intact across hot path!
-            self.a.mov_r_imm32(Reg::Rcx, ic_idx as u32);
+            let packed_atom_ic: u64 = ((atom.0 as u64) << 32) | (ic_idx as u64);
+            self.a.mov_r_imm64(Reg::Rcx, packed_atom_ic);
             self.a.mov_r_imm64(Reg::R8, self.site_val(pc));
             self.a.mov_r_imm64(Reg::R9, cell_ptr as u64);
             if self.cold_thunks.set_prop_thunk != 0 {
@@ -1240,6 +1398,7 @@
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
                 self.a.jcc(Cc::Ne, self.exc_lbl);
             } else {
+                self.a.mov32_rr(Reg::Rcx, Reg::Rcx);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a
                     .call_abs(loop_set_prop_fill_ic as *const () as usize);
