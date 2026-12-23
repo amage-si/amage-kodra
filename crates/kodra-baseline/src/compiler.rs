@@ -2226,6 +2226,11 @@ impl<'a> Emitter<'a> {
             self.a.jmp(no_int);
 
             self.a.bind_label(bail_gc);
+            // Only bail out for GC when `vm.jit_depth <= 1` (so unwinding reaches `jit_depth == 0`
+            // where `maybe_collect_garbage_safe()` can actually collect!). When `jit_depth > 1`, an
+            // outer JIT caller blocks GC anyway, so bailing out only traps the generator in `Interp`.
+            self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
+            self.a.jcc(Cc::A, no_gc);
             if self.plan.has_captured_locals && !self.chunk.is_async {
                 self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
                 self.a.jcc(Cc::Ne, no_gc);
@@ -4588,7 +4593,11 @@ impl<'a> Emitter<'a> {
                 }
 
                 // Global 4096-entry 2-way-compatible megamorphic PropStubCache probe (`RDX` = obj_addr, `R9` = shape_id)
+                // Gate on `cell.shapes[3] != u32::MAX` so cold/mono/poly sites ALWAYS call `slow` first
+                // to warm BOTH `PropIcCell` (Way 0..3) AND `chunk.prop_ics[ic_idx]` for Tier-2/Tier-3!
                 self.a.bind_label(stub_probe);
+                self.a.cmp_m32_i(Reg::R8, 12, -1);
+                self.a.jcc(Cc::E, slow);
                 self.a.imul32_rri(Reg::Rax, Reg::R9, PROP_STUB_HASH_MULT);
                 self.a.xor32_ri(Reg::Rax, atom.0 as i32);
                 if PROP_STUB_SHIFTED_2WAY {
