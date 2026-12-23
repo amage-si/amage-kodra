@@ -3,7 +3,7 @@
 
 use crate::builtins::{get_prop_attrs, set_prop_attrs, to_string_checked};
 use crate::heap::{
-    map_key_hash, ArrayBufferData, DataViewData, MapData, ObjKind, SetData, TypedArrayData,
+    ArrayBufferData, DataViewData, MapData, ObjKind, SetData, TypedArrayData,
 };
 use crate::value::Value;
 use crate::vm::Vm;
@@ -505,16 +505,7 @@ fn clone_value(
             for (k, v) in entries {
                 let ck = clone_value(vm, k, seen, transfer_set, depth + 1)?;
                 let cv = clone_value(vm, v, seen, transfer_set, depth + 1)?;
-                let kh = map_key_hash(&vm.heap, ck);
-                let m = &mut vm.heap.maps[new_mid];
-                if let Some(&idx) = m.index.get(&kh) {
-                    m.entries[idx].1 = cv;
-                } else {
-                    let idx = m.entries.len();
-                    m.entries.push((ck, cv));
-                    m.index.insert(kh, idx);
-                    m.live_count += 1;
-                }
+                crate::builtins::fast_map_set(vm, new_mid, ck, cv);
             }
             Ok(new_val)
         }
@@ -533,14 +524,7 @@ fn clone_value(
 
             for item in items {
                 let ci = clone_value(vm, item, seen, transfer_set, depth + 1)?;
-                let kh = map_key_hash(&vm.heap, ci);
-                let s = &mut vm.heap.sets[new_sid];
-                if !s.index.contains_key(&kh) {
-                    let idx = s.items.len();
-                    s.items.push(ci);
-                    s.index.insert(kh, idx);
-                    s.live_count += 1;
-                }
+                crate::builtins::fast_set_add(vm, new_sid, ci);
             }
             Ok(new_val)
         }

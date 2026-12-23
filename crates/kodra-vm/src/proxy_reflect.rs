@@ -10,7 +10,7 @@ use crate::builtins::{
     SYM_ITERATOR, SYM_TO_STRING_TAG,
 };
 use crate::heap::{
-    map_key_hash, BoundFnData, NativeFnPtr, ObjKind, TypedArrayKind, FLAG_ARGUMENTS, FLAG_FROZEN,
+    BoundFnData, NativeFnPtr, ObjKind, TypedArrayKind, FLAG_ARGUMENTS, FLAG_FROZEN,
     FLAG_HAS_OWN_META, FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, NO_EXTRA,
 };
 use crate::shape::{ShapeId, INVALID_OBJ};
@@ -1501,9 +1501,8 @@ fn lookup_internal_key_order(vm: &Vm, oid: u32) -> Option<usize> {
         return None;
     }
     let kv = Value::from_int(oid as i32);
-    let kh = map_key_hash(&vm.heap, kv);
     let m = &vm.heap.maps[map_obj.extra as usize];
-    let order_oid = m.index.get(&kh).map(|&idx| m.entries[idx].1)?.as_obj_id()?;
+    let order_oid = m.get_val(&vm.heap, kv)?.as_obj_id()?;
     Some(vm.heap.objects[order_oid as usize].extra as usize)
 }
 
@@ -3772,8 +3771,7 @@ fn is_registered_symbol(vm: &Vm, sym: Value) -> bool {
     if obj.kind != ObjKind::Map {
         return false;
     }
-    let kh = map_key_hash(&vm.heap, sym);
-    vm.heap.maps[obj.extra as usize].index.contains_key(&kh)
+    vm.heap.maps[obj.extra as usize].has_val(&vm.heap, sym)
 }
 
 /// ECMA-262 §7.2.15 `CanBeHeldWeakly(v)`: Objects and non-registered Symbols (ES2023).
@@ -5084,17 +5082,7 @@ fn store_boxed_primitive_shared(vm: &mut Vm, oid: u32, prim: Value) {
     };
     let map_extra = vm.heap.objects[map_oid as usize].extra as usize;
     let kv = Value::from_int(oid as i32);
-    let kh = map_key_hash(&vm.heap, kv);
-    let m = &mut vm.heap.maps[map_extra];
-    if let Some(&idx) = m.index.get(&kh) {
-        m.entries[idx].1 = prim;
-    } else {
-        let idx = m.entries.len();
-        m.entries.push((kv, prim));
-        m.index.insert(kh, idx);
-        m.live_count += 1;
-    }
-    vm.heap.write_barrier_map(map_extra as u32, Value::EMPTY, prim);
+    crate::builtins::fast_map_set(vm, map_extra, kv, prim);
 }
 
 fn capture_shared_vm_stores(vm: &Vm) -> [Option<(Atom, Value)>; 3] {

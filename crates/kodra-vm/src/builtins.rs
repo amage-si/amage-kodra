@@ -19352,11 +19352,9 @@ fn get_map_id(vm: &mut Vm, this: Value) -> Result<usize, Value> {
 pub(crate) const MAP_SMALL_LINEAR_LIMIT: usize = 16;
 
 /// Post-merge toggle for Option-B zero-`HashMap` small `Map`/`Set`s (`<= MAP_SMALL_LINEAR_LIMIT`).
-/// ALL read/delete/update paths in `builtins.rs` and `jit_fastpaths.rs` ALREADY handle
-/// `index.is_empty()` linearly (tested directly in `r2_vm_builtins_perf.rs`). Kept `false` on
-/// isolated branch `r2-vm-builtins` until `proxy_reflect.rs` / `web_apis/clone_base64.rs` are
-/// updated alongside `r2-vm-core` at merge (flip `false -> true` in 1 line at merge!).
-pub(crate) const USE_LAZY_SMALL_MAP_INDEX: bool = false;
+/// Enabled atomically post-merge after `proxy_reflect.rs` and `web_apis/clone_base64.rs` migrated
+/// to `MapData`/`SetData` / `fast_map_*` / `fast_set_*` linear-aware helpers.
+pub(crate) const USE_LAZY_SMALL_MAP_INDEX: bool = true;
 
 /// Exact ECMA-262 `SameValueZero` equality for linear-scan small `Map`/`Set` (`index.is_empty()`).
 #[inline(always)]

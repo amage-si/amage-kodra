@@ -23171,6 +23171,7 @@ impl Vm {
                 let saved = &ckpt.maps[i];
                 if !prefix_intact
                     || cur.live_count != saved.live_count
+                    || cur.index.len() != saved.index.len()
                     || cur.entries != saved.entries
                 {
                     cur.clone_from(saved);
@@ -23188,6 +23189,7 @@ impl Vm {
                 let saved = &ckpt.sets[i];
                 if !prefix_intact
                     || cur.live_count != saved.live_count
+                    || cur.index.len() != saved.index.len()
                     || cur.items != saved.items
                 {
                     cur.clone_from(saved);
