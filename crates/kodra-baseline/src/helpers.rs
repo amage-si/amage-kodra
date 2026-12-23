@@ -8,7 +8,7 @@ use crate::gen_compiler::{
     BaselineGenFn, GEN_STATUS_BAILOUT, GEN_STATUS_RETURN, GEN_STATUS_YIELD,
 };
 use kodra_ast::{atoms, Atom};
-use kodra_bytecode::Op;
+use kodra_bytecode::{Constant, Op};
 use kodra_vm::heap::{
     GeneratorData, GeneratorState, IterKind, JsObject, NativeFnPtr, ObjKind, UpvalueState,
     NO_EXTRA, NO_OVERFLOW, STR_INTERN_MAX_LEN,
@@ -28,8 +28,9 @@ use kodra_vm::jit_fastpaths::{
 };
 use kodra_vm::{
     jit_helpers, ConstructIcCell, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_HAS_OWN_META,
-    FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_EXCEPTION_BITS,
-    MAX_DENSE_ARRAY_LEN, PROP_STUB_MISSING, SHAPE_ATTR_DEFAULT, SHAPE_ATTR_WRITABLE,
+    FLAG_IS_PROTO, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS, JIT_ENTRY_FLAG_ASYNC_OR_GEN,
+    JIT_ENTRY_FLAG_CLASS_CTOR, JIT_EXCEPTION_BITS, MAX_DENSE_ARRAY_LEN, PROP_STUB_MISSING,
+    SHAPE_ATTR_DEFAULT, SHAPE_ATTR_WRITABLE,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -61,6 +62,10 @@ pub const FUSED_YS_FALLBACK: u32 = 4;
 /// Mask of `JsObject.flags` bits that disqualify an object from direct in-place `SetProp` IC writes.
 pub const SET_PROP_FORBIDDEN_FLAGS: u8 =
     FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS;
+
+/// Sentinel `ShapeId` cached in `PropIcCell.shapes[w]` for `TAG_STR` primitive method lookups
+/// (`str.substr`, `str.slice`, `str.indexOf`, `str.charCodeAt`, etc., guarded by `vm.proto_epoch`).
+pub const STRING_PROTO_SENTINEL_SHAPE: u32 = u32::MAX - 1;
 
 /// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `SetProp` IC.
 pub const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 8) | 0x00FF;
@@ -461,6 +466,80 @@ extern "C" fn baseline_str_includes_method(
     Value::from_bool(Value::from_bits(idx_bits).as_int_unchecked() != -1).bits()
 }
 
+/// 2-arg `Math.max(a, b)` fast path (`TAG_INT` / `f64`, exact ECMA-262 `-0.0` & `NaN` semantics).
+extern "C" fn baseline_math_max2_method(_vm: *mut Vm, _this: u64, a_bits: u64, b_bits: u64) -> u64 {
+    let a = Value::from_bits(a_bits);
+    let b = Value::from_bits(b_bits);
+    if a.is_int() && b.is_int() {
+        let ai = a.as_int_unchecked();
+        let bi = b.as_int_unchecked();
+        return if ai >= bi { a_bits } else { b_bits };
+    }
+    let af = if a.is_int() {
+        a.as_int_unchecked() as f64
+    } else if a.is_f64() {
+        f64::from_bits(a_bits)
+    } else {
+        return Value::EMPTY.bits();
+    };
+    let bf = if b.is_int() {
+        b.as_int_unchecked() as f64
+    } else if b.is_f64() {
+        f64::from_bits(b_bits)
+    } else {
+        return Value::EMPTY.bits();
+    };
+    if af.is_nan() || bf.is_nan() {
+        return Value::from_f64(f64::NAN).bits();
+    }
+    if af > bf {
+        a_bits
+    } else if bf > af {
+        b_bits
+    } else if af == 0.0 && af.is_sign_negative() && bf.is_sign_positive() {
+        b_bits
+    } else {
+        a_bits
+    }
+}
+
+/// 2-arg `Math.min(a, b)` fast path (`TAG_INT` / `f64`, exact ECMA-262 `-0.0` & `NaN` semantics).
+extern "C" fn baseline_math_min2_method(_vm: *mut Vm, _this: u64, a_bits: u64, b_bits: u64) -> u64 {
+    let a = Value::from_bits(a_bits);
+    let b = Value::from_bits(b_bits);
+    if a.is_int() && b.is_int() {
+        let ai = a.as_int_unchecked();
+        let bi = b.as_int_unchecked();
+        return if ai <= bi { a_bits } else { b_bits };
+    }
+    let af = if a.is_int() {
+        a.as_int_unchecked() as f64
+    } else if a.is_f64() {
+        f64::from_bits(a_bits)
+    } else {
+        return Value::EMPTY.bits();
+    };
+    let bf = if b.is_int() {
+        b.as_int_unchecked() as f64
+    } else if b.is_f64() {
+        f64::from_bits(b_bits)
+    } else {
+        return Value::EMPTY.bits();
+    };
+    if af.is_nan() || bf.is_nan() {
+        return Value::from_f64(f64::NAN).bits();
+    }
+    if af < bf {
+        a_bits
+    } else if bf < af {
+        b_bits
+    } else if af == 0.0 && af.is_sign_positive() && bf.is_sign_negative() {
+        b_bits
+    } else {
+        a_bits
+    }
+}
+
 /// Atomic 2-arg `Array.prototype.push(a, b)` delegating through `jit_array_push1_fast` so
 /// sentinel `extra == 0` / lazy empty arrays remain 100% safe and never half-push.
 extern "C" fn baseline_array_push2_method(
@@ -548,6 +627,20 @@ pub extern "C" fn baseline_call_ic_resolve_native(
         vm_ref.interner.resolve(na) == "join"
             && vm_ref.heap.array_proto != INVALID_OBJ
             && vm_ref.heap.get_own_prop(vm_ref.heap.array_proto, na) == Some(callee_val)
+    };
+    let is_math_fn = |name: &str| -> bool {
+        let Some(na) = native_name else { return false };
+        if vm_ref.interner.resolve(na) != name {
+            return false;
+        }
+        let Some(math_atom) = vm_ref.interner.lookup("Math") else {
+            return false;
+        };
+        vm_ref
+            .get_global(math_atom)
+            .and_then(Value::as_obj_id)
+            .and_then(|m| vm_ref.heap.get_own_prop(m, na))
+            == Some(callee_val)
     };
     let hit: Option<usize> = if is_method {
         match argc {
@@ -682,6 +775,10 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(jit_str_replace_all_fast as *const () as usize)
                 } else if is_wm_proto_fn(atoms::SET_FN) {
                     Some(baseline_weak_map_set_method as *const () as usize)
+                } else if is_math_fn("max") {
+                    Some(baseline_math_max2_method as *const () as usize)
+                } else if is_math_fn("min") {
+                    Some(baseline_math_min2_method as *const () as usize)
                 } else {
                     None
                 }
@@ -734,13 +831,17 @@ pub extern "C" fn baseline_create_closure_arrow_no_uv(vm: *mut Vm, target_chunk:
     Value::from_obj_id(oid).bits()
 }
 
-/// 4-way runtime inline cache cell for `Op::GetProp` (supports inline own, overflow own, & prototype).
-/// Fits in a single 64-byte L1 cache line (56 bytes) with a shared `epoch` for prototype ways!
+/// 4-way runtime inline cache cell for `Op::GetProp` (inline own, overflow own, proto data,
+/// cached proto `TAG_OBJ` method constant, & direct proto getter). Fits in an exact 64-byte L1 line!
 ///
 /// Encoding of `offs[w]`:
-/// - `bit 31 == 0 && bit 30 == 0`: inline own slot byte offset (`16..=56`).
-/// - `bit 31 == 1`: overflow own slot byte offset = `off & 0x7FFF_FFFF`.
-/// - `bit 30 == 1`: prototype property lookup (`slot = off & 0x3FFF_FFFF`, guarded by `vm.proto_epoch == epoch`).
+/// - `0x0000_0000 | byte_off`: inline own slot byte offset (`16..=56`).
+/// - `0x8000_0000 | ov_idx`: overflow own slot element index (`ov_idx = off & 0x7FFF_FFFF`).
+/// - `0x4000_0000 | slot`: prototype data/missing lookup (guarded by `vm.proto_epoch == epoch`).
+/// - `0x6000_0000`: cached prototype `TAG_OBJ` callable constant (`proto_oids[w] = fn_oid`,
+///   guarded by `vm.ic_valid_epoch == getter_epoch`).
+/// - `0xC000_0000 | getter_chunk_idx`: prototype JS getter direct call (`proto_oids[w] = getter_oid`,
+///   guarded by `vm.ic_valid_epoch == getter_epoch`).
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct PropIcCell {
@@ -748,13 +849,15 @@ pub struct PropIcCell {
     pub offs: [u32; 4],
     pub proto_oids: [u32; 4],
     pub epoch: u64,
+    pub getter_epoch: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<PropIcCell>() == 56);
+const _: () = assert!(std::mem::size_of::<PropIcCell>() == 64);
 const _: () = assert!(std::mem::offset_of!(PropIcCell, shapes) == 0);
 const _: () = assert!(std::mem::offset_of!(PropIcCell, offs) == 16);
 const _: () = assert!(std::mem::offset_of!(PropIcCell, proto_oids) == 32);
 const _: () = assert!(std::mem::offset_of!(PropIcCell, epoch) == 48);
+const _: () = assert!(std::mem::offset_of!(PropIcCell, getter_epoch) == 56);
 
 impl PropIcCell {
     pub const EMPTY: Self = Self {
@@ -762,14 +865,15 @@ impl PropIcCell {
         offs: [0; 4],
         proto_oids: [u32::MAX; 4],
         epoch: 0,
+        getter_epoch: u64::MAX,
     };
 
     #[inline(always)]
     fn insert_mru(&mut self, shape: u32, off: u32, proto_oid: u32, epoch: u64) {
-        if (off & 0x4000_0000) != 0 && self.epoch != epoch {
-            // Prototype epoch bumped: invalidate any stale prototype entries before updating `self.epoch`.
+        if (off & 0xE000_0000) == 0x4000_0000 && self.epoch != epoch {
+            // Prototype epoch bumped: invalidate any stale prototype data/missing entries.
             for i in 0..4 {
-                if (self.offs[i] & 0x4000_0000) != 0 {
+                if (self.offs[i] & 0xE000_0000) == 0x4000_0000 {
                     self.shapes[i] = u32::MAX;
                     self.offs[i] = 0;
                     self.proto_oids[i] = u32::MAX;
@@ -794,6 +898,44 @@ impl PropIcCell {
         self.shapes[0] = shape;
         self.offs[0] = off;
         self.proto_oids[0] = proto_oid;
+    }
+
+    #[inline(always)]
+    fn insert_ic_epoch_mru(
+        &mut self,
+        shape: u32,
+        off: u32,
+        target_oid: u32,
+        ic_valid_epoch: u64,
+    ) {
+        if self.getter_epoch != ic_valid_epoch {
+            for i in 0..4 {
+                let tag = self.offs[i] & 0xE000_0000;
+                if (self.offs[i] & 0xC000_0000) == 0xC000_0000 || tag == 0x6000_0000 {
+                    self.shapes[i] = u32::MAX;
+                    self.offs[i] = 0;
+                    self.proto_oids[i] = u32::MAX;
+                }
+            }
+            self.getter_epoch = ic_valid_epoch;
+        }
+        let pos = if self.shapes[0] == shape {
+            0
+        } else if self.shapes[1] == shape {
+            1
+        } else if self.shapes[2] == shape {
+            2
+        } else {
+            3
+        };
+        for i in (1..=pos).rev() {
+            self.shapes[i] = self.shapes[i - 1];
+            self.offs[i] = self.offs[i - 1];
+            self.proto_oids[i] = self.proto_oids[i - 1];
+        }
+        self.shapes[0] = shape;
+        self.offs[0] = off;
+        self.proto_oids[0] = target_oid;
     }
 }
 
@@ -1026,6 +1168,164 @@ impl Drop for ObjLitIcCell {
     }
 }
 
+/// Maximum child generator registers handled by the inline x86-64 `FusedYsIcCell` fast path.
+pub const INLINE_YS_MAX_REGS: usize = 64;
+/// `FusedYsIcCell.flags` bit 0: child generator is strict/arrow (no sloppy `this` boxing needed).
+pub const FUSED_YS_FLAG_STRICT_OR_ARROW: u32 = 1 << 0;
+/// `FusedYsIcCell.flags` bit 1: child generator prologue has non-zero `empty`/`this`/`undef` masks.
+pub const FUSED_YS_FLAG_HAS_MASKS: u32 = 1 << 1;
+
+/// Per-site monomorphic inline cache for fused `Call`/`CallThis` + `Op::YieldStar` inside
+/// `CompileMode::Generator`. Cache line 0 (`0..64`) holds all hot guard & direct-call fields;
+/// cache line 1 (`64..104`) is only touched on cold yield materialization or prologue masks.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FusedYsIcCell {
+    pub ic_valid_epoch: u64,          // 0
+    pub callee_bits: u64,             // 8
+    pub expected_proto_val_bits: u64, // 16
+    pub fn_addr: u64,                 // 24
+    pub uv_ptr: u64,                  // 32
+    pub callee_oid: u32,              // 40
+    pub callee_shape: u32,            // 44
+    pub init_pc: u32,                 // 48
+    pub flags: u32,                   // 52
+    pub req_regs: u16,                // 56
+    pub param_count: u16,             // 58
+    pub proto_byte_off: u32,          // 60 (0 if absent; 16 + slot*8 if inline)
+    pub child_chunk: u32,             // 64
+    pub child_gen_proto: u32,         // 68
+    pub child_gen_shape: u32,         // 72
+    pub _pad: u32,                    // 76
+    pub empty_reg_mask: u64,          // 80
+    pub this_reg_mask: u64,           // 88
+    pub undef_param_mask: u64,        // 96
+}
+
+const _: () = assert!(std::mem::size_of::<FusedYsIcCell>() == 104);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, ic_valid_epoch) == 0);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, callee_bits) == 8);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, expected_proto_val_bits) == 16);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, fn_addr) == 24);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, uv_ptr) == 32);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, callee_oid) == 40);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, callee_shape) == 44);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, init_pc) == 48);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, flags) == 52);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, req_regs) == 56);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, param_count) == 58);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, proto_byte_off) == 60);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, empty_reg_mask) == 80);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, this_reg_mask) == 88);
+const _: () = assert!(std::mem::offset_of!(FusedYsIcCell, undef_param_mask) == 96);
+
+impl FusedYsIcCell {
+    pub const EMPTY: Self = Self {
+        ic_valid_epoch: u64::MAX,
+        callee_bits: Value::EMPTY.bits(),
+        expected_proto_val_bits: 0,
+        fn_addr: 0,
+        uv_ptr: 0,
+        callee_oid: INVALID_OBJ,
+        callee_shape: u32::MAX,
+        init_pc: 0,
+        flags: 0,
+        req_regs: 0,
+        param_count: 0,
+        proto_byte_off: 0,
+        child_chunk: u32::MAX,
+        child_gen_proto: INVALID_OBJ,
+        child_gen_shape: u32::MAX,
+        _pad: 0,
+        empty_reg_mask: 0,
+        this_reg_mask: 0,
+        undef_param_mask: 0,
+    };
+}
+
+/// Out-parameter bundle passed in `R9` to `baseline_gen_call_yield_star_fill_ic`.
+#[repr(C)]
+pub struct FusedYsCallOut {
+    pub status_and_argc: u64,
+    pub cell_ptr: *mut FusedYsIcCell,
+}
+
+const _: () = assert!(std::mem::offset_of!(FusedYsCallOut, status_and_argc) == 0);
+const _: () = assert!(std::mem::offset_of!(FusedYsCallOut, cell_ptr) == 8);
+
+/// Open-addressed `str_id` hash table for O(1) interned-string `switch` dispatch in `kodra-baseline`.
+/// Guarded by `vm.heap.total_gc_runs == gc_gen` (which bumps on every GC AND every `RequestCheckpoint::restore`!).
+/// Each slot holds `(case_idx << 32) | sid` (`u64::MAX` = empty).
+#[repr(C)]
+pub struct StrSwitchCell {
+    pub gc_gen: u64,
+    pub table_ptr: *mut u64,
+    pub mask: u32,
+    pub num_cases: u32,
+    pub chunk_idx: u32,
+    pub _pad: u32,
+    pub const_indices: Box<[u32]>,
+    pub table_buf: Box<[u64]>,
+}
+
+const _: () = assert!(std::mem::offset_of!(StrSwitchCell, gc_gen) == 0);
+const _: () = assert!(std::mem::offset_of!(StrSwitchCell, table_ptr) == 8);
+const _: () = assert!(std::mem::offset_of!(StrSwitchCell, mask) == 16);
+
+impl StrSwitchCell {
+    pub fn new(chunk_idx: u32, const_indices: &[u32]) -> Self {
+        let n = const_indices.len();
+        let table_len = (n.saturating_mul(2)).next_power_of_two().clamp(8, 256);
+        let mut table_buf = vec![u64::MAX; table_len].into_boxed_slice();
+        let table_ptr = table_buf.as_mut_ptr();
+        Self {
+            gc_gen: u64::MAX,
+            table_ptr,
+            mask: (table_len - 1) as u32,
+            num_cases: n as u32,
+            chunk_idx,
+            _pad: 0,
+            const_indices: const_indices.to_vec().into_boxed_slice(),
+            table_buf,
+        }
+    }
+}
+
+/// Lazy / post-GC initializer for `StrSwitchCell`.
+#[cold]
+pub extern "C" fn baseline_str_switch_init(vm: *mut Vm, cell_ptr: *mut StrSwitchCell) {
+    let vm_ref = unsafe { &mut *vm };
+    let cell = unsafe { &mut *cell_ptr };
+    cell.table_buf.fill(u64::MAX);
+    cell.table_ptr = cell.table_buf.as_mut_ptr();
+    let mask = cell.mask as usize;
+    let chunk_idx = cell.chunk_idx as usize;
+    for (case_idx, &ci) in cell.const_indices.iter().enumerate() {
+        let sid = {
+            let Some(Constant::Str(s)) = vm_ref
+                .program
+                .chunks
+                .get(chunk_idx)
+                .and_then(|c| c.consts.get(ci as usize))
+            else {
+                continue;
+            };
+            let s_owned = s.clone();
+            vm_ref.heap.alloc_str(&s_owned)
+        };
+        let mut slot = ((sid.wrapping_mul(0x9E37_79B1)) >> 16) as usize & mask;
+        loop {
+            if cell.table_buf[slot] == u64::MAX {
+                cell.table_buf[slot] = ((case_idx as u64) << 32) | (sid as u64);
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+    cell.gc_gen = vm_ref.heap.total_gc_runs as u64;
+}
+
 // ============================================================================
 // Lifetime-safe `BaselineGenFn` Registry & Lock-Free Thread-Local Fast Cache
 // ============================================================================
@@ -1035,10 +1335,16 @@ static GEN_REG_DROP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const FUSED_FLAG_STRICT_OR_ARROW: u8 = 1 << 0;
 const FUSED_FLAG_NEEDS_ACTIVE_STACK: u8 = 1 << 1;
+const FUSED_FLAG_HAS_CAPTURED_LOCALS: u8 = 1 << 2;
+
+#[inline(always)]
+fn vm_ckpt_epoch(vm: &Vm) -> u64 {
+    vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores)
+}
 
 struct GenRegTable {
-    by_key: HashMap<(usize, usize), (usize, u16, u64)>,
-    by_token: HashMap<u64, (usize, usize)>,
+    by_key: HashMap<(u64, usize), (usize, u16, u64)>,
+    by_token: HashMap<u64, (u64, usize)>,
 }
 
 fn gen_registry() -> &'static Mutex<GenRegTable> {
@@ -1056,7 +1362,7 @@ const GEN_TL_CACHE_MASK: usize = GEN_TL_CACHE_LEN - 1;
 
 #[derive(Clone, Copy)]
 struct GenTlCacheSlot {
-    vm_key: usize,
+    vm_id: u64,
     code_key: usize,
     drop_epoch: u64,
     fn_addr: usize,
@@ -1065,7 +1371,7 @@ struct GenTlCacheSlot {
 
 impl GenTlCacheSlot {
     const EMPTY: Self = Self {
-        vm_key: 0,
+        vm_id: 0,
         code_key: 0,
         drop_epoch: 0,
         fn_addr: 0,
@@ -1078,7 +1384,8 @@ const FUSED_CALLEE_CACHE_MASK: usize = FUSED_CALLEE_CACHE_LEN - 1;
 
 #[derive(Clone, Copy)]
 struct FusedCalleeSlot {
-    vm_key: usize,
+    vm_id: u64,
+    ckpt_epoch: u64,
     ic_valid_epoch: u64,
     drop_epoch: u64,
     acc_len: usize,
@@ -1103,7 +1410,8 @@ struct FusedCalleeSlot {
 
 impl FusedCalleeSlot {
     const EMPTY: Self = Self {
-        vm_key: 0,
+        vm_id: 0,
+        ckpt_epoch: u64::MAX,
         ic_valid_epoch: u64::MAX,
         drop_epoch: 0,
         acc_len: usize::MAX,
@@ -1127,7 +1435,8 @@ impl FusedCalleeSlot {
 
 #[derive(Clone, Copy)]
 struct GenProtoCleanCache {
-    vm_key: usize,
+    vm_id: u64,
+    ckpt_epoch: u64,
     gen_proto: u32,
     proto_epoch: u64,
     acc_len: usize,
@@ -1137,7 +1446,8 @@ struct GenProtoCleanCache {
 
 impl GenProtoCleanCache {
     const EMPTY: Self = Self {
-        vm_key: 0,
+        vm_id: 0,
+        ckpt_epoch: u64::MAX,
         gen_proto: INVALID_OBJ,
         proto_epoch: u64::MAX,
         acc_len: usize::MAX,
@@ -1211,43 +1521,48 @@ impl ActiveYsTag {
 ///   proto_epoch, owner_root_oid)`, verified live/Completed/unmodified before reuse, flushed when
 ///   `owner_root_oid` completes, and marks dirty cards on in-place reuse.
 struct InternalYsPool {
-    vm_key: usize,
+    vm_id: u64,
+    ckpt_epoch: u64,
     gc_gen: u64,
     proto_epoch: u64,
     idle_len: usize,
     idle: [IdleYsEntry; INTERNAL_YS_POOL_LEN],
-    active_tags: [ActiveYsTag; INTERNAL_YS_TAG_LEN],
     regs_pool: Vec<Vec<Value>>,
 }
 
 impl InternalYsPool {
     const fn new() -> Self {
         Self {
-            vm_key: 0,
+            vm_id: 0,
+            ckpt_epoch: u64::MAX,
             gc_gen: u64::MAX,
             proto_epoch: u64::MAX,
             idle_len: 0,
             idle: [IdleYsEntry::EMPTY; INTERNAL_YS_POOL_LEN],
-            active_tags: [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN],
             regs_pool: Vec::new(),
         }
     }
 
     #[inline(always)]
-    fn stamp(vm_key: usize, gc_gen: u64, proto_epoch: u64) -> u64 {
-        (vm_key as u64)
+    fn stamp(vm_id: u64, ckpt_epoch: u64, gc_gen: u64, proto_epoch: u64) -> u64 {
+        vm_id
+            ^ ckpt_epoch.wrapping_mul(0x94D0_49BB_1331_11EB)
             ^ gc_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ proto_epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9)
     }
 
     #[inline(always)]
-    fn sync_epoch(&mut self, vm_key: usize, gc_gen: u64, proto_epoch: u64) {
-        if self.vm_key != vm_key || self.gc_gen != gc_gen || self.proto_epoch != proto_epoch {
-            self.vm_key = vm_key;
+    fn sync_epoch(&mut self, vm_id: u64, ckpt_epoch: u64, gc_gen: u64, proto_epoch: u64) {
+        if self.vm_id != vm_id
+            || self.ckpt_epoch != ckpt_epoch
+            || self.gc_gen != gc_gen
+            || self.proto_epoch != proto_epoch
+        {
+            self.vm_id = vm_id;
+            self.ckpt_epoch = ckpt_epoch;
             self.gc_gen = gc_gen;
             self.proto_epoch = proto_epoch;
             self.idle_len = 0;
-            self.active_tags = [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN];
         }
     }
 
@@ -1312,6 +1627,10 @@ thread_local! {
         const { [const { Cell::new(ActiveGenFrame::EMPTY) }; ACTIVE_GEN_STACK_LEN] };
     static ACTIVE_GEN_SP: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_GEN_ROOT_OID: Cell<u32> = const { Cell::new(INVALID_OBJ) };
+    static PENDING_YS_CHILD_BITS: Cell<u64> = const { Cell::new(Value::EMPTY.bits()) };
+    static FAST_YS_SLOT: Cell<ActiveYsTag> = const { Cell::new(ActiveYsTag::EMPTY) };
+    static ACTIVE_YS_TAGS: [Cell<ActiveYsTag>; INTERNAL_YS_TAG_LEN] =
+        const { [const { Cell::new(ActiveYsTag::EMPTY) }; INTERNAL_YS_TAG_LEN] };
     static INTERNAL_YS_POOL: RefCell<InternalYsPool> = const { RefCell::new(InternalYsPool::new()) };
     static LAZY_PENDING_UPVALUES: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
 }
@@ -1384,7 +1703,8 @@ fn alloc_sync_gen_for_yield_star(
     is_yield_internal: bool,
 ) -> (u32, bool) {
     let is_simple = saved_upvalues.is_empty() && yield_star_iter.is_none();
-    let vm_key = vm_ref.prop_stub_cache_ptr as usize;
+    let vm_id = vm_ref.vm_instance_id;
+    let ckpt_epoch = vm_ckpt_epoch(vm_ref);
     let gc_gen = vm_ref.heap.total_gc_runs as u64;
     let proto_epoch = vm_ref.proto_epoch;
 
@@ -1396,47 +1716,82 @@ fn alloc_sync_gen_for_yield_star(
             INVALID_OBJ
         };
 
-        // Fast path 1: zero-allocation O(1) in-place reuse of ANY completed internal `yield*` child!
+        // Fast path 0 & 1: zero-allocation O(1) in-place reuse of a completed internal `yield*` child!
+        // Fast path 0 checks the 1-entry `FAST_YS_SLOT` Cell directly (ZERO `RefCell::borrow_mut()`,
+        // ZERO `sync_epoch`, ZERO loop scan!) for the dominant 1-deep ping-pong pattern!
         if root_oid != INVALID_OBJ {
-            let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
-            let reused = INTERNAL_YS_POOL.with(|cell| {
-                let mut pool = cell.borrow_mut();
-                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
-                let mut found: Option<(u32, u32)> = None;
-                for i in (0..pool.idle_len).rev() {
-                    let e = pool.idle[i];
-                    if e.owner_root_oid == root_oid {
-                        pool.idle_len -= 1;
-                        pool.idle[i] = pool.idle[pool.idle_len];
-                        let oid_u = e.oid as usize;
-                        let gid_u = e.gid as usize;
-                        if oid_u < vm_ref.heap.objects.len()
-                            && gid_u < vm_ref.heap.generators.len()
-                        {
-                            let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
-                            let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
-                            if obj.kind == ObjKind::Generator
-                                && obj.extra == e.gid
-                                && obj.slot_len == 0
-                                && obj.overflow == NO_OVERFLOW
-                                && obj.flags == 0
-                                && g.state == GeneratorState::Completed
-                                && g.saved_regs.is_empty()
+            let stamp = InternalYsPool::stamp(vm_id, ckpt_epoch, gc_gen, proto_epoch);
+            let mut reused: Option<(u32, u32)> = None;
+            let fast = FAST_YS_SLOT.with(|c| {
+                let f = c.get();
+                if f.oid != INVALID_OBJ && f.owner_root_oid == root_oid && f.stamp == stamp {
+                    c.set(ActiveYsTag::EMPTY);
+                    Some(f)
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = fast {
+                let oid_u = f.oid as usize;
+                let gid_u = f.gid as usize;
+                if oid_u < vm_ref.heap.objects.len() && gid_u < vm_ref.heap.generators.len() {
+                    let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
+                    let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
+                    if obj.kind == ObjKind::Generator
+                        && obj.extra == f.gid
+                        && obj.slot_len == 0
+                        && obj.overflow == NO_OVERFLOW
+                        && obj.flags == 0
+                        && g.state == GeneratorState::Completed
+                        && g.saved_regs.is_empty()
+                    {
+                        ACTIVE_YS_TAGS.with(|t| t[oid_u & INTERNAL_YS_TAG_MASK].set(f));
+                        reused = Some((f.oid, f.gid));
+                    }
+                }
+            }
+            if reused.is_none() {
+                reused = INTERNAL_YS_POOL.with(|cell| {
+                    let mut pool = cell.borrow_mut();
+                    pool.sync_epoch(vm_id, ckpt_epoch, gc_gen, proto_epoch);
+                    let mut found: Option<(u32, u32)> = None;
+                    for i in (0..pool.idle_len).rev() {
+                        let e = pool.idle[i];
+                        if e.owner_root_oid == root_oid {
+                            pool.idle_len -= 1;
+                            pool.idle[i] = pool.idle[pool.idle_len];
+                            let oid_u = e.oid as usize;
+                            let gid_u = e.gid as usize;
+                            if oid_u < vm_ref.heap.objects.len()
+                                && gid_u < vm_ref.heap.generators.len()
                             {
-                                pool.active_tags[oid_u & INTERNAL_YS_TAG_MASK] = ActiveYsTag {
-                                    oid: e.oid,
-                                    gid: e.gid,
-                                    owner_root_oid: root_oid,
-                                    stamp,
-                                };
-                                found = Some((e.oid, e.gid));
-                                break;
+                                let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
+                                let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
+                                if obj.kind == ObjKind::Generator
+                                    && obj.extra == e.gid
+                                    && obj.slot_len == 0
+                                    && obj.overflow == NO_OVERFLOW
+                                    && obj.flags == 0
+                                    && g.state == GeneratorState::Completed
+                                    && g.saved_regs.is_empty()
+                                {
+                                    ACTIVE_YS_TAGS.with(|t| {
+                                        t[oid_u & INTERNAL_YS_TAG_MASK].set(ActiveYsTag {
+                                            oid: e.oid,
+                                            gid: e.gid,
+                                            owner_root_oid: root_oid,
+                                            stamp,
+                                        });
+                                    });
+                                    found = Some((e.oid, e.gid));
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                found
-            });
+                    found
+                });
+            }
 
             if let Some((oid, gid)) = reused {
                 unsafe {
@@ -1455,28 +1810,24 @@ fn alloc_sync_gen_for_yield_star(
                     g.saved_regs.shrink_to(GEN_REGS_MAX_RETAIN_CAP);
                 }
                 copy_bits_into_saved_regs(&mut g.saved_regs, init_slice);
-                g.saved_handlers.clear();
-                g.saved_upvalues = saved_upvalues;
-                g.args_obj = None;
-                g.saved_args.clear();
+                debug_assert!(g.saved_handlers.is_empty());
+                debug_assert!(g.saved_upvalues.is_empty());
+                debug_assert!(g.args_obj.is_none());
+                debug_assert!(g.saved_args.is_empty());
+                debug_assert!(g.pending_finally_stack.is_empty());
+                debug_assert!(!g.is_async);
                 g.yield_star_iter = yield_star_iter;
                 g.yield_star_next = None;
-                g.yield_star_async = false;
-                g.yield_star_sync_wrap = false;
-                g.pending_finally_stack.clear();
-                g.is_async = false;
                 g.state = GeneratorState::SuspendedYield;
                 g.is_simple = is_simple;
                 g.cached_clean_shape = shape;
                 g.cached_clean_epoch = proto_epoch;
-                g.async_iter_done_reg = u16::MAX;
                 // Generational GC write barrier: mark card dirty in case `oid` is old-gen!
                 if !vm_ref.dirty_cards_ptr.is_null() {
                     unsafe {
                         *vm_ref.dirty_cards_ptr.add(((oid >> 9) & 8191) as usize) = 1;
                     }
                 }
-                cache_gen_regs_ptr(g.saved_regs.as_ptr() as usize, gid as usize);
                 return (oid, false);
             }
         }
@@ -1547,16 +1898,14 @@ fn alloc_sync_gen_for_yield_star(
         let regs_ptr = vm_ref.heap.generators[gid as usize].saved_regs.as_ptr() as usize;
         cache_gen_regs_ptr(regs_ptr, gid as usize);
         if root_oid != INVALID_OBJ {
-            let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
-            INTERNAL_YS_POOL.with(|cell| {
-                let mut pool = cell.borrow_mut();
-                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
-                pool.active_tags[(child_oid as usize) & INTERNAL_YS_TAG_MASK] = ActiveYsTag {
+            let stamp = InternalYsPool::stamp(vm_id, ckpt_epoch, gc_gen, proto_epoch);
+            ACTIVE_YS_TAGS.with(|t| {
+                t[(child_oid as usize) & INTERNAL_YS_TAG_MASK].set(ActiveYsTag {
                     oid: child_oid,
                     gid,
                     owner_root_oid: root_oid,
                     stamp,
-                };
+                });
             });
         }
         return (child_oid, true);
@@ -1609,10 +1958,11 @@ fn alloc_sync_gen_for_yield_star(
 /// has cleared `yield_star_iter = None` (zero references anywhere in VM!).
 #[inline]
 fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_gid: usize) {
-    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let vm_id = vm.vm_instance_id;
+    let ckpt_epoch = vm_ckpt_epoch(vm);
     let gc_gen = vm.heap.total_gc_runs as u64;
     let proto_epoch = vm.proto_epoch;
-    let stamp = InternalYsPool::stamp(vm_key, gc_gen, proto_epoch);
+    let stamp = InternalYsPool::stamp(vm_id, ckpt_epoch, gc_gen, proto_epoch);
 
     let pooled_in_place = if vm.heap.max_heap_bytes == 0 {
         let obj = unsafe { *vm.heap.objects.get_unchecked(child_oid as usize) };
@@ -1622,29 +1972,58 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
             && obj.overflow == NO_OVERFLOW
             && obj.flags == 0
         {
-            INTERNAL_YS_POOL.with(|cell| {
-                let mut pool = cell.borrow_mut();
-                pool.sync_epoch(vm_key, gc_gen, proto_epoch);
-                let slot = &mut pool.active_tags[(child_oid as usize) & INTERNAL_YS_TAG_MASK];
-                if slot.oid == child_oid
-                    && slot.gid == child_gid as u32
-                    && slot.owner_root_oid == root_oid
-                    && slot.stamp == stamp
+            let tag_hit = ACTIVE_YS_TAGS.with(|t| {
+                let idx = (child_oid as usize) & INTERNAL_YS_TAG_MASK;
+                let s = t[idx].get();
+                if s.oid == child_oid
+                    && s.gid == child_gid as u32
+                    && s.owner_root_oid == root_oid
+                    && s.stamp == stamp
                 {
-                    *slot = ActiveYsTag::EMPTY;
-                    if pool.idle_len < INTERNAL_YS_POOL_LEN {
-                        let idx = pool.idle_len;
-                        pool.idle[idx] = IdleYsEntry {
-                            owner_root_oid: root_oid,
+                    t[idx].set(ActiveYsTag::EMPTY);
+                    true
+                } else {
+                    false
+                }
+            });
+            if tag_hit {
+                // Fast path 0: stash directly into `FAST_YS_SLOT` Cell (ZERO `RefCell::borrow_mut()`!)
+                let stashed_fast = FAST_YS_SLOT.with(|c| {
+                    let cur = c.get();
+                    if cur.oid == INVALID_OBJ || cur.stamp != stamp {
+                        c.set(ActiveYsTag {
                             oid: child_oid,
                             gid: child_gid as u32,
-                        };
-                        pool.idle_len = idx + 1;
-                        return true;
+                            owner_root_oid: root_oid,
+                            stamp,
+                        });
+                        true
+                    } else {
+                        false
                     }
+                });
+                if stashed_fast {
+                    true
+                } else {
+                    INTERNAL_YS_POOL.with(|cell| {
+                        let mut pool = cell.borrow_mut();
+                        pool.sync_epoch(vm_id, ckpt_epoch, gc_gen, proto_epoch);
+                        if pool.idle_len < INTERNAL_YS_POOL_LEN {
+                            let idx = pool.idle_len;
+                            pool.idle[idx] = IdleYsEntry {
+                                owner_root_oid: root_oid,
+                                oid: child_oid,
+                                gid: child_gid as u32,
+                            };
+                            pool.idle_len = idx + 1;
+                            return true;
+                        }
+                        false
+                    })
                 }
+            } else {
                 false
-            })
+            }
         } else {
             false
         }
@@ -1662,14 +2041,39 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
 /// rescuing their cleared `saved_regs` buffers into `regs_pool` so zero OIDs ever outlive the loop.
 #[inline]
 fn flush_internal_ys_pool_for_root(vm: &mut Vm, root_oid: u32) {
-    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let vm_id = vm.vm_instance_id;
+    let ckpt_epoch = vm_ckpt_epoch(vm);
     let gc_gen = vm.heap.total_gc_runs as u64;
     let proto_epoch = vm.proto_epoch;
+    let stamp = InternalYsPool::stamp(vm_id, ckpt_epoch, gc_gen, proto_epoch);
+    let fast_flushed = FAST_YS_SLOT.with(|c| {
+        let f = c.get();
+        if f.oid != INVALID_OBJ {
+            if f.stamp != stamp {
+                c.set(ActiveYsTag::EMPTY);
+            } else if f.owner_root_oid == root_oid {
+                c.set(ActiveYsTag::EMPTY);
+                return Some(f.gid as usize);
+            }
+        }
+        None
+    });
+    if let Some(fgid) = fast_flushed {
+        if fgid < vm.heap.generators.len()
+            && vm.heap.generators[fgid].state == GeneratorState::Completed
+        {
+            let buf = std::mem::take(&mut vm.heap.generators[fgid].saved_regs);
+            INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
+        }
+    }
     INTERNAL_YS_POOL.with(|cell| {
         let mut pool = cell.borrow_mut();
-        if pool.vm_key != vm_key || pool.gc_gen != gc_gen || pool.proto_epoch != proto_epoch {
+        if pool.vm_id != vm_id
+            || pool.ckpt_epoch != ckpt_epoch
+            || pool.gc_gen != gc_gen
+            || pool.proto_epoch != proto_epoch
+        {
             pool.idle_len = 0;
-            pool.active_tags = [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN];
             return;
         }
         let mut i = 0usize;
@@ -1754,6 +2158,21 @@ fn active_gen_pop(pushed: bool) -> u64 {
     }
 }
 
+#[inline(always)]
+fn attach_lazy_active_stack_only(parent_regs_ptr: *mut u64, child_val: Value) {
+    let target = parent_regs_ptr as usize;
+    ACTIVE_GEN_SP.with(|sp_cell| {
+        let sp = sp_cell.get();
+        if sp > 0 {
+            let mut top = ACTIVE_GEN_STACK.with(|st| st[sp - 1].get());
+            if top.regs_ptr == target && top.gid == LAZY_GEN_GID {
+                top.pending_ys_bits = child_val.bits();
+                ACTIVE_GEN_STACK.with(|st| st[sp - 1].set(top));
+            }
+        }
+    });
+}
+
 #[inline]
 fn attach_parent_yield_star(vm: &mut Vm, parent_regs_ptr: *mut u64, child_val: Value) {
     let target = parent_regs_ptr as usize;
@@ -1818,21 +2237,21 @@ pub(crate) fn register_gen_entry(
     func: BaselineGenFn,
     num_regs: u16,
 ) -> Box<ObjLitIcCell> {
-    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let vm_id = vm.vm_instance_id;
     let code_key = vm.program.chunks[chunk_idx].code.as_ptr() as usize;
     let fn_addr = func as usize;
     let token = GEN_REG_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     {
         let mut tbl = gen_registry().lock().unwrap_or_else(|e| e.into_inner());
         tbl.by_key
-            .insert((vm_key, code_key), (fn_addr, num_regs, token));
-        tbl.by_token.insert(token, (vm_key, code_key));
+            .insert((vm_id, code_key), (fn_addr, num_regs, token));
+        tbl.by_token.insert(token, (vm_id, code_key));
     }
     let drop_epoch = GEN_REG_DROP_EPOCH.load(Ordering::Acquire);
     let idx = gen_tl_slot_idx(code_key);
     GEN_TL_CACHE.with(|cache| {
         cache[idx].set(GenTlCacheSlot {
-            vm_key,
+            vm_id,
             code_key,
             drop_epoch,
             fn_addr,
@@ -1886,13 +2305,13 @@ fn lookup_gen_entry_fast(vm: &Vm, chunk_idx: usize) -> Option<(BaselineGenFn, u1
 #[inline]
 fn lookup_gen_entry_tl_fallback(vm: &Vm, chunk_idx: usize) -> Option<(BaselineGenFn, u16)> {
     let ch = vm.program.chunks.get(chunk_idx)?;
-    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let vm_id = vm.vm_instance_id;
     let code_key = ch.code.as_ptr() as usize;
     let drop_epoch = GEN_REG_DROP_EPOCH.load(Ordering::Acquire);
     let idx = gen_tl_slot_idx(code_key);
     let hit = GEN_TL_CACHE.with(|cache| {
         let s = cache[idx].get();
-        if s.vm_key == vm_key
+        if s.vm_id == vm_id
             && s.code_key == code_key
             && s.drop_epoch == drop_epoch
             && s.fn_addr != 0
@@ -1906,12 +2325,12 @@ fn lookup_gen_entry_tl_fallback(vm: &Vm, chunk_idx: usize) -> Option<(BaselineGe
         let func: BaselineGenFn = unsafe { std::mem::transmute::<usize, BaselineGenFn>(fn_addr) };
         return Some((func, num_regs));
     }
-    lookup_gen_entry_cold(vm_key, code_key, drop_epoch, idx)
+    lookup_gen_entry_cold(vm_id, code_key, drop_epoch, idx)
 }
 
 #[cold]
 fn lookup_gen_entry_cold(
-    vm_key: usize,
+    vm_id: u64,
     code_key: usize,
     drop_epoch: u64,
     idx: usize,
@@ -1919,13 +2338,13 @@ fn lookup_gen_entry_cold(
     let entry = {
         let tbl = gen_registry().lock().unwrap_or_else(|e| e.into_inner());
         tbl.by_key
-            .get(&(vm_key, code_key))
+            .get(&(vm_id, code_key))
             .map(|&(fn_addr, num_regs, _)| (fn_addr, num_regs))
     };
     let (fn_addr, num_regs) = entry?;
     GEN_TL_CACHE.with(|cache| {
         cache[idx].set(GenTlCacheSlot {
-            vm_key,
+            vm_id,
             code_key,
             drop_epoch,
             fn_addr,
@@ -1968,24 +2387,27 @@ fn check_gen_protos_clean(vm: &mut Vm) -> Option<(Atom, bool)> {
     if gen_proto == INVALID_OBJ || vm.heap.iterator_proto == INVALID_OBJ {
         return None;
     }
-    let vm_key = vm.prop_stub_cache_ptr as usize;
+    let vm_id = vm.vm_instance_id;
+    let ckpt_epoch = vm_ckpt_epoch(vm);
     let proto_epoch = vm.proto_epoch;
     let acc_len = vm.heap.accessors.len();
     let cached = GEN_PROTO_CLEAN_TL.with(|c| c.get());
-    if cached.vm_key == vm_key
+    if cached.vm_id == vm_id
+        && cached.ckpt_epoch == ckpt_epoch
         && cached.gen_proto == gen_proto
         && cached.proto_epoch == proto_epoch
         && cached.acc_len == acc_len
     {
         return Some((cached.sym_iter_atom, cached.no_gen_meta_accessors));
     }
-    check_gen_protos_clean_cold(vm, vm_key, gen_proto, proto_epoch, acc_len)
+    check_gen_protos_clean_cold(vm, vm_id, ckpt_epoch, gen_proto, proto_epoch, acc_len)
 }
 
 #[cold]
 fn check_gen_protos_clean_cold(
     vm: &mut Vm,
-    vm_key: usize,
+    vm_id: u64,
+    ckpt_epoch: u64,
     gen_proto: u32,
     proto_epoch: u64,
     acc_len: usize,
@@ -2040,7 +2462,8 @@ fn check_gen_protos_clean_cold(
 
     GEN_PROTO_CLEAN_TL.with(|c| {
         c.set(GenProtoCleanCache {
-            vm_key,
+            vm_id,
+            ckpt_epoch,
             gen_proto,
             proto_epoch,
             acc_len,
@@ -2432,12 +2855,13 @@ pub extern "C" fn baseline_gen_flush_cells(
 fn resolve_fused_callee_cold(
     vm_ref: &mut Vm,
     callee_oid: u32,
-    vm_key: usize,
+    vm_id: u64,
+    ckpt_epoch: u64,
     ic_valid_epoch: u64,
     drop_epoch: u64,
     acc_len: usize,
     cache_slot: usize,
-) -> Option<FusedCalleeSlot> {
+) -> Option<(FusedCalleeSlot, bool)> {
     let (callee_kind, callee_extra, callee_shape) = {
         let obj = vm_ref.heap.objects.get(callee_oid as usize)?;
         (obj.kind, obj.extra, obj.shape)
@@ -2460,6 +2884,7 @@ fn resolve_fused_callee_cold(
         this_reg_mask,
         undef_param_mask,
         needs_active_stack,
+        has_captured_locals,
     ) = {
         let ch = &vm_ref.program.chunks[child_chunk];
         let mut found_init = 0usize;
@@ -2504,19 +2929,26 @@ fn resolve_fused_callee_cold(
                 }
             }
         }
-        let needs_active = if found_init != 0 {
-            ch.code.iter().any(|ins| match ins.op {
-                Op::YieldStar => true,
-                Op::CreateClosure => vm_ref
-                    .program
-                    .chunks
-                    .get(ins.get_u32() as usize)
-                    .is_some_and(|tch| tch.upvalues.iter().any(|u| u.is_local)),
-                _ => false,
-            })
-        } else {
-            false
-        };
+        let mut has_ys = false;
+        let mut has_cap = false;
+        if found_init != 0 {
+            for ins in &ch.code {
+                match ins.op {
+                    Op::YieldStar => has_ys = true,
+                    Op::CreateClosure => {
+                        if vm_ref
+                            .program
+                            .chunks
+                            .get(ins.get_u32() as usize)
+                            .is_some_and(|tch| tch.upvalues.iter().any(|u| u.is_local))
+                        {
+                            has_cap = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         (
             found_init,
             ch.is_strict || ch.is_arrow,
@@ -2524,7 +2956,8 @@ fn resolve_fused_callee_cold(
             empty_mask,
             this_mask,
             undef_pmask,
-            needs_active,
+            has_ys || has_cap,
+            has_cap,
         )
     };
     if init_pc == 0 {
@@ -2546,9 +2979,9 @@ fn resolve_fused_callee_cold(
     }
     let gen_proto = vm_ref.heap.generator_proto;
     let raw_proto_val = vm_ref.heap.get_own_prop(callee_oid, atoms::PROTOTYPE);
-    let (child_gen_proto, p1_is_marked_proto) = match raw_proto_val.and_then(Value::as_obj_id) {
-        None => (gen_proto, true),
-        Some(p1) if p1 == gen_proto => (gen_proto, true),
+    let child_gen_proto = match raw_proto_val.and_then(Value::as_obj_id) {
+        None => gen_proto,
+        Some(p1) if p1 == gen_proto => gen_proto,
         Some(p1) => {
             let p1_obj = vm_ref.heap.objects[p1 as usize];
             let p1_sh = vm_ref.heap.shapes.get(p1_obj.shape);
@@ -2560,12 +2993,16 @@ fn resolve_fused_callee_cold(
                     || (!vm_ref.heap.accessors.contains_key(&(p1, atoms::NEXT))
                         && !vm_ref.heap.accessors.contains_key(&(p1, sa))))
             {
-                (p1, (p1_obj.flags & FLAG_IS_PROTO) != 0)
+                p1
             } else {
                 return None;
             }
         }
     };
+
+    let child_gen_shape = resolve_sync_gen_shape(vm_ref, child_gen_proto);
+    let p1_is_marked_proto = child_gen_proto == gen_proto
+        || (vm_ref.heap.objects[child_gen_proto as usize].flags & FLAG_IS_PROTO) != 0;
 
     let mut flags = 0u8;
     if is_strict_or_arrow {
@@ -2573,6 +3010,9 @@ fn resolve_fused_callee_cold(
     }
     if needs_active_stack {
         flags |= FUSED_FLAG_NEEDS_ACTIVE_STACK;
+    }
+    if has_captured_locals {
+        flags |= FUSED_FLAG_HAS_CAPTURED_LOCALS;
     }
     let (proto_slot, expected_proto_val_bits, can_cache) = match proto_slot_opt {
         None => (u16::MAX, 0u64, !callee_has_acc && p1_is_marked_proto),
@@ -2584,9 +3024,9 @@ fn resolve_fused_callee_cold(
         Some(_) => (u16::MAX, 0u64, false),
     };
 
-    let child_gen_shape = resolve_sync_gen_shape(vm_ref, child_gen_proto);
     let entry = FusedCalleeSlot {
-        vm_key,
+        vm_id,
+        ckpt_epoch,
         ic_valid_epoch,
         drop_epoch,
         acc_len,
@@ -2609,22 +3049,206 @@ fn resolve_fused_callee_cold(
     if can_cache {
         FUSED_CALLEE_CACHE.with(|c| c[cache_slot].set(entry));
     }
-    Some(entry)
+    Some((entry, can_cache))
 }
 
-/// Fused `Call`/`CallThis` + `Op::YieldStar` fast path (`yield* this.sub(...)` / `yield* sub(...)`):
-/// - Executes compiled sync generators (`num_regs <= 32`) **100% on the native CPU stack**
-///   (`[u64; 32]`) with ZERO `JsObject`, ZERO `GeneratorData`, ZERO `saved_regs` heap `Vec`,
-///   ZERO `{ value, done }` allocation, and ZERO `Vm::exec_loop`!
-/// - Lazily materializes a real `GeneratorData` ONLY if the child actually suspends (`YIELD`)
-///   or bails out (`BAILOUT`), preserving 100% ECMA-262 & GC invariants!
-pub extern "C" fn baseline_gen_call_yield_star(
+#[inline]
+fn populate_fused_ys_ic_cell(
+    vm_ref: &Vm,
+    cell: &mut FusedYsIcCell,
+    callee_bits: u64,
+    slot: &FusedCalleeSlot,
+    cid: usize,
+) {
+    if (slot.flags & FUSED_FLAG_HAS_CAPTURED_LOCALS) != 0
+        || (slot.req as usize) > INLINE_YS_MAX_REGS
+    {
+        return;
+    }
+    let uv_ptr = unsafe { vm_ref.heap.closure_headers.get_unchecked(cid).uv_ptr } as u64;
+    let mut cell_flags = 0u32;
+    if (slot.flags & FUSED_FLAG_STRICT_OR_ARROW) != 0 {
+        cell_flags |= FUSED_YS_FLAG_STRICT_OR_ARROW;
+    }
+    if slot.empty_reg_mask != 0 || slot.this_reg_mask != 0 || slot.undef_param_mask != 0 {
+        cell_flags |= FUSED_YS_FLAG_HAS_MASKS;
+    }
+    let proto_byte_off = if slot.proto_slot == u16::MAX {
+        0u32
+    } else {
+        16u32 + (slot.proto_slot as u32) * 8
+    };
+    *cell = FusedYsIcCell {
+        ic_valid_epoch: slot.ic_valid_epoch,
+        callee_bits,
+        expected_proto_val_bits: slot.expected_proto_val_bits,
+        fn_addr: slot.fn_addr as u64,
+        uv_ptr,
+        callee_oid: slot.callee_oid,
+        callee_shape: slot.callee_shape,
+        init_pc: slot.init_pc as u32,
+        flags: cell_flags,
+        req_regs: slot.req,
+        param_count: slot.param_count,
+        proto_byte_off,
+        child_chunk: slot.child_chunk,
+        child_gen_proto: slot.child_gen_proto,
+        child_gen_shape: slot.child_gen_shape,
+        _pad: 0,
+        empty_reg_mask: slot.empty_reg_mask,
+        this_reg_mask: slot.this_reg_mask,
+        undef_param_mask: slot.undef_param_mask,
+    };
+}
+
+/// Materialization helper when an inline x86-64 `FusedYsIcCell` child suspends (`GEN_STATUS_YIELD`).
+/// Drains any nested `PENDING_YS_CHILD_BITS`, allocates/recycles `GeneratorData`, and attaches the
+/// child either to `vm.heap.generators[vm.jit_active_gen_gid]` (O(1)!) or to `PENDING_YS_CHILD_BITS`
+/// when the parent itself is a stack-allocated inline fused generator.
+/// NOTE: Intentionally NOT `#[cold]` — invoked on every token yielded through nested `yield*` chains!
+pub extern "C" fn baseline_gen_fused_inline_yield(
+    vm: *mut Vm,
+    parent_regs_ptr: *mut u64,
+    cell_ptr: *const FusedYsIcCell,
+    child_regs_ptr: *const u64,
+    this_bits: u64,
+    packed_pc_dst: u64,
+) {
+    let vm_ref = unsafe { &mut *vm };
+    let cell = unsafe { &*cell_ptr };
+    let out_pc = (packed_pc_dst & 0xFFFF_FFFF) as usize;
+    let out_dst = (packed_pc_dst >> 32) as u16;
+    let req = cell.req_regs as usize;
+    let init_slice = unsafe { std::slice::from_raw_parts(child_regs_ptr, req) };
+    let nested_ys_bits = PENDING_YS_CHILD_BITS.with(|c| {
+        let b = c.get();
+        if b != Value::EMPTY.bits() {
+            c.set(Value::EMPTY.bits());
+        }
+        b
+    });
+    let yield_star_iter = if nested_ys_bits != Value::EMPTY.bits() {
+        Some(Value::from_bits(nested_ys_bits))
+    } else {
+        None
+    };
+    let (child_oid, did_alloc) = alloc_sync_gen_for_yield_star(
+        vm_ref,
+        cell.child_gen_proto,
+        cell.child_gen_shape,
+        cell.callee_oid,
+        cell.child_chunk,
+        this_bits,
+        out_pc,
+        out_dst,
+        init_slice,
+        Vec::new(),
+        yield_star_iter,
+        true,
+    );
+    if did_alloc {
+        vm_ref.sync_jit_ptrs();
+    }
+    let child_val = Value::from_obj_id(child_oid);
+    let agid = vm_ref.jit_active_gen_gid as usize;
+    if agid < vm_ref.heap.generators.len() {
+        let pg = unsafe { vm_ref.heap.generators.get_unchecked_mut(agid) };
+        pg.yield_star_iter = Some(child_val);
+        pg.yield_star_next = None;
+        pg.yield_star_async = false;
+        pg.yield_star_sync_wrap = false;
+        pg.is_simple = false;
+    } else {
+        // Parent is ALSO a stack-allocated fused child (`jit_active_gen_gid == u32::MAX`):
+        // propagate via `PENDING_YS_CHILD_BITS` (and mirror into `ACTIVE_GEN_STACK` top ONLY if
+        // parent came from `baseline_gen_call_yield_star_fill_ic` — NEVER scan heap generators!).
+        PENDING_YS_CHILD_BITS.with(|c| c.set(child_val.bits()));
+        attach_lazy_active_stack_only(parent_regs_ptr, child_val);
+    }
+}
+
+/// Cold materialization helper when an inline x86-64 `FusedYsIcCell` child bails (`GEN_STATUS_BAILOUT`).
+#[cold]
+pub extern "C" fn baseline_gen_fused_inline_bailout(
+    vm: *mut Vm,
+    parent_regs_ptr: *mut u64,
+    cell_ptr: *const FusedYsIcCell,
+    child_regs_ptr: *const u64,
+    this_bits: u64,
+    out_pc_and_cells: *mut u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let cell = unsafe { &*cell_ptr };
+    let packed = unsafe { *out_pc_and_cells };
+    let out_pc = (packed & 0xFFFF_FFFF) as usize;
+    let has_live_cells = (packed >> 32) as u32;
+    let req = cell.req_regs as usize;
+    let init_slice = unsafe { std::slice::from_raw_parts(child_regs_ptr, req) };
+    PENDING_YS_CHILD_BITS.with(|c| c.set(Value::EMPTY.bits()));
+    let (child_oid, _) = alloc_sync_gen_for_yield_star(
+        vm_ref,
+        cell.child_gen_proto,
+        cell.child_gen_shape,
+        cell.callee_oid,
+        cell.child_chunk,
+        this_bits,
+        out_pc,
+        u16::MAX,
+        init_slice,
+        Vec::new(),
+        None,
+        false,
+    );
+    vm_ref.sync_jit_ptrs();
+    let child_val = Value::from_obj_id(child_oid);
+    if has_live_cells != 0 {
+        if let Some(pgid) = find_executing_gen_idx(vm_ref, parent_regs_ptr) {
+            if vm_ref.heap.generators[pgid].is_simple {
+                let mut st = YS_STATUS_BAILOUT;
+                let res = yield_star_slow_with_live_cells(vm_ref, pgid, child_val, &mut st);
+                unsafe {
+                    *out_pc_and_cells = st as u64;
+                }
+                return res;
+            }
+        }
+    }
+    unsafe {
+        *out_pc_and_cells = FUSED_YS_BAILOUT_AT_YS as u64;
+    }
+    child_val.bits()
+}
+
+/// Fused `Call`/`CallThis` + `Op::YieldStar` slow/IC-fill helper (`FusedYsIcCell` miss path).
+pub extern "C" fn baseline_gen_call_yield_star_fill_ic(
+    vm: *mut Vm,
+    parent_regs_ptr: *mut u64,
+    callee_bits: u64,
+    this_bits: u64,
+    args_ptr: *const u64,
+    out_ptr: *mut FusedYsCallOut,
+) -> u64 {
+    let out = unsafe { &mut *out_ptr };
+    baseline_gen_call_yield_star_inner(
+        vm,
+        parent_regs_ptr,
+        callee_bits,
+        this_bits,
+        args_ptr,
+        &mut out.status_and_argc as *mut u64,
+        out.cell_ptr,
+    )
+}
+
+#[inline]
+fn baseline_gen_call_yield_star_inner(
     vm: *mut Vm,
     parent_regs_ptr: *mut u64,
     callee_bits: u64,
     this_bits: u64,
     args_ptr: *const u64,
     status_and_argc: *mut u64,
+    ic_cell_ptr: *mut FusedYsIcCell,
 ) -> u64 {
     let vm_ref = unsafe { &mut *vm };
     let packed = unsafe { *status_and_argc };
@@ -2638,7 +3262,8 @@ pub extern "C" fn baseline_gen_call_yield_star(
         && vm_ref.jit_depth < MAX_DIRECT_GEN_DEPTH
     {
         if let Some(callee_oid) = Value::from_bits(callee_bits).as_obj_id() {
-            let vm_key = vm_ref.prop_stub_cache_ptr as usize;
+            let vm_id = vm_ref.vm_instance_id;
+            let ckpt_epoch = vm_ckpt_epoch(vm_ref);
             let ic_valid_epoch = vm_ref.ic_valid_epoch;
             let drop_epoch = GEN_REG_DROP_EPOCH.load(Ordering::Acquire);
             let acc_len = vm_ref.heap.accessors.len();
@@ -2649,7 +3274,8 @@ pub extern "C" fn baseline_gen_call_yield_star(
                 let s = c[cache_slot].get();
                 if s.callee_oid == callee_oid
                     && s.ic_valid_epoch == ic_valid_epoch
-                    && s.vm_key == vm_key
+                    && s.vm_id == vm_id
+                    && s.ckpt_epoch == ckpt_epoch
                     && s.drop_epoch == drop_epoch
                     && s.acc_len == acc_len
                 {
@@ -2660,18 +3286,19 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 == s.expected_proto_val_bits)
                     {
                         cid_cached = obj.extra as usize;
-                        return Some(s);
+                        return Some((s, true));
                     }
                 }
                 None
             });
 
             let resolved = match cached_opt {
-                Some(s) => Some(s),
+                Some(pair) => Some(pair),
                 None => resolve_fused_callee_cold(
                     vm_ref,
                     callee_oid,
-                    vm_key,
+                    vm_id,
+                    ckpt_epoch,
                     ic_valid_epoch,
                     drop_epoch,
                     acc_len,
@@ -2679,7 +3306,16 @@ pub extern "C" fn baseline_gen_call_yield_star(
                 ),
             };
 
-            if let Some(slot) = resolved {
+            if let Some((slot, can_cache)) = resolved {
+                let cid = if cid_cached != usize::MAX {
+                    cid_cached
+                } else {
+                    unsafe { vm_ref.heap.objects.get_unchecked(callee_oid as usize).extra as usize }
+                };
+                if can_cache && !ic_cell_ptr.is_null() {
+                    let cell = unsafe { &mut *ic_cell_ptr };
+                    populate_fused_ys_ic_cell(vm_ref, cell, callee_bits, &slot, cid);
+                }
                 let needs_active_stack = (slot.flags & FUSED_FLAG_NEEDS_ACTIVE_STACK) != 0;
                 let sp_ok = !needs_active_stack
                     || ACTIVE_GEN_SP.with(|sp| sp.get() < ACTIVE_GEN_STACK_LEN);
@@ -2757,11 +3393,6 @@ pub extern "C" fn baseline_gen_call_yield_star(
                             }
                         }
 
-                        let cid = if cid_cached != usize::MAX {
-                            cid_cached
-                        } else {
-                            unsafe { vm_ref.heap.objects.get_unchecked(callee_oid as usize).extra as usize }
-                        };
                         let prev_cobj = vm_ref.jit_closure_obj;
                         let prev_uv = vm_ref.jit_closure_uv_ptr;
                         let prev_active_gid = vm_ref.jit_active_gen_gid;
@@ -2792,11 +3423,20 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 &mut out_status,
                             )
                         };
-                        let pending_ys_bits = if pushed {
+                        let mut pending_ys_bits = if pushed {
                             active_gen_pop(true)
                         } else {
                             Value::EMPTY.bits()
                         };
+                        // Drain `PENDING_YS_CHILD_BITS` if a nested inline `FusedYsIcCell` yielded inside!
+                        let inline_ys_bits = PENDING_YS_CHILD_BITS.with(|c| {
+                            let b = c.get();
+                            c.set(Value::EMPTY.bits());
+                            b
+                        });
+                        if pending_ys_bits == Value::EMPTY.bits() {
+                            pending_ys_bits = inline_ys_bits;
+                        }
 
                         vm_ref.jit_depth -= 1;
                         vm_ref.jit_active_gen_gid = prev_active_gid;
@@ -2851,11 +3491,19 @@ pub extern "C" fn baseline_gen_call_yield_star(
                                 {
                                     vm_ref.sync_jit_ptrs();
                                 }
-                                attach_parent_yield_star(
-                                    vm_ref,
-                                    parent_regs_ptr,
-                                    Value::from_obj_id(child_oid),
-                                );
+                                let child_val = Value::from_obj_id(child_oid);
+                                let agid = vm_ref.jit_active_gen_gid as usize;
+                                if agid < vm_ref.heap.generators.len() {
+                                    let pg = unsafe { vm_ref.heap.generators.get_unchecked_mut(agid) };
+                                    pg.yield_star_iter = Some(child_val);
+                                    pg.yield_star_next = None;
+                                    pg.yield_star_async = false;
+                                    pg.yield_star_sync_wrap = false;
+                                    pg.is_simple = false;
+                                } else {
+                                    PENDING_YS_CHILD_BITS.with(|c| c.set(child_val.bits()));
+                                    attach_lazy_active_stack_only(parent_regs_ptr, child_val);
+                                }
                                 unsafe {
                                     *status_and_argc = FUSED_YS_YIELD as u64;
                                 }
@@ -3275,13 +3923,13 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
     }
     let (sa, no_acc) = check_gen_protos_clean(vm)?;
     let root_gid = root_obj.extra as usize;
-    let (clean_cached, is_async, is_simple, has_ys, root_chunk, root_state, root_eligible) = {
+    let (clean_cached, is_async, is_simple, root_ys_iter, root_chunk, root_state, root_eligible) = {
         let g = vm.heap.generators.get(root_gid)?;
         let clean = g.cached_clean_shape == root_obj.shape
             && g.cached_clean_epoch == vm.proto_epoch;
         if g.is_simple {
             // `g.is_simple == true` already guarantees sync, no handlers/upvalues/finally/args/yield*!
-            (clean, false, true, false, g.chunk_idx as usize, g.state, true)
+            (clean, false, true, None, g.chunk_idx as usize, g.state, true)
         } else {
             let ok = !g.is_async
                 && g.saved_handlers.is_empty()
@@ -3293,7 +3941,7 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
                 clean,
                 g.is_async,
                 false,
-                g.yield_star_iter.is_some(),
+                g.yield_star_iter,
                 g.chunk_idx as usize,
                 g.state,
                 ok,
@@ -3315,8 +3963,18 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
     ) {
         return None;
     }
-    if !is_simple && has_ys {
-        return try_step_gen_chain_multi(vm, root_oid, sa, no_acc);
+    if let Some(first_child_val) = root_ys_iter {
+        if !is_simple {
+            return try_step_gen_chain_multi(
+                vm,
+                root_oid,
+                root_gid,
+                root_chunk,
+                first_child_val,
+                sa,
+                no_acc,
+            );
+        }
     }
 
     // 1-deep ultra-lean fast path (ZERO chain arrays, ZERO ACTIVE_GEN_STACK TLS, 2-cycle entry lookup!)
@@ -3419,16 +4077,25 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
 fn try_step_gen_chain_multi(
     vm: &mut Vm,
     root_oid: u32,
+    root_gid: usize,
+    root_chunk: usize,
+    first_child_val: Value,
     sa: Atom,
     no_acc: bool,
 ) -> Option<GenChainIterOut> {
     const MAX_CHAIN: usize = 16;
     let mut chain_oid: [u32; MAX_CHAIN] = [0; MAX_CHAIN];
     let mut chain_gid: [usize; MAX_CHAIN] = [0; MAX_CHAIN];
-    let mut chain_fn: [usize; MAX_CHAIN] = [0; MAX_CHAIN];
-    let mut chain_regs: [u16; MAX_CHAIN] = [0; MAX_CHAIN];
-    let mut depth = 0usize;
-    let mut cur_oid = root_oid;
+    let mut chain_chunk: [usize; MAX_CHAIN] = [0; MAX_CHAIN];
+
+    // Root frame (depth 0) was already validated by `try_step_gen_chain_baseline`!
+    // Defer `lookup_gen_entry_fast` until a frame is actually executed (skips 50-75% of lookups
+    // on deep `yield*` chains where outer frames stay suspended across tokens!).
+    chain_oid[0] = root_oid;
+    chain_gid[0] = root_gid;
+    chain_chunk[0] = root_chunk;
+    let mut depth = 1usize;
+    let mut cur_oid = first_child_val.as_obj_id()?;
     let leaf_was_yield;
 
     loop {
@@ -3436,35 +4103,37 @@ fn try_step_gen_chain_multi(
             return None;
         }
         let gid = check_clean_sync_gen_fast(vm, cur_oid, sa, no_acc)?;
-        let g = &vm.heap.generators[gid];
-        if !g.saved_handlers.is_empty()
-            || !g.saved_upvalues.is_empty()
-            || !g.pending_finally_stack.is_empty()
-            || g.args_obj.is_some()
-            || !g.saved_args.is_empty()
-        {
-            return None;
-        }
-        if g.state == GeneratorState::Completed {
-            if depth == 0 {
-                return Some(GenChainIterOut::Done);
+        let (is_simple, state, chunk_idx, next_ys) = {
+            let g = unsafe { vm.heap.generators.get_unchecked(gid) };
+            if g.is_simple {
+                (true, g.state, g.chunk_idx as usize, None)
+            } else {
+                if !g.saved_handlers.is_empty()
+                    || !g.saved_upvalues.is_empty()
+                    || !g.pending_finally_stack.is_empty()
+                    || g.args_obj.is_some()
+                    || !g.saved_args.is_empty()
+                {
+                    return None;
+                }
+                (false, g.state, g.chunk_idx as usize, g.yield_star_iter)
             }
-            return None;
-        }
+        };
         if !matches!(
-            g.state,
+            state,
             GeneratorState::SuspendedStart | GeneratorState::SuspendedYield
         ) {
             return None;
         }
-        let (func, num_regs) = lookup_gen_entry_fast(vm, g.chunk_idx as usize)?;
-        let next_ys = g.yield_star_iter;
-        let is_yield = g.state == GeneratorState::SuspendedYield;
+        let is_yield = state == GeneratorState::SuspendedYield;
         chain_oid[depth] = cur_oid;
         chain_gid[depth] = gid;
-        chain_fn[depth] = func as usize;
-        chain_regs[depth] = num_regs;
+        chain_chunk[depth] = chunk_idx;
         depth += 1;
+        if is_simple {
+            leaf_was_yield = is_yield;
+            break;
+        }
         match next_ys {
             None => {
                 leaf_was_yield = is_yield;
@@ -3476,9 +4145,14 @@ fn try_step_gen_chain_multi(
         }
     }
 
+    // Validate leaf entry up-front before changing any parent state!
+    let (mut cur_fn, mut cur_num_regs) = lookup_gen_entry_fast(vm, chain_chunk[depth - 1])?;
+
     // Mark all delegated parent frames `Executing` while the active child runs (ECMA-262 re-entrancy!).
     for &pgid in &chain_gid[..depth - 1] {
-        vm.heap.generators[pgid].state = GeneratorState::Executing;
+        unsafe {
+            vm.heap.generators.get_unchecked_mut(pgid).state = GeneratorState::Executing;
+        }
     }
 
     let _root_guard = ActiveGenRootGuard::enter(root_oid);
@@ -3487,9 +4161,6 @@ fn try_step_gen_chain_multi(
     loop {
         let cur_oid = chain_oid[depth - 1];
         let cur_gid = chain_gid[depth - 1];
-        let cur_fn: BaselineGenFn =
-            unsafe { std::mem::transmute::<usize, BaselineGenFn>(chain_fn[depth - 1]) };
-        let cur_num_regs = chain_regs[depth - 1];
 
         let (regs_ptr, this_bits, resume_pc, closure_obj) = {
             let g = unsafe { vm.heap.generators.get_unchecked_mut(cur_gid) };
@@ -3498,7 +4169,9 @@ fn try_step_gen_chain_multi(
                 g.saved_regs.resize(req, Value::UNDEFINED);
             }
             if cur_was_yield && g.yield_dst != u16::MAX {
-                g.saved_regs[g.yield_dst as usize] = sent_val;
+                unsafe {
+                    *g.saved_regs.get_unchecked_mut(g.yield_dst as usize) = sent_val;
+                }
             }
             g.state = GeneratorState::Executing;
             (
@@ -3543,13 +4216,16 @@ fn try_step_gen_chain_multi(
         match out_status {
             GEN_STATUS_YIELD => {
                 {
-                    let g = &mut vm.heap.generators[cur_gid];
+                    let g = unsafe { vm.heap.generators.get_unchecked_mut(cur_gid) };
                     g.state = GeneratorState::SuspendedYield;
                     g.pc = out_pc as usize;
                     g.yield_dst = out_dst;
                 }
                 for &pgid in &chain_gid[..depth - 1] {
-                    vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
+                    unsafe {
+                        vm.heap.generators.get_unchecked_mut(pgid).state =
+                            GeneratorState::SuspendedYield;
+                    }
                 }
                 if vm.objects_ptr != vm.heap.objects.as_ptr()
                     || vm.objects_len != vm.heap.objects.len()
@@ -3560,7 +4236,16 @@ fn try_step_gen_chain_multi(
                 return Some(GenChainIterOut::Yield(ret_bits));
             }
             GEN_STATUS_RETURN => {
-                vm.heap.generators[cur_gid].clear_state();
+                // Lean GC-exact clear (handlers/upvalues/finally/args were already verified empty!)
+                {
+                    let cg = unsafe { vm.heap.generators.get_unchecked_mut(cur_gid) };
+                    cg.state = GeneratorState::Completed;
+                    cg.saved_regs.clear();
+                    cg.this_val = Value::UNDEFINED;
+                    cg.yield_star_iter = None;
+                    cg.yield_star_next = None;
+                    cg.is_simple = true;
+                }
                 depth -= 1;
                 if depth == 0 {
                     flush_internal_ys_pool_for_root(vm, root_oid);
@@ -3575,16 +4260,41 @@ fn try_step_gen_chain_multi(
                     return Some(GenChainIterOut::Done);
                 }
                 let parent_gid = chain_gid[depth - 1];
-                let parent_num_regs = chain_regs[depth - 1] as usize;
+                let Some((next_fn, next_num_regs)) =
+                    lookup_gen_entry_fast(vm, chain_chunk[depth - 1])
+                else {
+                    {
+                        let pg = unsafe { vm.heap.generators.get_unchecked_mut(parent_gid) };
+                        pg.yield_star_iter = None;
+                        pg.yield_star_next = None;
+                        if pg.yield_dst != u16::MAX {
+                            let dst = pg.yield_dst as usize;
+                            if pg.saved_regs.len() <= dst {
+                                pg.saved_regs.resize(dst + 1, Value::UNDEFINED);
+                            }
+                            pg.saved_regs[dst] = Value::from_bits(ret_bits);
+                            pg.yield_dst = u16::MAX;
+                        }
+                    }
+                    recycle_completed_ys_child(vm, root_oid, cur_oid, cur_gid);
+                    for &pgid in &chain_gid[..depth] {
+                        vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
+                    }
+                    return None;
+                };
                 {
-                    let pg = &mut vm.heap.generators[parent_gid];
-                    if pg.saved_regs.len() < parent_num_regs {
-                        pg.saved_regs.resize(parent_num_regs, Value::UNDEFINED);
+                    let pg = unsafe { vm.heap.generators.get_unchecked_mut(parent_gid) };
+                    if pg.saved_regs.len() < next_num_regs as usize {
+                        pg.saved_regs
+                            .resize(next_num_regs as usize, Value::UNDEFINED);
                     }
                     pg.yield_star_iter = None;
                     pg.yield_star_next = None;
                     if pg.yield_dst != u16::MAX {
-                        pg.saved_regs[pg.yield_dst as usize] = Value::from_bits(ret_bits);
+                        unsafe {
+                            *pg.saved_regs.get_unchecked_mut(pg.yield_dst as usize) =
+                                Value::from_bits(ret_bits);
+                        }
                         pg.yield_dst = u16::MAX;
                     }
                 }
@@ -3598,6 +4308,8 @@ fn try_step_gen_chain_multi(
                     }
                     return None;
                 }
+                cur_fn = next_fn;
+                cur_num_regs = next_num_regs;
                 cur_was_yield = false;
                 sent_val = Value::UNDEFINED;
             }
@@ -3658,6 +4370,80 @@ fn resolve_proto_slot_clean(vm_ref: &Vm, shape_id: u32, atom: Atom) -> Option<(u
 }
 
 #[inline]
+fn resolve_string_proto_slot_clean(vm_ref: &Vm, atom: Atom) -> Option<(u32, u16)> {
+    let mut cur = vm_ref.heap.string_proto;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let pobj = vm_ref.heap.objects.get(cur as usize)?;
+        if matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+            return None;
+        }
+        if (pobj.flags & FLAG_IS_PROTO) == 0 {
+            return None;
+        }
+        if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(cur, atom)) {
+            return None;
+        }
+        if let Some(slot) = vm_ref.heap.shapes.get(pobj.shape).lookup(atom) {
+            return Some((cur, slot));
+        }
+        cur = vm_ref.heap.shapes.get(pobj.shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+#[inline]
+fn resolve_proto_getter_clean(vm_ref: &Vm, shape_id: u32, atom: Atom) -> Option<(u32, u32)> {
+    if vm_ref.heap.accessors.is_empty() {
+        return None;
+    }
+    let mut cur = vm_ref.heap.shapes.get(shape_id).proto;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let pobj = vm_ref.heap.objects.get(cur as usize)?;
+        if matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace) {
+            return None;
+        }
+        if (pobj.flags & FLAG_IS_PROTO) == 0 {
+            return None;
+        }
+        if let Some(acc) = vm_ref.heap.accessors.get(&(cur, atom)) {
+            let getter_oid = acc.getter?.as_obj_id()?;
+            let gobj = vm_ref.heap.objects.get(getter_oid as usize)?;
+            if gobj.kind != ObjKind::Closure || gobj.extra == NO_EXTRA {
+                return None;
+            }
+            let cid = gobj.extra as usize;
+            let c_chunk = vm_ref.heap.closure_headers.get(cid)?.chunk_idx as usize;
+            if c_chunk >= vm_ref.jit_entries_len || vm_ref.jit_entries_ptr.is_null() {
+                return None;
+            }
+            if unsafe { (*vm_ref.jit_entries_ptr.add(c_chunk)).is_none() } {
+                return None;
+            }
+            if vm_ref.jit_entry_flags_ptr.is_null() {
+                return None;
+            }
+            let eflags = unsafe { *vm_ref.jit_entry_flags_ptr.add(c_chunk) };
+            if (eflags & (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN)) != 0 {
+                return None;
+            }
+            if c_chunk <= 0x1FFF_FFFF {
+                return Some((getter_oid, c_chunk as u32));
+            }
+            return None;
+        }
+        if vm_ref.heap.shapes.get(pobj.shape).lookup(atom).is_some() {
+            return None;
+        }
+        cur = vm_ref.heap.shapes.get(pobj.shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+#[inline]
 fn proto_chain_clean_for_transition(vm_ref: &Vm, shape_id: u32, atom: Atom) -> bool {
     let mut cur = vm_ref.heap.shapes.get(shape_id).proto;
     let mut depth = 0u32;
@@ -3701,7 +4487,8 @@ pub extern "C" fn baseline_get_prop_fill_ic(
     }
     let vm_ref = unsafe { &mut *vm };
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
-    if let Some(oid) = Value::from_bits(obj).as_obj_id() {
+    let val = Value::from_bits(obj);
+    if let Some(oid) = val.as_obj_id() {
         let hdr = vm_ref.heap.objects[oid as usize];
         if (hdr.kind as u8) < (ObjKind::Proxy as u8) {
             let chunk_idx = (site >> 32) as usize;
@@ -3735,7 +4522,7 @@ pub extern "C" fn baseline_get_prop_fill_ic(
                         let enc = if (slot as usize) < INLINE_SLOTS {
                             16u32 + (slot as u32) * 8
                         } else {
-                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32)
                         };
                         cell.insert_mru(hdr.shape, enc, u32::MAX, 0);
                         vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, oid, oid);
@@ -3743,10 +4530,35 @@ pub extern "C" fn baseline_get_prop_fill_ic(
                 }
             } else if !is_special {
                 if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom) {
-                    let enc = 0x4000_0000 | (slot as u32);
-                    let epoch = vm_ref.proto_epoch;
-                    cell.insert_mru(hdr.shape, enc, proto_oid, epoch);
+                    vm_ref.watch_proto_atom(atom);
+                    let cached_callable_oid = Value::from_bits(res)
+                        .as_obj_id()
+                        .filter(|&foid| {
+                            matches!(
+                                vm_ref.heap.objects.get(foid as usize).map(|o| o.kind),
+                                Some(ObjKind::Closure | ObjKind::NativeFn)
+                            )
+                        });
+                    if let Some(foid) = cached_callable_oid {
+                        cell.insert_ic_epoch_mru(
+                            hdr.shape,
+                            0x6000_0000,
+                            foid,
+                            vm_ref.ic_valid_epoch,
+                        );
+                    } else {
+                        let enc = 0x4000_0000 | (slot as u32);
+                        let epoch = vm_ref.proto_epoch;
+                        cell.insert_mru(hdr.shape, enc, proto_oid, epoch);
+                    }
                     vm_ref.record_prop_stub(hdr.kind, hdr.shape, atom, slot, proto_oid, oid);
+                } else if let Some((getter_oid, getter_chunk)) =
+                    resolve_proto_getter_clean(vm_ref, hdr.shape, atom)
+                {
+                    vm_ref.watch_proto_atom(atom);
+                    let enc = 0xC000_0000 | getter_chunk;
+                    let ep = vm_ref.ic_valid_epoch;
+                    cell.insert_ic_epoch_mru(hdr.shape, enc, getter_oid, ep);
                 } else if res == Value::UNDEFINED.bits()
                     && !vm_ref.interner.resolve(atom).starts_with("__kodra_priv_")
                     && vm_ref.proto_chain_is_clean_missing(oid, atom)
@@ -3756,6 +4568,36 @@ pub extern "C" fn baseline_get_prop_fill_ic(
                     if vm_ref.missing_stub_enabled {
                         vm_ref.record_prop_stub_missing(hdr.kind, hdr.shape, atom);
                     }
+                }
+            }
+        }
+    } else if val.is_str() {
+        let chunk_idx = (site >> 32) as usize;
+        let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+        let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
+        if !is_special {
+            if let Some((proto_oid, slot)) = resolve_string_proto_slot_clean(vm_ref, atom) {
+                vm_ref.watch_proto_atom(atom);
+                let cell = unsafe { &mut *cell_ptr };
+                let cached_callable_oid = Value::from_bits(res)
+                    .as_obj_id()
+                    .filter(|&foid| {
+                        matches!(
+                            vm_ref.heap.objects.get(foid as usize).map(|o| o.kind),
+                            Some(ObjKind::Closure | ObjKind::NativeFn)
+                        )
+                    });
+                if let Some(foid) = cached_callable_oid {
+                    cell.insert_ic_epoch_mru(
+                        STRING_PROTO_SENTINEL_SHAPE,
+                        0x6000_0000,
+                        foid,
+                        vm_ref.ic_valid_epoch,
+                    );
+                } else {
+                    let enc = 0x4000_0000 | (slot as u32);
+                    let epoch = vm_ref.proto_epoch;
+                    cell.insert_mru(STRING_PROTO_SENTINEL_SHAPE, enc, proto_oid, epoch);
                 }
             }
         }
@@ -3820,7 +4662,7 @@ pub extern "C" fn baseline_set_prop_fill_ic(
                     let enc = if (slot as usize) < INLINE_SLOTS {
                         16u32 + (slot as u32) * 8
                     } else {
-                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32)
                     };
                     cell.insert_mru(old_shape, old_shape, enc, 0);
                 }
@@ -4579,6 +5421,43 @@ pub extern "C" fn baseline_iter_next(vm: *mut Vm, iter_bits: u64, done_out: *mut
                         JIT_EXCEPTION_BITS
                     }
                 };
+            }
+        } else if obj.kind == ObjKind::Iterator
+            && obj.slot_len == 0
+            && (obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META)) == 0
+            && obj.extra != NO_EXTRA
+        {
+            let iter_id = obj.extra as usize;
+            let (str_sid_opt, idx) = {
+                let it = unsafe { vm.heap.iters.get_unchecked(iter_id) };
+                (
+                    match it.kind {
+                        IterKind::String(sid) => Some(sid),
+                        _ => None,
+                    },
+                    it.index,
+                )
+            };
+            if let Some(sid) = str_sid_opt {
+                let js = unsafe { vm.heap.strings.get_unchecked(sid as usize) };
+                if js.is_ascii_fast() {
+                    let bytes = js.as_bytes();
+                    if idx < bytes.len() {
+                        let b = unsafe { *bytes.get_unchecked(idx) };
+                        let csid = unsafe { *vm.heap.ascii_char_sids.get_unchecked(b as usize) };
+                        unsafe {
+                            vm.heap.iters.get_unchecked_mut(iter_id).index = idx + 1;
+                            *done_out = Value::FALSE.bits();
+                        }
+                        return Value::from_str_id(csid).bits();
+                    } else {
+                        unsafe {
+                            vm.heap.iters.get_unchecked_mut(iter_id).kind = IterKind::Empty;
+                            *done_out = Value::TRUE.bits();
+                        }
+                        return Value::UNDEFINED.bits();
+                    }
+                }
             }
         }
     }
