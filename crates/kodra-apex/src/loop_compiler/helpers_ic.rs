@@ -194,6 +194,7 @@
         if val.is_str() {
             if let Some(cell) = cell_opt {
                 if atom != atoms::LENGTH && resolve_str_proto_clean(vm_ref, atom) {
+                    vm_ref.watch_proto_atom(atom);
                     cell.str_val = res;
                     cell.str_epoch = vm_ref.ic_valid_epoch;
                 }
@@ -273,6 +274,7 @@
                     } else if let Some((getter_oid, getter_chunk)) =
                         resolve_proto_getter_clean(vm_ref, hdr.shape, atom)
                     {
+                        vm_ref.watch_proto_atom(atom);
                         if let Some(cell) = cell_opt {
                             let enc = 0xC000_0000 | getter_chunk;
                             let epoch = vm_ref.ic_valid_epoch;
@@ -479,7 +481,10 @@
             return res;
         };
         let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
+        if oid == vm_ref.global_obj
+            || hdr.kind != ObjKind::Plain
+            || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
+        {
             return res;
         }
         let chunk_idx = (site >> 32) as usize;
@@ -529,6 +534,7 @@
                         && hdr.slot_len == (slot as u16) + 1
                         && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                     {
+                        vm_ref.watch_proto_atom(atom);
                         let enc = if (slot as usize) < INLINE_SLOTS {
                             0x4000_0000 | (16u32 + (slot as u32) * 8)
                         } else {
@@ -1850,6 +1856,7 @@
         }
         if let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm_ref, hdr.shape, atom) {
             if (slot as usize) < INLINE_SLOTS {
+                vm_ref.watch_proto_atom(atom);
                 cell.insert_mru(
                     vm_ref.ic_valid_epoch,
                     hdr.shape,
@@ -1992,52 +1999,11 @@
         bits
     }
 
-    /// Fast 256-entry direct-mapped TLS `(vm_addr, gc_gen, sid) -> Atom` read-only cache
-    /// avoiding repeated `HashMap<Arc<str>, Atom>::get` hashes in `loop_get_str_elem_fill_ic`
-    /// and `loop_set_str_elem_fill_ic`!
+    /// Per-VM O(1) GC- and checkpoint-safe `sid -> Atom` read-only cache via `Vm::lookup_str_atom_cached`
+    /// (zero TLS ABA or `RequestCheckpoint` string-truncation collisions!).
     #[inline]
-    fn lookup_str_atom_cached_local(vm_ref: &Vm, sid: u32) -> Option<Atom> {
-        #[derive(Clone, Copy)]
-        struct Entry {
-            vm_addr: usize,
-            gc_gen: u64,
-            sid: u32,
-            atom: u32,
-        }
-        thread_local! {
-            static CACHE: std::cell::RefCell<[Entry; 256]> = const {
-                std::cell::RefCell::new([Entry {
-                    vm_addr: 0,
-                    gc_gen: u64::MAX,
-                    sid: u32::MAX,
-                    atom: u32::MAX,
-                }; 256])
-            };
-        }
-        let vm_addr = (vm_ref as *const Vm) as usize;
-        let gc_gen = vm_ref.heap.total_gc_runs as u64;
-        let slot = (sid as usize) & 255;
-        let hit = CACHE.with(|c| {
-            let e = c.borrow()[slot];
-            if e.vm_addr == vm_addr && e.gc_gen == gc_gen && e.sid == sid {
-                Some(e.atom)
-            } else {
-                None
-            }
-        });
-        if let Some(a) = hit {
-            return (a != u32::MAX).then_some(Atom(a));
-        }
-        let atom_opt = vm_ref.interner.lookup(vm_ref.heap.str_ref(sid));
-        CACHE.with(|c| {
-            c.borrow_mut()[slot] = Entry {
-                vm_addr,
-                gc_gen,
-                sid,
-                atom: atom_opt.map_or(u32::MAX, |a| a.0),
-            };
-        });
-        atom_opt
+    fn lookup_str_atom_cached_local(vm_ref: &mut Vm, sid: u32) -> Option<Atom> {
+        vm_ref.lookup_str_atom_cached(sid)
     }
 
     /// Parse canonical 1..=2 digit ASCII array index (`"0".."99"`, never `"00"`/`"01"`).
@@ -2058,12 +2024,12 @@
     }
 
     extern "C" fn loop_get_str_elem_fill_ic(
-        vm: *const Vm,
+        vm: *mut Vm,
         obj_bits: u64,
         key_bits: u64,
         cell_ptr: *mut LoopStrElemIcCell,
     ) -> u64 {
-        let vm_ref = unsafe { &*vm };
+        let vm_ref = unsafe { &mut *vm };
         let Some(oid) = Value::from_bits(obj_bits).as_obj_id() else {
             return Value::EMPTY.bits();
         };
@@ -2233,7 +2199,10 @@
             return res;
         };
         let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
+        if oid == vm_ref.global_obj
+            || hdr.kind != ObjKind::Plain
+            || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
+        {
             return res;
         }
         if vm_ref.heap.str_ref(sid) == "__proto__" {
@@ -2278,6 +2247,7 @@
                         && hdr.slot_len == (slot as u16) + 1
                         && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                     {
+                        vm_ref.watch_proto_atom(atom);
                         let enc = if (slot as usize) < INLINE_SLOTS {
                             0x4000_0000 | (16u32 + (slot as u32) * 8)
                         } else {
@@ -2907,14 +2877,14 @@
         })
     }
 
-    /// TLS-cached clean `RegExp.prototype` check (keyed by `(vm_addr, proto_epoch)`).
+    /// TLS-cached clean `RegExp.prototype` check (keyed by `(vm_instance_id, proto_epoch)`).
     #[inline]
     fn check_clean_regexp_proto(vm_ref: &Vm) -> bool {
         thread_local! {
-            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+            static CACHE: std::cell::Cell<(u64, u64, bool)> =
                 const { std::cell::Cell::new((0, u64::MAX, false)) };
         }
-        let addr = (vm_ref as *const Vm) as usize;
+        let addr = vm_ref.vm_instance_id;
         let epoch = vm_ref.proto_epoch;
         let cached = CACHE.with(|c| c.get());
         if cached.0 == addr && cached.1 == epoch {
@@ -3540,10 +3510,10 @@
     #[inline]
     fn check_clean_regexp_proto_test(vm_ref: &Vm) -> bool {
         thread_local! {
-            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+            static CACHE: std::cell::Cell<(u64, u64, bool)> =
                 const { std::cell::Cell::new((0, u64::MAX, false)) };
         }
-        let addr = (vm_ref as *const Vm) as usize;
+        let addr = vm_ref.vm_instance_id;
         let epoch = vm_ref.proto_epoch;
         let cached = CACHE.with(|c| c.get());
         if cached.0 == addr && cached.1 == epoch {
@@ -3638,10 +3608,10 @@
     #[inline]
     fn check_clean_str_iter(vm_ref: &mut Vm) -> bool {
         thread_local! {
-            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+            static CACHE: std::cell::Cell<(u64, u64, bool)> =
                 const { std::cell::Cell::new((0, u64::MAX, false)) };
         }
-        let addr = (vm_ref as *const Vm) as usize;
+        let addr = vm_ref.vm_instance_id;
         let epoch = vm_ref.proto_epoch;
         let cached = CACHE.with(|c| c.get());
         if cached.0 == addr && cached.1 == epoch {

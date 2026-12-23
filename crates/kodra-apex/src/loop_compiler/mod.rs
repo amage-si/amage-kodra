@@ -439,6 +439,16 @@ impl LoopCompilerState {
                     cell.gc_gen = u64::MAX;
                 }
             }
+            if let Some(cache) = self.cold_thunks.set_stub_cache.as_deref_mut() {
+                cache.fill(x64_impl::SetPropStubEntry::EMPTY);
+            }
+            for pool in &mut self.set_ics {
+                for cell in pool.iter_mut() {
+                    if cell.epoch != 0 {
+                        cell.epoch = u64::MAX;
+                    }
+                }
+            }
         }
     }
 }
@@ -575,12 +585,8 @@ mod x64_impl {
     const TAG_U48_HI: i32 = 0xffff;
     const TAG_U48: u64 = 0xffff_0000_0000_0000;
 
-    const SET_PROP_FORBIDDEN_FLAGS: u8 = FLAG_IS_PROTO
-        | FLAG_NON_EXTENSIBLE
-        | FLAG_SEALED
-        | FLAG_FROZEN
-        | FLAG_ARGUMENTS
-        | FLAG_HAS_OWN_META;
+    const SET_PROP_FORBIDDEN_FLAGS: u8 =
+        FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS;
     const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 8) | 0x00FF;
     /// Read-only `GetElem` string-key IC mask: allows `FLAG_HAS_OWN_META` (non-writable/non-enum
     /// data props, ESM `env_oid`) while `loop_get_str_elem_fill_ic` verifies per-atom

@@ -3358,9 +3358,9 @@ fn jit_clean_plain_keys_array(vm_ref: &mut Vm, arg_bits: u64, enum_only: bool) -
 }
 
 thread_local! {
-    /// GC-epoch-validated cache of `"0".."255"` string IDs for zero-`interner` `Object.keys(Array)`.
-    static SMALL_ARRAY_KEY_SIDS: std::cell::RefCell<(usize, u64, [u32; 256])> =
-        const { std::cell::RefCell::new((0, u64::MAX, [u32::MAX; 256])) };
+    /// Per-VM, GC- and checkpoint-validated cache of `"0".."255"` string IDs for zero-`interner` `Object.keys(Array)`.
+    static SMALL_ARRAY_KEY_SIDS: std::cell::RefCell<(u64, u64, u64, [u32; 256])> =
+        const { std::cell::RefCell::new((0, u64::MAX, u64::MAX, [u32::MAX; 256])) };
 }
 
 #[inline]
@@ -3369,17 +3369,19 @@ fn small_array_index_sid(vm: &mut Vm, idx: usize) -> u32 {
         return vm.heap.ascii_char_sids[(b'0' + idx as u8) as usize];
     }
     if idx < 256 {
-        let vm_ptr = vm as *const Vm as usize;
+        let vm_id = vm.vm_instance_id;
         let gc_gen = vm.heap.total_gc_runs as u64;
+        let ckpt_gen = vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
         let cached = SMALL_ARRAY_KEY_SIDS.with(|cell| {
             let mut st = cell.borrow_mut();
-            if st.0 != vm_ptr || st.1 != gc_gen {
-                st.0 = vm_ptr;
+            if st.0 != vm_id || st.1 != gc_gen || st.2 != ckpt_gen {
+                st.0 = vm_id;
                 st.1 = gc_gen;
-                st.2.fill(u32::MAX);
+                st.2 = ckpt_gen;
+                st.3.fill(u32::MAX);
                 return u32::MAX;
             }
-            st.2[idx]
+            st.3[idx]
         });
         if cached != u32::MAX {
             return cached;
@@ -3398,8 +3400,8 @@ fn small_array_index_sid(vm: &mut Vm, idx: usize) -> u32 {
         let sid = vm.heap.alloc_str(s);
         SMALL_ARRAY_KEY_SIDS.with(|cell| {
             let mut st = cell.borrow_mut();
-            if st.0 == vm_ptr && st.1 == gc_gen {
-                st.2[idx] = sid;
+            if st.0 == vm_id && st.1 == gc_gen && st.2 == ckpt_gen {
+                st.3[idx] = sid;
             }
         });
         return sid;

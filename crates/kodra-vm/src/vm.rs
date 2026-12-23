@@ -1020,7 +1020,12 @@ pub struct Vm {
     /// Per-`(chunk_idx, const_idx)` cache of compiled `Constant::RegExp` engines (cheap `Rc::clone`
     /// while each literal evaluation still allocates a fresh `ObjKind::RegExp` with `last_index = 0`).
     pub(crate) const_regexp_cache: Vec<Vec<Option<crate::regexp::CompiledRegex>>>,
+    /// Globally unique monotonic ID per `Vm` instance so TLS caches never suffer stack-address ABA
+    /// collisions when sequential `Vm`s are created at the same stack address.
+    pub vm_instance_id: u64,
 }
+
+static NEXT_VM_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct SavedRegexpGuard {
     prev_limit: u64,
@@ -1641,6 +1646,7 @@ impl Vm {
             watched_proto_atoms: FxHashSet::default(),
             sym_key_atoms: Vec::new(),
             const_regexp_cache: Vec::new(),
+            vm_instance_id: NEXT_VM_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -3043,7 +3049,7 @@ impl Vm {
     /// O(1) GC-safe lookup of an arena string ID's `Atom` that caches hits in `self.str_atom_cache`
     /// without interning unknown strings.
     #[inline(always)]
-    pub(crate) fn lookup_str_atom_cached(&mut self, sid: u32) -> Option<Atom> {
+    pub fn lookup_str_atom_cached(&mut self, sid: u32) -> Option<Atom> {
         let idx = sid as usize;
         if idx < self.str_atom_cache.len() {
             let cached = self.str_atom_cache[idx];
@@ -3162,7 +3168,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub(crate) fn watch_proto_atom(&mut self, atom: Atom) {
+    pub fn watch_proto_atom(&mut self, atom: Atom) {
         self.watched_proto_bloom |= 1u64 << (atom.0 & 63);
         self.watched_proto_atoms.insert(atom);
     }
@@ -22264,6 +22270,7 @@ impl Vm {
             watched_proto_atoms: img.watched_proto_atoms.clone(),
             sym_key_atoms: Vec::new(),
             const_regexp_cache: Vec::new(),
+            vm_instance_id: NEXT_VM_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();

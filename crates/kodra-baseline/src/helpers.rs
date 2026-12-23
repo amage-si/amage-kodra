@@ -60,7 +60,7 @@ pub const FUSED_YS_FALLBACK: u32 = 4;
 
 /// Mask of `JsObject.flags` bits that disqualify an object from direct in-place `SetProp` IC writes.
 pub const SET_PROP_FORBIDDEN_FLAGS: u8 =
-    FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS | FLAG_HAS_OWN_META;
+    FLAG_IS_PROTO | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS;
 
 /// 16-bit little-endian mask over `(kind: u8, flags: u8)` at `JsObject` offset 4 for `SetProp` IC.
 pub const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 8) | 0x00FF;
@@ -3798,7 +3798,10 @@ pub extern "C" fn baseline_set_prop_fill_ic(
         return res;
     };
     let hdr = vm_ref.heap.objects[oid as usize];
-    if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
+    if oid == vm_ref.global_obj
+        || hdr.kind != ObjKind::Plain
+        || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
+    {
         return res;
     }
     let chunk_idx = (site >> 32) as usize;
@@ -3839,6 +3842,7 @@ pub extern "C" fn baseline_set_prop_fill_ic(
                     && new_sh.slot_attrs(slot) == SHAPE_ATTR_DEFAULT
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
+                    vm_ref.watch_proto_atom(atom);
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
                     cell.insert_mru(old_shape, hdr.shape, enc, vm_ref.proto_epoch);
                 }
@@ -4003,7 +4007,10 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
         return res;
     };
     let hdr = vm_ref.heap.objects[oid as usize];
-    if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
+    if oid == vm_ref.global_obj
+        || hdr.kind != ObjKind::Plain
+        || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
+    {
         return res;
     }
     let s = vm_ref.heap.str_ref(sid);
@@ -4050,6 +4057,7 @@ pub extern "C" fn baseline_set_str_elem_fill_ic(
                     && new_sh.slot_attrs(slot) == SHAPE_ATTR_DEFAULT
                     && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                 {
+                    vm_ref.watch_proto_atom(atom);
                     let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
                     cell.insert_mru(cur_ep, old_shape, sid, enc, hdr.shape);
                 }

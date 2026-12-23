@@ -6037,6 +6037,9 @@ extern "C" fn turbo_get_prop_ic_fill(
                             }
                         };
                         if let Some(slot) = new_slot {
+                            if slot.kind >= 3 {
+                                vm.watch_proto_atom(atom);
+                            }
                             unsafe {
                                 turbo_ic_insert(&mut *ic_ptr, slot, vm.ic_valid_epoch);
                             }
@@ -6121,6 +6124,9 @@ extern "C" fn turbo_get_prop_ic_fill(
                 None
             };
             if let Some(slot) = new_slot {
+                if slot.kind >= 3 {
+                    vm.watch_proto_atom(atom);
+                }
                 unsafe {
                     turbo_ic_insert(&mut *ic_ptr, slot, vm.ic_valid_epoch);
                 }
@@ -6322,9 +6328,11 @@ pub extern "C" fn turbo_define_prop(
     let atom = kodra_ast::Atom(atom_u32);
     if let Some(oid) = obj.as_obj_id() {
         let o_flags = vm.heap.objects[oid as usize].flags;
-        // Fast path: plain object with no custom property metadata (`FLAG_HAS_OWN_META == 1 << 7`)
-        // and no accessors/OOM pending -> zero string allocation!
+        let o_shape = vm.heap.objects[oid as usize].shape;
+        // Fast path: plain object with no custom property metadata (`FLAG_HAS_OWN_META == 1 << 7`),
+        // no shape-embedded non-default attrs, and no accessors/OOM pending -> zero string allocation!
         if (o_flags & FLAG_HAS_OWN_META) == 0
+            && !vm.heap.shapes.get(o_shape).has_non_default_attrs()
             && vm.heap.accessors.is_empty()
             && !vm.heap.oom_triggered
             && vm.heap.try_set_own_prop(oid, atom, val).is_ok()

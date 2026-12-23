@@ -61,10 +61,10 @@
 
     fn check_set_and_gen_iter_clean(vm: &mut Vm) -> (bool, bool) {
         thread_local! {
-            static CACHE: std::cell::Cell<(usize, u64, bool, bool)> =
+            static CACHE: std::cell::Cell<(u64, u64, bool, bool)> =
                 const { std::cell::Cell::new((0, u64::MAX, false, false)) };
         }
-        let addr = (vm as *const Vm) as usize;
+        let addr = vm.vm_instance_id;
         let epoch = vm.proto_epoch;
         let cached = CACHE.with(|c| c.get());
         if cached.0 == addr && cached.1 == epoch {
