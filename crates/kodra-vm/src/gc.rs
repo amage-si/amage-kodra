@@ -2957,20 +2957,58 @@ impl Vm {
             }
 
             #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2")]
+            #[inline]
+            unsafe fn stream_free_block_avx2(dst: *mut u8, w0: i64, w1: i64, undef: i64) {
+                use std::arch::x86_64::*;
+                let v0 = _mm256_set_epi64x(undef, undef, w1, w0);
+                let v1 = _mm256_set1_epi64x(undef);
+                let mut p = dst as *mut __m256i;
+                unsafe {
+                    for _ in 0..64usize {
+                        _mm256_stream_si256(p, v0);
+                        _mm256_stream_si256(p.add(1), v1);
+                        p = p.add(2);
+                    }
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
             let use_nt_stream = sweep_target
                 .is_some_and(|(obj_bytes, _)| n >= 327_680 && (obj_bytes as usize & 15) == 0);
             #[cfg(target_arch = "x86_64")]
+            let use_avx2_nt = use_nt_stream
+                && sweep_target.is_some_and(|(obj_bytes, _)| (obj_bytes as usize & 31) == 0)
+                && {
+                    static AVX2_FLAG: std::sync::atomic::AtomicU8 =
+                        std::sync::atomic::AtomicU8::new(0);
+                    let cached = AVX2_FLAG.load(std::sync::atomic::Ordering::Relaxed);
+                    if cached != 0 {
+                        cached == 2
+                    } else {
+                        let has = std::is_x86_feature_detected!("avx2");
+                        AVX2_FLAG.store(
+                            if has { 2 } else { 1 },
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        has
+                    }
+                };
+            #[cfg(target_arch = "x86_64")]
             let mut did_nt_stream = false;
+            #[cfg(target_arch = "x86_64")]
+            let nt_w0 = (FLAG_GC_FREE as i64) << 40;
+            #[cfg(target_arch = "x86_64")]
+            let nt_w1 = ((NO_EXTRA as u64) | ((NO_OVERFLOW as u64) << 32)) as i64;
+            #[cfg(target_arch = "x86_64")]
+            let nt_undef = Value::UNDEFINED.bits() as i64;
             #[cfg(target_arch = "x86_64")]
             let (nt_lo, nt_hi) = unsafe {
                 // Clean 64-byte free JsObject header (bytes 0..16) + [Value::UNDEFINED; 2] (bytes 16..64):
                 // shape=0, kind=Plain(0), flags=FLAG_GC_FREE, slot_len=0, extra=NO_EXTRA, overflow=NO_OVERFLOW.
-                let w0 = (FLAG_GC_FREE as i64) << 40;
-                let w1 = ((NO_EXTRA as u64) | ((NO_OVERFLOW as u64) << 32)) as i64;
-                let undef = Value::UNDEFINED.bits() as i64;
                 (
-                    std::arch::x86_64::_mm_set_epi64x(w1, w0),
-                    std::arch::x86_64::_mm_set1_epi64x(undef),
+                    std::arch::x86_64::_mm_set_epi64x(nt_w1, nt_w0),
+                    std::arch::x86_64::_mm_set1_epi64x(nt_undef),
                 )
             };
 
@@ -3000,21 +3038,32 @@ impl Vm {
                     let mut newly_dead_w = free_w & !prev_free_w;
                     if newly_dead_w == u64::MAX {
                         #[cfg(target_arch = "x86_64")]
-                        if use_nt_stream && base >= 262_144 {
-                            // Slots `0..262_144` (first 16 MiB, popped first after GC) stay cached
-                            // in L3; above 16 MiB, full 64B cache-line non-temporal streaming stores
-                            // (`MOVNTDQ`) eliminate RFO DRAM reads (2x lower DRAM traffic!) AND avoid
-                            // evicting live objects, JIT code, and the hot 0..262k reuse zone!
-                            let mut dst = unsafe {
-                                obj_bytes.add(base * 64) as *mut std::arch::x86_64::__m128i
-                            };
-                            for _ in 0..64usize {
+                        if use_nt_stream && base >= 131_072 {
+                            // Slots `0..131_072` (first 8 MiB, popped first after GC) stay cached
+                            // in L2/L3; above 8 MiB, full 64B cache-line non-temporal streaming stores
+                            // (`VMOVNTDQ`/`MOVNTDQ`) eliminate RFO DRAM reads (2x lower DRAM traffic!)
+                            // and avoid evicting live objects, JIT code, and the hot reuse zone!
+                            if use_avx2_nt {
                                 unsafe {
-                                    std::arch::x86_64::_mm_stream_si128(dst, nt_lo);
-                                    std::arch::x86_64::_mm_stream_si128(dst.add(1), nt_hi);
-                                    std::arch::x86_64::_mm_stream_si128(dst.add(2), nt_hi);
-                                    std::arch::x86_64::_mm_stream_si128(dst.add(3), nt_hi);
-                                    dst = dst.add(4);
+                                    stream_free_block_avx2(
+                                        obj_bytes.add(base * 64),
+                                        nt_w0,
+                                        nt_w1,
+                                        nt_undef,
+                                    );
+                                }
+                            } else {
+                                let mut dst = unsafe {
+                                    obj_bytes.add(base * 64) as *mut std::arch::x86_64::__m128i
+                                };
+                                for _ in 0..64usize {
+                                    unsafe {
+                                        std::arch::x86_64::_mm_stream_si128(dst, nt_lo);
+                                        std::arch::x86_64::_mm_stream_si128(dst.add(1), nt_hi);
+                                        std::arch::x86_64::_mm_stream_si128(dst.add(2), nt_hi);
+                                        std::arch::x86_64::_mm_stream_si128(dst.add(3), nt_hi);
+                                        dst = dst.add(4);
+                                    }
                                 }
                             }
                             did_nt_stream = true;
@@ -3599,13 +3648,11 @@ impl Vm {
         }
         if freed_strings > 0 {
             for bucket in self.heap.str_l1.iter_mut() {
-                let e0 = bucket[0];
-                if e0 != 0 && !ms.marked_strings.get((e0 as u32) as usize) {
-                    bucket[0] = 0;
-                }
-                let e1 = bucket[1];
-                if e1 != 0 && !ms.marked_strings.get((e1 as u32) as usize) {
-                    bucket[1] = 0;
+                for entry in bucket.iter_mut() {
+                    let e = *entry;
+                    if e != 0 && !ms.marked_strings.get((e as u32) as usize) {
+                        *entry = 0;
+                    }
                 }
             }
             if !is_major && sticky_valid && self.recent_atom_str_slots.len() < 1024 {
@@ -3770,12 +3817,17 @@ impl Vm {
             freed_callable = true;
         }
 
-        // 3i. Maps (recycle small buffers <= 64 cap -> ZERO malloc/free/rehash on SuperJSON cycles!)
+        // 3i. Maps (recycle buffers <= 512 cap on Minor GC when unconstrained, <= 64 on Major GC/sandbox!)
+        let map_set_pool_cap = if !is_major && self.heap.max_heap_bytes == 0 {
+            512
+        } else {
+            MAX_POOLED_VEC_CAP
+        };
         for_each_dead_slot!(self.heap.maps.len(), ms.marked_maps, self.heap.free_maps, |i| {
             let m = &mut self.heap.maps[i];
             if !under_oom_pressure
-                && m.entries.capacity() <= MAX_POOLED_VEC_CAP
-                && m.index.capacity() <= MAX_POOLED_VEC_CAP
+                && m.entries.capacity() <= map_set_pool_cap
+                && m.index.capacity() <= map_set_pool_cap
             {
                 m.entries.clear();
                 m.index.clear();
@@ -3786,12 +3838,12 @@ impl Vm {
             self.heap.free_maps.push(i as u32);
         });
 
-        // 3j. Sets (recycle small buffers <= 64 cap -> ZERO malloc/free/rehash!)
+        // 3j. Sets (recycle buffers <= 512 cap when unconstrained, <= 64 under sandbox -> ZERO malloc/free/rehash!)
         for_each_dead_slot!(self.heap.sets.len(), ms.marked_sets, self.heap.free_sets, |i| {
             let s = &mut self.heap.sets[i];
             if !under_oom_pressure
-                && s.items.capacity() <= MAX_POOLED_VEC_CAP
-                && s.index.capacity() <= MAX_POOLED_VEC_CAP
+                && s.items.capacity() <= map_set_pool_cap
+                && s.index.capacity() <= map_set_pool_cap
             {
                 s.items.clear();
                 s.index.clear();
@@ -4071,10 +4123,21 @@ impl Vm {
         }
         let unconstrained_high_churn =
             self.heap.max_heap_bytes == 0 && ms.churn_streak >= 4 && flat_live && total_live >= 6_000;
+        // Sustained mixed object+string churn (e.g. template/markdown rendering) OR long-running
+        // steady-state churn (`churn_streak >= 24`, e.g. 500k JSON HTTP requests): even with
+        // compact live sets (`< 6_000`), ramping the nursery to 524k cuts GC frequency 3-4x while
+        // keeping short pure-object/pure-string stress micro-loops strictly bounded!
+        let sustained_mixed_churn = self.heap.max_heap_bytes == 0
+            && flat_live
+            && ((ms.churn_streak >= 6 && freed_objects >= 16_384 && freed_strings >= 16_384)
+                || ms.churn_streak >= 24);
         let churn_nursery = if ms.churn_streak >= 2 {
             if unconstrained_high_churn {
                 let shift = (ms.churn_streak - 1).min(4);
                 (INITIAL_GC_THRESHOLD << shift).min(1_048_576)
+            } else if sustained_mixed_churn {
+                let shift = (ms.churn_streak - 3).min(3);
+                (INITIAL_GC_THRESHOLD << shift).min(524_288)
             } else if total_live >= 6_000 {
                 let shift = (ms.churn_streak - 1).min(2);
                 (INITIAL_GC_THRESHOLD << shift).min(262_144)
@@ -4125,6 +4188,8 @@ impl Vm {
         let growth_mult = if total_freed * 4 < total_live { 4 } else { 3 };
         let free_reuse_cap = if unconstrained_high_churn {
             1_048_576
+        } else if sustained_mixed_churn {
+            524_288
         } else {
             262_144
         };

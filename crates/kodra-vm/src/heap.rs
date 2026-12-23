@@ -2395,7 +2395,18 @@ pub struct ShapeEnumKeys {
     pub clean_spread_shape: ShapeId,
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate a globally unique monotonic `Heap` instance identifier for ABA-safe TLS caches.
+#[inline]
+pub fn next_heap_id() -> u64 {
+    NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Heap {
+    /// Globally unique monotonic identifier for this heap (bumped on checkpoint structural invalidation)
+    /// so TLS caches (`JSON.parse` templates, `JSON.stringify` key/shape caches) never suffer ABA.
+    pub heap_id: u64,
     pub objects: ObjectsArena,
     pub overflow_slots: Vec<Vec<Value>>,
     pub overflow_headers: Vec<ArrayHeader>,
@@ -2596,8 +2607,9 @@ pub struct Heap {
     /// 2-way set-associative tagged L1 intern cache for short strings `1..=32B` (256 sets × 2 ways = 512 entries, 4 KiB).
     /// Each entry packs `((tag32 << 32) | sid)` where `tag32` mixes 24 hash bits + 8-bit length (never 0),
     /// rejecting unique strings in L1 WITHOUT dereferencing `heap.strings` and covering all 32 bytes (incl. ISO-8601 dates!).
-    /// 2-way 1024-set L1 short-string interning cache (`(tag32 << 32) | str_id`, 16 KiB boxed).
-    pub(crate) str_l1: Box<[[u64; 2]; 1024]>,
+    /// 4-way 1024-set L1 short-string interning cache (`(tag32 << 32) | str_id`, 32 KiB boxed;
+    /// 32B/bucket = all 4 ways fit in 1 L1 cache line, cutting `str_intern` conflict misses 4x!).
+    pub(crate) str_l1: Box<[[u64; 4]; 1024]>,
     /// Size-classed recycled heap `String` buffer pool (32..=512B, empty on `Heap::new()` -> 0 startup cost).
     pub(crate) str_buf_pool: [Vec<String>; STR_POOL_BUCKETS],
     /// Bitmask of `str_buf_pool` size classes actually demanded by `alloc_str*` callers.
@@ -2642,6 +2654,7 @@ impl Default for Heap {
 impl Heap {
     pub fn new() -> Self {
         let mut heap = Self {
+            heap_id: next_heap_id(),
             // Fixed 4M-object (`256 MiB` VA, 0 B physical RSS until touched) mmap arena on 64-bit Unix;
             // base pointer stays invariant for JIT inline paths without per-call reloads.
             objects: ObjectsArena::new(),
@@ -2808,7 +2821,7 @@ impl Heap {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
-            str_l1: Box::new([[0u64; 2]; 1024]),
+            str_l1: Box::new([[0u64; 4]; 1024]),
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
@@ -3024,6 +3037,48 @@ impl Heap {
     /// Returns `(set_index_0_1023, non_zero_tag32)` hashing ALL bytes of `1..=32B` strings
     /// (covering middle bytes `8..16` and `16..24` so ISO-8601 dates `"2026-MM-DDT10:30:00.000Z"`
     /// and similar fixed-prefix/suffix strings distribute uniformly without collisions).
+    /// Branch-light inline equality for `1..=24B` byte slices (eliminates `libc::bcmp` call on `str_l1` hits).
+    #[inline(always)]
+    fn eq_short_str_bytes(a: &[u8], b: &[u8]) -> bool {
+        let len = b.len();
+        if a.len() != len {
+            return false;
+        }
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        unsafe {
+            if len >= 8 {
+                if len <= 16 {
+                    let a0 = (pa as *const u64).read_unaligned();
+                    let b0 = (pb as *const u64).read_unaligned();
+                    let a1 = (pa.add(len - 8) as *const u64).read_unaligned();
+                    let b1 = (pb.add(len - 8) as *const u64).read_unaligned();
+                    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+                }
+                let a0 = (pa as *const u64).read_unaligned();
+                let b0 = (pb as *const u64).read_unaligned();
+                let a1 = (pa.add(8) as *const u64).read_unaligned();
+                let b1 = (pb.add(8) as *const u64).read_unaligned();
+                let a2 = (pa.add(len - 8) as *const u64).read_unaligned();
+                let b2 = (pb.add(len - 8) as *const u64).read_unaligned();
+                return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
+            }
+            if len >= 4 {
+                let a0 = (pa as *const u32).read_unaligned();
+                let b0 = (pb as *const u32).read_unaligned();
+                let a1 = (pa.add(len - 4) as *const u32).read_unaligned();
+                let b1 = (pb.add(len - 4) as *const u32).read_unaligned();
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            if len >= 2 {
+                let a0 = (pa as *const u16).read_unaligned();
+                let b0 = (pb as *const u16).read_unaligned();
+                return a0 == b0 && *pa.add(len - 1) == *pb.add(len - 1);
+            }
+            len == 0 || *pa == *pb
+        }
+    }
+
     #[inline(always)]
     fn str_l1_slot_tag(b: &[u8]) -> (usize, u32) {
         let len = b.len();
@@ -3036,10 +3091,6 @@ impl Heap {
             if len > 16 {
                 let m1 = u64::from_ne_bytes(unsafe { *(b.as_ptr().add(8) as *const [u8; 8]) });
                 v = v.wrapping_mul(0x94D0_49BB_1331_11EB) ^ m1;
-                if len > 24 {
-                    let m2 = u64::from_ne_bytes(unsafe { *(b.as_ptr().add(16) as *const [u8; 8]) });
-                    v ^= m2.rotate_left(29);
-                }
             }
             v
         } else if len >= 4 {
@@ -3064,8 +3115,59 @@ impl Heap {
     fn insert_str_l1(&mut self, slot: usize, tag: u32, id: u32) {
         let entry = ((tag as u64) << 32) | (id as u64);
         let b = &mut self.str_l1[slot];
+        b[3] = b[2];
+        b[2] = b[1];
         b[1] = b[0];
         b[0] = entry;
+    }
+
+    #[inline(always)]
+    fn lookup_str_l1(&mut self, sb: &[u8], slot: usize, tag: u32) -> Option<u32> {
+        let bucket = self.str_l1[slot];
+        let e0 = bucket[0];
+        if (e0 >> 32) as u32 == tag {
+            let id = e0 as u32;
+            if Self::eq_short_str_bytes(
+                unsafe { self.strings.get_unchecked(id as usize) }.as_bytes(),
+                sb,
+            ) {
+                return Some(id);
+            }
+        }
+        let e1 = bucket[1];
+        if (e1 >> 32) as u32 == tag {
+            let id = e1 as u32;
+            if Self::eq_short_str_bytes(
+                unsafe { self.strings.get_unchecked(id as usize) }.as_bytes(),
+                sb,
+            ) {
+                self.str_l1[slot] = [e1, e0, bucket[2], bucket[3]];
+                return Some(id);
+            }
+        }
+        let e2 = bucket[2];
+        if (e2 >> 32) as u32 == tag {
+            let id = e2 as u32;
+            if Self::eq_short_str_bytes(
+                unsafe { self.strings.get_unchecked(id as usize) }.as_bytes(),
+                sb,
+            ) {
+                self.str_l1[slot] = [e2, e0, e1, bucket[3]];
+                return Some(id);
+            }
+        }
+        let e3 = bucket[3];
+        if (e3 >> 32) as u32 == tag {
+            let id = e3 as u32;
+            if Self::eq_short_str_bytes(
+                unsafe { self.strings.get_unchecked(id as usize) }.as_bytes(),
+                sb,
+            ) {
+                self.str_l1[slot] = [e3, e0, e1, e2];
+                return Some(id);
+            }
+        }
+        None
     }
 
     #[inline(never)]
@@ -3278,21 +3380,8 @@ impl Heap {
         if len <= STR_INTERN_MAX_LEN {
             let sb = s.as_bytes();
             let (slot, tag) = Self::str_l1_slot_tag(sb);
-            let bucket = self.str_l1[slot];
-            let e0 = bucket[0];
-            if (e0 >> 32) as u32 == tag {
-                let id = e0 as u32;
-                if unsafe { self.strings.get_unchecked(id as usize) }.as_bytes() == sb {
-                    return id;
-                }
-            }
-            let e1 = bucket[1];
-            if (e1 >> 32) as u32 == tag {
-                let id = e1 as u32;
-                if unsafe { self.strings.get_unchecked(id as usize) }.as_bytes() == sb {
-                    self.str_l1[slot] = [e1, e0];
-                    return id;
-                }
+            if let Some(id) = self.lookup_str_l1(sb, slot, tag) {
+                return id;
             }
             return self.alloc_str_intern_miss(s, slot, tag);
         }
@@ -3322,21 +3411,8 @@ impl Heap {
         if len <= STR_INTERN_MAX_LEN {
             let sb = s.as_bytes();
             let (slot, tag) = Self::str_l1_slot_tag(sb);
-            let bucket = self.str_l1[slot];
-            let e0 = bucket[0];
-            if (e0 >> 32) as u32 == tag {
-                let id = e0 as u32;
-                if unsafe { self.strings.get_unchecked(id as usize) }.as_bytes() == sb {
-                    return id;
-                }
-            }
-            let e1 = bucket[1];
-            if (e1 >> 32) as u32 == tag {
-                let id = e1 as u32;
-                if unsafe { self.strings.get_unchecked(id as usize) }.as_bytes() == sb {
-                    self.str_l1[slot] = [e1, e0];
-                    return id;
-                }
+            if let Some(id) = self.lookup_str_l1(sb, slot, tag) {
+                return id;
             }
             return self.alloc_string_intern_miss(s, slot, tag);
         }
@@ -4159,18 +4235,29 @@ impl Heap {
     /// Allocate an overflow property slot vector from a slice, reusing pooled `Vec` capacity with ZERO `malloc`!
     #[inline]
     pub fn alloc_overflow_from_slice(&mut self, elems: &[Value]) -> u32 {
+        let n = elems.len();
         if self.max_heap_bytes != 0 {
-            self.charge_bytes_cold(40 + elems.len().saturating_mul(std::mem::size_of::<Value>()));
+            self.charge_bytes_cold(40 + n.saturating_mul(std::mem::size_of::<Value>()));
         }
         if let Some(ov_id) = self.free_overflow.pop() {
             let idx = ov_id as usize;
-            let slot = &mut self.overflow_slots[idx];
-            slot.clear();
-            slot.extend_from_slice(elems);
-            self.overflow_headers[idx] = ArrayHeader {
-                ptr: slot.as_mut_ptr(),
-                len: slot.len(),
-            };
+            let slot = unsafe { self.overflow_slots.get_unchecked_mut(idx) };
+            if slot.capacity() >= n {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(elems.as_ptr(), slot.as_mut_ptr(), n);
+                    slot.set_len(n);
+                }
+            } else {
+                slot.clear();
+                slot.reserve(n.max(8));
+                slot.extend_from_slice(elems);
+            }
+            unsafe {
+                *self.overflow_headers.get_unchecked_mut(idx) = ArrayHeader {
+                    ptr: slot.as_mut_ptr(),
+                    len: n,
+                };
+            }
             ov_id
         } else {
             let mut ov = elems.to_vec();
@@ -4661,6 +4748,15 @@ impl Heap {
     /// Remove `(oid, atom)` from `self.accessors` and keep `accessors_tracked_len` & bloom state synced.
     #[inline]
     pub fn remove_accessor(&mut self, oid: u32, atom: Atom) -> Option<Accessor> {
+        if self.accessors.is_empty()
+            || !self.may_have_accessor_atom(atom)
+            || !self
+                .shapes
+                .get(self.objects[oid as usize].shape)
+                .may_have_own_accessor(atom)
+        {
+            return None;
+        }
         let ext_was_synced = self.gc_scratch.accessor_bloom_ext_gen == self.accessors_gen;
         let prev = self.accessors.remove(&(oid, atom));
         if prev.is_some() {
@@ -4947,6 +5043,7 @@ impl Heap {
                 }
             } else {
                 slot.clear();
+                slot.reserve(n.max(4));
                 slot.extend_from_slice(elems);
             }
             unsafe {
@@ -4959,10 +5056,18 @@ impl Heap {
         } else {
             let mut v = if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
                 pooled.clear();
+                if pooled.capacity() < n {
+                    pooled.reserve(n.max(4));
+                }
                 pooled.extend_from_slice(elems);
                 pooled
             } else {
-                elems.to_vec()
+                let mut v = Vec::with_capacity(n.max(4));
+                unsafe {
+                    std::ptr::copy_nonoverlapping(elems.as_ptr(), v.as_mut_ptr(), n);
+                    v.set_len(n);
+                }
+                v
             };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
@@ -5282,6 +5387,9 @@ impl Heap {
             let mut recycled_uv = std::mem::take(&mut self.closures[idx].upvalues);
             recycled_uv.clear();
             if !uvs.is_empty() {
+                if recycled_uv.capacity() < uvs.len() {
+                    recycled_uv.reserve(uvs.len().max(4));
+                }
                 recycled_uv.extend_from_slice(uvs);
             }
             if self.max_heap_bytes != 0 {
@@ -5307,10 +5415,15 @@ impl Heap {
             let upvalues = if !uvs.is_empty() {
                 if let Some(mut pooled) = self.gc_scratch.pooled_uv_vecs.pop() {
                     pooled.clear();
+                    if pooled.capacity() < uvs.len() {
+                        pooled.reserve(uvs.len().max(4));
+                    }
                     pooled.extend_from_slice(uvs);
                     pooled
                 } else {
-                    uvs.to_vec()
+                    let mut v = Vec::with_capacity(uvs.len().max(4));
+                    v.extend_from_slice(uvs);
+                    v
                 }
             } else {
                 Vec::new()

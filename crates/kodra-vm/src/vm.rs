@@ -1045,6 +1045,9 @@ pub struct Vm {
     /// eliminating 64 KiB full-table scans on every `proto_epoch` bump during startup / class setup!
     pub(crate) prop_stub_proto_mask: Box<[u64; PROP_STUB_MASK_WORDS]>,
     pub(crate) prop_stub_has_proto: bool,
+    /// 256-entry direct-mapped cache of `shape_id + 1` proven clean for one-shot `exec_object_spread`
+    /// (`proto == object_proto`, `!has_own_accessor`, `!has_non_default_attrs`, no internal `\x01` non-symbol keys).
+    pub(crate) clean_spread_shapes: Box<[u32; 256]>,
 }
 
 static NEXT_VM_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1681,6 +1684,7 @@ impl Vm {
             orig_math_max_oid: INVALID_OBJ,
             prop_stub_proto_mask: Box::new([0u64; PROP_STUB_MASK_WORDS]),
             prop_stub_has_proto: false,
+            clean_spread_shapes: Box::new([0u32; 256]),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -11794,12 +11798,150 @@ impl Vm {
         Ok(false)
     }
 
+    /// Returns `true` iff `shape_id` is clean for 1-shot `{ ...src }` shape-clone:
+    /// `proto == object_proto`, `!has_own_accessor`, all properties have default `{W,E,C}` attrs,
+    /// and no internal `\x01` non-symbol keys exist in `prop_order`.
+    #[inline]
+    fn is_clean_spread_shape(&mut self, shape_id: u32) -> bool {
+        let slot = (shape_id as usize) & 255;
+        let expected = shape_id.wrapping_add(1);
+        if self.clean_spread_shapes[slot] == expected {
+            return true;
+        }
+        let sh = self.heap.shapes.get(shape_id);
+        if sh.proto != self.heap.object_proto
+            || sh.has_own_accessor
+            || sh.has_non_default_attrs()
+        {
+            return false;
+        }
+        for &atom in &sh.prop_order {
+            let resolved = self.interner.resolve(atom);
+            if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+                return false;
+            }
+        }
+        self.clean_spread_shapes[slot] = expected;
+        true
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn exec_object_spread(&mut self, dst_val: Value, src_val: Value) -> Result<(), Value> {
         if let (Some(doid), Some(soid)) = (dst_val.as_obj_id(), src_val.as_obj_id()) {
-            let src_kind = self.heap.objects[soid as usize].kind;
-            let src_extra = self.heap.objects[soid as usize].extra;
+            let src_obj = self.heap.objects[soid as usize];
+            let src_kind = src_obj.kind;
+            let src_extra = src_obj.extra;
+            if src_kind == ObjKind::Plain
+                && (src_obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
+                && doid != soid
+            {
+                let dst_obj = self.heap.objects[doid as usize];
+                let dst_empty_plain = dst_obj.kind == ObjKind::Plain
+                    && dst_obj.shape == self.heap.plain_root_shape
+                    && dst_obj.slot_len == 0
+                    && dst_obj.overflow == NO_OVERFLOW
+                    && (dst_obj.flags
+                        & (FLAG_HAS_OWN_META | FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_ARGUMENTS))
+                        == 0;
+                // Fast path 1: one-shot shape+slot clone for `{ ...src }` on clean plain object!
+                // Eliminates `prop_order.clone()`, `get_prop_attrs`, N×`try_transition_add`,
+                // N×`set_slot`, and N×`remove_accessor`!
+                if dst_empty_plain && self.is_clean_spread_shape(src_obj.shape) {
+                    let new_ov = if src_obj.overflow != NO_OVERFLOW {
+                        let ov_len = (src_obj.slot_len as usize).saturating_sub(INLINE_SLOTS);
+                        if ov_len > 0 {
+                            let src_ov_id = src_obj.overflow as usize;
+                            let id = if ov_len <= 32 {
+                                let mut tmp = [Value::UNDEFINED; 32];
+                                tmp[..ov_len]
+                                    .copy_from_slice(&self.heap.overflow_slots[src_ov_id][..ov_len]);
+                                self.heap.alloc_overflow_from_slice(&tmp[..ov_len])
+                            } else {
+                                let cloned = self.heap.overflow_slots[src_ov_id][..ov_len].to_vec();
+                                self.heap.alloc_overflow_from_slice(&cloned)
+                            };
+                            self.overflow_headers_ptr = self.heap.overflow_headers.as_ptr();
+                            id
+                        } else {
+                            NO_OVERFLOW
+                        }
+                    } else {
+                        NO_OVERFLOW
+                    };
+                    let d = &mut self.heap.objects[doid as usize];
+                    d.shape = src_obj.shape;
+                    d.slot_len = src_obj.slot_len;
+                    d.inline_slots = src_obj.inline_slots;
+                    d.overflow = new_ov;
+                    self.heap.mark_card_dirty(doid);
+                    return Ok(());
+                }
+                // Fast path 2: clean plain object with `has_non_enumerable()` into empty `dst`
+                // using cached `ShapeEnumKeys` (`clean_spread_shape` + direct physical `slots`)!
+                let sh_non_enum = self.heap.shapes.get(src_obj.shape).has_non_enumerable();
+                if dst_empty_plain
+                    && sh_non_enum
+                    && self.ensure_shape_enum_keys_cache(src_obj.shape)
+                {
+                    let mut target_shape =
+                        self.heap.shape_enum_keys_cache[&src_obj.shape].clean_spread_shape;
+                    if target_shape == 0 {
+                        let atoms = self.heap.shape_enum_keys_cache[&src_obj.shape].atoms.clone();
+                        target_shape = self
+                            .heap
+                            .shapes
+                            .shape_for_keys(self.heap.object_proto, &atoms);
+                        if let Some(entry) = self.heap.shape_enum_keys_cache.get_mut(&src_obj.shape)
+                        {
+                            entry.clean_spread_shape = target_shape;
+                        }
+                    }
+                    let n = self.heap.shape_enum_keys_cache[&src_obj.shape].slots.len();
+                    if n <= 38 {
+                        let mut vals = [Value::UNDEFINED; 38];
+                        {
+                            let slots = &self.heap.shape_enum_keys_cache[&src_obj.shape].slots;
+                            for (i, &s) in slots.iter().enumerate() {
+                                vals[i] = self.heap.get_slot(soid, s);
+                            }
+                        }
+                        let new_ov = if n > INLINE_SLOTS {
+                            let id = self.heap.alloc_overflow_from_slice(&vals[INLINE_SLOTS..n]);
+                            self.overflow_headers_ptr = self.heap.overflow_headers.as_ptr();
+                            id
+                        } else {
+                            NO_OVERFLOW
+                        };
+                        let d = &mut self.heap.objects[doid as usize];
+                        d.shape = target_shape;
+                        d.slot_len = n as u16;
+                        for i in 0..n.min(INLINE_SLOTS) {
+                            d.inline_slots[i] = vals[i];
+                        }
+                        d.overflow = new_ov;
+                        self.heap.mark_card_dirty(doid);
+                        return Ok(());
+                    }
+                }
+                // Fast path 3: non-empty `dst` + plain `src` without `FLAG_HAS_OWN_META` & <= 32 props
+                // (avoids `prop_order.clone()` malloc/free AND skips `get_prop_attrs` when all enumerable!)
+                let prop_len = self.heap.shapes.get(src_obj.shape).prop_order.len();
+                if !sh_non_enum && prop_len <= 32 {
+                    let mut stack_atoms = [Atom(0); 32];
+                    stack_atoms[..prop_len]
+                        .copy_from_slice(&self.heap.shapes.get(src_obj.shape).prop_order);
+                    for (slot, &k) in stack_atoms[..prop_len].iter().enumerate() {
+                        let resolved = self.interner.resolve(k);
+                        if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+                            continue;
+                        }
+                        let v = self.heap.get_slot(soid, slot as u16);
+                        self.heap.set_own_prop(doid, k, v);
+                    }
+                    return Ok(());
+                }
+            }
             if src_kind == ObjKind::Proxy {
                 let own = crate::proxy_reflect::proxy_own_keys(self, soid)?;
                 let enum_atom = self.cached_atoms.enumerable;
@@ -19751,15 +19893,21 @@ pub mod jit_helpers {
         let vm = unsafe { &mut *vm };
         let ci = chunk_idx as usize;
         let idx = const_idx as usize;
-        if let Some(chunk_cache) = vm.const_cache.get(ci) {
-            if let Some(&v) = chunk_cache.get(idx) {
+        if ci < vm.const_cache.len() {
+            let row = unsafe { vm.const_cache.get_unchecked(ci) };
+            if idx < row.len() {
+                let v = unsafe { *row.get_unchecked(idx) };
                 if v != Value::EMPTY {
                     return v.bits();
                 }
             }
         }
         let val = vm.load_const_val_slow(ci, idx);
-        vm.sync_jit_ptrs();
+        // Only `Constant::RegExp` allocates a `JsObject` (potentially moving `objects_ptr`);
+        // `Str`/`BigInt`/`Float`/`Func` never reallocate object/array/overflow/global tables!
+        if val.is_obj() {
+            vm.sync_jit_ptrs();
+        }
         val.bits()
     }
 
@@ -21543,7 +21691,7 @@ struct HeapImage {
     free_bound_fns: Vec<u32>,
     free_native_fns: Vec<u32>,
 
-    str_l1: Box<[[u64; 2]; 1024]>,
+    str_l1: Box<[[u64; 4]; 1024]>,
     ascii_char_sids: [u32; 128],
     clean_spread_shapes: FxHashSet<ShapeId>,
     shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
@@ -21708,7 +21856,7 @@ pub struct RequestCheckpoint {
     overflow_slots: Vec<Vec<Value>>,
     strings: Vec<crate::heap::JsStr>,
     str_intern: FxHashMap<crate::heap::JsStr, u32>,
-    str_l1: Box<[[u64; 2]; 1024]>,
+    str_l1: Box<[[u64; 4]; 1024]>,
     arrays: Vec<Vec<Value>>,
     array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
     closures: Vec<crate::heap::ClosureData>,
@@ -22223,6 +22371,7 @@ impl Vm {
     pub fn from_base_image(img: &BaseRuntimeImage) -> Vm {
         let hi = &img.heap;
         let mut heap = Heap {
+            heap_id: crate::heap::next_heap_id(),
             objects: crate::heap::ObjectsArena::from_slice(&hi.objects),
             overflow_slots: hi.overflow_slots.clone(),
             overflow_headers: Vec::with_capacity(hi.overflow_slots.len()),
@@ -22727,6 +22876,7 @@ impl Vm {
             orig_math_max_oid: img.orig_math_max_oid,
             prop_stub_proto_mask: Box::new([0u64; PROP_STUB_MASK_WORDS]),
             prop_stub_has_proto: false,
+            clean_spread_shapes: Box::new([0u32; 256]),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -23440,6 +23590,8 @@ impl Vm {
         self.gen_child_cache = [GenChildCacheEntry::EMPTY; 4];
         self.gen_child_cache_epoch = u64::MAX;
         if !prefix_intact {
+            self.heap.heap_id = crate::heap::next_heap_id();
+            self.clean_spread_shapes.fill(0);
             self.heap.shape_keys_cache.clear();
             self.heap.shape_own_keys_cache.clear();
             self.heap.shape_enum_keys_cache.clear();

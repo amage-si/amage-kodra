@@ -1,6 +1,7 @@
 use crate::op::*;
 use kodra_ast::*;
 use kodra_diag::codes;
+use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static GLOBAL_CLASS_UID: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +54,8 @@ struct Local {
     const_kind: u8,
     captured: bool,
     is_tdz_checked: bool,
+    /// Previous `locals` index sharing the same `name` (used to restore `local_map` in O(1) on `end_scope`).
+    prev_same_name: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -127,6 +130,12 @@ struct DisposeScopeFrame {
 struct FnCompiler {
     chunk: Chunk,
     locals: Vec<Local>,
+    /// 128-bit superset bloom filter of local `Atom`s in `locals` (1-insn miss reject in `resolve_local`/`resolve_upvalue_meta`).
+    local_bloom: [u64; 2],
+    /// Lazily materialized O(1) `Atom -> latest locals idx` map when `locals.len() >= 16` (eliminates O(N^2) scans in large ESM wrappers!).
+    local_map: Option<FxHashMap<Atom, usize>>,
+    /// Highest `loc.reg + 1` among active `locals` (turns `free_temps_to` from O(N) scan per expr into O(1)!).
+    max_local_end: u16,
     scope_depth: u32,
     with_depth: u32,
     enclosing_with: bool,
@@ -156,6 +165,9 @@ impl FnCompiler {
         Self {
             chunk,
             locals: Vec::new(),
+            local_bloom: [0; 2],
+            local_map: None,
+            max_local_end: 0,
             scope_depth: 0,
             with_depth: 0,
             enclosing_with: false,
@@ -263,12 +275,25 @@ impl FnCompiler {
         idx
     }
 
+    #[inline(always)]
+    fn bloom_has(&self, name: Atom) -> bool {
+        let h = name.0.wrapping_mul(0x9E37_79B9) >> 25;
+        let word = (h >> 6) as usize & 1;
+        (self.local_bloom[word] & (1u64 << (h & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn bloom_set(&mut self, name: Atom) {
+        let h = name.0.wrapping_mul(0x9E37_79B9) >> 25;
+        let word = (h >> 6) as usize & 1;
+        self.local_bloom[word] |= 1u64 << (h & 63);
+    }
+
     fn record_local_name(&mut self, name: Atom) {
-        if name != atoms::EMPTY
-            && self.chunk.local_names.len() < 256
-            && !self.chunk.local_names.contains(&name)
-        {
-            self.chunk.local_names.push(name);
+        if name != atoms::EMPTY && self.chunk.local_names.len() < 256 {
+            if !self.bloom_has(name) || !self.chunk.local_names.contains(&name) {
+                self.chunk.local_names.push(name);
+            }
         }
     }
 
@@ -277,14 +302,32 @@ impl FnCompiler {
     }
 
     fn declare_local_kind(&mut self, name: Atom, const_kind: u8) -> u16 {
-        self.record_local_name(name);
         // Check if already declared at same scope depth (for `var` re-declarations)
         if self.scope_depth == 0 {
-            if let Some(loc) = self.locals.iter().rev().find(|l| l.depth == 0 && l.name == name) {
-                return loc.reg;
+            if let Some(idx) = self.resolve_local(name) {
+                if self.locals[idx].depth == 0 {
+                    return self.locals[idx].reg;
+                }
             }
         }
+        self.record_local_name(name);
         let reg = self.alloc_reg();
+        let new_idx = self.locals.len();
+        if self.local_map.is_none() && new_idx == 16 {
+            let mut map = FxHashMap::with_capacity_and_hasher(32, Default::default());
+            for i in 0..self.locals.len() {
+                let n = self.locals[i].name;
+                let prev = map.insert(n, i);
+                self.locals[i].prev_same_name = prev.map_or(u32::MAX, |p| p as u32);
+            }
+            self.local_map = Some(map);
+        }
+        let prev_same_name = if let Some(ref mut map) = self.local_map {
+            map.insert(name, new_idx).map_or(u32::MAX, |p| p as u32)
+        } else {
+            u32::MAX
+        };
+        self.bloom_set(name);
         self.locals.push(Local {
             name,
             reg,
@@ -293,11 +336,23 @@ impl FnCompiler {
             const_kind,
             captured: false,
             is_tdz_checked: false,
+            prev_same_name,
         });
+        let end = reg + 1;
+        if end > self.max_local_end {
+            self.max_local_end = end;
+        }
         reg
     }
 
+    #[inline]
     fn resolve_local(&self, name: Atom) -> Option<usize> {
+        if !self.bloom_has(name) {
+            return None;
+        }
+        if let Some(ref map) = self.local_map {
+            return map.get(&name).copied();
+        }
         for (i, loc) in self.locals.iter().enumerate().rev() {
             if loc.name == name {
                 return Some(i);
@@ -328,6 +383,13 @@ impl FnCompiler {
         while let Some(loc) = self.locals.last() {
             if loc.depth == depth {
                 let loc = self.locals.pop().unwrap();
+                if let Some(ref mut map) = self.local_map {
+                    if loc.prev_same_name != u32::MAX {
+                        map.insert(loc.name, loc.prev_same_name as usize);
+                    } else {
+                        map.remove(&loc.name);
+                    }
+                }
                 if loc.captured {
                     lowest_captured = Some(match lowest_captured {
                         Some(cur) => cur.min(loc.reg),
@@ -338,30 +400,21 @@ impl FnCompiler {
                 break;
             }
         }
+        if self.locals.is_empty() {
+            self.local_bloom = [0; 2];
+        }
         if let Some(from_reg) = lowest_captured {
             self.emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
         }
         // Reclaim temporary/scoped registers above highest active local!
-        let min_live = self
-            .locals
-            .iter()
-            .map(|l| l.reg + 1)
-            .max()
-            .unwrap_or(0)
-            .max(self.temp_floor);
-        self.next_reg = min_live;
+        self.max_local_end = self.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
+        self.next_reg = self.max_local_end.max(self.temp_floor);
     }
 
     /// Reclaim any temporary registers allocated since `saved_reg`, preserving locals.
-    #[inline]
+    #[inline(always)]
     fn free_temps_to(&mut self, saved_reg: u16) {
-        let min_live = self
-            .locals
-            .iter()
-            .map(|l| l.reg + 1)
-            .max()
-            .unwrap_or(0)
-            .max(self.temp_floor);
+        let min_live = self.max_local_end.max(self.temp_floor);
         self.next_reg = saved_reg.max(min_live);
     }
 }
@@ -3833,7 +3886,8 @@ impl<'a> Compiler<'a> {
             ExprKind::Logical { op, lhs, rhs } => {
                 // Guard against register clobber when `dst` is a local variable read inside `rhs`
                 // (e.g. `t = h ?? t`, `t = cond || t`, `t = flag && t`).
-                let dst_is_local = self.cur().locals.iter().any(|l| l.reg == dst);
+                let dst_is_local =
+                    dst < self.cur().max_local_end && self.cur().locals.iter().any(|l| l.reg == dst);
                 let out = if dst_is_local {
                     self.cur_mut().alloc_reg()
                 } else {

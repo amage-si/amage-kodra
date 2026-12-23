@@ -11,19 +11,21 @@ const FLAG_IS_ITERATOR: u8 = 1 << 6;
 const INVALID_ATOM: Atom = Atom(u32::MAX);
 const INVALID_STR: u32 = u32::MAX;
 const KEY_CACHE_SIZE: usize = 64;
-const SHORT4_CACHE_SIZE: usize = 32;
 const STR_CACHE_SMALL: usize = 64;
 const STR_CACHE_MEDIUM: usize = 256;
 const JSON_STR_L1_MASK: usize = 4095; // 4096 4-way buckets = 16384 canonical short-string entries (128 KB)
 const TEMPLATE_MAX_PROPS: usize = 16;
 const TEMPLATE_MAX_DEPTH: usize = 4;
+const PERSIST_TPL_WAYS: usize = 4;
+const PERSIST_TPL_MAX_KC_LEN: usize = 32;
 const ARR_INLINE_CAP: usize = 16;
 const ARR_HINT_MAX_DEPTH: usize = 8;
 const MAX_PARSE_DEPTH: usize = 512;
 const MAX_STRINGIFY_DEPTH: usize = 256;
 const MAX_STRINGIFY_CAP: usize = 4 << 20;
 const DEFAULT_MAX_STRINGIFY_BYTES: usize = 256 * 1024 * 1024;
-const STRINGIFY_KEY_CACHE_SIZE: usize = 64;
+const STRINGIFY_KEY_CACHE_SIZE: usize = 256;
+const STRINGIFY_CLEAN_SHAPES_SIZE: usize = 64;
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
@@ -280,6 +282,27 @@ impl StrCacheEntry {
     };
 }
 
+/// Owned cross-call template for speculative `JSON.parse` object creation (zero `Interner::get`,
+/// zero `try_transition_add` across repeated `JSON.parse` calls on the same `Heap`).
+#[derive(Clone, Copy)]
+struct OwnedObjTemplate {
+    len: u8,
+    kc_lens: [u8; TEMPLATE_MAX_PROPS],
+    key_colons: [[u8; PERSIST_TPL_MAX_KC_LEN]; TEMPLATE_MAX_PROPS],
+    shapes_after: [ShapeId; TEMPLATE_MAX_PROPS],
+}
+
+impl OwnedObjTemplate {
+    const EMPTY: Self = Self {
+        len: 0,
+        kc_lens: [0; TEMPLATE_MAX_PROPS],
+        key_colons: [[0; PERSIST_TPL_MAX_KC_LEN]; TEMPLATE_MAX_PROPS],
+        shapes_after: [0; TEMPLATE_MAX_PROPS],
+    };
+}
+
+type PersistTemplatesTable = [[OwnedObjTemplate; PERSIST_TPL_WAYS]; TEMPLATE_MAX_DEPTH];
+
 struct JsonParsePool {
     /// Cross-call 4-way tagged L1 cache of canonical `5..=32B` interned `str_id`s (128 KB).
     /// Every hit validates `(id as usize) < heap.strings.len() && eq_short_bytes(strings[id], sb)`
@@ -288,6 +311,10 @@ struct JsonParsePool {
     /// a GC, a restored checkpoint or another heap either misses or names the right string.
     short_l1: Vec<[u64; 4]>,
     escaped_buf: Vec<u8>,
+    /// Cross-call 4-way per-depth object templates keyed by `(templates_heap_id, shapes_len)`.
+    persist_templates: Option<Box<PersistTemplatesTable>>,
+    templates_heap_id: u64,
+    templates_shapes_len: usize,
 }
 
 impl JsonParsePool {
@@ -295,12 +322,38 @@ impl JsonParsePool {
         Self {
             short_l1: Vec::new(),
             escaped_buf: Vec::new(),
+            persist_templates: None,
+            templates_heap_id: 0,
+            templates_shapes_len: 0,
+        }
+    }
+}
+
+struct JsonStringifyPool {
+    heap_id: u64,
+    to_json_atom: u32,
+    shapes_len: usize,
+    keys: Option<Box<StringifyKeyCache>>,
+    clean_shapes: [ShapeId; STRINGIFY_CLEAN_SHAPES_SIZE],
+    last_out_len: usize,
+}
+
+impl JsonStringifyPool {
+    const fn new() -> Self {
+        Self {
+            heap_id: 0,
+            to_json_atom: u32::MAX,
+            shapes_len: 0,
+            keys: None,
+            clean_shapes: [u32::MAX; STRINGIFY_CLEAN_SHAPES_SIZE],
+            last_out_len: 0,
         }
     }
 }
 
 thread_local! {
     static JSON_PARSE_POOL: RefCell<JsonParsePool> = const { RefCell::new(JsonParsePool::new()) };
+    static JSON_STRINGIFY_POOL: RefCell<JsonStringifyPool> = const { RefCell::new(JsonStringifyPool::new()) };
     /// Records `(used_bytes, limit_bytes)` if the most recent `json_parse` or `json_stringify`
     /// aborted due to a sandbox memory limit (`max_heap_bytes != 0`).
     static JSON_OOM_EXCEEDED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -479,8 +532,10 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
             ));
         }
     }
-    let use_short_l1 = src.len() >= 1024;
-    let (short_l1, escaped_buf) = JSON_PARSE_POOL.with(|cell| {
+    let use_short_l1 = src.len() >= 32;
+    let cur_heap_id = heap.heap_id;
+    let cur_shapes_len = heap.shapes.shapes.len();
+    let (short_l1, escaped_buf, persist_templates) = JSON_PARSE_POOL.with(|cell| {
         let mut pool = cell.borrow_mut();
         let l1 = if use_short_l1 {
             let mut v = std::mem::take(&mut pool.short_l1);
@@ -492,7 +547,17 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
             Vec::new()
         };
         let eb = std::mem::take(&mut pool.escaped_buf);
-        (l1, eb)
+        let mut pt = pool.persist_templates.take().unwrap_or_else(|| {
+            Box::new([[OwnedObjTemplate::EMPTY; PERSIST_TPL_WAYS]; TEMPLATE_MAX_DEPTH])
+        });
+        if pool.templates_heap_id != cur_heap_id || cur_shapes_len < pool.templates_shapes_len {
+            for depth_row in pt.iter_mut() {
+                for tpl in depth_row.iter_mut() {
+                    tpl.len = 0;
+                }
+            }
+        }
+        (l1, eb, pt)
     });
     let mut p = JsonParser {
         src,
@@ -500,11 +565,11 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         pos: 0,
         heap,
         interner,
-        key_cache: [("", INVALID_ATOM); KEY_CACHE_SIZE],
-        short4_cache: [(0u64, INVALID_STR); SHORT4_CACHE_SIZE],
+        key_cache: None,
         short_l1,
-        str_cache: StrCache::for_input_len(src.len()),
-        templates: [ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH],
+        str_cache: None,
+        templates: None,
+        persist_templates,
         arr_len_hints: [0; ARR_HINT_MAX_DEPTH],
         escaped_buf,
         mem_limited,
@@ -522,10 +587,12 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
         }
         Err(e) => Err(e),
     };
-    // Return pooled buffers (preserves warm `short_l1` across `JSON.parse` calls!)
+    let final_shapes_len = p.heap.shapes.shapes.len();
+    // Return pooled buffers (preserves warm `short_l1` and 4-way object templates across `JSON.parse` calls!)
     let JsonParser {
         short_l1,
         mut escaped_buf,
+        persist_templates,
         ..
     } = p;
     JSON_PARSE_POOL.with(|cell| {
@@ -537,6 +604,9 @@ pub fn json_parse(src: &str, heap: &mut Heap, interner: &mut Interner) -> Result
             escaped_buf.clear();
             pool.escaped_buf = escaped_buf;
         }
+        pool.persist_templates = Some(persist_templates);
+        pool.templates_heap_id = cur_heap_id;
+        pool.templates_shapes_len = final_shapes_len;
     });
     res
 }
@@ -547,11 +617,11 @@ struct JsonParser<'a> {
     pos: usize,
     heap: &'a mut Heap,
     interner: &'a mut Interner,
-    key_cache: [(&'a str, Atom); KEY_CACHE_SIZE],
-    short4_cache: [(u64, u32); SHORT4_CACHE_SIZE],
+    key_cache: Option<Box<[(&'a str, Atom); KEY_CACHE_SIZE]>>,
     short_l1: Vec<[u64; 4]>,
-    str_cache: StrCache,
-    templates: [ObjTemplate<'a>; TEMPLATE_MAX_DEPTH],
+    str_cache: Option<StrCache>,
+    templates: Option<Box<[ObjTemplate<'a>; TEMPLATE_MAX_DEPTH]>>,
+    persist_templates: Box<PersistTemplatesTable>,
     arr_len_hints: [usize; ARR_HINT_MAX_DEPTH],
     escaped_buf: Vec<u8>,
     mem_limited: bool,
@@ -630,13 +700,16 @@ impl<'a> JsonParser<'a> {
 
     #[inline(always)]
     fn intern_key_cached(&mut self, s: &'a str) -> Atom {
+        let kc = self
+            .key_cache
+            .get_or_insert_with(|| Box::new([("", INVALID_ATOM); KEY_CACHE_SIZE]));
         let slot = hash_bytes_64(s.as_bytes());
-        let entry = self.key_cache[slot];
+        let entry = kc[slot];
         if entry.1 != INVALID_ATOM && entry.0 == s {
             return entry.1;
         }
         let atom = self.interner.intern(s);
-        self.key_cache[slot] = (s, atom);
+        kc[slot] = (s, atom);
         atom
     }
 
@@ -646,31 +719,18 @@ impl<'a> JsonParser<'a> {
         if len == 0 {
             return 0;
         }
-        // Ultra-fast zero-deref cache for 1..=4 byte strings (tags, enums, codes, flags):
-        // packs length + raw bytes into a single `u64` key, immune to eviction by longer IDs!
-        if len <= 4 {
-            let b = &self.bytes[start..end];
-            let raw = match len {
-                1 => b[0] as u32,
-                2 => (b[0] as u32) | ((b[1] as u32) << 8),
-                3 => (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16),
-                _ => u32::from_ne_bytes(b.try_into().unwrap()),
-            };
-            let packed = ((len as u64) << 32) | (raw as u64);
-            let slot = (packed.wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
-            let (k, id) = self.short4_cache[slot];
-            if k == packed {
-                return id;
+        if len == 1 {
+            let b = unsafe { *self.bytes.get_unchecked(start) };
+            if b < 128 {
+                return self.heap.ascii_char_sids[b as usize];
             }
-            let id = self.heap.alloc_str(&self.src[start..end]);
-            self.short4_cache[slot] = (packed, id);
-            return id;
         }
         let s = &self.src[start..end];
         let s_bytes = &self.bytes[start..end];
-        // Cross-call 4-way tagged L1 cache for `5..=32B` strings (e.g. IDs, SKUs, names, enums):
-        // hits across repeated `JSON.parse` calls with ZERO `FxHashMap` probe and ZERO `bcmp`!
-        if len <= 32 && !self.short_l1.is_empty() {
+        // Cross-call 4-way tagged L1 cache for `1..=24B` canonical strings (IDs, SKUs, names, enums):
+        // hits across repeated `JSON.parse` calls with ZERO `FxHashMap` probe, ZERO `bcmp`,
+        // and ZERO per-call stack `memset`!
+        if len <= crate::heap::STR_INTERN_MAX_LEN && !self.short_l1.is_empty() {
             let h = hash_bytes_u64(s_bytes);
             let slot = (h as usize) & JSON_STR_L1_MASK;
             let tag = (((h >> 32) as u32) & 0xFFFF_FF00) | (len as u32);
@@ -693,7 +753,11 @@ impl<'a> JsonParser<'a> {
             return self.heap.alloc_str(s);
         }
         let h = hash_bytes_u64(s_bytes);
-        let cache = self.str_cache.as_mut_slice();
+        let src_len = self.src.len();
+        let cache = self
+            .str_cache
+            .get_or_insert_with(|| StrCache::for_input_len(src_len))
+            .as_mut_slice();
         let slot = ((h >> 48) as usize) & (cache.len() - 1);
         let entry = unsafe { *cache.get_unchecked(slot) };
         if entry.id != INVALID_STR && entry.len == len as u32 {
@@ -934,26 +998,62 @@ impl<'a> JsonParser<'a> {
         let mut count = 0usize;
         let mut cur_shape = self.heap.plain_root_shape;
 
-        // Speculative template fast path: for repeated homogeneous objects at this depth,
-        // compare raw `"key":` bytes directly against the cached template (skipping whitespace
-        // check, string scan, interner lookup, and shape transition lookups) and allocate in one shot.
+        // Speculative template fast path:
+        // 1) Cross-call 4-way persistent `persist_templates[obj_depth]` (hits on EVERY `JSON.parse`
+        //    call from call #2 onward with ZERO `Interner::get` and ZERO `try_transition_add`!).
+        // 2) Per-call `templates[obj_depth]` fallback for pretty-printed JSON or keys > 32B.
         if obj_depth < TEMPLATE_MAX_DEPTH {
-            let tpl_len = self.templates[obj_depth].len;
-            if tpl_len > 0 {
-                for idx in 0..tpl_len {
-                    let exp_kc = self.templates[obj_depth].key_colons[idx];
-                    let p = self.pos;
-                    if !exp_kc.is_empty()
-                        && p + exp_kc.len() <= self.bytes.len()
-                        && eq_short_bytes(&self.bytes[p..p + exp_kc.len()], exp_kc)
-                    {
-                        self.pos = p + exp_kc.len();
-                    } else {
-                        let exp_key = self.templates[obj_depth].keys[idx];
-                        if !self.match_template_key_slow(exp_key)? {
-                            break;
-                        }
+            let shapes_len = self.heap.shapes.shapes.len() as u32;
+            let p0 = self.pos;
+            let mut hit_way: Option<usize> = None;
+            {
+                let ways = &self.persist_templates[obj_depth];
+                for (w, tpl) in ways.iter().enumerate() {
+                    let tlen = tpl.len as usize;
+                    if tlen == 0 || tpl.shapes_after[tlen - 1] >= shapes_len {
+                        continue;
                     }
+                    let kc0_len = tpl.kc_lens[0] as usize;
+                    if p0 + kc0_len <= self.bytes.len()
+                        && eq_short_bytes(&self.bytes[p0..p0 + kc0_len], &tpl.key_colons[0][..kc0_len])
+                    {
+                        hit_way = Some(w);
+                        break;
+                    }
+                }
+            }
+            if let Some(mut w) = hit_way {
+                if w > 0 {
+                    let row = &mut self.persist_templates[obj_depth];
+                    let picked = row[w];
+                    for k in (1..=w).rev() {
+                        row[k] = row[k - 1];
+                    }
+                    row[0] = picked;
+                    w = 0;
+                }
+                let tlen = self.persist_templates[obj_depth][w].len as usize;
+                let mut matched_all_prefix = true;
+                for idx in 0..tlen {
+                    let p = self.pos;
+                    let kc_len = self.persist_templates[obj_depth][w].kc_lens[idx] as usize;
+                    let ok = if idx == 0 {
+                        true
+                    } else if p + kc_len <= self.bytes.len()
+                        && eq_short_bytes(
+                            &self.bytes[p..p + kc_len],
+                            &self.persist_templates[obj_depth][w].key_colons[idx][..kc_len],
+                        )
+                    {
+                        true
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        matched_all_prefix = false;
+                        break;
+                    }
+                    self.pos = p + kc_len;
                     let val = self.parse_value(depth + 1, obj_depth + 1)?;
                     inline_vals[idx].write(val);
                     count = idx + 1;
@@ -968,22 +1068,32 @@ impl<'a> JsonParser<'a> {
                     match delim {
                         Some(b',') => {
                             self.pos += 1;
+                            if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
+                                self.skip_ws_slow();
+                            }
                         }
                         Some(b'}') => {
                             self.pos += 1;
-                            let final_shape = self.templates[obj_depth].shapes_after[idx];
-                            // SAFETY: slots `0..count` were all written sequentially in this loop.
-                            let vals = unsafe {
-                                std::slice::from_raw_parts(
-                                    inline_vals.as_ptr() as *const Value,
-                                    count,
-                                )
-                            };
-                            let obj = self.heap.alloc_literal_obj(final_shape, vals);
-                            if self.mem_limited && self.heap.oom_triggered {
-                                self.check_mem_cold(0)?;
+                            let final_shape =
+                                self.persist_templates[obj_depth][w].shapes_after[idx];
+                            if (final_shape as usize) < self.heap.shapes.shapes.len()
+                                && self.heap.shapes.get(final_shape).proto == self.heap.object_proto
+                            {
+                                // SAFETY: slots `0..count` were all written sequentially in this loop.
+                                let vals = unsafe {
+                                    std::slice::from_raw_parts(
+                                        inline_vals.as_ptr() as *const Value,
+                                        count,
+                                    )
+                                };
+                                let obj = self.heap.alloc_literal_obj(final_shape, vals);
+                                if self.mem_limited && self.heap.oom_triggered {
+                                    self.check_mem_cold(0)?;
+                                }
+                                return Ok(Value::from_obj_id(obj));
                             }
-                            return Ok(Value::from_obj_id(obj));
+                            matched_all_prefix = false;
+                            break;
                         }
                         _ => {
                             return Err(format!(
@@ -994,24 +1104,82 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 if count > 0 {
-                    cur_shape = self.templates[obj_depth].shapes_after[count - 1];
+                    cur_shape = self.persist_templates[obj_depth][w].shapes_after[count - 1];
+                    // If we consumed a prefix of the persistent template, copy matched keys to per-call
+                    // fallback storage? No: just skip per-call template loop and finish via general loop!
+                    let _ = matched_all_prefix;
+                }
+            } else if let Some(ref tpls) = self.templates {
+                let tpl_len = tpls[obj_depth].len;
+                if tpl_len > 0 {
+                    for idx in 0..tpl_len {
+                        let exp_kc = self.templates.as_ref().unwrap()[obj_depth].key_colons[idx];
+                        let p = self.pos;
+                        if !exp_kc.is_empty()
+                            && p + exp_kc.len() <= self.bytes.len()
+                            && eq_short_bytes(&self.bytes[p..p + exp_kc.len()], exp_kc)
+                        {
+                            self.pos = p + exp_kc.len();
+                        } else {
+                            let exp_key = self.templates.as_ref().unwrap()[obj_depth].keys[idx];
+                            if !self.match_template_key_slow(exp_key)? {
+                                break;
+                            }
+                        }
+                        let val = self.parse_value(depth + 1, obj_depth + 1)?;
+                        inline_vals[idx].write(val);
+                        count = idx + 1;
+
+                        let delim = match self.bytes.get(self.pos) {
+                            Some(&b) if b > b' ' => Some(b),
+                            _ => {
+                                self.skip_ws_slow();
+                                self.bytes.get(self.pos).copied()
+                            }
+                        };
+                        match delim {
+                            Some(b',') => {
+                                self.pos += 1;
+                            }
+                            Some(b'}') => {
+                                self.pos += 1;
+                                let final_shape =
+                                    self.templates.as_ref().unwrap()[obj_depth].shapes_after[idx];
+                                // SAFETY: slots `0..count` were all written sequentially in this loop.
+                                let vals = unsafe {
+                                    std::slice::from_raw_parts(
+                                        inline_vals.as_ptr() as *const Value,
+                                        count,
+                                    )
+                                };
+                                let obj = self.heap.alloc_literal_obj(final_shape, vals);
+                                if self.mem_limited && self.heap.oom_triggered {
+                                    self.check_mem_cold(0)?;
+                                }
+                                return Ok(Value::from_obj_id(obj));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "Expected ',' or '}}' in JSON object at {}",
+                                    self.pos
+                                ));
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        cur_shape =
+                            self.templates.as_ref().unwrap()[obj_depth].shapes_after[count - 1];
+                    }
                 }
             }
         }
 
         // General shape-guided object parse (used on first object, schema changes,
         // escaped/duplicate keys, or > TEMPLATE_MAX_PROPS properties).
-        let mut can_template = obj_depth < TEMPLATE_MAX_DEPTH;
+        let mut can_template = obj_depth < TEMPLATE_MAX_DEPTH && count == 0;
         let mut new_tpl_keys: [&'a [u8]; TEMPLATE_MAX_PROPS] = [&[]; TEMPLATE_MAX_PROPS];
         let mut new_tpl_key_colons: [&'a [u8]; TEMPLATE_MAX_PROPS] = [&[]; TEMPLATE_MAX_PROPS];
         let mut new_tpl_shapes: [ShapeId; TEMPLATE_MAX_PROPS] = [0; TEMPLATE_MAX_PROPS];
-        if can_template && count > 0 {
-            new_tpl_keys[..count].copy_from_slice(&self.templates[obj_depth].keys[..count]);
-            new_tpl_key_colons[..count]
-                .copy_from_slice(&self.templates[obj_depth].key_colons[..count]);
-            new_tpl_shapes[..count]
-                .copy_from_slice(&self.templates[obj_depth].shapes_after[..count]);
-        }
 
         loop {
             self.skip_ws();
@@ -1097,12 +1265,44 @@ impl<'a> JsonParser<'a> {
         }
 
         if can_template && count > 0 {
-            self.templates[obj_depth] = ObjTemplate {
-                len: count,
-                keys: new_tpl_keys,
-                key_colons: new_tpl_key_colons,
-                shapes_after: new_tpl_shapes,
-            };
+            // Promote compact unescaped templates (every `"key":` <= 32B) into the
+            // cross-call 4-way `persist_templates[obj_depth]` cache; fall back to per-call
+            // `self.templates` only for pretty-printed JSON or keys > 32B!
+            let all_compact = (0..count).all(|i| {
+                let l = new_tpl_key_colons[i].len();
+                l > 0 && l <= PERSIST_TPL_MAX_KC_LEN
+            });
+            if all_compact {
+                let mut owned = OwnedObjTemplate::EMPTY;
+                owned.len = count as u8;
+                for i in 0..count {
+                    let kc = new_tpl_key_colons[i];
+                    owned.kc_lens[i] = kc.len() as u8;
+                    owned.key_colons[i][..kc.len()].copy_from_slice(kc);
+                    owned.shapes_after[i] = new_tpl_shapes[i];
+                }
+                let final_sh = new_tpl_shapes[count - 1];
+                let row = &mut self.persist_templates[obj_depth];
+                // Replace existing identical final shape or insert at slot 0 (LRU evict slot 3)
+                let existing = row
+                    .iter()
+                    .position(|t| t.len == owned.len && t.shapes_after[count - 1] == final_sh);
+                let shift_from = existing.unwrap_or(PERSIST_TPL_WAYS - 1);
+                for k in (1..=shift_from).rev() {
+                    row[k] = row[k - 1];
+                }
+                row[0] = owned;
+            } else {
+                let tpls = self
+                    .templates
+                    .get_or_insert_with(|| Box::new([ObjTemplate::EMPTY; TEMPLATE_MAX_DEPTH]));
+                tpls[obj_depth] = ObjTemplate {
+                    len: count,
+                    keys: new_tpl_keys,
+                    key_colons: new_tpl_key_colons,
+                    shapes_after: new_tpl_shapes,
+                };
+            }
         }
 
         Ok(Value::from_obj_id(obj))
@@ -1814,7 +2014,7 @@ impl StringifyKeyCache {
     ) {
         let s = interner.resolve(atom);
         let off = self.buf.len();
-        if off < 8192 && s.len() <= 256 {
+        if off < 32768 && s.len() <= 256 {
             self.buf.push(b',');
             write_json_key_colon(s, &mut self.buf);
             let total_len = self.buf.len() - off;
@@ -1917,7 +2117,7 @@ pub enum JsonStringifyFastErr {
 struct FastCheckCtx<'a> {
     to_json_atom: Atom,
     date_proto_default_to_json: bool,
-    clean_shapes: [ShapeId; 16],
+    clean_shapes: [ShapeId; STRINGIFY_CLEAN_SHAPES_SIZE],
     interner: &'a Interner,
     out_limit: usize,
     is_heap_oom: bool,
@@ -1925,9 +2125,10 @@ struct FastCheckCtx<'a> {
 
 impl<'a> FastCheckCtx<'a> {
     #[inline]
-    fn new(
+    fn with_clean_shapes(
         to_json_atom: Atom,
         date_proto_default_to_json: bool,
+        clean_shapes: [ShapeId; STRINGIFY_CLEAN_SHAPES_SIZE],
         interner: &'a Interner,
         out_limit: usize,
         is_heap_oom: bool,
@@ -1935,7 +2136,7 @@ impl<'a> FastCheckCtx<'a> {
         Self {
             to_json_atom,
             date_proto_default_to_json,
-            clean_shapes: [u32::MAX; 16],
+            clean_shapes,
             interner,
             out_limit,
             is_heap_oom,
@@ -1944,7 +2145,7 @@ impl<'a> FastCheckCtx<'a> {
 
     #[inline(always)]
     fn verify_plain_shape(&mut self, heap: &Heap, shape_id: ShapeId) -> bool {
-        let slot = (shape_id as usize) & 15;
+        let slot = (shape_id as usize) & (STRINGIFY_CLEAN_SHAPES_SIZE - 1);
         if unsafe { *self.clean_shapes.get_unchecked(slot) } == shape_id {
             return true;
         }
@@ -2008,22 +2209,77 @@ pub fn json_stringify_checked(
     if is_heap_oom {
         JSON_OOM_EXCEEDED.with(|c| c.set(None));
     }
-    let est = estimate_json_capacity(val, heap, interner, 0);
-    let cap = est
-        .saturating_add(est >> 5)
-        .saturating_add(32)
-        .clamp(256, MAX_STRINGIFY_CAP)
-        .min(out_limit.saturating_add(64));
+    let cur_heap_id = heap.heap_id;
+    let cur_shapes_len = heap.shapes.shapes.len();
+    let (mut keys, clean_shapes, last_out_len) = JSON_STRINGIFY_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let valid = pool.heap_id == cur_heap_id
+            && pool.to_json_atom == to_json_atom.0
+            && cur_shapes_len >= pool.shapes_len;
+        if valid {
+            let k = pool
+                .keys
+                .take()
+                .unwrap_or_else(|| Box::new(StringifyKeyCache::new()));
+            (k, pool.clean_shapes, pool.last_out_len)
+        } else {
+            let mut k = pool
+                .keys
+                .take()
+                .unwrap_or_else(|| Box::new(StringifyKeyCache::new()));
+            k.entries.fill((INVALID_ATOM, 0, 0));
+            k.buf.clear();
+            (k, [u32::MAX; STRINGIFY_CLEAN_SHAPES_SIZE], 0)
+        }
+    });
+    let is_large_top_array = val.as_obj_id().is_some_and(|oid| {
+        let o = &heap.objects[oid as usize];
+        o.kind == ObjKind::Array && heap.arrays[o.extra as usize].len() > 64
+    });
+    let cap = if !is_heap_oom && last_out_len > 0 && !is_large_top_array {
+        last_out_len
+            .saturating_add(last_out_len >> 3)
+            .saturating_add(32)
+            .clamp(256, 65_536)
+            .min(out_limit.saturating_add(64))
+    } else {
+        let est = estimate_json_capacity(val, heap, interner, 0);
+        est.saturating_add(est >> 5)
+            .saturating_add(32)
+            .clamp(256, MAX_STRINGIFY_CAP)
+            .min(out_limit.saturating_add(64))
+    };
     let mut out = Vec::with_capacity(cap);
-    let mut keys = StringifyKeyCache::new();
-    let mut ctx = FastCheckCtx::new(
+    let mut ctx = FastCheckCtx::with_clean_shapes(
         to_json_atom,
         date_proto_default_to_json,
+        clean_shapes,
         interner,
         out_limit,
         is_heap_oom,
     );
-    write_json_value_checked(val, heap, interner, &mut keys, &mut ctx, &mut out, 0)?;
+    let write_res = write_json_value_checked(val, heap, interner, &mut keys, &mut ctx, &mut out, 0);
+    let updated_len = if write_res.is_ok() {
+        let n = out.len();
+        if last_out_len == 0 {
+            n
+        } else {
+            (last_out_len * 3 + n) >> 2
+        }
+    } else {
+        last_out_len
+    };
+    let saved_clean_shapes = ctx.clean_shapes;
+    JSON_STRINGIFY_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        pool.heap_id = cur_heap_id;
+        pool.to_json_atom = to_json_atom.0;
+        pool.shapes_len = cur_shapes_len;
+        pool.clean_shapes = saved_clean_shapes;
+        pool.last_out_len = updated_len;
+        pool.keys = Some(keys);
+    });
+    write_res?;
     if out.len() > out_limit {
         return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
             heap,
@@ -2355,9 +2611,13 @@ fn write_js_f64(out: &mut Vec<u8>, f: f64) {
         return;
     }
     // Fast zero-allocation exact integer formatting for all IEEE-754 safe integers (|f| < 2^53).
-    if f.abs() < 9007199254740992.0 && f.trunc() == f {
-        write_i64(out, f as i64);
-        return;
+    // `(f as i64 as f64) == f` compiles to 2 SSE2 instructions (eliminates `libm::trunc()` call!).
+    if f.abs() < 9007199254740992.0 {
+        let i = f as i64;
+        if (i as f64) == f {
+            write_i64(out, i);
+            return;
+        }
     }
     write_js_f64_ryu(out, f);
 }
