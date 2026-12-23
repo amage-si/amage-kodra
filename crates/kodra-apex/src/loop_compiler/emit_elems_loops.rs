@@ -7,7 +7,6 @@ const PROP_STUB_SHIFTED_2WAY_ELEM: bool = kodra_vm::prop_stub_index(0, 1) == 2;
 #[derive(Clone, Copy)]
 struct ToStringTagFastInfo {
     sym_id: u32,
-    atom_id: u32,
     proto_epoch: u64,
     plain_root_shape: Option<u32>,
     array_root_shape: Option<u32>,
@@ -76,7 +75,6 @@ fn resolve_to_string_tag_fast_info(vm: &Vm) -> Option<ToStringTagFastInfo> {
     let sym_atom = vm.interner.lookup(&key_str)?;
     Some(ToStringTagFastInfo {
         sym_id,
-        atom_id: sym_atom.0,
         proto_epoch: vm.proto_epoch,
         plain_root_shape: shape_chain_clean_missing_for_sym(
             vm,
@@ -158,6 +156,7 @@ extern "C" fn loop_get_sym_elem_fill_ic_with_stub(
 enum ElemKeyHint {
     IntFirst,
     StrFirst,
+    StrRecv,
 }
 
 impl<'a> LoopEmitter<'a> {
@@ -207,18 +206,60 @@ impl<'a> LoopEmitter<'a> {
             }
         }
 
-        /// Speculative compile-time key-type hint for non-hoisted `GetElem`/`SetElem` (`pkey.is_none()`):
-        /// puts `TAG_STR` on the zero-branch straight-line fast path for plain-object dictionary
-        /// lookups (`out[cfg.plan]` in `20_ts`, `handlers[node.type]`, `dict[k]`) while keeping
-        /// integer-indexed arrays (`arr[i]`, `this.input[this.pos]`) on the integer-first path.
-        fn infer_elem_key_hint(&self, pc: usize, obj_reg: u16, key_reg: u16) -> ElemKeyHint {
-            if self.is_unboxed_i32(key_reg).is_some() {
-                return ElemKeyHint::IntFirst;
-            }
+        /// Speculative compile-time key-type hint for non-hoisted `GetElem`/`SetElem`:
+        /// - `StrFirst`: plain-object dictionary lookups (`out[cfg.plan]`, `dict[k]`)
+        /// - `StrRecv`: string character indexing (`str[i]`, `this.input[pos]`, `src[idx]`) — keeps
+        ///   ASCII `str[i]` straight-line on the HOT page!
+        /// - `IntFirst`: integer-indexed dense `Array` / `TypedArray` (`arr[i]`).
+        fn infer_elem_key_hint(&self, pc: usize, obj_reg: u16, key_reg: u16, is_get: bool) -> ElemKeyHint {
             let ch = self.active_chunk();
             let reg_base = self.active_reg_base();
             let local_obj = obj_reg.wrapping_sub(reg_base);
             let local_key = key_reg.wrapping_sub(reg_base);
+
+            // Check if `obj_reg` is statically produced as a String for `GetElem` (`str[i]` hot!).
+            let is_jt = if self.inline_stack.is_empty() {
+                Some(self.plan.is_jump_target.as_slice())
+            } else {
+                None
+            };
+            if is_get {
+                let start = pc.saturating_sub(12);
+                for k in (start..pc).rev() {
+                    let ins = ch.code[k];
+                    if k + 1 < pc && is_jt.is_some_and(|jt| jt[k + 1]) {
+                        break;
+                    }
+                    if jump_target(ins).is_some() {
+                        break;
+                    }
+                    let (w0, w1) = bb_cse::instr_written_regs(ins);
+                    if w0 == Some(local_obj) || w1 == Some(local_obj) {
+                        let is_str_producer = match ins.op {
+                            Op::LoadConst => matches!(
+                                ch.consts.get(ins.get_u32() as usize),
+                                Some(Constant::Str(_))
+                            ),
+                            Op::ConcatStr | Op::Typeof | Op::TypeofGlobal => true,
+                            Op::GetProp => ch.prop_ics.get(ins.b as usize).is_some_and(|ic| {
+                                matches!(
+                                    self.vm.interner.resolve(ic.atom),
+                                    "input" | "source" | "text" | "str" | "src" | "raw" | "line"
+                                )
+                            }),
+                            _ => false,
+                        };
+                        if is_str_producer {
+                            return ElemKeyHint::StrRecv;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if self.is_unboxed_i32(key_reg).is_some() {
+                return ElemKeyHint::IntFirst;
+            }
 
             // 1. If `obj_reg` is a non-param, non-captured local whose ONLY writer in the chunk is
             //    `NewObject` or `NewObjectLiteral` (e.g. `const out = { free, pro, enterprise }`!),
@@ -243,11 +284,6 @@ impl<'a> LoopEmitter<'a> {
             }
 
             // 2. Intra-block backward scan for the immediate producer of `local_key` (max 12 ops).
-            let is_jt = if self.inline_stack.is_empty() {
-                Some(self.plan.is_jump_target.as_slice())
-            } else {
-                None
-            };
             let mut key_prop_atom: Option<Atom> = None;
             let mut obj_is_seq_like = false;
             let start = pc.saturating_sub(12);
@@ -348,8 +384,8 @@ impl<'a> LoopEmitter<'a> {
             ElemKeyHint::IntFirst
         }
 
-        /// Branchless 3-way `LoopStrElemIcCell` inline lookup (`cmove` across all 3 entries in 1
-        /// 64B L1 cache line -> ZERO unpredictable branches across `"free"`/`"pro"`/`"enterprise"`!).
+        /// Branchless 4-way `LoopStrElemIcCell` inline lookup (`cmove` across all 4 entries ->
+        /// ZERO unpredictable branches across 4 hot string keys!).
         /// Expects `Rsi = obj_bits` (`TAG_OBJ`), `Rdx = key_bits` (`TAG_STR`).
         /// Leaves `Rcx = &objects[oid]`, `R8 = str_cell_ptr`, `Rax = loaded Value` (inline hit).
         /// Preserves `Rsi` & `Rdx` on all miss/slow exits.
@@ -364,8 +400,10 @@ impl<'a> LoopEmitter<'a> {
             self.a.shl_ri(Reg::Rcx, 6);
             self.a.add_rr(Reg::Rcx, Reg::R12);
             self.a.movzx_rm16(Reg::Rax, Reg::Rcx, 4);
+            // Allow `ObjKind::Array` to flow into `str_miss` for 1–2 digit ASCII `"0".."99"` fast path!
             self.a.test32_ri(Reg::Rax, GET_PROP_KIND_FLAGS_MASK as i32);
-            self.a.jcc(Cc::Ne, slow);
+            let not_plain = self.a.create_label();
+            self.a.jcc(Cc::Ne, not_plain);
 
             self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
             self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
@@ -386,22 +424,35 @@ impl<'a> LoopEmitter<'a> {
             self.a.cmp_rm64(Reg::R9, Reg::R8, 24);
             self.a.cmovcc(Cc::E, Reg::Rax, Reg::R11);
             self.a.mov_rm32(Reg::R10, Reg::R8, 48);
+            self.a.mov_rm32(Reg::R11, Reg::R8, 64);
             self.a.cmp_rm64(Reg::R9, Reg::R8, 40);
             self.a.cmovcc(Cc::E, Reg::Rax, Reg::R10);
+            self.a.cmp_rm64(Reg::R9, Reg::R8, 56);
+            self.a.cmovcc(Cc::E, Reg::Rax, Reg::R11);
 
             // Single `test32_rr` sets BOTH ZF (miss == 0) AND SF (overflow bit 31)!
             self.a.test32_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::E, str_miss);
             self.a.jcc(Cc::S, str_ov_hit);
             self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 1, 0);
+            let done_inline = self.a.create_label();
+            self.a.jmp(done_inline);
+
+            self.a.bind_label(not_plain);
+            self.a.cmp_m8_i(Reg::Rcx, 4, ObjKind::Array as u8);
+            self.a.jcc(Cc::Ne, slow);
+            self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
+            self.a.jmp(str_miss);
+            self.a.bind_label(done_inline);
         }
 
-        /// Branchless 3-way `LoopSetStrElemIcCell` inline store (`cmove` on packed 64-bit
-        /// `(new_shape << 32) | byte_off` across all 3 ways in 1 cache line!).
+        /// Branchless 4-way `LoopSetStrElemIcCell` inline store (`cmove` on packed 64-bit
+        /// `(new_shape << 32) | byte_off` across all 4 ways!).
         /// Expects `Rsi = obj_bits` (`TAG_OBJ`), `Rdx = key_bits` (`TAG_STR`), `Rcx = val_bits`.
         /// Leaves `R8 = &objects[oid]`, `R10 = set_str_cell_ptr`; on inline hit writes slot and
         /// falls through; on transition/overflow jumps to `str_trans` with `Rax = packed` and
-        /// `SF = bit 31` (`1` = overflow, `0` = inline transition). Preserves `Rsi`, `Rdx`, `Rcx`.
+        /// `SF = bit 31` (`1` = overflow / overflow transition, `0` = inline transition).
+        /// Preserves `Rsi`, `Rdx`, `Rcx`.
         fn emit_set_str_elem_3way_branchless(
             &mut self,
             set_str_cell_ptr: usize,
@@ -414,7 +465,8 @@ impl<'a> LoopEmitter<'a> {
             self.a.add_rr(Reg::R8, Reg::R12);
             self.a.movzx_rm16(Reg::R9, Reg::R8, 4);
             self.a.test32_ri(Reg::R9, SET_PROP_KIND_FLAGS_MASK as i32);
-            self.a.jcc(Cc::Ne, slow);
+            let not_plain = self.a.create_label();
+            self.a.jcc(Cc::Ne, not_plain);
 
             self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
             self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
@@ -439,6 +491,9 @@ impl<'a> LoopEmitter<'a> {
             self.a.mov_rm64(Reg::R11, Reg::R10, 48);
             self.a.cmp_rm64(Reg::R9, Reg::R10, 40);
             self.a.cmovcc(Cc::E, Reg::Rax, Reg::R11);
+            self.a.mov_rm64(Reg::R11, Reg::R10, 64);
+            self.a.cmp_rm64(Reg::R9, Reg::R10, 56);
+            self.a.cmovcc(Cc::E, Reg::Rax, Reg::R11);
 
             self.a.test32_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::E, str_miss);
@@ -447,15 +502,25 @@ impl<'a> LoopEmitter<'a> {
             // Clear upper 32 bits (`new_shape`) before 64-bit `[R8 + Rax]` inline store!
             self.a.mov32_rr(Reg::Rax, Reg::Rax);
             self.a.mov_mr64_sib(Reg::R8, Reg::Rax, 1, 0, Reg::Rcx);
+            let done_inline = self.a.create_label();
+            self.a.jmp(done_inline);
+
+            self.a.bind_label(not_plain);
+            self.a.cmp_m8_i(Reg::R8, 4, ObjKind::Array as u8);
+            self.a.jcc(Cc::Ne, slow);
+            self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
+            self.a.jmp(str_miss);
+            self.a.bind_label(done_inline);
         }
 
-        /// Emits the complete `TAG_SYM` `GetElem` path (`e[Symbol.toStringTag]` in `superjson`):
-        /// 1. 2-way `LoopSymElemIcCell` (fast MRU for hot plain/custom shapes & custom symbols)
+        /// Emits the complete `TAG_SYM` `GetElem` path (`e[Symbol.toStringTag]`, `e[Symbol.for(...)]`):
+        /// 1. 4-way `LoopSymElemIcCell` (fast MRU for hot plain/custom shapes & custom symbols)
         /// 2. Built-in `Symbol.toStringTag` root-shape fast path (`Plain {}`, `Array`, `Date`,
         ///    `RegExp` -> `undefined`; `Map` -> `Map.prototype`; `Set` -> `Set.prototype`),
         ///    guarded by `vm.proto_epoch == snapshot_proto_epoch`!
-        /// 3. VM-wide 2-way `PropStubCache` probe (`(shape_id, toStringTag_atom)`) covering up to
-        ///    4,096 distinct plain object shapes with ZERO C-ABI calls!
+        /// 3. Universal VM-wide 2-way `PropStubCache` probe (`(shape_id, cached_atom_id)`) covering
+        ///    ANY symbol (`Symbol.for("yaml.node.type")`, `Symbol.toStringTag`, custom symbols!) across
+        ///    4,096 distinct shapes with ZERO C-ABI calls!
         /// 4. Cold `loop_get_sym_elem_fill_ic_with_stub` populating BOTH `LoopSymElemIcCell` AND
         ///    `PropStubCache`.
         /// Expects `Rsi = obj_bits` (`TAG_OBJ`), `Rdx = key_bits`, `Rcx = key_bits >> 48`.
@@ -468,10 +533,15 @@ impl<'a> LoopEmitter<'a> {
             slow_reload: Label,
         ) {
             let sym_try1 = self.a.create_label();
+            let sym_try2 = self.a.create_label();
+            let sym_try3 = self.a.create_label();
             let sym_hit = self.a.create_label();
             let sym_proto = self.a.create_label();
             let sym_missing = self.a.create_label();
             let sym_fallback = self.a.create_label();
+            let sym_universal_stub = self.a.create_label();
+            let sym_stub_hit = self.a.create_label();
+            let sym_stub_own = self.a.create_label();
             let sym_miss = self.a.create_label();
 
             self.a.bind_label(sym_key);
@@ -494,17 +564,20 @@ impl<'a> LoopEmitter<'a> {
             self.a.shl_ri(Reg::R9, 32);
             self.a.or_rr(Reg::R9, Reg::R11);
 
-            self.a.cmp_rm64(Reg::R9, Reg::R8, 8);
-            self.a.jcc(Cc::Ne, sym_try1);
-            self.a.mov_rm32(Reg::Rax, Reg::R8, 16);
-            self.a.mov_rm32(Reg::R10, Reg::R8, 20);
-            self.a.jmp(sym_hit);
-
-            self.a.bind_label(sym_try1);
-            self.a.cmp_rm64(Reg::R9, Reg::R8, 24);
-            self.a.jcc(Cc::Ne, sym_fallback);
-            self.a.mov_rm32(Reg::Rax, Reg::R8, 32);
-            self.a.mov_rm32(Reg::R10, Reg::R8, 36);
+            let way_lbls = [sym_try1, sym_try2, sym_try3, sym_fallback];
+            for w in 0..4 {
+                if w > 0 {
+                    self.a.bind_label(way_lbls[w - 1]);
+                }
+                let base = 16 + (w as i32) * 16;
+                self.a.cmp_rm64(Reg::R9, Reg::R8, base);
+                self.a.jcc(Cc::Ne, way_lbls[w]);
+                self.a.mov_rm32(Reg::Rax, Reg::R8, base + 8);
+                self.a.mov_rm32(Reg::R10, Reg::R8, base + 12);
+                if w < 3 {
+                    self.a.jmp(sym_hit);
+                }
+            }
 
             self.a.bind_label(sym_hit);
             self.a.test32_ri(Reg::Rax, 0x4000_0000);
@@ -527,16 +600,7 @@ impl<'a> LoopEmitter<'a> {
 
             self.a.bind_label(sym_fallback);
             if let Some(tag_info) = resolve_to_string_tag_fast_info(self.vm) {
-                let sym_stub_probe = self.a.create_label();
-                let sym_stub_hit = self.a.create_label();
-                let sym_stub_own = self.a.create_label();
-
-                // Only applies when `key_bits` is `Symbol.toStringTag`!
-                self.a.mov32_rr(Reg::Rax, Reg::Rdx);
-                self.a.cmp32_ri(Reg::Rax, tag_info.sym_id as i32);
-                self.a.jcc(Cc::Ne, sym_miss);
-
-                // Path F1: zero-memory-lookup built-in root shapes guarded by `vm.proto_epoch`!
+                // Path F1: zero-memory-lookup built-in `Symbol.toStringTag` root shapes!
                 let has_any_root = tag_info.plain_root_shape.is_some()
                     || tag_info.array_root_shape.is_some()
                     || tag_info.date_root_shape.is_some()
@@ -544,10 +608,13 @@ impl<'a> LoopEmitter<'a> {
                     || tag_info.map_root.is_some()
                     || tag_info.set_root.is_some();
                 if has_any_root {
+                    self.a.mov32_rr(Reg::Rax, Reg::Rdx);
+                    self.a.cmp32_ri(Reg::Rax, tag_info.sym_id as i32);
+                    self.a.jcc(Cc::Ne, sym_universal_stub);
                     self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
                     self.a.mov_r_imm64(Reg::R10, tag_info.proto_epoch);
                     self.a.cmp_rr(Reg::Rax, Reg::R10);
-                    self.a.jcc(Cc::Ne, sym_stub_probe);
+                    self.a.jcc(Cc::Ne, sym_universal_stub);
 
                     for sh_opt in [
                         tag_info.plain_root_shape,
@@ -583,74 +650,77 @@ impl<'a> LoopEmitter<'a> {
                         self.a.bind_label(not_set);
                     }
                 }
-
-                // Path F2: 2-way VM-wide `PropStubCache` probe (`(shape_id, toStringTag_atom)`)
-                // handles up to 4,096 polymorphic plain object shapes AND post-monkey-patch shapes!
-                self.a.bind_label(sym_stub_probe);
-                self.a
-                    .imul32_rri(Reg::Rax, Reg::R11, PROP_STUB_HASH_MULT);
-                self.a.xor32_ri(Reg::Rax, tag_info.atom_id as i32);
-                if PROP_STUB_SHIFTED_2WAY_ELEM {
-                    self.a
-                        .and32_ri(Reg::Rax, (PROP_STUB_CACHE_MASK >> 1) as i32);
-                    self.a.shl_ri(Reg::Rax, 5); // ((h & 0x7FF) << 1) * 16
-                    self.a
-                        .mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-                    self.a.add_rr(Reg::R10, Reg::Rax);
-                    self.a
-                        .mov_r_imm64(Reg::R9, (tag_info.atom_id as u64) << 32);
-                    self.a.or_rr(Reg::R9, Reg::R11);
-                    self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
-                    self.a.jcc(Cc::E, sym_stub_hit);
-                    self.a.add_ri(Reg::R10, 16);
-                    self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
-                    self.a.jcc(Cc::Ne, sym_miss);
-                } else {
-                    self.a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
-                    self.a
-                        .mov_rm64(Reg::R9, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-                    self.a.mov_rr(Reg::R10, Reg::Rax);
-                    self.a.shl_ri(Reg::R10, 4);
-                    self.a.add_rr(Reg::R10, Reg::R9);
-                    self.a
-                        .mov_r_imm64(Reg::R9, (tag_info.atom_id as u64) << 32);
-                    self.a.or_rr(Reg::R9, Reg::R11);
-                    self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
-                    self.a.jcc(Cc::E, sym_stub_hit);
-                    self.a.xor32_ri(Reg::Rax, 1);
-                    self.a.shl_ri(Reg::Rax, 4);
-                    self.a
-                        .mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-                    self.a.add_rr(Reg::R10, Reg::Rax);
-                    self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
-                    self.a.jcc(Cc::Ne, sym_miss);
-                }
-
-                self.a.bind_label(sym_stub_hit);
-                self.a.mov_rm32(Reg::Rax, Reg::R10, 8); // slot index
-                self.a.mov_rm32(Reg::R10, Reg::R10, 12); // proto_oid
-                self.a.cmp32_ri(Reg::R10, -1); // own inline slot
-                self.a.jcc(Cc::E, sym_stub_own);
-
-                self.a
-                    .mov_rm64(Reg::R9, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
-                self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.jcc(Cc::Ne, sym_miss);
-                self.a.cmp32_ri(Reg::R10, PROP_STUB_MISSING as i32);
-                self.a.jcc(Cc::E, sym_missing);
-                self.a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
-                self.a.jcc(Cc::Ae, sym_miss);
-                self.a.shl_ri(Reg::R10, 6);
-                self.a.add_rr(Reg::R10, Reg::R12);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 8, 16);
-                self.a.jmp(done);
-
-                self.a.bind_label(sym_stub_own);
-                self.a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
-                self.a.jcc(Cc::Ae, sym_miss);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 8, 16);
-                self.a.jmp(done);
             }
+
+            // Path F2: Universal 2-way VM-wide `PropStubCache` probe for ANY symbol cached on
+            // `cell.cached_sym_id` -> `cell.cached_atom_id` (only when Ways 0..3 are full so
+            // cold sites fill Ways 0..3 first!).
+            self.a.bind_label(sym_universal_stub);
+            self.a.cmp_m32_i(Reg::R8, 64, -1); // entries[3].shape_id == u32::MAX?
+            self.a.jcc(Cc::E, sym_miss);
+            self.a.mov32_rr(Reg::Rax, Reg::Rdx);
+            self.a.cmp_rm32(Reg::Rax, Reg::R8, 8); // sym_id == cell.cached_sym_id?
+            self.a.jcc(Cc::Ne, sym_miss);
+            self.a.mov_rm32(Reg::R9, Reg::R8, 12); // R9d = cached_atom_id
+            self.a.cmp32_ri(Reg::R9, -1);
+            self.a.jcc(Cc::E, sym_miss);
+
+            self.a.imul32_rri(Reg::Rax, Reg::R11, PROP_STUB_HASH_MULT);
+            self.a.xor32_rr(Reg::Rax, Reg::R9);
+            self.a.shl_ri(Reg::R9, 32);
+            self.a.or_rr(Reg::R9, Reg::R11); // R9 = (atom_id << 32) | shape_id
+            if PROP_STUB_SHIFTED_2WAY_ELEM {
+                self.a
+                    .and32_ri(Reg::Rax, (PROP_STUB_CACHE_MASK >> 1) as i32);
+                self.a.shl_ri(Reg::Rax, 5);
+                self.a
+                    .mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+                self.a.add_rr(Reg::R10, Reg::Rax);
+                self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
+                self.a.jcc(Cc::E, sym_stub_hit);
+                self.a.add_ri(Reg::R10, 16);
+                self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
+                self.a.jcc(Cc::Ne, sym_miss);
+            } else {
+                self.a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
+                self.a
+                    .mov_rm64(Reg::R11, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+                self.a.mov_rr(Reg::R10, Reg::Rax);
+                self.a.shl_ri(Reg::R10, 4);
+                self.a.add_rr(Reg::R10, Reg::R11);
+                self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
+                self.a.jcc(Cc::E, sym_stub_hit);
+                self.a.xor32_ri(Reg::Rax, 1);
+                self.a.shl_ri(Reg::Rax, 4);
+                self.a.lea_sib(Reg::R10, Reg::R11, Reg::Rax, 1, 0);
+                self.a.cmp_rm64(Reg::R9, Reg::R10, 0);
+                self.a.jcc(Cc::Ne, sym_miss);
+            }
+
+            self.a.bind_label(sym_stub_hit);
+            self.a.mov_rm32(Reg::Rax, Reg::R10, 8); // slot index
+            self.a.mov_rm32(Reg::R10, Reg::R10, 12); // proto_oid
+            self.a.cmp32_ri(Reg::R10, -1); // own inline slot
+            self.a.jcc(Cc::E, sym_stub_own);
+
+            self.a
+                .mov_rm64(Reg::R9, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
+            self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+            self.a.jcc(Cc::Ne, sym_miss);
+            self.a.cmp32_ri(Reg::R10, PROP_STUB_MISSING as i32);
+            self.a.jcc(Cc::E, sym_missing);
+            self.a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
+            self.a.jcc(Cc::Ae, sym_miss);
+            self.a.shl_ri(Reg::R10, 6);
+            self.a.add_rr(Reg::R10, Reg::R12);
+            self.a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 8, 16);
+            self.a.jmp(done);
+
+            self.a.bind_label(sym_stub_own);
+            self.a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
+            self.a.jcc(Cc::Ae, sym_miss);
+            self.a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 8, 16);
+            self.a.jmp(done);
 
             self.a.bind_label(sym_miss);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -1466,16 +1536,16 @@ impl<'a> LoopEmitter<'a> {
 
         fn emit_get_elem(&mut self, pc: usize, dst: u16, obj_reg: u16, key_reg: u16) {
             let pkey = self.is_unboxed_i32(key_reg);
-            let key_hint = if pkey.is_none() {
-                self.infer_elem_key_hint(pc, obj_reg, key_reg)
-            } else {
+            let raw_hint = self.infer_elem_key_hint(pc, obj_reg, key_reg, true);
+            let key_hint = if pkey.is_some() && raw_hint == ElemKeyHint::StrFirst {
                 ElemKeyHint::IntFirst
+            } else {
+                raw_hint
             };
             let bitop_only = self.active_bitop_only(pc);
-            // Skip Array/TypedArray pointer hoisting on `StrFirst` plain-object dictionary lookups
-            // (`out[cfg.plan]` in `20_ts`!): plain objects can never hoist as dense arrays/TAs,
-            // so bypassing `hoist_slot` keeps `StrFirst` on the hot page with zero cold jumps!
-            let hoist_slot = if key_hint == ElemKeyHint::StrFirst {
+            // Skip Array/TypedArray pointer hoisting on `StrFirst` dictionary lookups (`out[k]`)
+            // and `StrRecv` string indexing (`src[i]`): neither can hoist as a dense array/TA.
+            let hoist_slot = if matches!(key_hint, ElemKeyHint::StrFirst | ElemKeyHint::StrRecv) {
                 None
             } else {
                 self.active_ta_hoist(pc)
@@ -1844,6 +1914,8 @@ impl<'a> LoopEmitter<'a> {
             }
 
             let int_or_sym_key = self.a.create_label();
+            let obj_recv_cold = self.a.create_label();
+            let str_recv_inline = self.a.create_label();
 
             self.load_reg_canon(Reg::Rsi, obj_reg, Reg::Rcx);
             let idx_reg = if let Some(pk) = pkey {
@@ -1853,61 +1925,103 @@ impl<'a> LoopEmitter<'a> {
                 Reg::Rdx
             };
 
-            // Guard obj == TAG_OBJ (otherwise check inline ASCII `str[i]` in cold!)
-            self.a.mov_rr(Reg::Rcx, Reg::Rsi);
-            self.a.shr_ri(Reg::Rcx, 48);
-            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
-            self.a.jcc(Cc::Ne, str_recv);
-
-            if key_hint == ElemKeyHint::StrFirst {
-                // ---- String-Key-First Speculative Hot Path (`out[cfg.plan]`, `dict[k]`!) ----
-                // ZERO taken branches on all 3 hot string keys (`"free"`, `"pro"`, `"enterprise"`)!
-                self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+            if key_hint == ElemKeyHint::StrRecv {
+                // ---- String-Receiver Hot Path (`src[i]`, `input[pos]` in parsers/lexers!) ----
+                // Keeps heap ASCII `str[i]` straight-line on the hot page with ZERO cold jumps!
+                self.a.mov_rr(Reg::Rcx, Reg::Rsi);
                 self.a.shr_ri(Reg::Rcx, 48);
                 self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
-                self.a.jcc(Cc::Ne, int_or_sym_key);
-                self.emit_str_elem_3way_branchless(str_cell_ptr, str_ov_hit, str_miss, slow);
-            } else {
-                // ---- Integer-Key-First Dense Array Hot Path (`arr[i]`) ----
+                self.a.jcc(Cc::Ne, obj_recv_cold);
                 if pkey.is_none() {
-                    self.a.mov_rr(Reg::Rcx, Reg::Rdx);
-                    self.a.shr_ri(Reg::Rcx, 48);
-                    self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
-                    self.a.jcc(Cc::Ne, str_key);
+                    self.a.mov_rr(Reg::R8, Reg::Rdx);
+                    self.a.shr_ri(Reg::R8, 48);
+                    self.a.cmp32_ri(Reg::R8, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, slow);
                 }
-
                 self.a.test32_rr(idx_reg, idx_reg);
-                self.a.jcc(Cc::S, slow);
+                self.a.jcc(Cc::S, str_recv_oob);
 
-                self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
-                self.a.shl_ri(Reg::Rcx, 6);
-                self.a.add_rr(Reg::Rcx, Reg::R12);
-                self.a.cmp_m8_i(Reg::Rcx, 4, ObjKind::Array as u8);
-                self.a.jcc(Cc::Ne, check_ta);
-                self.a.test_m8_i(Reg::Rcx, 5, FLAG_IS_ITERATOR);
-                self.a.jcc(Cc::Ne, slow);
-
-                self.a.mov_rm32(Reg::R8, Reg::Rcx, 8);
-                self.a.shl_ri(Reg::R8, 4);
-                self.a
-                    .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                self.a.mov32_rr(Reg::R8, Reg::Rsi);
+                self.a.lea_sib(Reg::R8, Reg::R8, Reg::R8, 2, 0);
+                self.a.shl_ri(Reg::R8, 3);
+                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_STRINGS_PTR_OFF);
                 self.a.add_rr(Reg::R8, Reg::R9);
 
-                let idx_u64 = if let Some(pk) = pkey {
-                    // `pk` already has upper 32 bits == 0!
-                    pk
-                } else {
-                    self.a.mov32_rr(Reg::R9, Reg::Rdx);
-                    Reg::R9
-                };
-                self.a.cmp_rm64(idx_u64, Reg::R8, 8);
-                self.a.jcc(Cc::Ae, slow);
-
+                self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23);
+                self.a.cmp32_ri(Reg::Rcx, 0xFD);
+                self.a.jcc(Cc::B, str_recv_inline);
+                self.a.cmp_m8_i(Reg::R8, 16, 1);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm32(Reg::R9, Reg::R8, 8);
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, idx_u64, 8, 0);
-                self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-                self.a.jcc(Cc::E, slow);
+
+                self.a.bind_label(str_recv_load);
+                self.a.mov32_rr(Reg::Rcx, idx_reg);
+                self.a.cmp_rr(Reg::Rcx, Reg::R9);
+                self.a.jcc(Cc::Ae, str_recv_oob);
+                self.a.movzx_rm8_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 1, 0);
+                self.a
+                    .mov_rm64(Reg::R8, Reg::Rbx, VM_ASCII_CHAR_SIDS_PTR_OFF as i32);
+                self.a.mov_rm32_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 4, 0);
+                self.a.mov_r_imm64(Reg::Rax, TAG_STR);
+                self.a.or_rr(Reg::Rax, Reg::Rcx);
+            } else {
+                // Guard obj == TAG_OBJ (otherwise check inline ASCII `str[i]` in cold!)
+                self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, str_recv);
+
+                if key_hint == ElemKeyHint::StrFirst {
+                    // ---- String-Key-First Speculative Hot Path (`out[cfg.plan]`, `dict[k]`!) ----
+                    // ZERO taken branches on all 4 hot string keys!
+                    self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
+                    self.a.jcc(Cc::Ne, int_or_sym_key);
+                    self.emit_str_elem_3way_branchless(str_cell_ptr, str_ov_hit, str_miss, slow);
+                } else {
+                    // ---- Integer-Key-First Dense Array Hot Path (`arr[i]`) ----
+                    if pkey.is_none() {
+                        self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                        self.a.shr_ri(Reg::Rcx, 48);
+                        self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                        self.a.jcc(Cc::Ne, str_key);
+                    }
+
+                    self.a.test32_rr(idx_reg, idx_reg);
+                    self.a.jcc(Cc::S, slow);
+
+                    self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                    self.a.shl_ri(Reg::Rcx, 6);
+                    self.a.add_rr(Reg::Rcx, Reg::R12);
+                    self.a.cmp_m8_i(Reg::Rcx, 4, ObjKind::Array as u8);
+                    self.a.jcc(Cc::Ne, check_ta);
+                    self.a.test_m8_i(Reg::Rcx, 5, FLAG_IS_ITERATOR);
+                    self.a.jcc(Cc::Ne, slow);
+
+                    self.a.mov_rm32(Reg::R8, Reg::Rcx, 8);
+                    self.a.shl_ri(Reg::R8, 4);
+                    self.a
+                        .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                    self.a.add_rr(Reg::R8, Reg::R9);
+
+                    let idx_u64 = if let Some(pk) = pkey {
+                        // `pk` already has upper 32 bits == 0!
+                        pk
+                    } else {
+                        self.a.mov32_rr(Reg::R9, Reg::Rdx);
+                        Reg::R9
+                    };
+                    self.a.cmp_rm64(idx_u64, Reg::R8, 8);
+                    self.a.jcc(Cc::Ae, slow);
+
+                    self.a.mov_rm64(Reg::R8, Reg::R8, 0);
+                    self.a.mov_rm64_sib(Reg::Rax, Reg::R8, idx_u64, 8, 0);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, slow);
+                }
             }
 
             self.a.bind_label(done);
@@ -1916,12 +2030,42 @@ impl<'a> LoopEmitter<'a> {
             // ---- Cold section ----
             self.a.enter_cold();
 
-            if key_hint == ElemKeyHint::StrFirst {
-                // Cold Dense Array path when a `StrFirst` site unexpectedly receives an integer key!
-                self.a.bind_label(int_or_sym_key);
-                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
-                self.a.jcc(Cc::Ne, sym_key);
-                self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+            if key_hint == ElemKeyHint::StrRecv {
+                // Cold inline short string (<= 24 bytes) for `StrRecv`
+                self.a.bind_label(str_recv_inline);
+                self.a.cmp32_ri(Reg::Rcx, 0x97);
+                self.a.jcc(Cc::A, slow);
+                self.a.mov_rm64(Reg::R9, Reg::R8, 0);
+                self.a.mov_rm64(Reg::R10, Reg::R8, 8);
+                self.a.or_rr(Reg::R9, Reg::R10);
+                self.a.mov_rm64(Reg::R10, Reg::R8, 16);
+                self.a.shl_ri(Reg::R10, 8);
+                self.a.or_rr(Reg::R9, Reg::R10);
+                self.a.mov_r_imm64(Reg::R11, 0x8080_8080_8080_8080);
+                self.a.test_rr(Reg::R9, Reg::R11);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_r_imm32(Reg::R10, 24);
+                self.a.mov32_rr(Reg::R9, Reg::Rcx);
+                self.a.and32_ri(Reg::R9, 0x7F);
+                self.a.cmp32_ri(Reg::Rcx, 0x80);
+                self.a.cmovcc(Cc::B, Reg::R9, Reg::R10);
+                self.a.jmp(str_recv_load);
+
+                self.a.bind_label(str_recv_oob);
+                self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                self.a.jmp(done);
+
+                // Cold `TAG_OBJ` receiver when a `StrRecv` site unexpectedly receives an Object/Array
+                self.a.bind_label(obj_recv_cold);
+                self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, slow);
+                if pkey.is_none() {
+                    self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                    self.a.shr_ri(Reg::Rcx, 48);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, str_key);
+                }
+                self.a.test32_rr(idx_reg, idx_reg);
                 self.a.jcc(Cc::S, slow);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
                 self.a.shl_ri(Reg::Rcx, 6);
@@ -1935,80 +2079,115 @@ impl<'a> LoopEmitter<'a> {
                 self.a
                     .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
                 self.a.add_rr(Reg::R8, Reg::R9);
-                self.a.mov32_rr(Reg::R9, Reg::Rdx);
-                self.a.cmp_rm64(Reg::R9, Reg::R8, 8);
+                let idx_u64 = if let Some(pk) = pkey {
+                    pk
+                } else {
+                    self.a.mov32_rr(Reg::R9, Reg::Rdx);
+                    Reg::R9
+                };
+                self.a.cmp_rm64(idx_u64, Reg::R8, 8);
                 self.a.jcc(Cc::Ae, slow);
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::R9, 8, 0);
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, idx_u64, 8, 0);
                 self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                 self.a.jcc(Cc::E, slow);
                 self.a.jmp(done);
-            }
+            } else {
+                if key_hint == ElemKeyHint::StrFirst {
+                    // Cold Dense Array path when a `StrFirst` site unexpectedly receives an integer key!
+                    self.a.bind_label(int_or_sym_key);
+                    self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, sym_key);
+                    self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                    self.a.jcc(Cc::S, slow);
+                    self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                    self.a.shl_ri(Reg::Rcx, 6);
+                    self.a.add_rr(Reg::Rcx, Reg::R12);
+                    self.a.cmp_m8_i(Reg::Rcx, 4, ObjKind::Array as u8);
+                    self.a.jcc(Cc::Ne, check_ta);
+                    self.a.test_m8_i(Reg::Rcx, 5, FLAG_IS_ITERATOR);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a.mov_rm32(Reg::R8, Reg::Rcx, 8);
+                    self.a.shl_ri(Reg::R8, 4);
+                    self.a
+                        .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                    self.a.add_rr(Reg::R8, Reg::R9);
+                    self.a.mov32_rr(Reg::R9, Reg::Rdx);
+                    self.a.cmp_rm64(Reg::R9, Reg::R8, 8);
+                    self.a.jcc(Cc::Ae, slow);
+                    self.a.mov_rm64(Reg::R8, Reg::R8, 0);
+                    self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::R9, 8, 0);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.jmp(done);
+                }
 
-            // Cold inline ASCII `str[i]` (keeps hot Array/Object I-cache razor-thin!)
-            self.a.bind_label(str_recv);
-            self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
-            self.a.jcc(Cc::Ne, slow);
-            if pkey.is_none() {
-                self.a.mov_rr(Reg::R8, Reg::Rdx);
-                self.a.shr_ri(Reg::R8, 48);
-                self.a.cmp32_ri(Reg::R8, TAG_INT_HI);
+                // Cold inline ASCII `str[i]` (keeps hot Array/Object I-cache razor-thin!)
+                self.a.bind_label(str_recv);
+                self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                 self.a.jcc(Cc::Ne, slow);
+                if pkey.is_none() {
+                    self.a.mov_rr(Reg::R8, Reg::Rdx);
+                    self.a.shr_ri(Reg::R8, 48);
+                    self.a.cmp32_ri(Reg::R8, TAG_INT_HI);
+                    self.a.jcc(Cc::Ne, slow);
+                }
+                self.a.test32_rr(idx_reg, idx_reg);
+                self.a.jcc(Cc::S, str_recv_oob);
+
+                self.a.mov32_rr(Reg::R8, Reg::Rsi);
+                self.a.lea_sib(Reg::R8, Reg::R8, Reg::R8, 2, 0);
+                self.a.shl_ri(Reg::R8, 3);
+                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_STRINGS_PTR_OFF);
+                self.a.add_rr(Reg::R8, Reg::R9);
+
+                self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23);
+                self.a.cmp32_ri(Reg::Rcx, 0xFD);
+                self.a.jcc(Cc::Ae, str_recv_heap);
+                self.a.cmp32_ri(Reg::Rcx, 0x97);
+                self.a.jcc(Cc::A, slow);
+
+                self.a.mov_rm64(Reg::R9, Reg::R8, 0);
+                self.a.mov_rm64(Reg::R10, Reg::R8, 8);
+                self.a.or_rr(Reg::R9, Reg::R10);
+                self.a.mov_rm64(Reg::R10, Reg::R8, 16);
+                self.a.shl_ri(Reg::R10, 8);
+                self.a.or_rr(Reg::R9, Reg::R10);
+                self.a.mov_r_imm64(Reg::R11, 0x8080_8080_8080_8080);
+                self.a.test_rr(Reg::R9, Reg::R11);
+                self.a.jcc(Cc::Ne, slow);
+
+                self.a.mov_r_imm32(Reg::R10, 24);
+                self.a.mov32_rr(Reg::R9, Reg::Rcx);
+                self.a.and32_ri(Reg::R9, 0x7F);
+                self.a.cmp32_ri(Reg::Rcx, 0x80);
+                self.a.cmovcc(Cc::B, Reg::R9, Reg::R10);
+                self.a.jmp(str_recv_load);
+
+                self.a.bind_label(str_recv_heap);
+                self.a.cmp_m8_i(Reg::R8, 16, 1);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm32(Reg::R9, Reg::R8, 8);
+                self.a.mov_rm64(Reg::R8, Reg::R8, 0);
+
+                self.a.bind_label(str_recv_load);
+                self.a.mov32_rr(Reg::Rcx, idx_reg);
+                self.a.cmp_rr(Reg::Rcx, Reg::R9);
+                self.a.jcc(Cc::Ae, str_recv_oob);
+                self.a.movzx_rm8_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 1, 0);
+                self.a
+                    .mov_rm64(Reg::R8, Reg::Rbx, VM_ASCII_CHAR_SIDS_PTR_OFF as i32);
+                self.a.mov_rm32_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 4, 0);
+                self.a.mov_r_imm64(Reg::Rax, TAG_STR);
+                self.a.or_rr(Reg::Rax, Reg::Rcx);
+                self.a.jmp(done);
+
+                self.a.bind_label(str_recv_oob);
+                self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                self.a.jmp(done);
             }
-            self.a.test32_rr(idx_reg, idx_reg);
-            self.a.jcc(Cc::S, str_recv_oob);
-
-            self.a.mov32_rr(Reg::R8, Reg::Rsi);
-            self.a.lea_sib(Reg::R8, Reg::R8, Reg::R8, 2, 0);
-            self.a.shl_ri(Reg::R8, 3);
-            self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_STRINGS_PTR_OFF);
-            self.a.add_rr(Reg::R8, Reg::R9);
-
-            self.a.movzx_rm8(Reg::Rcx, Reg::R8, 23);
-            self.a.cmp32_ri(Reg::Rcx, 0xFD);
-            self.a.jcc(Cc::Ae, str_recv_heap);
-            self.a.cmp32_ri(Reg::Rcx, 0x97);
-            self.a.jcc(Cc::A, slow);
-
-            self.a.mov_rm64(Reg::R9, Reg::R8, 0);
-            self.a.mov_rm64(Reg::R10, Reg::R8, 8);
-            self.a.or_rr(Reg::R9, Reg::R10);
-            self.a.mov_rm64(Reg::R10, Reg::R8, 16);
-            self.a.shl_ri(Reg::R10, 8);
-            self.a.or_rr(Reg::R9, Reg::R10);
-            self.a.mov_r_imm64(Reg::R11, 0x8080_8080_8080_8080);
-            self.a.test_rr(Reg::R9, Reg::R11);
-            self.a.jcc(Cc::Ne, slow);
-
-            self.a.mov_r_imm32(Reg::R10, 24);
-            self.a.mov32_rr(Reg::R9, Reg::Rcx);
-            self.a.and32_ri(Reg::R9, 0x7F);
-            self.a.cmp32_ri(Reg::Rcx, 0x80);
-            self.a.cmovcc(Cc::B, Reg::R9, Reg::R10);
-            self.a.jmp(str_recv_load);
-
-            self.a.bind_label(str_recv_heap);
-            self.a.cmp_m8_i(Reg::R8, 16, 1);
-            self.a.jcc(Cc::Ne, slow);
-            self.a.mov_rm32(Reg::R9, Reg::R8, 8);
-            self.a.mov_rm64(Reg::R8, Reg::R8, 0);
-
-            self.a.bind_label(str_recv_load);
-            self.a.mov32_rr(Reg::Rcx, idx_reg);
-            self.a.cmp_rr(Reg::Rcx, Reg::R9);
-            self.a.jcc(Cc::Ae, str_recv_oob);
-            self.a.movzx_rm8_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 1, 0);
-            self.a
-                .mov_rm64(Reg::R8, Reg::Rbx, VM_ASCII_CHAR_SIDS_PTR_OFF as i32);
-            self.a.mov_rm32_sib(Reg::Rcx, Reg::R8, Reg::Rcx, 4, 0);
-            self.a.mov_r_imm64(Reg::Rax, TAG_STR);
-            self.a.or_rr(Reg::Rax, Reg::Rcx);
-            self.a.jmp(done);
-
-            self.a.bind_label(str_recv_oob);
-            self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-            self.a.jmp(done);
 
             // Cold TypedArray Read (keeps hot Array/Object I-cache razor-thin!)
             self.a.bind_label(check_ta);
@@ -2043,7 +2222,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.jmp(done);
 
             if pkey.is_none() {
-                if key_hint == ElemKeyHint::IntFirst {
+                if key_hint != ElemKeyHint::StrFirst {
                     self.a.bind_label(str_key);
                     self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                     self.a.jcc(Cc::Ne, sym_key);
@@ -2323,7 +2502,7 @@ impl<'a> LoopEmitter<'a> {
         fn emit_set_elem(&mut self, pc: usize, obj_reg: u16, key_reg: u16, val_reg: u16) {
             let pkey = self.is_unboxed_i32(key_reg);
             let key_hint = if pkey.is_none() {
-                self.infer_elem_key_hint(pc, obj_reg, key_reg)
+                self.infer_elem_key_hint(pc, obj_reg, key_reg, false)
             } else {
                 ElemKeyHint::IntFirst
             };
@@ -2579,6 +2758,10 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jmp(wb_done);
 
                     self.a.bind_label(str_ov_store);
+                    // Overflow transition (`0xC000_0000`) -> fast leaf helper; overflow overwrite (`0x8000_0000`) inline!
+                    let str_ov_trans = self.a.create_label();
+                    self.a.test32_ri(Reg::Rax, 0x4000_0000);
+                    self.a.jcc(Cc::Ne, str_ov_trans);
                     self.a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
                     self.a.mov_rm32(Reg::R9, Reg::R8, 12);
                     self.a.cmp32_ri(Reg::R9, -1);
@@ -2593,6 +2776,30 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jcc(Cc::Ae, slow);
                     self.a.mov_rm64(Reg::R9, Reg::R9, 0);
                     self.a.mov_mr64_sib(Reg::R9, Reg::Rax, 1, 0, Reg::Rcx);
+                    self.a.jmp(wb_done);
+
+                    self.a.bind_label(str_ov_trans);
+                    self.a.mov_rr(Reg::R11, Reg::Rax);
+                    self.a.shr_ri(Reg::R11, 32); // new_shape
+                    self.a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+                    self.a.shr_ri(Reg::Rax, 3); // ov_idx
+                    self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rsi);
+                    self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rdx);
+                    self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov32_rr(Reg::Rsi, Reg::Rsi); // oid
+                    self.a.mov_rr(Reg::Rdx, Reg::Rcx); // val_bits
+                    self.a.mov32_rr(Reg::Rcx, Reg::R11); // new_shape
+                    self.a.mov32_rr(Reg::R8, Reg::Rax); // ov_idx
+                    self.a
+                        .call_abs(loop_set_prop_overflow_transition as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT_OFF);
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::E, wb_done);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT2_OFF);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, TMP_SLOT3_OFF);
+                    self.a.jmp(slow);
 
                     self.a.bind_label(wb_done);
                     self.emit_dirty_card_barrier(Reg::Rsi, Reg::R8, Reg::Rax, Reg::R9);
@@ -2843,6 +3050,9 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jmp(wb_done);
 
                 self.a.bind_label(str_ov_store);
+                let str_ov_trans2 = self.a.create_label();
+                self.a.test32_ri(Reg::Rax, 0x4000_0000);
+                self.a.jcc(Cc::Ne, str_ov_trans2);
                 self.a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
                 self.a.mov_rm32(Reg::R9, Reg::R8, 12);
                 self.a.cmp32_ri(Reg::R9, -1);
@@ -2858,6 +3068,29 @@ impl<'a> LoopEmitter<'a> {
                 self.a.mov_rm64(Reg::R9, Reg::R9, 0);
                 self.a.mov_mr64_sib(Reg::R9, Reg::Rax, 1, 0, Reg::Rcx);
                 self.a.jmp(wb_done);
+
+                self.a.bind_label(str_ov_trans2);
+                self.a.mov_rr(Reg::R11, Reg::Rax);
+                self.a.shr_ri(Reg::R11, 32); // new_shape
+                self.a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+                self.a.shr_ri(Reg::Rax, 3); // ov_idx
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rsi);
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rdx);
+                self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::Rcx);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov32_rr(Reg::Rsi, Reg::Rsi); // oid
+                self.a.mov_rr(Reg::Rdx, Reg::Rcx); // val_bits
+                self.a.mov32_rr(Reg::Rcx, Reg::R11); // new_shape
+                self.a.mov32_rr(Reg::R8, Reg::Rax); // ov_idx
+                self.a
+                    .call_abs(loop_set_prop_overflow_transition as *const () as usize);
+                self.reload_objs_ptr();
+                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT_OFF);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::E, wb_done);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT2_OFF);
+                self.a.mov_rm64(Reg::Rcx, Reg::Rsp, TMP_SLOT3_OFF);
+                self.a.jmp(slow);
 
                 self.a.bind_label(str_miss);
                 self.emit_clear_cse_and_inline_on_slow(pc);

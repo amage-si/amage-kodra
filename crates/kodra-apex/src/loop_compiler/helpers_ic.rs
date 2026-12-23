@@ -20,6 +20,14 @@
     const NUM_TAG_IS_NAN: u32 = 10;
     const NUM_TAG_IS_FINITE: u32 = 11;
     const REGEXP_EXEC_TAG: u32 = 12;
+    const INLINE_TAG_CHAR_CODE_AT: u32 = 13;
+    const INLINE_TAG_IS_ARRAY: u32 = 14;
+    const INLINE_TAG_ARR_AT: u32 = 15;
+    const INLINE_TAG_ARR_SOME: u32 = 16;
+    const INLINE_TAG_ARR_EVERY: u32 = 17;
+    const INLINE_TAG_ARR_FOR_EACH: u32 = 18;
+    const INLINE_TAG_ARR_MAP: u32 = 19;
+    const INLINE_TAG_FN_CALL: u32 = 20;
 
     const DV_TAG_GET_U16: u32 = 1;
     const DV_TAG_GET_U32: u32 = 2;
@@ -201,20 +209,16 @@
                 {
                     return res;
                 }
-                let (own_slot, has_own_acc, sh_proto, may_have_own_acc) = {
+                let (own_slot, may_have_own_acc) = {
                     let sh = vm_ref.heap.shapes.get(hdr.shape);
-                    (
-                        sh.lookup(atom),
-                        sh.has_own_accessor,
-                        sh.proto,
-                        sh.may_have_own_accessor(atom),
-                    )
+                    (sh.lookup(atom), sh.may_have_own_accessor(atom))
                 };
                 if let Some(slot) = own_slot {
-                    // Own data slots are safe to cache even when `has_own_accessor == true`
-                    // (except null-proto ESM module environments where TDZ accessors can coexist
-                    // with `prop_order` — matching W1-C's `can_cache_own_data_slot` invariant).
-                    let own_data_ok = !has_own_acc || sh_proto != INVALID_OBJ;
+                    // Own data slots are safe to cache whenever `!may_have_own_accessor(atom)`
+                    // and the stored slot is non-EMPTY (guards against TDZ/deleted slots on
+                    // null-proto ESM `env_oid` and `FLAG_HAS_OWN_META` objects!).
+                    let own_data_ok =
+                        !may_have_own_acc && vm_ref.heap.get_slot(oid, slot) != Value::EMPTY;
                     if own_data_ok && (!is_special || hdr.kind == ObjKind::Plain) {
                         if let Some(cell) = cell_opt {
                             let enc = if (slot as usize) < INLINE_SLOTS {
@@ -292,6 +296,151 @@
         res
     }
 
+    struct OrigMapSetSizeGetters {
+        map_size_fn: NativeFnPtr,
+        set_size_fn: NativeFnPtr,
+    }
+
+    fn orig_map_set_size_getters() -> &'static OrigMapSetSizeGetters {
+        static PTRS: std::sync::OnceLock<OrigMapSetSizeGetters> = std::sync::OnceLock::new();
+        PTRS.get_or_init(|| {
+            let fresh = Vm::new();
+            let getter_ptr = |vm: &Vm, proto: u32| -> NativeFnPtr {
+                let acc = vm
+                    .heap
+                    .accessors
+                    .get(&(proto, atoms::SIZE))
+                    .expect("fresh Vm has Map/Set.prototype.size accessor");
+                let oid = acc
+                    .getter
+                    .and_then(Value::as_obj_id)
+                    .expect("size getter is NativeFn");
+                let extra = vm.heap.objects[oid as usize].extra as usize;
+                vm.heap.native_fns[extra].func
+            };
+            OrigMapSetSizeGetters {
+                map_size_fn: getter_ptr(&fresh, fresh.heap.map_proto),
+                set_size_fn: getter_ptr(&fresh, fresh.heap.set_proto),
+            }
+        })
+    }
+
+    #[inline]
+    fn check_proto_size_getter(vm: &Vm, proto: u32, expected: NativeFnPtr) -> bool {
+        if proto == INVALID_OBJ || !vm.heap.is_proto(proto) {
+            return false;
+        }
+        let Some(acc) = vm.heap.accessors.get(&(proto, atoms::SIZE)) else {
+            return false;
+        };
+        let Some(oid) = acc.getter.and_then(Value::as_obj_id) else {
+            return false;
+        };
+        let Some(obj) = vm.heap.objects.get(oid as usize) else {
+            return false;
+        };
+        (obj.flags & FLAG_GC_FREE) == 0
+            && obj.kind == ObjKind::NativeFn
+            && vm
+                .heap
+                .native_fns
+                .get(obj.extra as usize)
+                .is_some_and(|nf| nf.func as usize == expected as usize)
+    }
+
+    #[inline]
+    fn check_map_set_size_clean(vm: &Vm) -> (bool, bool) {
+        let ptrs = orig_map_set_size_getters();
+        let map_ok = vm.heap.map_root_shape != u32::MAX
+            && !vm.heap.shapes.get(vm.heap.map_root_shape).has_own_accessor
+            && vm.heap.shapes.get(vm.heap.map_root_shape).proto == vm.heap.map_proto
+            && check_proto_size_getter(vm, vm.heap.map_proto, ptrs.map_size_fn);
+        let set_ok = vm.heap.set_root_shape != u32::MAX
+            && !vm.heap.shapes.get(vm.heap.set_root_shape).has_own_accessor
+            && vm.heap.shapes.get(vm.heap.set_root_shape).proto == vm.heap.set_proto
+            && check_proto_size_getter(vm, vm.heap.set_proto, ptrs.set_size_fn);
+        (map_ok, set_ok)
+    }
+
+    extern "C" fn loop_get_map_set_size_unchecked(vm: *const Vm, oid: u32) -> u64 {
+        let vm_ref = unsafe { &*vm };
+        let hdr = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        let len = if hdr.kind == ObjKind::Map {
+            unsafe { vm_ref.heap.maps.get_unchecked(hdr.extra as usize) }.live_count
+        } else if hdr.kind == ObjKind::Set {
+            unsafe { vm_ref.heap.sets.get_unchecked(hdr.extra as usize) }.live_count
+        } else {
+            return Value::EMPTY.bits();
+        };
+        if len <= i32::MAX as usize {
+            Value::from_int(len as i32).bits()
+        } else {
+            Value::from_f64(len as f64).bits()
+        }
+    }
+
+    extern "C" fn loop_set_regexp_last_index(vm: *mut Vm, oid: u32, val_bits: u64) -> u32 {
+        let Some(li) = Value::from_bits(val_bits).as_int() else {
+            return 1;
+        };
+        if li < 0 {
+            return 1;
+        }
+        let vm_ref = unsafe { &mut *vm };
+        let hdr = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        if hdr.kind != ObjKind::RegExp
+            || hdr.shape != vm_ref.heap.regexp_root_shape
+            || (hdr.flags & (FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0
+        {
+            return 1;
+        }
+        unsafe { vm_ref.heap.regexps.get_unchecked_mut(hdr.extra as usize) }.last_index =
+            li as usize;
+        0
+    }
+
+    extern "C" fn loop_set_prop_overflow_transition(
+        vm: *mut Vm,
+        oid: u32,
+        val_bits: u64,
+        new_shape: u32,
+        ov_idx: u32,
+    ) -> u32 {
+        let vm_ref = unsafe { &mut *vm };
+        let oi = oid as usize;
+        let expected_slot_len = INLINE_SLOTS + (ov_idx as usize);
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oi) };
+        if (obj.slot_len as usize) != expected_slot_len {
+            return 1;
+        }
+        let val = Value::from_bits(val_bits);
+        if obj.overflow == NO_OVERFLOW {
+            if ov_idx != 0 {
+                return 1;
+            }
+            let ov_id = vm_ref.heap.alloc_overflow_from_slice(&[val]);
+            let obj_mut = unsafe { vm_ref.heap.objects.get_unchecked_mut(oi) };
+            obj_mut.overflow = ov_id;
+            obj_mut.shape = new_shape;
+            obj_mut.slot_len = (expected_slot_len + 1) as u16;
+            vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
+            vm_ref.poll_jit_gc_request();
+            return 0;
+        }
+        let ov_id = obj.overflow as usize;
+        let ov = unsafe { vm_ref.heap.overflow_slots.get_unchecked_mut(ov_id) };
+        if ov.len() != (ov_idx as usize) {
+            return 1;
+        }
+        ov.push(val);
+        vm_ref.heap.sync_overflow_header(ov_id);
+        let obj_mut = unsafe { vm_ref.heap.objects.get_unchecked_mut(oi) };
+        obj_mut.shape = new_shape;
+        obj_mut.slot_len = (expected_slot_len + 1) as u16;
+        vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
+        0
+    }
+
     extern "C" fn loop_set_prop_fill_ic(
         vm: *mut Vm,
         obj: u64,
@@ -299,6 +448,18 @@
         ic_idx: u32,
         site: u64,
         cell_ptr: *mut LoopSetPropIcCell,
+    ) -> u64 {
+        loop_set_prop_fill_ic_with_stub(vm, obj, val, ic_idx, site, cell_ptr, std::ptr::null_mut())
+    }
+
+    extern "C" fn loop_set_prop_fill_ic_with_stub(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopSetPropIcCell,
+        set_stub_ptr: *mut SetPropStubEntry,
     ) -> u64 {
         let pre_info = {
             let vm_ref = unsafe { &*vm };
@@ -328,28 +489,51 @@
         }
         let cell = unsafe { &mut *cell_ptr };
         if hdr.shape == old_shape {
-            if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                let enc = if (slot as usize) < INLINE_SLOTS {
-                    16u32 + (slot as u32) * 8
-                } else {
-                    0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-                };
-                cell.insert_mru(old_shape, old_shape, enc, 0);
+            let sh = vm_ref.heap.shapes.get(hdr.shape);
+            if !sh.may_have_own_accessor(atom) {
+                if let Some(slot) = sh.lookup(atom) {
+                    if sh.is_writable(slot) {
+                        let enc = if (slot as usize) < INLINE_SLOTS {
+                            16u32 + (slot as u32) * 8
+                        } else {
+                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        };
+                        cell.insert_mru(old_shape, old_shape, enc, 0);
+                        if !set_stub_ptr.is_null() {
+                            let idx = (old_shape.wrapping_mul(PROP_STUB_HASH_MULT) ^ atom.0)
+                                & SET_PROP_STUB_MASK;
+                            unsafe {
+                                *set_stub_ptr.add(idx as usize) = SetPropStubEntry {
+                                    shape_id: old_shape,
+                                    atom_id: atom.0,
+                                    enc,
+                                    _pad: 0,
+                                };
+                            }
+                        }
+                    }
+                }
             }
         } else {
             let old_sh = vm_ref.heap.shapes.get(old_shape);
             let new_sh = vm_ref.heap.shapes.get(hdr.shape);
-            if old_sh.proto == new_sh.proto
+            if !old_sh.may_have_own_accessor(atom)
+                && !new_sh.may_have_own_accessor(atom)
+                && old_sh.proto == new_sh.proto
                 && old_sh.lookup(atom).is_none()
                 && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
             {
                 if let Some(slot) = new_sh.lookup(atom) {
-                    if (slot as usize) < INLINE_SLOTS
+                    if new_sh.is_writable(slot)
                         && (slot as usize) == old_sh.prop_order.len()
                         && hdr.slot_len == (slot as u16) + 1
                         && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                     {
-                        let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
+                        let enc = if (slot as usize) < INLINE_SLOTS {
+                            0x4000_0000 | (16u32 + (slot as u32) * 8)
+                        } else {
+                            0xC000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        };
                         cell.insert_mru(old_shape, hdr.shape, enc, vm_ref.proto_epoch);
                     }
                 }
@@ -657,6 +841,56 @@
         wm_bits
     }
 
+    extern "C" fn loop_weak_map_delete_method(vm: *mut Vm, wm_bits: u64, key_bits: u64) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let Some(oid) = Value::from_bits(wm_bits).as_obj_id() else {
+            return Value::EMPTY.bits();
+        };
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::WeakMap {
+            return Value::EMPTY.bits();
+        }
+        let key_v = Value::from_bits(key_bits);
+        if key_v.is_sym() {
+            // Non-registered symbols are valid WeakMap keys in ES2023 -> defer to full builtin.
+            return Value::EMPTY.bits();
+        }
+        if !key_v.is_obj() {
+            return Value::FALSE.bits();
+        }
+        let wm = unsafe { vm_ref.heap.weak_maps.get_unchecked_mut(obj.extra as usize) };
+        if wm.entries.is_empty() {
+            if wm.inline_key == key_bits {
+                wm.inline_key = 0;
+                wm.inline_val = Value::UNDEFINED;
+                return Value::TRUE.bits();
+            }
+            return Value::FALSE.bits();
+        }
+        if wm.inline_key == key_bits {
+            wm.inline_key = 0;
+            wm.inline_val = Value::UNDEFINED;
+        }
+        Value::from_bool(wm.entries.remove(&key_bits).is_some()).bits()
+    }
+
+    extern "C" fn loop_array_buffer_is_view_fn(vm: *const Vm, arg0: u64) -> u64 {
+        let Some(oid) = Value::from_bits(arg0).as_obj_id() else {
+            return Value::FALSE.bits();
+        };
+        let vm_ref = unsafe { &*vm };
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        Value::from_bool(matches!(obj.kind, ObjKind::TypedArray | ObjKind::DataView)).bits()
+    }
+
+    extern "C" fn loop_array_buffer_is_view_method(
+        vm: *const Vm,
+        _this: u64,
+        arg0: u64,
+    ) -> u64 {
+        loop_array_buffer_is_view_fn(vm, arg0)
+    }
+
     extern "C" fn loop_object_get_proto_fast(vm: *const Vm, target_bits: u64) -> u64 {
         let target = Value::from_bits(target_bits);
         if target.is_nullish() {
@@ -846,7 +1080,7 @@
                 callee_bits,
                 kodra_vm::jit_fastpaths::jit_fn_call_fast as *const () as usize as u64,
                 u32::MAX,
-                CALL_IC_FLAG_NATIVE | CALL_IC_FLAG_NATIVE_VARARGS,
+                CALL_IC_FLAG_NATIVE | CALL_IC_FLAG_NATIVE_VARARGS | INLINE_TAG_FN_CALL,
             );
             return 1;
         }
@@ -942,6 +1176,7 @@
                         extra_flag = REGEXP_EXEC_TAG;
                         Some(jit_regexp_exec_fast as *const () as usize)
                     } else if oid == vm_ref.orig_str_char_code_at_oid {
+                        extra_flag = INLINE_TAG_CHAR_CODE_AT;
                         Some(jit_str_char_code_at_method_fast as *const () as usize)
                     } else if oid == vm_ref.orig_map_get_oid {
                         Some(jit_map_get_fast as *const () as usize)
@@ -974,10 +1209,13 @@
                     } else if oid == vm_ref.orig_str_ends_with_oid {
                         Some(jit_str_ends_with_fast as *const () as usize)
                     } else if oid == vm_ref.orig_array_is_array_oid {
+                        extra_flag = INLINE_TAG_IS_ARRAY;
                         Some(loop_array_is_array_method as *const () as usize)
                     } else if oid == vm_ref.orig_arr_at_oid {
+                        extra_flag = INLINE_TAG_ARR_AT;
                         Some(kodra_vm::jit_fastpaths::jit_array_at_fast as *const () as usize)
                     } else if oid == vm_ref.orig_arr_some_oid {
+                        extra_flag = INLINE_TAG_ARR_SOME;
                         Some(kodra_vm::jit_fastpaths::jit_array_some_fast as *const () as usize)
                     } else if oid == vm_ref.orig_arr_join_oid {
                         Some(loop_arr_join_method as *const () as usize)
@@ -1074,7 +1312,25 @@
                         {
                             Some(loop_weak_map_has_method as *const () as usize)
                         } else if let Some(na) = native_name {
-                            if vm_ref.interner.resolve(na) == "charAt"
+                            let nstr = vm_ref.interner.resolve(na);
+                            if nstr == "delete"
+                                && vm_ref.heap.weak_map_proto != INVALID_OBJ
+                                && vm_ref.heap.get_own_prop(vm_ref.heap.weak_map_proto, na)
+                                    == Some(callee_val)
+                            {
+                                Some(loop_weak_map_delete_method as *const () as usize)
+                            } else if nstr == "isView"
+                                && vm_ref
+                                    .interner
+                                    .lookup("ArrayBuffer")
+                                    .and_then(|ab| vm_ref.get_global(ab))
+                                    .and_then(Value::as_obj_id)
+                                    .is_some_and(|ab_oid| {
+                                        vm_ref.heap.get_own_prop(ab_oid, na) == Some(callee_val)
+                                    })
+                            {
+                                Some(loop_array_buffer_is_view_method as *const () as usize)
+                            } else if nstr == "charAt"
                                 && vm_ref.heap.string_proto != INVALID_OBJ
                                 && vm_ref.heap.get_own_prop(vm_ref.heap.string_proto, na)
                                     == Some(callee_val)
@@ -1182,6 +1438,7 @@
             }
         } else if argc == 1 {
             if oid == vm_ref.orig_array_is_array_oid {
+                extra_flag = INLINE_TAG_IS_ARRAY;
                 Some(jit_array_is_array_fast as *const () as usize)
             } else if oid == vm_ref.orig_object_keys_oid {
                 Some(jit_object_keys_fast as *const () as usize)
@@ -1226,7 +1483,30 @@
                 extra_flag = MATH_TAG_SQRT;
                 Some(loop_math_sqrt_fn as *const () as usize)
             } else {
-                None
+                let callee_val = Value::from_obj_id(oid);
+                let native_name = vm_ref
+                    .heap
+                    .native_fns
+                    .get(hdr.extra as usize)
+                    .map(|nf| nf.name);
+                if let Some(na) = native_name {
+                    if vm_ref.interner.resolve(na) == "isView"
+                        && vm_ref
+                            .interner
+                            .lookup("ArrayBuffer")
+                            .and_then(|ab| vm_ref.get_global(ab))
+                            .and_then(Value::as_obj_id)
+                            .is_some_and(|ab_oid| {
+                                vm_ref.heap.get_own_prop(ab_oid, na) == Some(callee_val)
+                            })
+                    {
+                        Some(loop_array_buffer_is_view_fn as *const () as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
         } else if argc == 2 {
             if oid == vm_ref.orig_math_imul_oid {
@@ -1254,6 +1534,26 @@
             return 1;
         }
 
+        // Tag `Array.prototype.{every, forEach, map}` (and 2-arg `some`) with
+        // `CALL_IC_FLAG_GENERIC_NATIVE | INLINE_TAG_ARR_*` so `arr.length === 0` short-circuits
+        // inline in ~8 insns while non-empty arrays go straight to `slow_call` (no thrashing!).
+        let mut generic_extra: u32 = 0;
+        if is_method && (argc == 1 || argc == 2) {
+            if oid == vm_ref.orig_arr_some_oid && argc == 2 {
+                generic_extra = INLINE_TAG_ARR_SOME;
+            } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
+                let faddr = nf.func as usize;
+                let hofs = orig_array_hof_ptrs();
+                if faddr == hofs.every_fn as usize {
+                    generic_extra = INLINE_TAG_ARR_EVERY;
+                } else if faddr == hofs.for_each_fn as usize {
+                    generic_extra = INLINE_TAG_ARR_FOR_EACH;
+                } else if faddr == hofs.map_fn as usize {
+                    generic_extra = INLINE_TAG_ARR_MAP;
+                }
+            }
+        }
+
         // CRITICAL NEGATIVE CACHE: record non-fast `NativeFn` in `LoopCallIcCell` with
         // `CALL_IC_FLAG_GENERIC_NATIVE` so Way 0..3 jumps straight to `slow_call` and NEVER
         // invokes `loop_call_ic_resolve_native` a second time at this call site!
@@ -1262,7 +1562,7 @@
             callee_bits,
             0,
             u32::MAX,
-            CALL_IC_FLAG_GENERIC_NATIVE,
+            CALL_IC_FLAG_GENERIC_NATIVE | generic_extra,
         );
         0
     }
@@ -1517,18 +1817,26 @@
             return Value::EMPTY.bits();
         };
         let hdr = vm_ref.heap.objects[oid as usize];
-        if (hdr.kind as u8) >= (ObjKind::Proxy as u8)
-            || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-        {
+        if (hdr.kind as u8) >= (ObjKind::Proxy as u8) {
             return Value::EMPTY.bits();
         }
         let atom = vm_ref.symbol_key_atom(sym_id);
+        let sh = vm_ref.heap.shapes.get(hdr.shape);
+        if sh.may_have_own_accessor(atom) {
+            return Value::EMPTY.bits();
+        }
         if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
             return Value::EMPTY.bits();
         }
         let cell = unsafe { &mut *cell_ptr };
+        cell.cached_sym_id = sym_id;
+        cell.cached_atom_id = atom.0;
         if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
             if (slot as usize) < INLINE_SLOTS {
+                let v = hdr.inline_slots[slot as usize];
+                if v == Value::EMPTY {
+                    return Value::EMPTY.bits();
+                }
                 cell.insert_mru(
                     vm_ref.ic_valid_epoch,
                     hdr.shape,
@@ -1536,7 +1844,7 @@
                     16u32 + (slot as u32) * 8,
                     u32::MAX,
                 );
-                return hdr.inline_slots[slot as usize].bits();
+                return v.bits();
             }
             return Value::EMPTY.bits();
         }
@@ -1684,6 +1992,71 @@
         bits
     }
 
+    /// Fast 256-entry direct-mapped TLS `(vm_addr, gc_gen, sid) -> Atom` read-only cache
+    /// avoiding repeated `HashMap<Arc<str>, Atom>::get` hashes in `loop_get_str_elem_fill_ic`
+    /// and `loop_set_str_elem_fill_ic`!
+    #[inline]
+    fn lookup_str_atom_cached_local(vm_ref: &Vm, sid: u32) -> Option<Atom> {
+        #[derive(Clone, Copy)]
+        struct Entry {
+            vm_addr: usize,
+            gc_gen: u64,
+            sid: u32,
+            atom: u32,
+        }
+        thread_local! {
+            static CACHE: std::cell::RefCell<[Entry; 256]> = const {
+                std::cell::RefCell::new([Entry {
+                    vm_addr: 0,
+                    gc_gen: u64::MAX,
+                    sid: u32::MAX,
+                    atom: u32::MAX,
+                }; 256])
+            };
+        }
+        let vm_addr = (vm_ref as *const Vm) as usize;
+        let gc_gen = vm_ref.heap.total_gc_runs as u64;
+        let slot = (sid as usize) & 255;
+        let hit = CACHE.with(|c| {
+            let e = c.borrow()[slot];
+            if e.vm_addr == vm_addr && e.gc_gen == gc_gen && e.sid == sid {
+                Some(e.atom)
+            } else {
+                None
+            }
+        });
+        if let Some(a) = hit {
+            return (a != u32::MAX).then_some(Atom(a));
+        }
+        let atom_opt = vm_ref.interner.lookup(vm_ref.heap.str_ref(sid));
+        CACHE.with(|c| {
+            c.borrow_mut()[slot] = Entry {
+                vm_addr,
+                gc_gen,
+                sid,
+                atom: atom_opt.map_or(u32::MAX, |a| a.0),
+            };
+        });
+        atom_opt
+    }
+
+    /// Parse canonical 1..=2 digit ASCII array index (`"0".."99"`, never `"00"`/`"01"`).
+    #[inline(always)]
+    fn parse_small_ascii_array_index(bytes: &[u8]) -> Option<usize> {
+        match bytes.len() {
+            1 => {
+                let d0 = bytes[0].wrapping_sub(b'0');
+                (d0 <= 9).then_some(d0 as usize)
+            }
+            2 => {
+                let d0 = bytes[0].wrapping_sub(b'0');
+                let d1 = bytes[1].wrapping_sub(b'0');
+                (d0 >= 1 && d0 <= 9 && d1 <= 9).then_some((d0 as usize) * 10 + (d1 as usize))
+            }
+            _ => None,
+        }
+    }
+
     extern "C" fn loop_get_str_elem_fill_ic(
         vm: *const Vm,
         obj_bits: u64,
@@ -1698,57 +2071,64 @@
             return Value::EMPTY.bits();
         };
         let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind != ObjKind::Plain
-            || (hdr.flags & FLAG_HAS_OWN_META) != 0
-            || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-        {
+        // Fast path: 1–2 digit ASCII numeric-string index on dense `ObjKind::Array` (`arr["0"]`, `arr["12"]`!)
+        if hdr.kind == ObjKind::Array {
+            if (hdr.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META)) == 0
+                && hdr.extra != EMPTY_ARRAY_HEADER_ID
+            {
+                let bytes = vm_ref.heap.str_ref(sid).as_bytes();
+                if let Some(idx) = parse_small_ascii_array_index(bytes) {
+                    let arr = unsafe { vm_ref.heap.arrays.get_unchecked(hdr.extra as usize) };
+                    if let Some(&v) = arr.get(idx) {
+                        if v != Value::EMPTY {
+                            return v.bits();
+                        }
+                    }
+                }
+            }
             return Value::EMPTY.bits();
         }
-        let s = vm_ref.heap.str_ref(sid);
-        let Some(atom) = vm_ref.interner.lookup(s) else {
+        if hdr.kind != ObjKind::Plain {
+            return Value::EMPTY.bits();
+        }
+        let Some(atom) = lookup_str_atom_cached_local(vm_ref, sid) else {
             return Value::EMPTY.bits();
         };
+        let sh = vm_ref.heap.shapes.get(hdr.shape);
+        if sh.may_have_own_accessor(atom) {
+            return Value::EMPTY.bits();
+        }
         if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
             return Value::EMPTY.bits();
         }
-        let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) else {
+        let Some(slot) = sh.lookup(atom) else {
             return Value::EMPTY.bits();
         };
         if (slot as usize) < INLINE_SLOTS {
+            let v = hdr.inline_slots[slot as usize];
+            if v == Value::EMPTY {
+                return Value::EMPTY.bits();
+            }
             let cell = unsafe { &mut *cell_ptr };
             let cur_gc = vm_ref.heap.total_gc_runs as u64;
-            if cell.gc_gen != cur_gc {
-                cell.entries = [LoopStrElemIcCell::EMPTY_ENTRY; 3];
-                cell.gc_gen = cur_gc;
-            }
-            cell.entries[2] = cell.entries[1];
-            cell.entries[1] = cell.entries[0];
-            cell.entries[0] = LoopStrElemIcEntry {
-                shape_id: hdr.shape,
-                str_id: sid,
-                byte_off: 16u32 + (slot as u32) * 8,
-                _pad: 0,
-            };
-            return hdr.inline_slots[slot as usize].bits();
+            cell.insert_mru(cur_gc, hdr.shape, sid, 16u32 + (slot as u32) * 8);
+            return v.bits();
         }
         let ov_idx = (slot as usize) - INLINE_SLOTS;
         if hdr.overflow != NO_OVERFLOW {
             if let Some(ov) = vm_ref.heap.overflow_slots.get(hdr.overflow as usize) {
                 if let Some(&v) = ov.get(ov_idx) {
+                    if v == Value::EMPTY {
+                        return Value::EMPTY.bits();
+                    }
                     let cell = unsafe { &mut *cell_ptr };
                     let cur_gc = vm_ref.heap.total_gc_runs as u64;
-                    if cell.gc_gen != cur_gc {
-                        cell.entries = [LoopStrElemIcCell::EMPTY_ENTRY; 3];
-                        cell.gc_gen = cur_gc;
-                    }
-                    cell.entries[2] = cell.entries[1];
-                    cell.entries[1] = cell.entries[0];
-                    cell.entries[0] = LoopStrElemIcEntry {
-                        shape_id: hdr.shape,
-                        str_id: sid,
-                        byte_off: 0x8000_0000 | ((ov_idx as u32) * 8),
-                        _pad: 0,
-                    };
+                    cell.insert_mru(
+                        cur_gc,
+                        hdr.shape,
+                        sid,
+                        0x8000_0000 | ((ov_idx as u32) * 8),
+                    );
                     return v.bits();
                 }
             }
@@ -1806,17 +2186,32 @@
         val_bits: u64,
         cell_ptr: *mut LoopSetStrElemIcCell,
     ) -> u64 {
+        // Fast path: 1–2 digit ASCII numeric-string write on clean dense `ObjKind::Array` (`arr["0"] = v`)
         {
-            let vm_ref = unsafe { &*vm };
-            let cell = unsafe { &*cell_ptr };
-            let cur_epoch = vm_ref
-                .proto_epoch
-                .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
-            if cell.valid_epoch == cur_epoch && cell.entries[2].shape_id != u32::MAX {
-                let res = jit_helpers::jit_set_elem(vm, obj_bits, key_bits, val_bits);
-                let vm_mut = unsafe { &mut *vm };
-                vm_mut.strings_ptr = vm_mut.heap.strings.as_ptr();
-                return res;
+            let vm_ref = unsafe { &mut *vm };
+            if !vm_ref.array_or_obj_proto_has_accessor && vm_ref.has_sparse_arrays == 0 {
+                if let (Some(oid), Some(sid)) = (
+                    Value::from_bits(obj_bits).as_obj_id(),
+                    Value::from_bits(key_bits).as_str_id(),
+                ) {
+                    let hdr = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+                    if hdr.kind == ObjKind::Array
+                        && (hdr.flags & (SET_ELEM_FORBIDDEN_FLAGS | FLAG_IS_ITERATOR)) == 0
+                        && hdr.extra != EMPTY_ARRAY_HEADER_ID
+                    {
+                        let bytes = vm_ref.heap.str_ref(sid).as_bytes();
+                        if let Some(idx) = parse_small_ascii_array_index(bytes) {
+                            let arr = unsafe {
+                                vm_ref.heap.arrays.get_unchecked_mut(hdr.extra as usize)
+                            };
+                            if idx < arr.len() && arr[idx] != Value::EMPTY {
+                                arr[idx] = Value::from_bits(val_bits);
+                                vm_ref.heap.mark_card_dirty(oid);
+                                return 0;
+                            }
+                        }
+                    }
+                }
             }
         }
         let pre_info = {
@@ -1824,9 +2219,7 @@
             Value::from_bits(obj_bits).as_obj_id().and_then(|oid| {
                 let sid = Value::from_bits(key_bits).as_str_id()?;
                 let hdr = vm_ref.heap.objects.get(oid as usize)?;
-                (hdr.kind == ObjKind::Plain
-                    && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0
-                    && !vm_ref.heap.shapes.get(hdr.shape).has_own_accessor)
+                (hdr.kind == ObjKind::Plain && (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) == 0)
                     .then_some((oid, hdr.shape, sid))
             })
         };
@@ -1840,17 +2233,13 @@
             return res;
         };
         let hdr = vm_ref.heap.objects[oid as usize];
-        if hdr.kind != ObjKind::Plain
-            || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0
-            || vm_ref.heap.shapes.get(hdr.shape).has_own_accessor
-        {
+        if hdr.kind != ObjKind::Plain || (hdr.flags & SET_PROP_FORBIDDEN_FLAGS) != 0 {
             return res;
         }
-        let s = vm_ref.heap.str_ref(sid);
-        if s == "__proto__" {
+        if vm_ref.heap.str_ref(sid) == "__proto__" {
             return res;
         }
-        let Some(atom) = vm_ref.interner.lookup(s) else {
+        let Some(atom) = lookup_str_atom_cached_local(vm_ref, sid) else {
             return res;
         };
         if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
@@ -1861,28 +2250,39 @@
             .proto_epoch
             .wrapping_add((vm_ref.heap.total_gc_runs as u64).wrapping_shl(32));
         if hdr.shape == old_shape {
-            if let Some(slot) = vm_ref.heap.shapes.get(hdr.shape).lookup(atom) {
-                let enc = if (slot as usize) < INLINE_SLOTS {
-                    16u32 + (slot as u32) * 8
-                } else {
-                    0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
-                };
-                cell.insert_mru(cur_epoch, old_shape, sid, enc, old_shape);
+            let sh = vm_ref.heap.shapes.get(hdr.shape);
+            if !sh.may_have_own_accessor(atom) {
+                if let Some(slot) = sh.lookup(atom) {
+                    if sh.is_writable(slot) {
+                        let enc = if (slot as usize) < INLINE_SLOTS {
+                            16u32 + (slot as u32) * 8
+                        } else {
+                            0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        };
+                        cell.insert_mru(cur_epoch, old_shape, sid, enc, old_shape);
+                    }
+                }
             }
         } else {
             let old_sh = vm_ref.heap.shapes.get(old_shape);
             let new_sh = vm_ref.heap.shapes.get(hdr.shape);
-            if old_sh.proto == new_sh.proto
+            if !old_sh.may_have_own_accessor(atom)
+                && !new_sh.may_have_own_accessor(atom)
+                && old_sh.proto == new_sh.proto
                 && old_sh.lookup(atom).is_none()
                 && old_sh.prop_order.len() + 1 == new_sh.prop_order.len()
             {
                 if let Some(slot) = new_sh.lookup(atom) {
-                    if (slot as usize) < INLINE_SLOTS
+                    if new_sh.is_writable(slot)
                         && (slot as usize) == old_sh.prop_order.len()
                         && hdr.slot_len == (slot as u16) + 1
                         && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                     {
-                        let enc = 0x4000_0000 | (16u32 + (slot as u32) * 8);
+                        let enc = if (slot as usize) < INLINE_SLOTS {
+                            0x4000_0000 | (16u32 + (slot as u32) * 8)
+                        } else {
+                            0xC000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
+                        };
                         cell.insert_mru(cur_epoch, old_shape, sid, enc, hdr.shape);
                     }
                 }
@@ -1946,7 +2346,7 @@
 
     extern "C" fn loop_create_closure_arrow_no_uv(vm: *mut Vm, target_chunk: u32) -> u64 {
         let vm_ref = unsafe { &mut *vm };
-        let oid = vm_ref.heap.alloc_closure(target_chunk, Vec::new());
+        let oid = vm_ref.heap.alloc_closure_from_slice(target_chunk, &[]);
         vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
         vm_ref.objects_len = vm_ref.heap.objects.len();
         vm_ref.closure_headers_ptr = vm_ref.heap.closure_headers.as_ptr();
@@ -1961,12 +2361,24 @@
             && !tch.is_generator
             && !tch.is_async
             && tch.fn_length == tch.param_count;
-        let mut uvs = Vec::with_capacity(tch.upvalues.len());
-        for &d in &tch.upvalues {
-            debug_assert!(!d.is_local && !vm_ref.jit_closure_uv_ptr.is_null());
-            uvs.push(unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) });
-        }
-        let oid = vm_ref.heap.alloc_closure(target_chunk, uvs);
+        let uv_len = tch.upvalues.len();
+        let oid = if uv_len <= 16 {
+            let mut stack_uvs = [0u32; 16];
+            for (dst, &d) in stack_uvs.iter_mut().zip(tch.upvalues.iter()) {
+                debug_assert!(!d.is_local && !vm_ref.jit_closure_uv_ptr.is_null());
+                *dst = unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) };
+            }
+            vm_ref
+                .heap
+                .alloc_closure_from_slice(target_chunk, &stack_uvs[..uv_len])
+        } else {
+            let mut uvs = Vec::with_capacity(uv_len);
+            for &d in &tch.upvalues {
+                debug_assert!(!d.is_local && !vm_ref.jit_closure_uv_ptr.is_null());
+                uvs.push(unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) });
+            }
+            vm_ref.heap.alloc_closure_from_slice(target_chunk, &uvs)
+        };
         if no_proto_init {
             vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
             vm_ref.objects_len = vm_ref.heap.objects.len();
@@ -1993,29 +2405,60 @@
             && !tch.is_async
             && tch.fn_length == tch.param_count;
         let max_r = max_regs as usize;
-        let mut uvs = Vec::with_capacity(tch.upvalues.len());
-        for &d in &tch.upvalues {
-            let uv_id = if d.is_local {
-                let r = d.index as usize;
-                debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
-                let cell_slot = unsafe { &mut *cell_ids.add(r) };
-                if *cell_slot != u32::MAX {
-                    *cell_slot
+        let uv_len = tch.upvalues.len();
+        let oid = if uv_len <= 16 {
+            let mut stack_uvs = [0u32; 16];
+            for i in 0..uv_len {
+                let d = vm_ref.program.chunks[target_chunk as usize].upvalues[i];
+                let uv_id = if d.is_local {
+                    let r = d.index as usize;
+                    debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
+                    let cell_slot = unsafe { &mut *cell_ids.add(r) };
+                    if *cell_slot != u32::MAX {
+                        *cell_slot
+                    } else {
+                        let init_bits = unsafe { *reg_vals.add(r) };
+                        let id = vm_ref
+                            .heap
+                            .alloc_upvalue(UpvalueState::Closed(Value::from_bits(init_bits)));
+                        *cell_slot = id;
+                        id
+                    }
                 } else {
-                    let init_bits = unsafe { *reg_vals.add(r) };
-                    let id = vm_ref
-                        .heap
-                        .alloc_upvalue(UpvalueState::Closed(Value::from_bits(init_bits)));
-                    *cell_slot = id;
-                    id
-                }
-            } else {
-                debug_assert!(!vm_ref.jit_closure_uv_ptr.is_null());
-                unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) }
-            };
-            uvs.push(uv_id);
-        }
-        let oid = vm_ref.heap.alloc_closure(target_chunk, uvs);
+                    debug_assert!(!vm_ref.jit_closure_uv_ptr.is_null());
+                    unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) }
+                };
+                stack_uvs[i] = uv_id;
+            }
+            vm_ref
+                .heap
+                .alloc_closure_from_slice(target_chunk, &stack_uvs[..uv_len])
+        } else {
+            let mut uvs = Vec::with_capacity(uv_len);
+            for i in 0..uv_len {
+                let d = vm_ref.program.chunks[target_chunk as usize].upvalues[i];
+                let uv_id = if d.is_local {
+                    let r = d.index as usize;
+                    debug_assert!(r < max_r && !cell_ids.is_null() && !reg_vals.is_null());
+                    let cell_slot = unsafe { &mut *cell_ids.add(r) };
+                    if *cell_slot != u32::MAX {
+                        *cell_slot
+                    } else {
+                        let init_bits = unsafe { *reg_vals.add(r) };
+                        let id = vm_ref
+                            .heap
+                            .alloc_upvalue(UpvalueState::Closed(Value::from_bits(init_bits)));
+                        *cell_slot = id;
+                        id
+                    }
+                } else {
+                    debug_assert!(!vm_ref.jit_closure_uv_ptr.is_null());
+                    unsafe { *vm_ref.jit_closure_uv_ptr.add(d.index as usize) }
+                };
+                uvs.push(uv_id);
+            }
+            vm_ref.heap.alloc_closure_from_slice(target_chunk, &uvs)
+        };
         if no_proto_init {
             vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
             vm_ref.objects_len = vm_ref.heap.objects.len();
@@ -2405,6 +2848,853 @@
             .map(|o| o.shape)
             .unwrap_or(u32::MAX);
         vm_ref.record_call_feedback(caller_chunk as usize, pc, callee_chunk, recv_shape);
+    }
+
+    /// Cold sync-back after a materialized SROA object returns from a guard-missed call:
+    /// reads each field `obj_sites[site_idx].keys[k]` from `obj_bits` back into `scalar_out[k]`.
+    #[cold]
+    extern "C" fn loop_sroa_sync_back(
+        vm: *mut Vm,
+        obj_bits: u64,
+        chunk_idx: u32,
+        site_idx: u32,
+        scalar_out: *mut u64,
+        field_count: u32,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let obj_val = Value::from_bits(obj_bits);
+        let keys: [Atom; 4] = {
+            let site = &vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize];
+            let mut ks = [atoms::LENGTH; 4];
+            let n = (field_count as usize).min(4).min(site.keys.len());
+            for i in 0..n {
+                ks[i] = site.keys[i];
+            }
+            ks
+        };
+        let n = (field_count as usize).min(4);
+        for (i, &atom) in keys.iter().enumerate().take(n) {
+            let key_name = vm_ref.interner.resolve(atom).to_string();
+            match vm_ref.get_prop_str(obj_val, &key_name) {
+                Ok(v) => unsafe {
+                    *scalar_out.add(i) = v.bits();
+                },
+                Err(e) => {
+                    vm_ref.sync_jit_ptrs();
+                    return fail(vm_ref, e);
+                }
+            }
+        }
+        vm_ref.sync_jit_ptrs();
+        Value::UNDEFINED.bits()
+    }
+
+    fn orig_regexp_li_accessors() -> (NativeFnPtr, NativeFnPtr) {
+        static PTRS: std::sync::OnceLock<(NativeFnPtr, NativeFnPtr)> = std::sync::OnceLock::new();
+        *PTRS.get_or_init(|| {
+            let fresh = Vm::new();
+            let acc = fresh
+                .heap
+                .accessors
+                .get(&(fresh.heap.regexp_proto, atoms::LAST_INDEX))
+                .expect("fresh Vm RegExp.prototype.lastIndex accessor");
+            let get_oid = acc.getter.and_then(Value::as_obj_id).expect("li getter");
+            let set_oid = acc.setter.and_then(Value::as_obj_id).expect("li setter");
+            (
+                fresh.heap.native_fns[fresh.heap.objects[get_oid as usize].extra as usize].func,
+                fresh.heap.native_fns[fresh.heap.objects[set_oid as usize].extra as usize].func,
+            )
+        })
+    }
+
+    /// TLS-cached clean `RegExp.prototype` check (keyed by `(vm_addr, proto_epoch)`).
+    #[inline]
+    fn check_clean_regexp_proto(vm_ref: &Vm) -> bool {
+        thread_local! {
+            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+                const { std::cell::Cell::new((0, u64::MAX, false)) };
+        }
+        let addr = (vm_ref as *const Vm) as usize;
+        let epoch = vm_ref.proto_epoch;
+        let cached = CACHE.with(|c| c.get());
+        if cached.0 == addr && cached.1 == epoch {
+            return cached.2;
+        }
+        let rp = vm_ref.heap.regexp_proto;
+        let op = vm_ref.heap.object_proto;
+        let (li_get, li_set) = orig_regexp_li_accessors();
+        let is_fn = |val: Option<Value>, target: NativeFnPtr| -> bool {
+            val.and_then(Value::as_obj_id).is_some_and(|oid| {
+                let o = vm_ref.heap.objects[oid as usize];
+                o.kind == ObjKind::NativeFn
+                    && std::ptr::fn_addr_eq(vm_ref.heap.native_fns[o.extra as usize].func, target)
+            })
+        };
+        let clean = rp != INVALID_OBJ
+            && op != INVALID_OBJ
+            && vm_ref.orig_regexp_exec_oid != INVALID_OBJ
+            && vm_ref.heap.is_proto(rp)
+            && vm_ref.heap.is_proto(op)
+            && vm_ref.heap.get_proto(rp) == op
+            && vm_ref.heap.get_proto(op) == INVALID_OBJ
+            && !vm_ref.heap.accessors.contains_key(&(rp, atoms::EXEC))
+            && !vm_ref.heap.accessors.contains_key(&(op, atoms::EXEC))
+            && !vm_ref.heap.accessors.contains_key(&(op, atoms::LAST_INDEX))
+            && vm_ref
+                .heap
+                .accessors
+                .get(&(rp, atoms::LAST_INDEX))
+                .is_some_and(|acc| is_fn(acc.getter, li_get) && is_fn(acc.setter, li_set))
+            && vm_ref
+                .heap
+                .get_own_prop(rp, atoms::EXEC)
+                .and_then(Value::as_obj_id)
+                == Some(vm_ref.orig_regexp_exec_oid);
+        CACHE.with(|c| c.set((addr, epoch, clean)));
+        clean
+    }
+
+    /// Zero-alloc `re.exec(str)` stack-span fast path for `VirtualMatch`:
+    /// identical to `jit_regexp_exec_spans_fast` EXCEPT permits `c.has_named_groups()` (since
+    /// `VirtualMatch` statically proves `m.groups` is never accessed!) and supports up to 32 captures.
+    extern "C" fn loop_regexp_exec_spans_fast(
+        vm: *mut Vm,
+        re_bits: u64,
+        str_bits: u64,
+        caps_out: *mut i32,
+        max_caps: u32,
+    ) -> i32 {
+        if caps_out.is_null() {
+            return -2;
+        }
+        let (Some(re_oid), Some(str_sid)) = (
+            Value::from_bits(re_bits).as_obj_id(),
+            Value::from_bits(str_bits).as_str_id(),
+        ) else {
+            return -2;
+        };
+        let vm_ref = unsafe { &mut *vm };
+        if vm_ref.heap.max_regexp_steps != 0 || vm_ref.sandbox.config.timeout_ms.is_some() {
+            return -2;
+        }
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(re_oid as usize) };
+        if obj.kind != ObjKind::RegExp
+            || obj.shape != vm_ref.heap.regexp_root_shape
+            || (obj.flags & (FLAG_HAS_OWN_META | FLAG_FROZEN)) != 0
+        {
+            return -2;
+        }
+        if !check_clean_regexp_proto(vm_ref) {
+            return -2;
+        }
+        let js = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) };
+        if !js.is_ascii_fast() {
+            return -2;
+        }
+        let ex = obj.extra as usize;
+        if !vm_ref.heap.has_regexp_compiled(ex) && vm_ref.heap.populate_regexp_compiled(ex).is_err()
+        {
+            return -2;
+        }
+        let max_slots = (max_caps as usize).saturating_mul(2);
+        let caps_slice = unsafe { std::slice::from_raw_parts_mut(caps_out, max_slots) };
+        let (update_li, slots_written) = {
+            let c = unsafe {
+                vm_ref
+                    .heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            if c.flags.has_indices {
+                return -2;
+            }
+            let needed_slots = (1 + c.num_captures) * 2;
+            if needed_slots > max_slots {
+                return -2;
+            }
+            let s_bytes =
+                unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_bytes();
+            if s_bytes.len() > i32::MAX as usize {
+                return -2;
+            }
+            let stored_li = unsafe { vm_ref.heap.regexps.get_unchecked(ex) }.last_index;
+            let global = c.flags.global;
+            let sticky = c.flags.sticky;
+            let li = if global || sticky { stored_li } else { 0 };
+            let slots = if li <= s_bytes.len() {
+                c.exec_ascii_spans_fast(s_bytes, li, &mut caps_slice[..needed_slots])
+            } else {
+                None
+            };
+            (global || sticky, slots)
+        };
+        let Some(slots) = slots_written else {
+            if update_li {
+                unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index = 0;
+            }
+            return -1;
+        };
+        if update_li {
+            unsafe { vm_ref.heap.regexps.get_unchecked_mut(ex) }.last_index =
+                caps_slice[1] as usize;
+        }
+        (slots / 2) as i32
+    }
+
+    // ---- Derived Class Constructor & `super(...)` Helpers ----
+
+    #[cold]
+    extern "C" fn loop_throw_this_uninit(vm: *mut Vm) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let err = vm.throw_reference_error(
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        );
+        vm.sync_jit_ptrs();
+        fail(vm, err)
+    }
+
+    #[cold]
+    extern "C" fn loop_throw_super_twice(vm: *mut Vm) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let err = vm.throw_reference_error("Super constructor may only be called once");
+        vm.sync_jit_ptrs();
+        fail(vm, err)
+    }
+
+    #[cold]
+    extern "C" fn loop_throw_derived_return_type(vm: *mut Vm) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let err = vm.throw_type_error("Derived constructors may only return object or undefined");
+        vm.sync_jit_ptrs();
+        fail(vm, err)
+    }
+
+    extern "C" fn loop_load_super_ctor(vm: *mut Vm) -> u64 {
+        let vm_ref = unsafe { &*vm };
+        let coid = vm_ref.jit_closure_obj;
+        if coid == INVALID_OBJ {
+            return Value::UNDEFINED.bits();
+        }
+        let proto = vm_ref.heap.get_proto(coid);
+        if proto != INVALID_OBJ {
+            Value::from_obj_id(proto).bits()
+        } else {
+            Value::NULL.bits()
+        }
+    }
+
+    #[inline]
+    fn resolve_clean_new_target_proto_local(vm_ref: &Vm, nt_oid: u32) -> Option<u32> {
+        let obj = *vm_ref.heap.objects.get(nt_oid as usize)?;
+        if (obj.flags & FLAG_GC_FREE) != 0 || obj.kind == ObjKind::Proxy {
+            return None;
+        }
+        let sh = vm_ref.heap.shapes.get(obj.shape);
+        if sh.may_have_own_accessor(atoms::PROTOTYPE) {
+            return None;
+        }
+        let slot = sh.lookup(atoms::PROTOTYPE)?;
+        let val = vm_ref.heap.get_slot(nt_oid, slot);
+        let poid = val.as_obj_id()?;
+        let pobj = *vm_ref.heap.objects.get(poid as usize)?;
+        if (pobj.flags & FLAG_GC_FREE) != 0 {
+            return None;
+        }
+        Some(poid)
+    }
+
+    fn loop_super_construct_with_ic(
+        vm: *mut Vm,
+        cell_ptr: *mut LoopSuperIcCell,
+        super_ctor_bits: u64,
+        new_target_bits: u64,
+        args_ptr: *const u64,
+        argc: u32,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let cell = unsafe { &mut *cell_ptr };
+        let is_fused = super_ctor_bits == Value::EMPTY.bits();
+
+        if vm_ref.jit_enabled
+            && vm_ref.heap.max_heap_bytes == 0
+            && vm_ref.jit_depth > 0
+            && vm_ref.jit_depth < 1024
+            && vm_ref.jit_depth < vm_ref.effective_max_call_depth
+            && unsafe { (*vm_ref.interrupt_word_ptr).load(std::sync::atomic::Ordering::Relaxed) }
+                == 0
+            && cell.epoch == vm_ref.ic_valid_epoch
+        {
+            if let Some(nt_oid) = Value::from_bits(new_target_bits).as_obj_id() {
+                let key_lo_opt = if is_fused {
+                    let coid = vm_ref.jit_closure_obj;
+                    (coid != INVALID_OBJ).then_some(coid)
+                } else {
+                    Value::from_bits(super_ctor_bits).as_obj_id()
+                };
+                if let Some(key_lo) = key_lo_opt {
+                    let key = ((nt_oid as u64) << 32) | (key_lo as u64);
+                    let hit = if cell.key0 == key {
+                        Some((cell.target0, cell.chunk0, cell.mode0))
+                    } else if cell.key1 == key {
+                        Some((cell.target1, cell.chunk1, cell.mode1))
+                    } else {
+                        None
+                    };
+                    if let Some((target, super_chunk, mode_flags)) = hit {
+                        if let Some(jit_fn) = vm_ref
+                            .jit_entries
+                            .get(super_chunk as usize)
+                            .copied()
+                            .flatten()
+                        {
+                            let super_oid = target as u32;
+                            let cid = unsafe {
+                                vm_ref.heap.objects.get_unchecked(super_oid as usize).extra as usize
+                            };
+                            let prev_cobj = vm_ref.jit_closure_obj;
+                            let prev_uv = vm_ref.jit_closure_uv_ptr;
+                            let prev_nt = vm_ref.current_new_target;
+                            vm_ref.jit_closure_obj = super_oid;
+                            vm_ref.jit_closure_uv_ptr = unsafe {
+                                vm_ref.heap.closures.get_unchecked(cid).upvalues.as_ptr()
+                            };
+                            vm_ref.current_new_target = Value::from_bits(new_target_bits);
+                            vm_ref.pending_exception_bits = 0;
+                            vm_ref.jit_depth += 1;
+                            vm_ref.jit_stats.jit_entry_calls += 1;
+
+                            let ret_bits = if mode_flags == 1 {
+                                let inst_shape = (target >> 32) as u32;
+                                let inst = vm_ref.heap.alloc_obj(
+                                    inst_shape,
+                                    ObjKind::Plain,
+                                    kodra_vm::heap::NO_EXTRA,
+                                );
+                                let inst_val = Value::from_obj_id(inst);
+                                vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+                                vm_ref.objects_len = vm_ref.heap.objects.len();
+
+                                let r = jit_fn(vm, inst_val.bits(), args_ptr, argc);
+                                vm_ref.jit_depth -= 1;
+                                vm_ref.current_new_target = prev_nt;
+                                vm_ref.jit_closure_obj = prev_cobj;
+                                vm_ref.jit_closure_uv_ptr = prev_uv;
+                                vm_ref.poll_jit_gc_request();
+                                if r == JIT_EXCEPTION_BITS {
+                                    return JIT_EXCEPTION_BITS;
+                                }
+                                if Value::from_bits(r).is_obj() {
+                                    r
+                                } else {
+                                    inst_val.bits()
+                                }
+                            } else {
+                                let r = jit_fn(vm, Value::EMPTY.bits(), args_ptr, argc);
+                                vm_ref.jit_depth -= 1;
+                                vm_ref.current_new_target = prev_nt;
+                                vm_ref.jit_closure_obj = prev_cobj;
+                                vm_ref.jit_closure_uv_ptr = prev_uv;
+                                r
+                            };
+                            return ret_bits;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ctor_oid = vm_ref.jit_closure_obj;
+        let super_ctor_val = if is_fused {
+            if ctor_oid == INVALID_OBJ {
+                Value::UNDEFINED
+            } else {
+                let p = vm_ref.heap.get_proto(ctor_oid);
+                if p != INVALID_OBJ {
+                    Value::from_obj_id(p)
+                } else {
+                    Value::NULL
+                }
+            }
+        } else {
+            Value::from_bits(super_ctor_bits)
+        };
+        let args: &[Value] = if argc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+        };
+        let nt_val = Value::from_bits(new_target_bits);
+        let res = vm_ref.construct_value_with_new_target(super_ctor_val, args, nt_val);
+        vm_ref.sync_jit_ptrs();
+        let out_val = match res {
+            Ok(v) => v,
+            Err(e) => return fail(vm_ref, e),
+        };
+
+        if let (Some(super_oid), Some(nt_oid)) = (super_ctor_val.as_obj_id(), nt_val.as_obj_id()) {
+            let super_obj = vm_ref.heap.objects[super_oid as usize];
+            if super_obj.kind == ObjKind::Closure && super_obj.extra != kodra_vm::heap::NO_EXTRA {
+                let cidx = vm_ref.heap.closures[super_obj.extra as usize].chunk_idx as usize;
+                let (elig, is_derived_super) = {
+                    let ch = &vm_ref.program.chunks[cidx];
+                    (
+                        !ch.is_generator && !ch.is_arrow && !ch.is_async && !ch.is_method,
+                        ch.is_derived_ctor,
+                    )
+                };
+                if elig && vm_ref.jit_entries.get(cidx).copied().flatten().is_some() {
+                    let key_lo_ok = if is_fused {
+                        ctor_oid != INVALID_OBJ
+                            && vm_ref.heap.objects[ctor_oid as usize].kind == ObjKind::Closure
+                            && vm_ref.heap.get_proto(ctor_oid) == super_oid
+                    } else {
+                        true
+                    };
+                    if key_lo_ok {
+                        let key_lo = if is_fused { ctor_oid } else { super_oid };
+                        let key = ((nt_oid as u64) << 32) | (key_lo as u64);
+                        if is_derived_super {
+                            if is_fused {
+                                vm_ref.heap.mark_as_proto(ctor_oid);
+                            }
+                            let target = ((u32::MAX as u64) << 32) | (super_oid as u64);
+                            cell.insert_mru(vm_ref.ic_valid_epoch, key, target, cidx as u32, 2);
+                        } else if let Some(proto_oid) =
+                            resolve_clean_new_target_proto_local(vm_ref, nt_oid)
+                        {
+                            if is_fused {
+                                vm_ref.heap.mark_as_proto(ctor_oid);
+                            }
+                            vm_ref.heap.mark_as_proto(nt_oid);
+                            vm_ref.heap.mark_as_proto(proto_oid);
+                            let inst_shape = vm_ref.heap.shapes.root_for_proto(proto_oid);
+                            let target = ((inst_shape as u64) << 32) | (super_oid as u64);
+                            cell.insert_mru(vm_ref.ic_valid_epoch, key, target, cidx as u32, 1);
+                        }
+                    }
+                }
+            }
+        }
+        out_val.bits()
+    }
+
+    extern "C" fn loop_super_call_spread(
+        vm: *mut Vm,
+        cell_ptr: *mut LoopSuperIcCell,
+        callee_bits: u64,
+        args_arr_bits: u64,
+        new_target_bits: u64,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        if vm_ref.proto_epoch == vm_ref.array_iter_clean_epoch && vm_ref.has_sparse_arrays == 0 {
+            if let Some(arr_oid) = Value::from_bits(args_arr_bits).as_obj_id() {
+                let arr_obj = vm_ref.heap.objects[arr_oid as usize];
+                if arr_obj.kind == ObjKind::Array
+                    && arr_obj.extra != kodra_vm::heap::NO_EXTRA
+                    && (arr_obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META)) == 0
+                    && vm_ref.heap.get_proto(arr_oid) == vm_ref.heap.array_proto
+                {
+                    let arr = &vm_ref.heap.arrays[arr_obj.extra as usize];
+                    let len = arr.len();
+                    if len <= 8 && !arr.contains(&Value::EMPTY) {
+                        let mut stack_args = [0u64; 8];
+                        for (dst, &v) in stack_args.iter_mut().zip(arr.iter()) {
+                            *dst = v.bits();
+                        }
+                        return loop_super_construct_with_ic(
+                            vm,
+                            cell_ptr,
+                            callee_bits,
+                            new_target_bits,
+                            stack_args.as_ptr(),
+                            len as u32,
+                        );
+                    }
+                }
+            }
+        }
+        let collected = match vm_ref.collect_strict_iterable(Value::from_bits(args_arr_bits)) {
+            Ok(v) => v,
+            Err(e) => {
+                vm_ref.sync_jit_ptrs();
+                return fail(vm_ref, e);
+            }
+        };
+        loop_super_construct_with_ic(
+            vm,
+            cell_ptr,
+            callee_bits,
+            new_target_bits,
+            collected.as_ptr() as *const u64,
+            collected.len() as u32,
+        )
+    }
+
+    /// Wrapper over `jit_construct_fill_ic_with_uv` that also sets `direct_ok = 2` for compiled
+    /// derived class constructors (with or without upvalues!) so `new Derived(...)` stays 100% JIT-to-JIT!
+    extern "C" fn loop_construct_fill_ic_with_uv(
+        vm: *mut Vm,
+        cell: *mut ConstructIcCell,
+        callee_bits: u64,
+        args_ptr: *const u64,
+        argc: u32,
+        site: u64,
+    ) -> u64 {
+        let is_derived_closure = {
+            let vm_ref = unsafe { &*vm };
+            Value::from_bits(callee_bits).as_obj_id().and_then(|oid| {
+                let obj = vm_ref.heap.objects.get(oid as usize)?;
+                if obj.kind != ObjKind::Closure || obj.extra == kodra_vm::heap::NO_EXTRA {
+                    return None;
+                }
+                let cidx = vm_ref.heap.closures[obj.extra as usize].chunk_idx as usize;
+                let ch = vm_ref.program.chunks.get(cidx)?;
+                ch.is_derived_ctor.then_some((oid, cidx))
+            })
+        };
+        let Some((ctor_oid, cidx)) = is_derived_closure else {
+            return jit_construct_fill_ic_with_uv(vm, cell, callee_bits, args_ptr, argc, site);
+        };
+        let res = jit_helpers::jit_construct_at(vm, callee_bits, args_ptr, argc, site);
+        if res == JIT_EXCEPTION_BITS {
+            return res;
+        }
+        let vm_ref = unsafe { &mut *vm };
+        let eligible_direct = {
+            let ch = &vm_ref.program.chunks[cidx];
+            ch.is_derived_ctor
+                && !ch.is_generator
+                && !ch.is_arrow
+                && !ch.is_async
+                && !ch.is_method
+                && vm_ref.jit_entries.get(cidx).copied().flatten().is_some()
+        };
+        if eligible_direct {
+            let cell_ref = unsafe { &mut *cell };
+            cell_ref.ctor_oid = ctor_oid;
+            cell_ref.instance_shape = u32::MAX;
+            cell_ref.ctor_chunk_idx = cidx as u32;
+            cell_ref.direct_ok = 2;
+            cell_ref.epoch = vm_ref.ic_valid_epoch;
+        }
+        res
+    }
+
+    // ---- Wave 3 Helpers: Array HOF Native Ptrs, String Switch Table Init, Fused RegExp & Spread ----
+
+    struct OrigArrayHofPtrs {
+        every_fn: NativeFnPtr,
+        for_each_fn: NativeFnPtr,
+        map_fn: NativeFnPtr,
+        array_ctor_fn: NativeFnPtr,
+        species_getter_fn: NativeFnPtr,
+    }
+
+    fn orig_array_hof_ptrs() -> &'static OrigArrayHofPtrs {
+        static PTRS: std::sync::OnceLock<OrigArrayHofPtrs> = std::sync::OnceLock::new();
+        PTRS.get_or_init(|| {
+            let mut fresh = Vm::new();
+            let lookup = |vm: &mut Vm, name: &str| -> NativeFnPtr {
+                let a = vm.interner.intern(name);
+                let oid = vm
+                    .heap
+                    .get_own_prop(vm.heap.array_proto, a)
+                    .and_then(Value::as_obj_id)
+                    .expect("fresh Vm Array.prototype HOF");
+                let ex = vm.heap.objects[oid as usize].extra as usize;
+                vm.heap.native_fns[ex].func
+            };
+            let array_ctor_oid = fresh
+                .heap
+                .get_own_prop(fresh.heap.array_proto, atoms::CONSTRUCTOR)
+                .and_then(Value::as_obj_id)
+                .expect("fresh Vm Array constructor");
+            let array_ctor_fn =
+                fresh.heap.native_fns[fresh.heap.objects[array_ctor_oid as usize].extra as usize].func;
+            let sp_id = fresh
+                .well_known_symbol_id("species")
+                .expect("fresh Vm Symbol.species");
+            let sp_atom = fresh.symbol_key_atom(sp_id);
+            let sp_getter_oid = fresh
+                .heap
+                .accessors
+                .get(&(array_ctor_oid, sp_atom))
+                .and_then(|acc| acc.getter)
+                .and_then(Value::as_obj_id)
+                .expect("fresh Vm Array[Symbol.species] getter");
+            let species_getter_fn =
+                fresh.heap.native_fns[fresh.heap.objects[sp_getter_oid as usize].extra as usize].func;
+            OrigArrayHofPtrs {
+                every_fn: lookup(&mut fresh, "every"),
+                for_each_fn: lookup(&mut fresh, "forEach"),
+                map_fn: lookup(&mut fresh, "map"),
+                array_ctor_fn,
+                species_getter_fn,
+            }
+        })
+    }
+
+    /// Compile-time `&Vm` check that `Array.prototype.constructor === %Array%` and
+    /// `%Array%[Symbol.species]` is still the unmodified default getter. Combined with a
+    /// runtime `vm.proto_epoch == snapshot_proto_epoch` guard (both `array_proto` and `%Array%`
+    /// carry `FLAG_IS_PROTO`), this makes empty-array `.map()` 100% sound under ES2023 `ArraySpeciesCreate`.
+    fn is_array_species_clean_at_compile(vm: &Vm) -> bool {
+        let ap = vm.heap.array_proto;
+        if ap == INVALID_OBJ || !vm.heap.is_proto(ap) {
+            return false;
+        }
+        if !vm.heap.accessors.is_empty()
+            && vm.heap.accessors.contains_key(&(ap, atoms::CONSTRUCTOR))
+        {
+            return false;
+        }
+        let Some(ctor_oid) = vm
+            .heap
+            .get_own_prop(ap, atoms::CONSTRUCTOR)
+            .and_then(Value::as_obj_id)
+        else {
+            return false;
+        };
+        if !vm.heap.is_proto(ctor_oid) {
+            return false;
+        }
+        let ctor_obj = vm.heap.objects[ctor_oid as usize];
+        let ptrs = orig_array_hof_ptrs();
+        if ctor_obj.kind != ObjKind::NativeFn
+            || !std::ptr::fn_addr_eq(
+                vm.heap.native_fns[ctor_obj.extra as usize].func,
+                ptrs.array_ctor_fn,
+            )
+        {
+            return false;
+        }
+        let Some(sp_id) = vm.well_known_symbol_id("species") else {
+            return false;
+        };
+        let sp_key = format!("\x01sym:{sp_id}");
+        let mut found_clean_species = false;
+        for (&(oid, atom), acc) in &vm.heap.accessors {
+            if oid == ctor_oid && vm.interner.resolve(atom) == sp_key {
+                if vm.heap.get_own_prop(ctor_oid, atom).is_some() {
+                    return false;
+                }
+                found_clean_species = acc.getter.and_then(Value::as_obj_id).is_some_and(|goid| {
+                    let gobj = vm.heap.objects[goid as usize];
+                    gobj.kind == ObjKind::NativeFn
+                        && std::ptr::fn_addr_eq(
+                            vm.heap.native_fns[gobj.extra as usize].func,
+                            ptrs.species_getter_fn,
+                        )
+                });
+                break;
+            }
+        }
+        found_clean_species
+    }
+
+    /// Lazily intern all case strings of a `LoopStrSwitchCell` and populate its open-addressed
+    /// linear-probing table (`(case_idx << 32) | sid`) for the current GC generation.
+    extern "C" fn loop_str_switch_init(vm: *mut Vm, cell_ptr: *mut LoopStrSwitchCell) {
+        let vm_ref = unsafe { &mut *vm };
+        let cell = unsafe { &mut *cell_ptr };
+        let mask = cell.mask as usize;
+        cell.table_buf.fill(u64::MAX);
+        let cidx = cell.chunk_idx as usize;
+        let num = cell.const_indices.len();
+        for case_i in 0..num {
+            let ci = cell.const_indices[case_i] as usize;
+            let sid = {
+                let s: &str = match &vm_ref.program.chunks[cidx].consts[ci] {
+                    Constant::Str(s) => &**s,
+                    _ => continue,
+                };
+                // Copy into stack buffer (`<= STR_INTERN_MAX_LEN = 24`) to release immutable borrow of `vm_ref`!
+                let bytes = s.as_bytes();
+                let len = bytes.len().min(STR_INTERN_MAX_LEN);
+                let mut buf = [0u8; STR_INTERN_MAX_LEN];
+                buf[..len].copy_from_slice(&bytes[..len]);
+                let ss = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                vm_ref.heap.alloc_str(ss)
+            };
+            let mut slot = ((sid.wrapping_mul(0x9E37_79B1)) >> 16) as usize & mask;
+            loop {
+                let cur = cell.table_buf[slot];
+                if cur == u64::MAX {
+                    cell.table_buf[slot] = ((case_i as u64) << 32) | (sid as u64);
+                    break;
+                }
+                if (cur as u32) == sid {
+                    // Duplicate case string: first case wins!
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+        cell.table_ptr = cell.table_buf.as_mut_ptr();
+        cell.gc_gen = vm_ref.heap.total_gc_runs as u64;
+    }
+
+    #[inline]
+    fn check_clean_regexp_proto_test(vm_ref: &Vm) -> bool {
+        thread_local! {
+            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+                const { std::cell::Cell::new((0, u64::MAX, false)) };
+        }
+        let addr = (vm_ref as *const Vm) as usize;
+        let epoch = vm_ref.proto_epoch;
+        let cached = CACHE.with(|c| c.get());
+        if cached.0 == addr && cached.1 == epoch {
+            return cached.2;
+        }
+        let clean = check_clean_regexp_proto(vm_ref)
+            && vm_ref.orig_regexp_test_oid != INVALID_OBJ
+            && (vm_ref.heap.accessors.is_empty()
+                || (!vm_ref
+                    .heap
+                    .accessors
+                    .contains_key(&(vm_ref.heap.regexp_proto, atoms::TEST))
+                    && !vm_ref
+                        .heap
+                        .accessors
+                        .contains_key(&(vm_ref.heap.object_proto, atoms::TEST))))
+            && vm_ref
+                .heap
+                .get_own_prop(vm_ref.heap.regexp_proto, atoms::TEST)
+                .and_then(Value::as_obj_id)
+                == Some(vm_ref.orig_regexp_test_oid);
+        CACHE.with(|c| c.set((addr, epoch, clean)));
+        clean
+    }
+
+    /// Zero-allocation fused `/pattern/.test(str)` for non-`/g,/y` literal `RegExp` constants:
+    /// compiles `CompiledRegex` ONCE per call site, zero `JsObject` allocs!
+    extern "C" fn loop_fused_const_regexp_test(
+        vm: *mut Vm,
+        cell_ptr: *mut LoopFusedRegExpCell,
+        chunk_idx: u32,
+        const_ci: u32,
+        str_bits: u64,
+    ) -> u64 {
+        let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm_ref = unsafe { &*vm };
+        if vm_ref.heap.max_regexp_steps != 0
+            || vm_ref.sandbox.config.timeout_ms.is_some()
+            || !check_clean_regexp_proto_test(vm_ref)
+        {
+            return Value::EMPTY.bits();
+        }
+        let cell = unsafe { &mut *cell_ptr };
+        if cell.compiled.is_none() {
+            let Constant::RegExp(ref pat, ref flags) =
+                vm_ref.program.chunks[chunk_idx as usize].consts[const_ci as usize]
+            else {
+                return Value::EMPTY.bits();
+            };
+            match kodra_vm::regexp::CompiledRegex::compile(pat, flags) {
+                Ok(c) => cell.compiled = Some(Box::new(c)),
+                Err(_) => return Value::EMPTY.bits(),
+            }
+        }
+        let c = cell.compiled.as_deref().unwrap();
+        let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+        let matched = c.test_str(js.as_str(), 0, false).is_some();
+        Value::from_bool(matched).bits()
+    }
+
+    struct OrigStrIterPtrs {
+        str_iter_fn: NativeFnPtr,
+        iter_next_fn: NativeFnPtr,
+    }
+
+    fn orig_str_iter_ptrs() -> &'static OrigStrIterPtrs {
+        static PTRS: std::sync::OnceLock<OrigStrIterPtrs> = std::sync::OnceLock::new();
+        PTRS.get_or_init(|| {
+            let mut fresh = Vm::new();
+            let sym_id = fresh
+                .well_known_symbol_id("iterator")
+                .expect("fresh Vm has Symbol.iterator");
+            let sym_atom = fresh.symbol_key_atom(sym_id);
+            let get_fn = |vm: &Vm, proto: u32, atom: Atom| -> NativeFnPtr {
+                let oid = vm
+                    .heap
+                    .get_own_prop(proto, atom)
+                    .and_then(Value::as_obj_id)
+                    .expect("fresh Vm string iter fn");
+                let ex = vm.heap.objects[oid as usize].extra as usize;
+                vm.heap.native_fns[ex].func
+            };
+            OrigStrIterPtrs {
+                str_iter_fn: get_fn(&fresh, fresh.heap.string_proto, sym_atom),
+                iter_next_fn: get_fn(&fresh, fresh.heap.iterator_proto, atoms::NEXT),
+            }
+        })
+    }
+
+    #[inline]
+    fn check_clean_str_iter(vm_ref: &mut Vm) -> bool {
+        thread_local! {
+            static CACHE: std::cell::Cell<(usize, u64, bool)> =
+                const { std::cell::Cell::new((0, u64::MAX, false)) };
+        }
+        let addr = (vm_ref as *const Vm) as usize;
+        let epoch = vm_ref.proto_epoch;
+        let cached = CACHE.with(|c| c.get());
+        if cached.0 == addr && cached.1 == epoch {
+            return cached.2;
+        }
+        let ptrs = orig_str_iter_ptrs();
+        let sym_atom = match vm_ref.well_known_symbol_id("iterator") {
+            Some(id) => vm_ref.symbol_key_atom(id),
+            None => {
+                CACHE.with(|c| c.set((addr, epoch, false)));
+                return false;
+            }
+        };
+        let sp = vm_ref.heap.string_proto;
+        let ip = vm_ref.heap.iterator_proto;
+        let op = vm_ref.heap.object_proto;
+        let clean = sp != INVALID_OBJ
+            && ip != INVALID_OBJ
+            && op != INVALID_OBJ
+            && vm_ref.heap.is_proto(sp)
+            && vm_ref.heap.is_proto(ip)
+            && vm_ref.heap.is_proto(op)
+            && vm_ref.heap.get_proto(sp) == op
+            && vm_ref.heap.get_proto(ip) == op
+            && vm_ref.heap.get_proto(op) == INVALID_OBJ
+            && check_proto_native_fn(vm_ref, sp, sym_atom, ptrs.str_iter_fn)
+            && check_proto_native_fn(vm_ref, ip, atoms::NEXT, ptrs.iter_next_fn);
+        CACHE.with(|c| c.set((addr, epoch, clean)));
+        clean
+    }
+
+    /// Zero-allocation `[...str].length` fast path: returns exact Unicode codepoint count
+    /// (`O(1)` for ASCII, `s.chars().count()` for UTF-8) when `String.prototype[Symbol.iterator]`
+    /// is clean; returns `Value::EMPTY` on non-string or monkey-patched iterator.
+    extern "C" fn loop_spread_str_length(vm: *mut Vm, src_bits: u64) -> u64 {
+        let Some(sid) = Value::from_bits(src_bits).as_str_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm_ref = unsafe { &mut *vm };
+        if !check_clean_str_iter(vm_ref) {
+            return Value::EMPTY.bits();
+        }
+        let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+        let count = if js.is_ascii_fast() {
+            js.len()
+        } else {
+            js.as_str().chars().count()
+        };
+        if count <= i32::MAX as usize {
+            Value::from_int(count as i32).bits()
+        } else {
+            Value::from_f64(count as f64).bits()
+        }
     }
 
     #[cfg(test)]

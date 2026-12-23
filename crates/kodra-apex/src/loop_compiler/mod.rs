@@ -28,7 +28,7 @@
 
 #[cfg(all(target_arch = "x86_64", unix))]
 use crate::bb_cse::{
-    self, CallPurity, CseSlotOp, CseSlotPlan, KnownSlotKind, ShapeSplitRegion, StackIterPlan,
+    self, CseSlotOp, CseSlotPlan, KnownSlotKind, ShapeSplitRegion, StackIterPlan,
 };
 #[cfg(all(target_arch = "x86_64", unix))]
 use crate::micro_inline::{
@@ -58,7 +58,7 @@ use kodra_vm::jit_fastpaths::{
     jit_dv_set_uint32_fast, jit_gc_safepoint_prepare, jit_map_get_fast, jit_map_has_fast,
     jit_map_set_fast, jit_materialize_array_iter, jit_new_array_fast, jit_object_entries_fast,
     jit_object_keys_fast, jit_object_spread_fast, jit_parse_ascii_span_number,
-    jit_reflect_own_keys_fast, jit_regexp_exec_fast, jit_regexp_exec_spans_fast,
+    jit_reflect_own_keys_fast, jit_regexp_exec_fast,
     jit_regexp_test_fast, jit_set_add_fast, jit_set_has_fast, jit_str_char_at_fast,
     jit_str_char_code_at_method_fast, jit_str_ends_with_fast, jit_str_index_of_from_fast,
     jit_str_slice2_fast, jit_str_starts_with_pos_fast, jit_str_substring_fast,
@@ -130,6 +130,12 @@ pub struct LoopCompilerState {
     instanceof_ics: Vec<Box<[LoopInstanceofIcCell]>>,
     #[cfg(all(target_arch = "x86_64", unix))]
     construct_ics: Vec<Box<[ConstructIcCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    super_ics: Vec<Box<[LoopSuperIcCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    fused_re_cells: Vec<Box<[LoopFusedRegExpCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    str_switch_cells: Vec<Box<[LoopStrSwitchCell]>>,
     /// Cached compiled chunks (keyed by `chunk_idx`) so OSR & Tier-2 share one `ExecMem` image.
     #[cfg(all(target_arch = "x86_64", unix))]
     compiled_chunks: FxHashMap<usize, CompiledLoopEntry>,
@@ -413,6 +419,26 @@ impl LoopCompilerState {
                     }
                 }
             }
+            for pool in &mut self.super_ics {
+                for cell in pool.iter_mut() {
+                    let bad = |k: u64, t: u64| -> bool {
+                        if k == u64::MAX {
+                            return false;
+                        }
+                        ((k >> 32) as usize) >= obj_wm
+                            || ((k as u32) as usize) >= obj_wm
+                            || ((t as u32) as usize) >= obj_wm
+                    };
+                    if bad(cell.key0, cell.target0) || bad(cell.key1, cell.target1) {
+                        *cell = LoopSuperIcCell::EMPTY;
+                    }
+                }
+            }
+            for pool in &mut self.str_switch_cells {
+                for cell in pool.iter_mut() {
+                    cell.gc_gen = u64::MAX;
+                }
+            }
         }
     }
 }
@@ -491,6 +517,9 @@ mod x64_impl {
     const _: () = assert!(ObjKind::Closure as u8 == 2);
     const _: () = assert!(ObjKind::NativeFn as u8 == 3);
     const _: () = assert!(ObjKind::BoundFn as u8 == 4);
+    const _: () = assert!(ObjKind::Map as u8 == 5);
+    const _: () = assert!(ObjKind::Set as u8 == 6);
+    const _: () = assert!(ObjKind::RegExp as u8 == 8);
     const _: () = assert!(ObjKind::TypedArray as u8 == 14);
     const _: () = assert!(ObjKind::Proxy as u8 == 16);
     const _: () = assert!(ObjKind::ModuleNamespace as u8 == 20);
@@ -553,7 +582,10 @@ mod x64_impl {
         | FLAG_ARGUMENTS
         | FLAG_HAS_OWN_META;
     const SET_PROP_KIND_FLAGS_MASK: u32 = ((SET_PROP_FORBIDDEN_FLAGS as u32) << 8) | 0x00FF;
-    const GET_PROP_KIND_FLAGS_MASK: u32 = ((FLAG_HAS_OWN_META as u32) << 8) | 0x00FF;
+    /// Read-only `GetElem` string-key IC mask: allows `FLAG_HAS_OWN_META` (non-writable/non-enum
+    /// data props, ESM `env_oid`) while `loop_get_str_elem_fill_ic` verifies per-atom
+    /// `!sh.may_have_own_accessor(atom)` + `slot != Value::EMPTY`!
+    const GET_PROP_KIND_FLAGS_MASK: u32 = 0x00FF;
     const SET_ELEM_FORBIDDEN_FLAGS: u8 =
         FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META;
 
@@ -834,8 +866,8 @@ mod x64_impl {
         }
     }
 
-    /// 2-way `TAG_SYM` `Op::GetElem` IC cell (40 bytes) for `obj[Symbol.toStringTag]` etc.
-    /// Supports own inline slots, clean prototype slots, and clean negative lookups (`PROP_STUB_MISSING`).
+    /// 4-way `TAG_SYM` `Op::GetElem` IC cell (80 bytes) + cached `(sym_id -> atom_id)` for
+    /// universal `PropStubCache` fallback across ANY symbol (`Symbol.toStringTag`, `Symbol.for(...)`).
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub(super) struct LoopSymElemIcEntry {
@@ -849,13 +881,17 @@ mod x64_impl {
     #[derive(Clone, Copy)]
     pub(super) struct LoopSymElemIcCell {
         pub epoch: u64,
-        pub entries: [LoopSymElemIcEntry; 2],
+        pub cached_sym_id: u32,
+        pub cached_atom_id: u32,
+        pub entries: [LoopSymElemIcEntry; 4],
     }
 
     const _: () = assert!(std::mem::size_of::<LoopSymElemIcEntry>() == 16);
-    const _: () = assert!(std::mem::size_of::<LoopSymElemIcCell>() == 40);
+    const _: () = assert!(std::mem::size_of::<LoopSymElemIcCell>() == 80);
     const _: () = assert!(std::mem::offset_of!(LoopSymElemIcCell, epoch) == 0);
-    const _: () = assert!(std::mem::offset_of!(LoopSymElemIcCell, entries) == 8);
+    const _: () = assert!(std::mem::offset_of!(LoopSymElemIcCell, cached_sym_id) == 8);
+    const _: () = assert!(std::mem::offset_of!(LoopSymElemIcCell, cached_atom_id) == 12);
+    const _: () = assert!(std::mem::offset_of!(LoopSymElemIcCell, entries) == 16);
 
     impl LoopSymElemIcCell {
         pub(super) const EMPTY_ENTRY: LoopSymElemIcEntry = LoopSymElemIcEntry {
@@ -866,7 +902,9 @@ mod x64_impl {
         };
         pub(super) const EMPTY: Self = Self {
             epoch: u64::MAX,
-            entries: [Self::EMPTY_ENTRY; 2],
+            cached_sym_id: u32::MAX,
+            cached_atom_id: u32::MAX,
+            entries: [Self::EMPTY_ENTRY; 4],
         };
 
         #[inline(always)]
@@ -879,11 +917,20 @@ mod x64_impl {
             proto_oid: u32,
         ) {
             if self.epoch != epoch {
-                self.entries = [Self::EMPTY_ENTRY; 2];
+                self.entries = [Self::EMPTY_ENTRY; 4];
                 self.epoch = epoch;
             }
-            if !(self.entries[0].shape_id == shape_id && self.entries[0].sym_id == sym_id) {
-                self.entries[1] = self.entries[0];
+            let pos = if self.entries[0].shape_id == shape_id && self.entries[0].sym_id == sym_id {
+                0
+            } else if self.entries[1].shape_id == shape_id && self.entries[1].sym_id == sym_id {
+                1
+            } else if self.entries[2].shape_id == shape_id && self.entries[2].sym_id == sym_id {
+                2
+            } else {
+                3
+            };
+            for i in (1..=pos).rev() {
+                self.entries[i] = self.entries[i - 1];
             }
             self.entries[0] = LoopSymElemIcEntry {
                 shape_id,
@@ -1036,10 +1083,10 @@ mod x64_impl {
     #[derive(Clone, Copy)]
     pub(super) struct LoopStrElemIcCell {
         pub gc_gen: u64,
-        pub entries: [LoopStrElemIcEntry; 3],
+        pub entries: [LoopStrElemIcEntry; 4],
     }
 
-    const _: () = assert!(std::mem::size_of::<LoopStrElemIcCell>() == 56);
+    const _: () = assert!(std::mem::size_of::<LoopStrElemIcCell>() == 72);
 
     impl LoopStrElemIcCell {
         const EMPTY_ENTRY: LoopStrElemIcEntry = LoopStrElemIcEntry {
@@ -1050,8 +1097,34 @@ mod x64_impl {
         };
         const EMPTY: Self = Self {
             gc_gen: u64::MAX,
-            entries: [Self::EMPTY_ENTRY; 3],
+            entries: [Self::EMPTY_ENTRY; 4],
         };
+
+        #[inline(always)]
+        fn insert_mru(&mut self, gc_gen: u64, shape_id: u32, str_id: u32, byte_off: u32) {
+            if self.gc_gen != gc_gen {
+                self.entries = [Self::EMPTY_ENTRY; 4];
+                self.gc_gen = gc_gen;
+            }
+            let pos = if self.entries[0].shape_id == shape_id && self.entries[0].str_id == str_id {
+                0
+            } else if self.entries[1].shape_id == shape_id && self.entries[1].str_id == str_id {
+                1
+            } else if self.entries[2].shape_id == shape_id && self.entries[2].str_id == str_id {
+                2
+            } else {
+                3
+            };
+            for i in (1..=pos).rev() {
+                self.entries[i] = self.entries[i - 1];
+            }
+            self.entries[0] = LoopStrElemIcEntry {
+                shape_id,
+                str_id,
+                byte_off,
+                _pad: 0,
+            };
+        }
     }
 
     #[repr(C)]
@@ -1067,10 +1140,10 @@ mod x64_impl {
     #[derive(Clone, Copy)]
     pub(super) struct LoopSetStrElemIcCell {
         pub valid_epoch: u64,
-        pub entries: [LoopSetStrElemIcEntry; 3],
+        pub entries: [LoopSetStrElemIcEntry; 4],
     }
 
-    const _: () = assert!(std::mem::size_of::<LoopSetStrElemIcCell>() == 56);
+    const _: () = assert!(std::mem::size_of::<LoopSetStrElemIcCell>() == 72);
 
     impl LoopSetStrElemIcCell {
         const EMPTY_ENTRY: LoopSetStrElemIcEntry = LoopSetStrElemIcEntry {
@@ -1081,7 +1154,7 @@ mod x64_impl {
         };
         const EMPTY: Self = Self {
             valid_epoch: u64::MAX,
-            entries: [Self::EMPTY_ENTRY; 3],
+            entries: [Self::EMPTY_ENTRY; 4],
         };
 
         #[inline(always)]
@@ -1094,15 +1167,17 @@ mod x64_impl {
             new_shape: u32,
         ) {
             if self.valid_epoch != valid_epoch {
-                self.entries = [Self::EMPTY_ENTRY; 3];
+                self.entries = [Self::EMPTY_ENTRY; 4];
                 self.valid_epoch = valid_epoch;
             }
             let pos = if self.entries[0].shape_id == shape_id && self.entries[0].str_id == str_id {
                 0
             } else if self.entries[1].shape_id == shape_id && self.entries[1].str_id == str_id {
                 1
-            } else {
+            } else if self.entries[2].shape_id == shape_id && self.entries[2].str_id == str_id {
                 2
+            } else {
+                3
             };
             for i in (1..=pos).rev() {
                 self.entries[i] = self.entries[i - 1];
@@ -1132,6 +1207,106 @@ mod x64_impl {
         };
     }
 
+    /// 2-way `super(...)` constructor IC cell for derived class constructors (`ConstructSpread`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct LoopSuperIcCell {
+        pub epoch: u64,
+        pub key0: u64,
+        pub target0: u64,
+        pub chunk0: u32,
+        pub mode0: u32,
+        pub key1: u64,
+        pub target1: u64,
+        pub chunk1: u32,
+        pub mode1: u32,
+    }
+
+    impl LoopSuperIcCell {
+        pub(super) const EMPTY: Self = Self {
+            epoch: u64::MAX,
+            key0: u64::MAX,
+            target0: 0,
+            chunk0: u32::MAX,
+            mode0: 0,
+            key1: u64::MAX,
+            target1: 0,
+            chunk1: u32::MAX,
+            mode1: 0,
+        };
+
+        #[inline(always)]
+        fn insert_mru(&mut self, epoch: u64, key: u64, target: u64, chunk: u32, mode: u32) {
+            if self.epoch != epoch {
+                *self = Self::EMPTY;
+                self.epoch = epoch;
+                self.key0 = key;
+                self.target0 = target;
+                self.chunk0 = chunk;
+                self.mode0 = mode;
+                return;
+            }
+            if self.key0 != key {
+                self.key1 = self.key0;
+                self.target1 = self.target0;
+                self.chunk1 = self.chunk0;
+                self.mode1 = self.mode0;
+            }
+            self.key0 = key;
+            self.target0 = target;
+            self.chunk0 = chunk;
+            self.mode0 = mode;
+        }
+    }
+
+    /// Cached compiled non-`/g,/y` `RegExp` cell for fused `LoadConst(RegExp) + .test(s)`.
+    pub(super) struct LoopFusedRegExpCell {
+        pub compiled: Option<Box<kodra_vm::regexp::CompiledRegex>>,
+    }
+
+    impl LoopFusedRegExpCell {
+        const fn empty() -> Self {
+            Self { compiled: None }
+        }
+    }
+
+    /// Open-addressed `str_id` hash table for O(1) interned-string `switch` dispatch.
+    /// Each table slot holds `(case_idx << 32) | sid` (`u64::MAX` = empty).
+    #[repr(C)]
+    pub(super) struct LoopStrSwitchCell {
+        pub gc_gen: u64,
+        pub table_ptr: *mut u64,
+        pub mask: u32,
+        pub num_cases: u32,
+        pub chunk_idx: u32,
+        pub _pad: u32,
+        pub const_indices: Box<[u32]>,
+        pub table_buf: Box<[u64]>,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(LoopStrSwitchCell, gc_gen) == 0);
+    const _: () = assert!(std::mem::offset_of!(LoopStrSwitchCell, table_ptr) == 8);
+    const _: () = assert!(std::mem::offset_of!(LoopStrSwitchCell, mask) == 16);
+
+    impl LoopStrSwitchCell {
+        fn new(chunk_idx: u32, const_indices: &[u32]) -> Self {
+            let n = const_indices.len();
+            let table_len = (n.saturating_mul(2)).next_power_of_two().clamp(8, 256);
+            let mut table_buf = vec![u64::MAX; table_len].into_boxed_slice();
+            let table_ptr = table_buf.as_mut_ptr();
+            Self {
+                gc_gen: u64::MAX,
+                table_ptr,
+                mask: (table_len - 1) as u32,
+                num_cases: n as u32,
+                chunk_idx,
+                _pad: 0,
+                const_indices: const_indices.to_vec().into_boxed_slice(),
+                table_buf,
+            }
+        }
+    }
+
     include!("cold_thunks.rs");
     include!("helpers_ic.rs");
     include!("analyze.rs");
@@ -1149,9 +1324,11 @@ mod x64_impl {
         inline_this_off: i32,
         split_recv_ptr_off: i32,
         vmatch_off: i32,
+        entry_nt_off: i32,
         regs_off: i32,
         frame_bytes: i32,
         max_direct_depth: usize,
+        #[allow(dead_code)]
         objects_ptr_fixed: bool,
         emit_tier3_check: bool,
         self_kernel_lbl: Option<Label>,
@@ -1203,6 +1380,15 @@ mod x64_impl {
         construct_arena_ptr: *mut ConstructIcCell,
         construct_arena_idx: usize,
         construct_arena_len: usize,
+        super_arena_ptr: *mut LoopSuperIcCell,
+        super_arena_idx: usize,
+        super_arena_len: usize,
+        fused_re_arena_ptr: *mut LoopFusedRegExpCell,
+        fused_re_arena_idx: usize,
+        fused_re_arena_len: usize,
+        str_switch_arena_ptr: *mut LoopStrSwitchCell,
+        str_switch_arena_idx: usize,
+        str_switch_arena_len: usize,
         #[allow(dead_code)]
         cold_thunks: ColdThunkTable,
         vm: &'a Vm,
@@ -1286,9 +1472,16 @@ mod x64_impl {
             } else {
                 0
             };
-            let vmatch_off = if plan.virtual_match.is_some() {
+            let vmatch_off = if !plan.virtual_matches.is_empty() {
                 let off = align_up(cursor, 16);
-                cursor = off + 160;
+                cursor = off + 288;
+                off
+            } else {
+                0
+            };
+            let entry_nt_off = if plan.uses_new_target {
+                let off = align_up(cursor, 8);
+                cursor = off + 8;
                 off
             } else {
                 0
@@ -1312,6 +1505,7 @@ mod x64_impl {
                 n_in: usize,
                 n_instanceof: usize,
                 n_construct: usize,
+                n_super: usize,
             }
 
             fn count_instr_ic(
@@ -1364,12 +1558,24 @@ mod x64_impl {
                     Op::In => c.n_in += 1,
                     Op::Instanceof => c.n_instanceof += 1,
                     Op::Construct => c.n_construct += 1,
+                    Op::ConstructSpread if ins.flags == 1 => c.n_super += 1,
                     _ => {}
                 }
             }
 
             fn count_inline_branch_ic(vm: &Vm, br: &InlineBranch, c: &mut IcCounts) {
                 let callee_ch = &vm.program.chunks[br.callee_chunk_idx];
+                if let Some(ee) = br.early_exit {
+                    for cpc in 0..ee.prefix_end_pc {
+                        count_instr_ic(callee_ch, callee_ch.code[cpc], None, c);
+                    }
+                    for cpc in ee.exit_block_pc..(ee.exit_block_pc + ee.exit_block_len) {
+                        if cpc >= ee.prefix_end_pc {
+                            count_instr_ic(callee_ch, callee_ch.code[cpc], None, c);
+                        }
+                    }
+                    return;
+                }
                 for (cpc, &ins) in callee_ch.code.iter().enumerate() {
                     if br.is_nested_fused_get_prop(cpc) {
                         continue;
@@ -1392,19 +1598,23 @@ mod x64_impl {
                 if plan.fused_math_floor.get(pc).copied().flatten().is_some() {
                     continue;
                 }
+                if plan.int_switches.get(pc).and_then(|o| o.as_ref()).is_some()
+                    || plan.str_switches.iter().any(|s| s.start_pc == pc)
+                    || plan.fused_regexp_tests.get(pc).copied().flatten().is_some()
+                    || plan.fused_spread_str_len.get(pc).copied().flatten().is_some()
+                {
+                    continue;
+                }
                 if !matches!(
                     plan.sroa_pc_actions.get(pc).copied().unwrap_or(SroaPcAction::None),
                     SroaPcAction::None
                 ) {
                     continue;
                 }
-                if let Some(ref vm_plan) = plan.virtual_match {
-                    if vm_plan.exec_pc == pc
-                        || vm_plan.skip_pcs[pc]
-                        || vm_plan.uses_at_pc[pc].is_some()
-                    {
-                        continue;
-                    }
+                if plan.virtual_matches.iter().any(|vm_plan| {
+                    vm_plan.exec_pc == pc || vm_plan.skip_pcs[pc] || vm_plan.uses_at_pc[pc].is_some()
+                }) {
+                    continue;
                 }
                 let mult = plan
                     .shape_split_regions
@@ -1436,6 +1646,7 @@ mod x64_impl {
                 n_in,
                 n_instanceof,
                 n_construct,
+                n_super,
             } = counts;
             let mut prop_arena = vec![LoopPropIcCell::EMPTY; n_prop].into_boxed_slice();
             let mut set_arena = vec![LoopSetPropIcCell::EMPTY; n_set].into_boxed_slice();
@@ -1450,6 +1661,23 @@ mod x64_impl {
             let mut instanceof_arena =
                 vec![LoopInstanceofIcCell::EMPTY; n_instanceof].into_boxed_slice();
             let mut construct_arena = vec![ConstructIcCell::EMPTY; n_construct].into_boxed_slice();
+            let mut super_arena = vec![LoopSuperIcCell::EMPTY; n_super].into_boxed_slice();
+            let n_fused_re = plan
+                .fused_regexp_tests
+                .iter()
+                .filter(|x| x.is_some())
+                .count();
+            let mut fused_re_arena: Box<[LoopFusedRegExpCell]> = (0..n_fused_re)
+                .map(|_| LoopFusedRegExpCell::empty())
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let n_str_switch = plan.str_switches.len();
+            let mut str_switch_arena: Box<[LoopStrSwitchCell]> = plan
+                .str_switches
+                .iter()
+                .map(|sw| LoopStrSwitchCell::new(chunk_idx as u32, &sw.const_indices))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
 
             let objects_ptr_fixed = vm.heap.objects.is_fixed_mmap()
                 && vm.heap.objects.capacity() >= OBJECTS_ARENA_FIXED_CAP;
@@ -1489,6 +1717,7 @@ mod x64_impl {
                 inline_this_off: inline_this_off as i32,
                 split_recv_ptr_off: split_recv_ptr_off as i32,
                 vmatch_off: vmatch_off as i32,
+                entry_nt_off: entry_nt_off as i32,
                 regs_off: regs_off as i32,
                 frame_bytes: frame_bytes as i32,
                 max_direct_depth,
@@ -1539,6 +1768,15 @@ mod x64_impl {
                 construct_arena_ptr: construct_arena.as_mut_ptr(),
                 construct_arena_idx: 0,
                 construct_arena_len: n_construct,
+                super_arena_ptr: super_arena.as_mut_ptr(),
+                super_arena_idx: 0,
+                super_arena_len: n_super,
+                fused_re_arena_ptr: fused_re_arena.as_mut_ptr(),
+                fused_re_arena_idx: 0,
+                fused_re_arena_len: n_fused_re,
+                str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
+                str_switch_arena_idx: 0,
+                str_switch_arena_len: n_str_switch,
                 cold_thunks,
                 vm,
             };
@@ -1558,33 +1796,44 @@ mod x64_impl {
             debug_assert!(emitter.in_arena_idx <= n_in);
             debug_assert!(emitter.instanceof_arena_idx <= n_instanceof);
             debug_assert!(emitter.construct_arena_idx <= n_construct);
+            debug_assert!(emitter.super_arena_idx <= n_super);
+            debug_assert!(emitter.fused_re_arena_idx <= n_fused_re);
+            debug_assert!(emitter.str_switch_arena_idx <= n_str_switch);
 
             // Emit compact shared-code entry stubs (`JitOsrFn`, `JitFn1`, `JitCmp2Fn`) inside the
             // SAME `ExecMem` allocation!
-            let osr_off =
-                if !emitter.plan.osr_headers.is_empty() && !emitter.plan.has_captured_locals {
-                    let off = emitter.a.pos();
-                    emitter.emit_osr_stub();
-                    Some(off)
-                } else {
-                    None
-                };
-            let fn1_off =
-                if chunk.param_count == 1 && !emitter.plan.uses_this && !chunk.is_class_ctor {
-                    let off = emitter.a.pos();
-                    emitter.emit_fn1_stub();
-                    Some(off)
-                } else {
-                    None
-                };
-            let cmp2_off =
-                if chunk.param_count == 2 && !emitter.plan.uses_this && !chunk.is_class_ctor {
-                    let off = emitter.a.pos();
-                    emitter.emit_cmp2_stub();
-                    Some(off)
-                } else {
-                    None
-                };
+            let osr_off = if !emitter.plan.osr_headers.is_empty()
+                && !emitter.plan.has_captured_locals
+                && !chunk.is_derived_ctor
+            {
+                let off = emitter.a.pos();
+                emitter.emit_osr_stub();
+                Some(off)
+            } else {
+                None
+            };
+            let fn1_off = if chunk.param_count == 1
+                && !emitter.plan.uses_this
+                && !chunk.is_class_ctor
+                && !chunk.is_derived_ctor
+            {
+                let off = emitter.a.pos();
+                emitter.emit_fn1_stub();
+                Some(off)
+            } else {
+                None
+            };
+            let cmp2_off = if chunk.param_count == 2
+                && !emitter.plan.uses_this
+                && !chunk.is_class_ctor
+                && !chunk.is_derived_ctor
+            {
+                let off = emitter.a.pos();
+                emitter.emit_cmp2_stub();
+                Some(off)
+            } else {
+                None
+            };
 
             let code = match emitter.a.finish() {
                 Ok(bytes) => bytes,
@@ -1628,6 +1877,15 @@ mod x64_impl {
             if !construct_arena.is_empty() {
                 self.construct_ics.push(construct_arena);
             }
+            if !super_arena.is_empty() {
+                self.super_ics.push(super_arena);
+            }
+            if !fused_re_arena.is_empty() {
+                self.fused_re_cells.push(fused_re_arena);
+            }
+            if !str_switch_arena.is_empty() {
+                self.str_switch_cells.push(str_switch_arena);
+            }
 
             let func: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(entry_ptr) };
             let osr_fn: Option<JitOsrFn> = osr_off.map(|off| unsafe {
@@ -1662,9 +1920,9 @@ mod x64_impl {
 
 #[cfg(all(target_arch = "x86_64", unix))]
 use x64_impl::{
-    LoopCallIcCell, LoopInIcCell, LoopInstanceofIcCell, LoopObjLitIcCell, LoopPropIcCell,
-    LoopSetPropIcCell, LoopSetStrElemIcCell, LoopStrConstCell, LoopStrElemIcCell,
-    LoopSymElemIcCell,
+    LoopCallIcCell, LoopFusedRegExpCell, LoopInIcCell, LoopInstanceofIcCell, LoopObjLitIcCell,
+    LoopPropIcCell, LoopSetPropIcCell, LoopSetStrElemIcCell, LoopStrConstCell, LoopStrElemIcCell,
+    LoopStrSwitchCell, LoopSuperIcCell, LoopSymElemIcCell,
 };
 
 // ============================================================================

@@ -17,6 +17,32 @@
     /// deeper legitimate getter recursion seamlessly delegates to `loop_get_prop_fill_ic`).
     const GET_PROP_THUNK_MAX_GETTER_DEPTH: i32 = 128;
 
+    /// Writable-only direct-mapped 16-byte entry for megamorphic `SetProp` overwrites
+    /// (populated ONLY after verifying `shape.is_writable(slot) && !shape.may_have_own_accessor(atom)`
+    /// — 100% sound even when `FLAG_HAS_OWN_META` is omitted for shape-embedded non-writable props!).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct SetPropStubEntry {
+        pub shape_id: u32,
+        pub atom_id: u32,
+        /// Byte offset: `16 + slot*8` (inline) or `0x8000_0000 | ((slot - 6) * 8)` (overflow).
+        pub enc: u32,
+        pub _pad: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<SetPropStubEntry>() == 16);
+    const SET_PROP_STUB_CAP: usize = 2048;
+    const SET_PROP_STUB_MASK: u32 = (SET_PROP_STUB_CAP as u32) - 1;
+
+    impl SetPropStubEntry {
+        pub(super) const EMPTY: Self = Self {
+            shape_id: u32::MAX,
+            atom_id: u32::MAX,
+            enc: 0,
+            _pad: 0,
+        };
+    }
+
     /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~1 KiB total).
     #[derive(Clone, Copy, Default)]
     #[allow(dead_code)]
@@ -25,11 +51,14 @@
         pub(super) get_prop_thunk: usize,
         pub(super) set_prop_thunk: usize,
         pub(super) call_miss_thunk: usize,
+        pub(super) set_stub_ptr: usize,
     }
 
     #[derive(Default)]
     pub(super) struct ColdThunkCache {
         pub(super) current: ColdThunkTable,
+        /// Owned pinned 2048-entry writable-only `SetProp` stub cache (dropped after `ExecMem`).
+        pub(super) set_stub_cache: Option<Box<[SetPropStubEntry]>>,
     }
 
     impl ColdThunkCache {
@@ -48,11 +77,16 @@
         #[cold]
         #[inline(never)]
         fn emit_for_slab(&mut self, exec_mem: &mut ExecMem) -> ColdThunkTable {
-            let mut a = Assembler::with_capacity(1536);
+            let stub_box = self
+                .set_stub_cache
+                .get_or_insert_with(|| vec![SetPropStubEntry::EMPTY; SET_PROP_STUB_CAP].into_boxed_slice());
+            let set_stub_ptr = stub_box.as_mut_ptr() as usize;
+
+            let mut a = Assembler::with_capacity(2048);
             let get_off = a.pos();
             emit_get_prop_thunk(&mut a);
             let set_off = a.pos();
-            emit_set_prop_thunk(&mut a);
+            emit_set_prop_thunk(&mut a, set_stub_ptr);
 
             let Ok(code) = a.finish() else {
                 return ColdThunkTable::default();
@@ -68,6 +102,7 @@
                 get_prop_thunk: (base_ptr as usize) + get_off,
                 set_prop_thunk: (base_ptr as usize) + set_off,
                 call_miss_thunk: 0,
+                set_stub_ptr,
             };
             self.current = table;
             table
@@ -177,7 +212,11 @@
 
         // 4. Global 4096-entry 2-way set-associative `PropStubCache` probe
         //    (`Rdi` = obj_addr, `R10` = shape_id, `R9` = atom_u32; `Rsi, Rdx, Rcx, R8` preserved for `slow`!)
+        //    ONLY probe `PropStubCache` when all 4 inline IC ways are full (`shapes[3] != u32::MAX`)
+        //    so cold sites fill Way 0 first and graduate to the 3-insn hot path!
         a.bind_label(stub_probe);
+        a.cmp_m32_i(Reg::R8, 12, -1);
+        a.jcc(Cc::E, slow);
         a.imul32_rri(Reg::R11, Reg::R10, PROP_STUB_HASH_MULT);
         a.xor32_rr(Reg::R11, Reg::R9);
         a.shl_ri(Reg::R9, 32);
@@ -414,18 +453,19 @@
     ///   - `R12` = `vm.objects_ptr` (preserved & reloaded after C call)
     ///   - `Rsi` = `obj_bits: u64` (canonical JS `Value`, never `TAG_U48`)
     ///   - `Rdx` = `val_bits: u64` (canonical JS `Value`, never `TAG_U48`)
-    ///   - `Rcx` = `ic_idx: u32` (zero-extended)
+    ///   - `Rcx` = `packed_atom_ic: u64` (`((atom_id as u64) << 32) | (ic_idx as u64)`)
     ///   - `R8`  = `site_val: u64` (`(chunk_idx << 32) | pc`)
     ///   - `R9`  = `cell_ptr: *mut LoopSetPropIcCell`
     /// - **Preserved:** `Rbx`, `Rbp`, `R12` (refreshed), `R13`, `R14`, `R15`, `Rsp`.
     /// - **Outputs:**
     ///   - `Eax` = `0` on normal return, `1` iff exception was thrown (`vm.pending_exception_bits` set)
     ///
-    /// Zero stack traffic on ALL cache hits (Ways 0..3 inline, shape transition, overflow)!
-    fn emit_set_prop_thunk(a: &mut Assembler) {
+    /// Zero stack traffic on ALL cache hits (Ways 0..3 inline, shape transition, overflow, writable stub)!
+    fn emit_set_prop_thunk(a: &mut Assembler, set_stub_ptr: usize) {
         let try1 = a.create_label();
         let try2 = a.create_label();
         let try3 = a.create_label();
+        let stub_probe = a.create_label();
         let trans = [
             a.create_label(),
             a.create_label(),
@@ -433,6 +473,13 @@
             a.create_label(),
         ];
         let check_trans_epoch = a.create_label();
+        let ov_trans = [
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        ];
+        let do_ov_trans = a.create_label();
         let ov_store = a.create_label();
         let wb_ret = a.create_label();
         let slow = a.create_label();
@@ -455,7 +502,7 @@
 
         // 3. 4-way `LoopSetPropIcCell` search (`R9` = cell_ptr, `R10` = obj.shape)
         a.mov_rm32(Reg::R10, Reg::Rdi, 0);
-        let next_ways = [try1, try2, try3, slow];
+        let next_ways = [try1, try2, try3, stub_probe];
         for w in 0..4 {
             if w > 0 {
                 a.bind_label(next_ways[w - 1]);
@@ -469,10 +516,34 @@
             a.jmp(wb_ret);
         }
 
-        // 4. Transition (`0x4000_0000 | byte_off`) vs Overflow (`0x8000_0000 | ov_byte_off`)
+        // 3b. Writable-only `SetPropStubEntry` cache probe ONLY when all 4 ways are full (`shapes[3] != -1`)!
+        //     `R10` = shape_id, `Rcx >> 32` = atom_id (preserves `Rsi, Rdx, Rcx, R8, R9` for `slow`!).
+        a.bind_label(stub_probe);
+        a.cmp_m32_i(Reg::R9, 12, -1);
+        a.jcc(Cc::E, slow);
+        a.mov_rr(Reg::Rax, Reg::Rcx);
+        a.shr_ri(Reg::Rax, 32); // EAX = atom_id
+        a.imul32_rri(Reg::R11, Reg::R10, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::R11, Reg::Rax);
+        a.and32_ri(Reg::R11, SET_PROP_STUB_MASK as i32);
+        a.shl_ri(Reg::R11, 4);
+        a.shl_ri(Reg::Rax, 32);
+        a.or_rr(Reg::Rax, Reg::R10); // RAX = (atom_id << 32) | shape_id
+        a.mov_r_imm64(Reg::R10, set_stub_ptr as u64);
+        a.add_rr(Reg::R11, Reg::R10);
+        a.cmp_rm64(Reg::Rax, Reg::R11, 0);
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm32(Reg::Rax, Reg::R11, 8); // enc (`16+slot*8` inline, or `0x8000_0000 | ov_byte_off`)
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, ov_store);
+        a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rdx);
+        a.jmp(wb_ret);
+
+        // 4. Transition (`0x4000_0000 | byte_off`), Overflow (`0x8000_0000 | ov_byte_off`),
+        //    or Overflow Transition (`0xC000_0000 | ov_byte_off`)!
         for (w, &tlbl) in trans.iter().enumerate() {
             a.bind_label(tlbl);
-            a.jcc(Cc::S, ov_store); // SF preserved from `test32_ri(Rax, 0xC000_0000)`!
+            a.jcc(Cc::S, ov_trans[w]); // SF == 1 => bit 31 set (`0x8` ov overwrite or `0xC` ov transition)
             a.mov_rm32(Reg::R10, Reg::R9, (16 + w * 4) as i32); // new_shapes[w]
             if w != 3 {
                 a.jmp(check_trans_epoch);
@@ -491,6 +562,53 @@
         a.shr_ri(Reg::Rax, 3);
         a.mov_mr16(Reg::Rdi, 6, Reg::Rax); // obj.slot_len = slot + 1
         a.jmp(wb_ret);
+
+        // Split `0x8000_0000` (overflow overwrite) vs `0xC000_0000` (overflow shape transition)
+        for (w, &olbl) in ov_trans.iter().enumerate() {
+            a.bind_label(olbl);
+            a.test32_ri(Reg::Rax, 0x4000_0000);
+            a.jcc(Cc::E, ov_store);
+            a.mov_rm32(Reg::R10, Reg::R9, (16 + w * 4) as i32); // new_shapes[w]
+            if w != 3 {
+                a.jmp(do_ov_trans);
+            }
+        }
+
+        // Fast overflow shape transition via thin leaf helper (0 `get_prop`/proto-walk/accessor lookup!)
+        a.bind_label(do_ov_trans);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.cmp_rm64(Reg::R11, Reg::R9, 48); // cell.epoch
+        a.jcc(Cc::Ne, slow);
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF); // ov_byte_off
+        a.shr_ri(Reg::Rax, 3); // ov_idx
+        a.sub_ri(Reg::Rsp, 40); // RSP % 16 == 0; save caller args in case of fallback
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rsi);
+        a.mov_mr64(Reg::Rsp, 8, Reg::Rdx);
+        a.mov_mr64(Reg::Rsp, 16, Reg::Rcx);
+        a.mov_mr64(Reg::Rsp, 24, Reg::R8);
+        a.mov_mr64(Reg::Rsp, 32, Reg::R9);
+        a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+        a.mov32_rr(Reg::Rsi, Reg::Rsi); // arg2: oid
+        // arg3: Rdx already holds val_bits!
+        a.mov32_rr(Reg::Rcx, Reg::R10); // arg4: new_shape
+        a.mov32_rr(Reg::R8, Reg::Rax); // arg5: ov_idx
+        a.call_abs(loop_set_prop_overflow_transition as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        let ov_trans_slow = a.create_label();
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ne, ov_trans_slow);
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.add_ri(Reg::Rsp, 40);
+        a.jmp(wb_ret);
+
+        a.bind_label(ov_trans_slow);
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rm64(Reg::Rdx, Reg::Rsp, 8);
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 16);
+        a.mov_rm64(Reg::R8, Reg::Rsp, 24);
+        a.mov_rm64(Reg::R9, Reg::Rsp, 32);
+        a.add_ri(Reg::Rsp, 40);
+        a.jmp(slow);
 
         // Overflow slot overwrite + L1 card write barrier
         a.bind_label(ov_store);
@@ -514,18 +632,21 @@
         a.xor32_rr(Reg::Rax, Reg::Rax);
         a.ret();
 
-        // 5. C-ABI `loop_set_prop_fill_ic(vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9)`
+        // 5. C-ABI `loop_set_prop_fill_ic_with_stub(vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9, stub: [rsp+0])`
         a.bind_label(slow);
-        a.sub_ri(Reg::Rsp, 24); // RSP % 16 == 0 before C call; [rsp+0] saves obj_bits!
-        a.mov_mr64(Reg::Rsp, 0, Reg::Rsi);
+        a.sub_ri(Reg::Rsp, 24); // RSP % 16 == 0 before C call; [rsp+0]=arg7(set_stub_ptr), [rsp+8]=saved obj_bits!
+        a.mov_r_imm64(Reg::Rax, set_stub_ptr as u64);
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rax);
+        a.mov_mr64(Reg::Rsp, 8, Reg::Rsi);
+        a.mov32_rr(Reg::Rcx, Reg::Rcx); // strip packed atom_id in upper 32 bits!
         a.mov_rr(Reg::Rdi, Reg::Rbx);
-        a.call_abs(loop_set_prop_fill_ic as *const () as usize);
+        a.call_abs(loop_set_prop_fill_ic_with_stub as *const () as usize);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
         a.cmp_rr(Reg::Rax, Reg::Rcx);
         a.jcc(Cc::E, slow_exc);
         // Mirror L1 `dirty_cards_ptr` mark for object receivers even on initial IC fill!
-        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 8);
         a.mov_rr(Reg::Rcx, Reg::Rsi);
         a.shr_ri(Reg::Rcx, 48);
         a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
