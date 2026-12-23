@@ -269,6 +269,7 @@ pub fn op_effects(
         | Op::CmpF64 { .. }
         | Op::GenericNot { .. }
         | Op::GenericTypeof { .. }
+        | Op::IsTypeof { .. }
         | Op::GenericStrictEq { .. }
         | Op::GenericStrictNeq { .. }
         | Op::StrCharCodeAt { .. } => EffectSummary::PURE,
@@ -480,12 +481,25 @@ pub fn op_effects(
             EffectSummary::new(EffectMask::NONE, EffectMask::THROW_OR_DEOPT)
         }
 
+        // Fresh unescaped `{}` property write guarded by `GuardProtoEpoch`: mutates ONLY own
+        // properties/shape (never upvalues, globals, arrays, prototypes, or arbitrary JS!).
+        Op::SetPropGeneric {
+            fresh_plain: true, ..
+        } => EffectSummary::new(
+            EffectMask::PROTO,
+            EffectMask(
+                EffectMask::OWN_PROP.0 | EffectMask::SHAPE.0 | EffectMask::THROW_OR_DEOPT.0,
+            ),
+        ),
+
         // ---- Arbitrary Generic / Call Operations ----
         Op::StoreGlobal { .. }
         | Op::GenericIn { .. }
         | Op::GenericInstanceof { .. }
         | Op::GetPropGeneric { .. }
-        | Op::SetPropGeneric { .. }
+        | Op::SetPropGeneric {
+            fresh_plain: false, ..
+        }
         | Op::GetElemGeneric { .. }
         | Op::SetElemGeneric { .. }
         | Op::GetLengthGeneric { .. }

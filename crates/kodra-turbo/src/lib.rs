@@ -309,10 +309,11 @@ impl TurboEngine {
         scrub_all: bool,
     ) {
         let clear_proto = |is_set_ic: bool, slot: &mut codegen::TurboPropIcSlot| {
-            // SetProp `kind == 3` (`InlineTransition`) caches a `post_sh` ShapeId in `proto_oid`,
-            // which may have been created after `RequestCheckpoint` — always scrub on restore!
+            // SetProp `kind == 3` (`InlineTransition`) and `kind == 4` (`OverflowTransition`)
+            // cache a `post_sh` ShapeId in `proto_oid`, which may have been created after
+            // `RequestCheckpoint` — always scrub on restore!
             if scrub_all
-                || (is_set_ic && slot.kind == 3)
+                || (is_set_ic && matches!(slot.kind, 3 | 4))
                 || (matches!(slot.kind, 3 | 4)
                     && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
             {
@@ -340,6 +341,11 @@ impl TurboEngine {
         for arena in &mut arenas.instanceof_ics {
             for cell in arena.iter_mut() {
                 *cell = kodra_vm::InstanceofIcCell::EMPTY;
+            }
+        }
+        for arena in &mut arenas.const_str_ics {
+            for cell in arena.iter_mut() {
+                *cell = codegen::TurboConstStrIc::EMPTY;
             }
         }
     }

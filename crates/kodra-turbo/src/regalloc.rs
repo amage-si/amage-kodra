@@ -197,6 +197,10 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::TruncToI32 { .. }
                     | Op::GenericNot { .. }
                     | Op::GenericTypeof { .. }
+                    | Op::IsTypeof {
+                        tag: crate::ir::TypeofTag::Object | crate::ir::TypeofTag::Function,
+                        ..
+                    }
                     | Op::GenericInstanceof { .. }
                     | Op::GcSafepoint { .. }
                     | Op::LoadUpvalue { .. }
@@ -206,6 +210,11 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::StoreCalleeUpvalue { .. }
                     | Op::GetLengthGeneric { .. }
                     | Op::LoadLength { .. }
+                    | Op::LoadConstStr { .. }
+                    | Op::GenericLt { .. }
+                    | Op::GenericLte { .. }
+                    | Op::GenericGt { .. }
+                    | Op::GenericGte { .. }
                     | Op::StrCharCodeAt { .. }
                     | Op::GuardRegExpLastIndexZero { .. }
                     | Op::NewObjectLiteral { .. }
@@ -286,13 +295,44 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
     }
 
+    // 2b. Exact CFG-liveness `crosses_call` bitset: a value crosses a call ONLY if it is
+    //     actually live across a `clobbers_caller_saved()` instruction along some CFG path,
+    //     never merely because a sibling cold error block containing a call was linearized
+    //     between its first and last uses!
+    let mut exact_crosses_call = vec![0u64; words];
+    if words > 0 && !call_positions.is_empty() {
+        for &bb in &block_order {
+            let bbase = bb.idx() * words;
+            cur_buf.copy_from_slice(&live_out[bbase..bbase + words]);
+            for &iid in func.blocks[bb.idx()].insts.iter().rev() {
+                let res = func.insts[iid.idx()].result;
+                if res.is_valid() {
+                    let vi = res.idx();
+                    cur_buf[vi >> 6] &= !(1u64 << (vi & 63));
+                }
+                if func.insts[iid.idx()].op.clobbers_caller_saved() {
+                    for w in 0..words {
+                        exact_crosses_call[w] |= cur_buf[w];
+                    }
+                }
+                func.for_each_use(iid, true, |v| {
+                    let vi = v.idx();
+                    if vi < nv && func.values[vi].repr != Repr::Void {
+                        cur_buf[vi >> 6] |= 1u64 << (vi & 63);
+                    }
+                });
+            }
+        }
+    }
+
     // 3. Build conservative contiguous live intervals `[start, end]` for every non-Void value,
-    //    separating real hot-loop operand uses from cold `DeoptState`-only liveness!
+    //    separating real hot-loop & hot-straight-line uses from cold `is_cold`/`DeoptState` liveness!
     let mut iv_start = vec![u32::MAX; nv];
     let mut iv_end = vec![0u32; nv];
     let mut iv_weight = vec![0u32; nv];
     let mut iv_max_use_depth = vec![0u16; nv];
     let mut iv_hot_use_count = vec![0u32; nv];
+    let mut iv_hot_depth0_uses = vec![0u32; nv];
 
     let mut touch = |v: ValueId, pos: u32, weight: u32| {
         let i = v.idx();
@@ -326,8 +366,10 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         let is_cold = func.blocks[bb.idx()].is_cold;
         let w = if is_cold {
             1u32
+        } else if depth == 0 {
+            8u32
         } else {
-            1u32 << (depth.min(4) * 3)
+            32u32 << (depth.min(4) * 3)
         };
 
         for &p in &func.blocks[bb.idx()].params {
@@ -374,6 +416,8 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     }
                     if depth > 0 {
                         iv_hot_use_count[vi] = iv_hot_use_count[vi].saturating_add(1);
+                    } else {
+                        iv_hot_depth0_uses[vi] = iv_hot_depth0_uses[vi].saturating_add(1);
                     }
                 }
             });
@@ -435,9 +479,8 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
         let s = iv_start[vi];
         let e = iv_end[vi].max(s + 1);
-        let crosses_call = call_positions
-            .iter()
-            .any(|&(cpos, _)| s < cpos && e > cpos);
+        let crosses_call = words > 0
+            && (exact_crosses_call[vi >> 6] & (1u64 << (vi & 63))) != 0;
         let def_op = if func.values[vi].def_inst != InstId::INVALID {
             Some(func.insts[func.values[vi].def_inst.idx()].op)
         } else {
@@ -476,7 +519,16 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         } else if iv_max_use_depth[vi] == 0
             && (def_depth == 0 || matches!(def_op, Some(Op::LoadThis | Op::LoadArg { .. })))
         {
-            1
+            if iv_hot_depth0_uses[vi] == 0 {
+                1
+            } else {
+                // Length-normalized spill density for hot `depth == 0` intervals: short-lived
+                // temps (e.g. `IsTypeof`, `LoadOwnInline` -> `Branch`, span 2..8) NEVER get
+                // spilled in favor of 500-insn-long low-density intervals, while loop variables
+                // (`depth >= 1`, `base_w >= 256`, `6×` = `>= 1536`) still strictly win!
+                let span = (e - s).max(1);
+                ((iv_hot_depth0_uses[vi].saturating_mul(256)) / span).clamp(2, 240)
+            }
         } else if func.values[vi].param_index != u16::MAX && def_depth > 0 {
             base_w.saturating_mul(6)
         } else if iv_max_use_depth[vi] > def_depth && iv_hot_use_count[vi] > 0 {

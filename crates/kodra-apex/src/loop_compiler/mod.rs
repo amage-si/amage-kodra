@@ -162,6 +162,10 @@ pub struct LoopCompilerState {
     last_osr_entry: Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)>,
     #[cfg(all(target_arch = "x86_64", unix))]
     cold_thunks: x64_impl::ColdThunkCache,
+    /// Cached per-`(callee_chunk_idx, arg_f64_mask)` local hints for micro-inlining
+    /// (cleared for chunks `>= chunks_len` in `forget_chunks_from`).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    callee_hints_cache: FxHashMap<(usize, u8), std::rc::Rc<x64_impl::CalleeLocalHints>>,
 }
 
 impl LoopCompilerState {
@@ -298,6 +302,7 @@ impl LoopCompilerState {
         {
             self.compiled_chunks.retain(|&c, _| c < chunks_len);
             self.osr_entries.retain(|&(c, _), _| c < chunks_len);
+            self.callee_hints_cache.retain(|&(c, _), _| c < chunks_len);
         }
     }
 
@@ -626,6 +631,7 @@ mod x64_impl {
     const SET_ELEM_FORBIDDEN_FLAGS: u8 =
         FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META;
 
+    #[allow(dead_code)]
     const CALL_IC_FLAG_JS_SAFE_THIS: u32 = 0;
     const CALL_IC_FLAG_JS_SLOPPY_THIS: u32 = 1;
     const CALL_IC_FLAG_NO_UPVALUES: u32 = 2;
@@ -1462,6 +1468,7 @@ mod x64_impl {
         objects_ptr_fixed: bool,
         emit_tier3_check: bool,
         self_kernel_lbl: Option<Label>,
+        self_entry_lbl: Option<Label>,
         epilogue_lbl: Label,
         return_unwind_lbl: Label,
         exc_lbl: Label,
@@ -1534,6 +1541,7 @@ mod x64_impl {
         str_switch_arena_len: usize,
         #[allow(dead_code)]
         cold_thunks: ColdThunkTable,
+        callee_hints_cache: &'a mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
         vm: &'a Vm,
     }
 
@@ -1553,7 +1561,7 @@ mod x64_impl {
             let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
                 return JitCompileOutcome::Ineligible("bad_chunk_idx");
             };
-            let plan = match analyze_chunk(vm, chunk_idx, chunk) {
+            let plan = match analyze_chunk(vm, chunk_idx, chunk, &mut self.callee_hints_cache) {
                 Ok(p) => p,
                 Err(reason) => return JitCompileOutcome::Ineligible(reason),
             };
@@ -1610,7 +1618,7 @@ mod x64_impl {
             };
             let split_recv_ptr_off = if !plan.shape_split_regions.is_empty() {
                 let off = align_up(cursor, 8);
-                cursor = off + 8;
+                cursor = off + 16; // +0 = obj_ptr, +8 = cached ov_data_ptr
                 off
             } else {
                 0
@@ -1631,8 +1639,20 @@ mod x64_impl {
             };
             let regs_off = align_up(cursor, 16);
             let min_bytes = regs_off + plan.total_frame_regs.max(1) * 8;
-            let frame_bytes = align_frame_8mod16(min_bytes);
-            debug_assert_eq!(frame_bytes % 16, 8);
+            let frame_bytes = if plan.has_reg_self_stub {
+                // Lean self-recursive frame pushes ONLY `R13` + `pinned[0..pinned_len]` (`1..=4` pushes)
+                // starting from `RSP % 16 == 8` (entry of `self_entry_lbl`).
+                let push_cnt = 1 + plan.pinned_len;
+                if (push_cnt & 1) == 1 {
+                    align_up(min_bytes, 16)
+                } else {
+                    align_frame_8mod16(min_bytes)
+                }
+            } else {
+                let fb = align_frame_8mod16(min_bytes);
+                debug_assert_eq!(fb % 16, 8);
+                fb
+            };
             let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
 
             #[derive(Default)]
@@ -1873,6 +1893,7 @@ mod x64_impl {
                     * 64,
             );
             let self_kernel_lbl = plan.self_int_kernel.as_ref().map(|_| a.create_label());
+            let self_entry_lbl = plan.has_reg_self_stub.then(|| a.create_label());
             let epilogue_lbl = a.create_label();
             let return_unwind_lbl = a.create_label();
             let exc_lbl = a.create_label();
@@ -1905,6 +1926,7 @@ mod x64_impl {
                 objects_ptr_fixed,
                 emit_tier3_check,
                 self_kernel_lbl,
+                self_entry_lbl,
                 epilogue_lbl,
                 return_unwind_lbl,
                 exc_lbl,
@@ -1972,6 +1994,7 @@ mod x64_impl {
                 str_switch_arena_idx: 0,
                 str_switch_arena_len: n_str_switch,
                 cold_thunks,
+                callee_hints_cache: &mut self.callee_hints_cache,
                 vm,
             };
 

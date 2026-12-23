@@ -99,7 +99,7 @@
         };
     }
 
-    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~1.5 KiB total).
+    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~3.8 KiB total).
     #[derive(Clone, Copy, Default)]
     #[allow(dead_code)]
     pub(super) struct ColdThunkTable {
@@ -108,7 +108,11 @@
         pub(super) set_prop_thunk: usize,
         pub(super) get_str_elem_thunk: usize,
         pub(super) set_str_elem_thunk: usize,
+        pub(super) call_way1_thunk: usize,
         pub(super) call_miss_thunk: usize,
+        pub(super) call_spec_thunk: usize,
+        pub(super) inline_miss_prop_thunk: usize,
+        pub(super) inline_miss_call_thunk: usize,
         pub(super) set_stub_ptr: usize,
     }
 
@@ -152,7 +156,7 @@
             });
             let set_str_elem_stub_ptr = set_str_elem_box.as_mut_ptr() as usize;
 
-            let mut a = Assembler::with_capacity(3072);
+            let mut a = Assembler::with_capacity(6144);
             let get_off = a.pos();
             emit_get_prop_thunk(&mut a);
             let set_off = a.pos();
@@ -161,6 +165,11 @@
             emit_get_str_elem_thunk(&mut a, str_elem_stub_ptr);
             let set_str_elem_off = a.pos();
             emit_set_str_elem_thunk(&mut a, set_str_elem_stub_ptr);
+            let (call_way1_off, call_miss_off, call_spec_off) = emit_call_cold_thunks(&mut a);
+            let inline_miss_prop_off = a.pos();
+            emit_inline_miss_prop_thunk(&mut a);
+            let inline_miss_call_off = a.pos();
+            emit_inline_miss_call_thunk(&mut a);
 
             let Ok(code) = a.finish() else {
                 return ColdThunkTable::default();
@@ -177,7 +186,11 @@
                 set_prop_thunk: (base_ptr as usize) + set_off,
                 get_str_elem_thunk: (base_ptr as usize) + get_str_elem_off,
                 set_str_elem_thunk: (base_ptr as usize) + set_str_elem_off,
-                call_miss_thunk: 0,
+                call_way1_thunk: (base_ptr as usize) + call_way1_off,
+                call_miss_thunk: (base_ptr as usize) + call_miss_off,
+                call_spec_thunk: (base_ptr as usize) + call_spec_off,
+                inline_miss_prop_thunk: (base_ptr as usize) + inline_miss_prop_off,
+                inline_miss_call_thunk: (base_ptr as usize) + inline_miss_call_off,
                 set_stub_ptr,
             };
             self.current = table;
@@ -910,5 +923,559 @@
         a.call_abs(loop_set_str_elem_fill_ic_with_stub as *const () as usize);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.add_ri(Reg::Rsp, 8);
+        a.ret();
+    }
+
+    /// Emit shared per-slab `Call`/`CallThis` cold IC resolution thunks (Ways 1..3, JS closure
+    /// IC miss & MRU update, `BoundFn` unwrap, sloppy-`this` check, and `NativeFn` resolver).
+    ///
+    /// Eliminates ~700 B and ~18 labels from EVERY `Op::Call`/`Op::CallThis` site in the slab!
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r10`)
+    /// - **Inputs:**
+    ///   - `Rbx` = `vm: *mut Vm` (preserved)
+    ///   - `R12` = `vm.objects_ptr` (preserved & refreshed after C call)
+    ///   - `Rax` = `callee_bits: u64` (canonical; updated to `TAG_OBJ | target_oid` on `BoundFn`)
+    ///   - `Rsi` = `this_val: u64` (canonical; updated to `bound_this` on `BoundFn`)
+    ///   - `R8`  = `cell_ptr: *mut LoopCallIcCell` (preserved)
+    ///   - `Ecx` = `packed_meta: u32` (`(u32::from(is_method) << 8) | (argc as u32)`)
+    ///   - For `call_spec_thunk` only: `Rdx` = `flags`, `R9` = `chunk_or_target`, `R11` = `uv_or_bound_this`
+    /// - **Preserved:** `Rbx`, `Rbp`, `R12`, `R13`, `R14`, `R15`, `Rsp`, `R8`.
+    /// - **Outputs:**
+    ///   - `Ecx == 0`: Direct JS closure ready (`R10 = jit_entry`, `R9 = chunk`, `R11 = uv_ptr|0`, `Rax`, `Rsi`, `R8`)
+    ///   - `Ecx == 1`: Fast native ready (`R11 = native_fn`, `Rdx = flags`, `Rsi`, `R8`)
+    ///   - `Ecx == 2`: Fallback to `slow_call` (`jit_call_at`)
+    fn emit_call_cold_thunks(a: &mut Assembler) -> (usize, usize, usize) {
+        let try_way2 = a.create_label();
+        let try_way3 = a.create_label();
+        let way_hit = a.create_label();
+        let ic_miss_body = a.create_label();
+        let spec_body = a.create_label();
+        let bound_dispatch = a.create_label();
+        let resolve_js_entry = a.create_label();
+        let try_native_miss = a.create_label();
+        let ret_slow = a.create_label();
+
+        // ---- Entry 1: `call_way1_thunk` (Ways 1..3 -> hit or fallthrough into `ic_miss_body`) ----
+        let way1_off = a.pos();
+        a.mov32_rr(Reg::Rdi, Reg::Rcx); // preserve packed_meta in Edi!
+
+        // Way 1
+        a.cmp_rm64(Reg::Rax, Reg::R8, 32);
+        a.jcc(Cc::Ne, try_way2);
+        a.mov_rm32(Reg::R9, Reg::R8, 48);
+        a.mov_rm64(Reg::R11, Reg::R8, 40);
+        a.mov_rm32(Reg::Rdx, Reg::R8, 52);
+        a.jmp(way_hit);
+
+        // Way 2
+        a.bind_label(try_way2);
+        a.cmp_rm64(Reg::Rax, Reg::R8, 56);
+        a.jcc(Cc::Ne, try_way3);
+        a.mov_rm32(Reg::R9, Reg::R8, 72);
+        a.mov_rm64(Reg::R11, Reg::R8, 64);
+        a.mov_rm32(Reg::Rdx, Reg::R8, 76);
+        a.jmp(way_hit);
+
+        // Way 3
+        a.bind_label(try_way3);
+        a.cmp_rm64(Reg::Rax, Reg::R8, 80);
+        a.jcc(Cc::Ne, ic_miss_body);
+        a.mov_rm32(Reg::R9, Reg::R8, 96);
+        a.mov_rm64(Reg::R11, Reg::R8, 88);
+        a.mov_rm32(Reg::Rdx, Reg::R8, 100);
+
+        a.bind_label(way_hit);
+        a.test32_ri(Reg::Rdx, CALL_IC_V10_SPECIAL_MASK as i32);
+        a.jcc(Cc::E, resolve_js_entry);
+        a.test32_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::Ns, spec_body);
+        a.mov_r_imm32(Reg::Rcx, 1); // Fast native hit!
+        a.ret();
+
+        // ---- Entry 2: `call_miss_thunk` (GC gen mismatch or Way 1..3 miss) ----
+        let miss_off = a.pos();
+        a.mov32_rr(Reg::Rdi, Reg::Rcx); // preserve packed_meta in Edi!
+
+        a.bind_label(ic_miss_body);
+        a.mov_rr(Reg::Rcx, Reg::Rax);
+        a.shr_ri(Reg::Rcx, 48);
+        a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, ret_slow);
+
+        a.mov32_rr(Reg::R10, Reg::Rax);
+        a.shl_ri(Reg::R10, 6);
+        a.add_rr(Reg::R10, Reg::R12);
+        a.cmp_m8_i(Reg::R10, 4, ObjKind::Closure as u8);
+        a.jcc(Cc::Ne, try_native_miss);
+
+        a.mov_rm32(Reg::Rcx, Reg::R10, 8);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+        a.shl_ri(Reg::Rcx, 4);
+        a.add_rr(Reg::R10, Reg::Rcx);
+        a.mov_rm32(Reg::R9, Reg::R10, 0);
+        a.mov_rm64(Reg::R11, Reg::R10, 8);
+        let miss_has_uv = a.create_label();
+        a.cmp_m32_i(Reg::R10, 4, 0);
+        a.jcc(Cc::Ne, miss_has_uv);
+        a.xor32_rr(Reg::R11, Reg::R11);
+        a.bind_label(miss_has_uv);
+
+        a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+        a.jcc(Cc::Ae, ret_slow);
+
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRY_FLAGS_PTR_OFF);
+        a.movzx_rm8_sib(Reg::Rdx, Reg::R10, Reg::R9, 1, 0);
+        a.test32_ri(
+            Reg::Rdx,
+            (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i32,
+        );
+        a.jcc(Cc::Ne, ret_slow);
+
+        let miss_not_method = a.create_label();
+        let miss_recv_ok = a.create_label();
+        a.test32_ri(Reg::Rdi, 0x100); // is_method?
+        a.jcc(Cc::E, miss_not_method);
+        a.test32_ri(
+            Reg::Rdx,
+            (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+        );
+        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.test32_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::E, miss_recv_ok);
+        a.mov_rr(Reg::Rcx, Reg::Rsi);
+        a.shr_ri(Reg::Rcx, 48);
+        a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, ret_slow);
+        a.jmp(miss_recv_ok);
+
+        a.bind_label(miss_not_method);
+        a.test32_ri(
+            Reg::Rdx,
+            (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+        );
+        a.jcc(Cc::E, ret_slow);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx); // CALL_IC_FLAG_JS_SAFE_THIS
+
+        a.bind_label(miss_recv_ok);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+        a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
+        a.test_rr(Reg::R10, Reg::R10);
+        a.jcc(Cc::E, ret_slow);
+
+        let ret_js_ok = a.create_label();
+        let reset_cell = a.create_label();
+        let latch_mega = a.create_label();
+        let write_way0 = a.create_label();
+        let skip_late_fb = a.create_label();
+
+        a.cmp_m8_i(Reg::R8, 105, 0);
+        a.jcc(Cc::Ne, ret_js_ok);
+
+        a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+        a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+        a.jcc(Cc::Ne, reset_cell);
+
+        a.cmp_m32_i(Reg::R8, 108, 12);
+        a.jcc(Cc::Ae, latch_mega);
+        a.add_m8_i(Reg::R8, 108, 1);
+
+        a.cmp_m32_i(Reg::R8, 108, 5);
+        a.jcc(Cc::Ae, skip_late_fb);
+        a.cmp_m8_i(Reg::R8, 104, 4);
+        a.jcc(Cc::Ne, skip_late_fb);
+        a.add_m8_i(Reg::R8, 104, 0xFF);
+        a.bind_label(skip_late_fb);
+
+        // Shift 2 -> 3, 1 -> 2, 0 -> 1
+        a.mov_rm64(Reg::Rcx, Reg::R8, 56);
+        a.mov_mr64(Reg::R8, 80, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 64);
+        a.mov_mr64(Reg::R8, 88, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 72);
+        a.mov_mr64(Reg::R8, 96, Reg::Rcx);
+
+        a.mov_rm64(Reg::Rcx, Reg::R8, 32);
+        a.mov_mr64(Reg::R8, 56, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 40);
+        a.mov_mr64(Reg::R8, 64, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 48);
+        a.mov_mr64(Reg::R8, 72, Reg::Rcx);
+
+        a.mov_rm64(Reg::Rcx, Reg::R8, 8);
+        a.mov_mr64(Reg::R8, 32, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 16);
+        a.mov_mr64(Reg::R8, 40, Reg::Rcx);
+        a.mov_rm64(Reg::Rcx, Reg::R8, 24);
+        a.mov_mr64(Reg::R8, 48, Reg::Rcx);
+        a.jmp(write_way0);
+
+        a.bind_label(latch_mega);
+        a.mov_mi64_sext(Reg::R8, 0, -1);
+        a.add_m8_i(Reg::R8, 105, 1);
+        a.jmp(ret_js_ok);
+
+        a.bind_label(reset_cell);
+        a.mov_mr64(Reg::R8, 0, Reg::Rcx);
+        a.mov_mi32(Reg::R8, 108, 1);
+        a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+        a.mov_mr64(Reg::R8, 32, Reg::Rcx);
+        a.mov_mr64(Reg::R8, 56, Reg::Rcx);
+        a.mov_mr64(Reg::R8, 80, Reg::Rcx);
+
+        a.bind_label(write_way0);
+        a.mov_mr64(Reg::R8, 8, Reg::Rax);
+        a.mov_mr64(Reg::R8, 16, Reg::R11);
+        a.mov_mr32(Reg::R8, 24, Reg::R9);
+        let write_way0_has_uv = a.create_label();
+        a.test_rr(Reg::R11, Reg::R11);
+        a.jcc(Cc::Ne, write_way0_has_uv);
+        a.add32_ri(Reg::Rdx, CALL_IC_FLAG_NO_UPVALUES as i32);
+        a.bind_label(write_way0_has_uv);
+        a.mov_mr32(Reg::R8, 28, Reg::Rdx);
+
+        a.bind_label(ret_js_ok);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx); // Ecx = 0 => JS ready!
+        a.ret();
+
+        // ---- Entry 3: `call_spec_thunk` (non-native special flags: GenericNative / BoundFn / sloppy this) ----
+        let spec_off = a.pos();
+        a.mov32_rr(Reg::Rdi, Reg::Rcx);
+
+        a.bind_label(spec_body);
+        a.test32_ri(Reg::Rdx, CALL_IC_FLAG_GENERIC_NATIVE as i32);
+        a.jcc(Cc::Ne, ret_slow);
+        a.test32_ri(Reg::Rdx, CALL_IC_FLAG_BOUND_FN as i32);
+        a.jcc(Cc::Ne, bound_dispatch);
+        a.test32_ri(Reg::Rdi, 0x100); // is_method?
+        a.jcc(Cc::E, ret_slow);
+        a.mov_rr(Reg::Rcx, Reg::Rsi);
+        a.shr_ri(Reg::Rcx, 48);
+        a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, ret_slow);
+        a.jmp(resolve_js_entry);
+
+        // Fast `ObjKind::BoundFn` unpack (`R11 = bound_this`, `R9d = target_oid`)
+        a.bind_label(bound_dispatch);
+        a.mov_rr(Reg::Rsi, Reg::R11);
+        a.mov32_rr(Reg::Rax, Reg::R9);
+        a.mov_rr(Reg::R10, Reg::Rax);
+        a.shl_ri(Reg::R10, 6);
+        a.add_rr(Reg::R10, Reg::R12);
+        a.mov_rm32(Reg::Rcx, Reg::R10, 8);
+        a.shl_ri(Reg::Rcx, 4);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::Rcx);
+        a.mov_rm32(Reg::R9, Reg::R10, 0);
+        a.mov_rm64(Reg::R11, Reg::R10, 8);
+        let bound_has_uv = a.create_label();
+        a.cmp_m32_i(Reg::R10, 4, 0);
+        a.jcc(Cc::Ne, bound_has_uv);
+        a.xor32_rr(Reg::R11, Reg::R11);
+        a.bind_label(bound_has_uv);
+        a.mov_r_imm64(Reg::Rcx, TAG_OBJ);
+        a.or_rr(Reg::Rax, Reg::Rcx);
+
+        a.bind_label(resolve_js_entry);
+        a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+        a.jcc(Cc::Ae, ret_slow);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+        a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::R9, 8, 0);
+        a.test_rr(Reg::R10, Reg::R10);
+        a.jcc(Cc::E, ret_slow);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.ret();
+
+        // Cold native & BoundFn resolver (`loop_call_ic_resolve_native`)
+        let bound_miss_hit = a.create_label();
+        a.bind_label(try_native_miss);
+        a.sub_ri(Reg::Rsp, 40); // RSP % 16 == 0!
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rsi);
+        a.mov_mr64(Reg::Rsp, 8, Reg::R8);
+        a.mov_mr64(Reg::Rsp, 16, Reg::Rdi);
+        a.mov32_rr(Reg::Rcx, Reg::Rdi); // arg4: packed_meta
+        a.mov_rr(Reg::Rdx, Reg::Rax); // arg3: callee_bits
+        a.mov_rr(Reg::Rsi, Reg::R8); // arg2: cell_ptr
+        a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+        a.call_abs(loop_call_ic_resolve_native as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rm64(Reg::R8, Reg::Rsp, 8);
+        a.mov_rm64(Reg::Rdi, Reg::Rsp, 16);
+        a.add_ri(Reg::Rsp, 40);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::E, ret_slow);
+        a.cmp32_ri(Reg::Rax, 2);
+        a.jcc(Cc::E, bound_miss_hit);
+        a.mov_rm64(Reg::R11, Reg::R8, 16);
+        a.mov_rm32(Reg::Rdx, Reg::R8, 28);
+        a.mov_r_imm32(Reg::Rcx, 1);
+        a.ret();
+
+        a.bind_label(bound_miss_hit);
+        a.mov_rm64(Reg::R11, Reg::R8, 16); // bound_this
+        a.mov_rm32(Reg::R9, Reg::R8, 24); // target_oid
+        a.jmp(bound_dispatch);
+
+        a.bind_label(ret_slow);
+        a.mov_r_imm32(Reg::Rcx, 2);
+        a.ret();
+
+        (way1_off, miss_off, spec_off)
+    }
+
+    /// Shared per-slab cold thunk for fused `GetProp` materialization on an inlined-call guard miss:
+    /// probes the VM-wide 2-way `PropStubCache` inline (zero stack traffic on hit!), falling back
+    /// to `loop_get_prop_fill_ic(..., null)` which populates `PropStubCache` for future hits!
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rsi` = `recv_bits` (canonical),
+    ///   `Edx` = `ic_idx | (is_special << 16)`, `Rcx` = `site_val`, `R9d` = `atom.0`.
+    /// - **Preserved:** `Rbx`, `Rbp`, `R12` (refreshed), `R13`, `R14`, `R15`, `Rsp`.
+    /// - **Outputs:** `Rax` = `prop_val`, `Edx` = `0` on normal return, `1` iff exception!
+    fn emit_inline_miss_prop_thunk(a: &mut Assembler) {
+        let check_plain = a.create_label();
+        let kind_ok = a.create_label();
+        let stub_hit = a.create_label();
+        let stub_own = a.create_label();
+        let stub_ov = a.create_label();
+        let stub_neg = a.create_label();
+        let slow = a.create_label();
+
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.shr_ri(Reg::Rax, 48);
+        a.cmp32_ri(Reg::Rax, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov32_rr(Reg::Rdi, Reg::Rsi);
+        a.shl_ri(Reg::Rdi, 6);
+        a.add_rr(Reg::Rdi, Reg::R12);
+        a.test32_ri(Reg::Rdx, GET_PROP_FLAG_SPECIAL as i32);
+        a.jcc(Cc::Ne, check_plain);
+        a.cmp_m8_i(Reg::Rdi, 4, ObjKind::Proxy as u8);
+        a.jcc(Cc::Ae, slow);
+        a.cmp_m8_i(Reg::Rdi, 4, ObjKind::TypedArray as u8);
+        a.jcc(Cc::E, slow);
+        a.jmp(kind_ok);
+
+        a.bind_label(check_plain);
+        a.cmp_m8_i(Reg::Rdi, 4, ObjKind::Plain as u8);
+        a.jcc(Cc::Ne, slow);
+
+        a.bind_label(kind_ok);
+        a.mov_rm32(Reg::R10, Reg::Rdi, 0); // shape_id
+        a.imul32_rri(Reg::R11, Reg::R10, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::R11, Reg::R9);
+        a.shl_ri(Reg::R9, 32);
+        a.or_rr(Reg::R9, Reg::R10); // (atom << 32) | shape_id
+        if PROP_STUB_SHIFTED_2WAY {
+            a.and32_ri(Reg::R11, (PROP_STUB_CACHE_MASK >> 1) as i32);
+            a.shl_ri(Reg::R11, 5);
+            a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.add_rr(Reg::R11, Reg::Rax);
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.add_ri(Reg::R11, 16);
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::Ne, slow);
+        } else {
+            a.and32_ri(Reg::R11, PROP_STUB_CACHE_MASK as i32);
+            a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.mov_rr(Reg::Rax, Reg::R11);
+            a.shl_ri(Reg::R11, 4);
+            a.add_rr(Reg::R11, Reg::R10);
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.xor32_ri(Reg::Rax, 1);
+            a.shl_ri(Reg::Rax, 4);
+            a.lea_sib(Reg::R11, Reg::R10, Reg::Rax, 1, 0);
+            a.cmp_rm64(Reg::R9, Reg::R11, 0);
+            a.jcc(Cc::Ne, slow);
+        }
+
+        a.bind_label(stub_hit);
+        a.mov_rm32(Reg::Rax, Reg::R11, 8); // slot
+        a.mov_rm32(Reg::R10, Reg::R11, 12); // proto_oid / -1 / PROP_STUB_MISSING
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, stub_own);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
+        a.cmp_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.jcc(Cc::Ne, slow);
+        a.cmp32_ri(Reg::R10, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, stub_neg);
+        a.shl_ri(Reg::R10, 6);
+        a.add_rr(Reg::R10, Reg::R12);
+        a.mov_rr(Reg::Rdi, Reg::R10);
+
+        a.bind_label(stub_own);
+        a.cmp32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, stub_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rdi, Reg::Rax, 8, 16);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(stub_ov);
+        a.sub32_ri(Reg::Rax, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::R10, Reg::Rdi, 12);
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R10, 4);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::R11);
+        a.cmp_rm64(Reg::Rax, Reg::R10, 8);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::R10, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 8, 0);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(stub_neg);
+        a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0!
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.and32_ri(Reg::Rdx, 0xFFFF);
+        a.xor32_rr(Reg::R8, Reg::R8); // null cell_ptr -> fills PropStubCache!
+        a.call_abs(loop_get_prop_fill_ic as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.ret();
+    }
+
+    /// Shared per-slab cold thunk for inlined-call guard-miss dispatch: performs direct JIT-to-JIT
+    /// Closure dispatch (zero VM entry on 4th+ polymorphic shapes!) and falls back to `jit_call_at`.
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rax` = `fn_val` (canonical),
+    ///   `Rsi` = `this_val` (canonical), `Rdx` = `args_ptr`, `Ecx` = `(is_method << 8) | argc`,
+    ///   `R8` = `site_val`, `R9d` = `max_direct_depth`.
+    /// - **Preserved:** `Rbx`, `Rbp`, `R12` (refreshed), `R13`, `R14`, `R15`, `Rsp`.
+    /// - **Outputs:** `Rax` = `ret_val`, `Edx` = `0` on normal return, `1` iff exception!
+    fn emit_inline_miss_call_thunk(a: &mut Assembler) {
+        let has_uv = a.create_label();
+        let recv_ok = a.create_label();
+        let stack_ovf = a.create_label();
+        let slow = a.create_label();
+
+        a.mov_rr(Reg::Rdi, Reg::Rax);
+        a.shr_ri(Reg::Rdi, 48);
+        a.cmp32_ri(Reg::Rdi, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov32_rr(Reg::R10, Reg::Rax);
+        a.shl_ri(Reg::R10, 6);
+        a.add_rr(Reg::R10, Reg::R12);
+        a.cmp_m8_i(Reg::R10, 4, ObjKind::Closure as u8);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::Rdi, Reg::R10, 8);
+        a.shl_ri(Reg::Rdi, 4);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::Rdi);
+        a.mov_rm32(Reg::Rdi, Reg::R10, 0); // chunk_idx
+        a.mov_rm64(Reg::R11, Reg::R10, 8); // uv_ptr
+        a.cmp_m32_i(Reg::R10, 4, 0);
+        a.jcc(Cc::Ne, has_uv);
+        a.xor32_rr(Reg::R11, Reg::R11);
+        a.bind_label(has_uv);
+
+        a.cmp_rm64(Reg::Rdi, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+        a.jcc(Cc::Ae, slow);
+
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRY_FLAGS_PTR_OFF);
+        a.movzx_rm8_sib(Reg::R10, Reg::R10, Reg::Rdi, 1, 0);
+        a.test32_ri(
+            Reg::R10,
+            (JIT_ENTRY_FLAG_CLASS_CTOR | JIT_ENTRY_FLAG_ASYNC_OR_GEN) as i32,
+        );
+        a.jcc(Cc::Ne, slow);
+        a.test32_ri(
+            Reg::R10,
+            (JIT_ENTRY_FLAG_STRICT_OR_ARROW | JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL) as i32,
+        );
+        a.jcc(Cc::Ne, recv_ok);
+        a.test32_ri(Reg::Rcx, 0x100); // is_method?
+        a.jcc(Cc::E, slow);
+        a.mov_rr(Reg::R10, Reg::Rsi);
+        a.shr_ri(Reg::R10, 48);
+        a.cmp32_ri(Reg::R10, TAG_OBJ_HI);
+        a.jcc(Cc::Ne, slow);
+
+        a.bind_label(recv_ok);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+        a.mov_rm64_sib(Reg::R10, Reg::R10, Reg::Rdi, 8, 0);
+        a.test_rr(Reg::R10, Reg::R10);
+        a.jcc(Cc::E, slow);
+
+        a.mov_rm64(Reg::Rdi, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+        a.cmp_m32_i(Reg::Rdi, 0, 0);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm64(Reg::Rdi, Reg::Rbx, VM_JIT_DEPTH_OFF);
+        a.cmp_rm64(Reg::Rdi, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
+        a.jcc(Cc::Ae, stack_ovf);
+        a.cmp_rr(Reg::Rdi, Reg::R9);
+        a.jcc(Cc::Ae, stack_ovf);
+
+        // Committed direct JIT-to-JIT Closure call!
+        a.sub_ri(Reg::Rsp, 40); // RSP % 16 == 0!
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rdi); // saved depth
+        a.add_ri(Reg::Rdi, 1);
+        a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rdi);
+        a.mov_rm32(Reg::Rdi, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+        a.mov_mr32(Reg::Rsp, 8, Reg::Rdi);
+        a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rax);
+        a.mov_rm64(Reg::Rdi, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+        a.mov_mr64(Reg::Rsp, 16, Reg::Rdi);
+        a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::R11);
+
+        a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+        // Rsi = this_val (arg2), Rdx = args_ptr (arg3)!
+        a.and32_ri(Reg::Rcx, 0xFF); // arg4: argc
+        a.call_r(Reg::R10);
+
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 0);
+        a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+        a.mov_rm32(Reg::Rdx, Reg::Rsp, 8);
+        a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 16);
+        a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 40);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.ret();
+
+        a.bind_label(stack_ovf);
+        a.sub_ri(Reg::Rsp, 8);
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.call_abs(loop_throw_stack_overflow as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
+        a.mov_r_imm32(Reg::Rdx, 1);
+        a.ret();
+
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0!
+        a.mov_rr(Reg::R9, Reg::R8); // arg6: site_val
+        a.mov32_rr(Reg::R8, Reg::Rcx);
+        a.and32_ri(Reg::R8, 0xFF); // arg5: argc
+        a.mov_rr(Reg::Rcx, Reg::Rdx); // arg4: args_ptr
+        a.mov_rr(Reg::Rdx, Reg::Rsi); // arg3: this_val
+        a.mov_rr(Reg::Rsi, Reg::Rax); // arg2: fn_val
+        a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
+        a.call_abs(jit_helpers::jit_call_at as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
+        a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.setcc_zext(Cc::E, Reg::Rdx);
         a.ret();
     }
