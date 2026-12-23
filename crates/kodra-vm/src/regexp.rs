@@ -5100,8 +5100,9 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     }
     if len - i >= 8 {
         let mask = (needle as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let ptr = haystack.as_ptr();
         while i + 8 <= len {
-            let chunk = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let chunk = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
             let x = chunk ^ mask;
             let hit = x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
             if hit != 0 {
@@ -5113,6 +5114,22 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
             }
             i += 8;
         }
+        if i < len {
+            // Overlapping tail 8-byte SWAR load: bytes `< i` already verified `!= needle`.
+            let tail_start = len - 8;
+            let chunk = unsafe { (ptr.add(tail_start) as *const u64).read_unaligned() };
+            let x = chunk ^ mask;
+            let hit = x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
+            if hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off = (hit.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let off = (hit.leading_zeros() >> 3) as usize;
+                return Some(tail_start + off);
+            }
+            return None;
+        }
+        return None;
     }
     while i < len {
         if haystack[i] == needle {
@@ -5351,7 +5368,7 @@ fn find_literal_rare(
         let cand = hit - rare_idx;
         let ok = if !ic {
             haystack[cand + rare2_idx] == rare2_byte
-                && eq_bytes_same_len(&haystack[cand..cand + nlen], needle)
+                && (nlen == 2 || eq_bytes_same_len(&haystack[cand..cand + nlen], needle))
         } else {
             eq_literal_icase(&haystack[cand..cand + nlen], needle)
         };
@@ -7250,6 +7267,34 @@ fn find_first_in_set(haystack: &[u8], set: AsciiSet, kind: FirstSetKind) -> Opti
                     return None;
                 }
             }
+            if len >= 8 {
+                let m1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                let m2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                let ptr = haystack.as_ptr();
+                let check_word = |off: usize| -> Option<usize> {
+                    let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+                    let x1 = w ^ m1;
+                    let x2 = w ^ m2;
+                    let h1 = x1.wrapping_sub(0x0101_0101_0101_0101u64) & !x1;
+                    let h2 = x2.wrapping_sub(0x0101_0101_0101_0101u64) & !x2;
+                    let hit = (h1 | h2) & 0x8080_8080_8080_8080u64;
+                    if hit != 0 {
+                        #[cfg(target_endian = "little")]
+                        let lane = (hit.trailing_zeros() >> 3) as usize;
+                        #[cfg(target_endian = "big")]
+                        let lane = (hit.leading_zeros() >> 3) as usize;
+                        return Some(off + lane);
+                    }
+                    None
+                };
+                if let Some(pos) = check_word(0) {
+                    return Some(pos);
+                }
+                if len > 8 {
+                    return check_word(len - 8);
+                }
+                return None;
+            }
             for (i, &b) in haystack.iter().enumerate() {
                 if b == b1 || b == b2 {
                     return Some(i);
@@ -7292,6 +7337,37 @@ fn find_first_in_set(haystack: &[u8], set: AsciiSet, kind: FirstSetKind) -> Opti
                     }
                     return None;
                 }
+            }
+            if len >= 8 {
+                let m1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                let m2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                let m3 = (b3 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                let ptr = haystack.as_ptr();
+                let check_word = |off: usize| -> Option<usize> {
+                    let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+                    let x1 = w ^ m1;
+                    let x2 = w ^ m2;
+                    let x3 = w ^ m3;
+                    let h1 = x1.wrapping_sub(0x0101_0101_0101_0101u64) & !x1;
+                    let h2 = x2.wrapping_sub(0x0101_0101_0101_0101u64) & !x2;
+                    let h3 = x3.wrapping_sub(0x0101_0101_0101_0101u64) & !x3;
+                    let hit = (h1 | h2 | h3) & 0x8080_8080_8080_8080u64;
+                    if hit != 0 {
+                        #[cfg(target_endian = "little")]
+                        let lane = (hit.trailing_zeros() >> 3) as usize;
+                        #[cfg(target_endian = "big")]
+                        let lane = (hit.leading_zeros() >> 3) as usize;
+                        return Some(off + lane);
+                    }
+                    None
+                };
+                if let Some(pos) = check_word(0) {
+                    return Some(pos);
+                }
+                if len > 8 {
+                    return check_word(len - 8);
+                }
+                return None;
             }
             for (i, &b) in haystack.iter().enumerate() {
                 if b == b1 || b == b2 || b == b3 {
@@ -7341,6 +7417,124 @@ fn find_first_in_set(haystack: &[u8], set: AsciiSet, kind: FirstSetKind) -> Opti
         FirstSetKind::General => {
             let s0 = set.0[0];
             let s1 = set.0[1];
+            // Fast SWAR/SSE2 bit-6 reject when all target bytes sit in `< 64` (e.g. `[<>"'&]`,
+            // digits, punctuation) or all sit in `>= 64` (e.g. ASCII letters): skips 8–16 letter
+            // bytes in 2 instructions with zero per-byte shifts!
+            if s1 == 0 {
+                let ptr = haystack.as_ptr();
+                let mut i = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                if len >= 16 {
+                    use std::arch::x86_64::*;
+                    unsafe {
+                        let mask6 = _mm_set1_epi8(0x40);
+                        let zero = _mm_setzero_si128();
+                        while i + 16 <= len {
+                            let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                            let mut low_mask =
+                                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, mask6), zero))
+                                    as u32;
+                            while low_mask != 0 {
+                                let off = low_mask.trailing_zeros() as usize;
+                                let b = *ptr.add(i + off);
+                                if b < 64 && ((s0 >> b) & 1) != 0 {
+                                    return Some(i + off);
+                                }
+                                low_mask &= low_mask - 1;
+                            }
+                            i += 16;
+                        }
+                    }
+                }
+                #[cfg(target_endian = "little")]
+                if len - i >= 8 {
+                    while i + 8 <= len {
+                        let w = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
+                        let mut low_mask = (!w) & 0x4040_4040_4040_4040u64;
+                        while low_mask != 0 {
+                            let off = (low_mask.trailing_zeros() >> 3) as usize;
+                            let b = unsafe { *ptr.add(i + off) };
+                            if b < 64 && ((s0 >> b) & 1) != 0 {
+                                return Some(i + off);
+                            }
+                            low_mask &= low_mask - 1;
+                        }
+                        i += 8;
+                    }
+                    if i < len {
+                        let tail_start = len - 8;
+                        let w = unsafe { (ptr.add(tail_start) as *const u64).read_unaligned() };
+                        let mut low_mask = (!w) & 0x4040_4040_4040_4040u64;
+                        while low_mask != 0 {
+                            let off = (low_mask.trailing_zeros() >> 3) as usize;
+                            let pos = tail_start + off;
+                            if pos >= i {
+                                let b = unsafe { *ptr.add(pos) };
+                                if b < 64 && ((s0 >> b) & 1) != 0 {
+                                    return Some(pos);
+                                }
+                            }
+                            low_mask &= low_mask - 1;
+                        }
+                        return None;
+                    }
+                    return None;
+                }
+                while i < len {
+                    let b = unsafe { *ptr.add(i) };
+                    if b < 64 && ((s0 >> b) & 1) != 0 {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            if s0 == 0 {
+                let ptr = haystack.as_ptr();
+                let mut i = 0usize;
+                #[cfg(target_endian = "little")]
+                if len >= 8 {
+                    while i + 8 <= len {
+                        let w = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
+                        let mut hi_mask = w & 0x4040_4040_4040_4040u64;
+                        while hi_mask != 0 {
+                            let off = (hi_mask.trailing_zeros() >> 3) as usize;
+                            let b = unsafe { *ptr.add(i + off) };
+                            if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
+                                return Some(i + off);
+                            }
+                            hi_mask &= hi_mask - 1;
+                        }
+                        i += 8;
+                    }
+                    if i < len {
+                        let tail_start = len - 8;
+                        let w = unsafe { (ptr.add(tail_start) as *const u64).read_unaligned() };
+                        let mut hi_mask = w & 0x4040_4040_4040_4040u64;
+                        while hi_mask != 0 {
+                            let off = (hi_mask.trailing_zeros() >> 3) as usize;
+                            let pos = tail_start + off;
+                            if pos >= i {
+                                let b = unsafe { *ptr.add(pos) };
+                                if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
+                                    return Some(pos);
+                                }
+                            }
+                            hi_mask &= hi_mask - 1;
+                        }
+                        return None;
+                    }
+                    return None;
+                }
+                while i < len {
+                    let b = unsafe { *ptr.add(i) };
+                    if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+                return None;
+            }
             for (i, &b) in haystack.iter().enumerate() {
                 let w = if b < 64 { s0 } else { s1 };
                 if ((w >> (b & 63)) & 1) != 0 {
@@ -11184,10 +11378,225 @@ pub struct RxMatch {
     pub captures: Vec<Option<(usize, usize)>>,
 }
 
+static NEXT_COMPILED_REGEX_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Compact flat static ASCII Trie for anchored literal-alternation regexes (`^(?:lit1|lit2|...)$`)
+/// with zero capturing groups and `!multiline`. Eliminates heavy `ReSharp` DFA compile time and
+/// matches in O(len) (~3–5 ns) with zero backtracking.
+struct AsciiTrie {
+    byte_to_cls: [u8; 128],
+    stride: usize,
+    trans: Box<[u16]>,
+    accept: Box<[bool]>,
+    min_len: usize,
+    max_len: usize,
+}
+
+impl AsciiTrie {
+    #[inline(always)]
+    fn matches(&self, bytes: &[u8], start_pos: usize) -> bool {
+        if start_pos != 0 {
+            return false;
+        }
+        let len = bytes.len();
+        if len < self.min_len || len > self.max_len {
+            return false;
+        }
+        let mut state = 0usize;
+        let stride = self.stride;
+        for &b in bytes {
+            if b >= 128 {
+                return false;
+            }
+            let cls = unsafe { *self.byte_to_cls.get_unchecked(b as usize) };
+            if cls == 0xFF {
+                return false;
+            }
+            state = unsafe { *self.trans.get_unchecked(state * stride + cls as usize) } as usize;
+            if state == 0 {
+                return false;
+            }
+        }
+        unsafe { *self.accept.get_unchecked(state) }
+    }
+}
+
+fn collect_ascii_literal_branch(node: &Node, out: &mut Vec<u8>) -> bool {
+    match node {
+        Node::Empty => true,
+        Node::Char(c) if *c < 0x80 => {
+            out.push(*c as u8);
+            true
+        }
+        Node::Group { index: None, body } => collect_ascii_literal_branch(body, out),
+        Node::Seq(xs) => xs.iter().all(|x| collect_ascii_literal_branch(x, out)),
+        _ => false,
+    }
+}
+
+fn collect_ascii_literal_alts(node: &Node, out: &mut Vec<Vec<u8>>, depth: usize) -> bool {
+    if depth > 16 || out.len() > 512 {
+        return false;
+    }
+    match node {
+        Node::Group { index: None, body } => collect_ascii_literal_alts(body, out, depth + 1),
+        Node::Alt(branches) => branches
+            .iter()
+            .all(|b| collect_ascii_literal_alts(b, out, depth + 1)),
+        _ => {
+            let mut lit = Vec::new();
+            if !collect_ascii_literal_branch(node, &mut lit) {
+                return false;
+            }
+            out.push(lit);
+            true
+        }
+    }
+}
+
+fn try_build_ascii_trie(ast: &Node, flags: RegExpFlags, num_captures: usize) -> Option<AsciiTrie> {
+    if num_captures != 0 || flags.multiline {
+        return None;
+    }
+    let mut cur = ast;
+    while let Node::Group { index: None, body } = cur {
+        cur = body;
+    }
+    let mut literals: Vec<Vec<u8>> = Vec::new();
+    match cur {
+        Node::Seq(xs) if xs.len() >= 2 => {
+            if !matches!(xs.first(), Some(Node::AnchorStart))
+                || !matches!(xs.last(), Some(Node::AnchorEnd))
+            {
+                return None;
+            }
+            let inner = &xs[1..xs.len() - 1];
+            if inner.len() == 1 {
+                if !collect_ascii_literal_alts(&inner[0], &mut literals, 0) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        Node::Alt(branches) if branches.len() >= 2 => {
+            for b in branches {
+                let mut bcur = b;
+                while let Node::Group { index: None, body } = bcur {
+                    bcur = body;
+                }
+                let Node::Seq(xs) = bcur else { return None };
+                if xs.len() < 2
+                    || !matches!(xs.first(), Some(Node::AnchorStart))
+                    || !matches!(xs.last(), Some(Node::AnchorEnd))
+                {
+                    return None;
+                }
+                let mut lit = Vec::new();
+                for n in &xs[1..xs.len() - 1] {
+                    if !collect_ascii_literal_branch(n, &mut lit) {
+                        return None;
+                    }
+                }
+                literals.push(lit);
+            }
+        }
+        _ => return None,
+    }
+    if literals.len() < 2 {
+        return None;
+    }
+    if flags.ignore_case {
+        for lit in &mut literals {
+            for b in lit.iter_mut() {
+                *b = b.to_ascii_lowercase();
+            }
+        }
+    }
+    let mut byte_to_cls = [0xFFu8; 128];
+    let mut stride = 0usize;
+    let mut min_len = usize::MAX;
+    let mut max_len = 0usize;
+    for lit in &literals {
+        min_len = min_len.min(lit.len());
+        max_len = max_len.max(lit.len());
+        for &b in lit {
+            if b >= 128 {
+                return None;
+            }
+            if byte_to_cls[b as usize] == 0xFF {
+                if stride >= 128 {
+                    return None;
+                }
+                let cls = stride as u8;
+                byte_to_cls[b as usize] = cls;
+                if flags.ignore_case && b.is_ascii_lowercase() {
+                    byte_to_cls[b.to_ascii_uppercase() as usize] = cls;
+                }
+                stride += 1;
+            }
+        }
+    }
+    if stride == 0 {
+        return None;
+    }
+    let mut trans: Vec<u16> = vec![0u16; stride];
+    let mut accept: Vec<bool> = vec![false];
+    for lit in &literals {
+        let mut state = 0usize;
+        for &b in lit {
+            let cls = byte_to_cls[b as usize] as usize;
+            let idx = state * stride + cls;
+            let mut next = trans[idx] as usize;
+            if next == 0 {
+                next = accept.len();
+                if next >= 2048 || (next + 1).saturating_mul(stride) > 65_536 {
+                    return None;
+                }
+                trans.resize((next + 1) * stride, 0u16);
+                accept.push(false);
+                trans[idx] = next as u16;
+            }
+            state = next;
+        }
+        accept[state] = true;
+    }
+    Some(AsciiTrie {
+        byte_to_cls,
+        stride,
+        trans: trans.into_boxed_slice(),
+        accept: accept.into_boxed_slice(),
+        min_len,
+        max_len,
+    })
+}
+
+fn build_unique_named_groups(group_names: &[Option<String>]) -> Box<[(Box<str>, Box<[usize]>)]> {
+    let mut out: Vec<(Box<str>, Vec<usize>)> = Vec::new();
+    for (idx, name_opt) in group_names.iter().enumerate() {
+        let Some(name) = name_opt else { continue };
+        let cap_idx = idx + 1;
+        if let Some((_, idxs)) = out.iter_mut().find(|(n, _)| n.as_ref() == name.as_str()) {
+            idxs.push(cap_idx);
+        } else {
+            out.push((name.as_str().into(), vec![cap_idx]));
+        }
+    }
+    out.into_iter()
+        .map(|(n, idxs)| (n, idxs.into_boxed_slice()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
 pub struct CompiledRegexInner {
+    pub compiled_id: u64,
     pub flags: RegExpFlags,
     pub num_captures: usize,
     pub group_names: Vec<Option<String>>,
+    /// Precomputed unique named groups in declaration order -> 1-based capture indices
+    /// (empty when `!has_named`; avoids per-match `Vec<&str>` & `resolve_named_capture_index` scan).
+    pub unique_named_groups: Box<[(Box<str>, Box<[usize]>)]>,
     /// Statically proven `true` iff this regex CANNOT match any pure-ASCII string (`0x00..=0x7F`).
     pub requires_non_ascii: bool,
     /// Optional fast single-char BMP class table (e.g. `/[\u0300-\u036f]/g`, `/[áàâã...]/g`)
@@ -11195,6 +11604,8 @@ pub struct CompiledRegexInner {
     pub single_bmp_class: Option<SingleBmpClass>,
     has_named: bool,
     pub(crate) force_unicode_engine: bool,
+    /// Flat static ASCII Trie for anchored literal-alternation patterns (`^(?:lit1|lit2|...)$`).
+    ascii_trie: Option<AsciiTrie>,
     // ASCII fast engine
     pub(crate) ascii_code: Vec<AsciiInst>,
     pub(crate) ascii_classes: Vec<AsciiSet>,
@@ -11584,7 +11995,14 @@ impl CompiledRegex {
         let (ascii_linear_ops, ascii_linear_all_caps_written) =
             ascii_comp.compile_linear_det(ascii_linear_entry_pc, num_captures);
 
-        let resharp = if !force_unicode_engine
+        let ascii_trie = if !force_unicode_engine {
+            try_build_ascii_trie(&ast, flags, num_captures)
+        } else {
+            None
+        };
+
+        let resharp = if ascii_trie.is_none()
+            && !force_unicode_engine
             && !(ascii_deterministic
                 && ((!ascii_linear_ops.is_empty()
                     && matches!(prefilter, Prefilter::AnchoredStart))
@@ -11594,6 +12012,13 @@ impl CompiledRegex {
         } else {
             None
         };
+
+        let unique_named_groups = if has_named {
+            build_unique_named_groups(&group_names)
+        } else {
+            Box::new([])
+        };
+        let compiled_id = NEXT_COMPILED_REGEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let source_key = if pattern.len() <= MAX_CACHEABLE_PATTERN_BYTES {
             let sem_flags = (flags.ignore_case as u8)
@@ -11607,13 +12032,16 @@ impl CompiledRegex {
         };
 
         Ok(Self(Rc::new(CompiledRegexInner {
+            compiled_id,
             flags,
             num_captures,
             group_names,
+            unique_named_groups,
             requires_non_ascii,
             single_bmp_class,
             has_named,
             force_unicode_engine,
+            ascii_trie,
             ascii_code: ascii_comp.code,
             ascii_classes: ascii_comp.classes,
             ascii_class_swar_excl: ascii_comp.class_swar_excl,
@@ -11694,6 +12122,9 @@ impl CompiledRegexInner {
             return self.find_ascii_bounds(src.as_bytes(), start_u16, sticky);
         }
         let uni = self.is_unicode_mode();
+        if self.ascii_trie.is_some() && !(self.flags.ignore_case && uni) {
+            return None;
+        }
         let v_mode = self.flags.unicode_sets;
         // Fast path for whole-string anchored class patterns (`^\S+$`, `^\p{Assigned}+$`, etc.)
         // with ZERO `InputText` allocation!
@@ -12017,6 +12448,184 @@ impl CompiledRegexInner {
         }
     }
 
+    /// Execute the native JIT across prefilter candidates with LAZY stack span initialization:
+    /// runs the prefilter FIRST and initializes ONLY `(1 + num_captures) * 2` entries of
+    /// `caps_buf` on the first candidate hit (0 bytes touched on prefilter miss!).
+    #[inline]
+    fn find_ascii_jit_spans_lazy(
+        &self,
+        jit: &crate::regexp_jit::CompiledJitRegex,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) -> Result<bool, usize> {
+        let len = bytes.len();
+        let slots = (1 + self.num_captures) * 2;
+        let budget = crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET;
+        let mut inited = false;
+        let mut exec_cand = |pos: usize| -> i32 {
+            // SAFETY: `slots <= 64` (caller checks `num_captures <= 31`).
+            let caps_out = unsafe {
+                let p = caps_buf.as_mut_ptr() as *mut i32;
+                if !inited {
+                    for k in 0..slots {
+                        p.add(k).write(-1);
+                    }
+                    inited = true;
+                    let s = std::slice::from_raw_parts_mut(p, slots);
+                    return jit.exec_at(bytes, pos, s, budget, false);
+                }
+                std::slice::from_raw_parts_mut(p, slots)
+            };
+            jit.exec_at(bytes, pos, caps_out, budget, true)
+        };
+        if sticky {
+            let rc = exec_cand(start_pos);
+            return if rc > 0 {
+                Ok(true)
+            } else if rc == 0 {
+                Ok(false)
+            } else {
+                Err(start_pos)
+            };
+        }
+        match self.prefilter {
+            Prefilter::AnchoredStart => {
+                if start_pos != 0 {
+                    return Ok(false);
+                }
+                let rc = exec_cand(0);
+                if rc > 0 {
+                    Ok(true)
+                } else if rc == 0 {
+                    Ok(false)
+                } else {
+                    Err(0)
+                }
+            }
+            Prefilter::AnchoredStartMl => {
+                let mut pos = if start_pos == 0
+                    || bytes[start_pos - 1] == b'\n'
+                    || bytes[start_pos - 1] == b'\r'
+                {
+                    start_pos
+                } else {
+                    let Some(next) = next_ml_line_start(bytes, start_pos) else {
+                        return Ok(false);
+                    };
+                    next
+                };
+                loop {
+                    if !self.start_guard_rejects(bytes, pos) {
+                        let rc = exec_cand(pos);
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(pos);
+                        }
+                    }
+                    if pos >= len {
+                        break;
+                    }
+                    let Some(next) = next_ml_line_start(bytes, pos) else {
+                        break;
+                    };
+                    pos = next;
+                }
+                Ok(false)
+            }
+            Prefilter::WholeLiteralThenDigits { .. }
+            | Prefilter::WholeLiteralThenCapDigits { .. } => Err(start_pos),
+            Prefilter::LiteralPrefix {
+                off,
+                len: llen,
+                rare_idx,
+                rare_byte,
+                rare_exact,
+                rare2_idx,
+                rare2_byte,
+                rare2_exact,
+                ic,
+                ..
+            } => {
+                let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
+                let mut search = start_pos;
+                while let Some(hit) = find_literal_rare(
+                    bytes,
+                    search,
+                    needle,
+                    rare_idx as usize,
+                    rare_byte,
+                    rare_exact,
+                    rare2_idx as usize,
+                    rare2_byte,
+                    rare2_exact,
+                    ic,
+                ) {
+                    let rc = exec_cand(hit);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    search = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::SingleByte(b) => {
+                let mut search = start_pos;
+                while search < len {
+                    let Some(rel) = find_byte_swar(&bytes[search..], b) else {
+                        return Ok(false);
+                    };
+                    let hit = search + rel;
+                    let rc = exec_cand(hit);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    search = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::FirstBytes(set, kind) => {
+                let mut pos = start_pos;
+                while pos < len {
+                    let Some(rel) = find_first_in_set(&bytes[pos..], set, kind) else {
+                        return Ok(false);
+                    };
+                    let hit = pos + rel;
+                    let rc = exec_cand(hit);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    pos = hit + 1;
+                }
+                Ok(false)
+            }
+            Prefilter::None => {
+                for pos in start_pos..=len {
+                    let rc = exec_cand(pos);
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(pos);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     /// Zero-allocation span execution on an ASCII haystack writing `[start0, end0, start1, end1, ...]`
     /// directly into caller-owned `caps_out` (`-1` = unmatched capture).
     ///
@@ -12029,13 +12638,43 @@ impl CompiledRegexInner {
         start: usize,
         caps_out: &mut [i32],
     ) -> Option<usize> {
+        self.exec_ascii_spans_fast_with_limit(hay, start, caps_out, active_regexp_step_limit())
+    }
+
+    /// Zero-TLS variant of [`Self::exec_ascii_spans_fast`] for JIT callers that already verified
+    /// `vm.effective_regexp_step_limit() == 0`.
+    #[inline]
+    pub fn exec_ascii_spans_fast_unchecked(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_out: &mut [i32],
+    ) -> Option<usize> {
+        self.exec_ascii_spans_fast_with_limit(hay, start, caps_out, 0)
+    }
+
+    #[inline]
+    pub fn exec_ascii_spans_fast_with_limit(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_out: &mut [i32],
+        enforced_limit: u64,
+    ) -> Option<usize> {
         let len = hay.len();
         if self.requires_non_ascii || start > len {
             return None;
         }
+        if let Some(ref trie) = self.ascii_trie {
+            if caps_out.len() >= 2 && len <= i32::MAX as usize && trie.matches(hay, start) {
+                caps_out[0] = 0;
+                caps_out[1] = len as i32;
+                return Some(2);
+            }
+            return None;
+        }
         let sticky = self.flags.sticky;
         let slots = (1 + self.num_captures) * 2;
-        let enforced_limit = active_regexp_step_limit();
 
         if !self.force_unicode_engine
             && enforced_limit == 0
@@ -12149,7 +12788,7 @@ impl CompiledRegexInner {
         }
 
         let mut m = AsciiMatch::empty();
-        if !self.find_ascii_into(hay, start, sticky, &mut m) {
+        if !self.find_ascii_into_with_limit(hay, start, sticky, &mut m, enforced_limit) {
             return None;
         }
         Some(self.copy_ascii_match_to_spans(&m, caps_out))
@@ -12276,8 +12915,34 @@ impl CompiledRegexInner {
         start_pos: usize,
         sticky: bool,
     ) -> Option<(usize, usize)> {
+        self.find_ascii_bounds_with_limit(bytes, start_pos, sticky, active_regexp_step_limit())
+    }
+
+    /// Zero-TLS variant of [`Self::find_ascii_bounds`] for JIT callers that already verified
+    /// `vm.effective_regexp_step_limit() == 0`.
+    #[inline]
+    pub fn find_ascii_bounds_unchecked(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+    ) -> Option<(usize, usize)> {
+        self.find_ascii_bounds_with_limit(bytes, start_pos, sticky, 0)
+    }
+
+    #[inline]
+    pub fn find_ascii_bounds_with_limit(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        enforced_limit: u64,
+    ) -> Option<(usize, usize)> {
         if self.requires_non_ascii || start_pos > bytes.len() {
             return None;
+        }
+        if let Some(ref trie) = self.ascii_trie {
+            return trie.matches(bytes, start_pos).then_some((0, bytes.len()));
         }
         if self.force_unicode_engine {
             let m = self.find_ascii_via_unicode(bytes, start_pos, sticky)?;
@@ -12290,7 +12955,6 @@ impl CompiledRegexInner {
         } else if sticky && self.start_guard_rejects(bytes, start_pos) {
             return None;
         }
-        let enforced_limit = active_regexp_step_limit();
         if let Some(ref re_sharp) = self.resharp {
             if enforced_limit == 0
                 && !(self.ascii_deterministic
@@ -12317,15 +12981,20 @@ impl CompiledRegexInner {
             )
         {
             if let Some(jit) = self.get_or_compile_jit() {
-                let mut spans = [0i32; 64];
-                match self.find_ascii_jit_spans(jit, bytes, start_pos, sticky, &mut spans) {
+                let mut spans = std::mem::MaybeUninit::<[i32; 64]>::uninit();
+                match self.find_ascii_jit_spans_lazy(jit, bytes, start_pos, sticky, &mut spans) {
                     Ok(true) => {
                         if let Some(ref re_sharp) = self.resharp {
                             if re_sharp.is_no_match_only_dfa() {
                                 re_sharp.notify_exec_match();
                             }
                         }
-                        return Some((spans[0] as usize, spans[1] as usize));
+                        // SAFETY: `Ok(true)` guarantees JIT wrote `spans[0]` and `spans[1]`.
+                        let (s0, s1) = unsafe {
+                            let p = spans.as_ptr() as *const i32;
+                            (*p as usize, *p.add(1) as usize)
+                        };
+                        return Some((s0, s1));
                     }
                     Ok(false) => {
                         if let Some(ref re_sharp) = self.resharp {
@@ -12644,8 +13313,43 @@ impl CompiledRegexInner {
         sticky: bool,
         out: &mut AsciiMatch,
     ) -> bool {
+        self.find_ascii_into_with_limit(bytes, start_pos, sticky, out, active_regexp_step_limit())
+    }
+
+    /// Zero-TLS variant of [`Self::find_ascii_into`] for JIT callers that already verified
+    /// `vm.effective_regexp_step_limit() == 0`.
+    #[inline]
+    pub fn find_ascii_into_unchecked(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+    ) -> bool {
+        self.find_ascii_into_with_limit(bytes, start_pos, sticky, out, 0)
+    }
+
+    #[inline]
+    pub fn find_ascii_into_with_limit(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        out: &mut AsciiMatch,
+        enforced_limit: u64,
+    ) -> bool {
         let len = bytes.len();
         if self.requires_non_ascii || start_pos > len {
+            return false;
+        }
+        if let Some(ref trie) = self.ascii_trie {
+            if trie.matches(bytes, start_pos) {
+                out.start = 0;
+                out.end = len;
+                out.num_caps = 0;
+                out.extra_caps = None;
+                return true;
+            }
             return false;
         }
         if self.force_unicode_engine {
@@ -12663,7 +13367,6 @@ impl CompiledRegexInner {
         } else if sticky && self.start_guard_rejects(bytes, start_pos) {
             return false;
         }
-        let enforced_limit = active_regexp_step_limit();
         if enforced_limit == 0 && len <= i32::MAX as usize {
             // 1. Anchored `^` fast entry: prefer RE# FastKernel / FrozenDfa / LinePrefix pre-reject,
             //    then jump straight into native x86-64 `JitRegexFn` (zero ExecScratch borrow!).
@@ -12685,16 +13388,24 @@ impl CompiledRegexInner {
                 }
                 if self.num_captures <= 31 {
                     if let Some(jit) = self.get_or_compile_jit() {
-                        let mut spans = [0i32; 64];
+                        let slots = (1 + self.num_captures) * 2;
+                        let mut spans_buf = std::mem::MaybeUninit::<[i32; 64]>::uninit();
+                        let spans = unsafe {
+                            let p = spans_buf.as_mut_ptr() as *mut i32;
+                            for k in 0..slots {
+                                p.add(k).write(-1);
+                            }
+                            std::slice::from_raw_parts_mut(p, slots)
+                        };
                         let rc = jit.exec_at(
                             bytes,
                             0,
-                            &mut spans,
+                            spans,
                             crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
-                            true,
+                            false,
                         );
                         if rc > 0 {
-                            self.write_spans_to_ascii_match(&spans, out);
+                            self.write_spans_to_ascii_match(spans, out);
                             if let Some(ref re_sharp) = self.resharp {
                                 if !self.ascii_deterministic
                                     && (!re_sharp.can_emit_exec_captures()
@@ -12729,16 +13440,25 @@ impl CompiledRegexInner {
                             } => {
                                 if self.num_captures <= 31 {
                                     if let Some(jit) = self.get_or_compile_jit() {
-                                        let mut spans = [0i32; 64];
+                                        let slots = (1 + self.num_captures) * 2;
+                                        let mut spans_buf =
+                                            std::mem::MaybeUninit::<[i32; 64]>::uninit();
+                                        let spans = unsafe {
+                                            let p = spans_buf.as_mut_ptr() as *mut i32;
+                                            for k in 0..slots {
+                                                p.add(k).write(-1);
+                                            }
+                                            std::slice::from_raw_parts_mut(p, slots)
+                                        };
                                         let rc = jit.exec_at(
                                             bytes,
                                             m_start,
-                                            &mut spans,
+                                            spans,
                                             crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
-                                            true,
+                                            false,
                                         );
                                         if rc > 0 {
-                                            self.write_spans_to_ascii_match(&spans, out);
+                                            self.write_spans_to_ascii_match(spans, out);
                                             return true;
                                         }
                                         if rc == 0 {
@@ -12767,10 +13487,23 @@ impl CompiledRegexInner {
                     )
                 {
                     if let Some(jit) = self.get_or_compile_jit() {
-                        let mut spans = [0i32; 64];
-                        match self.find_ascii_jit_spans(jit, bytes, start_pos, sticky, &mut spans) {
+                        let slots = (1 + self.num_captures) * 2;
+                        let mut spans_buf = std::mem::MaybeUninit::<[i32; 64]>::uninit();
+                        match self.find_ascii_jit_spans_lazy(
+                            jit,
+                            bytes,
+                            start_pos,
+                            sticky,
+                            &mut spans_buf,
+                        ) {
                             Ok(true) => {
-                                self.write_spans_to_ascii_match(&spans, out);
+                                let spans = unsafe {
+                                    std::slice::from_raw_parts(
+                                        spans_buf.as_ptr() as *const i32,
+                                        slots,
+                                    )
+                                };
+                                self.write_spans_to_ascii_match(spans, out);
                                 if let Some(ref re_sharp) = self.resharp {
                                     if !self.ascii_deterministic
                                         && (!re_sharp.can_emit_exec_captures()
