@@ -134,6 +134,8 @@ pub struct CompiledJitRegex {
     pub all_caps_written: bool,
     /// True iff leaf mode (zero backtracking / zero `bt_buf` usage).
     pub is_leaf: bool,
+    /// True iff bytecode contains any `AsciiInst::Backref` instruction reading `caps_out[2..]`.
+    pub has_backrefs: bool,
     pub num_captures: usize,
     pub code_bytes: usize,
     _const_pool: Box<[u8]>,
@@ -205,6 +207,67 @@ impl CompiledJitRegex {
                     hay.len(),
                     start,
                     caps_out.as_mut_ptr(),
+                    bt_ptr,
+                    budget,
+                )
+            };
+            slot.in_use.set(false);
+            rc
+        })
+    }
+
+    /// Zero-init variant of [`Self::exec_at`] operating directly on `MaybeUninit<[i32; 64]>`.
+    ///
+    /// When `self.num_captures == 0` or `self.all_caps_written`, ZERO `-1` pre-fill writes occur
+    /// (not even on matches!). Otherwise writes `-1` to `caps_buf[2..slots]` once when
+    /// `pre_fill_caps` is true. On return `rc > 0`, `caps_buf[0..slots]` is fully initialized.
+    #[inline(always)]
+    pub fn exec_at_uninit(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+        step_budget: usize,
+        pre_fill_caps: bool,
+    ) -> i32 {
+        let slots = (1 + self.num_captures) * 2;
+        debug_assert!(slots <= 64);
+        debug_assert!(start <= hay.len());
+        let caps_ptr = caps_buf.as_mut_ptr() as *mut i32;
+        if pre_fill_caps && !self.all_caps_written && slots > 2 {
+            // SAFETY: `slots <= 64`, writing `-1` initializes slots `2..slots`.
+            unsafe {
+                for k in 2..slots {
+                    caps_ptr.add(k).write(-1);
+                }
+            }
+        }
+        let budget = step_budget.min(i64::MAX as usize);
+        if self.is_leaf {
+            // SAFETY: leaf JIT never dereferences `bt_buf`; `caps_ptr` has 64 `i32` slots.
+            return unsafe {
+                (self.entry)(
+                    hay.as_ptr(),
+                    hay.len(),
+                    start,
+                    caps_ptr,
+                    std::ptr::null_mut(),
+                    budget,
+                )
+            };
+        }
+        JIT_BT_SLOT.with(|slot| {
+            if slot.in_use.get() {
+                return -1;
+            }
+            slot.in_use.set(true);
+            let bt_ptr = unsafe { (*slot.buf.get()).as_mut_ptr() };
+            let rc = unsafe {
+                (self.entry)(
+                    hay.as_ptr(),
+                    hay.len(),
+                    start,
+                    caps_ptr,
                     bt_ptr,
                     budget,
                 )
@@ -382,6 +445,11 @@ mod x64_backend {
         // SAFETY: `arg` is pinned inside `CompiledJitRegex`; `hay..hay+len` is valid ASCII slice.
         let arg = unsafe { &*arg };
         let bytes = unsafe { std::slice::from_raw_parts(hay, len) };
+        // O(1) immediate hit check: avoids SSSE3 vector setup when caller's inline x86-64 scan
+        // already stopped on a matching narrow multi-byte stop clause!
+        if pos < len && arg.guard.matches_stop_at(bytes, pos) {
+            return (pos << 1) | 1;
+        }
         let cur = arg.guard.skip_to_stop(bytes, pos, rem_limit, arg.set);
         let can_match = if cur < len {
             arg.guard.matches_stop_at(bytes, cur)
@@ -864,6 +932,15 @@ mod x64_backend {
                             let set = re.ascii_classes[cid as usize];
                             let stop_set = re.ascii_classes[(stop_code & 0x7FFF) as usize];
                             register_scan(set.diff(stop_set), &mut pool);
+                        }
+                    }
+                    AsciiInst::RepeatClassLazyExt { cid, guard_idx, .. } => {
+                        let set = re.ascii_classes[cid as usize];
+                        let guard = &re.ascii_lazy_guards[guard_idx as usize];
+                        if let Some(fast_skip) = guard.fast_inline_skip_set(set) {
+                            register_scan(fast_skip, &mut pool);
+                        } else if let Some((fast_skip, ..)) = guard.fast_wide3_inline_sets(set) {
+                            register_scan(fast_skip, &mut pool);
                         }
                     }
                     AsciiInst::RepeatDigitPossessive { .. }
@@ -2965,91 +3042,410 @@ mod x64_backend {
                 } => {
                     debug_assert!(!self.is_leaf);
                     let set = self.re.ascii_classes[cid as usize];
+                    let guard = &self.re.ascii_lazy_guards[guard_idx as usize];
                     let arg_ptr = self.lazy_ext_ptrs[guard_idx as usize];
                     // Save original `start` in `Reg::Rdi`
                     self.a.mov_rr(Reg::Rdi, self.r_pos);
                     if min > 0 {
                         self.emit_match_exact_class(set, min, fail);
                     }
-                    // Compute `rem_limit` in `Reg::R8` (5th arg to `jit_lazy_guard_skip`)
-                    if max == u32::MAX {
-                        self.a.mov_rr(Reg::R8, self.r_len);
+                    if let Some(fast_skip_set) = guard.fast_inline_skip_set(set) {
+                        // Zero-wide-clause inline x86-64 fast scan: scans `fast_skip_set` via
+                        // native SSE2/SSSE3/scalar loop and handles EOF, `stop_single`, and
+                        // non-body exit with ZERO C-ABI calls! Invokes `jit_lazy_guard_skip`
+                        // ONLY on rare `narrow_b0_union` candidate bytes.
+                        let stop_single = guard.stop_single_set();
+                        let narrow_b0 = guard.narrow_b0_set();
+                        let allow_eof = guard.allow_eof;
+
+                        // Compute `rem_limit` into `Reg::Rsi`
+                        if max == u32::MAX {
+                            self.a.mov_rr(Reg::Rsi, self.r_len);
+                        } else {
+                            self.a.mov_r_imm64(Reg::Rsi, max as u64);
+                            self.a.add_rr(Reg::Rsi, Reg::Rdi);
+                            self.a.cmp_rr(Reg::Rsi, self.r_len);
+                            self.a.cmovcc(Cc::A, Reg::Rsi, self.r_len);
+                        }
+                        self.a.lea(self.t0, Reg::Rbx, 64);
+                        self.a.cmp_rr(self.t0, Reg::Rbp);
+                        self.a.jcc(Cc::Ae, self.return_overflow_lbl);
+                        self.a.mov_mr64(Reg::Rbx, 0, Reg::Rsi); // stash `rem_limit` at `[rbx + 0]`
+
+                        let no_bt = self.a.create_label();
+                        let matched_with_b = self.a.create_label();
+                        let matched_check_set = self.a.create_label();
+                        let call_helper_cold = self.a.create_label();
+                        let ext_stub = self.a.create_label();
+                        let ext_matched_b = self.a.create_label();
+                        let ext_check_set = self.a.create_label();
+                        let ext_call_helper = self.a.create_label();
+                        let ext_pop = self.a.create_label();
+                        let ext_fail = self.a.create_label();
+                        let next_lbl = self.pc_labels[pc + 1];
+
+                        // Hot inline scan!
+                        self.emit_scan_class_while(self.r_pos, Reg::Rsi, fast_skip_set);
+                        self.a.cmp_rr(self.r_pos, self.r_len);
+                        self.a.jcc(Cc::Ae, if allow_eof { no_bt } else { fail });
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.emit_test_set_byte(self.t0, stop_single, matched_with_b, true);
+                        self.emit_test_set_byte(self.t0, narrow_b0, call_helper_cold, true);
+                        self.a.jmp(fail);
+
+                        self.a.bind_label(matched_with_b);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, no_bt);
+                        self.a.bind_label(matched_check_set);
+                        self.emit_test_set_byte(self.t0, set, no_bt, false);
+                        // `[rbx + 0]` ALREADY holds `rem_limit`!
+                        self.a.mov_mr64(Reg::Rbx, 8, self.r_pos); // cur_pos
+                        self.a.mov_mr64(Reg::Rbx, 16, Reg::Rbp); // saved_undo_ptr
+                        self.a.lea_rip_label(self.t0, ext_stub);
+                        self.a.mov_mr64(Reg::Rbx, 24, self.t0);
+                        self.a.add_ri(Reg::Rbx, 32);
+
+                        self.a.enter_cold();
+                        self.in_cold = true;
+
+                        // Cold C-ABI fallback ONLY for `narrow_b0` candidate bytes on main path
+                        self.a.bind_label(call_helper_cold);
+                        self.a.mov_rr(Reg::R8, Reg::Rsi); // rem_limit (5th arg)
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.mov_rr(Reg::Rcx, self.r_pos);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, 0); // restore `rem_limit`
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, no_bt);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.a.jmp(matched_check_set);
+
+                        // Cold backtrack resume stub (inline scan + cold narrow_b0 fallback!)
+                        self.a.bind_label(ext_stub);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16); // rem_limit
+                        self.a.mov_rm64(self.r_pos, Reg::Rbx, -8); // cur_pos
+                        self.a.add_ri(self.r_pos, 1); // start_skip = cur_pos + 1
+                        self.emit_scan_class_while(self.r_pos, Reg::Rsi, fast_skip_set);
+                        self.a.cmp_rr(self.r_pos, self.r_len);
+                        self.a.jcc(Cc::Ae, if allow_eof { ext_pop } else { ext_fail });
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.emit_test_set_byte(self.t0, stop_single, ext_matched_b, true);
+                        self.emit_test_set_byte(self.t0, narrow_b0, ext_call_helper, true);
+                        self.a.jmp(ext_fail);
+
+                        self.a.bind_label(ext_call_helper);
+                        self.a.mov_rr(Reg::R8, Reg::Rsi); // rem_limit
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.mov_rr(Reg::Rcx, self.r_pos);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, ext_fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16); // reload rem_limit
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_pop);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.a.jmp(ext_check_set);
+
+                        self.a.bind_label(ext_matched_b);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_pop);
+                        self.a.bind_label(ext_check_set);
+                        self.emit_test_set_byte(self.t0, set, ext_pop, false);
+                        self.a.mov_mr64(Reg::Rbx, -8, self.r_pos);
+                        self.a.add_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+
+                        self.a.bind_label(ext_pop);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+
+                        self.a.bind_label(ext_fail);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(self.global_fail_lbl);
+
+                        self.a.leave_cold();
+                        self.in_cold = false;
+
+                        self.a.bind_label(no_bt);
+                    } else if let Some((
+                        fast_skip_set,
+                        stop_single,
+                        narrow_b0,
+                        wide_b1,
+                        wide_b2,
+                    )) = guard.fast_wide3_inline_sets(set)
+                    {
+                        // Wide-clause (3-byte `s0, s1, s2`) inline x86-64 fast scan:
+                        // scans `body \ (stop_single ∪ narrow_b0 ∪ wide_b1)` via SIMD/scalar,
+                        // checks `wide_b1 && wide_b2` inline in 5 instructions (skipping 99.9% of
+                        // single-space non-stops like Marked `inline.text`'s `[^ ](?= {2,}\n)`!),
+                        // and invokes `jit_lazy_guard_skip` ONLY on rare `narrow_b0` or `wide_b1+wide_b2`!
+                        let allow_eof = guard.allow_eof;
+                        if max == u32::MAX {
+                            self.a.mov_rr(Reg::Rsi, self.r_len);
+                        } else {
+                            self.a.mov_r_imm64(Reg::Rsi, max as u64);
+                            self.a.add_rr(Reg::Rsi, Reg::Rdi);
+                            self.a.cmp_rr(Reg::Rsi, self.r_len);
+                            self.a.cmovcc(Cc::A, Reg::Rsi, self.r_len);
+                        }
+                        self.a.lea(self.t0, Reg::Rbx, 64);
+                        self.a.cmp_rr(self.t0, Reg::Rbp);
+                        self.a.jcc(Cc::Ae, self.return_overflow_lbl);
+                        self.a.mov_mr64(Reg::Rbx, 0, Reg::Rsi); // stash `rem_limit`
+
+                        let no_bt = self.a.create_label();
+                        let scan_loop = self.a.create_label();
+                        let check_cur = self.a.create_label();
+                        let cur_not_wide = self.a.create_label();
+                        let matched_with_b = self.a.create_label();
+                        let matched_check_set = self.a.create_label();
+                        let call_helper_cold = self.a.create_label();
+                        let ext_stub = self.a.create_label();
+                        let ext_scan_loop = self.a.create_label();
+                        let ext_check_cur = self.a.create_label();
+                        let ext_cur_not_wide = self.a.create_label();
+                        let ext_matched_b = self.a.create_label();
+                        let ext_check_set = self.a.create_label();
+                        let ext_call_helper = self.a.create_label();
+                        let ext_pop = self.a.create_label();
+                        let ext_fail = self.a.create_label();
+                        let next_lbl = self.pc_labels[pc + 1];
+
+                        // Hot inline wide3 scan loop
+                        self.a.bind_label(scan_loop);
+                        self.a.mov_rr(Reg::Rdx, self.r_pos); // prev_pos = r_pos
+                        self.emit_scan_class_while(self.r_pos, Reg::Rsi, fast_skip_set);
+                        self.a.cmp_rr(self.r_pos, self.r_len);
+                        self.a.jcc(Cc::Ae, if allow_eof { no_bt } else { fail });
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+
+                        // Check if `r_pos - 1` (only if `r_pos > prev_pos`) starts a wide3 stop
+                        self.a.cmp_rr(self.r_pos, Reg::Rdx);
+                        self.a.jcc(Cc::Be, check_cur);
+                        self.emit_test_set_byte(self.t0, wide_b1, check_cur, false);
+                        self.a.lea(self.t3, self.r_pos, 1);
+                        self.a.cmp_rr(self.t3, self.r_len);
+                        self.a.jcc(Cc::Ae, check_cur);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 1);
+                        self.emit_test_set_byte(self.t3, wide_b2, check_cur, false);
+                        self.a.sub_ri(self.r_pos, 1);
+                        self.a.jmp(call_helper_cold);
+
+                        self.a.bind_label(check_cur);
+                        self.emit_test_set_byte(self.t0, stop_single, matched_with_b, true);
+                        self.emit_test_set_byte(self.t0, narrow_b0, call_helper_cold, true);
+                        self.a.lea(self.t3, self.r_pos, 2);
+                        self.a.cmp_rr(self.t3, self.r_len);
+                        self.a.jcc(Cc::Ae, cur_not_wide);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 1);
+                        self.emit_test_set_byte(self.t3, wide_b1, cur_not_wide, false);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 2);
+                        self.emit_test_set_byte(self.t3, wide_b2, call_helper_cold, true);
+
+                        self.a.bind_label(cur_not_wide);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, fail);
+                        self.emit_test_set_byte(self.t0, set, fail, false);
+                        self.a.add_ri(self.r_pos, 1);
+                        self.a.jmp(scan_loop);
+
+                        self.a.bind_label(matched_with_b);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, no_bt);
+                        self.a.bind_label(matched_check_set);
+                        self.emit_test_set_byte(self.t0, set, no_bt, false);
+                        self.a.mov_mr64(Reg::Rbx, 8, self.r_pos); // cur_pos
+                        self.a.mov_mr64(Reg::Rbx, 16, Reg::Rbp); // saved_undo_ptr
+                        self.a.lea_rip_label(self.t0, ext_stub);
+                        self.a.mov_mr64(Reg::Rbx, 24, self.t0);
+                        self.a.add_ri(Reg::Rbx, 32);
+
+                        self.a.enter_cold();
+                        self.in_cold = true;
+
+                        self.a.bind_label(call_helper_cold);
+                        self.a.mov_rr(Reg::R8, Reg::Rsi);
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.mov_rr(Reg::Rcx, self.r_pos);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, 0);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, no_bt);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.a.jmp(matched_check_set);
+
+                        // Cold backtrack resume stub (also inline wide3!)
+                        self.a.bind_label(ext_stub);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16); // rem_limit
+                        self.a.mov_rm64(self.r_pos, Reg::Rbx, -8); // cur_pos
+                        self.a.add_ri(self.r_pos, 1); // start_skip = cur_pos + 1
+
+                        self.a.bind_label(ext_scan_loop);
+                        self.a.mov_rr(Reg::Rdx, self.r_pos);
+                        self.emit_scan_class_while(self.r_pos, Reg::Rsi, fast_skip_set);
+                        self.a.cmp_rr(self.r_pos, self.r_len);
+                        self.a.jcc(Cc::Ae, if allow_eof { ext_pop } else { ext_fail });
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+
+                        self.a.cmp_rr(self.r_pos, Reg::Rdx);
+                        self.a.jcc(Cc::Be, ext_check_cur);
+                        self.emit_test_set_byte(self.t0, wide_b1, ext_check_cur, false);
+                        self.a.lea(self.t3, self.r_pos, 1);
+                        self.a.cmp_rr(self.t3, self.r_len);
+                        self.a.jcc(Cc::Ae, ext_check_cur);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 1);
+                        self.emit_test_set_byte(self.t3, wide_b2, ext_check_cur, false);
+                        self.a.sub_ri(self.r_pos, 1);
+                        self.a.jmp(ext_call_helper);
+
+                        self.a.bind_label(ext_check_cur);
+                        self.emit_test_set_byte(self.t0, stop_single, ext_matched_b, true);
+                        self.emit_test_set_byte(self.t0, narrow_b0, ext_call_helper, true);
+                        self.a.lea(self.t3, self.r_pos, 2);
+                        self.a.cmp_rr(self.t3, self.r_len);
+                        self.a.jcc(Cc::Ae, ext_cur_not_wide);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 1);
+                        self.emit_test_set_byte(self.t3, wide_b1, ext_cur_not_wide, false);
+                        self.a.movzx_rm8_sib(self.t3, self.r_hay, self.r_pos, 1, 2);
+                        self.emit_test_set_byte(self.t3, wide_b2, ext_call_helper, true);
+
+                        self.a.bind_label(ext_cur_not_wide);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_fail);
+                        self.emit_test_set_byte(self.t0, set, ext_fail, false);
+                        self.a.add_ri(self.r_pos, 1);
+                        self.a.jmp(ext_scan_loop);
+
+                        self.a.bind_label(ext_call_helper);
+                        self.a.mov_rr(Reg::R8, Reg::Rsi);
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.mov_rr(Reg::Rcx, self.r_pos);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, ext_fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_pop);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.a.jmp(ext_check_set);
+
+                        self.a.bind_label(ext_matched_b);
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_pop);
+                        self.a.bind_label(ext_check_set);
+                        self.emit_test_set_byte(self.t0, set, ext_pop, false);
+                        self.a.mov_mr64(Reg::Rbx, -8, self.r_pos);
+                        self.a.add_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+
+                        self.a.bind_label(ext_pop);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+
+                        self.a.bind_label(ext_fail);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(self.global_fail_lbl);
+
+                        self.a.leave_cold();
+                        self.in_cold = false;
+
+                        self.a.bind_label(no_bt);
                     } else {
-                        self.a.mov_r_imm64(Reg::R8, max as u64);
-                        self.a.add_rr(Reg::R8, Reg::Rdi);
-                        self.a.cmp_rr(Reg::R8, self.r_len);
-                        self.a.cmovcc(Cc::A, Reg::R8, self.r_len);
+                        // Wide multi-byte clauses present: delegate directly to SSSE3 `jit_lazy_guard_skip`.
+                        if max == u32::MAX {
+                            self.a.mov_rr(Reg::R8, self.r_len);
+                        } else {
+                            self.a.mov_r_imm64(Reg::R8, max as u64);
+                            self.a.add_rr(Reg::R8, Reg::Rdi);
+                            self.a.cmp_rr(Reg::R8, self.r_len);
+                            self.a.cmovcc(Cc::A, Reg::R8, self.r_len);
+                        }
+                        self.a.lea(self.t0, Reg::Rbx, 64);
+                        self.a.cmp_rr(self.t0, Reg::Rbp);
+                        self.a.jcc(Cc::Ae, self.return_overflow_lbl);
+                        self.a.mov_mr64(Reg::Rbx, 0, Reg::R8); // stash `rem_limit` in `[rbx + 0]`
+
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.mov_rr(Reg::Rcx, self.r_pos);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, 0); // restore `rem_limit`
+
+                        let no_bt = self.a.create_label();
+                        let ext_stub = self.a.create_label();
+                        let next_lbl = self.pc_labels[pc + 1];
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, no_bt);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.emit_test_set_byte(self.t0, set, no_bt, false);
+
+                        self.a.mov_mr64(Reg::Rbx, 8, self.r_pos); // cur_pos
+                        self.a.mov_mr64(Reg::Rbx, 16, Reg::Rbp); // saved_undo_ptr
+                        self.a.lea_rip_label(self.t0, ext_stub);
+                        self.a.mov_mr64(Reg::Rbx, 24, self.t0);
+                        self.a.add_ri(Reg::Rbx, 32);
+
+                        self.a.enter_cold();
+                        self.a.bind_label(ext_stub);
+                        self.a.mov_rm64(Reg::R8, Reg::Rbx, -16); // rem_limit
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, -8); // cur_pos
+                        self.a.add_ri(Reg::Rcx, 1); // start_skip = cur_pos + 1
+                        self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
+                        self.a.mov_rr(Reg::Rsi, self.r_hay);
+                        self.a.mov_rr(Reg::Rdx, self.r_len);
+                        self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
+
+                        let ext_fail = self.a.create_label();
+                        self.a.test32_ri(Reg::Rax, 1);
+                        self.a.jcc(Cc::E, ext_fail);
+                        self.a.shr_ri(Reg::Rax, 1);
+                        self.a.mov_rr(self.r_pos, Reg::Rax);
+                        self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16); // reload rem_limit
+                        let ext_pop = self.a.create_label();
+                        self.a.cmp_rr(self.r_pos, Reg::Rsi);
+                        self.a.jcc(Cc::Ae, ext_pop);
+                        self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
+                        self.emit_test_set_byte(self.t0, set, ext_pop, false);
+                        self.a.mov_mr64(Reg::Rbx, -8, self.r_pos);
+                        self.a.add_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+                        self.a.bind_label(ext_pop);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(next_lbl);
+                        self.a.bind_label(ext_fail);
+                        self.a.sub_ri(Reg::Rbx, 16);
+                        self.a.jmp(self.global_fail_lbl);
+                        self.a.leave_cold();
+
+                        self.a.bind_label(no_bt);
                     }
-                    // Save `rem_limit` temporarily at `[rbx]`? No, pass `r8` AND save to `[rbx]` (after overflow check!)
-                    self.a.lea(self.t0, Reg::Rbx, 64);
-                    self.a.cmp_rr(self.t0, Reg::Rbp);
-                    self.a.jcc(Cc::Ae, self.return_overflow_lbl);
-                    self.a.mov_mr64(Reg::Rbx, 0, Reg::R8); // stash `rem_limit` in free slot `[rbx + 0]`!
-
-                    // Call `jit_lazy_guard_skip(arg_ptr, hay, len, pos, rem_limit)`
-                    self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
-                    self.a.mov_rr(Reg::Rsi, self.r_hay);
-                    self.a.mov_rr(Reg::Rdx, self.r_len);
-                    self.a.mov_rr(Reg::Rcx, self.r_pos);
-                    // Reg::R8 already holds `rem_limit`!
-                    self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
-
-                    // Return value: `(cur << 1) | can_match_here`
-                    self.a.test32_ri(Reg::Rax, 1);
-                    self.a.jcc(Cc::E, fail);
-                    self.a.shr_ri(Reg::Rax, 1);
-                    self.a.mov_rr(self.r_pos, Reg::Rax);
-                    self.a.mov_rm64(Reg::Rsi, Reg::Rbx, 0); // restore `rem_limit`
-
-                    // If `r_pos < rem_limit && set.contains(hay[r_pos])`, finalize backtrack frame!
-                    let no_bt = self.a.create_label();
-                    let ext_stub = self.a.create_label();
-                    let next_lbl = self.pc_labels[pc + 1];
-                    self.a.cmp_rr(self.r_pos, Reg::Rsi);
-                    self.a.jcc(Cc::Ae, no_bt);
-                    self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
-                    self.emit_test_set_byte(self.t0, set, no_bt, false);
-
-                    // `[rbx + 0]` ALREADY holds `rem_limit`!
-                    self.a.mov_mr64(Reg::Rbx, 8, self.r_pos); // cur_pos
-                    self.a.mov_mr64(Reg::Rbx, 16, Reg::Rbp); // saved_undo_ptr
-                    self.a.lea_rip_label(self.t0, ext_stub);
-                    self.a.mov_mr64(Reg::Rbx, 24, self.t0);
-                    self.a.add_ri(Reg::Rbx, 32);
-
-                    self.a.enter_cold();
-                    self.a.bind_label(ext_stub);
-                    self.a.mov_rm64(Reg::R8, Reg::Rbx, -16); // rem_limit
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, -8); // cur_pos
-                    self.a.add_ri(Reg::Rcx, 1); // start_skip = cur_pos + 1
-                    self.a.mov_r_imm64(Reg::Rdi, arg_ptr);
-                    self.a.mov_rr(Reg::Rsi, self.r_hay);
-                    self.a.mov_rr(Reg::Rdx, self.r_len);
-                    self.a.call_abs(jit_lazy_guard_skip as *const () as usize);
-
-                    let ext_fail = self.a.create_label();
-                    self.a.test32_ri(Reg::Rax, 1);
-                    self.a.jcc(Cc::E, ext_fail);
-                    self.a.shr_ri(Reg::Rax, 1);
-                    self.a.mov_rr(self.r_pos, Reg::Rax);
-                    self.a.mov_rm64(Reg::Rsi, Reg::Rbx, -16); // reload rem_limit
-                    let ext_pop = self.a.create_label();
-                    self.a.cmp_rr(self.r_pos, Reg::Rsi);
-                    self.a.jcc(Cc::Ae, ext_pop);
-                    self.a.movzx_rm8_sib(self.t0, self.r_hay, self.r_pos, 1, 0);
-                    self.emit_test_set_byte(self.t0, set, ext_pop, false);
-                    self.a.mov_mr64(Reg::Rbx, -8, self.r_pos);
-                    self.a.add_ri(Reg::Rbx, 16);
-                    self.a.jmp(next_lbl);
-                    self.a.bind_label(ext_pop);
-                    self.a.sub_ri(Reg::Rbx, 16);
-                    self.a.jmp(next_lbl);
-                    self.a.bind_label(ext_fail);
-                    self.a.sub_ri(Reg::Rbx, 16);
-                    self.a.jmp(self.global_fail_lbl);
-                    self.a.leave_cold();
-
-                    self.a.bind_label(no_bt);
                 }
                 AsciiInst::ByteOrEof(b) => {
                     let done = self.a.create_label();
@@ -4193,6 +4589,10 @@ mod x64_backend {
 
         let code = em.a.finish().ok()?;
         let code_bytes = code.len();
+        let has_backrefs = re
+            .ascii_code
+            .iter()
+            .any(|i| matches!(i, AsciiInst::Backref { .. }));
         emit_and_cache_global_jit(&code, re.source_key.as_ref(), |entry_ptr| {
             // SAFETY: `entry_ptr` points to 16-byte aligned `PROT_READ|PROT_WRITE|PROT_EXEC` memory
             // containing our valid SysV AMD64 function.
@@ -4201,6 +4601,7 @@ mod x64_backend {
                 entry,
                 all_caps_written: is_leaf && re.ascii_linear_all_caps_written,
                 is_leaf,
+                has_backrefs,
                 num_captures: re.num_captures,
                 code_bytes,
                 _const_pool: const_pool,
