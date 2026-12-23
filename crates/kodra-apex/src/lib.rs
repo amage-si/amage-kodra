@@ -430,10 +430,13 @@ impl ApexEngine {
         chunk_idx: u32,
     ) -> Option<(JitFn, Option<JitFn1>, Option<JitCmp2Fn>)> {
         let engine = unsafe { &mut *(engine_ptr as *mut ApexEngine) };
-        match engine.compile_loop_chunk(vm, chunk_idx as usize) {
+        let tier3_cand = should_upgrade_to_turbo_steady(vm, chunk_idx as usize);
+        match engine.compile_loop_chunk_with_tier3(vm, chunk_idx as usize, tier3_cand) {
             JitCompileOutcome::Compiled { func, .. } => {
                 let (f1, c2) = engine.take_last_loop_fast_entries();
-                Some((func, f1, c2))
+                // Suppress the 1-arg `JitFn1` bypass while awaiting steady-state Tier-3 promotion
+                // so 1-arg upgrade candidates decrement `jit_tier_counters` and actually promote!
+                Some((func, if tier3_cand { None } else { f1 }, c2))
             }
             _ => {
                 let _ = engine.take_last_loop_fast_entries();
@@ -857,7 +860,7 @@ impl JitBackend for ApexBackend {
             .apex
             .compile_loop_chunk_with_tier3(vm, chunk_idx, tier3_cand);
         let (f1, c2) = self.apex.take_last_loop_fast_entries();
-        self.last_fn1 = f1;
+        self.last_fn1 = if tier3_cand { None } else { f1 };
         self.last_cmp2 = c2;
         self.last_compiled_osr = self.apex.take_last_loop_compiled_osr();
         out
@@ -1048,6 +1051,11 @@ pub unsafe extern "C" fn apex_trampoline_slow(
                 if cidx < vm_mut.jit_entries.len() {
                     vm_mut.jit_entries[cidx] = Some(fb);
                 }
+                if should_upgrade_to_turbo_steady(vm_mut, cidx)
+                    && cidx < vm_mut.jit_tier_counters.len()
+                {
+                    vm_mut.jit_tier_counters[cidx] = 4_000;
+                }
                 if let Some((f1, c2)) = loop_fast {
                     if cidx < vm_mut.jit_fn1_entries.len() {
                         vm_mut.jit_fn1_entries[cidx] = f1;
@@ -1089,15 +1097,9 @@ fn turbo_mode() -> TurboMode {
 }
 
 /// Returns `true` if `ch` uses RegExp / string-splitting methods (`exec`, `match`, `replace`,
-/// `split`, or `Const::RegExp`) where Tier-2 `loop_compiler`'s zero-alloc `VirtualMatch` shines.
+/// `split`) where Tier-2 `loop_compiler`'s zero-alloc `VirtualMatch` shines.
+/// Chunks that only call `.test()` on a `Constant::RegExp` stay eligible for Tier-3!
 fn uses_regexp_or_virtual_match(vm: &Vm, ch: &kodra_bytecode::Chunk) -> bool {
-    if ch
-        .consts
-        .iter()
-        .any(|c| matches!(c, kodra_bytecode::Constant::RegExp(_, _)))
-    {
-        return true;
-    }
     ch.prop_ics.iter().any(|ic| {
         matches!(
             vm.interner.resolve(ic.atom),
@@ -1182,13 +1184,38 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     });
     let mut has_loop = false;
     let mut has_bitwise = false;
+    let mut has_get_elem = false;
     let mut call_count = 0u32;
     let mut call_this_count = 0u32;
     let mut uses_this = false;
     let mut calls_self_name = false;
+    let mut non_upvalue_prop_ics = 0u32;
+    let mut upvalue_regs = [false; 64];
     let self_name = ch.name;
     for (pc, ins) in ch.code.iter().enumerate() {
+        let dst_i = ins.dst as usize;
         match ins.op {
+            kodra_bytecode::Op::GetUpvalue => {
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = true;
+                }
+            }
+            kodra_bytecode::Op::Move => {
+                let src_i = ins.a as usize;
+                let v = src_i < upvalue_regs.len() && upvalue_regs[src_i];
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = v;
+                }
+            }
+            kodra_bytecode::Op::GetProp => {
+                let obj_i = ins.a as usize;
+                if !(obj_i < upvalue_regs.len() && upvalue_regs[obj_i]) {
+                    non_upvalue_prop_ics += 1;
+                }
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
             kodra_bytecode::Op::Jump
             | kodra_bytecode::Op::JumpIfFalse
             | kodra_bytecode::Op::JumpIfTrue
@@ -1213,18 +1240,59 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
             | kodra_bytecode::Op::BitXor
             | kodra_bytecode::Op::Shl
             | kodra_bytecode::Op::Shr
-            | kodra_bytecode::Op::Ushr => has_bitwise = true,
+            | kodra_bytecode::Op::Ushr => {
+                has_bitwise = true;
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
             kodra_bytecode::Op::GetGlobal => {
                 if let Some(name) = self_name {
                     if ins.get_u32() == name.0 {
                         calls_self_name = true;
                     }
                 }
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
             }
-            kodra_bytecode::Op::Call => call_count += 1,
-            kodra_bytecode::Op::CallThis => call_this_count += 1,
-            kodra_bytecode::Op::LoadThis => uses_this = true,
-            _ => {}
+            kodra_bytecode::Op::Call => {
+                call_count += 1;
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::CallThis => {
+                call_this_count += 1;
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::GetElem => {
+                has_get_elem = true;
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::LoadThis => {
+                uses_this = true;
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::SetProp
+            | kodra_bytecode::Op::SetElem
+            | kodra_bytecode::Op::SetGlobal
+            | kodra_bytecode::Op::DefineGlobal
+            | kodra_bytecode::Op::SetUpvalue
+            | kodra_bytecode::Op::Return
+            | kodra_bytecode::Op::ReturnUndefined
+            | kodra_bytecode::Op::Throw => {}
+            _ => {
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = false;
+                }
+            }
         }
     }
     let is_self_recursive = calls_self_name || self_recursive_fb;
@@ -1240,26 +1308,27 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     }
 
     // 2. Compact polymorphic compute loops (`06_shapes_polymorphic`, `analyzeAst` in `L3_acorn`):
-    //    reject high-call outer harnesses and megamorphic library dispatchers!
+    //    reject non-recursive high-call library parsers (`R6_yaml`) and megamorphic dispatchers!
     if has_poly_ic && mega_prop_ics <= 1 {
-        if has_loop && (call_count + call_this_count <= 2 || is_self_recursive) {
+        if has_loop && (call_count + call_this_count == 0 || is_self_recursive) {
             return true;
         }
-        if !has_loop
-            && ch.code.len() <= 80
-            && call_count >= 1
-            && (is_self_recursive || (mega_prop_ics == 0 && has_inlinable_small_callee))
-        {
+        if !has_loop && ch.code.len() <= 80 && call_count >= 1 && is_self_recursive {
             return true;
         }
     }
 
     // 3. Compact monomorphic compute loops (`04_resumo_cobranca`: 42 ops, 6 PropICs) AND
-    //    compact bitwise/hash loops (`fnv1a`: `>>> 0` + `Math.imul` + inline ASCII `charCodeAt`,
-    //    `<= 60` ops, `max_regs <= 16`, 0 spills, ~70us compile time, 0 deopts).
+    //    compact string-hashing bitwise loops (`fnv1a`: `charCodeAt` + `Math.imul` + `>>> 0`,
+    //    `call_this_count in 1..=2`, `!has_get_elem` so pure integer sum loops like `01_sum_loop`
+    //    and TypedArray loops like `09_typed_array_binary` stay on Tier-2!).
     if has_loop && call_count == 0 && mega_prop_ics == 0 && ch.code.len() <= 60 {
         if (call_this_count == 0 && ch.prop_ics.len() >= 4)
-            || (has_bitwise && ch.max_regs <= 16 && call_this_count <= 2)
+            || (has_bitwise
+                && ch.max_regs <= 16
+                && call_this_count >= 1
+                && call_this_count <= 2
+                && !has_get_elem)
         {
             return true;
         }
@@ -1295,10 +1364,10 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     }
 
     // 6. Compact provably self-recursive property-dispatch AST/tree walkers (`evalAst`, `evalTree`,
-    //    `transformTree`) without grabbing pure-integer `fib(n)` or 0-PropIC alloc-only builders
-    //    (`buildAst`, `buildExprTree`) which run faster on Tier-2's `jit_free_buf` + self-call!
+    //    `transformTree`) without grabbing pure-integer `fib(n)` or ESM alloc-only builders
+    //    (`buildAst`, `buildExprTree` whose ONLY PropICs are `module_env.buildExprTree`!).
     ch.code.len() <= 60
-        && ch.prop_ics.len() >= 2
+        && non_upvalue_prop_ics >= 2
         && mega_prop_ics <= 1
         && call_count >= 1
         && !has_loop
@@ -1325,7 +1394,7 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
     };
     if ch.code.is_empty()
         || ch.code.len() > 750
-        || ch.max_regs > 128
+        || ch.max_regs > 256
         || ch.is_async
         || ch.is_generator
         || ch.is_class_ctor
@@ -1341,12 +1410,24 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         .prop_ics
         .iter()
         .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
-    let mega_prop_ics = ch.prop_ics.iter().filter(|ic| ic.state == 2).count();
+    // Count ONLY megamorphic `GetProp` ICs (`ic.state == 2` on `SetProp` is a shape-transitioning
+    // field write on `{}`, which Tier-3 handles inline via `TurboPropIc kind == 3`!).
+    let mega_get_prop_ics = ch
+        .code
+        .iter()
+        .filter(|ins| {
+            ins.op == kodra_bytecode::Op::GetProp
+                && ch
+                    .prop_ics
+                    .get(ins.b as usize)
+                    .is_some_and(|ic| ic.state == 2)
+        })
+        .count();
     let has_mega_call = vm
         .call_feedback
         .get(chunk_idx)
-        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state >= 2));
-    if has_mega_call || mega_prop_ics > 1 {
+        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state == 255));
+    if has_mega_call || mega_get_prop_ics > 1 {
         return false;
     }
     let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
@@ -1357,42 +1438,110 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         })
     });
     let mut has_call = false;
-    let mut has_loop = false;
     let mut uses_this = false;
     let mut has_handler = false;
     let mut has_hard_unsupported = false;
+    let mut has_entry_iter = false;
+    let mut seen_cond_branch = false;
+    let mut has_alloc_call_arg = false;
+    let mut non_upvalue_prop_ics = 0u32;
     let mut calls_self_name = false;
     let self_name = ch.name;
-    for (pc, ins) in ch.code.iter().enumerate() {
+    // Track local `NewObjectLiteral` / `NewArray` allocations passed as arguments into `Call`/`CallThis`
+    // (100% generic PEA scalar-replacement signal: validators, schema runners, payload pipelines!).
+    let mut local_alloc_regs = [false; 256];
+    let mut upvalue_regs = [false; 256];
+    for ins in &ch.code {
+        let dst_i = ins.dst as usize;
         match ins.op {
-            kodra_bytecode::Op::Call => has_call = true,
-            kodra_bytecode::Op::LoadThis => uses_this = true,
+            kodra_bytecode::Op::NewObjectLiteral => {
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = true;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::GetUpvalue => {
+                if dst_i < upvalue_regs.len() {
+                    upvalue_regs[dst_i] = true;
+                    local_alloc_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::Move => {
+                let src_i = ins.a as usize;
+                let a_flag = src_i < local_alloc_regs.len() && local_alloc_regs[src_i];
+                let u_flag = src_i < upvalue_regs.len() && upvalue_regs[src_i];
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = a_flag;
+                    upvalue_regs[dst_i] = u_flag;
+                }
+            }
+            kodra_bytecode::Op::GetProp => {
+                let obj_i = ins.a as usize;
+                if !(obj_i < upvalue_regs.len() && upvalue_regs[obj_i]) {
+                    non_upvalue_prop_ics += 1;
+                }
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::Call => {
+                has_call = true;
+                let argc = ins.flags as usize;
+                for i in 0..argc {
+                    let ar = ins.b as usize + i;
+                    if ar < local_alloc_regs.len() && local_alloc_regs[ar] {
+                        has_alloc_call_arg = true;
+                    }
+                }
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::CallThis => {
+                let argc = ins.flags as usize;
+                for i in 0..argc {
+                    let ar = ins.b as usize + 1 + i;
+                    if ar < local_alloc_regs.len() && local_alloc_regs[ar] {
+                        has_alloc_call_arg = true;
+                    }
+                }
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
+            kodra_bytecode::Op::LoadThis => {
+                uses_this = true;
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
             kodra_bytecode::Op::PushHandler => has_handler = true,
+            kodra_bytecode::Op::IterInit => {
+                if !seen_cond_branch {
+                    has_entry_iter = true;
+                }
+            }
             kodra_bytecode::Op::Yield
             | kodra_bytecode::Op::YieldStar
             | kodra_bytecode::Op::Await
-            | kodra_bytecode::Op::IterInit
             | kodra_bytecode::Op::ForInKeys
             | kodra_bytecode::Op::CallSpread
             | kodra_bytecode::Op::ConstructSpread => has_hard_unsupported = true,
-            kodra_bytecode::Op::Jump
-            | kodra_bytecode::Op::JumpIfFalse
+            kodra_bytecode::Op::JumpIfFalse
             | kodra_bytecode::Op::JumpIfTrue
             | kodra_bytecode::Op::JumpIfNullish
-            | kodra_bytecode::Op::JumpIfNotNullish => {
-                if (ins.get_u32() as usize) <= pc {
-                    has_loop = true;
-                }
-            }
-            kodra_bytecode::Op::LtJumpFalse
+            | kodra_bytecode::Op::JumpIfNotNullish
+            | kodra_bytecode::Op::LtJumpFalse
             | kodra_bytecode::Op::LteJumpFalse
             | kodra_bytecode::Op::GtJumpFalse
             | kodra_bytecode::Op::GteJumpFalse
             | kodra_bytecode::Op::StrictEqJumpFalse
             | kodra_bytecode::Op::StrictNeqJumpFalse => {
-                if (ins.b as usize) <= pc {
-                    has_loop = true;
-                }
+                seen_cond_branch = true;
             }
             kodra_bytecode::Op::GetGlobal => {
                 if let Some(name) = self_name {
@@ -1400,34 +1549,55 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
                         calls_self_name = true;
                     }
                 }
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
             }
-            _ => {}
+            kodra_bytecode::Op::Jump
+            | kodra_bytecode::Op::SetProp
+            | kodra_bytecode::Op::DefineProp
+            | kodra_bytecode::Op::ArrayPush
+            | kodra_bytecode::Op::ArraySpread
+            | kodra_bytecode::Op::ObjectSpread
+            | kodra_bytecode::Op::SetElem
+            | kodra_bytecode::Op::SetGlobal
+            | kodra_bytecode::Op::DefineGlobal
+            | kodra_bytecode::Op::SetUpvalue
+            | kodra_bytecode::Op::Return
+            | kodra_bytecode::Op::ReturnUndefined
+            | kodra_bytecode::Op::Throw => {}
+            _ => {
+                if dst_i < local_alloc_regs.len() {
+                    local_alloc_regs[dst_i] = false;
+                    upvalue_regs[dst_i] = false;
+                }
+            }
         }
     }
-    if uses_this || has_hard_unsupported {
-        return false;
-    }
-    // 1. Medium polymorphic self-recursive AST walkers (`81..=180` ops, `max_regs <= 32`).
-    if (81..=180).contains(&ch.code.len())
-        && ch.max_regs <= 32
-        && !ch.prop_ics.is_empty()
-        && has_poly_ic
-        && has_call
-        && !has_handler
-        && (calls_self_name || self_recursive_fb)
-    {
-        return true;
-    }
-    // 2. Steady-state hot non-`this` closure-factory / validator / compute functions (0 mega ICs,
-    //    warm property ICs or loops; skips entry-block `PushHandler` chunks).
     let entry_handler = ch
         .code
         .first()
         .is_some_and(|i| i.op == kodra_bytecode::Op::PushHandler);
-    mega_prop_ics == 0
+    let rule1 = !uses_this
+        && !has_hard_unsupported
+        && !has_entry_iter
+        && (81..=180).contains(&ch.code.len())
+        && ch.max_regs <= 32
+        && mega_get_prop_ics == 0
+        && non_upvalue_prop_ics >= 2
+        && has_poly_ic
+        && has_call
+        && !has_handler
+        && (calls_self_name || self_recursive_fb);
+    let rule2 = !uses_this
+        && !has_hard_unsupported
+        && !has_entry_iter
+        && mega_get_prop_ics <= 1
         && !entry_handler
-        && (!ch.prop_ics.is_empty() || has_loop)
-        && (ch.prop_ics.len() >= 4 || !ch.upvalues.is_empty() || has_loop)
+        && has_alloc_call_arg
+        && non_upvalue_prop_ics >= 4;
+    rule1 || rule2
 }
 
 #[cfg(test)]

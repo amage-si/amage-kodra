@@ -308,8 +308,11 @@ impl TurboEngine {
         prefix_intact: bool,
         scrub_all: bool,
     ) {
-        let clear_proto = |slot: &mut codegen::TurboPropIcSlot| {
+        let clear_proto = |is_set_ic: bool, slot: &mut codegen::TurboPropIcSlot| {
+            // SetProp `kind == 3` (`InlineTransition`) caches a `post_sh` ShapeId in `proto_oid`,
+            // which may have been created after `RequestCheckpoint` — always scrub on restore!
             if scrub_all
+                || (is_set_ic && slot.kind == 3)
                 || (matches!(slot.kind, 3 | 4)
                     && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
             {
@@ -319,8 +322,9 @@ impl TurboEngine {
         };
         for arena in &mut arenas.prop_ics {
             for cell in arena.iter_mut() {
-                clear_proto(&mut cell.s0);
-                clear_proto(&mut cell.s1);
+                let is_set = (cell.s0.flags & codegen::PROP_IC_FLAG_IS_SET) != 0;
+                clear_proto(is_set, &mut cell.s0);
+                clear_proto(is_set, &mut cell.s1);
             }
         }
         for arena in &mut arenas.call_ics {

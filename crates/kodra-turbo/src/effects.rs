@@ -197,6 +197,7 @@ pub fn is_known_coercible_prim(
             | Op::BoxF64 { .. }
             | Op::BoxBool { .. }
             | Op::UshrI32ToVal { .. }
+            | Op::StrCharCodeAt { .. }
             | Op::ConcatStr { .. }
             | Op::GenericAdd { prims_only: true, .. }
             | Op::GenericNot { .. }
@@ -269,12 +270,14 @@ pub fn op_effects(
         | Op::GenericNot { .. }
         | Op::GenericTypeof { .. }
         | Op::GenericStrictEq { .. }
-        | Op::GenericStrictNeq { .. } => EffectSummary::PURE,
+        | Op::GenericStrictNeq { .. }
+        | Op::StrCharCodeAt { .. } => EffectSummary::PURE,
 
         // ---- Speculative Guards & Checked Int32 Ops ----
         Op::GuardI32 { .. }
         | Op::GuardNumberAsF64 { .. }
         | Op::GuardObjPtr { .. }
+        | Op::GuardStr { .. }
         | Op::GuardExactBits { .. }
         | Op::GuardClosureChunk { .. }
         | Op::GuardCoerciblePrim { .. }
@@ -289,6 +292,12 @@ pub fn op_effects(
         }
         Op::GuardShape { .. } | Op::GuardKind { .. } | Op::GuardDenseArray { .. } => {
             EffectSummary::new(EffectMask::SHAPE, EffectMask::THROW_OR_DEOPT)
+        }
+        Op::GuardArrayLen { .. } => {
+            EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::THROW_OR_DEOPT)
+        }
+        Op::GuardRegExpLastIndexZero { .. } => {
+            EffectSummary::new(EffectMask::OWN_PROP, EffectMask::THROW_OR_DEOPT)
         }
         Op::GuardProtoEpoch { .. } => {
             EffectSummary::new(EffectMask::PROTO, EffectMask::THROW_OR_DEOPT)
@@ -391,7 +400,9 @@ pub fn op_effects(
         Op::LoadProtoInline { .. } | Op::LoadProtoOverflow { .. } => {
             EffectSummary::new(EffectMask::PROTO.union(EffectMask::OWN_PROP), EffectMask::NONE)
         }
-        Op::LoadArrayLen { .. } => EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::NONE),
+        Op::LoadArrayLen { .. } | Op::LoadLazyArrayLen { .. } => {
+            EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::NONE)
+        }
         Op::LoadLength { .. } => {
             EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::THROW_OR_DEOPT)
         }
@@ -438,6 +449,7 @@ pub fn op_effects(
         | Op::NewObjectLiteral { .. }
         | Op::NewEmptyArray
         | Op::NewArray { .. }
+        | Op::EnsureArrayMaterialized { .. }
         | Op::CreateClosure { .. }
         | Op::NewRegExp { .. } => EffectSummary::new(EffectMask::NONE, EffectMask::ALLOC),
 
