@@ -43,13 +43,71 @@
         };
     }
 
-    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~1 KiB total).
+    /// Direct-mapped 16-byte entry for megamorphic `obj[str_key]` reads (`walkAst`, `superjson`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct StrElemStubEntry {
+        pub shape_id: u32,
+        pub str_id: u32,
+        /// Byte offset: `16 + slot*8` (inline) or `0x8000_0000 | ov_byte_off` (overflow).
+        pub enc: u32,
+        /// Low 32 bits of `vm.heap.total_gc_runs` at insert time (scrubbed in `evict_above_watermarks`).
+        pub gc_gen: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<StrElemStubEntry>() == 16);
+    const STR_ELEM_STUB_CAP: usize = 1024;
+    const STR_ELEM_STUB_MASK: u32 = (STR_ELEM_STUB_CAP as u32) - 1;
+
+    impl StrElemStubEntry {
+        pub(super) const EMPTY: Self = Self {
+            shape_id: u32::MAX,
+            str_id: u32::MAX,
+            enc: 0,
+            gc_gen: u32::MAX,
+        };
+    }
+
+    /// Writable-only direct-mapped 32-byte entry for megamorphic `obj[str_key] = val` stores &
+    /// inline shape transitions (`superjson`, `Object.fromEntries`, object builders).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct SetStrElemStubEntry {
+        pub shape_id: u32,
+        pub str_id: u32,
+        /// `16+slot*8` (inline overwrite), `0x4000_0000 | (16+slot*8)` (inline transition),
+        /// or `0x8000_0000 | ov_byte_off` (overflow overwrite).
+        pub enc: u32,
+        pub new_shape: u32,
+        /// Combined `proto_epoch.wrapping_add((total_gc_runs as u64) << 32)`.
+        pub valid_epoch: u64,
+        pub _pad: u64,
+    }
+
+    const _: () = assert!(std::mem::size_of::<SetStrElemStubEntry>() == 32);
+    const SET_STR_ELEM_STUB_CAP: usize = 1024;
+    const SET_STR_ELEM_STUB_MASK: u32 = (SET_STR_ELEM_STUB_CAP as u32) - 1;
+
+    impl SetStrElemStubEntry {
+        pub(super) const EMPTY: Self = Self {
+            shape_id: u32::MAX,
+            str_id: u32::MAX,
+            enc: 0,
+            new_shape: u32::MAX,
+            valid_epoch: u64::MAX,
+            _pad: 0,
+        };
+    }
+
+    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~1.5 KiB total).
     #[derive(Clone, Copy, Default)]
     #[allow(dead_code)]
     pub(super) struct ColdThunkTable {
         pub(super) slab_base: usize,
         pub(super) get_prop_thunk: usize,
         pub(super) set_prop_thunk: usize,
+        pub(super) get_str_elem_thunk: usize,
+        pub(super) set_str_elem_thunk: usize,
         pub(super) call_miss_thunk: usize,
         pub(super) set_stub_ptr: usize,
     }
@@ -59,6 +117,10 @@
         pub(super) current: ColdThunkTable,
         /// Owned pinned 2048-entry writable-only `SetProp` stub cache (dropped after `ExecMem`).
         pub(super) set_stub_cache: Option<Box<[SetPropStubEntry]>>,
+        /// Owned pinned 1024-entry megamorphic `obj[str_key]` read stub cache.
+        pub(super) str_elem_stub_cache: Option<Box<[StrElemStubEntry]>>,
+        /// Owned pinned 1024-entry megamorphic `obj[str_key] = val` write/transition stub cache.
+        pub(super) set_str_elem_stub_cache: Option<Box<[SetStrElemStubEntry]>>,
     }
 
     impl ColdThunkCache {
@@ -81,12 +143,24 @@
                 .set_stub_cache
                 .get_or_insert_with(|| vec![SetPropStubEntry::EMPTY; SET_PROP_STUB_CAP].into_boxed_slice());
             let set_stub_ptr = stub_box.as_mut_ptr() as usize;
+            let str_elem_box = self.str_elem_stub_cache.get_or_insert_with(|| {
+                vec![StrElemStubEntry::EMPTY; STR_ELEM_STUB_CAP].into_boxed_slice()
+            });
+            let str_elem_stub_ptr = str_elem_box.as_mut_ptr() as usize;
+            let set_str_elem_box = self.set_str_elem_stub_cache.get_or_insert_with(|| {
+                vec![SetStrElemStubEntry::EMPTY; SET_STR_ELEM_STUB_CAP].into_boxed_slice()
+            });
+            let set_str_elem_stub_ptr = set_str_elem_box.as_mut_ptr() as usize;
 
-            let mut a = Assembler::with_capacity(2048);
+            let mut a = Assembler::with_capacity(3072);
             let get_off = a.pos();
             emit_get_prop_thunk(&mut a);
             let set_off = a.pos();
             emit_set_prop_thunk(&mut a, set_stub_ptr);
+            let get_str_elem_off = a.pos();
+            emit_get_str_elem_thunk(&mut a, str_elem_stub_ptr);
+            let set_str_elem_off = a.pos();
+            emit_set_str_elem_thunk(&mut a, set_str_elem_stub_ptr);
 
             let Ok(code) = a.finish() else {
                 return ColdThunkTable::default();
@@ -101,6 +175,8 @@
                 slab_base,
                 get_prop_thunk: (base_ptr as usize) + get_off,
                 set_prop_thunk: (base_ptr as usize) + set_off,
+                get_str_elem_thunk: (base_ptr as usize) + get_str_elem_off,
+                set_str_elem_thunk: (base_ptr as usize) + set_str_elem_off,
                 call_miss_thunk: 0,
                 set_stub_ptr,
             };
@@ -660,5 +736,179 @@
         a.bind_label(slow_exc);
         a.mov_r_imm32(Reg::Rax, 1);
         a.add_ri(Reg::Rsp, 24);
+        a.ret();
+    }
+
+    /// Emit the shared megamorphic `obj[str_key]` cold IC thunk (probes 1024-entry `StrElemStubEntry`
+    /// cache ONLY when all 4 inline ways of `LoopStrElemIcCell` are full, eliminating C-ABI calls in
+    /// megamorphic AST walkers and JSON/SuperJSON traversals!).
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rsi` = `obj_bits` (`TAG_OBJ`),
+    ///   `Rdx` = `key_bits` (`TAG_STR`), `R8` = `cell_ptr: *mut LoopStrElemIcCell`.
+    /// - **Outputs:** `Rax` = loaded `Value::bits()`, or `Value::EMPTY.bits()` to fall back to `jit_get_elem`.
+    fn emit_get_str_elem_thunk(a: &mut Assembler, str_elem_stub_ptr: usize) {
+        let slow = a.create_label();
+        let ov_hit = a.create_label();
+
+        // Probe shared stub cache ONLY when site is already megamorphic (`entries[3].shape_id != -1`)
+        // so monomorphic/small-poly sites populate their 4-way inline IC first!
+        a.cmp_m32_i(Reg::R8, 56, -1);
+        a.jcc(Cc::E, slow);
+
+        a.mov32_rr(Reg::Rcx, Reg::Rsi);
+        a.shl_ri(Reg::Rcx, 6);
+        a.add_rr(Reg::Rcx, Reg::R12);
+        a.movzx_rm16(Reg::Rax, Reg::Rcx, 4);
+        a.test32_ri(Reg::Rax, GET_PROP_KIND_FLAGS_MASK as i32);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::R10, Reg::Rcx, 0); // shape_id
+        a.mov32_rr(Reg::R9, Reg::Rdx); // str_id
+        a.imul32_rri(Reg::R11, Reg::R10, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::R11, Reg::R9);
+        a.and32_ri(Reg::R11, STR_ELEM_STUB_MASK as i32);
+        a.shl_ri(Reg::R11, 4);
+        a.mov_r_imm64(Reg::Rax, str_elem_stub_ptr as u64);
+        a.add_rr(Reg::R11, Reg::Rax);
+
+        a.shl_ri(Reg::R9, 32);
+        a.or_rr(Reg::R9, Reg::R10); // (str_id << 32) | shape_id
+        a.cmp_rm64(Reg::R9, Reg::R11, 0);
+        a.jcc(Cc::Ne, slow);
+        a.mov_rm32(Reg::Rax, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+        a.cmp_rm32(Reg::Rax, Reg::R11, 12); // entry.gc_gen
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::Rax, Reg::R11, 8); // entry.enc
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, ov_hit);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 1, 0);
+        a.ret();
+
+        a.bind_label(ov_hit);
+        a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::R10, Reg::Rcx, 12);
+        a.cmp32_ri(Reg::R10, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R10, 4);
+        a.mov_rm64(Reg::R11, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R10, Reg::R11);
+        a.mov_rm64(Reg::R11, Reg::R10, 8);
+        a.shl_ri(Reg::R11, 3);
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R10, Reg::R10, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::R10, Reg::Rax, 1, 0);
+        a.ret();
+
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        // Rsi = obj_bits, Rdx = key_bits ALREADY intact!
+        a.mov_rr(Reg::Rcx, Reg::R8); // arg4: cell_ptr
+        a.mov_r_imm64(Reg::R8, str_elem_stub_ptr as u64); // arg5: str_elem_stub_ptr
+        a.call_abs(loop_get_str_elem_fill_ic_with_stub as *const () as usize);
+        a.add_ri(Reg::Rsp, 8);
+        a.ret();
+    }
+
+    /// Emit the shared megamorphic `obj[str_key] = val` cold IC thunk (probes 1024-entry
+    /// `SetStrElemStubEntry` cache ONLY when all 4 inline ways of `LoopSetStrElemIcCell` are full,
+    /// handling inline overwrites, inline shape transitions, AND overflow overwrites with ZERO C-ABI!).
+    ///
+    /// ### Register ABI (entry `RSP % 16 == 8` after caller's `call r11`)
+    /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rsi` = `obj_bits` (`TAG_OBJ`),
+    ///   `Rdx` = `key_bits` (`TAG_STR`), `Rcx` = `val_bits`, `R10` = `cell_ptr: *mut LoopSetStrElemIcCell`.
+    /// - **Outputs:** `Rax` = `0` on success, `JIT_EXCEPTION_BITS` on exception (`R12` refreshed).
+    fn emit_set_str_elem_thunk(a: &mut Assembler, set_str_elem_stub_ptr: usize) {
+        let slow = a.create_label();
+        let trans_or_ov = a.create_label();
+        let ov_store = a.create_label();
+        let wb_ret = a.create_label();
+
+        a.cmp_m32_i(Reg::R10, 56, -1);
+        a.jcc(Cc::E, slow);
+
+        a.mov32_rr(Reg::Rdi, Reg::Rsi);
+        a.shl_ri(Reg::Rdi, 6);
+        a.add_rr(Reg::Rdi, Reg::R12);
+        a.movzx_rm16(Reg::Rax, Reg::Rdi, 4);
+        a.test32_ri(Reg::Rax, SET_PROP_KIND_FLAGS_MASK as i32);
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::R8, Reg::Rdi, 0); // shape_id
+        a.mov32_rr(Reg::R9, Reg::Rdx); // str_id
+        a.imul32_rri(Reg::R11, Reg::R8, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::R11, Reg::R9);
+        a.and32_ri(Reg::R11, SET_STR_ELEM_STUB_MASK as i32);
+        a.shl_ri(Reg::R11, 5); // * 32 bytes
+        a.mov_r_imm64(Reg::Rax, set_str_elem_stub_ptr as u64);
+        a.add_rr(Reg::R11, Reg::Rax);
+
+        a.shl_ri(Reg::R9, 32);
+        a.or_rr(Reg::R9, Reg::R8); // (str_id << 32) | shape_id
+        a.cmp_rm64(Reg::R9, Reg::R11, 0);
+        a.jcc(Cc::Ne, slow);
+
+        // Validate combined `valid_epoch == proto_epoch + (total_gc_runs << 32)`
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+        a.shl_ri(Reg::R9, 32);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.add_rr(Reg::R9, Reg::Rax);
+        a.cmp_rm64(Reg::R9, Reg::R11, 16); // entry.valid_epoch
+        a.jcc(Cc::Ne, slow);
+
+        a.mov_rm32(Reg::Rax, Reg::R11, 8); // entry.enc
+        a.test32_ri(Reg::Rax, 0xC000_0000u32 as i32);
+        a.jcc(Cc::Ne, trans_or_ov);
+        a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rcx);
+        a.jmp(wb_ret);
+
+        a.bind_label(trans_or_ov);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, ov_store);
+        // Inline shape transition (`0x4000_0000 | byte_off`)
+        a.mov_rm32(Reg::R8, Reg::R11, 12); // entry.new_shape
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+        a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rcx);
+        a.mov_mr32(Reg::Rdi, 0, Reg::R8);
+        a.sub32_ri(Reg::Rax, 8);
+        a.shr_ri(Reg::Rax, 3);
+        a.mov_mr16(Reg::Rdi, 6, Reg::Rax);
+        a.jmp(wb_ret);
+
+        a.bind_label(ov_store);
+        // Overflow overwrite (`0x8000_0000 | ov_byte_off`; `0xC000_0000` falls back to slow)
+        a.test32_ri(Reg::Rax, 0x4000_0000);
+        a.jcc(Cc::Ne, slow);
+        a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::R8, Reg::Rdi, 12);
+        a.cmp32_ri(Reg::R8, -1);
+        a.jcc(Cc::E, slow);
+        a.shl_ri(Reg::R8, 4);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::R8, Reg::R9);
+        a.mov_rm64(Reg::R9, Reg::R8, 8);
+        a.shl_ri(Reg::R9, 3);
+        a.cmp_rr(Reg::Rax, Reg::R9);
+        a.jcc(Cc::Ae, slow);
+        a.mov_rm64(Reg::R8, Reg::R8, 0);
+        a.mov_mr64_sib(Reg::R8, Reg::Rax, 1, 0, Reg::Rcx);
+
+        a.bind_label(wb_ret);
+        emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R8, Reg::Rax);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.ret();
+
+        a.bind_label(slow);
+        a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        // Rsi = obj_bits, Rdx = key_bits, Rcx = val_bits ALREADY intact!
+        a.mov_rr(Reg::R8, Reg::R10); // arg5: cell_ptr
+        a.mov_r_imm64(Reg::R9, set_str_elem_stub_ptr as u64); // arg6: set_str_elem_stub_ptr
+        a.call_abs(loop_set_str_elem_fill_ic_with_stub as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.add_ri(Reg::Rsp, 8);
         a.ret();
     }

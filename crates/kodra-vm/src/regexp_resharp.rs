@@ -5220,6 +5220,9 @@ impl FrozenDfa {
         } else {
             MAX_FROZEN_TRANS
         };
+        if lazy.state_keys.len() > max_states || lazy.state_keys.len() * stride_pow2 > max_trans {
+            return None;
+        }
         let init_at_0_raw = lazy.get_init_anchored(PrevCtx(minterms.ctx_mask & CTX_AT_START));
         let init_after_0_raw = if anchored_start {
             STATE_DEAD
@@ -5437,14 +5440,48 @@ impl FrozenDfa {
     }
 }
 
-enum DfaBackend {
-    Frozen(FrozenDfa),
-    Lazy(RefCell<LazyDfa>),
-}
+/// Defer eager `FrozenDfa::try_freeze` BFS until a regex's DFA has actually executed this many
+/// times. Keeps 100% O(n) linear-time `LazyDfa` anti-ReDoS protection from call #1 while
+/// eliminating ~15-20% cold-start DFA-freezing overhead on unused/one-shot `new RegExp(...)` calls!
+const LAZY_FREEZE_THRESHOLD: u8 = 4;
 
 struct CompiledDfa {
     minterms: MintermTable,
-    backend: DfaBackend,
+    mode: DfaMode,
+    anchored_start: bool,
+    freeze_eligible: bool,
+    lazy_hits: std::cell::Cell<u8>,
+    frozen: std::cell::OnceCell<Option<FrozenDfa>>,
+    lazy: RefCell<LazyDfa>,
+}
+
+impl CompiledDfa {
+    #[inline(always)]
+    fn get_or_maybe_freeze(&self) -> Option<&FrozenDfa> {
+        if let Some(opt) = self.frozen.get() {
+            return opt.as_ref();
+        }
+        if !self.freeze_eligible {
+            return None;
+        }
+        let hits = self.lazy_hits.get();
+        if hits < LAZY_FREEZE_THRESHOLD {
+            self.lazy_hits.set(hits + 1);
+            return None;
+        }
+        self.freeze_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn freeze_cold(&self) -> Option<&FrozenDfa> {
+        let frozen = match self.lazy.try_borrow_mut() {
+            Ok(mut lazy) => FrozenDfa::try_freeze(&mut lazy, &self.minterms, self.anchored_start),
+            Err(_) => return None,
+        };
+        let _ = self.frozen.set(frozen);
+        self.frozen.get().and_then(|o| o.as_ref())
+    }
 }
 
 struct ReSharpInner {
@@ -5618,21 +5655,18 @@ impl ReSharpEngine {
                     } else {
                         DfaMode::NoMatchOnly
                     };
-                    let mut lazy = LazyDfa::new(mode, arena, root, minterms.num_classes);
-                    let try_freeze_allowed = can_emit_caps
+                    let lazy = LazyDfa::new(mode, arena, root, minterms.num_classes);
+                    let freeze_eligible = can_emit_caps
                         || (summary.anchored_start && mode == DfaMode::NoMatchOnly);
-                    let backend = if try_freeze_allowed {
-                        if let Some(frozen) =
-                            FrozenDfa::try_freeze(&mut lazy, &minterms, summary.anchored_start)
-                        {
-                            DfaBackend::Frozen(frozen)
-                        } else {
-                            DfaBackend::Lazy(RefCell::new(lazy))
-                        }
-                    } else {
-                        DfaBackend::Lazy(RefCell::new(lazy))
-                    };
-                    Some(CompiledDfa { minterms, backend })
+                    Some(CompiledDfa {
+                        minterms,
+                        mode,
+                        anchored_start: summary.anchored_start,
+                        freeze_eligible,
+                        lazy_hits: std::cell::Cell::new(0),
+                        frozen: std::cell::OnceCell::new(),
+                        lazy: RefCell::new(lazy),
+                    })
                 } else {
                     None
                 }
@@ -5643,24 +5677,10 @@ impl ReSharpEngine {
             None
         };
 
-        let is_frozen_full_anchored = matches!(
-            dfa,
-            Some(CompiledDfa {
-                backend: DfaBackend::Frozen(ref f),
-                ..
-            }) if f.mode == DfaMode::FullAnchored
-        );
-        let dfa_is_no_match_only = match dfa {
-            Some(CompiledDfa {
-                backend: DfaBackend::Frozen(ref f),
-                ..
-            }) => f.mode == DfaMode::NoMatchOnly,
-            Some(CompiledDfa {
-                backend: DfaBackend::Lazy(ref c),
-                ..
-            }) => c.borrow().mode == DfaMode::NoMatchOnly,
-            None => false,
-        };
+        let is_frozen_full_anchored = dfa
+            .as_ref()
+            .is_some_and(|d| d.mode == DfaMode::FullAnchored && d.freeze_eligible);
+        let dfa_is_no_match_only = dfa.as_ref().is_some_and(|d| d.mode == DfaMode::NoMatchOnly);
 
         let has_useful_prefilter = prefilter.anchored_start
             || prefilter.min_len > 0
@@ -5701,13 +5721,10 @@ impl ReSharpEngine {
 
     #[inline(always)]
     pub(crate) fn is_frozen_dfa(&self) -> bool {
-        matches!(
-            self.0.dfa,
-            Some(CompiledDfa {
-                backend: DfaBackend::Frozen(_),
-                ..
-            })
-        )
+        self.0.dfa.as_ref().is_some_and(|d| match d.frozen.get() {
+            Some(opt) => opt.is_some(),
+            None => d.freeze_eligible,
+        })
     }
 
     #[inline(always)]
@@ -5786,6 +5803,20 @@ impl ReSharpEngine {
     ) -> ReSharpHybridOutcome {
         self.0.find_ascii_hybrid_spans(bytes, start_pos, sticky, caps_out)
     }
+
+    /// Zero-init hybrid `RE#` execution writing directly into `MaybeUninit<[i32; 64]>` ONLY on
+    /// `ReSharpHybridOutcome::Matched` (0 stack bytes touched on `NoMatch`/`Fallback`/`MatchedStart`).
+    #[inline(always)]
+    pub(crate) fn find_ascii_hybrid_spans_lazy(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) -> ReSharpHybridOutcome {
+        self.0
+            .find_ascii_hybrid_spans_lazy(bytes, start_pos, sticky, caps_buf)
+    }
 }
 
 impl ReSharpInner {
@@ -5805,6 +5836,34 @@ impl ReSharpInner {
         debug_assert!(self.caps_always_none);
         let end_slot = (2 + self.num_captures * 2).min(caps_out.len());
         caps_out[2..end_slot].fill(-1);
+    }
+
+    #[inline(always)]
+    fn write_match_into_spans_uninit(
+        &self,
+        s: usize,
+        e: usize,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) {
+        let p = caps_buf.as_mut_ptr() as *mut i32;
+        // SAFETY: caller guarantees `self.num_captures <= 31`, so `(1 + num_captures) * 2 <= 64`.
+        unsafe {
+            p.write(s as i32);
+            p.add(1).write(e as i32);
+            if self.num_captures == 0 {
+                return;
+            }
+            if self.cap0_whole_match {
+                p.add(2).write(s as i32);
+                p.add(3).write(e as i32);
+                return;
+            }
+            debug_assert!(self.caps_always_none);
+            let end_slot = (2 + self.num_captures * 2).min(64);
+            for k in 2..end_slot {
+                p.add(k).write(-1);
+            }
+        }
     }
 
     #[inline(always)]
@@ -6111,7 +6170,7 @@ impl ReSharpInner {
         let len = bytes.len();
         let mut steps = 0usize;
 
-        if let DfaBackend::Frozen(ref frozen) = compiled.backend {
+        if let Some(frozen) = compiled.get_or_maybe_freeze() {
             let btc = &minterms.byte_to_class;
             if no_match_only_mode || frozen.mode == DfaMode::NoMatchOnly {
                 let rem = len - first_cand;
@@ -6270,10 +6329,7 @@ impl ReSharpInner {
             };
         }
 
-        let DfaBackend::Lazy(ref cell) = compiled.backend else {
-            unreachable!()
-        };
-        let Ok(mut dfa) = cell.try_borrow_mut() else {
+        let Ok(mut dfa) = compiled.lazy.try_borrow_mut() else {
             return ReSharpBoundsOutcome::Fallback;
         };
         if dfa.overflowed {
@@ -6700,6 +6756,63 @@ impl ReSharpInner {
             }
         }
         // Otherwise check LinePrefix / quick reject for anchored patterns without DFA double-scan
+        if matches!(self.prefilter.required, RequiredFactor::LinePrefix { .. }) {
+            if !self.prefilter.check_required(bytes, start_pos, self.cpu) {
+                return ReSharpHybridOutcome::NoMatch;
+            }
+        }
+        ReSharpHybridOutcome::Fallback
+    }
+
+    #[inline(always)]
+    fn find_ascii_hybrid_spans_lazy(
+        &self,
+        bytes: &[u8],
+        start_pos: usize,
+        sticky: bool,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) -> ReSharpHybridOutcome {
+        if start_pos > bytes.len() {
+            return ReSharpHybridOutcome::NoMatch;
+        }
+        if !matches!(self.kernel, FastKernel::None) {
+            return match self.exec_fast_kernel(bytes, start_pos, sticky) {
+                ReSharpBoundsOutcome::Matched(s, e) => {
+                    self.write_match_into_spans_uninit(s, e, caps_buf);
+                    ReSharpHybridOutcome::Matched
+                }
+                ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        let can_emit = self.can_emit_exec_captures();
+        if can_emit {
+            return match self.find_ascii_bounds(bytes, start_pos, sticky) {
+                ReSharpBoundsOutcome::Matched(s, e) => {
+                    self.write_match_into_spans_uninit(s, e, caps_buf);
+                    ReSharpHybridOutcome::Matched
+                }
+                ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+            };
+        }
+        if !self.prefilter.anchored_start && !sticky && !self.dfa_is_no_match_only {
+            if let Some(ref compiled) = self.dfa {
+                let Some(first_cand) =
+                    self.prefilter
+                        .quick_check(bytes, start_pos, false, true, self.cpu)
+                else {
+                    return ReSharpHybridOutcome::NoMatch;
+                };
+                return match self.run_dfa(compiled, bytes, first_cand, false, false) {
+                    ReSharpBoundsOutcome::Matched(s, e) => {
+                        ReSharpHybridOutcome::MatchedStart { start: s, end: e }
+                    }
+                    ReSharpBoundsOutcome::NoMatch => ReSharpHybridOutcome::NoMatch,
+                    ReSharpBoundsOutcome::Fallback => ReSharpHybridOutcome::Fallback,
+                };
+            }
+        }
         if matches!(self.prefilter.required, RequiredFactor::LinePrefix { .. }) {
             if !self.prefilter.check_required(bytes, start_pos, self.cpu) {
                 return ReSharpHybridOutcome::NoMatch;

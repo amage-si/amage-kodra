@@ -156,6 +156,7 @@ fn is_proven_non_nan(func: &TurboFunc, v: ValueId) -> bool {
             | Op::BoxBool { .. }
             | Op::BoxObjPtr { .. }
             | Op::UshrI32ToVal { .. }
+            | Op::StrCharCodeAt { .. }
             | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
             | Op::GenericTypeof { .. }
@@ -237,6 +238,7 @@ fn is_proven_non_nullish(func: &TurboFunc, v: ValueId) -> bool {
             | Op::BoxBool { .. }
             | Op::BoxObjPtr { .. }
             | Op::UshrI32ToVal { .. }
+            | Op::StrCharCodeAt { .. }
             | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
             | Op::GenericTypeof { .. }
@@ -497,9 +499,38 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                     Some(Op::UshrI32ToVal { a, b }) if const_i32(func, b) == Some(0) => {
                         FoldAction::ReplaceWith(a)
                     }
-                    Some(Op::BoxF64 { val: inner }) => match const_f64(func, inner) {
-                        Some(f) => FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f))),
-                        None => FoldAction::None,
+                    Some(Op::BoxF64 { val: inner }) => match def_op(func, inner) {
+                        Some(Op::ConstF64(bits)) => {
+                            FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f64::from_bits(bits))))
+                        }
+                        // Exact TC39 identity: for any two i32 values `x, y`, `|x ± y| <= 2^32 < 2^53`,
+                        // so IEEE-754 f64 add/sub has ZERO rounding and `ToInt32(x ± y) == x.wrapping_add/sub(y)`!
+                        // (Never fold MulF64: `i32 * i32` up to `2^62` loses low bits above `2^53`!)
+                        Some(Op::AddF64 { a, b }) | Some(Op::SubF64 { a, b }) => {
+                            let is_add = matches!(def_op(func, inner), Some(Op::AddF64 { .. }));
+                            let unwrap_i32_operand = |v: ValueId| -> Option<ValueId> {
+                                match def_op(func, v) {
+                                    Some(Op::I32ToF64 { val: raw_i }) => {
+                                        let raw_i = resolve_subst(&subst, raw_i);
+                                        dominates(&idom, func.values[raw_i.idx()].def_block, bb)
+                                            .then_some(raw_i)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let (Some(x), Some(y)) =
+                                (unwrap_i32_operand(a), unwrap_i32_operand(b))
+                            {
+                                FoldAction::RewriteOp(if is_add {
+                                    Op::AddI32Wrap { a: x, b: y }
+                                } else {
+                                    Op::SubI32Wrap { a: x, b: y }
+                                })
+                            } else {
+                                FoldAction::None
+                            }
+                        }
+                        _ => FoldAction::None,
                     },
                     Some(Op::BoxBool { val: inner }) => match const_bool(func, inner) {
                         Some(b) => FoldAction::RewriteOp(Op::ConstI32(i32::from(b))),

@@ -1875,10 +1875,18 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jmp(done);
 
                     self.a.bind_label(str_miss);
-                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    self.a.mov_rr(Reg::Rcx, Reg::R8);
-                    self.a
-                        .call_abs(loop_get_str_elem_fill_ic as *const () as usize);
+                    if self.cold_thunks.get_str_elem_thunk != 0 {
+                        self.a.mov_r_imm64(
+                            Reg::R11,
+                            self.cold_thunks.get_str_elem_thunk as u64,
+                        );
+                        self.a.call_r(Reg::R11);
+                    } else {
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_rr(Reg::Rcx, Reg::R8);
+                        self.a
+                            .call_abs(loop_get_str_elem_fill_ic as *const () as usize);
+                    }
                     self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::Ne, done);
@@ -2248,10 +2256,16 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jmp(done);
 
                 self.a.bind_label(str_miss);
-                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_rr(Reg::Rcx, Reg::R8);
-                self.a
-                    .call_abs(loop_get_str_elem_fill_ic as *const () as usize);
+                if self.cold_thunks.get_str_elem_thunk != 0 {
+                    self.a
+                        .mov_r_imm64(Reg::R11, self.cold_thunks.get_str_elem_thunk as u64);
+                    self.a.call_r(Reg::R11);
+                } else {
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::Rcx, Reg::R8);
+                    self.a
+                        .call_abs(loop_get_str_elem_fill_ic as *const () as usize);
+                }
                 self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                 self.a.jcc(Cc::Ne, done);
@@ -2807,11 +2821,19 @@ impl<'a> LoopEmitter<'a> {
 
                     self.a.bind_label(str_miss);
                     self.emit_clear_cse_and_inline_on_slow(pc);
-                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    self.a.mov_rr(Reg::R8, Reg::R10);
-                    self.a
-                        .call_abs(loop_set_str_elem_fill_ic as *const () as usize);
-                    self.reload_objs_ptr();
+                    if self.cold_thunks.set_str_elem_thunk != 0 {
+                        self.a.mov_r_imm64(
+                            Reg::R11,
+                            self.cold_thunks.set_str_elem_thunk as u64,
+                        );
+                        self.a.call_r(Reg::R11);
+                    } else {
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_rr(Reg::R8, Reg::R10);
+                        self.a
+                            .call_abs(loop_set_str_elem_fill_ic as *const () as usize);
+                        self.reload_objs_ptr();
+                    }
                     self.check_exc(Reg::Rax);
                     self.a.jmp(done);
                 }
@@ -3094,11 +3116,17 @@ impl<'a> LoopEmitter<'a> {
 
                 self.a.bind_label(str_miss);
                 self.emit_clear_cse_and_inline_on_slow(pc);
-                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_rr(Reg::R8, Reg::R10);
-                self.a
-                    .call_abs(loop_set_str_elem_fill_ic as *const () as usize);
-                self.reload_objs_ptr();
+                if self.cold_thunks.set_str_elem_thunk != 0 {
+                    self.a
+                        .mov_r_imm64(Reg::R11, self.cold_thunks.set_str_elem_thunk as u64);
+                    self.a.call_r(Reg::R11);
+                } else {
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::R8, Reg::R10);
+                    self.a
+                        .call_abs(loop_set_str_elem_fill_ic as *const () as usize);
+                    self.reload_objs_ptr();
+                }
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
             }

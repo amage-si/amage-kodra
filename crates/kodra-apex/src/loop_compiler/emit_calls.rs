@@ -100,36 +100,6 @@
     }
 
 impl<'a> LoopEmitter<'a> {
-        fn detect_inline_math(
-            &self,
-            pc: usize,
-            is_method: bool,
-            fn_reg: u16,
-            argc: u8,
-        ) -> Option<InlineMathKind> {
-            let unshifted_fn_reg = fn_reg.wrapping_sub(self.active_reg_base());
-            let ch = self.active_chunk();
-            if let Some(f) = self.inline_stack.last() {
-                detect_inline_math_in_chunk(
-                    ch,
-                    &f.is_jump_target,
-                    pc,
-                    is_method,
-                    unshifted_fn_reg,
-                    argc,
-                )
-            } else {
-                detect_inline_math_in_chunk(
-                    ch,
-                    &self.plan.is_jump_target,
-                    pc,
-                    is_method,
-                    unshifted_fn_reg,
-                    argc,
-                )
-            }
-        }
-
         /// Scan backwards within the current basic block (up to 24 ops) for the `Op::GetProp`
         /// defining `unshifted_fn_reg` and return its property `Atom`.
         fn find_linked_get_prop_atom(&self, pc: usize, fn_reg: u16) -> Option<Atom> {
@@ -156,68 +126,11 @@ impl<'a> LoopEmitter<'a> {
             None
         }
 
-        fn detect_inline_num_pred(
-            &self,
-            pc: usize,
-            is_method: bool,
-            fn_reg: u16,
-            argc: u8,
-        ) -> Option<InlineNumPredKind> {
-            if !is_method || argc != 1 {
-                return None;
-            }
-            let atom = self.find_linked_get_prop_atom(pc, fn_reg)?;
-            match self.vm.interner.resolve(atom) {
-                "isInteger" => Some(InlineNumPredKind::IsInteger),
-                "isSafeInteger" => Some(InlineNumPredKind::IsSafeInteger),
-                "isNaN" => Some(InlineNumPredKind::IsNaN),
-                "isFinite" => Some(InlineNumPredKind::IsFinite),
-                _ => None,
-            }
-        }
-
-        fn detect_inline_dv(
-            &self,
-            pc: usize,
-            is_method: bool,
-            fn_reg: u16,
-            argc: u8,
-        ) -> Option<InlineDvKind> {
-            if !is_method || argc == 0 || argc > 3 {
-                return None;
-            }
-            let atom = self.find_linked_get_prop_atom(pc, fn_reg)?;
-            match (argc, self.vm.interner.resolve(atom)) {
-                (1 | 2, "getUint16") => Some(InlineDvKind::GetUint16),
-                (1 | 2, "getUint32") => Some(InlineDvKind::GetUint32),
-                (1 | 2, "getInt32") => Some(InlineDvKind::GetInt32),
-                (1 | 2, "getFloat64") => Some(InlineDvKind::GetFloat64),
-                (2 | 3, "setUint16") => Some(InlineDvKind::SetUint16),
-                (2 | 3, "setUint32") => Some(InlineDvKind::SetUint32),
-                (2 | 3, "setInt32") => Some(InlineDvKind::SetInt32),
-                (2 | 3, "setFloat64") => Some(InlineDvKind::SetFloat64),
-                _ => None,
-            }
-        }
-
         /// Returns `true` iff `pc` is a `re.exec(str)` call whose destination register `dst` is
         /// EXCLUSIVELY tested for match/no-match (`if (re.exec(s))` or `if (re.exec(s) !== null)`),
         /// enabling zero-allocation `loop_regexp_exec_spans_bool` dispatch!
-        fn detect_dead_exec_result_truthy_only(
-            &self,
-            pc: usize,
-            is_method: bool,
-            dst: u16,
-            fn_reg: u16,
-            argc: u8,
-        ) -> bool {
-            if !is_method || argc != 1 || self.is_captured(dst) {
-                return false;
-            }
-            let Some(atom) = self.find_linked_get_prop_atom(pc, fn_reg) else {
-                return false;
-            };
-            if self.vm.interner.resolve(atom) != "exec" {
+        fn is_dead_exec_result_truthy_only(&self, pc: usize, dst: u16) -> bool {
+            if self.is_captured(dst) {
                 return false;
             }
             let ch = self.active_chunk();
@@ -259,18 +172,12 @@ impl<'a> LoopEmitter<'a> {
                 return false;
             };
 
-            // Verify NO other instruction anywhere in the chunk reads `unshifted_dst`!
-            let max_r = (ch.max_regs as usize)
-                .max(ch.param_count as usize)
-                .max(unshifted_dst as usize + 1);
-            let mut rc = vec![0u32; max_r];
+            // Verify NO other instruction anywhere in the chunk reads `unshifted_dst` (zero alloc!).
             for (q, &ins) in ch.code.iter().enumerate() {
                 if q == allowed_read_pc {
                     continue;
                 }
-                rc.fill(0);
-                count_instr_reads(ins, &mut rc);
-                if rc.get(unshifted_dst as usize).copied().unwrap_or(0) > 0 {
+                if bb_cse::instr_reads_reg(ins, unshifted_dst) {
                     return false;
                 }
             }
@@ -609,29 +516,6 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(ret_false);
             self.a.mov_r_imm64(Reg::Rax, Value::FALSE.bits());
             self.a.jmp(after_inline_fast);
-        }
-
-        fn detect_inline_fast_prim(
-            &self,
-            pc: usize,
-            is_method: bool,
-            fn_reg: u16,
-            argc: u8,
-        ) -> Option<InlineFastPrim> {
-            let atom = self.find_linked_get_prop_atom(pc, fn_reg)?;
-            match (is_method, argc, self.vm.interner.resolve(atom)) {
-                (true, 1, "charCodeAt") => Some(InlineFastPrim::CharCodeAt),
-                (_, 1, "isArray") => Some(InlineFastPrim::IsArray),
-                (true, 1, "at") => Some(InlineFastPrim::ArrAt),
-                (true, 1 | 2, "some") => Some(InlineFastPrim::ArrSome),
-                (true, 1 | 2, "every") => Some(InlineFastPrim::ArrEvery),
-                (true, 1 | 2, "forEach") => Some(InlineFastPrim::ArrForEach),
-                (true, 1 | 2, "map") if is_array_species_clean_at_compile(self.vm) => {
-                    Some(InlineFastPrim::ArrMap)
-                }
-                (true, _, "call") => Some(InlineFastPrim::FnCall),
-                _ => None,
-            }
         }
 
         fn emit_inline_fast_prim(
@@ -1058,30 +942,61 @@ impl<'a> LoopEmitter<'a> {
             let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
             self.call_arena_idx += 1;
 
-            let inline_math = self.detect_inline_math(pc, is_method, fn_reg, argc);
-            let inline_num_pred = if inline_math.is_none() {
-                self.detect_inline_num_pred(pc, is_method, fn_reg, argc)
-            } else {
-                None
-            };
-            let inline_dv = if inline_math.is_none() && inline_num_pred.is_none() {
-                self.detect_inline_dv(pc, is_method, fn_reg, argc)
-            } else {
-                None
-            };
-            let inline_exec_bool = inline_math.is_none()
-                && inline_num_pred.is_none()
-                && inline_dv.is_none()
-                && self.detect_dead_exec_result_truthy_only(pc, is_method, dst, fn_reg, argc);
-            let inline_fast_prim = if inline_math.is_none()
-                && inline_num_pred.is_none()
-                && inline_dv.is_none()
-                && !inline_exec_bool
-            {
-                self.detect_inline_fast_prim(pc, is_method, fn_reg, argc)
-            } else {
-                None
-            };
+            // Single O(1) linked-GetProp classification (replaces 5 redundant BB scans per call site!)
+            let mut inline_math: Option<InlineMathKind> = None;
+            let mut inline_num_pred: Option<InlineNumPredKind> = None;
+            let mut inline_dv: Option<InlineDvKind> = None;
+            let mut inline_exec_bool = false;
+            let mut inline_fast_prim: Option<InlineFastPrim> = None;
+            if let Some(atom) = self.find_linked_get_prop_atom(pc, fn_reg) {
+                if is_method {
+                    match (argc, atom) {
+                        (1, atoms::FLOOR) => inline_math = Some(InlineMathKind::Floor),
+                        (1, atoms::CEIL) => inline_math = Some(InlineMathKind::Ceil),
+                        (1, atoms::TRUNC) => inline_math = Some(InlineMathKind::Trunc),
+                        (1, atoms::ROUND) => inline_math = Some(InlineMathKind::Round),
+                        (1, atoms::ABS) => inline_math = Some(InlineMathKind::Abs),
+                        (1, atoms::SQRT) => inline_math = Some(InlineMathKind::Sqrt),
+                        (2, atoms::IMUL) => inline_math = Some(InlineMathKind::Imul),
+                        _ => match (argc, self.vm.interner.resolve(atom)) {
+                            (2, "min") => inline_math = Some(InlineMathKind::Min),
+                            (2, "max") => inline_math = Some(InlineMathKind::Max),
+                            (1, "isInteger") => inline_num_pred = Some(InlineNumPredKind::IsInteger),
+                            (1, "isSafeInteger") => {
+                                inline_num_pred = Some(InlineNumPredKind::IsSafeInteger)
+                            }
+                            (1, "isNaN") => inline_num_pred = Some(InlineNumPredKind::IsNaN),
+                            (1, "isFinite") => inline_num_pred = Some(InlineNumPredKind::IsFinite),
+                            (1 | 2, "getUint16") => inline_dv = Some(InlineDvKind::GetUint16),
+                            (1 | 2, "getUint32") => inline_dv = Some(InlineDvKind::GetUint32),
+                            (1 | 2, "getInt32") => inline_dv = Some(InlineDvKind::GetInt32),
+                            (1 | 2, "getFloat64") => inline_dv = Some(InlineDvKind::GetFloat64),
+                            (2 | 3, "setUint16") => inline_dv = Some(InlineDvKind::SetUint16),
+                            (2 | 3, "setUint32") => inline_dv = Some(InlineDvKind::SetUint32),
+                            (2 | 3, "setInt32") => inline_dv = Some(InlineDvKind::SetInt32),
+                            (2 | 3, "setFloat64") => inline_dv = Some(InlineDvKind::SetFloat64),
+                            (1, "exec") => {
+                                inline_exec_bool = self.is_dead_exec_result_truthy_only(pc, dst);
+                            }
+                            (1, "charCodeAt") => inline_fast_prim = Some(InlineFastPrim::CharCodeAt),
+                            (1, "isArray") => inline_fast_prim = Some(InlineFastPrim::IsArray),
+                            (1, "at") => inline_fast_prim = Some(InlineFastPrim::ArrAt),
+                            (1 | 2, "some") => inline_fast_prim = Some(InlineFastPrim::ArrSome),
+                            (1 | 2, "every") => inline_fast_prim = Some(InlineFastPrim::ArrEvery),
+                            (1 | 2, "forEach") => {
+                                inline_fast_prim = Some(InlineFastPrim::ArrForEach)
+                            }
+                            (1 | 2, "map") if is_array_species_clean_at_compile(self.vm) => {
+                                inline_fast_prim = Some(InlineFastPrim::ArrMap);
+                            }
+                            (_, "call") => inline_fast_prim = Some(InlineFastPrim::FnCall),
+                            _ => {}
+                        },
+                    }
+                } else if argc == 1 && self.vm.interner.resolve(atom) == "isArray" {
+                    inline_fast_prim = Some(InlineFastPrim::IsArray);
+                }
+            }
             let is_self_call_candidate = self.detect_possible_self_call(pc, is_method, fn_reg);
             let has_fixed_native =
                 (is_method && argc <= 3) || (!is_method && (argc == 1 || argc == 2));
@@ -1258,6 +1173,76 @@ impl<'a> LoopEmitter<'a> {
                         self.a.imul32_rr(Reg::R9, Reg::R10);
                         self.box_int_zext(Reg::Rax, Reg::R9);
                         self.a.jmp(after_inline_fast);
+                    }
+                    InlineMathKind::Min | InlineMathKind::Max => {
+                        let is_max = mk == InlineMathKind::Max;
+                        let try_f64 = self.a.create_label();
+                        let ret_nan = self.a.create_label();
+                        let a_gt_b = self.a.create_label();
+                        let a_lt_b = self.a.create_label();
+                        let eq_nonzero = self.a.create_label();
+                        let eq_pos_zero = self.a.create_label();
+
+                        // Hot 7-insn `TAG_INT x TAG_INT` fast path!
+                        self.a.mov_rm64(Reg::Rax, Reg::R13, args_disp);
+                        self.a.mov_rm64(Reg::Rdx, Reg::R13, args_disp + 8);
+                        self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                        self.a.shr_ri(Reg::Rcx, 48);
+                        self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                        self.a.jcc(Cc::Ne, try_f64);
+                        self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                        self.a.shr_ri(Reg::Rcx, 48);
+                        self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                        self.a.jcc(Cc::Ne, try_f64);
+                        self.a.cmp32_rr(Reg::Rax, Reg::Rdx);
+                        self.a.cmovcc(
+                            if is_max { Cc::L } else { Cc::G },
+                            Reg::Rax,
+                            Reg::Rdx,
+                        );
+                        self.a.jmp(after_inline_fast);
+
+                        // Cold inline SSE2 `f64`/mixed path (exact ES2023 `-0.0` & `NaN`, 0 C-ABI!)
+                        self.a.enter_cold();
+                        self.a.bind_label(try_f64);
+                        self.a.mov_rr(Reg::R9, Reg::Rax);
+                        self.a.mov_rr(Reg::R10, Reg::Rdx);
+                        self.emit_unbox_num_to_xmm(Xmm::Xmm0, Reg::R9, Reg::Rcx, false, slow_call);
+                        self.emit_unbox_num_to_xmm(Xmm::Xmm1, Reg::R10, Reg::Rcx, false, slow_call);
+                        self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                        self.a.jp(ret_nan);
+                        self.a.jcc(Cc::A, a_gt_b);
+                        self.a.jcc(Cc::B, a_lt_b);
+                        // Equal: preserve `-0.0` for `min(+0, -0)` and `+0` for `max(+0, -0)`!
+                        self.a.movq_r64_xmm(Reg::Rax, Xmm::Xmm0);
+                        self.a.movq_r64_xmm(Reg::Rdx, Xmm::Xmm1);
+                        self.a.mov_r_imm64(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFFu64);
+                        self.a.test_rr(Reg::Rax, Reg::Rcx);
+                        self.a.jcc(Cc::Ne, eq_nonzero);
+                        if is_max {
+                            self.a.and_rr(Reg::Rax, Reg::Rdx);
+                        } else {
+                            self.a.or_rr(Reg::Rax, Reg::Rdx);
+                        }
+                        self.a.test_rr(Reg::Rax, Reg::Rax);
+                        self.a.jcc(Cc::E, eq_pos_zero);
+                        self.a.jmp(after_inline_fast); // `-0.0` bits!
+                        self.a.bind_label(eq_pos_zero);
+                        self.a.mov_r_imm64(Reg::Rax, TAG_INT);
+                        self.a.jmp(after_inline_fast);
+                        self.a.bind_label(eq_nonzero);
+                        self.a.mov_rr(Reg::Rax, Reg::R9);
+                        self.a.jmp(after_inline_fast);
+                        self.a.bind_label(a_gt_b);
+                        self.a.mov_rr(Reg::Rax, if is_max { Reg::R9 } else { Reg::R10 });
+                        self.a.jmp(after_inline_fast);
+                        self.a.bind_label(a_lt_b);
+                        self.a.mov_rr(Reg::Rax, if is_max { Reg::R10 } else { Reg::R9 });
+                        self.a.jmp(after_inline_fast);
+                        self.a.bind_label(ret_nan);
+                        self.a.mov_r_imm64(Reg::Rax, Value::NAN.bits());
+                        self.a.jmp(after_inline_fast);
+                        self.a.leave_cold();
                     }
                 }
                 self.a.bind_label(not_inline_math);
@@ -2148,6 +2133,8 @@ impl<'a> LoopEmitter<'a> {
             // Check if this is a zero-guard depth-2 `this.method()` where the enclosing depth-1
             // branch ALREADY proved `this`'s exact shape AND `proto_epoch`!
             let mut has_miss_jump = true;
+            let mut inline_shape_cell_ptr: Option<*mut LoopInlineShapeCell> = None;
+            let mut recv_cse_mono_branch: Option<usize> = None;
             let all_recv_shape = site
                 .branches
                 .iter()
@@ -2267,6 +2254,12 @@ impl<'a> LoopEmitter<'a> {
                 };
 
                 if let Some((slot, n, way_br)) = live_recv_cse {
+                    if n == 1 {
+                        recv_cse_mono_branch = Some(way_br[0]);
+                        if way_br[0] == usize::MAX {
+                            self.built_recv_cse_reqs.insert(call_pc, None);
+                        }
+                    }
                     let slot_off = self.cse_off + (slot as i32) * 16;
                     self.a.mov_rm64(Reg::Rdx, Reg::Rsp, slot_off);
                     self.a.test_rr(Reg::Rdx, Reg::Rdx);
@@ -2330,8 +2323,27 @@ impl<'a> LoopEmitter<'a> {
                         else {
                             unreachable!();
                         };
-                        self.a.cmp32_ri(Reg::Rax, recv_shape as i32);
-                        self.a.jcc(Cc::Ne, miss_lbl);
+                        if depth == 0 {
+                            debug_assert!(
+                                self.inline_shape_arena_idx < self.inline_shape_arena_len
+                            );
+                            let scell = unsafe {
+                                &mut *self
+                                    .inline_shape_arena_ptr
+                                    .add(self.inline_shape_arena_idx)
+                            };
+                            self.inline_shape_arena_idx += 1;
+                            scell.valid_shape = recv_shape;
+                            scell.req_ptr = std::ptr::null();
+                            let scell_ptr = scell as *mut LoopInlineShapeCell;
+                            inline_shape_cell_ptr = Some(scell_ptr);
+                            self.a.mov_r_imm64(Reg::R8, scell_ptr as u64);
+                            self.a.cmp_rm32(Reg::Rax, Reg::R8, 0);
+                            self.a.jcc(Cc::Ne, miss_lbl);
+                        } else {
+                            self.a.cmp32_ri(Reg::Rax, recv_shape as i32);
+                            self.a.jcc(Cc::Ne, miss_lbl);
+                        }
                         // Falls straight into `branch_lbls[0]`!
                     } else {
                         for (i, br) in site.branches.iter().enumerate() {
@@ -2391,8 +2403,25 @@ impl<'a> LoopEmitter<'a> {
                         unreachable!();
                     };
                     let next_chk = self.a.create_label();
-                    self.a.cmp32_ri(Reg::R9, recv_shape as i32);
-                    self.a.jcc(Cc::Ne, next_chk);
+                    if depth == 0 && site.branches.len() == 1 {
+                        debug_assert!(self.inline_shape_arena_idx < self.inline_shape_arena_len);
+                        let scell = unsafe {
+                            &mut *self
+                                .inline_shape_arena_ptr
+                                .add(self.inline_shape_arena_idx)
+                        };
+                        self.inline_shape_arena_idx += 1;
+                        scell.valid_shape = recv_shape;
+                        scell.req_ptr = std::ptr::null();
+                        let scell_ptr = scell as *mut LoopInlineShapeCell;
+                        inline_shape_cell_ptr = Some(scell_ptr);
+                        self.a.mov_r_imm64(Reg::R11, scell_ptr as u64);
+                        self.a.cmp_rm32(Reg::R9, Reg::R11, 0);
+                        self.a.jcc(Cc::Ne, next_chk);
+                    } else {
+                        self.a.cmp32_ri(Reg::R9, recv_shape as i32);
+                        self.a.jcc(Cc::Ne, next_chk);
+                    }
                     self.a.cmp32_ri(Reg::R8, br.callee_chunk_idx as i32);
                     self.a.jcc(Cc::Ne, next_chk);
                     if br.dynamic_uv {
@@ -2731,6 +2760,8 @@ impl<'a> LoopEmitter<'a> {
                     rhs_const_i32: hints.rhs_const_i32,
                     strict_eq_interned_str_pc: hints.strict_eq_interned_str_pc,
                     call_arg_f64_mask: hints.call_arg_f64_mask,
+                    folded_this_props: Vec::new(),
+                    folded_depth2_calls: Vec::new(),
                 });
 
                 let ee_opt = br.early_exit;
@@ -2924,6 +2955,7 @@ impl<'a> LoopEmitter<'a> {
                                         self.vm, sh_id, atom,
                                     )?;
                                     Some((
+                                        atom,
                                         kind,
                                         frame.this_off,
                                         frame.this_ptr_off,
@@ -2937,6 +2969,7 @@ impl<'a> LoopEmitter<'a> {
                             })
                         };
                         if let Some((
+                            atom,
                             kind,
                             f_this_off,
                             f_ptr_off,
@@ -2945,6 +2978,12 @@ impl<'a> LoopEmitter<'a> {
                             f_exp_epoch,
                         )) = fold_info
                         {
+                            {
+                                let f = self.inline_stack.last_mut().unwrap();
+                                if !f.folded_this_props.contains(&(atom, kind)) {
+                                    f.folded_this_props.push((atom, kind));
+                                }
+                            }
                             self.emit_known_this_get_prop(
                                 cpc,
                                 ins.dst.wrapping_add(br.reg_base),
@@ -3125,6 +3164,7 @@ impl<'a> LoopEmitter<'a> {
                         }
                         Op::Call | Op::CallThis => {
                             let is_math = detect_inline_math_in_chunk(
+                                self.vm,
                                 callee_ch,
                                 &frame.is_jump_target,
                                 cpc,
@@ -3177,7 +3217,52 @@ impl<'a> LoopEmitter<'a> {
                 // Implicit fallthrough -> return undefined
                 self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
                 self.a.bind_label(ret_lbl);
-                self.inline_stack.pop();
+                let finished_frame = self.inline_stack.pop().unwrap();
+
+                let record_inline_req = (bi == 0 && inline_shape_cell_ptr.is_some())
+                    || (depth2_known_this_hit.is_some() && bi == 0)
+                    || (recv_cse_mono_branch == Some(bi));
+                if record_inline_req {
+                    let (method_atom, require_plain_kind, exp_epoch) = match br.guard {
+                        InlineGuard::ReceiverShapeMethod {
+                            method_atom,
+                            expected_proto_epoch,
+                            ..
+                        } => (
+                            Some(method_atom),
+                            bb_cse::is_special_prop(method_atom),
+                            expected_proto_epoch,
+                        ),
+                        InlineGuard::CalleeChunkAndRecvShape { .. } => {
+                            (None, false, self.plan.snapshot_proto_epoch)
+                        }
+                        _ => (None, false, self.plan.snapshot_proto_epoch),
+                    };
+                    let req = InlineShapeReq {
+                        method_atom,
+                        require_plain_kind,
+                        callee_chunk_idx: br.callee_chunk_idx,
+                        dynamic_uv: br.dynamic_uv,
+                        closed_uv_ids: br.closed_uv_ids.clone(),
+                        expected_proto_epoch: exp_epoch,
+                        known_this_props: finished_frame.folded_this_props,
+                        depth2_this_calls: finished_frame.folded_depth2_calls,
+                    };
+                    if depth2_known_this_hit.is_some() && bi == 0 {
+                        if let Some(parent) = self.inline_stack.last_mut() {
+                            parent.folded_depth2_calls.push(req);
+                        }
+                    } else if recv_cse_mono_branch == Some(bi) {
+                        self.built_recv_cse_reqs.insert(call_pc, Some(req));
+                    } else if let Some(scell_ptr) = inline_shape_cell_ptr {
+                        let boxed = Box::new(req);
+                        let req_ptr: *const InlineShapeReq = &*boxed;
+                        self.built_inline_reqs.push(boxed);
+                        unsafe {
+                            (*scell_ptr).req_ptr = req_ptr;
+                        }
+                    }
+                }
 
                 if bi + 1 < site.branches.len() {
                     self.a.jmp(after_inline);
@@ -3194,6 +3279,16 @@ impl<'a> LoopEmitter<'a> {
                 self.a.enter_cold();
                 self.a.bind_label(miss_lbl);
                 self.emit_clear_cse_and_inline_on_slow(call_pc);
+                if let Some(scell_ptr) = inline_shape_cell_ptr {
+                    self.load_reg_raw(Reg::Rsi, shifted_arg_base);
+                    if self.may_be_u48(shifted_arg_base) {
+                        self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm64(Reg::Rdx, scell_ptr as u64);
+                    self.a
+                        .call_abs(loop_try_heal_inline_shape as *const () as usize);
+                }
 
                 if let (Some(gpc), Some(gic)) = (site.fused_get_prop_pc, site.fused_get_prop_ic_idx)
                 {
@@ -3832,6 +3927,8 @@ impl<'a> LoopEmitter<'a> {
             let mut construct_arena = vec![ConstructIcCell::EMPTY; 64].into_boxed_slice();
             let mut super_arena = vec![LoopSuperIcCell::EMPTY; 64].into_boxed_slice();
             let mut fused_re_arena: Box<[LoopFusedRegExpCell]> = Vec::new().into_boxed_slice();
+            let mut cse_group_arena = vec![LoopCseGroupCell::EMPTY; 32].into_boxed_slice();
+            let mut inline_shape_arena = vec![LoopInlineShapeCell::EMPTY; 32].into_boxed_slice();
             let mut str_switch_arena: Box<[LoopStrSwitchCell]> = Vec::new().into_boxed_slice();
 
             let objects_ptr_fixed = vm.heap.objects.is_fixed_mmap()
@@ -3917,6 +4014,19 @@ impl<'a> LoopEmitter<'a> {
                 fused_re_arena_ptr: fused_re_arena.as_mut_ptr(),
                 fused_re_arena_idx: 0,
                 fused_re_arena_len: 0,
+                fused_cca_arena_ptr: std::ptr::null_mut(),
+                fused_cca_arena_idx: 0,
+                fused_cca_arena_len: 0,
+                cse_group_arena_ptr: cse_group_arena.as_mut_ptr(),
+                cse_group_arena_idx: 0,
+                cse_group_arena_len: 32,
+                inline_shape_arena_ptr: inline_shape_arena.as_mut_ptr(),
+                inline_shape_arena_idx: 0,
+                inline_shape_arena_len: 32,
+                pending_cse_groups: Vec::new(),
+                built_cse_descs: Vec::new(),
+                built_inline_reqs: Vec::new(),
+                built_recv_cse_reqs: FxHashMap::default(),
                 str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
                 str_switch_arena_idx: 0,
                 str_switch_arena_len: 0,
@@ -3942,6 +4052,10 @@ impl<'a> LoopEmitter<'a> {
             state.instanceof_ics.push(instanceof_arena);
             state.construct_ics.push(construct_arena);
             state.super_ics.push(super_arena);
+            state.cse_group_cells.push(cse_group_arena);
+            state.cse_group_descs.extend(emitter.built_cse_descs);
+            state.inline_shape_cells.push(inline_shape_arena);
+            state.inline_shape_reqs.extend(emitter.built_inline_reqs);
 
             let func: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(entry_ptr) };
             (func, closed_branches)

@@ -66,6 +66,15 @@ pub fn optimize(func: &mut TurboFunc) {
         simplify_block_params_changed(func);
         merge_linear_blocks(func);
     }
+    if crate::pea::run_lazy_empty_array(func) > 0 {
+        gvn_and_guards(func);
+        crate::fold::fold_constants(func);
+        simplify_block_params_changed(func);
+        merge_linear_blocks(func);
+        crate::pea::run_pea(func);
+        simplify_block_params_changed(func);
+        merge_linear_blocks(func);
+    }
     compute_loops(func);
     licm(func);
     // Second GVN + Sink exit-only boxes + strip un-specialized GetElemGeneric deopt snapshots + DCE!
@@ -252,6 +261,7 @@ fn unwrap_deopt_boxes(func: &mut TurboFunc) {
                             }
                         }
                     }
+                    crate::ir::VirtualDeoptKind::LazyEmptyArray { .. } => {}
                 }
             }
         }
@@ -712,12 +722,50 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         reachable[bb.idx()] = true;
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ParamKind {
         Unknown,
+        /// Proven non-negative 31-bit integer (`0..=i32::MAX`): compatible with BOTH `Int32` and `Uint32`!
+        NonNegInt32,
         Int32,
+        /// Unsigned 32-bit integer (`0..=u32::MAX`, e.g. `>>> 0` hash accumulator).
+        Uint32,
         Float64,
         NotNumeric,
+    }
+
+    // Collect values forbidden from `Uint32` unboxing (used as `this_val` or in `deopt_mat_plans`).
+    let mut forbid_u32: FxHashSet<ValueId> = FxHashSet::default();
+    for (did, ds) in func.deopts.iter().enumerate() {
+        if ds.this_val.is_valid() {
+            forbid_u32.insert(ds.this_val);
+        }
+        if let Some(plan) = func.deopt_mat_plans.get(did) {
+            for obj in plan {
+                match &obj.kind {
+                    crate::ir::VirtualDeoptKind::PlainObject => {}
+                    crate::ir::VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                        for fv in fields {
+                            if let crate::ir::DeoptMatVal::Ssa(v) = *fv {
+                                forbid_u32.insert(v);
+                            }
+                        }
+                    }
+                    crate::ir::VirtualDeoptKind::DenseArray { elems } => {
+                        for ev in elems {
+                            if let crate::ir::DeoptMatVal::Ssa(v) = *ev {
+                                forbid_u32.insert(v);
+                            }
+                        }
+                    }
+                    crate::ir::VirtualDeoptKind::LazyEmptyArray { src } => {
+                        if let crate::ir::DeoptMatVal::Ssa(v) = *src {
+                            forbid_u32.insert(v);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 1. Collect all Tagged BlockParams and their incoming edge argument lists.
@@ -745,14 +793,31 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         return false;
     }
 
+    let is_const_zero_i32 = |v: ValueId| -> bool { matches!(def_op(func, v), Some(Op::ConstI32(0))) };
+    let is_u32_f64_const = |v: ValueId| -> Option<u32> {
+        if let Some(Op::ConstF64(bits)) = def_op(func, v) {
+            if bits == (-0.0f64).to_bits() {
+                return None;
+            }
+            let f = f64::from_bits(bits);
+            if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= (u32::MAX as f64) {
+                return Some(f as u32);
+            }
+        }
+        None
+    };
+
     // 2. Fixed-point lattice propagation over mutually recursive BlockParams!
-    //    Lattice order: Unknown < Int32 < Float64 < NotNumeric.
     let join = |a: ParamKind, b: ParamKind| -> ParamKind {
+        use ParamKind::*;
         match (a, b) {
-            (ParamKind::NotNumeric, _) | (_, ParamKind::NotNumeric) => ParamKind::NotNumeric,
-            (ParamKind::Unknown, x) | (x, ParamKind::Unknown) => x,
-            (ParamKind::Float64, _) | (_, ParamKind::Float64) => ParamKind::Float64,
-            (ParamKind::Int32, ParamKind::Int32) => ParamKind::Int32,
+            (NotNumeric, _) | (_, NotNumeric) => NotNumeric,
+            (Unknown, x) | (x, Unknown) => x,
+            (Float64, _) | (_, Float64) => Float64,
+            (NonNegInt32, x) | (x, NonNegInt32) => x,
+            (Int32, Int32) => Int32,
+            (Uint32, Uint32) => Uint32,
+            (Int32, Uint32) | (Uint32, Int32) => Float64,
         }
     };
     for _iter in 0..16 {
@@ -767,12 +832,34 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                     pk
                 } else {
                     match def_op(func, arg) {
-                        Some(Op::BoxI32 { .. }) => ParamKind::Int32,
-                        Some(Op::BoxF64 { .. }) => ParamKind::Float64,
+                        Some(Op::BoxI32 { val: inner }) => {
+                            if matches!(def_op(func, inner), Some(Op::ConstI32(c)) if c >= 0) {
+                                ParamKind::NonNegInt32
+                            } else {
+                                ParamKind::Int32
+                            }
+                        }
+                        Some(Op::UshrI32ToVal { b, .. }) if is_const_zero_i32(b) => {
+                            if forbid_u32.contains(&pval) {
+                                ParamKind::Float64
+                            } else {
+                                ParamKind::Uint32
+                            }
+                        }
+                        Some(Op::BoxF64 { val: inner }) => {
+                            if is_u32_f64_const(inner).is_some() && !forbid_u32.contains(&pval) {
+                                ParamKind::Uint32
+                            } else {
+                                ParamKind::Float64
+                            }
+                        }
                         _ => ParamKind::NotNumeric,
                     }
                 };
                 k = join(k, ak);
+            }
+            if k == ParamKind::Uint32 && forbid_u32.contains(&pval) {
+                k = ParamKind::Float64;
             }
             if param_kind[&pval] != k {
                 param_kind.insert(pval, k);
@@ -784,19 +871,59 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         }
     }
 
-    // 3. Allocate fresh unboxed BlockParams for all surviving `Int32` / `Float64` params first,
-    //    and repurpose the old `pval` as `BoxI32/BoxF64(unboxed)` at the start of its block!
-    let mut unboxed_of: FxHashMap<ValueId, (ValueId, Repr)> = FxHashMap::default();
+    // Demote any `Uint32` param that has NO `UshrI32ToVal` incoming edge (i.e. pure `BoxF64`
+    // integer constants like `0.0`, `1.0`) back to `Float64` so we don't emit needless `UshrI32ToVal`!
+    let mut has_ushr_edge: FxHashSet<ValueId> = FxHashSet::default();
+    for &(_, _, pval, ref inc) in &all_params {
+        if inc
+            .iter()
+            .any(|&a| matches!(def_op(func, a), Some(Op::UshrI32ToVal { b, .. }) if is_const_zero_i32(b)))
+        {
+            has_ushr_edge.insert(pval);
+        }
+    }
+    let mut u32_seeded = has_ushr_edge;
+    for _ in 0..8 {
+        let mut grew = false;
+        for &(_, _, pval, ref inc) in &all_params {
+            if param_kind[&pval] == ParamKind::Uint32
+                && !u32_seeded.contains(&pval)
+                && inc.iter().any(|a| u32_seeded.contains(a))
+            {
+                u32_seeded.insert(pval);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for &(_, _, pval, _) in &all_params {
+        if param_kind[&pval] == ParamKind::Uint32 && !u32_seeded.contains(&pval) {
+            param_kind.insert(pval, ParamKind::Float64);
+        }
+    }
+
+    // 3. Allocate fresh unboxed BlockParams for all surviving `Int32` / `Uint32` / `Float64` params,
+    //    and repurpose the old `pval` as `BoxI32` / `UshrI32ToVal(_, 0)` / `BoxF64` at block start!
+    let mut unboxed_of: FxHashMap<ValueId, (ValueId, ParamKind)> = FxHashMap::default();
+    let mut u32_params: Vec<(BlockId, ValueId, ValueId, InstId, InstId)> = Vec::new();
     for &(bb, pi, pval, _) in &all_params {
-        let new_repr = match param_kind[&pval] {
-            ParamKind::Int32 => Repr::Int32,
-            ParamKind::Float64 => Repr::Float64,
+        let eff_kind = match param_kind[&pval] {
+            ParamKind::NonNegInt32 | ParamKind::Int32 => ParamKind::Int32,
+            ParamKind::Uint32 => ParamKind::Uint32,
+            ParamKind::Float64 => ParamKind::Float64,
             _ => continue,
         };
-        let new_ty = if new_repr == Repr::Int32 {
-            ValueType::Int32
-        } else {
-            ValueType::Number
+        let new_repr = match eff_kind {
+            ParamKind::Int32 | ParamKind::Uint32 => Repr::Int32,
+            ParamKind::Float64 => Repr::Float64,
+            _ => unreachable!(),
+        };
+        let new_ty = match eff_kind {
+            ParamKind::Int32 => ValueType::Int32,
+            ParamKind::Uint32 | ParamKind::Float64 => ValueType::Number,
+            _ => unreachable!(),
         };
         let unboxed_param = ValueId(func.values.len() as u32);
         func.values.push(crate::ir::ValueInfo {
@@ -808,23 +935,55 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         });
         func.blocks[bb.idx()].params[pi] = unboxed_param;
 
-        let box_op = if new_repr == Repr::Int32 {
-            Op::BoxI32 { val: unboxed_param }
-        } else {
-            Op::BoxF64 { val: unboxed_param }
-        };
-        let box_iid = InstId(func.insts.len() as u32);
         let pc = func.blocks[bb.idx()].bytecode_pc;
-        func.insts.push(crate::ir::Inst {
-            op: box_op,
-            result: pval,
-            bytecode_pc: pc,
-        });
-        func.values[pval.idx()].def_inst = box_iid;
-        func.values[pval.idx()].param_index = u16::MAX;
-        func.values[pval.idx()].ty = new_ty;
-        func.blocks[bb.idx()].insts.insert(0, box_iid);
-        unboxed_of.insert(pval, (unboxed_param, new_repr));
+        if eff_kind == ParamKind::Uint32 {
+            let zero_iid = InstId(func.insts.len() as u32);
+            let zero_val = ValueId(func.values.len() as u32);
+            func.values.push(crate::ir::ValueInfo {
+                repr: Repr::Int32,
+                ty: ValueType::Int32,
+                def_inst: zero_iid,
+                def_block: bb,
+                param_index: u16::MAX,
+            });
+            func.insts.push(crate::ir::Inst {
+                op: Op::ConstI32(0),
+                result: zero_val,
+                bytecode_pc: pc,
+            });
+            let box_iid = InstId(func.insts.len() as u32);
+            func.insts.push(crate::ir::Inst {
+                op: Op::UshrI32ToVal {
+                    a: unboxed_param,
+                    b: zero_val,
+                },
+                result: pval,
+                bytecode_pc: pc,
+            });
+            func.values[pval.idx()].def_inst = box_iid;
+            func.values[pval.idx()].param_index = u16::MAX;
+            func.values[pval.idx()].ty = ValueType::Number;
+            func.blocks[bb.idx()].insts.insert(0, box_iid);
+            func.blocks[bb.idx()].insts.insert(0, zero_iid);
+            u32_params.push((bb, pval, unboxed_param, zero_iid, box_iid));
+        } else {
+            let box_op = if eff_kind == ParamKind::Int32 {
+                Op::BoxI32 { val: unboxed_param }
+            } else {
+                Op::BoxF64 { val: unboxed_param }
+            };
+            let box_iid = InstId(func.insts.len() as u32);
+            func.insts.push(crate::ir::Inst {
+                op: box_op,
+                result: pval,
+                bytecode_pc: pc,
+            });
+            func.values[pval.idx()].def_inst = box_iid;
+            func.values[pval.idx()].param_index = u16::MAX;
+            func.values[pval.idx()].ty = new_ty;
+            func.blocks[bb.idx()].insts.insert(0, box_iid);
+        }
+        unboxed_of.insert(pval, (unboxed_param, eff_kind));
     }
 
     if unboxed_of.is_empty() {
@@ -833,7 +992,7 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
 
     // 4. Rewrite every incoming edge argument for all unboxed params!
     for &(bb, pi, pval, _) in &all_params {
-        let Some(&(_unboxed_param, new_repr)) = unboxed_of.get(&pval) else {
+        let Some(&(_unboxed_param, eff_kind)) = unboxed_of.get(&pval) else {
             continue;
         };
         let pc = func.blocks[bb.idx()].bytecode_pc;
@@ -847,11 +1006,11 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
             };
             let unwrap_arg = |f: &mut TurboFunc, arg: ValueId| -> ValueId {
                 // If `arg` was itself one of the unboxed BlockParams, its `def_inst` is now
-                // `BoxI32(u)` or `BoxF64(u)` — handled uniformly right here!
+                // `BoxI32(u)`, `UshrI32ToVal(u, 0)`, or `BoxF64(u)` — handled uniformly right here!
                 let di = f.values[arg.idx()].def_inst;
                 match f.insts[di.idx()].op {
                     Op::BoxI32 { val: inner } => {
-                        if new_repr == Repr::Int32 {
+                        if matches!(eff_kind, ParamKind::Int32 | ParamKind::Uint32) {
                             inner
                         } else {
                             let iv = f.values[inner.idx()];
@@ -868,7 +1027,29 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                             insert_before_terminator(f, pred, Op::I32ToF64 { val: inner }, pc)
                         }
                     }
-                    Op::BoxF64 { val: inner } => inner,
+                    Op::UshrI32ToVal { a, .. } => {
+                        debug_assert_eq!(eff_kind, ParamKind::Uint32);
+                        a
+                    }
+                    Op::BoxF64 { val: inner } => {
+                        if eff_kind == ParamKind::Uint32 {
+                            let iv = f.values[inner.idx()];
+                            if iv.def_inst != InstId::INVALID {
+                                if let Op::ConstF64(bits) = f.insts[iv.def_inst.idx()].op {
+                                    let u = f64::from_bits(bits) as u32;
+                                    return insert_before_terminator(
+                                        f,
+                                        pred,
+                                        Op::ConstI32(u as i32),
+                                        pc,
+                                    );
+                                }
+                            }
+                            unreachable!("verified Uint32 BoxF64 arg is u32 integer constant")
+                        } else {
+                            inner
+                        }
+                    }
                     _ => unreachable!("verified all incoming args are boxed numeric"),
                 }
             };
@@ -921,6 +1102,112 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    // 5. For every unboxed `Uint32` loop phi:
+    //    - Rewrite `DeoptState` entries `(vreg, pval)` -> `(vreg, unboxed_param)` AND loop-latch
+    //      `UshrI32ToVal(a, 0)` entries -> `(vreg, a)` + `mark_deopt_vreg_u32` so `GcSafepoint`
+    //      never keeps `UshrI32ToVal` alive inside the hot loop!
+    //    - Fold `TruncToI32(pval)` -> `unboxed_param` immediately.
+    //    - If every remaining use of `pval` resides in a single lower-loop-depth block `exit_bb`
+    //      (e.g. `return h` after the hash loop!), sink `ConstI32(0)` + `UshrI32ToVal` into `exit_bb`
+    //      so ZERO `UshrI32ToVal` / 50%-mispredicted sign branches run inside the loop!
+    if !u32_params.is_empty() {
+        let mut u32_deopt_rewrites: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        for &(_bb, pval, unboxed_param, _, _) in &u32_params {
+            u32_deopt_rewrites.insert(pval, unboxed_param);
+        }
+        for &(_, _, pval, ref inc) in &all_params {
+            if param_kind[&pval] == ParamKind::Uint32 {
+                for &arg in inc {
+                    if let Some(Op::UshrI32ToVal { a, b }) = def_op(func, arg) {
+                        if matches!(def_op(func, b), Some(Op::ConstI32(0))) && !forbid_u32.contains(&arg) {
+                            u32_deopt_rewrites.insert(arg, a);
+                        }
+                    }
+                }
+            }
+        }
+        for did in 0..func.deopts.len() {
+            let mut marked_vregs: Vec<u16> = Vec::new();
+            for (vreg, v) in &mut func.deopts[did].vregs {
+                if let Some(&raw_u32) = u32_deopt_rewrites.get(v) {
+                    *v = raw_u32;
+                    marked_vregs.push(*vreg);
+                }
+            }
+            for vr in marked_vregs {
+                func.mark_deopt_vreg_u32(DeoptId(did as u32), vr);
+            }
+        }
+        let mut trunc_subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        for &(_bb, pval, unboxed_param, _, _) in &u32_params {
+            for &rbb in &rpo {
+                for &iid in &func.blocks[rbb.idx()].insts {
+                    if let Op::TruncToI32 { val, .. } = func.insts[iid.idx()].op {
+                        if val == pval {
+                            trunc_subst.insert(func.insts[iid.idx()].result, unboxed_param);
+                        }
+                    }
+                }
+            }
+        }
+        if !trunc_subst.is_empty() {
+            apply_value_subst(func, &trunc_subst);
+            for &rbb in &rpo {
+                func.blocks[rbb.idx()].insts.retain(|&iid| {
+                    let res = func.insts[iid.idx()].result;
+                    !(res.is_valid() && trunc_subst.contains_key(&res))
+                });
+            }
+        }
+        let (idom_sink, rpo_sink) = compute_domtree(func);
+        for &(bb, pval, _unboxed_param, zero_iid, box_iid) in &u32_params {
+            let mut use_block: Option<BlockId> = None;
+            let mut single_block = true;
+            for &rbb in &rpo_sink {
+                for &iid in &func.blocks[rbb.idx()].insts {
+                    if iid == zero_iid || iid == box_iid {
+                        continue;
+                    }
+                    let mut uses_p = false;
+                    func.for_each_use(iid, true, |v| {
+                        if v == pval {
+                            uses_p = true;
+                        }
+                    });
+                    if uses_p {
+                        match use_block {
+                            None => use_block = Some(rbb),
+                            Some(prev) if prev == rbb => {}
+                            Some(_) => {
+                                single_block = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !single_block {
+                    break;
+                }
+            }
+            if single_block {
+                if let Some(exit_bb) = use_block {
+                    if exit_bb != bb
+                        && func.blocks[exit_bb.idx()].loop_depth < func.blocks[bb.idx()].loop_depth
+                        && dominates(&idom_sink, bb, exit_bb)
+                    {
+                        func.blocks[bb.idx()]
+                            .insts
+                            .retain(|&id| id != zero_iid && id != box_iid);
+                        let zres = func.insts[zero_iid.idx()].result;
+                        func.values[zres.idx()].def_block = exit_bb;
+                        func.values[pval.idx()].def_block = exit_bb;
+                        func.blocks[exit_bb.idx()].insts.insert(0, box_iid);
+                        func.blocks[exit_bb.idx()].insts.insert(0, zero_iid);
+                    }
+                }
             }
         }
     }
@@ -1124,7 +1411,17 @@ fn specialize_generic_ops(func: &mut TurboFunc) -> bool {
                         && ((is_dom_numeric(a, bb) && is_dom_numeric(b, bb))
                             || (in_loop && (is_dom_numeric(a, bb) || is_dom_numeric(b, bb)))
                             || (is_dom_numeric(a, bb) && is_upvalue_load(func, b))
-                            || (is_dom_numeric(b, bb) && is_upvalue_load(func, a))) =>
+                            || (is_dom_numeric(b, bb) && is_upvalue_load(func, a))
+                            || (is_dom_numeric(a, bb)
+                                && matches!(
+                                    def_op(func, b),
+                                    Some(Op::LoadOwnInline { .. } | Op::LoadOwnOverflow { .. })
+                                ))
+                            || (is_dom_numeric(b, bb)
+                                && matches!(
+                                    def_op(func, a),
+                                    Some(Op::LoadOwnInline { .. } | Op::LoadOwnOverflow { .. })
+                                ))) =>
                 {
                     let cmp_val = if i32_vals.contains(&a) && i32_vals.contains(&b) {
                         let ai = push_new(func, bb, pc, Op::GuardI32 { val: a, deopt }, &mut new_insts);
@@ -1240,6 +1537,7 @@ enum GvnKey {
     GuardI32(ValueId),
     GuardNumberAsF64(ValueId),
     GuardObjPtr(ValueId),
+    GuardStr(ValueId),
     TruncToI32(ValueId),
     I32ToF64(ValueId),
     BoxI32(ValueId),
@@ -1671,6 +1969,13 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         continue;
                     }
                     facts.pure_gvn.insert(GvnKey::GuardObjPtr(val), res);
+                }
+                Op::GuardStr { val, .. } => {
+                    facts.known_prims.insert(val);
+                    if facts.pure_gvn.contains_key(&GvnKey::GuardStr(val)) {
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::GuardStr(val), val);
                 }
                 Op::GuardShape {
                     obj_ptr, shape_id, ..
@@ -2211,24 +2516,106 @@ pub fn licm(func: &mut TurboFunc) {
             }
         }
 
-        // Fixed-point hoist from header (and blocks dominating all backedges).
+        // Construct a loop-preheader `DeoptState` (`pre_deopt`) from the first side-effect-free
+        // deopt snapshot in `lp.header` by substituting `lp.header.params[k] -> pre_jump_args[k]`.
+        // This lets LICM hoist loop-invariant guards & loads (`LoadLength`, `GuardNumberAsF64`,
+        // `GuardStr`, `LoadGlobal`, `GuardShape`, `LoadOwn*`, `LoadProto*`, `GuardExactBits`)
+        // straight out of `lp.header` AND its clean entry body block (`preds == [lp.header]`)!
+        let mut header_has_side_effect = false;
+        let mut hdr_entry_deopt: Option<DeoptId> = None;
+        for &iid in &func.blocks[lp.header.idx()].insts {
+            let op = func.insts[iid.idx()].op;
+            if hdr_entry_deopt.is_none() && !header_has_side_effect {
+                let did = op.deopt_id();
+                if did.is_some() && func.deopt_mat_plan(did).is_empty() {
+                    hdr_entry_deopt = Some(did);
+                }
+            }
+            if matches!(op.side_effect(), SideEffect::WriteHeap | SideEffect::CallOrControl)
+                && !op.is_terminator()
+                && !matches!(op, Op::GcSafepoint { .. })
+            {
+                header_has_side_effect = true;
+            }
+        }
+        let mut pre_deopt: Option<DeoptId> = None;
+        if let Some(hdr_did) = hdr_entry_deopt {
+            if let Some(&pre_term) = func.blocks[pre.idx()].insts.last() {
+                if let Op::Jump { target, args } = func.insts[pre_term.idx()].op {
+                    if target == lp.header {
+                        let hdr_params = &func.blocks[lp.header.idx()].params;
+                        let init_args = func.value_list(args).to_vec();
+                        if hdr_params.len() == init_args.len() {
+                            let map_val = |v: ValueId| -> ValueId {
+                                if !v.is_valid() {
+                                    return v;
+                                }
+                                if let Some(pi) = hdr_params.iter().position(|&p| p == v) {
+                                    init_args[pi]
+                                } else {
+                                    v
+                                }
+                            };
+                            let mut ds = func.deopts[hdr_did.idx()].clone();
+                            ds.this_val = map_val(ds.this_val);
+                            for (_, v) in &mut ds.vregs {
+                                *v = map_val(*v);
+                            }
+                            let mut valid_pre = !ds.this_val.is_valid()
+                                || (!lp.body.contains(&func.values[ds.this_val.idx()].def_block)
+                                    && dominates(
+                                        &idom,
+                                        func.values[ds.this_val.idx()].def_block,
+                                        pre,
+                                    ));
+                            if valid_pre {
+                                for &(_, v) in &ds.vregs {
+                                    if v.is_valid() {
+                                        let dbb = func.values[v.idx()].def_block;
+                                        if lp.body.contains(&dbb) || !dominates(&idom, dbb, pre) {
+                                            valid_pre = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if valid_pre {
+                                let u32s = func.deopt_u32_vregs(hdr_did).to_vec();
+                                let new_did = func.add_deopt(ds);
+                                for vr in u32s {
+                                    func.mark_deopt_vreg_u32(new_did, vr);
+                                }
+                                pre_deopt = Some(new_did);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fixed-point hoist from header (and clean single-pred loop body blocks entered directly
+        // from `lp.header`!).
         let mut header_and_dom_blocks: Vec<BlockId> = vec![lp.header];
         for &b in &lp.body {
             if b != lp.header && dominates(&idom, lp.header, b) {
-                // Only hoist side-effect-free `Pure` constants/conversions from arbitrary body blocks;
-                // guards/reads only hoist from `lp.header` (guaranteed to execute on loop entry!).
                 header_and_dom_blocks.push(b);
             }
         }
 
-        for _pass in 0..3 {
+        for _pass in 0..4 {
             let mut moved_any = false;
             for &b in &header_and_dom_blocks {
                 let is_header = b == lp.header;
+                let is_clean_entry_body = !is_header
+                    && !header_has_side_effect
+                    && pre_deopt.is_some()
+                    && func.blocks[b.idx()].preds.len() == 1
+                    && func.blocks[b.idx()].preds[0] == lp.header;
+                let can_hoist_guard = is_header || is_clean_entry_body;
                 let old_insts = func.blocks[b.idx()].insts.clone();
                 let mut keep = Vec::with_capacity(old_insts.len());
                 // Track whether a side-effecting op has occurred earlier in `b`; guards/reads
-                // must NEVER be hoisted across an earlier side effect in the header!
+                // must NEVER be hoisted across an earlier side effect!
                 let mut seen_side_effect = false;
 
                 for iid in old_insts {
@@ -2241,32 +2628,43 @@ pub fn licm(func: &mut TurboFunc) {
                         | Op::LoadConstStr { .. }
                         | Op::I32ToF64 { .. } => true,
                         Op::GuardObjPtr { .. }
+                        | Op::GuardStr { .. }
                         | Op::GuardI32 { .. }
-                        | Op::GuardNumberAsF64 { .. } => is_header && !seen_side_effect,
+                        | Op::GuardNumberAsF64 { .. }
+                        | Op::GuardExactBits { .. } => can_hoist_guard && !seen_side_effect,
                         Op::GuardDenseArray { .. }
                         | Op::GuardShape { .. }
                         | Op::GuardProtoEpoch { .. } => {
-                            is_header && !seen_side_effect && !loop_has_call
+                            can_hoist_guard && !seen_side_effect && !loop_has_call
                         }
-                        Op::LoadArrayLen { .. } => {
-                            is_header && !seen_side_effect && !loop_has_array_write
+                        Op::LoadArrayLen { .. } | Op::LoadLazyArrayLen { .. } => {
+                            can_hoist_guard && !seen_side_effect && !loop_has_array_write
+                        }
+                        Op::GuardArrayLen { .. } => {
+                            can_hoist_guard
+                                && !seen_side_effect
+                                && !loop_has_array_write
+                                && !loop_has_call
+                        }
+                        Op::LoadLength { .. } => {
+                            is_header && !seen_side_effect && !loop_has_array_write && !loop_has_call
                         }
                         Op::LoadOwnInline { .. } | Op::LoadOwnOverflow { .. } => {
-                            is_header && !seen_side_effect && !loop_has_prop_write
+                            can_hoist_guard && !seen_side_effect && !loop_has_prop_write
                         }
                         Op::LoadProtoInline { .. } | Op::LoadProtoOverflow { .. } => {
-                            is_header && !seen_side_effect && !loop_has_call
+                            can_hoist_guard && !seen_side_effect && !loop_has_call
                         }
                         Op::LoadUpvalue { .. }
                         | Op::LoadClosedUpvalue { .. }
                         | Op::LoadCalleeUpvalue { .. } => {
-                            is_header
+                            can_hoist_guard
                                 && !seen_side_effect
                                 && !loop_has_call
                                 && !loop_has_upvalue_write
                         }
                         Op::LoadGlobal { deopt, .. } if deopt.is_some() => {
-                            is_header
+                            can_hoist_guard
                                 && !seen_side_effect
                                 && !loop_has_call
                                 && !loop_has_global_write
@@ -2287,17 +2685,42 @@ pub fn licm(func: &mut TurboFunc) {
                         continue;
                     }
 
-                    // Every operand (and deopt state if guard!) must be defined OUTSIDE the loop.
-                    // Note: Guards moved to preheader cannot use a deopt snapshot referencing
-                    // inside-loop values! Check `include_deopt = true`.
-                    let mut all_outside = true;
-                    func.for_each_use(iid, true, |v| {
+                    // Every DATA operand must be defined outside `lp.body` and dominate `pre`.
+                    let mut data_outside = true;
+                    func.for_each_use(iid, false, |v| {
                         let dbb = func.values[v.idx()].def_block;
-                        if lp.body.contains(&dbb) {
-                            all_outside = false;
+                        if lp.body.contains(&dbb) || !dominates(&idom, dbb, pre) {
+                            data_outside = false;
                         }
                     });
-                    if all_outside {
+                    if !data_outside {
+                        keep.push(iid);
+                        continue;
+                    }
+
+                    // If `iid` carries a `DeoptId`, either its own `DeoptState` is already outside
+                    // the loop, OR we rebind it to `pre_deopt` (proven valid at `pre`!).
+                    let has_deopt = inst.op.deopt_id().is_some();
+                    let mut deopt_outside = true;
+                    if has_deopt {
+                        func.for_each_use(iid, true, |v| {
+                            let dbb = func.values[v.idx()].def_block;
+                            if lp.body.contains(&dbb) || !dominates(&idom, dbb, pre) {
+                                deopt_outside = false;
+                            }
+                        });
+                    }
+                    let ok_hoist = if !has_deopt {
+                        true
+                    } else if is_header && deopt_outside {
+                        true
+                    } else if let Some(pdid) = pre_deopt {
+                        func.insts[iid.idx()].op.set_deopt_id(pdid);
+                        true
+                    } else {
+                        false
+                    };
+                    if ok_hoist {
                         // Move `iid` right before `pre`'s terminator!
                         let pre_len = func.blocks[pre.idx()].insts.len();
                         let pos = pre_len.saturating_sub(1);

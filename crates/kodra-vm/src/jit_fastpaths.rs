@@ -108,8 +108,8 @@ fn large_hint_set(key_bits: u64) -> usize {
 }
 
 #[inline(always)]
-fn make_collection_tag(vm_addr: usize, id: u32) -> usize {
-    (vm_addr ^ ((id as usize).rotate_left(17))) | 1
+fn make_collection_tag(vm_id: u64, id: u32) -> usize {
+    ((vm_id as usize) ^ ((id as usize).rotate_left(17))) | 1
 }
 
 #[inline(always)]
@@ -327,7 +327,41 @@ fn fast_map_key_hash_insert(vm: &Vm, key_bits: u64) -> u64 {
 }
 
 #[inline(always)]
+fn linear_find_map_idx(vm_ref: &Vm, m: &crate::heap::MapData, key_bits: u64) -> Option<usize> {
+    let entries = &m.entries;
+    if can_probe_raw_bits(key_bits) {
+        let is_short_or_non_str = if (key_bits >> 48) == (TAG_STR >> 48) {
+            let js = unsafe { vm_ref.heap.strings.get_unchecked(key_bits as u32 as usize) };
+            js.is_inline() || js.len() <= STR_INTERN_MAX_LEN
+        } else {
+            true
+        };
+        if is_short_or_non_str {
+            for (i, &(k, _)) in entries.iter().enumerate() {
+                if k.bits() == key_bits {
+                    return Some(i);
+                }
+            }
+            return None;
+        }
+    }
+    let key = Value::from_bits(key_bits);
+    for (i, &(k, _)) in entries.iter().enumerate() {
+        if k != Value::EMPTY && crate::builtins::map_same_value_zero(&vm_ref.heap, k, key) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline(always)]
 fn probe_map_index(vm_ref: &Vm, m: &crate::heap::MapData, key_bits: u64) -> Option<usize> {
+    if m.live_count == 0 {
+        return None;
+    }
+    if m.index.is_empty() {
+        return linear_find_map_idx(vm_ref, m, key_bits);
+    }
     if can_probe_raw_bits(key_bits) {
         if let Some(&idx) = m.index.get(&key_bits) {
             return Some(idx);
@@ -368,7 +402,7 @@ extern "C" fn jit_map_get_l1_miss(
 #[inline(never)]
 extern "C" fn jit_map_get_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
     let elen = m.entries.len();
-    let tag = make_collection_tag(vm_ref as *const Vm as usize, mid);
+    let tag = make_collection_tag(vm_ref.vm_instance_id, mid);
     MAP_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_map(tag, &m.entries);
@@ -404,9 +438,9 @@ extern "C" fn jit_map_get_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData,
     })
 }
 
-/// Fast `Map.prototype.get(key)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
-/// (`len <= 1024`) and 2-way 16,384-entry Tier-2 hint cache (`len > 1024`), zero `RefCell` &
-/// zero `strings[sid]` touch on hits. Returns `Value::EMPTY.bits()` iff `map_bits` is not `Map`.
+/// Fast `Map.prototype.get(key)` with zero-TLS linear scan for small `index.is_empty()` maps
+/// (`<= 16` entries), zero-spill leaf 2-way 2048-entry L1 index-hint cache (`len <= 1024`), and
+/// 2-way 16,384-entry Tier-2 hint cache (`len > 1024`). Returns `Value::EMPTY.bits()` iff not `Map`.
 pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
     let vm_ref = unsafe { &*vm };
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
@@ -419,8 +453,14 @@ pub extern "C" fn jit_map_get_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
     let mid = obj.extra;
     let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
     let elen = m.entries.len();
-    if elen == 0 {
+    if elen == 0 || m.live_count == 0 {
         return Value::UNDEFINED.bits();
+    }
+    if m.index.is_empty() {
+        return match linear_find_map_idx(vm_ref, m, key_bits) {
+            Some(idx) => unsafe { m.entries.get_unchecked(idx).1.bits() },
+            None => Value::UNDEFINED.bits(),
+        };
     }
     if elen <= L1_HINT_MAX_LEN {
         let set = l1_hint_set(mid, key_bits);
@@ -467,7 +507,7 @@ extern "C" fn jit_map_has_l1_miss(
 #[inline(never)]
 extern "C" fn jit_map_has_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
     let elen = m.entries.len();
-    let tag = make_collection_tag(vm_ref as *const Vm as usize, mid);
+    let tag = make_collection_tag(vm_ref.vm_instance_id, mid);
     MAP_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_map(tag, &m.entries);
@@ -496,8 +536,8 @@ extern "C" fn jit_map_has_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData,
     })
 }
 
-/// Fast `Map.prototype.has(key)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
-/// (`len <= 1024`) and 2-way 16,384-entry Tier-2 hint cache (`len > 1024`).
+/// Fast `Map.prototype.has(key)` with zero-TLS linear scan for small `index.is_empty()` maps,
+/// 2-way 2048-entry L1 hint (`len <= 1024`), and 2-way 16,384-entry Tier-2 hint (`len > 1024`).
 pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) -> u64 {
     let vm_ref = unsafe { &*vm };
     let Some(oid) = Value::from_bits(map_bits).as_obj_id() else {
@@ -510,8 +550,11 @@ pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
     let mid = obj.extra;
     let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
     let elen = m.entries.len();
-    if elen == 0 {
+    if elen == 0 || m.live_count == 0 {
         return Value::FALSE.bits();
+    }
+    if m.index.is_empty() {
+        return Value::from_bool(linear_find_map_idx(vm_ref, m, key_bits).is_some()).bits();
     }
     if elen <= L1_HINT_MAX_LEN {
         let set = l1_hint_set(mid, key_bits);
@@ -538,10 +581,45 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
     let kbits = key.bits();
     let val = Value::from_bits(val_bits);
     vm_ref.heap.write_barrier_map(mid, key, val);
-    let vm_addr = vm_ref as *const Vm as usize;
+    let vm_id = vm_ref.vm_instance_id;
+    let m_is_linear = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }
+        .index
+        .is_empty();
+    if m_is_linear {
+        let hit = {
+            let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
+            linear_find_map_idx(vm_ref, m, kbits)
+        };
+        if let Some(idx) = hit {
+            unsafe {
+                vm_ref
+                    .heap
+                    .maps
+                    .get_unchecked_mut(mid as usize)
+                    .entries
+                    .get_unchecked_mut(idx)
+                    .1 = val;
+            }
+            return map_bits;
+        }
+        let elen = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }
+            .entries
+            .len();
+        if crate::builtins::USE_LAZY_SMALL_MAP_INDEX
+            && elen < crate::builtins::MAP_SMALL_LINEAR_LIMIT
+        {
+            let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+            m.entries.push((key, val));
+            m.live_count += 1;
+            return map_bits;
+        }
+        if elen > 0 {
+            crate::builtins::promote_map_index(&mut vm_ref.heap, mid as usize);
+        }
+    }
     let elen = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }.entries.len();
     if elen > L1_HINT_MAX_LEN {
-        let tag = make_collection_tag(vm_addr, mid);
+        let tag = make_collection_tag(vm_id, mid);
         return MAP_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
@@ -612,7 +690,7 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
         l1_hint_insert_map(set, packed, idx, &m.entries);
     } else if idx <= HINT_MAX_IDX {
         // Crossed 1024 -> 1025: seed Tier-2 large bank with all live entries!
-        let tag = make_collection_tag(vm_addr, mid);
+        let tag = make_collection_tag(vm_id, mid);
         MAP_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let _ = bank.get_or_alloc_map(tag, &m.entries);
@@ -621,9 +699,8 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
     map_bits
 }
 
-/// Fast `Map.prototype.set(key, val)` — zero-spill leaf 2-way L1 hint in-place overwrite with
-/// zero `hashbrown` probe on updates, and populates the 2-way L1/L2 hint on inserts!
-/// Mutates ONLY `vm.heap.maps[mid]` (zero JIT cache invalidation needed).
+/// Fast `Map.prototype.set(key, val)` — zero-TLS linear fast path for small `index.is_empty()` maps
+/// and zero-spill leaf 2-way L1 hint in-place overwrite for indexed maps!
 pub extern "C" fn jit_map_set_fast(
     vm: *mut Vm,
     map_bits: u64,
@@ -639,7 +716,44 @@ pub extern "C" fn jit_map_set_fast(
         return Value::EMPTY.bits();
     }
     let mid = obj.extra;
-    let kbits = canonicalize_zero_key(Value::from_bits(key_bits)).bits();
+    let key = canonicalize_zero_key(Value::from_bits(key_bits));
+    let kbits = key.bits();
+    let val = Value::from_bits(val_bits);
+    let m_is_linear = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }
+        .index
+        .is_empty();
+    if m_is_linear {
+        let hit = {
+            let m = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) };
+            linear_find_map_idx(vm_ref, m, kbits)
+        };
+        if let Some(idx) = hit {
+            unsafe {
+                vm_ref
+                    .heap
+                    .maps
+                    .get_unchecked_mut(mid as usize)
+                    .entries
+                    .get_unchecked_mut(idx)
+                    .1 = val;
+            }
+            vm_ref.heap.write_barrier_map(mid, key, val);
+            return map_bits;
+        }
+        if crate::builtins::USE_LAZY_SMALL_MAP_INDEX
+            && unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }
+                .entries
+                .len()
+                < crate::builtins::MAP_SMALL_LINEAR_LIMIT
+        {
+            let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
+            m.entries.push((key, val));
+            m.live_count += 1;
+            vm_ref.heap.write_barrier_map(mid, key, val);
+            return map_bits;
+        }
+        return jit_map_set_slow(vm_ref, map_bits, key_bits, val_bits);
+    }
     let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
     let elen = m.entries.len();
     if elen > 0 && elen <= L1_HINT_MAX_LEN {
@@ -650,10 +764,8 @@ pub extern "C" fn jit_map_set_fast(
         if idx0 < elen {
             let entry = unsafe { &mut *entries_ptr.add(idx0) };
             if entry.0.bits() == kbits {
-                entry.1 = Value::from_bits(val_bits);
-                vm_ref
-                    .heap
-                    .write_barrier_map(mid, Value::from_bits(kbits), Value::from_bits(val_bits));
+                entry.1 = val;
+                vm_ref.heap.write_barrier_map(mid, key, val);
                 return map_bits;
             }
         }
@@ -661,10 +773,8 @@ pub extern "C" fn jit_map_set_fast(
         if idx1 < elen {
             let entry = unsafe { &mut *entries_ptr.add(idx1) };
             if entry.0.bits() == kbits {
-                entry.1 = Value::from_bits(val_bits);
-                vm_ref
-                    .heap
-                    .write_barrier_map(mid, Value::from_bits(kbits), Value::from_bits(val_bits));
+                entry.1 = val;
+                vm_ref.heap.write_barrier_map(mid, key, val);
                 return map_bits;
             }
         }
@@ -673,7 +783,41 @@ pub extern "C" fn jit_map_set_fast(
 }
 
 #[inline(always)]
+fn linear_find_set_idx(vm_ref: &Vm, s: &crate::heap::SetData, val_bits: u64) -> Option<usize> {
+    let items = &s.items;
+    if can_probe_raw_bits(val_bits) {
+        let is_short_or_non_str = if (val_bits >> 48) == (TAG_STR >> 48) {
+            let js = unsafe { vm_ref.heap.strings.get_unchecked(val_bits as u32 as usize) };
+            js.is_inline() || js.len() <= STR_INTERN_MAX_LEN
+        } else {
+            true
+        };
+        if is_short_or_non_str {
+            for (i, &v) in items.iter().enumerate() {
+                if v.bits() == val_bits {
+                    return Some(i);
+                }
+            }
+            return None;
+        }
+    }
+    let val = Value::from_bits(val_bits);
+    for (i, &v) in items.iter().enumerate() {
+        if v != Value::EMPTY && crate::builtins::map_same_value_zero(&vm_ref.heap, v, val) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline(always)]
 fn probe_set_index(vm_ref: &Vm, s: &crate::heap::SetData, val_bits: u64) -> Option<usize> {
+    if s.live_count == 0 {
+        return None;
+    }
+    if s.index.is_empty() {
+        return linear_find_set_idx(vm_ref, s, val_bits);
+    }
     if can_probe_raw_bits(val_bits) {
         if let Some(&idx) = s.index.get(&val_bits) {
             return Some(idx);
@@ -713,7 +857,7 @@ extern "C" fn jit_set_has_l1_miss(
 #[inline(never)]
 extern "C" fn jit_set_has_large(vm_ref: &Vm, sid_set: u32, s: &crate::heap::SetData, val_bits: u64) -> u64 {
     let ilen = s.items.len();
-    let tag = make_collection_tag(vm_ref as *const Vm as usize, sid_set);
+    let tag = make_collection_tag(vm_ref.vm_instance_id, sid_set);
     SET_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_set(tag, &s.items);
@@ -742,8 +886,8 @@ extern "C" fn jit_set_has_large(vm_ref: &Vm, sid_set: u32, s: &crate::heap::SetD
     })
 }
 
-/// Fast `Set.prototype.has(val)` with zero-spill leaf 2-way 2048-entry L1 index-hint cache
-/// (`len <= 1024`, accelerating Zod `$ZodEnum` `Set.has`!) and 2-way 16,384-entry Tier-2 cache.
+/// Fast `Set.prototype.has(val)` with zero-TLS linear scan for small `index.is_empty()` sets,
+/// 2-way 2048-entry L1 hint (`len <= 1024`), and 2-way 16,384-entry Tier-2 hint (`len > 1024`).
 pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) -> u64 {
     let vm_ref = unsafe { &*vm };
     let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
@@ -756,8 +900,11 @@ pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) 
     let sid_set = obj.extra;
     let s = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) };
     let ilen = s.items.len();
-    if ilen == 0 {
+    if ilen == 0 || s.live_count == 0 {
         return Value::FALSE.bits();
+    }
+    if s.index.is_empty() {
+        return Value::from_bool(linear_find_set_idx(vm_ref, s, val_bits).is_some()).bits();
     }
     if ilen <= L1_HINT_MAX_LEN {
         let set = l1_hint_set(sid_set, val_bits);
@@ -783,10 +930,36 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
     let val = canonicalize_zero_key(Value::from_bits(val_bits));
     let vbits = val.bits();
     vm_ref.heap.write_barrier_set(sid_set, val);
-    let vm_addr = vm_ref as *const Vm as usize;
+    let vm_id = vm_ref.vm_instance_id;
+    let s_is_linear = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }
+        .index
+        .is_empty();
+    if s_is_linear {
+        let dup = {
+            let s = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) };
+            linear_find_set_idx(vm_ref, s, vbits).is_some()
+        };
+        if dup {
+            return set_bits;
+        }
+        let ilen = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }
+            .items
+            .len();
+        if crate::builtins::USE_LAZY_SMALL_MAP_INDEX
+            && ilen < crate::builtins::MAP_SMALL_LINEAR_LIMIT
+        {
+            let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
+            s.items.push(val);
+            s.live_count += 1;
+            return set_bits;
+        }
+        if ilen > 0 {
+            crate::builtins::promote_set_index(&mut vm_ref.heap, sid_set as usize);
+        }
+    }
     let ilen = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }.items.len();
     if ilen > L1_HINT_MAX_LEN {
-        let tag = make_collection_tag(vm_addr, sid_set);
+        let tag = make_collection_tag(vm_id, sid_set);
         return SET_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
@@ -840,7 +1013,7 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
         let packed = SET_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
         l1_hint_insert_set(set, packed, idx, &s.items);
     } else if idx <= HINT_MAX_IDX {
-        let tag = make_collection_tag(vm_addr, sid_set);
+        let tag = make_collection_tag(vm_id, sid_set);
         SET_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let _ = bank.get_or_alloc_set(tag, &s.items);
@@ -849,8 +1022,8 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
     set_bits
 }
 
-/// Fast `Set.prototype.add(val)` — zero-spill leaf 2-way L1 hint hit skips `hashbrown` &
-/// `strings[sid]` on duplicates! Mutates ONLY `vm.heap.sets[sid]`.
+/// Fast `Set.prototype.add(val)` — zero-TLS linear fast path for small `index.is_empty()` sets
+/// and zero-spill leaf 2-way L1 hint hit for indexed sets!
 pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) -> u64 {
     let vm_ref = unsafe { &mut *vm };
     let Some(oid) = Value::from_bits(set_bits).as_obj_id() else {
@@ -861,7 +1034,33 @@ pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) ->
         return Value::EMPTY.bits();
     }
     let sid_set = obj.extra;
-    let vbits = canonicalize_zero_key(Value::from_bits(val_bits)).bits();
+    let val = canonicalize_zero_key(Value::from_bits(val_bits));
+    let vbits = val.bits();
+    let s_is_linear = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }
+        .index
+        .is_empty();
+    if s_is_linear {
+        let dup = {
+            let s = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) };
+            linear_find_set_idx(vm_ref, s, vbits).is_some()
+        };
+        if dup {
+            return set_bits;
+        }
+        if crate::builtins::USE_LAZY_SMALL_MAP_INDEX
+            && unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }
+                .items
+                .len()
+                < crate::builtins::MAP_SMALL_LINEAR_LIMIT
+        {
+            let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
+            s.items.push(val);
+            s.live_count += 1;
+            vm_ref.heap.write_barrier_set(sid_set, val);
+            return set_bits;
+        }
+        return jit_set_add_slow(vm_ref, set_bits, val_bits);
+    }
     let s = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) };
     let ilen = s.items.len();
     if ilen > 0 && ilen <= L1_HINT_MAX_LEN {
@@ -1317,6 +1516,238 @@ pub extern "C" fn jit_str_ends_with_fast(vm: *const Vm, str_bits: u64, suffix_bi
     Value::from_bool(hay.ends_with(suf)).bits()
 }
 
+/// SIMD (SSE2 16B) + overlapping 8-byte SWAR + scalar single-byte search.
+#[inline(always)]
+fn fast_find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let len = hay.len();
+    let ptr = hay.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        if len >= 16 {
+            unsafe {
+                let vn = _mm_set1_epi8(needle as i8);
+                let mut i = 0usize;
+                while i + 16 <= len {
+                    let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vn)) as u32;
+                    if mask != 0 {
+                        return Some(i + mask.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+                if i < len {
+                    let tail_off = len - 16;
+                    let v = _mm_loadu_si128(ptr.add(tail_off) as *const __m128i);
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vn)) as u32;
+                    if mask != 0 {
+                        return Some(tail_off + mask.trailing_zeros() as usize);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    if len >= 8 {
+        let splat = 0x0101_0101_0101_0101u64.wrapping_mul(needle as u64);
+        unsafe {
+            let w0 = (ptr as *const u64).read_unaligned();
+            let x0 = w0 ^ splat;
+            let m0 = x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
+            if m0 != 0 {
+                return Some((m0.trailing_zeros() >> 3) as usize);
+            }
+            if len > 8 {
+                let tail = len - 8;
+                let w1 = (ptr.add(tail) as *const u64).read_unaligned();
+                let x1 = w1 ^ splat;
+                let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1 & 0x8080_8080_8080_8080;
+                if m1 != 0 {
+                    return Some(tail + (m1.trailing_zeros() >> 3) as usize);
+                }
+            }
+        }
+        return None;
+    }
+    let mut i = 0usize;
+    while i < len {
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// SIMD (SSE2 16B) + overlapping 8-byte SWAR 3-byte membership search (`b0 | b1 | b2`).
+#[inline(always)]
+fn fast_find_byte3(hay: &[u8], b0: u8, b1: u8, b2: u8) -> Option<usize> {
+    let len = hay.len();
+    let ptr = hay.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        if len >= 16 {
+            unsafe {
+                let v0 = _mm_set1_epi8(b0 as i8);
+                let v1 = _mm_set1_epi8(b1 as i8);
+                let v2 = _mm_set1_epi8(b2 as i8);
+                let mut i = 0usize;
+                while i + 16 <= len {
+                    let c = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let m = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c, v0), _mm_cmpeq_epi8(c, v1)),
+                        _mm_cmpeq_epi8(c, v2),
+                    );
+                    let bits = _mm_movemask_epi8(m) as u32;
+                    if bits != 0 {
+                        return Some(i + bits.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+                if i < len {
+                    let tail_off = len - 16;
+                    let c = _mm_loadu_si128(ptr.add(tail_off) as *const __m128i);
+                    let m = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(c, v0), _mm_cmpeq_epi8(c, v1)),
+                        _mm_cmpeq_epi8(c, v2),
+                    );
+                    let bits = _mm_movemask_epi8(m) as u32;
+                    if bits != 0 {
+                        return Some(tail_off + bits.trailing_zeros() as usize);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    if len >= 8 {
+        let s0 = 0x0101_0101_0101_0101u64.wrapping_mul(b0 as u64);
+        let s1 = 0x0101_0101_0101_0101u64.wrapping_mul(b1 as u64);
+        let s2 = 0x0101_0101_0101_0101u64.wrapping_mul(b2 as u64);
+        #[inline(always)]
+        fn swar_eq3(w: u64, s0: u64, s1: u64, s2: u64) -> u64 {
+            let x0 = w ^ s0;
+            let x1 = w ^ s1;
+            let x2 = w ^ s2;
+            let m0 = x0.wrapping_sub(0x0101_0101_0101_0101) & !x0;
+            let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1;
+            let m2 = x2.wrapping_sub(0x0101_0101_0101_0101) & !x2;
+            (m0 | m1 | m2) & 0x8080_8080_8080_8080
+        }
+        unsafe {
+            let m0 = swar_eq3((ptr as *const u64).read_unaligned(), s0, s1, s2);
+            if m0 != 0 {
+                return Some((m0.trailing_zeros() >> 3) as usize);
+            }
+            if len > 8 {
+                let tail = len - 8;
+                let m1 = swar_eq3((ptr.add(tail) as *const u64).read_unaligned(), s0, s1, s2);
+                if m1 != 0 {
+                    return Some(tail + (m1.trailing_zeros() >> 3) as usize);
+                }
+            }
+        }
+        return None;
+    }
+    let mut i = 0usize;
+    while i < len {
+        let b = unsafe { *ptr.add(i) };
+        if b == b0 || b == b1 || b == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// SIMD-accelerated substring byte search (specialized 1-byte, 2-byte paired-SSE2, and
+/// first+last-byte SSE2 filter for `>= 3`-byte needles). Exact on valid UTF-8 byte slices!
+#[inline(always)]
+fn fast_find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    let hlen = hay.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > hlen {
+        return None;
+    }
+    if nlen == 1 {
+        return fast_find_byte(hay, needle[0]);
+    }
+    let ptr = hay.as_ptr();
+    let b0 = needle[0];
+    let blast = needle[nlen - 1];
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let last_off = nlen - 1;
+        if hlen >= last_off + 16 {
+            unsafe {
+                let v0 = _mm_set1_epi8(b0 as i8);
+                let vl = _mm_set1_epi8(blast as i8);
+                let limit = hlen - last_off;
+                let mut i = 0usize;
+                while i + 16 <= limit {
+                    let c0 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let cl = _mm_loadu_si128(ptr.add(i + last_off) as *const __m128i);
+                    let mut mask =
+                        _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(c0, v0), _mm_cmpeq_epi8(cl, vl)))
+                            as u32;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let pos = i + bit;
+                        if nlen == 2
+                            || std::slice::from_raw_parts(ptr.add(pos + 1), nlen - 2)
+                                == &needle[1..nlen - 1]
+                        {
+                            return Some(pos);
+                        }
+                        mask &= mask - 1;
+                    }
+                    i += 16;
+                }
+                if i < limit {
+                    let tail = limit - 16;
+                    let c0 = _mm_loadu_si128(ptr.add(tail) as *const __m128i);
+                    let cl = _mm_loadu_si128(ptr.add(tail + last_off) as *const __m128i);
+                    let mut mask =
+                        _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(c0, v0), _mm_cmpeq_epi8(cl, vl)))
+                            as u32;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let pos = tail + bit;
+                        if nlen == 2
+                            || std::slice::from_raw_parts(ptr.add(pos + 1), nlen - 2)
+                                == &needle[1..nlen - 1]
+                        {
+                            return Some(pos);
+                        }
+                        mask &= mask - 1;
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let search_end = hlen - nlen + 1;
+    let mut pos = 0usize;
+    while pos < search_end {
+        let Some(rel) = fast_find_byte(&hay[pos..search_end], b0) else {
+            return None;
+        };
+        let hit = pos + rel;
+        if unsafe { *ptr.add(hit + nlen - 1) } == blast
+            && (nlen == 2 || &hay[hit + 1..hit + nlen - 1] == &needle[1..nlen - 1])
+        {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
 /// Fast `String.prototype.indexOf(needle)` (1-arg, both strings, O(1)-verified ASCII haystack!).
 pub extern "C" fn jit_str_index_of_fast(vm: *const Vm, str_bits: u64, needle_bits: u64) -> u64 {
     let (Some(sid), Some(nid)) = (
@@ -1339,14 +1770,7 @@ pub extern "C" fn jit_str_index_of_fast(vm: *const Vm, str_bits: u64, needle_bit
     if nb.len() > hay_bytes.len() || !needle_js.is_ascii_fast() {
         return Value::from_int(-1).bits();
     }
-    if nb.len() == 1 {
-        let b0 = nb[0];
-        return match hay_bytes.iter().position(|&b| b == b0) {
-            Some(pos) => Value::from_int(pos as i32).bits(),
-            None => Value::from_int(-1).bits(),
-        };
-    }
-    match hay_js.as_str().find(needle_js.as_str()) {
+    match fast_find_bytes(hay_bytes, nb) {
         Some(pos) => Value::from_int(pos as i32).bits(),
         None => Value::from_int(-1).bits(),
     }
@@ -1479,7 +1903,8 @@ pub extern "C" fn jit_str_to_lower_fast(vm: *mut Vm, str_bits: u64) -> u64 {
 }
 
 /// Fast `String.prototype.replaceAll(search, replacement)` for non-empty string needles
-/// and literal replacements (no `$` special substitution patterns).
+/// and literal replacements (no `$` special substitution patterns), using SSE2/SWAR byte search
+/// and stack `[u8; 512]` -> `alloc_str_arena` (0 heap allocs on `<= 512B` outputs!).
 pub extern "C" fn jit_str_replace_all_fast(
     vm: *mut Vm,
     str_bits: u64,
@@ -1497,75 +1922,129 @@ pub extern "C" fn jit_str_replace_all_fast(
     if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
-    let hay = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
-    let needle = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) }.as_bytes();
-    let rep = unsafe { vm_ref.heap.strings.get_unchecked(rid as usize) }.as_bytes();
-    if needle.is_empty() || rep.contains(&b'$') {
+    let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+    let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
+    let rep_js = unsafe { vm_ref.heap.strings.get_unchecked(rid as usize) };
+    let hay = hay_js.as_bytes();
+    let needle = needle_js.as_bytes();
+    let rep = rep_js.as_bytes();
+    if needle.is_empty() || fast_find_byte(rep, b'$').is_some() {
         return Value::EMPTY.bits();
     }
-    if needle.len() == 1 && needle[0] < 0x80 {
-        let nb = needle[0];
-        let mut first = None;
-        for (i, &b) in hay.iter().enumerate() {
-            if b == nb {
-                first = Some(i);
-                break;
-            }
-        }
-        let Some(first_idx) = first else {
-            return str_bits;
-        };
-        let extra = rep.len().saturating_sub(1).saturating_mul(4);
-        let mut out = Vec::<u8>::with_capacity(hay.len().saturating_add(extra));
-        out.extend_from_slice(&hay[..first_idx]);
-        out.extend_from_slice(rep);
-        let mut start = first_idx + 1;
-        let mut i = start;
-        while i < hay.len() {
-            if unsafe { *hay.get_unchecked(i) } == nb {
-                out.extend_from_slice(&hay[start..i]);
-                out.extend_from_slice(rep);
-                start = i + 1;
-            }
-            i += 1;
-        }
-        out.extend_from_slice(&hay[start..]);
-        let s = unsafe { String::from_utf8_unchecked(out) };
-        let out_sid = vm_ref.heap.alloc_string(s);
-        vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
-        vm_ref.poll_jit_gc_request();
-        return Value::from_str_id(out_sid).bits();
-    }
-    let hay_s = unsafe { std::str::from_utf8_unchecked(hay) };
-    let needle_s = unsafe { std::str::from_utf8_unchecked(needle) };
-    let Some(first_idx) = hay_s.find(needle_s) else {
+    let Some(first_idx) = fast_find_bytes(hay, needle) else {
         return str_bits;
     };
-    let mut out = Vec::<u8>::with_capacity(hay.len() + rep.len());
-    out.extend_from_slice(&hay[..first_idx]);
-    out.extend_from_slice(rep);
-    let mut cursor = first_idx + needle.len();
-    while let Some(rel) = hay_s[cursor..].find(needle_s) {
-        let hit = cursor + rel;
-        out.extend_from_slice(&hay[cursor..hit]);
+    let known_ascii = hay_js.is_ascii_fast() && rep_js.is_ascii_fast();
+    let nlen = needle.len();
+    let rlen = rep.len();
+    const STACK_CAP: usize = 512;
+    let mut stack = std::mem::MaybeUninit::<[u8; STACK_CAP]>::uninit();
+    let mut slen = 0usize;
+    let mut heap_out: Option<Vec<u8>> = None;
+
+    let init_len = first_idx + rlen;
+    if init_len <= STACK_CAP {
+        unsafe {
+            let dst = stack.as_mut_ptr() as *mut u8;
+            if first_idx > 0 {
+                std::ptr::copy_nonoverlapping(hay.as_ptr(), dst, first_idx);
+            }
+            if rlen > 0 {
+                std::ptr::copy_nonoverlapping(rep.as_ptr(), dst.add(first_idx), rlen);
+            }
+        }
+        slen = init_len;
+    } else {
+        let mut out = Vec::<u8>::with_capacity(hay.len().saturating_add(rlen * 4));
+        out.extend_from_slice(&hay[..first_idx]);
         out.extend_from_slice(rep);
-        cursor = hit + needle.len();
+        heap_out = Some(out);
     }
-    out.extend_from_slice(&hay[cursor..]);
-    let s = unsafe { String::from_utf8_unchecked(out) };
-    let out_sid = vm_ref.heap.alloc_string(s);
+
+    let mut cursor = first_idx + nlen;
+    while cursor < hay.len() {
+        let Some(rel) = fast_find_bytes(&hay[cursor..], needle) else {
+            break;
+        };
+        let hit = cursor + rel;
+        let seg_len = hit - cursor;
+        if let Some(ref mut out) = heap_out {
+            if seg_len > 0 {
+                out.extend_from_slice(&hay[cursor..hit]);
+            }
+            if rlen > 0 {
+                out.extend_from_slice(rep);
+            }
+        } else if slen + seg_len + rlen <= STACK_CAP {
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                if seg_len > 0 {
+                    std::ptr::copy_nonoverlapping(hay.as_ptr().add(cursor), dst.add(slen), seg_len);
+                    slen += seg_len;
+                }
+                if rlen > 0 {
+                    std::ptr::copy_nonoverlapping(rep.as_ptr(), dst.add(slen), rlen);
+                    slen += rlen;
+                }
+            }
+        } else {
+            let mut out = Vec::<u8>::with_capacity(
+                hay.len().max(slen + seg_len + rlen).saturating_add(rlen * 4),
+            );
+            unsafe {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    stack.as_ptr() as *const u8,
+                    slen,
+                ));
+            }
+            if seg_len > 0 {
+                out.extend_from_slice(&hay[cursor..hit]);
+            }
+            if rlen > 0 {
+                out.extend_from_slice(rep);
+            }
+            heap_out = Some(out);
+        }
+        cursor = hit + nlen;
+    }
+
+    let tail_len = hay.len() - cursor;
+    let out_sid = if let Some(mut out) = heap_out {
+        if tail_len > 0 {
+            out.extend_from_slice(&hay[cursor..]);
+        }
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        vm_ref.heap.alloc_string(s)
+    } else if slen + tail_len <= STACK_CAP {
+        if tail_len > 0 {
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                std::ptr::copy_nonoverlapping(hay.as_ptr().add(cursor), dst.add(slen), tail_len);
+            }
+            slen += tail_len;
+        }
+        let out_bytes = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const u8, slen) };
+        vm_ref.heap.alloc_str_arena(out_bytes, known_ascii)
+    } else {
+        let mut out = Vec::<u8>::with_capacity(slen + tail_len);
+        unsafe {
+            out.extend_from_slice(std::slice::from_raw_parts(
+                stack.as_ptr() as *const u8,
+                slen,
+            ));
+        }
+        out.extend_from_slice(&hay[cursor..]);
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        vm_ref.heap.alloc_string(s)
+    };
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
 }
 
 /// Fused single-pass 3-needle `s.replaceAll(c0, r0).replaceAll(c1, r1).replaceAll(c2, r2)`
-/// (e.g. `escapeHtml`: `& -> &amp;`, `< -> &lt;`, `> -> &gt;`) with ZERO intermediate strings
-/// and ZERO `load_str_const` calls (reads `r0/r1/r2` directly from `chunk.consts`)!
-///
-/// Compile-time preconditions verified by `kodra-jit`:
-/// - `b0, b1, b2` are 3 distinct ASCII bytes (`< 0x80`), packed into `packed_bytes = b0 | (b1 << 8) | (b2 << 16)`.
-/// - `r0, r1, r2` contain no `$`, `b1` does not occur in `r0`, and `b2` does not occur in `r0` or `r1`.
+/// (e.g. `escapeHtml`: `& -> &amp;`, `< -> &lt;`, `> -> &gt;`) with SSE2/SWAR 3-byte scanning,
+/// stack `[u8; 512]` -> `alloc_str_arena`, and ZERO intermediate strings!
 pub extern "C" fn jit_str_replace_all3_fast(
     vm: *mut Vm,
     str_bits: u64,
@@ -1582,26 +2061,17 @@ pub extern "C" fn jit_str_replace_all3_fast(
     if under_heap_pressure(vm_ref) || vm_ref.heap.max_string_bytes != 0 {
         return Value::EMPTY.bits();
     }
-    let hay = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_bytes();
+    let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+    let hay = hay_js.as_bytes();
     let n0 = (packed_bytes & 0xFF) as u8;
     let n1 = ((packed_bytes >> 8) & 0xFF) as u8;
     let n2 = ((packed_bytes >> 16) & 0xFF) as u8;
 
-    // Single fast scan to find the first matching byte (zero alloc if none appear!)
-    let len = hay.len();
-    let mut first = len;
-    let mut i = 0usize;
-    while i < len {
-        let b = unsafe { *hay.get_unchecked(i) };
-        if b == n0 || b == n1 || b == n2 {
-            first = i;
-            break;
-        }
-        i += 1;
-    }
-    if first == len {
+    let Some(first) = fast_find_byte3(hay, n0, n1, n2) else {
         return str_bits;
-    }
+    };
+    let len = hay.len();
+    let hay_ascii = hay_js.is_ascii_fast();
 
     let consts = &unsafe { vm_ref.program.chunks.get_unchecked(chunk_idx as usize) }.consts;
     let r0 = match unsafe { consts.get_unchecked(r0_ci as usize) } {
@@ -1617,91 +2087,94 @@ pub extern "C" fn jit_str_replace_all3_fast(
         _ => return Value::EMPTY.bits(),
     };
 
-    // Fast stack buffer for typical HTML lines (`<= 256` bytes) -> uses `alloc_str` (recycled pool)!
-    const STACK_CAP: usize = 256;
-    let max_rep = r0.len().max(r1.len()).max(r2.len());
-    if len <= 192 && len + max_rep * 8 <= STACK_CAP {
-        let mut stack = std::mem::MaybeUninit::<[u8; STACK_CAP]>::uninit();
-        let dst = stack.as_mut_ptr() as *mut u8;
-        let mut pos = first;
-        unsafe {
-            if first > 0 {
-                std::ptr::copy_nonoverlapping(hay.as_ptr(), dst, first);
-            }
-        }
-        let mut cur = first;
-        let mut spill = false;
-        while cur < len {
-            let b = unsafe { *hay.get_unchecked(cur) };
-            let rep: Option<&[u8]> = if b == n0 {
-                Some(r0)
-            } else if b == n1 {
-                Some(r1)
-            } else if b == n2 {
-                Some(r2)
-            } else {
-                None
-            };
-            if let Some(rp) = rep {
-                if pos + rp.len() > STACK_CAP {
-                    spill = true;
-                    break;
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(rp.as_ptr(), dst.add(pos), rp.len());
-                }
-                pos += rp.len();
-            } else {
-                if pos >= STACK_CAP {
-                    spill = true;
-                    break;
-                }
-                unsafe { *dst.add(pos) = b };
-                pos += 1;
-            }
-            cur += 1;
-        }
-        if !spill {
-            let out_s = unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(dst, pos))
-            };
-            let out_sid = vm_ref.heap.alloc_str(out_s);
-            vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
-            vm_ref.poll_jit_gc_request();
-            return Value::from_str_id(out_sid).bits();
-        }
-    }
+    const STACK_CAP: usize = 512;
+    let mut stack = std::mem::MaybeUninit::<[u8; STACK_CAP]>::uninit();
+    let mut slen = 0usize;
+    let mut heap_out: Option<Vec<u8>> = None;
 
-    // General heap buffer fallback for longer strings
-    let mut out = Vec::<u8>::with_capacity(len + 32);
-    out.extend_from_slice(&hay[..first]);
-    let mut span_start = first;
-    let mut k = first;
-    while k < len {
-        let b = unsafe { *hay.get_unchecked(k) };
-        let rep: Option<&[u8]> = if b == n0 {
-            Some(r0)
+    let mut cur = first;
+    let mut copy_from = 0usize;
+    loop {
+        let seg_len = cur - copy_from;
+        let b = unsafe { *hay.get_unchecked(cur) };
+        let rp = if b == n0 {
+            r0
         } else if b == n1 {
-            Some(r1)
-        } else if b == n2 {
-            Some(r2)
+            r1
         } else {
-            None
+            r2
         };
-        if let Some(rp) = rep {
-            if k > span_start {
-                out.extend_from_slice(&hay[span_start..k]);
+        if let Some(ref mut out) = heap_out {
+            if seg_len > 0 {
+                out.extend_from_slice(&hay[copy_from..cur]);
             }
             out.extend_from_slice(rp);
-            span_start = k + 1;
+        } else if slen + seg_len + rp.len() <= STACK_CAP {
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                if seg_len > 0 {
+                    std::ptr::copy_nonoverlapping(hay.as_ptr().add(copy_from), dst.add(slen), seg_len);
+                    slen += seg_len;
+                }
+                if !rp.is_empty() {
+                    std::ptr::copy_nonoverlapping(rp.as_ptr(), dst.add(slen), rp.len());
+                    slen += rp.len();
+                }
+            }
+        } else {
+            let mut out = Vec::<u8>::with_capacity(len.max(slen + seg_len + rp.len()) + 64);
+            unsafe {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    stack.as_ptr() as *const u8,
+                    slen,
+                ));
+            }
+            if seg_len > 0 {
+                out.extend_from_slice(&hay[copy_from..cur]);
+            }
+            out.extend_from_slice(rp);
+            heap_out = Some(out);
         }
-        k += 1;
+        copy_from = cur + 1;
+        if copy_from >= len {
+            break;
+        }
+        let Some(rel) = fast_find_byte3(&hay[copy_from..], n0, n1, n2) else {
+            break;
+        };
+        cur = copy_from + rel;
     }
-    if span_start < len {
-        out.extend_from_slice(&hay[span_start..]);
-    }
-    let s = unsafe { String::from_utf8_unchecked(out) };
-    let out_sid = vm_ref.heap.alloc_string(s);
+
+    let tail_len = len - copy_from;
+    let out_sid = if let Some(mut out) = heap_out {
+        if tail_len > 0 {
+            out.extend_from_slice(&hay[copy_from..]);
+        }
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        vm_ref.heap.alloc_string(s)
+    } else if slen + tail_len <= STACK_CAP {
+        if tail_len > 0 {
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                std::ptr::copy_nonoverlapping(hay.as_ptr().add(copy_from), dst.add(slen), tail_len);
+            }
+            slen += tail_len;
+        }
+        let known_ascii = hay_ascii && r0.is_ascii() && r1.is_ascii() && r2.is_ascii();
+        let out_bytes = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const u8, slen) };
+        vm_ref.heap.alloc_str_arena(out_bytes, known_ascii)
+    } else {
+        let mut out = Vec::<u8>::with_capacity(slen + tail_len);
+        unsafe {
+            out.extend_from_slice(std::slice::from_raw_parts(
+                stack.as_ptr() as *const u8,
+                slen,
+            ));
+        }
+        out.extend_from_slice(&hay[copy_from..]);
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        vm_ref.heap.alloc_string(s)
+    };
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
     Value::from_str_id(out_sid).bits()
@@ -3130,7 +3603,6 @@ pub extern "C" fn jit_str_index_of_from_fast(
     let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
     let hay = hay_js.as_str();
     let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
-    let needle = needle_js.as_str();
     if hay_js.is_ascii_fast() {
         let hay_bytes = hay_js.as_bytes();
         let hay_len = hay_bytes.len();
@@ -3142,14 +3614,7 @@ pub extern "C" fn jit_str_index_of_from_fast(
         if from.saturating_add(nb.len()) > hay_len || !needle_js.is_ascii_fast() {
             return Value::from_int(-1).bits();
         }
-        if nb.len() == 1 {
-            let b0 = nb[0];
-            return match hay_bytes[from..].iter().position(|&b| b == b0) {
-                Some(rel) => Value::from_int((from + rel) as i32).bits(),
-                None => Value::from_int(-1).bits(),
-            };
-        }
-        return match hay[from..].find(needle) {
+        return match fast_find_bytes(&hay_bytes[from..], nb) {
             Some(rel) => Value::from_int((from + rel) as i32).bits(),
             None => Value::from_int(-1).bits(),
         };
@@ -3167,12 +3632,7 @@ pub extern "C" fn jit_str_index_of_from_fast(
     if search_start.saturating_add(nb.len()) > hay.len() {
         return Value::from_int(-1).bits();
     }
-    let found_rel = if nb.len() == 1 && nb[0] < 0x80 {
-        let b0 = nb[0];
-        hay.as_bytes()[search_start..].iter().position(|&b| b == b0)
-    } else {
-        hay[search_start..].find(needle)
-    };
+    let found_rel = fast_find_bytes(&hay.as_bytes()[search_start..], nb);
     match found_rel {
         Some(rel) => {
             let u16_pos = vm_ref
@@ -4470,7 +4930,22 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
         let sticky = c.flags.sticky;
         let li = if global || sticky { stored_li } else { 0 };
         let slots = if li <= s_bytes.len() {
-            c.exec_ascii_spans_fast_unchecked(s_bytes, li, &mut caps_slice[..needed_slots])
+            if needed_slots <= 64 {
+                let mut spans_buf = std::mem::MaybeUninit::<[i32; 64]>::uninit();
+                let res = c.exec_ascii_spans_fast_lazy_unchecked(s_bytes, li, &mut spans_buf);
+                if let Some(n) = res {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            spans_buf.as_ptr() as *const i32,
+                            caps_out,
+                            n,
+                        );
+                    }
+                }
+                res
+            } else {
+                c.exec_ascii_spans_fast_unchecked(s_bytes, li, &mut caps_slice[..needed_slots])
+            }
         } else {
             None
         };
@@ -4860,7 +5335,8 @@ pub extern "C" fn jit_array_some_fast(vm: *mut Vm, arr_bits: u64, cb_bits: u64) 
     out
 }
 
-/// Zero-frame C-ABI `String.prototype.includes(needle[, pos])` for string haystacks & needles.
+/// Zero-frame C-ABI `String.prototype.includes(needle[, pos])` for string haystacks & needles,
+/// accelerated via SSE2/SWAR `fast_find_bytes` (zero `StrSearcher::new` overhead!).
 pub extern "C" fn jit_str_includes_fast(
     vm: *const Vm,
     str_bits: u64,
@@ -4876,16 +5352,16 @@ pub extern "C" fn jit_str_includes_fast(
     let pos_v = Value::from_bits(pos_bits);
     let vm_ref = unsafe { &*vm };
     let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    let needle = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) }.as_str();
+    let nb = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) }.as_bytes();
     if pos_v.is_undefined() || pos_v == Value::EMPTY {
-        return Value::from_bool(hay_js.as_str().contains(needle)).bits();
+        return Value::from_bool(fast_find_bytes(hay_js.as_bytes(), nb).is_some()).bits();
     }
     if !pos_v.is_int() || !hay_js.is_ascii_fast() {
         return Value::EMPTY.bits();
     }
-    let hay = hay_js.as_str();
-    let p = (pos_v.as_int_unchecked().max(0) as usize).min(hay.len());
-    Value::from_bool(hay[p..].contains(needle)).bits()
+    let hb = hay_js.as_bytes();
+    let p = (pos_v.as_int_unchecked().max(0) as usize).min(hb.len());
+    Value::from_bool(fast_find_bytes(&hb[p..], nb).is_some()).bits()
 }
 
 /// Zero-frame C-ABI `String.prototype.search(rx)` for clean built-in RegExps.

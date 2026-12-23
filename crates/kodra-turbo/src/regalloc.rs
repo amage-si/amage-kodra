@@ -206,9 +206,12 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::StoreCalleeUpvalue { .. }
                     | Op::GetLengthGeneric { .. }
                     | Op::LoadLength { .. }
+                    | Op::StrCharCodeAt { .. }
+                    | Op::GuardRegExpLastIndexZero { .. }
                     | Op::NewObjectLiteral { .. }
                     | Op::NewObject
                     | Op::NewEmptyArray
+                    | Op::EnsureArrayMaterialized { .. }
                     | Op::RequireObjectCoercible { .. }
             ) {
                 clobber_insts.push((cur_pos, iid));
@@ -406,6 +409,13 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                                     if v.is_valid() {
                                         touch(v, pos + 1, 0);
                                     }
+                                }
+                            }
+                        }
+                        crate::ir::VirtualDeoptKind::LazyEmptyArray { src } => {
+                            if let crate::ir::DeoptMatVal::Ssa(v) = *src {
+                                if v.is_valid() {
+                                    touch(v, pos + 1, 0);
                                 }
                             }
                         }

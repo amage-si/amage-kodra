@@ -44,6 +44,8 @@ pub struct BaselineJit {
     instanceof_ics: Vec<Box<kodra_vm::InstanceofIcCell>>,
     construct_ics: Vec<Box<kodra_vm::ConstructIcCell>>,
     call_ics: Vec<Box<[helpers::CallIcCell]>>,
+    fused_ys_ics: Vec<Box<[helpers::FusedYsIcCell]>>,
+    str_switch_cells: Vec<Box<[helpers::StrSwitchCell]>>,
 }
 
 #[cfg(not(all(target_arch = "x86_64", unix)))]
@@ -75,6 +77,8 @@ impl BaselineJit {
                 instanceof_ics: &mut self.instanceof_ics,
                 construct_ics: &mut self.construct_ics,
                 call_ics: &mut self.call_ics,
+                fused_ys_ics: &mut self.fused_ys_ics,
+                str_switch_cells: &mut self.str_switch_cells,
             };
             compiler::compile_chunk(&mut self.exec_mem, &mut ics, vm, chunk_idx)
         }
@@ -89,8 +93,26 @@ impl BaselineJit {
     /// address of the bytecode, which the allocator hands to the next chunk of the same size.
     pub fn forget_chunks_from(&mut self, chunks_len: usize) {
         #[cfg(all(target_arch = "x86_64", unix))]
-        self.obj_lit_ics
-            .retain(|c| c.gen_reg_token == 0 || (c.gen_chunk_idx as usize) < chunks_len);
+        {
+            self.obj_lit_ics
+                .retain(|c| c.gen_reg_token == 0 || (c.gen_chunk_idx as usize) < chunks_len);
+            for pool in &mut self.fused_ys_ics {
+                for cell in pool.iter_mut() {
+                    if cell.ic_valid_epoch != u64::MAX
+                        && (cell.child_chunk as usize) >= chunks_len
+                    {
+                        *cell = helpers::FusedYsIcCell::EMPTY;
+                    }
+                }
+            }
+            for pool in &mut self.str_switch_cells {
+                for cell in pool.iter_mut() {
+                    if (cell.chunk_idx as usize) >= chunks_len {
+                        cell.gc_gen = u64::MAX;
+                    }
+                }
+            }
+        }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         let _ = chunks_len;
     }
@@ -117,6 +139,8 @@ impl BaselineJit {
                 instanceof_ics: &mut self.instanceof_ics,
                 construct_ics: &mut self.construct_ics,
                 call_ics: &mut self.call_ics,
+                fused_ys_ics: &mut self.fused_ys_ics,
+                str_switch_cells: &mut self.str_switch_cells,
             };
             gen_compiler::compile_generator_chunk(&mut self.exec_mem, &mut ics, vm, chunk_idx)
         }

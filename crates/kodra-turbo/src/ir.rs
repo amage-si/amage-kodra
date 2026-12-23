@@ -207,6 +207,9 @@ pub enum VirtualDeoptKind {
     },
     /// Dense array (`NewEmptyArray` / `NewArray`) with live elements `0..len`.
     DenseArray { elems: Vec<DeoptMatVal> },
+    /// Lazy empty array (`Value::EMPTY` sentinel on hot path, real `TAG_OBJ` dense array if
+    /// mutated): materializes `[]` on deopt iff `src == Value::EMPTY`, else passes `src` as-is!
+    LazyEmptyArray { src: DeoptMatVal },
 }
 
 /// One virtual object/array that was scalar-replaced on the hot path and is materialized
@@ -311,12 +314,19 @@ pub enum Op {
     GuardNumberAsF64 { val: ValueId, deopt: DeoptId },
     /// Deopts unless `val` is `TAG_OBJ`; returns raw `*mut JsObject` (`ObjPtr`).
     GuardObjPtr { val: ValueId, deopt: DeoptId },
+    /// Deopts unless `val` is `TAG_STR` (primitive JS string).
+    GuardStr { val: ValueId, deopt: DeoptId },
+    /// Deopts unless `obj_val` is a live `ObjKind::RegExp` with `last_index == 0`
+    /// (turns `re.lastIndex = 0` on non-global/non-sticky RegExps into a pure zero-side-effect guard!).
+    GuardRegExpLastIndexZero { obj_val: ValueId, deopt: DeoptId },
     /// Deopts unless `*(u32*)obj_ptr == shape_id` and `(flags & FLAG_GC_FREE) == 0`.
     GuardShape { obj_ptr: ValueId, shape_id: u32, deopt: DeoptId },
     /// Deopts unless `obj_ptr.kind == kind`.
     GuardKind { obj_ptr: ValueId, kind: u8, deopt: DeoptId },
     /// Deopts unless `obj_ptr` is a dense `ObjKind::Array`.
     GuardDenseArray { obj_ptr: ValueId, deopt: DeoptId },
+    /// Deopts unless dense array `obj_ptr` has exact length `expected_len`.
+    GuardArrayLen { obj_ptr: ValueId, expected_len: u32, deopt: DeoptId },
     /// Deopts unless `vm.proto_epoch == expected`.
     GuardProtoEpoch { expected: u64, deopt: DeoptId },
     /// Deopts unless `val == expected` (exact 64-bit NaN-boxed identity, e.g. callee/global).
@@ -430,6 +440,10 @@ pub enum Op {
     LoadProtoOverflow { proto_oid: u32, ov_idx: u32 },
     /// Load dense array `.length` (`array_headers[obj.extra].len`) -> `Int32`.
     LoadArrayLen { obj_ptr: ValueId },
+    /// Load `.length` of a lazy empty array (`Value::EMPTY => 0`, else dense array length) -> `Int32`.
+    LoadLazyArrayLen { val: ValueId },
+    /// Ensure a lazy empty array is materialized (`Value::EMPTY` allocates `[]`, else returns `val`).
+    EnsureArrayMaterialized { val: ValueId },
     /// Bounds-checked dense array read `elems[idx]`; deopts on OOB or hole (`EMPTY`).
     LoadArrayElem { obj_ptr: ValueId, idx: ValueId, deopt: DeoptId },
     /// Bounds-checked dense array write `elems[idx] = val`; deopts on OOB.
@@ -446,6 +460,9 @@ pub enum Op {
     GetLengthGeneric { obj: ValueId },
     /// `.length` of a dense array or a string -> `Int32`; deopts on anything else (never runs a getter).
     LoadLength { obj: ValueId, deopt: DeoptId },
+    /// Pure `str.charCodeAt(idx)` on a proven `TAG_STR` (`str_val`) and raw `Int32` (`idx`).
+    /// Inline ASCII SWAR/byte fast path (0 spills, 0 calls); cold C-ABI for non-ASCII; OOB -> `NaN`.
+    StrCharCodeAt { str_val: ValueId, idx: ValueId },
 
     // ---- Allocations (Immix Bump Nursery + PEA Candidates) ----
     /// Inline bump-pointer plain object literal with pre-resolved `shape_id` and `fields` (`<= 6` inline slots).
@@ -572,10 +589,12 @@ impl Op {
             | Op::GetPropGeneric { .. }
             | Op::GetElemGeneric { .. }
             | Op::GetLengthGeneric { .. }
+            | Op::StrCharCodeAt { .. }
             | Op::NewObjectLiteral { .. }
             | Op::NewObject
             | Op::NewEmptyArray
             | Op::NewArray { .. }
+            | Op::EnsureArrayMaterialized { .. }
             | Op::ConcatStr { .. }
             | Op::CreateClosure { .. }
             | Op::NewRegExp { .. }
@@ -605,6 +624,7 @@ impl Op {
             | Op::UshrI32Checked { .. }
             | Op::BitNotI32 { .. }
             | Op::LoadArrayLen { .. }
+            | Op::LoadLazyArrayLen { .. }
             | Op::LoadLength { .. } => Repr::Int32,
 
             Op::ConstF64(_)
@@ -632,9 +652,12 @@ impl Op {
             Op::StoreGlobal { .. }
             | Op::StoreUpvalue { .. }
             | Op::StoreCalleeUpvalue { .. }
+            | Op::GuardStr { .. }
+            | Op::GuardRegExpLastIndexZero { .. }
             | Op::GuardShape { .. }
             | Op::GuardKind { .. }
             | Op::GuardDenseArray { .. }
+            | Op::GuardArrayLen { .. }
             | Op::GuardProtoEpoch { .. }
             | Op::GuardExactBits { .. }
             | Op::GuardClosureChunk { .. }
@@ -723,9 +746,12 @@ impl Op {
             Op::GuardI32 { .. }
             | Op::GuardNumberAsF64 { .. }
             | Op::GuardObjPtr { .. }
+            | Op::GuardStr { .. }
+            | Op::GuardRegExpLastIndexZero { .. }
             | Op::GuardShape { .. }
             | Op::GuardKind { .. }
             | Op::GuardDenseArray { .. }
+            | Op::GuardArrayLen { .. }
             | Op::GuardProtoEpoch { .. }
             | Op::GuardExactBits { .. }
             | Op::GuardClosureChunk { .. }
@@ -756,10 +782,12 @@ impl Op {
             | Op::LoadProtoInline { .. }
             | Op::LoadProtoOverflow { .. }
             | Op::LoadArrayLen { .. }
+            | Op::LoadLazyArrayLen { .. }
             | Op::LoadArrayElem { .. }
             | Op::LoadUpvalue { .. }
             | Op::LoadClosedUpvalue { .. }
-            | Op::LoadCalleeUpvalue { .. } => SideEffect::ReadHeap,
+            | Op::LoadCalleeUpvalue { .. }
+            | Op::StrCharCodeAt { .. } => SideEffect::ReadHeap,
 
             Op::LoadGlobal { deopt, .. } if deopt.is_some() => SideEffect::ReadHeap,
 
@@ -826,9 +854,12 @@ impl Op {
             Op::GuardI32 { deopt, .. }
             | Op::GuardNumberAsF64 { deopt, .. }
             | Op::GuardObjPtr { deopt, .. }
+            | Op::GuardStr { deopt, .. }
+            | Op::GuardRegExpLastIndexZero { deopt, .. }
             | Op::GuardShape { deopt, .. }
             | Op::GuardKind { deopt, .. }
             | Op::GuardDenseArray { deopt, .. }
+            | Op::GuardArrayLen { deopt, .. }
             | Op::GuardProtoEpoch { deopt, .. }
             | Op::GuardExactBits { deopt, .. }
             | Op::GuardClosureChunk { deopt, .. }
@@ -855,6 +886,48 @@ impl Op {
             | Op::GcSafepoint { deopt }
             | Op::Deopt { deopt } => deopt,
             _ => DeoptId::NONE,
+        }
+    }
+
+    /// Replace the `DeoptId` attached to this instruction (no-op if this op carries no deopt).
+    #[inline]
+    pub fn set_deopt_id(&mut self, new_deopt: DeoptId) {
+        match self {
+            Op::GuardI32 { deopt, .. }
+            | Op::GuardNumberAsF64 { deopt, .. }
+            | Op::GuardObjPtr { deopt, .. }
+            | Op::GuardStr { deopt, .. }
+            | Op::GuardRegExpLastIndexZero { deopt, .. }
+            | Op::GuardShape { deopt, .. }
+            | Op::GuardKind { deopt, .. }
+            | Op::GuardDenseArray { deopt, .. }
+            | Op::GuardArrayLen { deopt, .. }
+            | Op::GuardProtoEpoch { deopt, .. }
+            | Op::GuardExactBits { deopt, .. }
+            | Op::GuardClosureChunk { deopt, .. }
+            | Op::GuardCoerciblePrim { deopt, .. }
+            | Op::TruncToI32 { deopt, .. }
+            | Op::LoadLength { deopt, .. }
+            | Op::AddI32Checked { deopt, .. }
+            | Op::SubI32Checked { deopt, .. }
+            | Op::MulI32Checked { deopt, .. }
+            | Op::ModI32Checked { deopt, .. }
+            | Op::NegI32Checked { deopt, .. }
+            | Op::UshrI32Checked { deopt, .. }
+            | Op::LoadArrayElem { deopt, .. }
+            | Op::StoreArrayElem { deopt, .. }
+            | Op::GenericAdd { deopt, .. }
+            | Op::GenericStrictEq { deopt, .. }
+            | Op::GenericStrictNeq { deopt, .. }
+            | Op::GenericLt { deopt, .. }
+            | Op::GenericLte { deopt, .. }
+            | Op::GenericGt { deopt, .. }
+            | Op::GenericGte { deopt, .. }
+            | Op::GetElemGeneric { deopt, .. }
+            | Op::LoadGlobal { deopt, .. }
+            | Op::GcSafepoint { deopt }
+            | Op::Deopt { deopt } => *deopt = new_deopt,
+            _ => {}
         }
     }
 }
@@ -899,6 +972,11 @@ pub struct TurboFunc {
     pub deopts: Vec<DeoptState>,
     /// Parallel lazy deopt materialization plans indexed 1:1 by [`DeoptId`] (`0` hot-path bytes!).
     pub deopt_mat_plans: Vec<Vec<VirtualDeoptObj>>,
+    /// Parallel lists of bytecode vregs whose `Repr::Int32` deopt value holds an unsigned `u32`
+    /// (`>>> 0` unboxed loop phis, boxed as `TAG_INT` or positive `f64` lazily in the cold stub!).
+    pub deopt_u32_vregs: Vec<Vec<u16>>,
+    /// Builtin `Array.prototype.push` object id (for PEA lazy empty-array materialization; `u32::MAX` in synthetic tests).
+    pub orig_array_push_oid: u32,
 }
 
 impl TurboFunc {
@@ -914,6 +992,8 @@ impl TurboFunc {
             shape_cases: Vec::new(),
             deopts: Vec::new(),
             deopt_mat_plans: Vec::new(),
+            deopt_u32_vregs: Vec::new(),
+            orig_array_push_oid: u32::MAX,
         }
     }
 
@@ -988,6 +1068,7 @@ impl TurboFunc {
         let id = DeoptId(self.deopts.len() as u32);
         self.deopts.push(state);
         self.deopt_mat_plans.push(Vec::new());
+        self.deopt_u32_vregs.push(Vec::new());
         id
     }
 
@@ -999,10 +1080,34 @@ impl TurboFunc {
             .get(did.idx())
             .cloned()
             .unwrap_or_default();
+        let u32s = self
+            .deopt_u32_vregs
+            .get(did.idx())
+            .cloned()
+            .unwrap_or_default();
         let id = DeoptId(self.deopts.len() as u32);
         self.deopts.push(state);
         self.deopt_mat_plans.push(plan);
+        self.deopt_u32_vregs.push(u32s);
         id
+    }
+
+    #[inline]
+    pub fn deopt_u32_vregs(&self, did: DeoptId) -> &[u16] {
+        self.deopt_u32_vregs
+            .get(did.idx())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn mark_deopt_vreg_u32(&mut self, did: DeoptId, vreg: u16) {
+        if self.deopt_u32_vregs.len() <= did.idx() {
+            self.deopt_u32_vregs.resize_with(self.deopts.len(), Vec::new);
+        }
+        let v = &mut self.deopt_u32_vregs[did.idx()];
+        if !v.contains(&vreg) {
+            v.push(vreg);
+        }
     }
 
     /// Borrow the lazy materialization plan attached to `did` (empty slice if none).
@@ -1133,6 +1238,8 @@ impl TurboFunc {
             | Op::GuardI32 { val, .. }
             | Op::GuardNumberAsF64 { val, .. }
             | Op::GuardObjPtr { val, .. }
+            | Op::GuardStr { val, .. }
+            | Op::GuardRegExpLastIndexZero { obj_val: val, .. }
             | Op::GuardExactBits { val, .. }
             | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
@@ -1157,12 +1264,15 @@ impl TurboFunc {
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
+            | Op::LoadLazyArrayLen { val }
+            | Op::EnsureArrayMaterialized { val }
             | Op::Return { val }
             | Op::ThrowJs { val } => emit(val),
 
             Op::GuardShape { obj_ptr, .. }
             | Op::GuardKind { obj_ptr, .. }
             | Op::GuardDenseArray { obj_ptr, .. }
+            | Op::GuardArrayLen { obj_ptr, .. }
             | Op::GuardClosureChunk { obj_ptr, .. }
             | Op::BoxObjPtr { obj_ptr }
             | Op::LoadOwnInline { obj_ptr, .. }
@@ -1240,6 +1350,10 @@ impl TurboFunc {
             }
             Op::LoadArrayElem { obj_ptr, idx, .. } => {
                 emit(obj_ptr);
+                emit(idx);
+            }
+            Op::StrCharCodeAt { str_val, idx } => {
+                emit(str_val);
                 emit(idx);
             }
             Op::StoreArrayElem {
@@ -1382,6 +1496,11 @@ impl TurboFunc {
                                     }
                                 }
                             }
+                            VirtualDeoptKind::LazyEmptyArray { src } => {
+                                if let DeoptMatVal::Ssa(v) = *src {
+                                    emit(v);
+                                }
+                            }
                         }
                     }
                 }
@@ -1426,6 +1545,8 @@ impl TurboFunc {
             | Op::GuardI32 { val, .. }
             | Op::GuardNumberAsF64 { val, .. }
             | Op::GuardObjPtr { val, .. }
+            | Op::GuardStr { val, .. }
+            | Op::GuardRegExpLastIndexZero { obj_val: val, .. }
             | Op::GuardExactBits { val, .. }
             | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
@@ -1450,12 +1571,15 @@ impl TurboFunc {
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
+            | Op::LoadLazyArrayLen { val }
+            | Op::EnsureArrayMaterialized { val }
             | Op::Return { val }
             | Op::ThrowJs { val } => r(val),
 
             Op::GuardShape { obj_ptr, .. }
             | Op::GuardKind { obj_ptr, .. }
             | Op::GuardDenseArray { obj_ptr, .. }
+            | Op::GuardArrayLen { obj_ptr, .. }
             | Op::GuardClosureChunk { obj_ptr, .. }
             | Op::BoxObjPtr { obj_ptr }
             | Op::LoadOwnInline { obj_ptr, .. }
@@ -1533,6 +1657,10 @@ impl TurboFunc {
             }
             Op::LoadArrayElem { obj_ptr, idx, .. } => {
                 r(obj_ptr);
+                r(idx);
+            }
+            Op::StrCharCodeAt { str_val, idx } => {
+                r(str_val);
                 r(idx);
             }
             Op::StoreArrayElem {
@@ -1680,6 +1808,13 @@ impl TurboFunc {
                                 if v.is_valid() {
                                     *v = map(*v);
                                 }
+                            }
+                        }
+                    }
+                    VirtualDeoptKind::LazyEmptyArray { src } => {
+                        if let DeoptMatVal::Ssa(v) = src {
+                            if v.is_valid() {
+                                *v = map(*v);
                             }
                         }
                     }

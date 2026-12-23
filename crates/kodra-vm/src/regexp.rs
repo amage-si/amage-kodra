@@ -7014,6 +7014,56 @@ impl LazyStopGuard {
     }
 
     #[inline(always)]
+    pub(crate) fn fast_inline_skip_set(&self, body_set: AsciiSet) -> Option<AsciiSet> {
+        if self.num_clauses == self.num_narrow {
+            Some(body_set.diff(self.stop_single.union(self.narrow_b0_union)))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn stop_single_set(&self) -> AsciiSet {
+        self.stop_single
+    }
+
+    #[inline(always)]
+    pub(crate) fn narrow_b0_set(&self) -> AsciiSet {
+        self.narrow_b0_union
+    }
+
+    /// When wide clauses exist and ALL wide clauses require a 3rd byte `s2` (`wide_all_have_s2`),
+    /// returns `(fast_skip_set, stop_single, narrow_b0, wide_b1, wide_b2)` where
+    /// `fast_skip_set = body_set \ (stop_single ∪ narrow_b0 ∪ wide_b1)`.
+    ///
+    /// Every run of bytes in `fast_skip_set` is stop-free except possibly its last byte `r_pos - 1`
+    /// when `hay[r_pos] ∈ wide_b1 && hay[r_pos + 1] ∈ wide_b2` (e.g. Marked `inline.text`'s
+    /// `[^ ](?= {2,}\n)` skips single spaces in 5 x86-64 instructions with ZERO C-ABI calls!).
+    #[inline(always)]
+    pub(crate) fn fast_wide3_inline_sets(
+        &self,
+        body_set: AsciiSet,
+    ) -> Option<(AsciiSet, AsciiSet, AsciiSet, AsciiSet, AsciiSet)> {
+        if self.num_clauses > self.num_narrow && self.wide_all_have_s2 {
+            let fast = body_set.diff(
+                self.stop_single
+                    .union(self.narrow_b0_union)
+                    .union(self.wide_b1_union),
+            );
+            if !fast.is_empty() {
+                return Some((
+                    fast,
+                    self.stop_single,
+                    self.narrow_b0_union,
+                    self.wide_b1_union,
+                    self.wide_b2_union,
+                ));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
     pub(crate) fn matches_stop_at(&self, bytes: &[u8], pos: usize) -> bool {
         let b0 = bytes[pos];
         if self.stop_single.contains(b0) {
@@ -12459,26 +12509,18 @@ impl CompiledRegexInner {
         start_pos: usize,
         sticky: bool,
         caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+        bounds_only: bool,
     ) -> Result<bool, usize> {
         let len = bytes.len();
         let slots = (1 + self.num_captures) * 2;
         let budget = crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET;
-        let mut inited = false;
+        let need_fill = if bounds_only {
+            jit.has_backrefs && !jit.all_caps_written && slots > 2
+        } else {
+            !jit.all_caps_written && slots > 2
+        };
         let mut exec_cand = |pos: usize| -> i32 {
-            // SAFETY: `slots <= 64` (caller checks `num_captures <= 31`).
-            let caps_out = unsafe {
-                let p = caps_buf.as_mut_ptr() as *mut i32;
-                if !inited {
-                    for k in 0..slots {
-                        p.add(k).write(-1);
-                    }
-                    inited = true;
-                    let s = std::slice::from_raw_parts_mut(p, slots);
-                    return jit.exec_at(bytes, pos, s, budget, false);
-                }
-                std::slice::from_raw_parts_mut(p, slots)
-            };
-            jit.exec_at(bytes, pos, caps_out, budget, true)
+            jit.exec_at_uninit(bytes, pos, caps_buf, budget, need_fill)
         };
         if sticky {
             let rc = exec_cand(start_pos);
@@ -12651,6 +12693,191 @@ impl CompiledRegexInner {
         caps_out: &mut [i32],
     ) -> Option<usize> {
         self.exec_ascii_spans_fast_with_limit(hay, start, caps_out, 0)
+    }
+
+    /// Zero-init, zero-TLS span execution writing `[start0, end0, ...]` directly into
+    /// `MaybeUninit<[i32; 64]>`. Runs `ascii_trie`, `start_guard_rejects`, `ReSharp`, and JIT
+    /// prefilters with ZERO stack bytes touched on misses, and ZERO `-1` pre-fill writes on
+    /// `num_captures == 0` or `all_caps_written` regexes!
+    ///
+    /// Postcondition: when `Some(slots)` is returned, `caps_buf[0..slots]` is fully initialized.
+    #[inline]
+    pub fn exec_ascii_spans_fast_lazy_unchecked(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) -> Option<usize> {
+        self.exec_ascii_spans_fast_lazy(hay, start, caps_buf, 0)
+    }
+
+    /// Zero-init span execution into `MaybeUninit<[i32; 64]>` with explicit `enforced_limit`.
+    /// Caller must ensure `self.num_captures <= 31`.
+    #[inline]
+    pub fn exec_ascii_spans_fast_lazy(
+        &self,
+        hay: &[u8],
+        start: usize,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+        enforced_limit: u64,
+    ) -> Option<usize> {
+        let len = hay.len();
+        if self.requires_non_ascii || start > len || self.num_captures > 31 {
+            return None;
+        }
+        if let Some(ref trie) = self.ascii_trie {
+            if len <= i32::MAX as usize && trie.matches(hay, start) {
+                unsafe {
+                    let p = caps_buf.as_mut_ptr() as *mut i32;
+                    p.write(0);
+                    p.add(1).write(len as i32);
+                }
+                return Some(2);
+            }
+            return None;
+        }
+        let sticky = self.flags.sticky;
+        let slots = (1 + self.num_captures) * 2;
+
+        if !self.force_unicode_engine && enforced_limit == 0 && len <= i32::MAX as usize {
+            if matches!(self.prefilter, Prefilter::AnchoredStart) {
+                if start != 0 || self.start_guard_rejects(hay, 0) {
+                    return None;
+                }
+                if let Some(ref re_sharp) = self.resharp {
+                    if re_sharp.has_fast_kernel()
+                        || (re_sharp.can_emit_exec_captures() && re_sharp.is_frozen_dfa())
+                    {
+                        match re_sharp.find_ascii_hybrid_spans_lazy(hay, 0, sticky, caps_buf) {
+                            crate::regexp_resharp::ReSharpHybridOutcome::Matched => {
+                                return Some(slots);
+                            }
+                            crate::regexp_resharp::ReSharpHybridOutcome::NoMatch => return None,
+                            _ => {}
+                        }
+                    } else if re_sharp.has_line_prefix_required()
+                        && re_sharp.line_prefix_rejects(hay, 0)
+                    {
+                        return None;
+                    }
+                }
+                if let Some(jit) = self.get_or_compile_jit() {
+                    let rc = jit.exec_at_uninit(
+                        hay,
+                        0,
+                        caps_buf,
+                        crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                        true,
+                    );
+                    if rc > 0 {
+                        return Some(slots);
+                    }
+                    if rc == 0 {
+                        if let Some(ref re_sharp) = self.resharp {
+                            re_sharp.notify_exec_no_match();
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                if sticky && self.start_guard_rejects(hay, start) {
+                    return None;
+                }
+                if let Some(ref re_sharp) = self.resharp {
+                    match re_sharp.find_ascii_hybrid_spans_lazy(hay, start, sticky, caps_buf) {
+                        crate::regexp_resharp::ReSharpHybridOutcome::Matched => {
+                            return Some(slots);
+                        }
+                        crate::regexp_resharp::ReSharpHybridOutcome::NoMatch => return None,
+                        crate::regexp_resharp::ReSharpHybridOutcome::MatchedStart {
+                            start: m_start,
+                            ..
+                        } => {
+                            if let Some(jit) = self.get_or_compile_jit() {
+                                let rc = jit.exec_at_uninit(
+                                    hay,
+                                    m_start,
+                                    caps_buf,
+                                    crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                                    true,
+                                );
+                                if rc > 0 {
+                                    return Some(slots);
+                                }
+                                if rc == 0 {
+                                    return None;
+                                }
+                            }
+                            let mut m = AsciiMatch::empty();
+                            let ok = if self.ascii_deterministic {
+                                self.find_ascii_det_into_impl::<false>(hay, m_start, true, &mut m, 0)
+                            } else {
+                                self.find_ascii_nfa_into(hay, m_start, true, &mut m, 0)
+                            };
+                            if !ok {
+                                return None;
+                            }
+                            return Some(self.copy_ascii_match_to_spans_uninit(&m, caps_buf));
+                        }
+                        crate::regexp_resharp::ReSharpHybridOutcome::Fallback => {}
+                    }
+                }
+                if !matches!(
+                    self.prefilter,
+                    Prefilter::WholeLiteralThenDigits { .. }
+                        | Prefilter::WholeLiteralThenCapDigits { .. }
+                ) {
+                    if let Some(jit) = self.get_or_compile_jit() {
+                        match self.find_ascii_jit_spans_lazy(jit, hay, start, sticky, caps_buf, false) {
+                            Ok(true) => return Some(slots),
+                            Ok(false) => {
+                                if let Some(ref re_sharp) = self.resharp {
+                                    re_sharp.notify_exec_no_match();
+                                }
+                                return None;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut m = AsciiMatch::empty();
+        if !self.find_ascii_into_with_limit(hay, start, sticky, &mut m, enforced_limit) {
+            return None;
+        }
+        Some(self.copy_ascii_match_to_spans_uninit(&m, caps_buf))
+    }
+
+    #[inline(always)]
+    fn copy_ascii_match_to_spans_uninit(
+        &self,
+        m: &AsciiMatch,
+        caps_buf: &mut std::mem::MaybeUninit<[i32; 64]>,
+    ) -> usize {
+        let slots = ((1 + m.num_caps) * 2).min(64);
+        let p = caps_buf.as_mut_ptr() as *mut i32;
+        unsafe {
+            if slots >= 2 {
+                p.write(m.start as i32);
+                p.add(1).write(m.end as i32);
+            }
+            let max_g = (slots / 2).saturating_sub(1);
+            for g in 0..max_g {
+                match m.get_capture(g) {
+                    Some((s, e)) => {
+                        p.add(2 + g * 2).write(s as i32);
+                        p.add(3 + g * 2).write(e as i32);
+                    }
+                    None => {
+                        p.add(2 + g * 2).write(-1);
+                        p.add(3 + g * 2).write(-1);
+                    }
+                }
+            }
+        }
+        slots
     }
 
     #[inline]
@@ -12982,27 +13209,57 @@ impl CompiledRegexInner {
         {
             if let Some(jit) = self.get_or_compile_jit() {
                 let mut spans = std::mem::MaybeUninit::<[i32; 64]>::uninit();
-                match self.find_ascii_jit_spans_lazy(jit, bytes, start_pos, sticky, &mut spans) {
-                    Ok(true) => {
+                // Direct AnchoredStart fast path: avoids `match self.prefilter` switch AND skips
+                // `-1` capture pre-fill when `!jit.has_backrefs`!
+                if matches!(self.prefilter, Prefilter::AnchoredStart) && !sticky {
+                    let rc = jit.exec_at_uninit(
+                        bytes,
+                        0,
+                        &mut spans,
+                        crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET,
+                        jit.has_backrefs,
+                    );
+                    if rc > 0 {
                         if let Some(ref re_sharp) = self.resharp {
                             if re_sharp.is_no_match_only_dfa() {
                                 re_sharp.notify_exec_match();
                             }
                         }
-                        // SAFETY: `Ok(true)` guarantees JIT wrote `spans[0]` and `spans[1]`.
                         let (s0, s1) = unsafe {
                             let p = spans.as_ptr() as *const i32;
                             (*p as usize, *p.add(1) as usize)
                         };
                         return Some((s0, s1));
                     }
-                    Ok(false) => {
+                    if rc == 0 {
                         if let Some(ref re_sharp) = self.resharp {
                             re_sharp.notify_exec_no_match();
                         }
                         return None;
                     }
-                    Err(_) => {}
+                } else {
+                    match self.find_ascii_jit_spans_lazy(jit, bytes, start_pos, sticky, &mut spans, true) {
+                        Ok(true) => {
+                            if let Some(ref re_sharp) = self.resharp {
+                                if re_sharp.is_no_match_only_dfa() {
+                                    re_sharp.notify_exec_match();
+                                }
+                            }
+                            // SAFETY: `Ok(true)` guarantees JIT wrote `spans[0]` and `spans[1]`.
+                            let (s0, s1) = unsafe {
+                                let p = spans.as_ptr() as *const i32;
+                                (*p as usize, *p.add(1) as usize)
+                            };
+                            return Some((s0, s1));
+                        }
+                        Ok(false) => {
+                            if let Some(ref re_sharp) = self.resharp {
+                                re_sharp.notify_exec_no_match();
+                            }
+                            return None;
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -13495,6 +13752,7 @@ impl CompiledRegexInner {
                             start_pos,
                             sticky,
                             &mut spans_buf,
+                            false,
                         ) {
                             Ok(true) => {
                                 let spans = unsafe {
