@@ -135,6 +135,16 @@ pub struct LoopCompilerState {
     #[cfg(all(target_arch = "x86_64", unix))]
     fused_re_cells: Vec<Box<[LoopFusedRegExpCell]>>,
     #[cfg(all(target_arch = "x86_64", unix))]
+    fused_cca_cells: Vec<Box<[x64_impl::LoopFusedCharCodeAtCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    cse_group_cells: Vec<Box<[x64_impl::LoopCseGroupCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    cse_group_descs: Vec<Box<x64_impl::CseGroupDesc>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    inline_shape_cells: Vec<Box<[x64_impl::LoopInlineShapeCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    inline_shape_reqs: Vec<Box<x64_impl::InlineShapeReq>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
     str_switch_cells: Vec<Box<[LoopStrSwitchCell]>>,
     /// Cached compiled chunks (keyed by `chunk_idx`) so OSR & Tier-2 share one `ExecMem` image.
     #[cfg(all(target_arch = "x86_64", unix))]
@@ -439,8 +449,29 @@ impl LoopCompilerState {
                     cell.gc_gen = u64::MAX;
                 }
             }
+            for pool in &mut self.fused_cca_cells {
+                for cell in pool.iter_mut() {
+                    cell.valid_proto_epoch = u64::MAX;
+                }
+            }
+            for pool in &mut self.cse_group_cells {
+                for cell in pool.iter_mut() {
+                    cell.valid_shape = u32::MAX;
+                }
+            }
+            for pool in &mut self.inline_shape_cells {
+                for cell in pool.iter_mut() {
+                    cell.valid_shape = u32::MAX;
+                }
+            }
             if let Some(cache) = self.cold_thunks.set_stub_cache.as_deref_mut() {
                 cache.fill(x64_impl::SetPropStubEntry::EMPTY);
+            }
+            if let Some(cache) = self.cold_thunks.str_elem_stub_cache.as_deref_mut() {
+                cache.fill(x64_impl::StrElemStubEntry::EMPTY);
+            }
+            if let Some(cache) = self.cold_thunks.set_str_elem_stub_cache.as_deref_mut() {
+                cache.fill(x64_impl::SetStrElemStubEntry::EMPTY);
             }
             for pool in &mut self.set_ics {
                 for cell in pool.iter_mut() {
@@ -613,6 +644,8 @@ mod x64_impl {
     const MATH_TAG_ABS: u32 = 5;
     const MATH_TAG_SQRT: u32 = 6;
     const MATH_TAG_IMUL: u32 = 7;
+    const MATH_TAG_MIN: u32 = 21;
+    const MATH_TAG_MAX: u32 = 22;
 
     // Fixed stack spill slots (relative to RSP, which is 16-byte aligned throughout the body):
     const SAVE_THIS_OFF: i32 = 0;
@@ -650,15 +683,20 @@ mod x64_impl {
         pub epoch: u64,
         pub str_val: u64,
         pub str_epoch: u64,
+        /// Self-adaptive monomorphic shape cache: updated by `insert_mru` whenever an own data
+        /// slot matches `mono_enc`, allowing hot code to guard in 1 load with ZERO `offs[0]` check!
+        pub mono_shape: u32,
+        pub mono_enc: u32,
     }
 
-    const _: () = assert!(std::mem::size_of::<LoopPropIcCell>() == 72);
+    const _: () = assert!(std::mem::size_of::<LoopPropIcCell>() == 80);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, shapes) == 0);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, offs) == 16);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, proto_oids) == 32);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, epoch) == 48);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, str_val) == 56);
     const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, str_epoch) == 64);
+    const _: () = assert!(std::mem::offset_of!(LoopPropIcCell, mono_shape) == 72);
 
     impl LoopPropIcCell {
         const EMPTY: Self = Self {
@@ -668,6 +706,8 @@ mod x64_impl {
             epoch: 0,
             str_val: Value::EMPTY.bits(),
             str_epoch: u64::MAX,
+            mono_shape: u32::MAX,
+            mono_enc: u32::MAX,
         };
 
         #[inline(always)]
@@ -699,10 +739,13 @@ mod x64_impl {
             self.shapes[0] = shape;
             self.offs[0] = off;
             self.proto_oids[0] = proto_oid;
+            if proto_oid == u32::MAX && off == self.mono_enc {
+                self.mono_shape = shape;
+            }
         }
     }
 
-    /// 4-way runtime `SetProp` IC cell (56 bytes — fits in ONE 64-byte L1 cache line!
+    /// 4-way runtime `SetProp` IC cell (64 bytes — fits in ONE 64-byte L1 cache line!
     /// Supports inline own overwrite, overflow own overwrite, & inline shape transitions).
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -711,13 +754,17 @@ mod x64_impl {
         pub new_shapes: [u32; 4],
         pub offs: [u32; 4],
         pub epoch: u64,
+        /// Self-adaptive monomorphic writable overwrite shape cache (updated iff `shape == new_shape && off == mono_enc`).
+        pub mono_shape: u32,
+        pub mono_enc: u32,
     }
 
-    const _: () = assert!(std::mem::size_of::<LoopSetPropIcCell>() == 56);
+    const _: () = assert!(std::mem::size_of::<LoopSetPropIcCell>() == 64);
     const _: () = assert!(std::mem::offset_of!(LoopSetPropIcCell, shapes) == 0);
     const _: () = assert!(std::mem::offset_of!(LoopSetPropIcCell, new_shapes) == 16);
     const _: () = assert!(std::mem::offset_of!(LoopSetPropIcCell, offs) == 32);
     const _: () = assert!(std::mem::offset_of!(LoopSetPropIcCell, epoch) == 48);
+    const _: () = assert!(std::mem::offset_of!(LoopSetPropIcCell, mono_shape) == 56);
 
     impl LoopSetPropIcCell {
         const EMPTY: Self = Self {
@@ -725,6 +772,8 @@ mod x64_impl {
             new_shapes: [u32::MAX; 4],
             offs: [0; 4],
             epoch: 0,
+            mono_shape: u32::MAX,
+            mono_enc: u32::MAX,
         };
 
         #[inline(always)]
@@ -756,6 +805,9 @@ mod x64_impl {
             self.shapes[0] = shape;
             self.new_shapes[0] = new_shape;
             self.offs[0] = off;
+            if shape == new_shape && (off & 0x4000_0000) == 0 && off == self.mono_enc {
+                self.mono_shape = shape;
+            }
         }
     }
 
@@ -1058,6 +1110,78 @@ mod x64_impl {
             self.chunk0 = chunk;
             self.flags0 = flags;
         }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct LoopFusedCharCodeAtCell {
+        pub valid_proto_epoch: u64,
+    }
+
+    const _: () = assert!(std::mem::size_of::<LoopFusedCharCodeAtCell>() == 8);
+
+    /// Runtime shape compatibility requirements for an inlined `ReceiverShapeMethod` or
+    /// `CalleeChunkAndRecvShape` branch (including depth-2 zero-guard `this.method()` calls).
+    #[derive(Clone)]
+    pub(super) struct InlineShapeReq {
+        pub method_atom: Option<Atom>,
+        pub require_plain_kind: bool,
+        pub callee_chunk_idx: usize,
+        pub dynamic_uv: bool,
+        pub closed_uv_ids: Vec<u32>,
+        pub expected_proto_epoch: u64,
+        pub known_this_props: Vec<(Atom, KnownSlotKind)>,
+        pub depth2_this_calls: Vec<InlineShapeReq>,
+    }
+
+    /// Runtime shape compatibility descriptor for a monomorphic `bb_cse` `StartGroup`
+    /// (covering all `UseGroup`, `SetPropFastPreserve`, and `CallRecvCse` consumers).
+    pub(super) struct CseGroupDesc {
+        pub require_plain_kind: bool,
+        pub has_proto_member: bool,
+        pub expected_proto_epoch: u64,
+        pub members: Vec<bb_cse::CseGroupMember>,
+        pub recv_calls: Vec<InlineShapeReq>,
+    }
+
+    /// Self-healing runtime shape cell for a `bb_cse` `StartGroup` (adapts `S_old -> S_new`
+    /// on first miss whenever every group member & inlined receiver call remains compatible!).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct LoopCseGroupCell {
+        pub valid_shape: u32,
+        pub _pad: u32,
+        pub desc_ptr: *const CseGroupDesc,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(LoopCseGroupCell, valid_shape) == 0);
+
+    impl LoopCseGroupCell {
+        const EMPTY: Self = Self {
+            valid_shape: u32::MAX,
+            _pad: 0,
+            desc_ptr: std::ptr::null(),
+        };
+    }
+
+    /// Self-healing runtime shape cell for single-branch `ReceiverShapeMethod` /
+    /// `CalleeChunkAndRecvShape` inlined call sites.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct LoopInlineShapeCell {
+        pub valid_shape: u32,
+        pub _pad: u32,
+        pub req_ptr: *const InlineShapeReq,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(LoopInlineShapeCell, valid_shape) == 0);
+
+    impl LoopInlineShapeCell {
+        const EMPTY: Self = Self {
+            valid_shape: u32::MAX,
+            _pad: 0,
+            req_ptr: std::ptr::null(),
+        };
     }
 
     #[repr(C)]
@@ -1392,6 +1516,19 @@ mod x64_impl {
         fused_re_arena_ptr: *mut LoopFusedRegExpCell,
         fused_re_arena_idx: usize,
         fused_re_arena_len: usize,
+        fused_cca_arena_ptr: *mut LoopFusedCharCodeAtCell,
+        fused_cca_arena_idx: usize,
+        fused_cca_arena_len: usize,
+        cse_group_arena_ptr: *mut LoopCseGroupCell,
+        cse_group_arena_idx: usize,
+        cse_group_arena_len: usize,
+        inline_shape_arena_ptr: *mut LoopInlineShapeCell,
+        inline_shape_arena_idx: usize,
+        inline_shape_arena_len: usize,
+        pending_cse_groups: Vec<(usize, *mut LoopCseGroupCell)>,
+        built_cse_descs: Vec<Box<CseGroupDesc>>,
+        built_inline_reqs: Vec<Box<InlineShapeReq>>,
+        built_recv_cse_reqs: FxHashMap<usize, Option<InlineShapeReq>>,
         str_switch_arena_ptr: *mut LoopStrSwitchCell,
         str_switch_arena_idx: usize,
         str_switch_arena_len: usize,
@@ -1608,6 +1745,7 @@ mod x64_impl {
                     || plan.str_switches.iter().any(|s| s.start_pc == pc)
                     || plan.fused_regexp_tests.get(pc).copied().flatten().is_some()
                     || plan.fused_spread_str_len.get(pc).copied().flatten().is_some()
+                    || plan.fused_char_code_at.get(pc).copied().flatten().is_some()
                 {
                     continue;
                 }
@@ -1677,6 +1815,43 @@ mod x64_impl {
                 .map(|_| LoopFusedRegExpCell::empty())
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            let n_fused_cca = plan
+                .fused_char_code_at
+                .iter()
+                .filter(|x| x.is_some())
+                .count();
+            let mut fused_cca_arena: Box<[LoopFusedCharCodeAtCell]> = (0..n_fused_cca)
+                .map(|_| LoopFusedCharCodeAtCell {
+                    valid_proto_epoch: vm.proto_epoch,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let mut n_cse_group = 0usize;
+            let mut n_inline_shape = 0usize;
+            for pc in 0..chunk.code.len() {
+                let mult = plan
+                    .shape_split_regions
+                    .iter()
+                    .find(|r| pc >= r.start_pc && pc < r.end_pc)
+                    .map_or(1usize, |r| (r.shape_count as usize) + 1);
+                if matches!(
+                    plan.cse_plan.ops.get(pc),
+                    Some(CseSlotOp::StartGroup { .. })
+                ) {
+                    n_cse_group += mult;
+                }
+                if plan
+                    .inline_plan
+                    .site_at_pc(pc)
+                    .is_some_and(|s| s.branches.len() == 1)
+                {
+                    n_inline_shape += mult;
+                }
+            }
+            let mut cse_group_arena =
+                vec![LoopCseGroupCell::EMPTY; n_cse_group].into_boxed_slice();
+            let mut inline_shape_arena =
+                vec![LoopInlineShapeCell::EMPTY; n_inline_shape].into_boxed_slice();
             let n_str_switch = plan.str_switches.len();
             let mut str_switch_arena: Box<[LoopStrSwitchCell]> = plan
                 .str_switches
@@ -1780,6 +1955,19 @@ mod x64_impl {
                 fused_re_arena_ptr: fused_re_arena.as_mut_ptr(),
                 fused_re_arena_idx: 0,
                 fused_re_arena_len: n_fused_re,
+                fused_cca_arena_ptr: fused_cca_arena.as_mut_ptr(),
+                fused_cca_arena_idx: 0,
+                fused_cca_arena_len: n_fused_cca,
+                cse_group_arena_ptr: cse_group_arena.as_mut_ptr(),
+                cse_group_arena_idx: 0,
+                cse_group_arena_len: n_cse_group,
+                inline_shape_arena_ptr: inline_shape_arena.as_mut_ptr(),
+                inline_shape_arena_idx: 0,
+                inline_shape_arena_len: n_inline_shape,
+                pending_cse_groups: Vec::new(),
+                built_cse_descs: Vec::new(),
+                built_inline_reqs: Vec::new(),
+                built_recv_cse_reqs: FxHashMap::default(),
                 str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
                 str_switch_arena_idx: 0,
                 str_switch_arena_len: n_str_switch,
@@ -1790,6 +1978,41 @@ mod x64_impl {
             emitter.emit_prologue();
             emitter.emit_body();
             emitter.emit_tails();
+
+            // Finalize self-healing `CseGroupDesc` descriptors after all `CallRecvCse` inlined
+            // branches have recorded their exact `InlineShapeReq`s.
+            let pending_cse = std::mem::take(&mut emitter.pending_cse_groups);
+            for (start_pc, cell_ptr) in pending_cse {
+                if let Some(info) = emitter.plan.cse_plan.group_info_at(start_pc) {
+                    let mut recv_calls = Vec::new();
+                    let mut all_ok = true;
+                    for &cpc in &info.call_pcs {
+                        match emitter.built_recv_cse_reqs.get(&cpc) {
+                            Some(Some(req)) => recv_calls.push(req.clone()),
+                            Some(None) => {}
+                            None => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        let desc = Box::new(CseGroupDesc {
+                            require_plain_kind: info.require_plain_kind,
+                            has_proto_member: info.has_proto_member
+                                || !recv_calls.is_empty(),
+                            expected_proto_epoch: emitter.plan.snapshot_proto_epoch,
+                            members: info.members.clone(),
+                            recv_calls,
+                        });
+                        let desc_ptr: *const CseGroupDesc = &*desc;
+                        emitter.built_cse_descs.push(desc);
+                        unsafe {
+                            (*cell_ptr).desc_ptr = desc_ptr;
+                        }
+                    }
+                }
+            }
 
             debug_assert!(emitter.prop_arena_idx <= n_prop);
             debug_assert!(emitter.set_arena_idx <= n_set);
@@ -1804,6 +2027,9 @@ mod x64_impl {
             debug_assert!(emitter.construct_arena_idx <= n_construct);
             debug_assert!(emitter.super_arena_idx <= n_super);
             debug_assert!(emitter.fused_re_arena_idx <= n_fused_re);
+            debug_assert!(emitter.fused_cca_arena_idx <= n_fused_cca);
+            debug_assert!(emitter.cse_group_arena_idx <= n_cse_group);
+            debug_assert!(emitter.inline_shape_arena_idx <= n_inline_shape);
             debug_assert!(emitter.str_switch_arena_idx <= n_str_switch);
 
             // Emit compact shared-code entry stubs (`JitOsrFn`, `JitFn1`, `JitCmp2Fn`) inside the
@@ -1888,6 +2114,21 @@ mod x64_impl {
             }
             if !fused_re_arena.is_empty() {
                 self.fused_re_cells.push(fused_re_arena);
+            }
+            if !fused_cca_arena.is_empty() {
+                self.fused_cca_cells.push(fused_cca_arena);
+            }
+            if !cse_group_arena.is_empty() {
+                self.cse_group_cells.push(cse_group_arena);
+            }
+            if !emitter.built_cse_descs.is_empty() {
+                self.cse_group_descs.extend(emitter.built_cse_descs);
+            }
+            if !inline_shape_arena.is_empty() {
+                self.inline_shape_cells.push(inline_shape_arena);
+            }
+            if !emitter.built_inline_reqs.is_empty() {
+                self.inline_shape_reqs.extend(emitter.built_inline_reqs);
             }
             if !str_switch_arena.is_empty() {
                 self.str_switch_cells.push(str_switch_arena);

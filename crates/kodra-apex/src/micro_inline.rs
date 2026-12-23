@@ -51,8 +51,15 @@ pub const MAX_CALLER_INLINE_BUDGET: usize = 240;
 /// inline their hot leaf helpers without exploding compile time.
 pub const MAX_CALLER_OPS_V10: usize = 800;
 
+/// Round-2 caller bytecode length cap unlocking large real-world parsers/validators (`marked`
+/// `list` at 1,157 ops, `acorn` `parseExprAtom`) with hottest-first budget prioritization.
+pub const MAX_CALLER_OPS_R2: usize = 1300;
+
 /// v1.0 expanded inlined-op budget per caller (caps total inlined leaf ops).
 pub const MAX_CALLER_INLINE_EXPANDED_OPS: usize = 320;
+
+/// Round-2 expanded inlined-op budget per caller.
+pub const MAX_CALLER_INLINE_EXPANDED_OPS_R2: usize = 440;
 
 /// Maximum closed upvalues allowed per inlined ESM/closure callee.
 const MAX_INLINE_CLOSED_UPVALUES: usize = 16;
@@ -857,7 +864,14 @@ struct LinkedMethodGet {
 
 /// Find the preceding `GetProp(fn_reg, recv_reg, ic)` in the same basic block that directly
 /// supplies `fn_reg` for `CallThis` at `call_pc`.
+///
+/// Inside a depth-1 branch (`known_this_shape.is_some()`), an intervening `Op::GetProp(dst, this, ic)`
+/// whose property resolves unconditionally to a clean own data slot on `known_this_shape` (with no
+/// prior side-effecting ops before `get_pc`) is strictly pure & non-throwing, allowing fused
+/// zero-guard depth-2 inlining of `this.method(this.field)` (e.g. `this.fullCharCodeAt(this.pos)`)!
+#[allow(clippy::too_many_arguments)]
 fn find_linked_method_get(
+    vm: &Vm,
     chunk: &Chunk,
     is_jump_target: &[bool],
     call_pc: usize,
@@ -865,9 +879,12 @@ fn find_linked_method_get(
     recv_reg: u16,
     dst: u16,
     argc: u8,
+    known_this_shape: Option<u32>,
+    is_this_at_pc: Option<&[Vec<bool>]>,
 ) -> Option<LinkedMethodGet> {
     let start = call_pc.saturating_sub(MAX_GET_TO_CALL_WINDOW);
     let mut all_pure = true;
+    let mut used_known_this_prop = false;
 
     let mut pc = call_pc;
     while pc > start {
@@ -879,7 +896,12 @@ fn find_linked_method_get(
         if ins.op == Op::GetProp && ins.dst == fn_reg && ins.a == recv_reg {
             let fn_used_as_arg =
                 fn_reg > recv_reg && fn_reg <= recv_reg.saturating_add(argc as u16);
+            let prefix_clean = !used_known_this_prop
+                || chunk.code[..pc]
+                    .iter()
+                    .all(|&pi| is_strictly_pure_non_throwing(chunk, pi));
             let can_fuse = all_pure
+                && prefix_clean
                 && fn_reg != recv_reg
                 && !fn_used_as_arg
                 && (fn_reg == dst || is_reg_dead_after(chunk, call_pc, fn_reg));
@@ -901,8 +923,31 @@ fn find_linked_method_get(
         {
             return None;
         }
-        if instr_reads_reg(ins, fn_reg) || !is_strictly_pure_non_throwing(chunk, ins) {
+        if instr_reads_reg(ins, fn_reg) {
             all_pure = false;
+        } else if !is_strictly_pure_non_throwing(chunk, ins) {
+            let pure_known_this_get = ins.op == Op::GetProp
+                && known_this_shape.is_some_and(|sh| {
+                    is_this_at_pc
+                        .and_then(|m| m.get(pc))
+                        .and_then(|v| v.get(ins.a as usize))
+                        .copied()
+                        .unwrap_or(false)
+                        && chunk.prop_ics.get(ins.b as usize).is_some_and(|ic| {
+                            matches!(
+                                crate::bb_cse::resolve_unconditional_shape_prop(vm, sh, ic.atom),
+                                Some(
+                                    crate::bb_cse::KnownSlotKind::OwnInline { .. }
+                                        | crate::bb_cse::KnownSlotKind::OwnOverflow { .. }
+                                )
+                            )
+                        })
+                });
+            if pure_known_this_get {
+                used_known_this_prop = true;
+            } else {
+                all_pure = false;
+            }
         }
     }
     None
@@ -1561,6 +1606,44 @@ fn plan_sites_recursive(
     let mut claimed_get_pcs: Vec<usize> = Vec::new();
     let proto_epoch = vm.proto_epoch;
 
+    // Identify PCs inside loops via backward jump spans so calls inside hot loops rank ahead of
+    // cold straight-line branches when allocating `remaining_budget`!
+    let code_len = chunk.code.len();
+    let mut loop_diff = vec![0i32; code_len + 1];
+    let mut any_loop = false;
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if let Some(tgt) = jump_target(ins) {
+            if tgt <= pc && tgt < code_len {
+                loop_diff[tgt] += 1;
+                loop_diff[pc + 1] -= 1;
+                any_loop = true;
+            }
+        }
+    }
+    let mut in_loop = vec![false; code_len];
+    if any_loop {
+        let mut cur = 0i32;
+        for pc in 0..code_len {
+            cur += loop_diff[pc];
+            in_loop[pc] = cur > 0;
+        }
+    }
+
+    struct PendingSite {
+        pc: usize,
+        is_method: bool,
+        dst: u16,
+        fn_reg: u16,
+        arg_base: u16,
+        argc: u8,
+        linked_get: Option<LinkedMethodGet>,
+        cands: Vec<CandidateBranch>,
+        max_hits: u32,
+        is_in_loop: bool,
+        min_callee_ops: usize,
+    }
+
+    let mut pending: Vec<PendingSite> = Vec::new();
     for (pc, &ins) in chunk.code.iter().enumerate() {
         let is_method = match ins.op {
             Op::Call => false,
@@ -1574,7 +1657,18 @@ fn plan_sites_recursive(
         let argc = ins.flags;
 
         let linked_get = if is_method {
-            find_linked_method_get(chunk, &is_jump_target, pc, fn_reg, arg_base, dst, argc)
+            find_linked_method_get(
+                vm,
+                chunk,
+                &is_jump_target,
+                pc,
+                fn_reg,
+                arg_base,
+                dst,
+                argc,
+                known_this_shape,
+                is_this_at_pc.as_deref(),
+            )
         } else {
             None
         };
@@ -1626,6 +1720,58 @@ fn plan_sites_recursive(
         if cands.is_empty() {
             continue;
         }
+        let max_hits = cands.iter().map(|c| c.feedback_hits).max().unwrap_or(0);
+        let min_callee_ops = cands
+            .iter()
+            .filter_map(|c| {
+                let ch = vm.program.chunks.get(c.callee_chunk_idx)?;
+                Some(match c.early_exit {
+                    Some(ee) => ee.prefix_end_pc + ee.exit_block_len,
+                    None => ch.code.len(),
+                })
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        pending.push(PendingSite {
+            pc,
+            is_method,
+            dst,
+            fn_reg,
+            arg_base,
+            argc,
+            linked_get,
+            cands,
+            max_hits,
+            is_in_loop: in_loop[pc],
+            min_callee_ops,
+        });
+    }
+
+    // Prioritize hottest call sites first (real feedback hits, then inside loops, then smallest
+    // leaf helpers first so cold early branches never starve hot leaf calls later in large chunks!).
+    pending.sort_by(|a, b| {
+        b.max_hits
+            .cmp(&a.max_hits)
+            .then_with(|| b.is_in_loop.cmp(&a.is_in_loop))
+            .then_with(|| a.min_callee_ops.cmp(&b.min_callee_ops))
+            .then_with(|| a.pc.cmp(&b.pc))
+    });
+
+    for ps in pending {
+        if *remaining_budget == 0 {
+            break;
+        }
+        let PendingSite {
+            pc,
+            is_method,
+            dst,
+            fn_reg,
+            arg_base,
+            argc,
+            linked_get,
+            cands,
+            ..
+        } = ps;
 
         // Check whether all branches qualify for fused `GetProp` elimination.
         let can_fuse_site = is_method
@@ -1783,6 +1929,8 @@ fn plan_sites_recursive(
         });
     }
 
+    // Restore ascending `call_pc` order expected by binary search & callers!
+    sites.sort_unstable_by_key(|s| s.call_pc);
     sites
 }
 

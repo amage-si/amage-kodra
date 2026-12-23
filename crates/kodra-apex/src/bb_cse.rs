@@ -1034,6 +1034,27 @@ pub struct CallRecvCse {
     pub shapes: [u32; 3],
 }
 
+/// One property access requirement `(atom, kind, is_write)` belonging to a monomorphic
+/// `StartGroup`, used at runtime to self-heal `StartGroup` to compatible descendant shapes
+/// (e.g. a class lazily adding a field mid-run: `S_old -> S_new`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CseGroupMember {
+    pub atom: Atom,
+    pub kind: KnownSlotKind,
+    pub is_write: bool,
+}
+
+/// Complete compatibility descriptor for one committed monomorphic `StartGroup` at `start_pc`.
+#[derive(Debug, Clone, Default)]
+pub struct CseGroupInfo {
+    pub start_pc: usize,
+    pub init_shape: u32,
+    pub require_plain_kind: bool,
+    pub has_proto_member: bool,
+    pub members: Vec<CseGroupMember>,
+    pub call_pcs: Vec<usize>,
+}
+
 /// Complete `O(N)` basic-block CSE plan ready for drop-in emission in `loop_compiler.rs`.
 #[derive(Debug, Clone, Default)]
 pub struct CseSlotPlan {
@@ -1045,6 +1066,8 @@ pub struct CseSlotPlan {
     pub slow_clear_mask: Vec<u8>,
     /// Live receiver CSE slot info at pure inlined `CallThis` PCs (`(call_pc, CallRecvCse)`).
     pub call_recv_cse: Vec<(usize, CallRecvCse)>,
+    /// Compatibility info per committed monomorphic `StartGroup` for self-healing shape checks.
+    pub group_infos: Vec<CseGroupInfo>,
     /// Number of stack pointer slots (`0..=MAX_CSE_SLOTS`) required by this chunk.
     /// Zero when `total_reuses == 0` (so chunks with no CSE groups reserve 0 extra stack bytes!).
     pub num_slots: u8,
@@ -1065,6 +1088,18 @@ impl CseSlotPlan {
             .find(|&&(pc, _)| pc == call_pc)
             .map(|&(_, info)| info)
     }
+
+    #[inline]
+    pub fn group_info_at(&self, start_pc: usize) -> Option<&CseGroupInfo> {
+        self.group_infos.iter().find(|g| g.start_pc == start_pc)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CseOrigin {
+    None,
+    This,
+    Upvalue(u16),
 }
 
 #[derive(Clone, Copy)]
@@ -1074,6 +1109,9 @@ struct ActiveCseSlot {
     /// `0` = monomorphic (`shape_id`); `2..=3` = polymorphic (`poly_shapes[..poly_count]`).
     poly_count: u8,
     poly_shapes: [u32; 3],
+    /// Canonical invariant origin (`This` or `Upvalue(u)`) allowing subsequent `Op::LoadThis` /
+    /// `Op::GetUpvalue(u)` loads into ANY register to rejoin this CSE slot without killing it!
+    origin: CseOrigin,
     /// Virtual registers currently aliasing this verified `&objects[oid]` pointer.
     regs: [Option<u16>; 4],
     /// Already-loaded own data properties `(atom, value_reg)` valid until any `SetProp`/write.
@@ -1147,10 +1185,15 @@ impl ActiveCseSlot {
                 return;
             }
         }
+        // For invariant `This`/`Upvalue` slots whose alias table filled up, evict slot 0 so
+        // the freshly loaded `LoadThis`/`GetUpvalue` register is always tracked!
+        if self.origin != CseOrigin::None {
+            self.regs[0] = Some(reg);
+        }
     }
 
     /// Remove `reg` from this slot's alias list. Returns `true` if `reg` was present AND no live
-    /// aliases remain.
+    /// aliases remain (never kills invariant `This`/`Upvalue` slots whose stack pointer stays live!).
     #[inline]
     fn remove_reg(&mut self, reg: u16) -> bool {
         let mut removed = false;
@@ -1163,7 +1206,7 @@ impl ActiveCseSlot {
                 any_left = true;
             }
         }
-        removed && !any_left
+        removed && !any_left && self.origin == CseOrigin::None
     }
 }
 
@@ -1178,6 +1221,8 @@ struct GroupRecord {
     max_ov_idx: Option<u32>,
     set_prop_ov_uses: usize,
     last_set_prop_ov_pc: usize,
+    set_prop_inline_uses: usize,
+    last_set_prop_inline_pc: usize,
 }
 
 /// Analyze `chunk` in `O(N)` (`< 3 µs`) and assign up to [`MAX_CSE_SLOTS`] (`4`) concurrent
@@ -1710,6 +1755,147 @@ pub fn plan_bb_cse_with_purity(
     )
 }
 
+/// Infer a unique dominant clean `shape_id` for `this` (`Op::LoadThis`, when `!chunk.is_derived_ctor`)
+/// and for `upvalue[0]` (`Op::GetUpvalue(0)`, e.g. ESM `module_env`) from already-warmed
+/// monomorphic `GetProp`/`SetProp` ICs (`state == 1 | 3`) in `chunk`.
+///
+/// 100% sound: every consumer still emits an explicit runtime `obj.shape == shape_id` guard;
+/// this merely lets cold branches of large class methods (`Parser.prototype`, `Tokenizer.prototype`)
+/// and ESM functions compile directly to monomorphic/CSE slot loads instead of bouncing through
+/// `get_prop_thunk` / `set_prop_thunk` forever!
+pub fn infer_dominant_origin_shapes(
+    vm: &Vm,
+    chunk: &Chunk,
+    is_jump_target: &[bool],
+) -> (Option<u32>, Option<u32>) {
+    let n_regs = (chunk.max_regs as usize).max(chunk.param_count as usize);
+    if n_regs == 0 || chunk.prop_ics.is_empty() {
+        return (None, None);
+    }
+    let allow_this = !chunk.is_derived_ctor;
+    let mut reg_orig = vec![CseOrigin::None; n_regs];
+    // 0 = none seen, 1 = unique shape `s`, 2 = polymorphic/conflicting
+    let mut this_state = (0u8, u32::MAX);
+    let mut uv0_state = (0u8, u32::MAX);
+
+    let observe = |state: &mut (u8, u32), sid: u32| {
+        if state.0 == 2 || sid == u32::MAX {
+            return;
+        }
+        let ok = vm
+            .heap
+            .shapes
+            .shapes
+            .get(sid as usize)
+            .is_some_and(|sh| !sh.has_own_accessor);
+        if !ok {
+            state.0 = 2;
+            return;
+        }
+        if state.0 == 0 {
+            *state = (1, sid);
+        } else if state.1 != sid {
+            state.0 = 2;
+        }
+    };
+
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if is_jump_target.get(pc).copied().unwrap_or(false) {
+            reg_orig.fill(CseOrigin::None);
+        }
+        match ins.op {
+            Op::LoadThis if allow_this => {
+                if (ins.dst as usize) < n_regs {
+                    reg_orig[ins.dst as usize] = CseOrigin::This;
+                }
+            }
+            Op::GetUpvalue if ins.a == 0 => {
+                if (ins.dst as usize) < n_regs {
+                    reg_orig[ins.dst as usize] = CseOrigin::Upvalue(0);
+                }
+            }
+            Op::SetUpvalue if ins.dst == 0 => {
+                // Mutable upvalue[0] -> never speculate a single env0 shape!
+                uv0_state.0 = 2;
+            }
+            Op::Move => {
+                let s = (ins.a as usize)
+                    .checked_sub(0)
+                    .and_then(|i| reg_orig.get(i).copied())
+                    .unwrap_or(CseOrigin::None);
+                if (ins.dst as usize) < n_regs {
+                    reg_orig[ins.dst as usize] = s;
+                }
+            }
+            Op::GetProp => {
+                let orig = reg_orig.get(ins.a as usize).copied().unwrap_or(CseOrigin::None);
+                if orig != CseOrigin::None {
+                    if let Some(ic) = chunk.prop_ics.get(ins.b as usize) {
+                        if matches!(ic.state, 1 | 3) && ic.shape_id != u32::MAX {
+                            match orig {
+                                CseOrigin::This => observe(&mut this_state, ic.shape_id),
+                                CseOrigin::Upvalue(0) => observe(&mut uv0_state, ic.shape_id),
+                                _ => {}
+                            }
+                        } else if ic.state == 4 {
+                            match orig {
+                                CseOrigin::This => this_state.0 = 2,
+                                CseOrigin::Upvalue(0) => uv0_state.0 = 2,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if (ins.dst as usize) < n_regs {
+                    reg_orig[ins.dst as usize] = CseOrigin::None;
+                }
+            }
+            Op::SetProp => {
+                let orig = reg_orig
+                    .get(ins.dst as usize)
+                    .copied()
+                    .unwrap_or(CseOrigin::None);
+                if orig != CseOrigin::None {
+                    if let Some(ic) = chunk.prop_ics.get(ins.b as usize) {
+                        if ic.state == 1 && ic.shape_id != u32::MAX {
+                            match orig {
+                                CseOrigin::This => observe(&mut this_state, ic.shape_id),
+                                CseOrigin::Upvalue(0) => observe(&mut uv0_state, ic.shape_id),
+                                _ => {}
+                            }
+                        } else if ic.state == 2 || ic.state == 4 {
+                            // Shape transition or polymorphism on `this` -> do not speculate single shape!
+                            match orig {
+                                CseOrigin::This => this_state.0 = 2,
+                                CseOrigin::Upvalue(0) => uv0_state.0 = 2,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let (w0, w1) = instr_written_regs(ins);
+                if let Some(r) = w0 {
+                    if (r as usize) < n_regs {
+                        reg_orig[r as usize] = CseOrigin::None;
+                    }
+                }
+                if let Some(r) = w1 {
+                    if (r as usize) < n_regs {
+                        reg_orig[r as usize] = CseOrigin::None;
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        (this_state.0 == 1).then_some(this_state.1),
+        (uv0_state.0 == 1).then_some(uv0_state.1),
+    )
+}
+
 /// Full-featured CSE slot planner with per-register `captured_locals` gating so functions with
 /// cold closures still run `BB-ShapeCSE` on every non-captured register (`this`, `this.tokenizer`,
 /// `options`, temps)!
@@ -1730,20 +1916,34 @@ pub fn plan_bb_cse_with_purity_and_captured(
             .copied()
             .unwrap_or(false)
     };
+    let (dom_this_shape, dom_uv0_shape) =
+        infer_dominant_origin_shapes(vm, chunk, is_jump_target);
     let code_len = chunk.code.len();
     let mut ops = vec![CseSlotOp::Normal; code_len];
     let mut op_group_id = vec![usize::MAX; code_len];
     let mut active: [Option<ActiveCseSlot>; MAX_CSE_SLOTS] = [None; MAX_CSE_SLOTS];
+    // Tracks registers currently proven to hold `this` or `upvalue[u]` before any `StartGroup`
+    // has been created for that origin (fixed-size Copy state snapshotted across single-pred `else`).
+    let mut this_regs: [Option<u16>; 4] = [None; 4];
+    let mut uv_regs: [Option<(u16, u16)>; 4] = [None; 4]; // (reg, uv_idx)
+    let allow_this_origin = !chunk.is_derived_ctor;
     let mut groups: Vec<GroupRecord> = Vec::new();
     let mut call_recv_cse: Vec<(usize, CallRecvCse)> = Vec::new();
+    let mut call_recv_gids: Vec<(usize, usize)> = Vec::new();
     let mut total_reuses = 0usize;
     let mut tick = 0u32;
+
+    type SavedCseState = (
+        [Option<ActiveCseSlot>; MAX_CSE_SLOTS],
+        [Option<u16>; 4],
+        [Option<(u16, u16)>; 4],
+    );
 
     // Optional forward single-predecessor `else` / `else if` map:
     // `single_fwd_pred[tgt] == Some(src)` iff `tgt` has NO fallthrough from `tgt - 1`, is NOT
     // an exception handler pad, and has EXACLY ONE incoming jump edge `src -> tgt` with `src < tgt`.
     let mut single_fwd_pred: Vec<Option<usize>> = Vec::new();
-    let mut saved_branch_state: Vec<Option<[Option<ActiveCseSlot>; MAX_CSE_SLOTS]>> = Vec::new();
+    let mut saved_branch_state: Vec<Option<SavedCseState>> = Vec::new();
     if propagate_single_pred_fwd && code_len > 1 {
         let mut in_count = vec![0u32; code_len];
         let mut last_src = vec![0usize; code_len];
@@ -1778,10 +1978,74 @@ pub fn plan_bb_cse_with_purity_and_captured(
         }
     }
 
+    let clear_reg_origins = |reg: u16,
+                             this_regs: &mut [Option<u16>; 4],
+                             uv_regs: &mut [Option<(u16, u16)>; 4]| {
+        for r in this_regs.iter_mut() {
+            if *r == Some(reg) {
+                *r = None;
+            }
+        }
+        for e in uv_regs.iter_mut() {
+            if matches!(*e, Some((r, _)) if r == reg) {
+                *e = None;
+            }
+        }
+    };
+
+    let reg_origin = |reg: u16,
+                      this_regs: &[Option<u16>; 4],
+                      uv_regs: &[Option<(u16, u16)>; 4]|
+     -> CseOrigin {
+        if this_regs.contains(&Some(reg)) {
+            return CseOrigin::This;
+        }
+        for e in uv_regs.iter() {
+            if let Some((r, uv)) = *e {
+                if r == reg {
+                    return CseOrigin::Upvalue(uv);
+                }
+            }
+        }
+        CseOrigin::None
+    };
+
+    let record_this_reg = |reg: u16, this_regs: &mut [Option<u16>; 4]| {
+        if this_regs.contains(&Some(reg)) {
+            return;
+        }
+        for slot in this_regs.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(reg);
+                return;
+            }
+        }
+        this_regs[0] = Some(reg);
+    };
+
+    let record_uv_reg = |reg: u16, uv_idx: u16, uv_regs: &mut [Option<(u16, u16)>; 4]| {
+        for slot in uv_regs.iter_mut() {
+            if matches!(*slot, Some((r, _)) if r == reg) {
+                *slot = Some((reg, uv_idx));
+                return;
+            }
+        }
+        for slot in uv_regs.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((reg, uv_idx));
+                return;
+            }
+        }
+        uv_regs[0] = Some((reg, uv_idx));
+    };
+
     let on_write_reg = |reg: u16,
                         active: &mut [Option<ActiveCseSlot>; MAX_CSE_SLOTS],
+                        this_regs: &mut [Option<u16>; 4],
+                        uv_regs: &mut [Option<(u16, u16)>; 4],
                         groups: &[GroupRecord]|
      -> Option<u8> {
+        clear_reg_origins(reg, this_regs, uv_regs);
         let mut killed_slot: Option<u8> = None;
         for s in 0..MAX_CSE_SLOTS {
             if let Some(st) = active[s].as_mut() {
@@ -1807,13 +2071,21 @@ pub fn plan_bb_cse_with_purity_and_captured(
         tick = tick.wrapping_add(1);
         if is_jump_target.get(pc).copied().unwrap_or(false) {
             if propagate_single_pred_fwd {
-                if let Some(saved) = saved_branch_state.get_mut(pc).and_then(Option::take) {
-                    active = saved;
+                if let Some((saved_a, saved_t, saved_u)) =
+                    saved_branch_state.get_mut(pc).and_then(Option::take)
+                {
+                    active = saved_a;
+                    this_regs = saved_t;
+                    uv_regs = saved_u;
                 } else {
                     active = [None; MAX_CSE_SLOTS];
+                    this_regs = [None; 4];
+                    uv_regs = [None; 4];
                 }
             } else {
                 active = [None; MAX_CSE_SLOTS];
+                this_regs = [None; 4];
+                uv_regs = [None; 4];
             }
         }
 
@@ -1839,10 +2111,18 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 let dst = ins.dst;
                 let src = ins.a;
                 if dst != src {
-                    if let Some(killed) = on_write_reg(dst, &mut active, &groups) {
+                    let src_origin = reg_origin(src, &this_regs, &uv_regs);
+                    if let Some(killed) =
+                        on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                    {
                         ops[pc] = CseSlotOp::InvalidateSlot(killed);
                     }
                     if !is_captured(dst) {
+                        match src_origin {
+                            CseOrigin::This => record_this_reg(dst, &mut this_regs),
+                            CseOrigin::Upvalue(u) => record_uv_reg(dst, u, &mut uv_regs),
+                            CseOrigin::None => {}
+                        }
                         for s in 0..MAX_CSE_SLOTS {
                             if let Some(st) = active[s].as_mut() {
                                 if st.contains_reg(src) {
@@ -1855,10 +2135,108 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     }
                 }
             }
+            Op::LoadThis => {
+                let dst = ins.dst;
+                if !allow_this_origin || is_captured(dst) {
+                    if let Some(killed) =
+                        on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                    {
+                        ops[pc] = CseSlotOp::InvalidateSlot(killed);
+                    }
+                } else {
+                    clear_reg_origins(dst, &mut this_regs, &mut uv_regs);
+                    let mut killed = None;
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            st.invalidate_cached_reg(dst);
+                            if st.origin != CseOrigin::This {
+                                if st.remove_reg(dst) {
+                                    let had_uses = groups[st.group_id].use_count > 0;
+                                    active[s] = None;
+                                    if had_uses {
+                                        killed = Some(s as u8);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(k) = killed {
+                        ops[pc] = CseSlotOp::InvalidateSlot(k);
+                    }
+                    record_this_reg(dst, &mut this_regs);
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            if st.origin == CseOrigin::This {
+                                st.add_reg(dst);
+                                st.last_touch = tick;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Op::GetUpvalue => {
+                let dst = ins.dst;
+                let uv_idx = ins.a;
+                if is_captured(dst) {
+                    if let Some(killed) =
+                        on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                    {
+                        ops[pc] = CseSlotOp::InvalidateSlot(killed);
+                    }
+                } else {
+                    clear_reg_origins(dst, &mut this_regs, &mut uv_regs);
+                    let mut killed = None;
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            st.invalidate_cached_reg(dst);
+                            if st.origin != CseOrigin::Upvalue(uv_idx) {
+                                if st.remove_reg(dst) {
+                                    let had_uses = groups[st.group_id].use_count > 0;
+                                    active[s] = None;
+                                    if had_uses {
+                                        killed = Some(s as u8);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(k) = killed {
+                        ops[pc] = CseSlotOp::InvalidateSlot(k);
+                    }
+                    record_uv_reg(dst, uv_idx, &mut uv_regs);
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            if st.origin == CseOrigin::Upvalue(uv_idx) {
+                                st.add_reg(dst);
+                                st.last_touch = tick;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Op::SetUpvalue => {
+                // Writing upvalue `uv_idx` changes its binding (invalidates any `Upvalue(uv_idx)`
+                // origin/slot, while keeping unrelated `This` and local CSE slots live!).
+                let uv_idx = ins.dst;
+                for e in uv_regs.iter_mut() {
+                    if matches!(*e, Some((_, u)) if u == uv_idx) {
+                        *e = None;
+                    }
+                }
+                for s in 0..MAX_CSE_SLOTS {
+                    if let Some(st) = active[s].as_mut() {
+                        if st.origin == CseOrigin::Upvalue(uv_idx) {
+                            st.origin = CseOrigin::None;
+                        }
+                    }
+                }
+            }
             Op::GetProp if is_skipped_get_prop => {
                 // Fused `GetProp` eliminated by `micro_inline`: never start/use a CSE slot,
                 // conservatively invalidate `ins.dst`.
-                let _ = on_write_reg(ins.dst, &mut active, &groups);
+                let _ = on_write_reg(ins.dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
             }
             Op::GetProp => {
                 let dst = ins.dst;
@@ -1969,7 +2347,13 @@ pub fn plan_bb_cse_with_purity_and_captured(
 
                     // 2. Otherwise, if this `GetProp` has a warm clean monomorphic or 2..3-way
                     //    polymorphic IC snapshot, tentatively start a new group (reverted if unused!).
-                    if !handled && dst != obj_reg && !is_captured(obj_reg) {
+                    //    Invariant `This`/`Upvalue` origins can start a group even when `dst == obj_reg`
+                    //    because subsequent `LoadThis`/`GetUpvalue` loads rejoin the stack-cached pointer!
+                    let obj_origin = reg_origin(obj_reg, &this_regs, &uv_regs);
+                    if !handled
+                        && (dst != obj_reg || obj_origin != CseOrigin::None)
+                        && !is_captured(obj_reg)
+                    {
                         let pick_slot = |active: &mut [Option<ActiveCseSlot>; MAX_CSE_SLOTS]| -> usize {
                             active
                                 .iter()
@@ -1989,8 +2373,19 @@ pub fn plan_bb_cse_with_purity_and_captured(
                                     victim
                                 })
                         };
-                        if let Some((shape_id, kind)) = inspect_mono_get_prop_ic(vm, chunk, ic_idx)
-                        {
+                        let mono_hit = inspect_mono_get_prop_ic(vm, chunk, ic_idx).or_else(|| {
+                            if ic.state != 0 {
+                                return None;
+                            }
+                            let hint_sh = match obj_origin {
+                                CseOrigin::This => dom_this_shape?,
+                                CseOrigin::Upvalue(0) => dom_uv0_shape?,
+                                _ => return None,
+                            };
+                            let kind = resolve_unconditional_shape_prop(vm, hint_sh, atom)?;
+                            Some((hint_sh, kind))
+                        });
+                        if let Some((shape_id, kind)) = mono_hit {
                             let chosen = pick_slot(&mut active);
                             let req_plain = is_special_prop(atom);
                             let group_id = groups.len();
@@ -2008,12 +2403,15 @@ pub fn plan_bb_cse_with_purity_and_captured(
                                 max_ov_idx: init_max_ov,
                                 set_prop_ov_uses: 0,
                                 last_set_prop_ov_pc: pc,
+                                set_prop_inline_uses: 0,
+                                last_set_prop_inline_pc: pc,
                             });
                             active[chosen] = Some(ActiveCseSlot {
                                 group_id,
                                 shape_id,
                                 poly_count: 0,
                                 poly_shapes: [0; 3],
+                                origin: obj_origin,
                                 regs: [Some(obj_reg), None, None, None],
                                 cached_props: [None; 4],
                                 last_touch: tick,
@@ -2047,12 +2445,15 @@ pub fn plan_bb_cse_with_purity_and_captured(
                                     max_ov_idx: None,
                                     set_prop_ov_uses: 0,
                                     last_set_prop_ov_pc: pc,
+                                    set_prop_inline_uses: 0,
+                                    last_set_prop_inline_pc: pc,
                                 });
                                 active[chosen] = Some(ActiveCseSlot {
                                     group_id,
                                     shape_id: u32::MAX,
                                     poly_count: count,
                                     poly_shapes: shapes,
+                                    origin: obj_origin,
                                     regs: [Some(obj_reg), None, None, None],
                                     cached_props: [None; 4],
                                     last_touch: tick,
@@ -2072,7 +2473,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 }
 
                 // Always invalidate `dst` AFTER processing the read of `obj_reg`!
-                let _ = on_write_reg(dst, &mut active, &groups);
+                let _ = on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
                 if let Some(src_r) = alias_from_reg {
                     if dst != src_r && !is_captured(dst) {
                         for s in 0..MAX_CSE_SLOTS {
@@ -2101,30 +2502,71 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 for st in active.iter_mut().flatten() {
                     st.clear_cached_props();
                 }
-                if let Some((shape_id, kind)) = inspect_mono_writable_set_prop_ic(vm, chunk, ic_idx)
-                {
+                let set_hit = inspect_mono_writable_set_prop_ic(vm, chunk, ic_idx).or_else(|| {
+                    let ic = chunk.prop_ics.get(ic_idx)?;
+                    if ic.state != 0 {
+                        return None;
+                    }
+                    let hint_sh = match reg_origin(ins.dst, &this_regs, &uv_regs) {
+                        CseOrigin::This => dom_this_shape?,
+                        CseOrigin::Upvalue(0) => dom_uv0_shape?,
+                        _ => return None,
+                    };
+                    let sh = vm.heap.shapes.shapes.get(hint_sh as usize)?;
+                    if sh.has_own_accessor || sh.may_have_own_accessor(ic.atom) {
+                        return None;
+                    }
+                    let slot = sh.lookup(ic.atom)?;
+                    if !sh.is_writable(slot) {
+                        return None;
+                    }
+                    Some((hint_sh, KnownSlotKind::from_own_slot(slot)))
+                });
+                if let Some((shape_id, kind)) = set_hit {
                     let mut matched_slot: Option<u8> = None;
-                    if let KnownSlotKind::OwnOverflow { ov_idx, .. } = kind {
-                        let obj_reg = ins.dst;
-                        for (s, st_opt) in active.iter_mut().enumerate() {
-                            if let Some(st) = st_opt.as_mut() {
-                                if st.poly_count == 0
-                                    && st.shape_id == shape_id
-                                    && st.contains_reg(obj_reg)
-                                {
-                                    st.last_touch = tick;
-                                    let g = &mut groups[st.group_id];
-                                    g.ov_access_count += 1;
-                                    g.max_ov_idx =
-                                        Some(g.max_ov_idx.map_or(ov_idx, |m| m.max(ov_idx)));
-                                    g.set_prop_ov_uses += 1;
-                                    g.last_set_prop_ov_pc = g.last_set_prop_ov_pc.max(pc);
-                                    op_group_id[pc] = st.group_id;
-                                    matched_slot = Some(s as u8);
-                                    break;
+                    let obj_reg = ins.dst;
+                    match kind {
+                        KnownSlotKind::OwnOverflow { ov_idx, .. } => {
+                            for (s, st_opt) in active.iter_mut().enumerate() {
+                                if let Some(st) = st_opt.as_mut() {
+                                    if st.poly_count == 0
+                                        && st.shape_id == shape_id
+                                        && st.contains_reg(obj_reg)
+                                    {
+                                        st.last_touch = tick;
+                                        let g = &mut groups[st.group_id];
+                                        g.ov_access_count += 1;
+                                        g.max_ov_idx =
+                                            Some(g.max_ov_idx.map_or(ov_idx, |m| m.max(ov_idx)));
+                                        g.set_prop_ov_uses += 1;
+                                        g.last_set_prop_ov_pc = g.last_set_prop_ov_pc.max(pc);
+                                        op_group_id[pc] = st.group_id;
+                                        matched_slot = Some(s as u8);
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        KnownSlotKind::OwnInline { .. } => {
+                            for (s, st_opt) in active.iter_mut().enumerate() {
+                                if let Some(st) = st_opt.as_mut() {
+                                    if st.poly_count == 0
+                                        && st.shape_id == shape_id
+                                        && st.contains_reg(obj_reg)
+                                    {
+                                        st.last_touch = tick;
+                                        let g = &mut groups[st.group_id];
+                                        g.set_prop_inline_uses += 1;
+                                        g.last_set_prop_inline_pc =
+                                            g.last_set_prop_inline_pc.max(pc);
+                                        op_group_id[pc] = st.group_id;
+                                        matched_slot = Some(s as u8);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     ops[pc] = CseSlotOp::SetPropFastPreserve {
                         shape_id,
@@ -2135,6 +2577,8 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     };
                 } else {
                     active = [None; MAX_CSE_SLOTS];
+                    this_regs = [None; 4];
+                    uv_regs = [None; 4];
                     ops[pc] = CseSlotOp::InvalidateAll;
                 }
             }
@@ -2165,6 +2609,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                                         shapes,
                                     },
                                 ));
+                                call_recv_gids.push((pc, st.group_id));
                                 break;
                             }
                         }
@@ -2172,7 +2617,9 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 }
                 // Pure inlined call cannot mutate shapes or run arbitrary JS on fast path,
                 // only writes its return register `ins.dst`.
-                if let Some(killed) = on_write_reg(ins.dst, &mut active, &groups) {
+                if let Some(killed) =
+                    on_write_reg(ins.dst, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                {
                     ops[pc] = CseSlotOp::InvalidateSlot(killed);
                 }
             }
@@ -2197,7 +2644,9 @@ pub fn plan_bb_cse_with_purity_and_captured(
                         }
                     }
                 }
-                if let Some(k2) = on_write_reg(ins.dst, &mut active, &groups) {
+                if let Some(k2) =
+                    on_write_reg(ins.dst, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                {
                     killed = Some(k2);
                 }
                 if let Some(k) = killed {
@@ -2206,16 +2655,20 @@ pub fn plan_bb_cse_with_purity_and_captured(
             }
             _ if is_unconditional_cse_barrier(chunk, ins) => {
                 active = [None; MAX_CSE_SLOTS];
+                this_regs = [None; 4];
+                uv_regs = [None; 4];
                 ops[pc] = CseSlotOp::InvalidateAll;
             }
             _ => {
                 let (w0, w1) = instr_written_regs(ins);
                 let mut killed = None;
                 if let Some(r) = w0 {
-                    killed = on_write_reg(r, &mut active, &groups);
+                    killed = on_write_reg(r, &mut active, &mut this_regs, &mut uv_regs, &groups);
                 }
                 if let Some(r) = w1 {
-                    if let Some(k2) = on_write_reg(r, &mut active, &groups) {
+                    if let Some(k2) =
+                        on_write_reg(r, &mut active, &mut this_regs, &mut uv_regs, &groups)
+                    {
                         killed = Some(k2);
                     }
                 }
@@ -2229,13 +2682,15 @@ pub fn plan_bb_cse_with_purity_and_captured(
         if propagate_single_pred_fwd {
             if let Some(tgt) = jump_target(ins) {
                 if tgt > pc && tgt < code_len && single_fwd_pred[tgt] == Some(pc) {
-                    saved_branch_state[tgt] = Some(active);
+                    saved_branch_state[tgt] = Some((active, this_regs, uv_regs));
                 }
             }
         }
 
         if is_unconditional_terminator(ins) {
             active = [None; MAX_CSE_SLOTS];
+            this_regs = [None; 4];
+            uv_regs = [None; 4];
         }
     }
 
@@ -2247,18 +2702,26 @@ pub fn plan_bb_cse_with_purity_and_captured(
     let mut num_slots = 0u8;
     let mut any_ov_cached = false;
     let mut any_set_prop_ov = false;
+    let mut any_set_prop_inline = false;
     let mut group_ov_cached: Vec<bool> = Vec::new();
+    let mut group_committed: Vec<bool> = vec![false; groups.len()];
 
     for (gid, g) in groups.iter().enumerate() {
         if g.set_prop_ov_uses > 0 {
             any_set_prop_ov = true;
         }
+        if g.set_prop_inline_uses > 0 {
+            any_set_prop_inline = true;
+        }
         let ov_cached = g.ov_access_count >= 2 && g.max_ov_idx.is_some();
-        let committed = g.use_count > 0 || (ov_cached && g.set_prop_ov_uses > 0);
+        let committed = g.use_count > 0
+            || g.set_prop_inline_uses > 0
+            || (ov_cached && g.set_prop_ov_uses > 0);
         if !committed {
             ops[g.start_pc] = CseSlotOp::Normal;
             continue;
         }
+        group_committed[gid] = true;
         if ov_cached {
             if group_ov_cached.is_empty() {
                 group_ov_cached.resize(groups.len(), false);
@@ -2267,6 +2730,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
             any_ov_cached = true;
             total_reuses += g.set_prop_ov_uses;
         }
+        total_reuses += g.set_prop_inline_uses;
         if g.slot + 1 > num_slots {
             num_slots = g.slot + 1;
         }
@@ -2288,11 +2752,13 @@ pub fn plan_bb_cse_with_purity_and_captured(
             }
             _ => {}
         }
-        let eff_last_use = if ov_cached {
-            g.last_use_pc.max(g.last_set_prop_ov_pc)
-        } else {
-            g.last_use_pc
-        };
+        let mut eff_last_use = g.last_use_pc;
+        if ov_cached {
+            eff_last_use = eff_last_use.max(g.last_set_prop_ov_pc);
+        }
+        if g.set_prop_inline_uses > 0 {
+            eff_last_use = eff_last_use.max(g.last_set_prop_inline_pc);
+        }
         let bit = 1u8 << g.slot;
         for p in (g.start_pc + 1)..eff_last_use {
             if instr_may_run_js_on_slow_path(chunk, chunk.code[p]) {
@@ -2308,13 +2774,14 @@ pub fn plan_bb_cse_with_purity_and_captured(
         }
     }
 
-    if any_ov_cached || any_set_prop_ov {
+    if any_ov_cached || any_set_prop_ov || any_set_prop_inline {
         for (pc, op) in ops.iter_mut().enumerate() {
             let gid = op_group_id[pc];
             if gid == usize::MAX {
                 continue;
             }
             let ov_cached = group_ov_cached.get(gid).copied().unwrap_or(false);
+            let committed = group_committed.get(gid).copied().unwrap_or(false);
             match op {
                 CseSlotOp::UseGroup {
                     kind,
@@ -2328,14 +2795,116 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     cse_slot,
                     ov_ptr_cached,
                     ..
-                } => {
-                    if ov_cached && matches!(kind, KnownSlotKind::OwnOverflow { .. }) {
-                        *ov_ptr_cached = true;
-                    } else {
+                } => match kind {
+                    KnownSlotKind::OwnOverflow { .. } => {
+                        if ov_cached {
+                            *ov_ptr_cached = true;
+                        } else {
+                            *cse_slot = None;
+                        }
+                    }
+                    KnownSlotKind::OwnInline { .. } => {
+                        if !committed {
+                            *cse_slot = None;
+                        }
+                    }
+                    _ => {
                         *cse_slot = None;
                     }
-                }
+                },
                 _ => {}
+            }
+        }
+    }
+
+    let mut group_infos: Vec<CseGroupInfo> = Vec::new();
+    if num_slots > 0 {
+        let mut gid_to_info = vec![usize::MAX; groups.len()];
+        for (gid, g) in groups.iter().enumerate() {
+            if !group_committed[gid] {
+                continue;
+            }
+            if let CseSlotOp::StartGroup {
+                shape_id,
+                kind,
+                require_plain_kind,
+                ..
+            } = ops[g.start_pc]
+            {
+                let idx = group_infos.len();
+                gid_to_info[gid] = idx;
+                let mut members = Vec::new();
+                if let Some(ic) = chunk.prop_ics.get(chunk.code[g.start_pc].b as usize) {
+                    members.push(CseGroupMember {
+                        atom: ic.atom,
+                        kind,
+                        is_write: false,
+                    });
+                }
+                group_infos.push(CseGroupInfo {
+                    start_pc: g.start_pc,
+                    init_shape: shape_id,
+                    require_plain_kind,
+                    has_proto_member: kind.needs_proto_epoch(),
+                    members,
+                    call_pcs: Vec::new(),
+                });
+            }
+        }
+        if !group_infos.is_empty() {
+            for (pc, op) in ops.iter().enumerate() {
+                let gid = op_group_id[pc];
+                if gid == usize::MAX {
+                    continue;
+                }
+                let info_idx = gid_to_info[gid];
+                if info_idx == usize::MAX {
+                    continue;
+                }
+                let info = &mut group_infos[info_idx];
+                match *op {
+                    CseSlotOp::UseGroup { kind, .. } => {
+                        if let Some(ic) = chunk.prop_ics.get(chunk.code[pc].b as usize) {
+                            let m = CseGroupMember {
+                                atom: ic.atom,
+                                kind,
+                                is_write: false,
+                            };
+                            if !info.members.contains(&m) {
+                                info.members.push(m);
+                            }
+                            if kind.needs_proto_epoch() {
+                                info.has_proto_member = true;
+                            }
+                        }
+                    }
+                    CseSlotOp::SetPropFastPreserve {
+                        kind,
+                        cse_slot: Some(_),
+                        ..
+                    } => {
+                        if let Some(ic) = chunk.prop_ics.get(chunk.code[pc].b as usize) {
+                            let m = CseGroupMember {
+                                atom: ic.atom,
+                                kind,
+                                is_write: true,
+                            };
+                            if !info.members.contains(&m) {
+                                info.members.push(m);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for &(call_pc, gid) in &call_recv_gids {
+                let info_idx = gid_to_info[gid];
+                if info_idx != usize::MAX {
+                    let info = &mut group_infos[info_idx];
+                    if !info.call_pcs.contains(&call_pc) {
+                        info.call_pcs.push(call_pc);
+                    }
+                }
             }
         }
     }
@@ -2344,6 +2913,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
         ops,
         slow_clear_mask,
         call_recv_cse,
+        group_infos,
         num_slots,
         total_reuses,
     }

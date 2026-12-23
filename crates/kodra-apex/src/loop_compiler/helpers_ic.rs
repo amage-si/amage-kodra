@@ -74,6 +74,80 @@
     }
 
     #[inline]
+    fn resolve_str_proto_native_clean(vm_ref: &Vm, atom: Atom) -> Option<(u64, bool)> {
+        if atom == atoms::LENGTH {
+            return None;
+        }
+        let sp = vm_ref.heap.string_proto;
+        if sp == INVALID_OBJ {
+            return None;
+        }
+        let pobj = vm_ref.heap.objects.get(sp as usize)?;
+        if (pobj.flags & FLAG_GC_FREE) != 0
+            || (pobj.flags & FLAG_IS_PROTO) == 0
+            || matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+        {
+            return None;
+        }
+        if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(sp, atom)) {
+            return None;
+        }
+        let sh = vm_ref.heap.shapes.shapes.get(pobj.shape as usize)?;
+        if sh.may_have_own_accessor(atom) {
+            return None;
+        }
+        let slot = sh.lookup(atom)?;
+        let val = vm_ref.heap.get_slot(sp, slot);
+        let fn_oid = val.as_obj_id()?;
+        let fn_obj = vm_ref.heap.objects.get(fn_oid as usize)?;
+        if (fn_obj.flags & FLAG_GC_FREE) != 0 || fn_obj.kind != ObjKind::NativeFn {
+            return None;
+        }
+        let is_str_only = !matches!(
+            vm_ref.interner.resolve(atom),
+            "slice"
+                | "indexOf"
+                | "lastIndexOf"
+                | "includes"
+                | "concat"
+                | "at"
+                | "toString"
+                | "valueOf"
+                | "toLocaleString"
+        );
+        Some((val.bits(), is_str_only))
+    }
+
+    /// Cold self-healing refresh for `LoopFusedCharCodeAtCell`: when an unrelated prototype bump
+    /// (or `RequestCheckpoint` restore) invalidated `cell.valid_proto_epoch`, re-verify that
+    /// `String.prototype.charCodeAt` is still the unmodified original builtin and refresh
+    /// `cell.valid_proto_epoch = vm.proto_epoch`. Returns `1` if clean (retry fast path!), `0` if patched.
+    #[cold]
+    extern "C" fn loop_refresh_fused_char_code_at(
+        vm: *const Vm,
+        cell_ptr: *mut LoopFusedCharCodeAtCell,
+    ) -> u32 {
+        let vm_ref = unsafe { &*vm };
+        if vm_ref.orig_str_char_code_at_oid == INVALID_OBJ {
+            return 0;
+        }
+        let Some(cca_atom) = vm_ref.interner.lookup("charCodeAt") else {
+            return 0;
+        };
+        let expected = Value::from_obj_id(vm_ref.orig_str_char_code_at_oid).bits();
+        if resolve_str_proto_native_clean(vm_ref, cca_atom)
+            .is_some_and(|(bits, _)| bits == expected)
+        {
+            unsafe {
+                (*cell_ptr).valid_proto_epoch = vm_ref.proto_epoch;
+            }
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
     fn resolve_str_proto_clean(vm_ref: &Vm, atom: Atom) -> bool {
         let mut cur = vm_ref.heap.string_proto;
         let mut depth = 0u32;
@@ -983,6 +1057,148 @@
         kodra_vm::jit_fastpaths::jit_math_imul_fast(arg0, arg1)
     }
 
+    struct OrigMathMinMaxPtrs {
+        min_fn: NativeFnPtr,
+        max_fn: NativeFnPtr,
+    }
+
+    fn orig_math_min_max_ptrs() -> &'static OrigMathMinMaxPtrs {
+        static PTRS: std::sync::OnceLock<OrigMathMinMaxPtrs> = std::sync::OnceLock::new();
+        PTRS.get_or_init(|| {
+            let mut fresh = Vm::new();
+            let math_atom = fresh.interner.intern("Math");
+            let math_oid = fresh
+                .get_global(math_atom)
+                .and_then(Value::as_obj_id)
+                .expect("fresh Vm has Math");
+            let lookup = |vm: &mut Vm, name: &str| -> NativeFnPtr {
+                let a = vm.interner.intern(name);
+                let oid = vm
+                    .heap
+                    .get_own_prop(math_oid, a)
+                    .and_then(Value::as_obj_id)
+                    .expect("fresh Vm Math method");
+                let ex = vm.heap.objects[oid as usize].extra as usize;
+                vm.heap.native_fns[ex].func
+            };
+            OrigMathMinMaxPtrs {
+                min_fn: lookup(&mut fresh, "min"),
+                max_fn: lookup(&mut fresh, "max"),
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn math_min_max2_fast(arg0: u64, arg1: u64, is_max: bool) -> u64 {
+        let v0 = Value::from_bits(arg0);
+        let v1 = Value::from_bits(arg1);
+        if let (Some(a), Some(b)) = (v0.as_int(), v1.as_int()) {
+            let r = if is_max { a.max(b) } else { a.min(b) };
+            return Value::from_int(r).bits();
+        }
+        let Some(a) = v0.as_f64() else {
+            return Value::EMPTY.bits();
+        };
+        let Some(b) = v1.as_f64() else {
+            return Value::EMPTY.bits();
+        };
+        if a.is_nan() || b.is_nan() {
+            return Value::NAN.bits();
+        }
+        let res = if a == 0.0 && b == 0.0 {
+            let ab = a.to_bits();
+            let bb = b.to_bits();
+            f64::from_bits(if is_max { ab & bb } else { ab | bb })
+        } else if is_max {
+            if a > b { a } else { b }
+        } else if a < b {
+            a
+        } else {
+            b
+        };
+        if res == 0.0 && res.is_sign_negative() {
+            (-0.0f64).to_bits()
+        } else {
+            Value::from_number(res).bits()
+        }
+    }
+
+    extern "C" fn loop_math_min2_fn(_vm: *const Vm, arg0: u64, arg1: u64) -> u64 {
+        math_min_max2_fast(arg0, arg1, false)
+    }
+    extern "C" fn loop_math_min2_method(_vm: *const Vm, _this: u64, arg0: u64, arg1: u64) -> u64 {
+        math_min_max2_fast(arg0, arg1, false)
+    }
+    extern "C" fn loop_math_max2_fn(_vm: *const Vm, arg0: u64, arg1: u64) -> u64 {
+        math_min_max2_fast(arg0, arg1, true)
+    }
+    extern "C" fn loop_math_max2_method(_vm: *const Vm, _this: u64, arg0: u64, arg1: u64) -> u64 {
+        math_min_max2_fast(arg0, arg1, true)
+    }
+
+    #[inline(always)]
+    fn array_push_slice_fast(vm: *mut Vm, this_bits: u64, vals: &[u64]) -> u64 {
+        let Some(oid) = Value::from_bits(this_bits).as_obj_id() else {
+            return Value::EMPTY.bits();
+        };
+        let vm_ref = unsafe { &mut *vm };
+        if vm_ref.has_sparse_arrays != 0
+            || (vm_ref.heap.max_heap_bytes != 0
+                && (vm_ref.heap.oom_triggered
+                    || vm_ref.heap.allocated_bytes.saturating_mul(2)
+                        >= vm_ref.heap.max_heap_bytes))
+        {
+            return Value::EMPTY.bits();
+        }
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind != ObjKind::Array
+            || (obj.flags & (SET_ELEM_FORBIDDEN_FLAGS | FLAG_IS_ITERATOR)) != 0
+        {
+            return Value::EMPTY.bits();
+        }
+        let aid = if obj.extra == EMPTY_ARRAY_HEADER_ID {
+            let new_aid = vm_ref
+                .heap
+                .materialize_empty_array_with_first(oid, Value::from_bits(vals[0]), vals.len());
+            let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(new_aid as usize) };
+            for &vb in &vals[1..] {
+                arr.push(Value::from_bits(vb));
+            }
+            new_aid as usize
+        } else {
+            let aid_u = obj.extra as usize;
+            let arr = unsafe { vm_ref.heap.arrays.get_unchecked_mut(aid_u) };
+            for &vb in vals {
+                arr.push(Value::from_bits(vb));
+            }
+            aid_u
+        };
+        let new_len = unsafe { vm_ref.heap.arrays.get_unchecked(aid) }.len();
+        vm_ref.heap.sync_array_header(aid);
+        vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+        vm_ref.heap.mark_card_dirty(oid);
+        vm_ref.poll_jit_gc_request();
+        if new_len <= i32::MAX as usize {
+            Value::from_int(new_len as i32).bits()
+        } else {
+            Value::from_f64(new_len as f64).bits()
+        }
+    }
+
+    extern "C" fn loop_array_push2_fast(vm: *mut Vm, this_bits: u64, arg0: u64, arg1: u64) -> u64 {
+        array_push_slice_fast(vm, this_bits, &[arg0, arg1])
+    }
+
+    extern "C" fn loop_array_push3_fast(
+        vm: *mut Vm,
+        this_bits: u64,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> u64 {
+        array_push_slice_fast(vm, this_bits, &[arg0, arg1, arg2])
+    }
+
     /// Cold O(1) OID-dispatched native / `BoundFn` IC resolver with negative caching:
     /// - Return `1`: fast native installed (`CALL_IC_FLAG_NATIVE | ...`, dispatch via `native_dispatch`).
     /// - Return `2`: `BoundFn` (`bound_args.is_empty()` + clean `Closure` target) installed
@@ -1351,7 +1567,9 @@
                     }
                 }
                 2 => {
-                    if oid == vm_ref.orig_map_set_oid {
+                    if oid == vm_ref.orig_array_push_oid {
+                        Some(loop_array_push2_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_map_set_oid {
                         Some(jit_map_set_fast as *const () as usize)
                     } else if oid == vm_ref.orig_dv_get_uint32_oid {
                         extra_flag = CALL_IC_FLAG_DV_INLINE;
@@ -1415,12 +1633,25 @@
                         Some(loop_object_assign2_method as *const () as usize)
                     } else if oid == vm_ref.orig_weak_map_set_oid {
                         Some(loop_weak_map_set_method as *const () as usize)
+                    } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
+                        let mm = orig_math_min_max_ptrs();
+                        if nf.func as usize == mm.min_fn as usize {
+                            extra_flag = MATH_TAG_MIN;
+                            Some(loop_math_min2_method as *const () as usize)
+                        } else if nf.func as usize == mm.max_fn as usize {
+                            extra_flag = MATH_TAG_MAX;
+                            Some(loop_math_max2_method as *const () as usize)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 }
                 3 => {
-                    if oid == vm_ref.orig_dv_set_uint32_oid {
+                    if oid == vm_ref.orig_array_push_oid {
+                        Some(loop_array_push3_fast as *const () as usize)
+                    } else if oid == vm_ref.orig_dv_set_uint32_oid {
                         extra_flag = CALL_IC_FLAG_DV_INLINE;
                         chunk_tag = DV_TAG_SET_U32;
                         Some(jit_dv_set_uint32_fast as *const () as usize)
@@ -1522,6 +1753,17 @@
                 Some(kodra_vm::jit_fastpaths::jit_object_has_own_fast as *const () as usize)
             } else if oid == vm_ref.orig_object_assign_oid {
                 Some(kodra_vm::jit_fastpaths::jit_object_assign2_fast as *const () as usize)
+            } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
+                let mm = orig_math_min_max_ptrs();
+                if nf.func as usize == mm.min_fn as usize {
+                    extra_flag = MATH_TAG_MIN;
+                    Some(loop_math_min2_fn as *const () as usize)
+                } else if nf.func as usize == mm.max_fn as usize {
+                    extra_flag = MATH_TAG_MAX;
+                    Some(loop_math_max2_fn as *const () as usize)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -2029,6 +2271,16 @@
         key_bits: u64,
         cell_ptr: *mut LoopStrElemIcCell,
     ) -> u64 {
+        loop_get_str_elem_fill_ic_with_stub(vm, obj_bits, key_bits, cell_ptr, std::ptr::null_mut())
+    }
+
+    extern "C" fn loop_get_str_elem_fill_ic_with_stub(
+        vm: *mut Vm,
+        obj_bits: u64,
+        key_bits: u64,
+        cell_ptr: *mut LoopStrElemIcCell,
+        stub_ptr: *mut StrElemStubEntry,
+    ) -> u64 {
         let vm_ref = unsafe { &mut *vm };
         let Some(oid) = Value::from_bits(obj_bits).as_obj_id() else {
             return Value::EMPTY.bits();
@@ -2070,14 +2322,26 @@
         let Some(slot) = sh.lookup(atom) else {
             return Value::EMPTY.bits();
         };
+        let cur_gc = vm_ref.heap.total_gc_runs as u64;
         if (slot as usize) < INLINE_SLOTS {
             let v = hdr.inline_slots[slot as usize];
             if v == Value::EMPTY {
                 return Value::EMPTY.bits();
             }
+            let enc = 16u32 + (slot as u32) * 8;
             let cell = unsafe { &mut *cell_ptr };
-            let cur_gc = vm_ref.heap.total_gc_runs as u64;
-            cell.insert_mru(cur_gc, hdr.shape, sid, 16u32 + (slot as u32) * 8);
+            cell.insert_mru(cur_gc, hdr.shape, sid, enc);
+            if !stub_ptr.is_null() {
+                let idx = (hdr.shape.wrapping_mul(PROP_STUB_HASH_MULT) ^ sid) & STR_ELEM_STUB_MASK;
+                unsafe {
+                    *stub_ptr.add(idx as usize) = StrElemStubEntry {
+                        shape_id: hdr.shape,
+                        str_id: sid,
+                        enc,
+                        gc_gen: cur_gc as u32,
+                    };
+                }
+            }
             return v.bits();
         }
         let ov_idx = (slot as usize) - INLINE_SLOTS;
@@ -2087,14 +2351,21 @@
                     if v == Value::EMPTY {
                         return Value::EMPTY.bits();
                     }
+                    let enc = 0x8000_0000 | ((ov_idx as u32) * 8);
                     let cell = unsafe { &mut *cell_ptr };
-                    let cur_gc = vm_ref.heap.total_gc_runs as u64;
-                    cell.insert_mru(
-                        cur_gc,
-                        hdr.shape,
-                        sid,
-                        0x8000_0000 | ((ov_idx as u32) * 8),
-                    );
+                    cell.insert_mru(cur_gc, hdr.shape, sid, enc);
+                    if !stub_ptr.is_null() {
+                        let idx = (hdr.shape.wrapping_mul(PROP_STUB_HASH_MULT) ^ sid)
+                            & STR_ELEM_STUB_MASK;
+                        unsafe {
+                            *stub_ptr.add(idx as usize) = StrElemStubEntry {
+                                shape_id: hdr.shape,
+                                str_id: sid,
+                                enc,
+                                gc_gen: cur_gc as u32,
+                            };
+                        }
+                    }
                     return v.bits();
                 }
             }
@@ -2151,6 +2422,24 @@
         key_bits: u64,
         val_bits: u64,
         cell_ptr: *mut LoopSetStrElemIcCell,
+    ) -> u64 {
+        loop_set_str_elem_fill_ic_with_stub(
+            vm,
+            obj_bits,
+            key_bits,
+            val_bits,
+            cell_ptr,
+            std::ptr::null_mut(),
+        )
+    }
+
+    extern "C" fn loop_set_str_elem_fill_ic_with_stub(
+        vm: *mut Vm,
+        obj_bits: u64,
+        key_bits: u64,
+        val_bits: u64,
+        cell_ptr: *mut LoopSetStrElemIcCell,
+        stub_ptr: *mut SetStrElemStubEntry,
     ) -> u64 {
         // Fast path: 1–2 digit ASCII numeric-string write on clean dense `ObjKind::Array` (`arr["0"] = v`)
         {
@@ -2229,6 +2518,20 @@
                             0x8000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
                         };
                         cell.insert_mru(cur_epoch, old_shape, sid, enc, old_shape);
+                        if !stub_ptr.is_null() {
+                            let idx = (old_shape.wrapping_mul(PROP_STUB_HASH_MULT) ^ sid)
+                                & SET_STR_ELEM_STUB_MASK;
+                            unsafe {
+                                *stub_ptr.add(idx as usize) = SetStrElemStubEntry {
+                                    shape_id: old_shape,
+                                    str_id: sid,
+                                    enc,
+                                    new_shape: old_shape,
+                                    valid_epoch: cur_epoch,
+                                    _pad: 0,
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -2248,12 +2551,27 @@
                         && proto_chain_clean_for_transition(vm_ref, old_shape, atom)
                     {
                         vm_ref.watch_proto_atom(atom);
-                        let enc = if (slot as usize) < INLINE_SLOTS {
+                        let is_inline = (slot as usize) < INLINE_SLOTS;
+                        let enc = if is_inline {
                             0x4000_0000 | (16u32 + (slot as u32) * 8)
                         } else {
                             0xC000_0000 | (((slot as usize) - INLINE_SLOTS) as u32 * 8)
                         };
                         cell.insert_mru(cur_epoch, old_shape, sid, enc, hdr.shape);
+                        if is_inline && !stub_ptr.is_null() {
+                            let idx = (old_shape.wrapping_mul(PROP_STUB_HASH_MULT) ^ sid)
+                                & SET_STR_ELEM_STUB_MASK;
+                            unsafe {
+                                *stub_ptr.add(idx as usize) = SetStrElemStubEntry {
+                                    shape_id: old_shape,
+                                    str_id: sid,
+                                    enc,
+                                    new_shape: hdr.shape,
+                                    valid_epoch: cur_epoch,
+                                    _pad: 0,
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -3665,6 +3983,233 @@
         } else {
             Value::from_f64(count as f64).bits()
         }
+    }
+
+    /// Verify that `shape_id` satisfies one `bb_cse` / `known_this_shape` property requirement
+    /// `(atom, kind, is_write)` with zero own accessors and exact slot/proto match.
+    fn validate_shape_for_member(
+        vm: &Vm,
+        shape_id: u32,
+        m: bb_cse::CseGroupMember,
+    ) -> bool {
+        let Some(sh) = vm.heap.shapes.shapes.get(shape_id as usize) else {
+            return false;
+        };
+        if sh.has_own_accessor || sh.may_have_own_accessor(m.atom) {
+            return false;
+        }
+        match m.kind {
+            KnownSlotKind::OwnInline { byte_off } => {
+                if byte_off < 16 || ((byte_off - 16) & 7) != 0 {
+                    return false;
+                }
+                let exp_slot = ((byte_off - 16) / 8) as u16;
+                sh.lookup(m.atom) == Some(exp_slot)
+                    && (!m.is_write || sh.is_writable(exp_slot))
+            }
+            KnownSlotKind::OwnOverflow { ov_idx, .. } => {
+                let exp_slot = (INLINE_SLOTS as u32 + ov_idx) as u16;
+                sh.lookup(m.atom) == Some(exp_slot)
+                    && (!m.is_write || sh.is_writable(exp_slot))
+            }
+            KnownSlotKind::ProtoInline {
+                proto_oid,
+                byte_off,
+            } => {
+                if m.is_write || byte_off < 16 || ((byte_off - 16) & 7) != 0 {
+                    return false;
+                }
+                if sh.lookup(m.atom).is_some() || bb_cse::is_special_prop(m.atom) {
+                    return false;
+                }
+                let exp_slot = ((byte_off - 16) / 8) as u16;
+                resolve_proto_slot_clean(vm, shape_id, m.atom) == Some((proto_oid, exp_slot))
+            }
+            KnownSlotKind::ProtoOverflow {
+                proto_oid,
+                ov_idx,
+                ..
+            } => {
+                if m.is_write || sh.lookup(m.atom).is_some() || bb_cse::is_special_prop(m.atom) {
+                    return false;
+                }
+                let exp_slot = (INLINE_SLOTS as u32 + ov_idx) as u16;
+                resolve_proto_slot_clean(vm, shape_id, m.atom) == Some((proto_oid, exp_slot))
+            }
+        }
+    }
+
+    /// Verify that `shape_id` satisfies every requirement of an inlined `ReceiverShapeMethod` or
+    /// `CalleeChunkAndRecvShape` branch (method resolution + exact closure/upvalues + every folded
+    /// `this.prop` + every zero-guard depth-2 `this.method()`).
+    fn validate_shape_for_inline_req(vm: &Vm, shape_id: u32, req: &InlineShapeReq) -> bool {
+        let needs_epoch = req.method_atom.is_some()
+            || !req.depth2_this_calls.is_empty()
+            || req.known_this_props.iter().any(|(_, k)| k.needs_proto_epoch());
+        if needs_epoch && vm.proto_epoch != req.expected_proto_epoch {
+            return false;
+        }
+        let Some(sh) = vm.heap.shapes.shapes.get(shape_id as usize) else {
+            return false;
+        };
+        if sh.has_own_accessor {
+            return false;
+        }
+        if let Some(method_atom) = req.method_atom {
+            if sh.may_have_own_accessor(method_atom) || sh.lookup(method_atom).is_some() {
+                return false;
+            }
+            let Some((proto_oid, slot)) = resolve_proto_slot_clean(vm, shape_id, method_atom)
+            else {
+                return false;
+            };
+            let fn_val = vm.heap.get_slot(proto_oid, slot);
+            let Some(fn_oid) = fn_val.as_obj_id() else {
+                return false;
+            };
+            let Some(fn_obj) = vm.heap.objects.get(fn_oid as usize) else {
+                return false;
+            };
+            if (fn_obj.flags & FLAG_GC_FREE) != 0 || fn_obj.kind != ObjKind::Closure {
+                return false;
+            }
+            let Some(cd) = vm.heap.closures.get(fn_obj.extra as usize) else {
+                return false;
+            };
+            if (cd.chunk_idx as usize) != req.callee_chunk_idx {
+                return false;
+            }
+            if req.dynamic_uv {
+                let req_uv = vm
+                    .program
+                    .chunks
+                    .get(req.callee_chunk_idx)
+                    .map_or(usize::MAX, |c| c.upvalues.len());
+                if cd.upvalues.len() < req_uv {
+                    return false;
+                }
+            } else if cd.upvalues.as_slice() != req.closed_uv_ids.as_slice() {
+                return false;
+            }
+        }
+        for &(atom, kind) in &req.known_this_props {
+            if !validate_shape_for_member(
+                vm,
+                shape_id,
+                bb_cse::CseGroupMember {
+                    atom,
+                    kind,
+                    is_write: false,
+                },
+            ) {
+                return false;
+            }
+        }
+        for sub in &req.depth2_this_calls {
+            if !validate_shape_for_inline_req(vm, shape_id, sub) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Cold one-time self-healing helper for `bb_cse` `StartGroup` cells: when an object's runtime
+    /// shape (`S_new`, e.g. after lazily adding a field mid-run) still satisfies EVERY member &
+    /// `CallRecvCse` requirement of the group, updates `cell.valid_shape = S_new` in-place!
+    /// Pure Rust read-only VM check — never runs JS, allocates, or triggers GC.
+    #[cold]
+    #[inline(never)]
+    extern "C" fn loop_try_heal_cse_group(
+        vm: *mut Vm,
+        obj_bits: u64,
+        cell_ptr: *mut LoopCseGroupCell,
+    ) -> u32 {
+        if cell_ptr.is_null() {
+            return 0;
+        }
+        let cell = unsafe { &mut *cell_ptr };
+        if cell.desc_ptr.is_null() {
+            return 0;
+        }
+        let Some(oid) = Value::from_bits(obj_bits).as_obj_id() else {
+            return 0;
+        };
+        let vm_ref = unsafe { &*vm };
+        let Some(hdr) = vm_ref.heap.objects.get(oid as usize) else {
+            return 0;
+        };
+        if (hdr.flags & FLAG_GC_FREE) != 0 || hdr.shape == cell.valid_shape {
+            return 0;
+        }
+        let desc = unsafe { &*cell.desc_ptr };
+        if desc.require_plain_kind {
+            if hdr.kind != ObjKind::Plain {
+                return 0;
+            }
+        } else if (hdr.kind as u8) >= (ObjKind::Proxy as u8) {
+            return 0;
+        }
+        if desc.has_proto_member && vm_ref.proto_epoch != desc.expected_proto_epoch {
+            return 0;
+        }
+        for &m in &desc.members {
+            if !validate_shape_for_member(vm_ref, hdr.shape, m) {
+                return 0;
+            }
+        }
+        for rc in &desc.recv_calls {
+            if rc.require_plain_kind && hdr.kind != ObjKind::Plain {
+                return 0;
+            }
+            if !validate_shape_for_inline_req(vm_ref, hdr.shape, rc) {
+                return 0;
+            }
+        }
+        cell.valid_shape = hdr.shape;
+        1
+    }
+
+    /// Cold one-time self-healing helper for single-branch inlined `ReceiverShapeMethod` /
+    /// `CalleeChunkAndRecvShape` cells: adapts `cell.valid_shape` from `S_old` to a compatible
+    /// descendant shape `S_new` so inlined class methods never permanently deopt!
+    /// Pure Rust read-only VM check — never runs JS, allocates, or triggers GC.
+    #[cold]
+    #[inline(never)]
+    extern "C" fn loop_try_heal_inline_shape(
+        vm: *mut Vm,
+        recv_bits: u64,
+        cell_ptr: *mut LoopInlineShapeCell,
+    ) -> u32 {
+        if cell_ptr.is_null() {
+            return 0;
+        }
+        let cell = unsafe { &mut *cell_ptr };
+        if cell.req_ptr.is_null() {
+            return 0;
+        }
+        let Some(oid) = Value::from_bits(recv_bits).as_obj_id() else {
+            return 0;
+        };
+        let vm_ref = unsafe { &*vm };
+        let Some(hdr) = vm_ref.heap.objects.get(oid as usize) else {
+            return 0;
+        };
+        if (hdr.flags & FLAG_GC_FREE) != 0 || hdr.shape == cell.valid_shape {
+            return 0;
+        }
+        let req = unsafe { &*cell.req_ptr };
+        if req.require_plain_kind {
+            if hdr.kind != ObjKind::Plain {
+                return 0;
+            }
+        } else if (hdr.kind as u8) >= (ObjKind::Proxy as u8) {
+            return 0;
+        }
+        if !validate_shape_for_inline_req(vm_ref, hdr.shape, req) {
+            return 0;
+        }
+        cell.valid_shape = hdr.shape;
+        1
     }
 
     #[cfg(test)]
