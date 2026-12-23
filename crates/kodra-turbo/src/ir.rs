@@ -361,6 +361,9 @@ pub enum Op {
     ShlI32 { a: ValueId, b: ValueId },
     ShrI32 { a: ValueId, b: ValueId },
     UshrI32Checked { a: ValueId, b: ValueId, deopt: DeoptId },
+    /// Total zero-deopt unsigned 32-bit right shift (`(a as u32) >> (b & 31)`), boxed directly as
+    /// `TAG_INT` when `< 2^31` or canonical `f64` when `>= 2^31` (never deopts!).
+    UshrI32ToVal { a: ValueId, b: ValueId },
     BitNotI32 { val: ValueId },
     CmpI32 { cc: IntCc, a: ValueId, b: ValueId },
     /// Zero-deopt, zero-C-ABI exact JS strict equality (`val === imm` or `!==` when `invert`)
@@ -459,6 +462,8 @@ pub enum Op {
     ArraySpread { arr: ValueId, src: ValueId },
     /// `{ ...src }` copy own enumerable properties of `src` onto `dst`.
     ObjectSpread { dst: ValueId, src: ValueId },
+    /// `{ k: val, ... }` define own enumerable data property `atom` on `obj` (`BcOp::DefineProp` `flags == 0`).
+    DefinePropGeneric { obj: ValueId, val: ValueId, atom: Atom },
     /// Throws TypeError if `val` is `null` or `undefined` (4 instructions inline, cold throw).
     RequireObjectCoercible { val: ValueId },
     /// String/template concatenation `ConcatStr(parts...)`.
@@ -577,7 +582,8 @@ impl Op {
             | Op::CallJs { .. }
             | Op::CallDirectChunk { .. }
             | Op::CallFastNative { .. }
-            | Op::ConstructJs { .. } => Repr::Tagged,
+            | Op::ConstructJs { .. }
+            | Op::UshrI32ToVal { .. } => Repr::Tagged,
 
             Op::ConstI32(_)
             | Op::GuardI32 { .. }
@@ -641,6 +647,7 @@ impl Op {
             | Op::ArrayPush { .. }
             | Op::ArraySpread { .. }
             | Op::ObjectSpread { .. }
+            | Op::DefinePropGeneric { .. }
             | Op::RequireObjectCoercible { .. }
             | Op::GcSafepoint { .. }
             | Op::Jump { .. }
@@ -710,7 +717,8 @@ impl Op {
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
             | Op::GenericStrictEq { .. }
-            | Op::GenericStrictNeq { .. } => SideEffect::Pure,
+            | Op::GenericStrictNeq { .. }
+            | Op::UshrI32ToVal { .. } => SideEffect::Pure,
 
             Op::GuardI32 { .. }
             | Op::GuardNumberAsF64 { .. }
@@ -800,6 +808,7 @@ impl Op {
                 | Op::ArrayPush { .. }
                 | Op::ArraySpread { .. }
                 | Op::ObjectSpread { .. }
+                | Op::DefinePropGeneric { .. }
                 | Op::ConcatStr { .. }
                 | Op::CreateClosure { .. }
                 | Op::NewRegExp { .. }
@@ -1181,6 +1190,7 @@ impl TurboFunc {
             | Op::ShlI32 { a, b }
             | Op::ShrI32 { a, b }
             | Op::UshrI32Checked { a, b, .. }
+            | Op::UshrI32ToVal { a, b }
             | Op::CmpI32 { a, b, .. }
             | Op::AddF64 { a, b }
             | Op::SubF64 { a, b }
@@ -1273,6 +1283,10 @@ impl TurboFunc {
             Op::ObjectSpread { dst, src } => {
                 emit(dst);
                 emit(src);
+            }
+            Op::DefinePropGeneric { obj, val, .. } => {
+                emit(obj);
+                emit(val);
             }
             Op::CallJs {
                 callee,
@@ -1469,6 +1483,7 @@ impl TurboFunc {
             | Op::ShlI32 { a, b }
             | Op::ShrI32 { a, b }
             | Op::UshrI32Checked { a, b, .. }
+            | Op::UshrI32ToVal { a, b }
             | Op::CmpI32 { a, b, .. }
             | Op::AddF64 { a, b }
             | Op::SubF64 { a, b }
@@ -1557,6 +1572,10 @@ impl TurboFunc {
             Op::ObjectSpread { dst, src } => {
                 r(dst);
                 r(src);
+            }
+            Op::DefinePropGeneric { obj, val, .. } => {
+                r(obj);
+                r(val);
             }
             Op::CallJs {
                 callee,

@@ -155,6 +155,7 @@ fn is_proven_non_nan(func: &TurboFunc, v: ValueId) -> bool {
             Op::BoxI32 { .. }
             | Op::BoxBool { .. }
             | Op::BoxObjPtr { .. }
+            | Op::UshrI32ToVal { .. }
             | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
             | Op::GenericTypeof { .. }
@@ -235,6 +236,7 @@ fn is_proven_non_nullish(func: &TurboFunc, v: ValueId) -> bool {
             | Op::BoxF64 { .. }
             | Op::BoxBool { .. }
             | Op::BoxObjPtr { .. }
+            | Op::UshrI32ToVal { .. }
             | Op::LoadConstStr { .. }
             | Op::ConcatStr { .. }
             | Op::GenericTypeof { .. }
@@ -492,6 +494,9 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                 },
                 Op::TruncToI32 { val, .. } => match def_op(func, val) {
                     Some(Op::BoxI32 { val: inner }) => FoldAction::ReplaceWith(inner),
+                    Some(Op::UshrI32ToVal { a, b }) if const_i32(func, b) == Some(0) => {
+                        FoldAction::ReplaceWith(a)
+                    }
                     Some(Op::BoxF64 { val: inner }) => match const_f64(func, inner) {
                         Some(f) => FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f))),
                         None => FoldAction::None,
@@ -716,6 +721,18 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                         } else {
                             FoldAction::None
                         }
+                    }
+                    _ => FoldAction::None,
+                },
+                Op::UshrI32ToVal { a, b } => match (const_i32(func, a), const_i32(func, b)) {
+                    (Some(x), Some(y)) => {
+                        let u = (x as u32).wrapping_shr((y as u32) & 31);
+                        let bits = if u <= i32::MAX as u32 {
+                            Value::from_int(u as i32).bits()
+                        } else {
+                            Value::from_f64(u as f64).bits()
+                        };
+                        FoldAction::RewriteOp(Op::ConstTagged(bits))
                     }
                     _ => FoldAction::None,
                 },
