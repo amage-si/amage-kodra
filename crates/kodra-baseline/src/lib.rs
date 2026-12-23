@@ -29,20 +29,24 @@ use kodra_vm::{JitCompileOutcome, Vm};
 
 /// Tier-1 direct native baseline JIT compiler.
 ///
-/// Field drop order is significant: `exec_mem` is declared BEFORE runtime IC cells
-/// so executable slabs are unmapped before the pinned runtime IC cells are freed.
+/// Field drop order is significant: `gen_reg_tokens` unregisters generator entries first,
+/// `exec_mem` unmaps executable slabs next, and pinned runtime IC cell arenas are freed last.
 #[cfg(all(target_arch = "x86_64", unix))]
 #[derive(Default)]
 pub struct BaselineJit {
+    gen_reg_tokens: Vec<helpers::GenRegToken>,
     exec_mem: exec_mem::ExecMem,
+    thunks: compiler::BaselineSharedThunks,
+    scratch: compiler::CompileScratch,
+    str_iter_clean: Option<Box<helpers::StrIterCleanCell>>,
     prop_ics: Vec<Box<[helpers::PropIcCell]>>,
     set_ics: Vec<Box<[helpers::SetPropIcCell]>>,
-    str_const_cells: Vec<Box<helpers::StrConstCell>>,
-    str_elem_ics: Vec<Box<helpers::StrElemIcCell>>,
-    set_str_elem_ics: Vec<Box<helpers::SetStrElemIcCell>>,
-    obj_lit_ics: Vec<Box<helpers::ObjLitIcCell>>,
-    instanceof_ics: Vec<Box<kodra_vm::InstanceofIcCell>>,
-    construct_ics: Vec<Box<kodra_vm::ConstructIcCell>>,
+    str_const_cells: Vec<Box<[helpers::StrConstCell]>>,
+    str_elem_ics: Vec<Box<[helpers::StrElemIcCell]>>,
+    set_str_elem_ics: Vec<Box<[helpers::SetStrElemIcCell]>>,
+    obj_lit_ics: Vec<Box<[helpers::ObjLitIcCell]>>,
+    instanceof_ics: Vec<Box<[kodra_vm::InstanceofIcCell]>>,
+    construct_ics: Vec<Box<[kodra_vm::ConstructIcCell]>>,
     call_ics: Vec<Box<[helpers::CallIcCell]>>,
     fused_ys_ics: Vec<Box<[helpers::FusedYsIcCell]>>,
     str_switch_cells: Vec<Box<[helpers::StrSwitchCell]>>,
@@ -67,7 +71,14 @@ impl BaselineJit {
     pub fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
+            let str_iter_cell_ptr = self
+                .str_iter_clean
+                .get_or_insert_with(|| Box::new(helpers::StrIterCleanCell::EMPTY))
+                .as_mut() as *mut helpers::StrIterCleanCell;
             let mut ics = compiler::CompileIcStores {
+                thunks: &mut self.thunks,
+                scratch: &mut self.scratch,
+                str_iter_clean_cell: str_iter_cell_ptr,
                 prop_ics: &mut self.prop_ics,
                 set_ics: &mut self.set_ics,
                 str_const_cells: &mut self.str_const_cells,
@@ -79,6 +90,7 @@ impl BaselineJit {
                 call_ics: &mut self.call_ics,
                 fused_ys_ics: &mut self.fused_ys_ics,
                 str_switch_cells: &mut self.str_switch_cells,
+                gen_reg_tokens: &mut self.gen_reg_tokens,
             };
             compiler::compile_chunk(&mut self.exec_mem, &mut ics, vm, chunk_idx)
         }
@@ -94,8 +106,8 @@ impl BaselineJit {
     pub fn forget_chunks_from(&mut self, chunks_len: usize) {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
-            self.obj_lit_ics
-                .retain(|c| c.gen_reg_token == 0 || (c.gen_chunk_idx as usize) < chunks_len);
+            self.gen_reg_tokens
+                .retain(|tok| (tok.chunk_idx as usize) < chunks_len);
             for pool in &mut self.fused_ys_ics {
                 for cell in pool.iter_mut() {
                     if cell.ic_valid_epoch != u64::MAX
@@ -129,7 +141,14 @@ impl BaselineJit {
     ) -> Result<BaselineGenCode, &'static str> {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
+            let str_iter_cell_ptr = self
+                .str_iter_clean
+                .get_or_insert_with(|| Box::new(helpers::StrIterCleanCell::EMPTY))
+                .as_mut() as *mut helpers::StrIterCleanCell;
             let mut ics = compiler::CompileIcStores {
+                thunks: &mut self.thunks,
+                scratch: &mut self.scratch,
+                str_iter_clean_cell: str_iter_cell_ptr,
                 prop_ics: &mut self.prop_ics,
                 set_ics: &mut self.set_ics,
                 str_const_cells: &mut self.str_const_cells,
@@ -141,6 +160,7 @@ impl BaselineJit {
                 call_ics: &mut self.call_ics,
                 fused_ys_ics: &mut self.fused_ys_ics,
                 str_switch_cells: &mut self.str_switch_cells,
+                gen_reg_tokens: &mut self.gen_reg_tokens,
             };
             gen_compiler::compile_generator_chunk(&mut self.exec_mem, &mut ics, vm, chunk_idx)
         }

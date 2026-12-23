@@ -36,6 +36,11 @@ pub const GEN_STATUS_BAILOUT: u32 = 2;
 pub const GEN_STATUS_EXCEPTION: u32 = 3;
 /// Status written to `*out_status` when an `async` function suspends at `Op::Await` on a pending Promise.
 pub const GEN_STATUS_AWAIT: u32 = 4;
+/// Internal status written to `*out_status` by an unmaterialized stack-buffered `FusedYsIcCell`
+/// child (`vm.jit_active_gen_gid == u32::MAX`) at a tail `return yield*` site: the real suspended
+/// leaf child OID is already in `GEN_HOT_TLS.pending_ys_bits`, so intermediate tail frames NEVER
+/// materialize a `GeneratorData`!
+pub const GEN_STATUS_TAIL_YIELD: u32 = 5;
 
 /// Maximum `chunk.max_regs` supported for sync generator & `async` function baseline compilation.
 pub const MAX_GEN_BASELINE_REGS: u16 = 512;
@@ -343,12 +348,14 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
         }
     }
 
-    // Zero-alloc stack array iteration (`for (const x of arr)`) inside `async` functions!
-    // Active fast iterators are automatically materialized onto the heap before any `GEN_STATUS_AWAIT`
-    // or `GEN_STATUS_BAILOUT` exit, so loops without `await` inside run 100% zero-alloc!
+    // Zero-alloc stack array & ASCII-string iteration (`for (const x of arr/str)`, `let [a, b] = str`)
+    // inside BOTH sync generators and `async` functions!
+    // Active fast iterators are automatically materialized onto the heap before any `GEN_STATUS_YIELD`,
+    // `GEN_STATUS_AWAIT`, or `GEN_STATUS_BAILOUT` exit, so loops/destructurings without yields inside
+    // run 100% zero-alloc!
     let mut fast_iter_slot = Vec::new();
     let mut fast_iter_regs = Vec::new();
-    if is_async_fn && has_sync_iter_init {
+    if has_sync_iter_init {
         const MAX_ASYNC_FAST_ITERS: usize = 16;
         let mut is_iter_init = vec![false; frame_regs];
         let mut bad = vec![false; frame_regs];
@@ -448,7 +455,9 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 | Op::StrictEqJumpFalse
                 | Op::StrictNeqJumpFalse
                 | Op::Await
-                | Op::WrapPromise => {
+                | Op::WrapPromise
+                | Op::Yield
+                | Op::YieldStar => {
                     mark_bad(&mut bad, ins.dst);
                     mark_bad(&mut bad, ins.a);
                 }
@@ -531,11 +540,7 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 Op::LoadSuperProto => {
                     mark_bad(&mut bad, ins.dst);
                 }
-                Op::LoadArguments
-                | Op::Yield
-                | Op::YieldStar
-                | Op::DynamicImport
-                | Op::LoadImportMeta => {
+                Op::LoadArguments | Op::DynamicImport | Op::LoadImportMeta => {
                     unreachable!("rejected in first eligibility pass");
                 }
             }
