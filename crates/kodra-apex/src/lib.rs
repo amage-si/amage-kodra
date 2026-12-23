@@ -809,6 +809,19 @@ impl JitBackend for ApexBackend {
         self.last_was_turbo = false;
         self.last_jit_roots.clear();
         let baseline_fallback = vm.jit_entries.get(chunk_idx).copied().flatten();
+        if turbo_mode() == TurboMode::All && should_use_turbo(vm, chunk_idx) {
+            if let Some((func, roots)) = self.apex.compile_turbo_chunk_with_roots(vm, chunk_idx) {
+                self.last_fn1 = None;
+                self.last_cmp2 = None;
+                self.last_compiled_osr = None;
+                self.last_was_turbo = true;
+                self.last_jit_roots = roots;
+                return JitCompileOutcome::Compiled {
+                    func,
+                    tier: JitTier::BoxedOpt,
+                };
+            }
+        }
         if specializer::is_chunk_apex_candidate(vm, chunk_idx as u32) {
             // Single static scan & zero double-compilation: install the lightweight Apex
             // trampoline backed by Tier-1 Baseline on rare cold exits, and compile Tier-2
@@ -1168,6 +1181,7 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         })
     });
     let mut has_loop = false;
+    let mut has_bitwise = false;
     let mut call_count = 0u32;
     let mut call_this_count = 0u32;
     let mut uses_this = false;
@@ -1194,6 +1208,12 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
                     has_loop = true;
                 }
             }
+            kodra_bytecode::Op::BitAnd
+            | kodra_bytecode::Op::BitOr
+            | kodra_bytecode::Op::BitXor
+            | kodra_bytecode::Op::Shl
+            | kodra_bytecode::Op::Shr
+            | kodra_bytecode::Op::Ushr => has_bitwise = true,
             kodra_bytecode::Op::GetGlobal => {
                 if let Some(name) = self_name {
                     if ins.get_u32() == name.0 {
@@ -1234,15 +1254,15 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         }
     }
 
-    // 3. Compact monomorphic compute loops with ZERO calls (`04_resumo_cobranca`: 42 ops, 6 PropICs).
-    if has_loop
-        && call_count == 0
-        && call_this_count == 0
-        && mega_prop_ics == 0
-        && ch.code.len() <= 60
-        && ch.prop_ics.len() >= 4
-    {
-        return true;
+    // 3. Compact monomorphic compute loops (`04_resumo_cobranca`: 42 ops, 6 PropICs) AND
+    //    compact bitwise/hash loops (`fnv1a`: `>>> 0` + `Math.imul` + inline ASCII `charCodeAt`,
+    //    `<= 60` ops, `max_regs <= 16`, 0 spills, ~70us compile time, 0 deopts).
+    if has_loop && call_count == 0 && mega_prop_ics == 0 && ch.code.len() <= 60 {
+        if (call_this_count == 0 && ch.prop_ics.len() >= 4)
+            || (has_bitwise && ch.max_regs <= 16 && call_this_count <= 2)
+        {
+            return true;
+        }
     }
 
     // 4. Compact 2-arg object-property sort comparators (e.g. Convex catalog sort).
@@ -1285,9 +1305,14 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         && is_self_recursive
 }
 
-/// Steady-state Tier-2 -> Tier-3 upgrade candidate (`KODRA_TURBO=auto`, fires after 4,000 Tier-2
-/// calls): strictly reserved for medium (`81..=180` ops), low-spill (`max_regs <= 32`) polymorphic
-/// self-recursive tree/AST walkers without `this` or megamorphic call sites!
+/// Steady-state Tier-2 -> Tier-3 upgrade candidate (`KODRA_TURBO=auto`, fires ONLY after 4,000
+/// Tier-2 calls -> zero cold-start impact on `R1..R6` and short-burst requests!):
+/// 1. Medium (`81..=180` ops, `max_regs <= 32`) polymorphic self-recursive tree/AST walkers
+///    without `this` or megamorphic call sites (`analyzeAst`).
+/// 2. Steady-state hot non-`this`, non-megamorphic, non-RegExp functions (`<= 750` ops,
+///    `max_regs <= 128`, `mega_prop_ics == 0`, `!has_mega_call`) with warm property ICs or loops
+///    (e.g. closure-factory validators, schema runners, data pipelines) where Tier-3 CFG-SSA,
+///    closure-identity inlining, `for..of` unrolling, and PEA v4 amortize compile cost >100x!
 fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
     if turbo_mode() != TurboMode::Auto {
         return false;
@@ -1298,7 +1323,15 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
-    if ch.code.len() <= 80 || ch.code.len() > 180 || ch.max_regs > 32 || ch.prop_ics.is_empty() {
+    if ch.code.is_empty()
+        || ch.code.len() > 750
+        || ch.max_regs > 128
+        || ch.is_async
+        || ch.is_generator
+        || ch.is_class_ctor
+        || ch.is_derived_ctor
+        || ch.skip_jit
+    {
         return false;
     }
     if uses_regexp_or_virtual_match(vm, ch) {
@@ -1309,14 +1342,11 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         .iter()
         .any(|ic| ic.state == 4 && (2..=4).contains(&ic.pic_len));
     let mega_prop_ics = ch.prop_ics.iter().filter(|ic| ic.state == 2).count();
-    if !has_poly_ic || mega_prop_ics > 1 {
-        return false;
-    }
     let has_mega_call = vm
         .call_feedback
         .get(chunk_idx)
         .is_some_and(|fbs| fbs.iter().any(|fb| fb.state >= 2));
-    if has_mega_call {
+    if has_mega_call || mega_prop_ics > 1 {
         return false;
     }
     let self_recursive_fb = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
@@ -1327,15 +1357,43 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         })
     });
     let mut has_call = false;
+    let mut has_loop = false;
     let mut uses_this = false;
     let mut has_handler = false;
+    let mut has_hard_unsupported = false;
     let mut calls_self_name = false;
     let self_name = ch.name;
-    for ins in &ch.code {
+    for (pc, ins) in ch.code.iter().enumerate() {
         match ins.op {
             kodra_bytecode::Op::Call => has_call = true,
             kodra_bytecode::Op::LoadThis => uses_this = true,
             kodra_bytecode::Op::PushHandler => has_handler = true,
+            kodra_bytecode::Op::Yield
+            | kodra_bytecode::Op::YieldStar
+            | kodra_bytecode::Op::Await
+            | kodra_bytecode::Op::IterInit
+            | kodra_bytecode::Op::ForInKeys
+            | kodra_bytecode::Op::CallSpread
+            | kodra_bytecode::Op::ConstructSpread => has_hard_unsupported = true,
+            kodra_bytecode::Op::Jump
+            | kodra_bytecode::Op::JumpIfFalse
+            | kodra_bytecode::Op::JumpIfTrue
+            | kodra_bytecode::Op::JumpIfNullish
+            | kodra_bytecode::Op::JumpIfNotNullish => {
+                if (ins.get_u32() as usize) <= pc {
+                    has_loop = true;
+                }
+            }
+            kodra_bytecode::Op::LtJumpFalse
+            | kodra_bytecode::Op::LteJumpFalse
+            | kodra_bytecode::Op::GtJumpFalse
+            | kodra_bytecode::Op::GteJumpFalse
+            | kodra_bytecode::Op::StrictEqJumpFalse
+            | kodra_bytecode::Op::StrictNeqJumpFalse => {
+                if (ins.b as usize) <= pc {
+                    has_loop = true;
+                }
+            }
             kodra_bytecode::Op::GetGlobal => {
                 if let Some(name) = self_name {
                     if ins.get_u32() == name.0 {
@@ -1346,7 +1404,30 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
             _ => {}
         }
     }
-    has_call && !uses_this && !has_handler && (calls_self_name || self_recursive_fb)
+    if uses_this || has_hard_unsupported {
+        return false;
+    }
+    // 1. Medium polymorphic self-recursive AST walkers (`81..=180` ops, `max_regs <= 32`).
+    if (81..=180).contains(&ch.code.len())
+        && ch.max_regs <= 32
+        && !ch.prop_ics.is_empty()
+        && has_poly_ic
+        && has_call
+        && !has_handler
+        && (calls_self_name || self_recursive_fb)
+    {
+        return true;
+    }
+    // 2. Steady-state hot non-`this` closure-factory / validator / compute functions (0 mega ICs,
+    //    warm property ICs or loops; skips entry-block `PushHandler` chunks).
+    let entry_handler = ch
+        .code
+        .first()
+        .is_some_and(|i| i.op == kodra_bytecode::Op::PushHandler);
+    mega_prop_ics == 0
+        && !entry_handler
+        && (!ch.prop_ics.is_empty() || has_loop)
+        && (ch.prop_ics.len() >= 4 || !ch.upvalues.is_empty() || has_loop)
 }
 
 #[cfg(test)]

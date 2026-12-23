@@ -2170,6 +2170,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::ShlI32 { .. }
             | Op::ShrI32 { .. }
             | Op::UshrI32Checked { .. }
+            | Op::UshrI32ToVal { .. }
             | Op::BitNotI32 { .. }
             | Op::CmpI32 { .. }
             | Op::StrictEqConstI32 { .. }

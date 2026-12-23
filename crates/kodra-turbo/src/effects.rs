@@ -196,6 +196,7 @@ pub fn is_known_coercible_prim(
             Op::BoxI32 { .. }
             | Op::BoxF64 { .. }
             | Op::BoxBool { .. }
+            | Op::UshrI32ToVal { .. }
             | Op::ConcatStr { .. }
             | Op::GenericAdd { prims_only: true, .. }
             | Op::GenericNot { .. }
@@ -250,6 +251,7 @@ pub fn op_effects(
         | Op::BitXorI32 { .. }
         | Op::ShlI32 { .. }
         | Op::ShrI32 { .. }
+        | Op::UshrI32ToVal { .. }
         | Op::BitNotI32 { .. }
         | Op::CmpI32 { .. }
         | Op::StrictEqConstI32 { .. }
@@ -477,6 +479,7 @@ pub fn op_effects(
         | Op::GetLengthGeneric { .. }
         | Op::ArraySpread { .. }
         | Op::ObjectSpread { .. }
+        | Op::DefinePropGeneric { .. }
         | Op::CallJs { .. }
         | Op::CallDirectChunk { .. }
         | Op::ConstructJs { .. } => EffectSummary::new(EffectMask::ALL_MUTABLE_HEAP, EffectMask::ALL),

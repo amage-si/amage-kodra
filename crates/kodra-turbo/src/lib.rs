@@ -50,6 +50,16 @@ pub struct TurboCompiledChunk {
     pub compiled_proto_epoch: Option<u64>,
 }
 
+/// Per-chunk ring buffer of bytecode PCs that triggered a Tier-3 deopt (written directly by
+/// cold deopt tails without modifying `kodra-vm`!). Enables surgical per-PC deopt bailout on
+/// recompile instead of globally disabling speculation across the entire function.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TurboDeoptLog {
+    pub count: u32,
+    pub pcs: [u32; 16],
+}
+
 /// Top-level Tier-3 whole-function CFG-SSA compiler engine (owns compiled entries, shared
 /// register-preserving IC stubs, per-chunk pinned IC arenas freed once `Vm` drains evicted chunk
 /// indices via `take_evicted_jit_chunks`, and telemetry).
@@ -58,6 +68,8 @@ pub struct TurboEngine {
     compiled: FxHashMap<usize, TurboCompiledChunk>,
     shared_stubs: Option<codegen::TurboSharedStubs>,
     chunk_arenas: FxHashMap<usize, codegen::TurboChunkArenas>,
+    /// Per-chunk pinned deopt PC rings (68 B each, cleared in `forget_chunks_from`).
+    deopt_logs: FxHashMap<usize, Box<TurboDeoptLog>>,
     /// Arenas belonging to chunks evicted during checkpoint restore / `proto_epoch` bump.
     /// Kept alive & scrubbed until `reclaim_evicted_arenas()` is called once `Vm` takes
     /// `evicted_jit_chunks` and clears `vm.jit_entries[cidx]`, preventing UAF if a caller
@@ -88,7 +100,20 @@ impl TurboEngine {
             return Err("unsupported_arch");
         }
         let t0 = Instant::now();
-        let (mut func, mut roots) = match builder::SsaBuilder::build(vm, chunk_idx) {
+        let (deopt_log_ptr, deopt_pcs_buf, deopt_pcs_len) = {
+            let log = self
+                .deopt_logs
+                .entry(chunk_idx)
+                .or_insert_with(|| Box::new(TurboDeoptLog::default()));
+            let ptr = &mut **log as *mut TurboDeoptLog as usize;
+            let len = (log.count as usize).min(log.pcs.len());
+            (ptr, log.pcs, len)
+        };
+        let (mut func, mut roots) = match builder::SsaBuilder::build_with_deopt_pcs(
+            vm,
+            chunk_idx,
+            &deopt_pcs_buf[..deopt_pcs_len],
+        ) {
             Ok(v) => v,
             Err(why) => {
                 self.stats.rejected_chunks += 1;
@@ -122,7 +147,14 @@ impl TurboEngine {
                 s
             }
         };
-        let compiled = match codegen::compile_to_x64(exec_mem, stubs, vm, &func, &ra) {
+        let compiled = match codegen::compile_to_x64_with_deopt_log(
+            exec_mem,
+            stubs,
+            vm,
+            &func,
+            &ra,
+            deopt_log_ptr,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
@@ -262,6 +294,7 @@ impl TurboEngine {
     pub fn forget_chunks_from(&mut self, chunks_len: usize) {
         self.compiled.retain(|&c, _| c < chunks_len);
         self.chunk_arenas.retain(|&c, _| c < chunks_len);
+        self.deopt_logs.retain(|&c, _| c < chunks_len);
         if self.chunk_arenas.capacity() > 64 && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity() {
             self.chunk_arenas.shrink_to_fit();
         }
