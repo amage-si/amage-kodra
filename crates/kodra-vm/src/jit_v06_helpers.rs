@@ -182,10 +182,193 @@ pub extern "C" fn jit_array_push(vm: *mut Vm, arr_bits: u64, val_bits: u64) -> u
 }
 
 /// `Op::ArraySpread`: append iterable `src` onto array `arr`.
+///
+/// Fast-paths clean ASCII/UTF-8 strings, clean dense `Array`, `Set`, `Map`, and collection
+/// iterators directly into `vm.heap.arrays[dst_extra]` with ZERO temporary `Vec` or iterator
+/// object allocations, falling back to full `collect_strict_iterable` on any custom/sparse/holey case.
 pub extern "C" fn jit_array_spread(vm: *mut Vm, arr_bits: u64, src_bits: u64) -> u64 {
     let vm = unsafe { &mut *vm };
     let arr_val = Value::from_bits(arr_bits);
     let src = Value::from_bits(src_bits);
+
+    if let Some(arr_oid) = arr_val.as_obj_id() {
+        let sym_iter_atom = vm.sym_iter_atom.or_else(|| {
+            vm.well_known_symbol_id("iterator")
+                .map(|id| vm.symbol_key_atom(id))
+        });
+
+        // Fast path 1: `[...str]` (ASCII fills `ascii_char_sids` directly — zero `StringIterator`!)
+        if let Some(sid) = src.as_str_id() {
+            if !vm.proto_iter_overridden(vm.heap.string_proto, vm.orig_string_iter, sym_iter_atom)
+            {
+                let (len, is_ascii) = {
+                    let js = unsafe { vm.heap.strings.get_unchecked(sid as usize) };
+                    (js.len(), js.is_ascii_fast())
+                };
+                if len > 0 {
+                    if is_ascii {
+                        let dst_extra =
+                            vm.heap.ensure_owned_array_id_with_cap(arr_oid, len) as usize;
+                        let heap = &mut vm.heap;
+                        let bytes = unsafe { heap.strings.get_unchecked(sid as usize) }.as_bytes();
+                        let ascii_sids = &heap.ascii_char_sids;
+                        let dst = &mut heap.arrays[dst_extra];
+                        dst.reserve(len);
+                        for &b in bytes {
+                            dst.push(Value::from_str_id(unsafe {
+                                *ascii_sids.get_unchecked(b as usize)
+                            }));
+                        }
+                        heap.sync_array_header(dst_extra);
+                        vm.array_headers_ptr = vm.heap.array_headers.as_ptr();
+                    } else {
+                        let s_owned = vm.heap.str_ref(sid).to_owned();
+                        let dst_extra = vm
+                            .heap
+                            .ensure_owned_array_id_with_cap(arr_oid, s_owned.len().min(64))
+                            as usize;
+                        let mut buf = [0u8; 4];
+                        for ch in s_owned.chars() {
+                            let csid = if (ch as u32) < 0x80 {
+                                vm.heap.ascii_char_sids[ch as usize]
+                            } else {
+                                vm.heap.alloc_str(ch.encode_utf8(&mut buf))
+                            };
+                            vm.heap.arrays[dst_extra].push(Value::from_str_id(csid));
+                        }
+                        vm.heap.sync_array_header(dst_extra);
+                        vm.sync_jit_ptrs();
+                    }
+                }
+                return Value::UNDEFINED.bits();
+            }
+        } else if let Some(oid) = src.as_obj_id() {
+            let o = vm.heap.objects[oid as usize];
+            let has_own_override = (o.slot_len > 0 || !vm.heap.accessors.is_empty())
+                && sym_iter_atom.is_some_and(|sa| {
+                    vm.heap.get_own_prop(oid, sa).is_some()
+                        || (!vm.heap.accessors.is_empty()
+                            && vm.heap.accessors.contains_key(&(oid, sa)))
+                });
+            if !has_own_override {
+                // Fast path 2: clean collection iterator (`map.keys()`, `set.values()`, etc.)
+                if (o.flags & crate::builtins::FLAG_IS_ITERATOR) != 0 {
+                    let dst_extra = vm.heap.ensure_owned_array_id_with_cap(arr_oid, 0) as usize;
+                    if crate::builtins::try_fast_drain_collection_iter_into(
+                        vm,
+                        oid,
+                        sym_iter_atom,
+                        dst_extra,
+                    )
+                    .is_some()
+                    {
+                        vm.sync_jit_ptrs();
+                        return Value::UNDEFINED.bits();
+                    }
+                }
+                let proto = vm.heap.get_proto(oid);
+                match o.kind {
+                    // Fast path 3: clean dense `Array` (zero temp `Vec`!)
+                    ObjKind::Array
+                        if proto == vm.heap.array_proto
+                            && vm.array_iter_clean_epoch == vm.proto_epoch
+                            && (vm.heap.array_sparse_lengths.is_empty()
+                                || !vm.heap.array_sparse_lengths.contains_key(&o.extra)) =>
+                    {
+                        let src_extra = o.extra as usize;
+                        if !vm.heap.arrays[src_extra].contains(&Value::EMPTY) {
+                            let src_len = vm.heap.arrays[src_extra].len();
+                            if src_len > 0 {
+                                let dst_extra = vm
+                                    .heap
+                                    .ensure_owned_array_id_with_cap(arr_oid, src_len)
+                                    as usize;
+                                if src_extra != dst_extra {
+                                    vm.heap.arrays[dst_extra].reserve(src_len);
+                                    let src_ptr = vm.heap.arrays[src_extra].as_ptr();
+                                    let dst = &mut vm.heap.arrays[dst_extra];
+                                    let old_len = dst.len();
+                                    // SAFETY: `src_extra != dst_extra`, capacity reserved, non-overlapping.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            src_ptr,
+                                            dst.as_mut_ptr().add(old_len),
+                                            src_len,
+                                        );
+                                        dst.set_len(old_len + src_len);
+                                    }
+                                } else {
+                                    let cloned = vm.heap.arrays[src_extra].clone();
+                                    vm.heap.arrays[dst_extra].extend(cloned);
+                                }
+                                vm.heap.sync_array_header(dst_extra);
+                                vm.array_headers_ptr = vm.heap.array_headers.as_ptr();
+                            }
+                            return Value::UNDEFINED.bits();
+                        }
+                    }
+                    // Fast path 4: clean `Set` (zero temp `Vec`!)
+                    ObjKind::Set
+                        if proto == vm.heap.set_proto
+                            && !vm.proto_iter_overridden(
+                                vm.heap.set_proto,
+                                vm.orig_set_iter,
+                                sym_iter_atom,
+                            ) =>
+                    {
+                        let sid = o.extra as usize;
+                        let live = vm.heap.sets[sid].live_count;
+                        if live > 0 {
+                            let dst_extra =
+                                vm.heap.ensure_owned_array_id_with_cap(arr_oid, live) as usize;
+                            let heap = &mut vm.heap;
+                            let items = &heap.sets[sid].items;
+                            let dst = &mut heap.arrays[dst_extra];
+                            dst.reserve(live);
+                            for &v in items {
+                                if v != Value::EMPTY {
+                                    dst.push(v);
+                                }
+                            }
+                            heap.sync_array_header(dst_extra);
+                            vm.array_headers_ptr = vm.heap.array_headers.as_ptr();
+                        }
+                        return Value::UNDEFINED.bits();
+                    }
+                    // Fast path 5: clean `Map` (zero temp `Vec`!)
+                    ObjKind::Map
+                        if proto == vm.heap.map_proto
+                            && !vm.proto_iter_overridden(
+                                vm.heap.map_proto,
+                                vm.orig_map_iter,
+                                sym_iter_atom,
+                            ) =>
+                    {
+                        let mid = o.extra as usize;
+                        let live = vm.heap.maps[mid].live_count;
+                        if live > 0 {
+                            let dst_extra =
+                                vm.heap.ensure_owned_array_id_with_cap(arr_oid, live) as usize;
+                            let total_entries = vm.heap.maps[mid].entries.len();
+                            vm.heap.arrays[dst_extra].reserve(live);
+                            for i in 0..total_entries {
+                                let (k, v) = vm.heap.maps[mid].entries[i];
+                                if k != Value::EMPTY {
+                                    let pair_oid = vm.heap.alloc_array_from_slice(&[k, v]);
+                                    vm.heap.arrays[dst_extra].push(Value::from_obj_id(pair_oid));
+                                }
+                            }
+                            vm.heap.sync_array_header(dst_extra);
+                            vm.sync_jit_ptrs();
+                        }
+                        return Value::UNDEFINED.bits();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let res = vm.collect_strict_iterable(src);
     match res {
         Ok(items) => {

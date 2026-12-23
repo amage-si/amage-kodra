@@ -409,6 +409,30 @@ fn simd_memchr2(haystack: &[u8], b1: u8, b2: u8, cpu: CpuFeatures) -> Option<usi
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cpu;
+    if len >= 8 {
+        let m1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let m2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let ptr = haystack.as_ptr();
+        let check_word = |off: usize| -> Option<usize> {
+            let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+            let x1 = w ^ m1;
+            let x2 = w ^ m2;
+            let h1 = x1.wrapping_sub(0x0101_0101_0101_0101u64) & !x1;
+            let h2 = x2.wrapping_sub(0x0101_0101_0101_0101u64) & !x2;
+            let hit = (h1 | h2) & 0x8080_8080_8080_8080u64;
+            if hit != 0 {
+                return Some(off + (hit.trailing_zeros() >> 3) as usize);
+            }
+            None
+        };
+        if let Some(pos) = check_word(0) {
+            return Some(pos);
+        }
+        if len > 8 {
+            return check_word(len - 8);
+        }
+        return None;
+    }
     let mut i = 0;
     while i < len {
         let b = haystack[i];
@@ -436,6 +460,33 @@ fn simd_memchr3(haystack: &[u8], b1: u8, b2: u8, b3: u8, cpu: CpuFeatures) -> Op
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cpu;
+    if len >= 8 {
+        let m1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let m2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let m3 = (b3 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+        let ptr = haystack.as_ptr();
+        let check_word = |off: usize| -> Option<usize> {
+            let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+            let x1 = w ^ m1;
+            let x2 = w ^ m2;
+            let x3 = w ^ m3;
+            let h1 = x1.wrapping_sub(0x0101_0101_0101_0101u64) & !x1;
+            let h2 = x2.wrapping_sub(0x0101_0101_0101_0101u64) & !x2;
+            let h3 = x3.wrapping_sub(0x0101_0101_0101_0101u64) & !x3;
+            let hit = (h1 | h2 | h3) & 0x8080_8080_8080_8080u64;
+            if hit != 0 {
+                return Some(off + (hit.trailing_zeros() >> 3) as usize);
+            }
+            None
+        };
+        if let Some(pos) = check_word(0) {
+            return Some(pos);
+        }
+        if len > 8 {
+            return check_word(len - 8);
+        }
+        return None;
+    }
     let mut i = 0;
     while i < len {
         let b = haystack[i];
@@ -469,6 +520,62 @@ fn simd_nibble_find(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (lo_lut, hi_lut, cpu);
+    // Fast `<16B` bit-6 SWAR reject when all target bytes sit in `< 64` (e.g. `[<>"'&]`, digits,
+    // punctuation) or all sit in `>= 64` (letters): rejects 8..15B letter strings in 2–4 insns!
+    #[cfg(target_endian = "little")]
+    if len >= 8 {
+        let s0 = set.0[0];
+        let s1 = set.0[1];
+        let ptr = haystack.as_ptr();
+        if s1 == 0 {
+            let check_low = |off: usize| -> Option<usize> {
+                let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+                let mut mask = (!w) & 0x4040_4040_4040_4040u64;
+                while mask != 0 {
+                    let lane = (mask.trailing_zeros() >> 3) as usize;
+                    let b = unsafe { *ptr.add(off + lane) };
+                    if b < 64 && ((s0 >> b) & 1) != 0 {
+                        return Some(off + lane);
+                    }
+                    mask &= mask - 1;
+                }
+                None
+            };
+            if let Some(pos) = check_low(0) {
+                return Some(pos);
+            }
+            if len > 8 {
+                if let Some(pos) = check_low(len - 8) {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
+        if s0 == 0 {
+            let check_hi = |off: usize| -> Option<usize> {
+                let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+                let mut mask = w & 0x4040_4040_4040_4040u64;
+                while mask != 0 {
+                    let lane = (mask.trailing_zeros() >> 3) as usize;
+                    let b = unsafe { *ptr.add(off + lane) };
+                    if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
+                        return Some(off + lane);
+                    }
+                    mask &= mask - 1;
+                }
+                None
+            };
+            if let Some(pos) = check_hi(0) {
+                return Some(pos);
+            }
+            if len > 8 {
+                if let Some(pos) = check_hi(len - 8) {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
+    }
     let mut i = 0;
     while i < len {
         let b = haystack[i];
@@ -530,6 +637,18 @@ fn memchr_swar(haystack: &[u8], needle: u8) -> Option<usize> {
             }
             i += 8;
         }
+        if i < len {
+            // Overlapping 8-byte SWAR tail: bytes `< i` already verified `!= needle`.
+            let tail_start = len - 8;
+            let word = unsafe { (ptr.add(tail_start) as *const u64).read_unaligned() };
+            let x = word ^ pat;
+            let hit = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            if hit != 0 {
+                return Some(tail_start + (hit.trailing_zeros() >> 3) as usize);
+            }
+            return None;
+        }
+        return None;
     }
     while i < len {
         if haystack[i] == needle {
@@ -1252,8 +1371,20 @@ impl SimdLiteral {
         if n == 2 && !self.ic {
             let b0 = self.bytes[0];
             let b1 = self.bytes[1];
-            let ptr = haystack.as_ptr();
             let last = hlen - 1;
+            if last >= 8 {
+                let mut pos = 0usize;
+                while pos < last {
+                    let rel = memchr_swar(&haystack[pos..last], b0)?;
+                    let hit = pos + rel;
+                    if unsafe { *haystack.get_unchecked(hit + 1) } == b1 {
+                        return Some(hit);
+                    }
+                    pos = hit + 1;
+                }
+                return None;
+            }
+            let ptr = haystack.as_ptr();
             let mut i = 0usize;
             while i < last {
                 // SAFETY: `i + 1 < hlen`.

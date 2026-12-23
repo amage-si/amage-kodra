@@ -973,9 +973,11 @@ fn v10_vm_ic_zero_tls_map_get_and_regexp_spans_number_parser() {
         -2,
         "max_caps too small must bail out (-2)"
     );
+    // Named-group regexes now succeed on the zero-alloc spans fast path (for VirtualMatch
+    // callers that never read `.groups`), returning 1 full match + 1 capture group = 2.
     assert_eq!(
         jit_regexp_exec_spans_fast(vm_ptr, re_named.bits(), num_text.bits(), caps.as_mut_ptr(), 4),
-        -2
+        2
     );
     assert_eq!(
         jit_regexp_exec_spans_fast(vm_ptr, re_d.bits(), num_text.bits(), caps.as_mut_ptr(), 4),

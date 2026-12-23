@@ -886,6 +886,7 @@ pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) ->
 // ============================================================================
 
 /// O(1) zero-TLS `is_ascii` check for JS strings via inline SWAR / precomputed `ascii_flag`.
+#[allow(dead_code)]
 #[inline(always)]
 fn fast_str_is_ascii(vm: &Vm, sid: u32) -> bool {
     unsafe { vm.heap.strings.get_unchecked(sid as usize) }.is_ascii_fast()
@@ -1020,19 +1021,29 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
     {
         return Value::EMPTY.bits();
     }
+    let prev_strings_len = vm.heap.strings.len();
+    let prev_alloc = vm.heap.alloc_since_gc;
     let out_sid = if tlen <= STR_INTERN_MAX_LEN {
-        let mut buf = [0u8; STR_INTERN_MAX_LEN];
-        let src = unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.as_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr().add(start), buf.as_mut_ptr(), tlen);
+        if unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.is_ascii_fast() {
+            vm.heap.alloc_short_ascii_slice_interned(src_sid, start, end)
+        } else {
+            let mut buf = [0u8; STR_INTERN_MAX_LEN];
+            let src = unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.as_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(start), buf.as_mut_ptr(), tlen);
+            }
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..tlen]) };
+            vm.heap.alloc_str(s)
         }
-        let s = unsafe { std::str::from_utf8_unchecked(&buf[..tlen]) };
-        vm.heap.alloc_str(s)
     } else {
-        vm.heap.alloc_str_slice(src_sid, start, end)
+        vm.heap.alloc_str_slice_uninterned(src_sid, start, end)
     };
-    vm.strings_ptr = vm.heap.strings.as_ptr();
-    vm.poll_jit_gc_request();
+    if vm.heap.strings.len() != prev_strings_len {
+        vm.strings_ptr = vm.heap.strings.as_ptr();
+    }
+    if vm.heap.alloc_since_gc != prev_alloc {
+        vm.poll_jit_gc_request();
+    }
     Value::from_str_id(out_sid).bits()
 }
 
@@ -1056,10 +1067,11 @@ pub extern "C" fn jit_str_slice_fast(
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
-    let len = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.len();
-    if !fast_str_is_ascii(vm_ref, sid) {
+    let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+    if !js.is_ascii_fast() {
         return Value::EMPTY.bits();
     }
+    let len = js.len();
     let ilen = len as isize;
     let start = if s_raw < 0 {
         (ilen + s_raw).max(0) as usize
@@ -1314,12 +1326,27 @@ pub extern "C" fn jit_str_index_of_fast(vm: *const Vm, str_bits: u64, needle_bit
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &*vm };
-    let hay = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_str();
-    let needle = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) }.as_str();
-    if !fast_str_is_ascii(vm_ref, sid) {
+    let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
+    if !hay_js.is_ascii_fast() {
         return Value::EMPTY.bits();
     }
-    match hay.find(needle) {
+    let hay_bytes = hay_js.as_bytes();
+    let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
+    let nb = needle_js.as_bytes();
+    if nb.is_empty() {
+        return Value::from_int(0).bits();
+    }
+    if nb.len() > hay_bytes.len() || !needle_js.is_ascii_fast() {
+        return Value::from_int(-1).bits();
+    }
+    if nb.len() == 1 {
+        let b0 = nb[0];
+        return match hay_bytes.iter().position(|&b| b == b0) {
+            Some(pos) => Value::from_int(pos as i32).bits(),
+            None => Value::from_int(-1).bits(),
+        };
+    }
+    match hay_js.as_str().find(needle_js.as_str()) {
         Some(pos) => Value::from_int(pos as i32).bits(),
         None => Value::from_int(-1).bits(),
     }
@@ -2111,7 +2138,7 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
         let li = if update_li { stored_li } else { 0 };
         let matched = if is_ascii {
             if li <= s.len() {
-                c.find_ascii_bounds(s.as_bytes(), li, c.flags.sticky)
+                c.find_ascii_bounds_unchecked(s.as_bytes(), li, c.flags.sticky)
             } else {
                 None
             }
@@ -2816,9 +2843,9 @@ fn jit_construct_fill_ic_impl<const ALLOW_UPVALUES: bool>(
                         matches!(
                             ins.op,
                             kodra_bytecode::Op::LoadArguments
-                                | kodra_bytecode::Op::LoadSuperCtor
                                 | kodra_bytecode::Op::LoadSuperProto
-                        )
+                        ) || (ins.op == kodra_bytecode::Op::LoadSuperCtor
+                            && !(ALLOW_UPVALUES && ins.flags == 2))
                     });
                 let direct_ok = if !base_direct {
                     0u32
@@ -3105,13 +3132,22 @@ pub extern "C" fn jit_str_index_of_from_fast(
     let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
     let needle = needle_js.as_str();
     if hay_js.is_ascii_fast() {
-        let hay_len = hay.len();
+        let hay_bytes = hay_js.as_bytes();
+        let hay_len = hay_bytes.len();
         let from = from_raw.min(hay_len);
-        if needle.is_empty() {
+        let nb = needle_js.as_bytes();
+        if nb.is_empty() {
             return Value::from_int(from as i32).bits();
         }
-        if from.saturating_add(needle.len()) > hay_len || !needle_js.is_ascii_fast() {
+        if from.saturating_add(nb.len()) > hay_len || !needle_js.is_ascii_fast() {
             return Value::from_int(-1).bits();
+        }
+        if nb.len() == 1 {
+            let b0 = nb[0];
+            return match hay_bytes[from..].iter().position(|&b| b == b0) {
+                Some(rel) => Value::from_int((from + rel) as i32).bits(),
+                None => Value::from_int(-1).bits(),
+            };
         }
         return match hay[from..].find(needle) {
             Some(rel) => Value::from_int((from + rel) as i32).bits(),
@@ -3120,17 +3156,24 @@ pub extern "C" fn jit_str_index_of_from_fast(
     }
     let hay_u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
     let from = from_raw.min(hay_u16_len);
-    if needle.is_empty() {
+    let nb = needle_js.as_bytes();
+    if nb.is_empty() {
         return Value::from_int(from as i32).bits();
     }
     let (b_start, is_lo) = vm_ref
         .utf16_cache
         .utf16_to_byte_offset(&vm_ref.heap, sid, from);
     let search_start = if is_lo { b_start + 4 } else { b_start };
-    if search_start.saturating_add(needle.len()) > hay.len() {
+    if search_start.saturating_add(nb.len()) > hay.len() {
         return Value::from_int(-1).bits();
     }
-    match hay[search_start..].find(needle) {
+    let found_rel = if nb.len() == 1 && nb[0] < 0x80 {
+        let b0 = nb[0];
+        hay.as_bytes()[search_start..].iter().position(|&b| b == b0)
+    } else {
+        hay[search_start..].find(needle)
+    };
+    match found_rel {
         Some(rel) => {
             let u16_pos = vm_ref
                 .utf16_cache
@@ -3314,10 +3357,116 @@ fn jit_clean_plain_keys_array(vm_ref: &mut Vm, arg_bits: u64, enum_only: bool) -
     Value::from_obj_id(res_oid).bits()
 }
 
+thread_local! {
+    /// GC-epoch-validated cache of `"0".."255"` string IDs for zero-`interner` `Object.keys(Array)`.
+    static SMALL_ARRAY_KEY_SIDS: std::cell::RefCell<(usize, u64, [u32; 256])> =
+        const { std::cell::RefCell::new((0, u64::MAX, [u32::MAX; 256])) };
+}
+
+#[inline]
+fn small_array_index_sid(vm: &mut Vm, idx: usize) -> u32 {
+    if idx < 10 {
+        return vm.heap.ascii_char_sids[(b'0' + idx as u8) as usize];
+    }
+    if idx < 256 {
+        let vm_ptr = vm as *const Vm as usize;
+        let gc_gen = vm.heap.total_gc_runs as u64;
+        let cached = SMALL_ARRAY_KEY_SIDS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.0 != vm_ptr || st.1 != gc_gen {
+                st.0 = vm_ptr;
+                st.1 = gc_gen;
+                st.2.fill(u32::MAX);
+                return u32::MAX;
+            }
+            st.2[idx]
+        });
+        if cached != u32::MAX {
+            return cached;
+        }
+        let mut buf = [0u8; 3];
+        let s = if idx < 100 {
+            buf[0] = b'0' + (idx / 10) as u8;
+            buf[1] = b'0' + (idx % 10) as u8;
+            unsafe { std::str::from_utf8_unchecked(&buf[..2]) }
+        } else {
+            buf[0] = b'0' + (idx / 100) as u8;
+            buf[1] = b'0' + ((idx / 10) % 10) as u8;
+            buf[2] = b'0' + (idx % 10) as u8;
+            unsafe { std::str::from_utf8_unchecked(&buf[..3]) }
+        };
+        let sid = vm.heap.alloc_str(s);
+        SMALL_ARRAY_KEY_SIDS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.0 == vm_ptr && st.1 == gc_gen {
+                st.2[idx] = sid;
+            }
+        });
+        return sid;
+    }
+    let mut buf = [0u8; 10];
+    let mut n = idx;
+    let mut pos = 10usize;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+    vm.heap.alloc_str(s)
+}
+
 /// Fast C-ABI `Object.keys(obj)` backed by `shape_own_keys_cache` / `shape_enum_keys_cache`
-/// (handles shapes with non-enumerable properties like Zod `_zod` in O(1)!).
+/// (handles shapes with non-enumerable properties like Zod `_zod` AND clean dense Arrays in O(1)!).
 pub extern "C" fn jit_object_keys_fast(vm: *mut Vm, arg_bits: u64) -> u64 {
     let vm_ref = unsafe { &mut *vm };
+    if let Some(oid) = Value::from_bits(arg_bits).as_obj_id() {
+        let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid as usize) };
+        if obj.kind == ObjKind::Array
+            && (obj.flags
+                & (crate::heap::FLAG_HAS_OWN_META
+                    | crate::builtins::FLAG_IS_ITERATOR
+                    | crate::heap::FLAG_ARGUMENTS))
+                == 0
+            && obj.slot_len == 0
+            && !vm_ref.heap.shapes.get(obj.shape).has_own_accessor
+            && (vm_ref.heap.array_sparse_lengths.is_empty()
+                || !vm_ref.heap.array_sparse_lengths.contains_key(&obj.extra))
+            && !under_heap_pressure(vm_ref)
+        {
+            let aid = obj.extra as usize;
+            let len = vm_ref.heap.arrays[aid].len();
+            let res_oid = if len == 0 {
+                vm_ref.heap.alloc_array_from_slice(&[])
+            } else if len <= 256 {
+                let mut buf = [Value::UNDEFINED; 256];
+                let mut out_len = 0usize;
+                for i in 0..len {
+                    if unsafe { *vm_ref.heap.arrays[aid].get_unchecked(i) } != Value::EMPTY {
+                        let sid = small_array_index_sid(vm_ref, i);
+                        buf[out_len] = Value::from_str_id(sid);
+                        out_len += 1;
+                    }
+                }
+                vm_ref.heap.alloc_array_from_slice(&buf[..out_len])
+            } else {
+                let mut vals = Vec::with_capacity(len);
+                for i in 0..len {
+                    if unsafe { *vm_ref.heap.arrays[aid].get_unchecked(i) } != Value::EMPTY {
+                        let sid = small_array_index_sid(vm_ref, i);
+                        vals.push(Value::from_str_id(sid));
+                    }
+                }
+                vm_ref.heap.alloc_array_from_slice(&vals)
+            };
+            vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
+            vm_ref.objects_len = vm_ref.heap.objects.len();
+            vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
+            vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
+            vm_ref.poll_jit_gc_request();
+            return Value::from_obj_id(res_oid).bits();
+        }
+    }
     jit_clean_plain_keys_array(vm_ref, arg_bits, true)
 }
 
@@ -4303,7 +4452,7 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
                 .as_ref()
                 .unwrap_unchecked()
         };
-        if c.has_named_groups() || c.flags.has_indices {
+        if c.flags.has_indices {
             return -2;
         }
         let needed_slots = (1 + c.num_captures) * 2;
@@ -4319,7 +4468,7 @@ pub extern "C" fn jit_regexp_exec_spans_fast(
         let sticky = c.flags.sticky;
         let li = if global || sticky { stored_li } else { 0 };
         let slots = if li <= s_bytes.len() {
-            c.exec_ascii_spans_fast(s_bytes, li, &mut caps_slice[..needed_slots])
+            c.exec_ascii_spans_fast_unchecked(s_bytes, li, &mut caps_slice[..needed_slots])
         } else {
             None
         };
